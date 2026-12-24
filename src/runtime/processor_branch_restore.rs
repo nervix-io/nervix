@@ -110,8 +110,9 @@ struct BuiltBranch {
 
 /// What installing every branch of one restore left its unit.
 struct InstalledBranches {
-    /// The revision of the lifecycle the branches resumed.
-    lsm: u64,
+    /// The revision of the unit's lifecycle that its replicas were told of, or nothing where this
+    /// node cannot say. It is the one the branches resumed, or an earlier one.
+    offered: Option<u64>,
     /// Whether any of them continued from a copy whose rows the partition's list of branches
     /// decides about: a window's running copy, the rows a reorderer held or the records a
     /// correlator kept waiting.
@@ -312,12 +313,15 @@ impl PendingProcessorBranchRestore {
             return Ok(false);
         };
         let InstalledBranches {
-            lsm,
+            offered,
             copies_await_list,
         } = built.start(context, template, instances, &mut self.source);
-        // The restored lifecycle is the revision this node last persisted or had transferred to
-        // it, so the task writes it again only once it changes.
-        *last_persisted_lru_lsm = lsm;
+        // The restored lifecycle is the one this node last persisted or had transferred to it, so
+        // the task writes it again only once it changes. One that the unit's replicas may not have
+        // been told of counts as changed: the unit's next periodic snapshot tells them.
+        if let Some(offered) = offered {
+            *last_persisted_lru_lsm = offered;
+        }
         Ok(copies_await_list)
     }
 }
@@ -518,8 +522,8 @@ impl BuiltBranches {
             // No other kind continues with rows that wait for the list.
             _ => {}
         }
-        let lsm = lifecycle.lsm();
-        instances.set_version(lsm);
+        let offered = lifecycle.offered_lsm(template.may_have_given_keys_away());
+        instances.set_version(lifecycle.lsm());
         runtime.release_restored_branch_lru_snapshot(lifecycle);
         if moved_away > 0 {
             // The unit's next snapshot stores a lifecycle that names them no longer.
@@ -533,7 +537,7 @@ impl BuiltBranches {
             );
         }
         InstalledBranches {
-            lsm,
+            offered,
             copies_await_list: recoveries.any() || continued_with_rows > 0,
         }
     }

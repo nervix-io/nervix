@@ -6,8 +6,9 @@
 //! - **Owns.** A claimant unit's catalog of the keys other units hold for it, the input it parks
 //!   for a key while that key is unresolved or claimed, the bound on that parked input, which
 //!   claims are in flight and what a failed step waits for before it is taken again; the requests
-//!   a claimant sends to the owner of a holding unit (a claim step, a catalog page) and how each
-//!   fails; and naming where a claimed key's state came from.
+//!   a claimant sends to the owner of a holding unit (a release, a forget, a catalog page), which
+//!   keys one forget names, and how each request fails; and naming where a claimed key's state came
+//!   from.
 //! - **Depends on.** Branch keys, execution-unit identity, the partition epoch an execution plan
 //!   carries, the installed revision's unit owners and the interconnect claim exchange.
 //! - **Must not know.** Plexus text, consensus, transaction planning, how a key's state is stored
@@ -21,8 +22,9 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "a claimant reads its catalog once per transition and asks a holder for each \
-                  claim step of a key once, again only once what ended a failed attempt arrived"
+        reason = "a claimant reads its catalog once per transition and asks a holder to release \
+                  and to forget a key once each, again only once what ended a failed attempt \
+                  arrived"
     )
 )]
 
@@ -31,8 +33,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use error_stack::{Report, ResultExt as _};
 use indexmap::IndexMap;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_execution::Executor;
 use nervix_interconnect::{
-    BranchClaimRequest, PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject,
+    BranchClaimRequest, PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject,
     PartitionTransitionAnswer, PartitionTransitionRequest, RemoteOperationFailure, RetryEnd,
     StateClaimRequest,
 };
@@ -45,7 +48,8 @@ use tracing::debug;
 
 use super::{
     BranchKey, BranchScope, RelayPartitioning, Runtime, StateIdentityError,
-    partition_holdings::PartitionHoldingsQuestion, remote_unit_watch::RemoteUnitWait,
+    branch_key::BranchKeyPageBudget, partition_holdings::PartitionHoldingsQuestion,
+    remote_unit_watch::RemoteUnitWait,
 };
 use crate::registry::ExecutionNode;
 
@@ -121,6 +125,12 @@ impl UnitPartitionTransition {
     /// previous count placed keys in it.
     pub(super) fn is_current_unit(&self) -> bool {
         self.current.units().contains(&self.unit)
+    }
+
+    /// Whether the previous count placed keys in this unit, so other units may claim some of them
+    /// and ask it to forget them.
+    pub(super) fn is_previous_unit(&self) -> bool {
+        self.previous.units().contains(&self.unit)
     }
 
     /// Whether the previous count placed `key` in another unit, so it may still lie there.
@@ -582,6 +592,120 @@ impl<I> PartitionClaimant<I> {
     }
 }
 
+impl From<&BranchKey> for PartitionCatalogKey {
+    /// `key` as a catalog page or a forget names it.
+    fn from(key: &BranchKey) -> Self {
+        Self {
+            fingerprint: key.fingerprint(),
+            key: BranchKey::to_remote_key(&Some(key.clone())),
+        }
+    }
+}
+
+/// The keys one request asks a holding unit to forget. The holder confirms them all together, so a
+/// request that fails is sent again whole.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ForgetPage {
+    pub(super) holder: Unit,
+    keys: Vec<PartitionCatalogKey>,
+}
+
+impl ForgetPage {
+    /// The request that asks `holder` to forget `key` alone.
+    pub(super) fn of(key: &BranchKey, holder: Unit) -> Self {
+        Self {
+            holder,
+            keys: vec![PartitionCatalogKey::from(key)],
+        }
+    }
+
+    /// The keys the request names, as the unit that asks holds them.
+    pub(super) fn keys(&self) -> impl Iterator<Item = Option<BranchKey>> {
+        self.keys.iter().map(|named| {
+            BranchKey::from_remote_key(named.key.clone())
+                .assured("a request names each key in the form a branch key gave it")
+        })
+    }
+}
+
+impl std::fmt::Display for ForgetPage {
+    /// The holder and how many keys, with the first one's fingerprint: a request can name more than
+    /// a log line should.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let first = self.keys.first().assured("a request names a key at least");
+        write!(
+            formatter,
+            "{} keys of {:?}, the first {}",
+            self.keys.len(),
+            self.holder,
+            first.fingerprint
+        )
+    }
+}
+
+/// The requests that ask the holders of many keys to forget them: as few as their size allows, so
+/// that one save of a holder can serve all the keys of a request.
+pub(super) struct ForgetPages {
+    /// The most bytes one request may take.
+    frame_bytes: u64,
+    /// The request each holder's next key joins while it has room.
+    open: BTreeMap<Unit, OpenForgetPage>,
+    full: Vec<ForgetPage>,
+}
+
+struct OpenForgetPage {
+    keys: Vec<PartitionCatalogKey>,
+    budget: BranchKeyPageBudget,
+}
+
+impl ForgetPages {
+    /// No request yet, for requests as large as `executor` lets one be.
+    pub(super) fn new(executor: &Executor) -> Self {
+        Self {
+            frame_bytes: PartitionTransitionRequest::CLASS.payload_limit(executor),
+            open: BTreeMap::new(),
+            full: Vec::new(),
+        }
+    }
+
+    /// Adds `key`, which `holder` is asked to forget.
+    pub(super) fn add(&mut self, key: &BranchKey, holder: Unit) {
+        let named = PartitionCatalogKey::from(key);
+        if let Some(open) = self.open.get_mut(&holder)
+            && open.budget.include(Some(key), open.keys.len())
+        {
+            open.keys.push(named);
+            return;
+        }
+        let mut budget =
+            BranchKeyPageBudget::new(self.frame_bytes, size_of::<PartitionCatalogKey>());
+        // A request takes its first key whatever its size.
+        budget.include(Some(key), 0);
+        let opened = OpenForgetPage {
+            keys: vec![named],
+            budget,
+        };
+        if let Some(full) = self.open.insert(holder, opened) {
+            self.full.push(ForgetPage {
+                holder,
+                keys: full.keys,
+            });
+        }
+    }
+
+    /// Every request, each of which names a key at least.
+    pub(super) fn into_pages(self) -> Vec<ForgetPage> {
+        let mut pages = self.full;
+        for (holder, open) in self.open {
+            pages.push(ForgetPage {
+                holder,
+                keys: open.keys,
+            });
+        }
+        pages
+    }
+}
+
 /// What a claim step that failed waits for before it is taken again.
 enum ClaimStepWait {
     /// Nothing: it is taken again at once, as the next run of a holder's owner is asked.
@@ -753,32 +877,32 @@ impl Runtime {
         })
     }
 
-    /// Asks the holder `subject` names to take `step` for `key`.
+    /// Asks the holder `subject` names to release `key`.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "a claimant asks for each claim step of a key once, again only after a \
-                      failed attempt"
+            reason = "a claimant asks for the release of a key once, again only after a failed \
+                      attempt"
         )
     )]
-    pub(super) async fn request_partition_step(
+    pub(super) async fn request_partition_release(
         &self,
         subject: &PartitionClaimSubject,
         key: &BranchKey,
-        step: PartitionClaimStep,
     ) -> error_stack::Result<PartitionClaimOutcome, PartitionClaimError> {
-        let request = PartitionTransitionRequest::Claim {
+        let request = PartitionTransitionRequest::Release {
             subject: subject.clone(),
             key: BranchKey::to_remote_key(&Some(key.clone())),
-            step,
         };
         let answer = self
             .send_partition_request(&subject.domain, &subject.entity, subject.holder, request)
             .await?;
         match answer {
             PartitionTransitionAnswer::Claim(outcome) => Ok(outcome),
-            PartitionTransitionAnswer::Located(_) | PartitionTransitionAnswer::CatalogShard(_) => {
+            PartitionTransitionAnswer::Located(_)
+            | PartitionTransitionAnswer::Forgotten
+            | PartitionTransitionAnswer::CatalogShard(_) => {
                 Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                     entity: subject.entity.clone(),
                     unit: subject.holder,
@@ -787,16 +911,51 @@ impl Runtime {
         }
     }
 
-    /// Has the processor unit `subject` names as holder forget `key`, once the claimant's node has
-    /// stored the key: the last step of the key's claim. It is taken like every claim step, so
-    /// [`Self::until_partition_step`] says when a failed one is taken again.
+    /// Asks the holder `subject` names to forget the keys of `page`, and returns once the holder's
+    /// node has stored that the unit gave all of them away.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a claimant asks a holder to forget a key once, again only after a failed \
+                      attempt"
+        )
+    )]
+    pub(super) async fn request_partition_forget(
+        &self,
+        subject: &PartitionClaimSubject,
+        page: &ForgetPage,
+    ) -> error_stack::Result<(), PartitionClaimError> {
+        let request = PartitionTransitionRequest::Forget {
+            subject: subject.clone(),
+            keys: page.keys.clone(),
+        };
+        let answer = self
+            .send_partition_request(&subject.domain, &subject.entity, page.holder, request)
+            .await?;
+        match answer {
+            PartitionTransitionAnswer::Forgotten => Ok(()),
+            PartitionTransitionAnswer::Located(_)
+            | PartitionTransitionAnswer::Claim(_)
+            | PartitionTransitionAnswer::CatalogShard(_) => {
+                Err(Report::new(PartitionClaimError::UnexpectedAnswer {
+                    entity: subject.entity.clone(),
+                    unit: page.holder,
+                }))
+            }
+        }
+    }
+
+    /// Has the processor unit `subject` names as holder forget the keys of `page`, once the
+    /// claimant's node has stored them: the last step of each key's claim. It is taken like every
+    /// claim step, so [`Self::until_partition_step`] says when a failed one is taken again.
     ///
-    /// While this node's capture holds the domain, the holder keeps the key for its own capture, so
+    /// While this node's capture holds the domain, the holder keeps the keys for its own capture, so
     /// this step first waits for the end of the hold. `ended` ends with the claimant's moves. When
     /// that comes during the wait, the holder is never asked and nothing is returned: it may hold
-    /// the only state of the key by the time the domain runs again, and whoever claims for the unit
+    /// the only state of a key by the time the domain runs again, and whoever claims for the unit
     /// next finds out. A step that has nothing to wait for goes ahead even then, since a unit settles
-    /// its claims as it ends. A hold that begins later holds back no step under way, whose key this
+    /// its claims as it ends. A hold that begins later holds back no step under way, whose keys this
     /// node stored before its capture.
     #[cfg_attr(
         nervix_lint,
@@ -806,10 +965,10 @@ impl Runtime {
                       once what ended a failed attempt arrived"
         )
     )]
-    pub(super) async fn forget_claimed_key(
+    pub(super) async fn forget_claimed_keys(
         &self,
         subject: &PartitionClaimSubject,
-        key: &BranchKey,
+        page: &ForgetPage,
         ended: &CancellationToken,
     ) -> Option<error_stack::Result<(), PartitionClaimError>> {
         // No capture holds a domain this node no longer has, and the request then fails.
@@ -829,10 +988,9 @@ impl Runtime {
             &subject.domain,
             &subject.entity,
             ended,
-            || self.request_partition_step(subject, key, PartitionClaimStep::Forget),
+            || self.request_partition_forget(subject, page),
         ));
-        let forgotten = step.await?;
-        Some(forgotten.map(|_| ()))
+        step.await
     }
 
     /// A demanded inherited key may have moved to any external shard on growth. Ask holders
@@ -889,7 +1047,7 @@ impl Runtime {
             .checked_mul(std::mem::size_of::<Candidate>())
             .ok_or_else(|| Report::new(admission()))?;
         let bytes = u64::try_from(bytes).change_context_lazy(admission)?;
-        let _memory = self
+        let memory = self
             .inner
             .executor
             .reserve(nervix_execution::MemoryClass::Bulk, bytes.max(1))
@@ -951,6 +1109,9 @@ impl Runtime {
         let Some(winner) = located else {
             return Ok(None);
         };
+        // A holder confirms a forget only after a save, which takes its room from this memory class.
+        // A lookup that kept its own meanwhile could hold up the very save it waits for.
+        drop(memory);
         // The newer admitted origin has already installed this state. Lower-epoch retained copies
         // cannot be authoritative again; dropping them leaves that complete winner in place.
         for copy in copies {
@@ -965,7 +1126,7 @@ impl Runtime {
                 holder: copy.unit,
                 claimant: transition.unit,
             };
-            self.request_partition_step(&subject, key, PartitionClaimStep::Forget)
+            self.request_partition_forget(&subject, &ForgetPage::of(key, copy.unit))
                 .await?;
         }
         Ok(Some(winner.unit))
@@ -1322,11 +1483,56 @@ mod tests {
         ] {
             let outcome = claimant
                 .runtime
-                .request_partition_step(&subject, &tenant("acme"), PartitionClaimStep::Release)
+                .request_partition_release(&subject, &tenant("acme"))
                 .await
                 .expect("the node that owns the unit answers this kind of claim");
             assert_eq!(outcome, PartitionClaimOutcome::NotHeld);
         }
+    }
+
+    /// A holder stores once for all the keys of a request, so the keys it is asked to forget fill
+    /// as few requests as their size allows. A key too large to share a request still gets one, and
+    /// no request names keys of two holders.
+    #[test]
+    fn the_keys_a_holder_is_asked_to_forget_fill_as_few_requests_as_their_size_allows() {
+        const HOLDER: Unit = Unit::partition(1);
+        const OTHER_HOLDER: Unit = Unit::partition(2);
+        let page = |holder: Unit, keys: &[&BranchKey]| {
+            let mut named = Vec::with_capacity(keys.len());
+            for key in keys {
+                named.push(PartitionCatalogKey::from(*key));
+            }
+            ForgetPage {
+                holder,
+                keys: named,
+            }
+        };
+        // A request of one mebibyte has room for three keys of this length.
+        let [first, second, third, fourth] =
+            ["a", "b", "c", "d"].map(|letter| tenant(&letter.repeat(10_000)));
+        let oversized = tenant(&"o".repeat(40_000));
+        let elsewhere = tenant("elsewhere");
+
+        let mut pages = ForgetPages::new(&Executor::default());
+        for key in [&first, &second, &third, &oversized, &fourth] {
+            pages.add(key, HOLDER);
+        }
+        pages.add(&elsewhere, OTHER_HOLDER);
+        assert_eq!(
+            pages.into_pages(),
+            vec![
+                page(HOLDER, &[&first, &second, &third]),
+                page(HOLDER, &[&oversized]),
+                page(HOLDER, &[&fourth]),
+                page(OTHER_HOLDER, &[&elsewhere]),
+            ]
+        );
+        assert!(
+            ForgetPages::new(&Executor::default())
+                .into_pages()
+                .is_empty(),
+            "a unit that owes nothing sends nothing"
+        );
     }
 
     /// A backup's copy can settle every claim of a unit at once, and all their forgets then wait for
@@ -1341,15 +1547,11 @@ mod tests {
             holder: Unit::partition(1),
             claimant: Unit::partition(5),
         };
-        let beta = tenant("beta");
+        let beta = ForgetPage::of(&tenant("beta"), subject.holder);
         let ended = CancellationToken::new();
 
-        let waiting = size_of_val(&runtime.forget_claimed_key(&subject, &beta, &ended));
-        let request = size_of_val(&runtime.request_partition_step(
-            &subject,
-            &beta,
-            PartitionClaimStep::Forget,
-        ));
+        let waiting = size_of_val(&runtime.forget_claimed_keys(&subject, &beta, &ended));
+        let request = size_of_val(&runtime.request_partition_forget(&subject, &beta));
 
         assert!(
             waiting < request,
@@ -1924,22 +2126,26 @@ mod tests {
     }
 
     #[test]
-    fn only_a_unit_the_current_count_schedules_is_a_current_unit() {
+    fn a_unit_belongs_to_the_counts_that_schedule_it() {
         let partitions = |count: u16| {
             nervix_models::ResolvedParametrizerPartitions::Direct(
                 std::num::NonZeroU16::new(count).assured("the test counts are positive"),
             )
         };
-        let shrinking = |unit| UnitPartitionTransition {
+        let changing = |previous, current, unit| UnitPartitionTransition {
             parametrizer: ParametrizerName::parse("by_tenant")
                 .assured("the test parametrizer name is valid"),
             epoch: PartitionEpochNumber::FIRST.next(),
-            current: RelayPartitioning::of_partitions(partitions(4)),
-            previous: RelayPartitioning::of_partitions(partitions(8)),
-            unit,
+            current: RelayPartitioning::of_partitions(partitions(current)),
+            previous: RelayPartitioning::of_partitions(partitions(previous)),
+            unit: Unit::partition(unit),
         };
-        assert!(shrinking(Unit::partition(3)).is_current_unit());
-        assert!(!shrinking(Unit::partition(5)).is_current_unit());
+        assert!(changing(8, 4, 3).is_current_unit());
+        assert!(changing(8, 4, 3).is_previous_unit());
+        assert!(!changing(8, 4, 5).is_current_unit());
+        assert!(changing(8, 4, 5).is_previous_unit());
+        assert!(changing(4, 8, 5).is_current_unit());
+        assert!(!changing(4, 8, 5).is_previous_unit());
     }
 
     #[test]

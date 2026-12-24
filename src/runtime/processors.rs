@@ -15,7 +15,7 @@ use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
     CorrelatorMatchPolicy, FieldName, InferencerExecutionMode, InferencerTensorDeclaration,
     MessageErrorClass, MessageErrorOperation, ModelKind, ModelName, NodeUnitRef, ParametrizerName,
-    RaisedMessageError, RelayName, ResourceName, RouteConstruction, Timestamp, i256,
+    RaisedMessageError, RelayName, ResourceName, RouteConstruction, Timestamp, UnitKind, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -243,8 +243,9 @@ impl BranchTemplate {
     /// Whether `key` left this processor unit for good, so that a stored lifecycle which still
     /// names it is outdated.
     ///
-    /// The unit forgets a moved key in memory, and the next lifecycle it stores records that, so a
-    /// crash in between leaves a lifecycle that names the key. A partition transition ends only
+    /// The unit stored a lifecycle without a moved key before it confirmed that it forgot the key,
+    /// but it can start from an older one: the copy of a replica that was promoted before it had
+    /// fetched the newest, or the one a host kept that lost power. A partition transition ends only
     /// once no unit holds a key its partition count places in another one. Outside a transition
     /// such a key therefore goes on in that unit, or has ended there. An inherited parametrizer's
     /// keys are placed by their external producer, so its partition count tells nothing about them.
@@ -259,6 +260,21 @@ impl BranchTemplate {
         };
         let partitioning = relay.services.partitioning;
         !partitioning.is_inherited() && partitioning.places_outside(self.owner.unit, key)
+    }
+
+    /// Whether other units of the processor may have had this one forget keys, during the partition
+    /// transition its parametrizer is in or during an earlier one.
+    ///
+    /// A single unit has given none away: it is the only one, or it takes keys over from the units
+    /// of a previous count, unless a transition is under way.
+    pub(super) fn may_have_given_keys_away(&self) -> bool {
+        if self.partition_transition.is_some() {
+            return true;
+        }
+        match self.owner.unit.kind() {
+            UnitKind::Partition(_) => true,
+            UnitKind::Single | UnitKind::Instance(_) => false,
+        }
     }
 }
 
