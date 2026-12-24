@@ -17,7 +17,7 @@ use std::time::Duration;
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{ChargedBytes, ExecutionConfig, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, ExecutionConfig, Executor, MemoryClass, Reservation};
 use nervix_primitives::sync::Arc;
 
 use super::{
@@ -66,6 +66,14 @@ impl OrderedOutput for Taken {
     }
 }
 
+/// State-read memory for `bytes` of late parts.
+pub(super) async fn room_for_late_parts(executor: &Executor, bytes: u64) -> Reservation {
+    executor
+        .reserve(MemoryClass::StateRead, bytes)
+        .await
+        .assured("a test's class holds a few late parts")
+}
+
 /// The bytes of `layout` in the order a save without a file writes them: once for its late parts,
 /// once for its length and digest, and once for its bytes. The layout states exactly what it writes
 /// late, and its measurement names exactly its bytes.
@@ -75,7 +83,9 @@ pub(crate) async fn written_in_order<L: LaidOutCheckpoint>(
 ) -> Vec<u8> {
     let held = || executor.memory(MemoryClass::StateRead).reserved_bytes;
     let held_before = held();
-    let late = run(layout, StagedSnapshotWriter::late_parts(executor), executor).await;
+    let room = room_for_late_parts(executor, layout.late_bytes()).await;
+    let late = StagedSnapshotWriter::late_parts(executor, room);
+    let late = run(layout, late, executor).await;
     let late_bytes = held()
         .checked_sub(held_before)
         .assured("nothing else gives memory back meanwhile");

@@ -126,9 +126,14 @@ impl<L: LaidOutCheckpoint> LaidOutSave<'_, L> {
     /// Writes the checkpoint, charging what its runs hold beside its encoded parts to `share`.
     async fn write(&self, share: &Executor) -> error_stack::Result<(), RuntimePersistenceError> {
         let mut late = LateParts::default();
-        if self.layout.late_bytes() > 0 {
+        let late_bytes = self.layout.late_bytes();
+        if late_bytes > 0 {
+            let room = share
+                .reserve(MemoryClass::StateRead, late_bytes)
+                .await
+                .change_context(RuntimePersistenceError::StorageAdmission)?;
             late = self
-                .run(StagedSnapshotWriter::late_parts(share), share)
+                .run(StagedSnapshotWriter::late_parts(share, room), share)
                 .await?;
         }
         let late = Arc::new(late);

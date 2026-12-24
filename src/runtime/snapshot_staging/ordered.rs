@@ -4,8 +4,8 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** The parts an assembly writes only after what follows them, as one run of it left
 //!   them, their place in the next run, and the length and digest of an output kept nowhere.
-//! - **Depends on.** The staged writer's destination contract, and the executor that charges the
-//!   parts kept between two runs.
+//! - **Depends on.** The staged writer's destination contract, and the memory its caller set aside
+//!   for the parts kept between two runs.
 //! - **Must not know.** What the assembly holds, or where its bytes go.
 
 #![cfg_attr(
@@ -91,12 +91,14 @@ pub(crate) trait OrderedOutput: Send + 'static {
 #[derive(Debug, Default)]
 pub(crate) struct LateParts(BTreeMap<u64, ChargedBytes>);
 
-/// Keeps nothing of an output but its late parts, charged to the state-read class through the
-/// executor of the operation that writes the output again.
+/// Keeps nothing of an output but its late parts, in the memory its caller set aside for them.
 pub(crate) struct LatePartsOutput {
     late: LateParts,
+    /// What the caller set aside for the late parts and none of them took yet.
+    room: Reservation,
     /// Where the bytes written so far end.
     end: u64,
+    /// Admits the encoders that write into the output.
     executor: Executor,
 }
 
@@ -134,10 +136,15 @@ struct MeasuredPart<T> {
 }
 
 impl StagedSnapshotWriter<LatePartsOutput> {
-    /// A writer that keeps only the parts an assembly writes late, charged through `executor`.
-    pub(crate) fn late_parts(executor: &Executor) -> Self {
+    /// A writer that keeps only the parts an assembly writes late, each in its share of `room`.
+    ///
+    /// The parts live until the assembly was written again, so `room` belongs to a memory class
+    /// that its owner may hold through everything the later runs wait for. A part beyond it ends the
+    /// run.
+    pub(crate) fn late_parts(executor: &Executor, room: Reservation) -> Self {
         Self::writing_to(LatePartsOutput {
             late: LateParts::default(),
+            room,
             end: 0,
             executor: executor.clone(),
         })
@@ -171,11 +178,11 @@ impl StagedDestination for LatePartsOutput {
     ) -> Result<(), Report<SnapshotStagingError>> {
         let bytes = bytes.as_ref();
         if position < self.end {
-            let kept = self
-                .executor
-                .charge_owned(MemoryClass::StateRead, bytes.to_vec())
-                .await
+            let charge = self
+                .room
+                .split_off(bytes.len().arch_into())
                 .change_context(SnapshotStagingError::Admission)?;
+            let kept = ChargedBytes::from_owned(bytes.to_vec(), charge);
             self.late.0.insert(position, kept);
             return Ok(());
         }
@@ -404,7 +411,9 @@ mod tests {
     use meticulous::ResultExt as _;
 
     use super::*;
-    use crate::runtime::snapshot_staging::test_area::{Taken, TestArea, charged};
+    use crate::runtime::snapshot_staging::test_area::{
+        Taken, TestArea, charged, room_for_late_parts,
+    };
 
     /// Two slots ahead of a body filled in either order, one slot between two parts and one behind
     /// the last part, which is therefore written in order.
@@ -456,14 +465,14 @@ mod tests {
         let late = assemble(
             executor,
             b"header",
-            StagedSnapshotWriter::late_parts(executor),
+            StagedSnapshotWriter::late_parts(executor, room_for_late_parts(executor, 100).await),
         )
         .await
         .assured("the late parts are kept");
         assert_eq!(
             executor.memory(MemoryClass::StateRead).reserved_bytes,
             6 + 3 + 4,
-            "only what is written late is kept"
+            "only what is written late is kept, and the rest of its room went back"
         );
         assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
         let late = Arc::new(late);
@@ -505,7 +514,7 @@ mod tests {
         let late = assemble(
             executor,
             b"header",
-            StagedSnapshotWriter::late_parts(executor),
+            StagedSnapshotWriter::late_parts(executor, room_for_late_parts(executor, 13).await),
         )
         .await
         .assured("the late parts are kept");
@@ -529,6 +538,27 @@ mod tests {
                 SnapshotStagingError::Unrepeatable
             ));
         }
+    }
+
+    /// A late part beyond the memory its caller set aside ends the run at once: it waits for no more
+    /// of the class, which its owner may hold something of.
+    #[nervix_primitives::test]
+    async fn a_late_part_beyond_its_room_ends_the_run() {
+        let area = TestArea::with_mebibytes(1);
+        let executor = &area.executor;
+        let room = room_for_late_parts(executor, 12).await;
+        let failure = assemble(
+            executor,
+            b"header",
+            StagedSnapshotWriter::late_parts(executor, room),
+        )
+        .await
+        .expect_err("thirteen bytes do not fit into twelve");
+        assert!(matches!(
+            failure.current_context(),
+            SnapshotStagingError::Admission
+        ));
+        assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
     }
 
     /// An assembly that writes in order by itself is taken as it comes, without an earlier run.

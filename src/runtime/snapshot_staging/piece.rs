@@ -194,7 +194,7 @@ mod tests {
     use super::*;
     use crate::runtime::snapshot_staging::{
         LateParts, MeasuredOutput, Measuring, StagedSnapshotWriter, StagingNeed,
-        test_area::{TestArea, charged},
+        test_area::{TestArea, charged, room_for_late_parts},
     };
 
     /// A slot ahead of everything, a chunk, an encoded part longer than one unit, a slot in the
@@ -303,13 +303,11 @@ mod tests {
             let file = whole.into_file();
             let expected = read(&file);
 
-            let late = assemble(
-                executor,
-                encoded_bytes,
-                StagedSnapshotWriter::late_parts(executor),
-            )
-            .await
-            .assured("the late parts are kept");
+            let room = room_for_late_parts(executor, 100).await;
+            let late = StagedSnapshotWriter::late_parts(executor, room);
+            let late = assemble(executor, encoded_bytes, late)
+                .await
+                .assured("the late parts are kept");
             let measured = StagedSnapshotWriter::in_order(Measuring::new(executor), Arc::new(late));
             let measured = assemble(executor, encoded_bytes, measured)
                 .await

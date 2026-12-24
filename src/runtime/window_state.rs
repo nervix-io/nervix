@@ -1283,7 +1283,8 @@ impl ReplicatedWindowProcessorState {
             .await;
         }
         let entry = self.snapshot_of(published, executor).await?;
-        store.persist_captured_snapshot(&self.placement, &entry)
+        store.persist_captured_snapshot(&self.placement, &entry)?;
+        Ok(())
     }
 
     async fn snapshot_of(
@@ -2355,9 +2356,9 @@ pub(super) mod tests {
         async fn save(&self) -> Option<u64> {
             use meticulous::ResultExt as _;
 
-            let save =
-                self.state
-                    .persist_published(&self.store, &self.executor, &self.staging);
+            let save = self
+                .state
+                .persist_published(&self.store, &self.executor, &self.staging);
             nervix_primitives::time::timeout(std::time::Duration::from_secs(20), save)
                 .await
                 .assured("a save waits for nothing another file holds")
@@ -2397,11 +2398,7 @@ pub(super) mod tests {
             assert_eq!(restored.entries.len(), rows);
             assert_eq!(restored.next_sequence, window.next_sequence);
             assert_eq!(self.state.generations.last_persisted_lsm(), revision);
-            assert_eq!(
-                self.save().await,
-                None,
-                "a saved window needs nothing more"
-            );
+            assert_eq!(self.save().await, None, "a saved window needs nothing more");
         }
     }
 

@@ -454,7 +454,7 @@ impl Reservation {
 
     /// Divide `bytes` off this charge, which keeps the rest. A charge that holds fewer bytes
     /// keeps them all and fails.
-    fn split_off(&mut self, bytes: u64) -> Result<Self, Report<AdmissionError>> {
+    pub fn split_off(&mut self, bytes: u64) -> Result<Self, Report<AdmissionError>> {
         let exceeds = || {
             Report::new(AdmissionError::ExceedsBudget {
                 class: self.class.as_str(),
