@@ -1,4 +1,4 @@
-//! Ordered relay re-slicing after a definitive pre-admission receive-bound refusal.
+//! Ordered relay re-slicing after a definitive pre-admission refusal of a batch's size.
 //!
 //! Layer: data plane.
 //! - **Owns.** The one encoded body a batch's destinations share, contiguous row ranges, unchanged
@@ -19,9 +19,10 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
     AdmissionError, ChargeReturn, ChargedBytes, Executor, MemoryClass, Reservation,
 };
-use nervix_interconnect::{RelayPayload, RelaySliceCursor};
+use nervix_interconnect::{RelayDelivery, RelayPayload};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::time::Instant;
+use nervix_relay_slicing::{RelayPartFit, RelaySliceCursor};
 
 use super::{
     relay_boundary::UnusedRelayPosition,
@@ -52,7 +53,7 @@ struct HeldRelayBody {
     room: ChargeReturn,
 }
 
-/// The encoded body of a whole batch, beside what its rows decode into.
+/// The encoded body of a whole batch or of one part of it, beside what its rows decode into.
 #[derive(Clone)]
 pub(super) struct EncodedRelayBody {
     pub(super) batch_ipc: ChargedBytes,
@@ -133,10 +134,12 @@ impl<'a> OutboundRelayBody<'a> {
 }
 
 impl RemoteDispatcher {
-    /// The ordinary path sends the original shared body once. A refusal creates no receiver
-    /// attempt, so its sequence can carry a smaller prefix; accepted prefixes keep their ACKs. The
-    /// delivery writes each part into the room the whole body held, and each part's question into
-    /// the room of the whole one, so no part waits for memory while the delivery holds its records.
+    /// The ordinary path sends the original shared body once. A batch goes in parts when its
+    /// receiver asks for less at once, or when describing all of its rows takes more than this node
+    /// or the receiver allows in one message. Such a refusal creates no receiver attempt, so its
+    /// sequence can carry a smaller prefix; accepted prefixes keep their ACKs. The delivery writes
+    /// each part into the room the whole body held, and each part's question into the room of the
+    /// whole one, so no part waits for memory while the delivery holds its records.
     pub(super) async fn dispatch_sliced_relay_payload(
         &self,
         course: DeliveryCourse<'_>,
@@ -182,17 +185,15 @@ impl RemoteDispatcher {
                 Ok(())
             }
             Err(error) => {
-                let RemoteDispatchError::ReceiveBounds { bounds, .. } = error.current_context()
-                else {
-                    return Err(error);
-                };
                 let mut cursor = RelaySliceCursor::new(batch.batch().num_rows());
-                cursor.refuse(*bounds);
                 let mut delivery = payload.delivery;
-                unused_position.retain(delivery);
+                if error.current_context().asks_for_parts() {
+                    unused_position.retain(delivery);
+                }
                 if cursor.total_rows() == 0 {
                     return Err(error);
                 }
+                take_size_refusal(&mut cursor, error)?;
                 let RelayPayload {
                     ack_timing,
                     route,
@@ -221,83 +222,30 @@ impl RemoteDispatcher {
                             timeout: ack_timing.remote_relay_total_timeout,
                         }));
                     }
-                    let selected = batch
-                        .slice(cursor.admitted_rows(), cursor.part_rows())
-                        .change_context(RemoteDispatchError::Send {
-                            target: node.clone(),
-                        })?;
-                    let decoded = batch_payload_bytes(selected.batch());
-                    let bounds = cursor
-                        .receive_bounds()
-                        .assured("a sizing refusal supplied receive bounds");
-                    if decoded > bounds.relay_decoded_bytes.get() {
-                        if cursor.shrink() {
-                            continue;
-                        }
-                        #[cfg(feature = "testing")]
-                        self.fault_injection.observe_capability_relay_refusal(
-                            &domain,
-                            node,
-                            delivery,
-                            batch.batch().num_rows(),
-                        );
-                        return Err(Report::new(RemoteDispatchError::RowAboveReceiveBounds {
-                            target: node.clone(),
-                        }));
-                    }
-                    // A part writes into the room of the whole body, which it always fits, once the
-                    // body written there last is let go of, so it never waits for memory others can
-                    // take while the delivery holds its records.
-                    let room = course
-                        .room_back(part_room.returned(), delivery.sequence)
-                        .await?;
-                    let encoding =
-                        selected.encode_arrow_ipc_within(self.executor(), room, RelayRoom::Whole);
-                    let written = channel
-                        .while_producer_lives(encoding)
-                        .await
-                        .ok_or_else(|| producer_evicted(node, delivery.sequence))?
-                        .change_context(RemoteDispatchError::Send {
-                            target: node.clone(),
-                        })?;
-                    let encoded = match written {
-                        RelayBodyWrite::Written { body, room } => {
-                            part_room = room;
-                            body.held_as(&self.held_deliveries)
-                        }
-                        RelayBodyWrite::Short { needed } => {
-                            // A part encodes into no more than the whole body, so this is a part
-                            // the writer laid out larger than its batch, which the class had no
-                            // room for at once.
-                            let exhausted = AdmissionError::BudgetExhausted {
-                                class: MemoryClass::Relay.as_str(),
-                                requested: needed,
-                            };
-                            return Err(Report::new(exhausted).change_context(
-                                RemoteDispatchError::Send {
-                                    target: node.clone(),
-                                },
-                            ));
+                    let encoding = self
+                        .encode_relay_part(course, batch, &mut cursor, part_room, delivery)
+                        .await;
+                    let EncodedPart { body, room } = match encoding {
+                        Ok(part) => part,
+                        Err(error) => {
+                            #[cfg(feature = "testing")]
+                            if let RemoteDispatchError::RowAboveReceiveBounds { .. } =
+                                error.current_context()
+                            {
+                                self.fault_injection.observe_capability_relay_refusal(
+                                    &domain,
+                                    node,
+                                    delivery,
+                                    batch.batch().num_rows(),
+                                );
+                            }
+                            return Err(error);
                         }
                     };
-                    if u64::try_from(encoded.len()).assured("body length fits u64")
-                        > bounds.relay_batch_bytes.get()
-                    {
-                        drop(encoded);
-                        if cursor.shrink() {
-                            continue;
-                        }
-                        #[cfg(feature = "testing")]
-                        self.fault_injection.observe_capability_relay_refusal(
-                            &domain,
-                            node,
-                            delivery,
-                            batch.batch().num_rows(),
-                        );
-                        return Err(Report::new(RemoteDispatchError::RowAboveReceiveBounds {
-                            target: node.clone(),
-                        }));
-                    }
+                    part_room = room;
+                    let Some(encoded) = body else {
+                        continue;
+                    };
                     let end = cursor
                         .admitted_rows()
                         .checked_add(cursor.part_rows())
@@ -305,7 +253,7 @@ impl RemoteDispatcher {
                     let mut part = RelayPayload {
                         ack_timing,
                         delivery,
-                        decoded_bytes: decoded,
+                        decoded_bytes: encoded.decoded_bytes,
                         route: route
                             .at_offset(cursor.admitted_rows().arch_into())
                             .verified("the original relay position covers the whole batch"),
@@ -313,7 +261,7 @@ impl RemoteDispatcher {
                         relay: relay.clone(),
                         unit,
                         key: key.clone(),
-                        batch_ipc: encoded,
+                        batch_ipc: encoded.batch_ipc,
                         metadata: metadata[cursor.admitted_rows()..end].to_vec(),
                         acks: acks[cursor.admitted_rows()..end].to_vec(),
                         admission: None,
@@ -349,15 +297,11 @@ impl RemoteDispatcher {
                             }
                         }
                         Err(error) => {
-                            if let RemoteDispatchError::ReceiveBounds { bounds, .. } =
-                                error.current_context()
-                            {
+                            if error.current_context().asks_for_parts() {
                                 delivery = part_delivery;
                                 unused_position.retain(delivery);
-                                cursor.refuse(*bounds);
-                            } else {
-                                return Err(error);
                             }
+                            take_size_refusal(&mut cursor, error)?;
                         }
                     }
                 }
@@ -365,6 +309,126 @@ impl RemoteDispatcher {
             }
         }
     }
+
+    /// The part `cursor` selects, encoded into the room of the whole body, which comes back with
+    /// it. The part has no body when it was above the bounds its receiver named and `cursor` now
+    /// selects a shorter one.
+    async fn encode_relay_part(
+        &self,
+        course: DeliveryCourse<'_>,
+        batch: &RuntimeRecordBatch,
+        cursor: &mut RelaySliceCursor,
+        part_room: ChargeReturn,
+        delivery: RelayDelivery,
+    ) -> Result<EncodedPart, Report<RemoteDispatchError>> {
+        let node = course.node;
+        let selected = batch
+            .slice(cursor.admitted_rows(), cursor.part_rows())
+            .change_context(RemoteDispatchError::Send {
+                target: node.clone(),
+            })?;
+        let decoded_bytes = batch_payload_bytes(selected.batch());
+        match cursor.fit_decoded(decoded_bytes) {
+            RelayPartFit::Fits => {}
+            RelayPartFit::Cut => {
+                return Ok(EncodedPart {
+                    body: None,
+                    room: part_room,
+                });
+            }
+            RelayPartFit::RowTooLarge => return Err(row_above_receive_bounds(node)),
+        }
+        // A part writes into the room of the whole body, which it always fits, once the body
+        // written there last is let go of, so it never waits for memory others can take while the
+        // delivery holds its records.
+        let room = course
+            .room_back(part_room.returned(), delivery.sequence)
+            .await?;
+        let encoding = selected.encode_arrow_ipc_within(self.executor(), room, RelayRoom::Whole);
+        let written = course
+            .channel
+            .while_producer_lives(encoding)
+            .await
+            .ok_or_else(|| producer_evicted(node, delivery.sequence))?
+            .change_context(RemoteDispatchError::Send {
+                target: node.clone(),
+            })?;
+        let (batch_ipc, room) = match written {
+            RelayBodyWrite::Written { body, room } => (body.held_as(&self.held_deliveries), room),
+            RelayBodyWrite::Short { needed } => {
+                // A part encodes into no more than the whole body, so this is a part the writer
+                // laid out larger than its batch, which the class had no room for at once.
+                let exhausted = AdmissionError::BudgetExhausted {
+                    class: MemoryClass::Relay.as_str(),
+                    requested: needed,
+                };
+                return Err(
+                    Report::new(exhausted).change_context(RemoteDispatchError::Send {
+                        target: node.clone(),
+                    }),
+                );
+            }
+        };
+        let body_bytes = u64::try_from(batch_ipc.len()).assured("body length fits u64");
+        match cursor.fit_body(body_bytes) {
+            RelayPartFit::Fits => Ok(EncodedPart {
+                body: Some(EncodedRelayBody {
+                    batch_ipc,
+                    decoded_bytes,
+                }),
+                room,
+            }),
+            RelayPartFit::Cut => {
+                drop(batch_ipc);
+                Ok(EncodedPart { body: None, room })
+            }
+            RelayPartFit::RowTooLarge => Err(row_above_receive_bounds(node)),
+        }
+    }
+}
+
+/// One part of a batch, encoded into the room of the whole body, and that room, which comes back
+/// once nothing holds the part.
+struct EncodedPart {
+    /// The part's body, `None` when the part was above its receiver's bounds and a shorter part
+    /// follows.
+    body: Option<EncodedRelayBody>,
+    room: ChargeReturn,
+}
+
+/// Takes what `refusal` asks of the part `cursor` selects, or ends the delivery with it when a
+/// smaller part would not help.
+///
+/// The bounds a receiver names judge every later part before it is sent. A description that was too
+/// long names none, so the part is cut at once, and a single row that was refused has no smaller
+/// part.
+fn take_size_refusal(
+    cursor: &mut RelaySliceCursor,
+    refusal: Report<RemoteDispatchError>,
+) -> Result<(), Report<RemoteDispatchError>> {
+    let row_too_large = match refusal.current_context() {
+        RemoteDispatchError::ReceiveBounds { bounds, .. } => {
+            cursor.refuse(*bounds);
+            return Ok(());
+        }
+        RemoteDispatchError::DescriptionLimit { target, limited_by } => {
+            RemoteDispatchError::RowAboveDescriptionLimit {
+                target: target.clone(),
+                limited_by: limited_by.clone(),
+            }
+        }
+        _ => return Err(refusal),
+    };
+    if cursor.shrink() {
+        return Ok(());
+    }
+    Err(refusal.change_context(row_too_large))
+}
+
+fn row_above_receive_bounds(node: &ClusterNodeName) -> Report<RemoteDispatchError> {
+    Report::new(RemoteDispatchError::RowAboveReceiveBounds {
+        target: node.clone(),
+    })
 }
 
 fn producer_evicted(node: &ClusterNodeName, sequence: u64) -> Report<RemoteDispatchError> {
@@ -373,6 +437,10 @@ fn producer_evicted(node: &ClusterNodeName, sequence: u64) -> Report<RemoteDispa
         sequence,
     })
 }
+
+#[cfg(test)]
+#[path = "relay_slicing_description_tests.rs"]
+mod description_tests;
 
 #[cfg(test)]
 #[cfg_attr(

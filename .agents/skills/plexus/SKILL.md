@@ -258,6 +258,16 @@ schema's exact field names, beside the row's own `state.<column>` columns even w
 coincide, and `WHERE` reads them the same way. Read the CLI chapter for one-shot JSON output;
 programs consume `CommandOutcome.state` directly.
 
+To remove wrong rows from a running graph, use `DELETE DEDUPLICATOR <name> STATE keys [WHERE
+<condition>] [CANCEL AFTER <duration>];` or `DELETE RELAY <name> MATERIALIZED STATE record ...;`. Run
+the `SHOW` with the same condition first, because without `WHERE` every row of every branch goes. No
+other state table accepts a change. Send the statement outside a transaction. Read [Processors →
+Delete Remembered Keys](../../../docs/src/processors.md#delete-remembered-keys), [Relay → Delete
+Materialized Records](../../../docs/src/relay.md#delete-materialized-records) and [State Inspection →
+Changing State](../../../docs/src/state-inspection.md#changing-state) for partial results, lost
+owners, alterations during the statement and what consumers do without a record. Programs read
+`CommandOutcome.state_change`, which is present on a failed command too.
+
 For Model, domain, logical resource and user metadata, read [Entity Labels](../../../docs/src/entity-labels.md)
 for supported targets, limits, staged resource and Model reads, and administrative admission.
 One `SET LABELS` sets keys and removes them with `'key' DROP` entries in a single atomic edit;
@@ -472,8 +482,8 @@ statement must select that same domain. Transactions and commit progress are rep
 resumable, but their content is deliberately limited to that domain's model mutations, domain
 configuration/lifecycle, `CREATE RESOURCE`, and `RESET WASM PROCESSOR ... STATE`. Keep
 `CREATE DOMAIN`, `CREATE USER`, other read-only statements, subscriptions, `USE`,
-`ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, resource uploads, backups, restores, and node
-administration outside the transaction. Plan restore capacity for independently admitted archive
+`ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, resource uploads, backups, restores,
+and node administration outside the transaction. Plan restore capacity for independently admitted archive
 metadata and streamed checkpoint I/O, following the backup guidance in `references/configuring-nervix.md`.
 Size node memory for every execution pool, including active snapshots and optional retained materialized-source reads;
 the default startup requirement is 2,787 MiB, including both database caches but not their memtables, which need
@@ -700,12 +710,13 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   codec, client, guest and UDF, and the edges that refuse it: database, Iceberg and OTEL `VALUES`,
   header writes, envelope expressions and properties, and inferencer tensors. A clause duration such
   as `FLUSH EACH 100ms` is not a `DURATION` value and reads more spellings.
-- Declare an exact amount such as a price or a rate as a `DECIMAL<p, s>`, `p` digits in all from 1
-  to 76 and `s` of them after the point, never as an `F64`. Read `Schemas And Codecs` → `Decimals`:
-  each pair of digits is its own type, a decimal enters only from a client ingestor's Arrow column,
-  comparisons compare decimals of any digits by their numbers, and codecs, WASM guests, UDFs,
-  database, Iceberg and OTEL `VALUES`, header writes, envelopes, inferencer tensors, arithmetic,
-  conversions and aggregates refuse it when the statement is created.
+- Declare an exact amount such as a price or rate as `DECIMAL<p, s>`, with `p` total digits from 1
+  to 76 and `s` fractional digits. Each pair is its own type. A client ingestor can supply it in an
+  Arrow decimal column, and AVRO and CBOR wire codecs carry it in their native decimal forms.
+  For ClickHouse, MongoDB and Iceberg `VALUES`, check the destination's precision and scale for
+  each decimal field and each decimal list element.
+  [Decimal comparisons and supported boundaries](../../../docs/src/schemas-and-codecs.md#decimals) ·
+  [Decimal column rules](../../../docs/src/emitters.md#decimal-columns)
 - For every expression, read `Expression Functions`: `Where Expressions Run` for the functions each
   context allows, `Function Properties` and `Errors` for optional results, sensitivity, and where a
   failure goes, then the section of each operator and function the expression uses. Check that:
@@ -791,6 +802,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `Codecs` → `Duration Rules`.
   An AVRO array names its item type (`array<long>`, `array<array<double>>`); a JSON or CBOR
   `array` is bare. A list field's `ENCODE` rule governs its innermost elements: read `List Fields`.
+  An AVRO wire decimal names the same digits as its internal field, for example `decimal<10, 2>`
+  or `array<decimal<10, 2>>`. A CBOR wire `decimal` names a native decimal fraction in a scalar
+  field. Both bindings are direct. Read [Decimal Wire Fields](../../../docs/src/schemas-and-codecs.md#decimal-wire-fields).
   Read `Value Fidelity` before relying on non-finite floats.
 - For every JAQ-backed codec, use `WITH JAQ TRANSFORMATIONS` and declare `ON INGESTION`,
   `ON EMITTING`, or both in that order. At least one direction is required.

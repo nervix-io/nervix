@@ -22,8 +22,10 @@ and changed through `ALTER CLUSTER SET`. Every admitted node announces its
 
 Runtime admission starts when the node's record commits and a quorum confirms the read of the
 cluster state. A failed local runtime installation retries at
-`--control-plane-runtime-state-retry-interval`, 500ms by default. Schedule, domain and resource
-updates can wake a failed installation sooner.
+`--control-plane-runtime-state-retry-interval`, 500ms by default. Schedule, domain, placement and
+resource updates can wake a failed installation sooner. A node that did its part of a revision while
+another node could not arms no retry. It waits for the other node's progress, as
+[Waiting For Another Node's Part](./command-completion.md#waiting-for-another-nodes-part) describes.
 
 Canonical Kafka start admission derives its deadline from the interconnect checkpoint-transfer
 contract. Selecting and durably adopting a start cut waits for that transfer, so it shares the
@@ -560,10 +562,11 @@ state. See [Domain Clock](./domain-clock.md) for clock moves and progress delive
 A node can tune this interval independently of the Raft heartbeat without changing the cluster's
 consensus prerequisite. Neither paces a completion barrier: a barrier is told when the progress it
 waits for changes ([Application Progress](./interconnect.md#application-progress)), and its
-deadline is its only timer. A stopping node's cordon release keeps four heartbeats
-and its leader observation uses one tenth of a heartbeat. Those two ratios are hidden tunables
-that [Desired Placement 06](https://app.clickup.com/t/86bd72dnh) deletes along with the
-stopping node's drain request, its cordon and the cordon's release.
+deadline is its only timer. Neither paces a node that waits for another node to apply a revision:
+it is told of that progress the same way, and has no timer. A stopping node's cordon release keeps
+four heartbeats and its leader observation uses one tenth of a heartbeat. Those two ratios are
+hidden tunables that [Desired Placement 06](https://app.clickup.com/t/86bd72dnh) deletes along with
+the stopping node's drain request, its cordon and the cordon's release.
 `--shutdown-task-grace-period` controls cooperative listener and background-task stop grace, and
 the time the process has to exit once its terminal teardown has finished, two seconds by default.
 `--shutdown-timeout` bounds only the moves of a stopping node's work to other nodes, ten minutes by
@@ -1480,7 +1483,11 @@ and the refusal names both values. A derived management pool never falls below t
 `--execution-relay-encoded-bytes` and `--execution-relay-decoded-bytes` default to one sixth of the
 relay pool, capped at 32 MiB each; `--execution-relay-scratch-bytes` defaults to one twelfth,
 capped at 16 MiB. All are positive. Validation requires two complete operations to fit relay,
-active read and cache pools independently. `--execution-resident-replication-batches` defaults
+active read and cache pools independently. The encoded limit applies to a batch's body and, apart
+from it, to the request that describes the batch's rows to its receiver; a batch with more rows than
+one request describes travels in parts
+([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
+`--execution-resident-replication-batches` defaults
 to at most four, retaining command-budget room for an answer. `--execution-bulk-chunk-bytes`
 defaults to one 512th of bulk memory, capped at 64 KiB. The resolved chunk sizes the staged
 snapshot encoder's output buffer. Stored branch captures and native restore conversions include

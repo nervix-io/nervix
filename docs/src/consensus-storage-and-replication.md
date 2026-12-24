@@ -142,9 +142,9 @@ configured lease length. The sole voter in a one-node cluster can write as soon 
 Unrelated log and heartbeat metrics leave a waiting writer asleep.
 
 The wait returns once the leader has a usable lease in the term the writer was waiting for.
-A writer that was refused can require an acknowledgement newer than the one it used. Raft
-checks again when a write reaches it. The wait ends with loss of the term, Raft shutdown,
-or caller cancellation.
+A writer that was refused can require an acknowledgement newer than the one it used. A sole voter
+needs none, so its refused write may be proposed again at once. Raft checks again when a write
+reaches it. The wait ends with loss of the term, Raft shutdown, or caller cancellation.
 
 | Why a proposal was refused | What lets the operation continue |
 | --- | --- |
@@ -722,9 +722,9 @@ expression-only SQS FIFO groups. A deduplicator Model carries its named key sche
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_302f661913df0556_logs`,
-`raft_302f661913df0556_meta`, `raft_302f661913df0556_state` and
-`raft_302f661913df0556_snapshots`, named by the stored-shape marker `302f661913df0556` ([Keyspace
+owns exactly four current keyspaces: `raft_4e81fc7a83f74bb5_logs`,
+`raft_4e81fc7a83f74bb5_meta`, `raft_4e81fc7a83f74bb5_state` and
+`raft_4e81fc7a83f74bb5_snapshots`, named by the stored-shape marker `4e81fc7a83f74bb5` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery

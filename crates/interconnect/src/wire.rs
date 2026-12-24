@@ -60,8 +60,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0x43, 0x21, 0x8a, 0xef, 0xd8, 0xab, 0x3d, 0x4c, 0xa0, 0x26, 0x31, 0x02, 0xe1, 0x53, 0xb5, 0x45,
-    0x1e, 0x47, 0xd2, 0xe8, 0x80, 0xd1, 0x6d, 0x9e, 0xd3, 0x27, 0xc1, 0x12, 0x9e, 0xd6, 0x09, 0xfe,
+    0x60, 0xf7, 0x51, 0x02, 0x48, 0xac, 0xf7, 0x2b, 0x8c, 0xf9, 0x0b, 0x41, 0xa6, 0x64, 0x12, 0x9f,
+    0xc0, 0x78, 0x85, 0x0d, 0x3d, 0x82, 0x71, 0x5c, 0x5c, 0x7d, 0xb7, 0x98, 0x79, 0x80, 0x9b, 0x4e,
 ]);
 
 /// The first message of every connection: who dials, for which pool, and everything the dialing
@@ -270,7 +270,9 @@ where
     T: for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
     /// One attempt at serializing the value under `charge`. An output that outgrows the charge
-    /// while its class has no room for more hands the encoding back with the charge it needs.
+    /// while its class has no room for more hands the encoding back with the charge it needs. One
+    /// that outgrows `limit` fails with the [`nervix_execution::BufferLimitExceeded`] beneath its
+    /// encoding failure.
     fn encode(
         self,
         charge: Reservation,
@@ -289,17 +291,60 @@ where
         let Err(error) = written else {
             return Attempt::Finished(Ok(buffer));
         };
-        let Some(needed) = buffer.shortfall() else {
-            return Attempt::Finished(Err(TransportError::with_cause(
-                Report::new(error),
-                TransportError::Encode,
-            )));
-        };
-        drop(buffer);
-        Attempt::Short {
-            input: self,
-            needed,
+        if let Some(needed) = buffer.shortfall() {
+            drop(buffer);
+            return Attempt::Short {
+                input: self,
+                needed,
+            };
         }
+        // The serializer's own error does not carry why its writer refused a write.
+        let failure = match buffer.limit_exceeded() {
+            Some(exceeded) => {
+                TransportError::with_cause(Report::new(exceeded), TransportError::Encode)
+            }
+            None => TransportError::with_cause(Report::new(error), TransportError::Encode),
+        };
+        Attempt::Finished(Err(failure))
+    }
+
+    /// One attempt at serializing the value into `room`, which comes back with the bytes, or alone
+    /// when the value outgrows `limit` or needs more than the room and its class has at once.
+    fn encode_keeping_room(
+        self,
+        room: Reservation,
+        limit: u64,
+        cancellation: &Cancellation,
+    ) -> Result<RoomWrite, Report<TransportError>> {
+        if let Err(cancelled) = cancellation.check() {
+            return Err(TransportError::with_cause(
+                Report::new(cancelled),
+                TransportError::Encode,
+            ));
+        }
+        let mut buffer = BudgetedBuffer::with_limit(room, limit);
+        let written =
+            rkyv::api::high::to_bytes_in::<_, RkyvError>(&self.value, IoWriter::new(&mut buffer));
+        // The writer a successful write hands back borrows the buffer, so only its failure is kept.
+        let failed = written.err();
+        let shortfall = buffer.shortfall();
+        let over_limit = buffer.limit_exceeded().is_some();
+        let (bytes, room) = buffer.into_parts_keeping_charge();
+        let Some(error) = failed else {
+            let (bytes, room) = ChargedBytes::from_owned_returning(bytes, room);
+            return Ok(RoomWrite::Written { bytes, room });
+        };
+        drop(bytes);
+        if over_limit {
+            return Ok(RoomWrite::OverLimit { room, limit });
+        }
+        if let Some(needed) = shortfall {
+            return Ok(RoomWrite::Short { room, needed });
+        }
+        Err(TransportError::with_cause(
+            Report::new(error),
+            TransportError::Encode,
+        ))
     }
 }
 
@@ -490,25 +535,47 @@ where
     Ok(EncodedPayload { bytes, reservation })
 }
 
+/// What writing one message into room its caller holds gave.
+pub(crate) enum RoomWrite {
+    /// The message, charged to all of the room, which comes back to the caller through `room` once
+    /// nothing holds the message any more, rather than to its class.
+    Written {
+        bytes: ChargedBytes,
+        room: ChargeReturn,
+    },
+    /// The message outgrew `limit`, so nothing of it was kept, and the room comes back as it was.
+    OverLimit { room: Reservation, limit: u64 },
+    /// The message needed `needed` bytes, more than the room and what its class could add at once.
+    /// Nothing of it was kept, and the room comes back with whatever the writing added to it.
+    Short { room: Reservation, needed: u64 },
+}
+
 /// Serialize a typed value into `room`, memory its caller already holds for it, as
 /// [`encode_rkyv_payload_within`] does, and keep all of `room` beside the bytes, the part they did
-/// not use included. The room comes back to the caller through the returned [`ChargeReturn`] once
-/// nothing holds the bytes any more, rather than to its class, so the caller writes into the same
-/// room again: a caller that writes one message after another into one room finds all of it there
-/// for each of them, however long the one before was.
+/// not use included. The room comes back to the caller through the [`ChargeReturn`] of
+/// [`RoomWrite::Written`] once nothing holds the bytes any more, rather than to its class, so the
+/// caller writes into the same room again: a caller that writes one message after another into one
+/// room finds all of it there for each of them, however long the one before was. A value the room
+/// cannot hold hands the room back untouched, so the caller can write something smaller into it.
 pub(crate) async fn encode_rkyv_returning<T>(
     executor: &Executor,
     semaphore: CpuSemaphore,
     limit: u64,
     value: T,
     room: Reservation,
-) -> Result<(ChargedBytes, ChargeReturn), Report<TransportError>>
+) -> Result<RoomWrite, Report<TransportError>>
 where
     T: Send + 'static + for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
-    let buffer = encode_rkyv_buffer_within(executor, semaphore, limit, value, room).await?;
-    let (bytes, room) = buffer.into_parts_keeping_charge();
-    Ok(ChargedBytes::from_owned_returning(bytes, room))
+    let encoding = RkyvEncoding { value };
+    executor
+        .run(
+            CpuForm::BySize(semaphore),
+            room,
+            move |room, cancellation| encoding.encode_keeping_room(room, limit, cancellation),
+        )
+        .await
+        .map_err(|error| TransportError::with_cause(error, TransportError::Encode))?
 }
 
 /// The serializer a value's encoded length is counted through: the writer every message is

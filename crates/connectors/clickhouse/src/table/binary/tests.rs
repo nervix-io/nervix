@@ -1,14 +1,14 @@
 //! The binary insert's selected row identities, native values and exact request size.
 
 use arrow_array::{
-    ArrayRef, BinaryArray, BooleanArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array,
-    Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, TimestampNanosecondArray,
-    UInt8Array, UInt16Array, UInt32Array, UInt64Array,
+    ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array, FixedSizeListArray,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch,
+    StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     builder::{BinaryBuilder, ListBuilder},
 };
-use clickhouse_rowbinary::{RowBinaryValueReader, Value};
+use clickhouse_rowbinary::{DecimalSize, RowBinaryValueReader, Value};
 use nervix_connector::MappedEmitterCarrier;
-use nervix_models::{FieldPath, MessageErrorOperation, RejectedErrorClass, Timestamp};
+use nervix_models::{FieldPath, MessageErrorOperation, RejectedErrorClass, Timestamp, i256};
 use nervix_primitives::sync::StdArc;
 
 use super::*;
@@ -373,4 +373,162 @@ fn bolero_binary_request_size_includes_the_header_and_exact_selected_rows() {
             assert_eq!(rows, expected);
         }
     });
+}
+
+#[test]
+fn a_decimal_must_fit_the_declared_precision_even_when_its_integer_fits_the_storage_width() {
+    let decimals = Decimal256Array::from(vec![
+        Some(i256::from_i128(12_000)),
+        Some(i256::from_i128(12_001)),
+        Some(i256::from_i128(100_000)),
+        None,
+    ])
+    .with_precision_and_scale(40, 4)
+    .assured("the scale fits the wide test column");
+    let target = TypeDesc::Decimal {
+        precision: 3,
+        scale: 2,
+        size: DecimalSize::Bits32,
+    };
+    let value = values::mapped_value(&decimals, 0, &target)
+        .assured("1.2000 fits exactly in three digits and two fractional places");
+    assert_eq!(value, Value::Decimal32(120));
+    let precision = values::mapped_value(&decimals, 1, &target)
+        .expect_err("1.2001 loses a digit in two fractional places");
+    assert!(matches!(
+        precision.current_context(),
+        values::RefusedValue::Precision { .. }
+    ));
+    let range = values::mapped_value(&decimals, 2, &target)
+        .expect_err("10.00 needs four digits even though it fits 32 bits");
+    assert!(matches!(
+        range.current_context(),
+        values::RefusedValue::Range { .. }
+    ));
+    let wrapped = TypeDesc::LowCardinality(Box::new(TypeDesc::Nullable(Box::new(target))));
+    assert_eq!(
+        values::mapped_value(&decimals, 0, &wrapped).assured("the wrapped decimal fits"),
+        Value::Nullable(Some(Box::new(Value::Decimal32(120))))
+    );
+    assert_eq!(
+        values::mapped_value(&decimals, 3, &wrapped).assured("the destination holds nulls"),
+        Value::Nullable(None)
+    );
+}
+
+#[derive(Debug, bolero::TypeGenerator)]
+struct DecimalRows {
+    small: i32,
+    medium: i64,
+    large: i128,
+    wide: [u8; 32],
+}
+
+#[test]
+fn a_decimal_header_inferred_without_column_metadata_preserves_the_declared_digits() {
+    for precision in 1..=nervix_models::DecimalDigits::MAX_PRECISION {
+        let decimal = nervix_models::DecimalType::new(u64::from(precision), 1)
+            .assured("a scale of one fits each current precision");
+        let field = arrow_schema::Field::new("value", decimal.arrow_data_type(), false);
+        let actual = values::native_field_type(&field).assured("a valid decimal maps to RowBinary");
+        let expected = clickhouse_rowbinary::parse_type_desc(&format!("Decimal({precision}, 1)"))
+            .assured("the maintained parser recognizes every current decimal precision");
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn bolero_decimal_rows_keep_the_destination_width_and_exact_measurement() {
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(96)
+        .with_type::<DecimalRows>()
+        .for_each(|case| {
+            let small = case.small % 10_i32.pow(9);
+            let medium = case.medium % 10_i64.pow(18);
+            let large = case.large % 10_i128.pow(38);
+            let wide_limit = i256::from_i128(10)
+                .checked_pow(76)
+                .assured("a positive 77-digit power fits the signed 256-bit backing integer");
+            let wide = i256::from_le_bytes(case.wide)
+                .checked_rem(wide_limit)
+                .assured("the positive modulus permits every signed dividend");
+            let small_at_source_scale = i128::from(small)
+                .checked_mul(100)
+                .assured("a nine-digit integer times 100 fits i128");
+            let decimals: [(&str, ArrayRef); 4] = [
+                (
+                    "small",
+                    StdArc::new(
+                        Decimal128Array::from(vec![small_at_source_scale])
+                            .with_precision_and_scale(11, 4)
+                            .assured("the input needs at most eleven digits"),
+                    ),
+                ),
+                (
+                    "medium",
+                    StdArc::new(
+                        Decimal128Array::from(vec![i128::from(medium)])
+                            .with_precision_and_scale(18, 2)
+                            .assured("the input needs at most eighteen digits"),
+                    ),
+                ),
+                (
+                    "large",
+                    StdArc::new(
+                        Decimal128Array::from(vec![large])
+                            .with_precision_and_scale(38, 4)
+                            .assured("the input needs at most thirty-eight digits"),
+                    ),
+                ),
+                (
+                    "wide",
+                    StdArc::new(
+                        Decimal256Array::from(vec![wide])
+                            .with_precision_and_scale(76, 3)
+                            .assured("the input needs at most seventy-six digits"),
+                    ),
+                ),
+            ];
+            let batch = RecordBatch::try_from_iter(decimals).assured("each column has one row");
+            let names = ["small", "medium", "large", "wide"].map(str::to_owned);
+            let types = BTreeMap::from([
+                (names[0].clone(), TypeDesc::Decimal32 { scale: 2 }),
+                (names[1].clone(), TypeDesc::Decimal64 { scale: 2 }),
+                (names[2].clone(), TypeDesc::Decimal128 { scale: 4 }),
+                (names[3].clone(), TypeDesc::Decimal256 { scale: 3 }),
+            ]);
+            let encoded = EncodedRows::encode(&mapped(&names, &batch, &[0]), &types)
+                .assured("all four values fit their destination");
+            assert!(encoded.rejected.is_empty());
+            let body = taken_body(encoded.body(0..1));
+            assert_eq!(
+                encoded.measure(0..1),
+                u64::try_from(body.len()).assured("one bounded row fits u64")
+            );
+            let reader = RowBinaryValueReader::new(body.as_slice(), FORMAT)
+                .assured("the maintained reader accepts the names and types");
+            let header = reader.header().assured("the request carries its schema");
+            assert_eq!(header.names, names);
+            let header_types = header
+                .types
+                .as_ref()
+                .assured("the request names its column types");
+            let actual_types: Vec<_> = header_types.iter().map(TypeDesc::type_name).collect();
+            let expected_types = names.each_ref().map(|name| types[name].type_name());
+            assert_eq!(actual_types, expected_types);
+            let rows = reader
+                .rows()
+                .collect::<Result<Vec<_>, _>>()
+                .assured("all four destination values decode");
+            assert_eq!(
+                rows,
+                [vec![
+                    Value::Decimal32(small),
+                    Value::Decimal64(medium),
+                    Value::Decimal128(large),
+                    Value::Decimal256(wide.to_le_bytes()),
+                ]]
+            );
+        });
 }

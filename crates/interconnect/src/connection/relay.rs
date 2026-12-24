@@ -178,6 +178,20 @@ impl RelayQuestion {
     }
 }
 
+/// What writing the question a delivery asks into the room its charge took for it gave.
+#[derive(Debug)]
+pub enum RelayQuestionWrite {
+    /// The question, which holds the room until the delivery writes its next one.
+    Asked(RelayQuestion),
+    /// The question describes more of the batch's rows than this node writes in one message,
+    /// `limit` bytes. Nothing of it was kept, and the room comes back as it was, for the question
+    /// of a smaller part.
+    TooLong { room: Reservation, limit: u64 },
+    /// The question needed `needed` bytes, more than the room and what the relay class could add
+    /// at once. Nothing of it was kept, and the room comes back.
+    Short { room: Reservation, needed: u64 },
+}
+
 /// Whether a relay exchange's answer left this node.
 enum RelayAnswer {
     /// The answer was handed to the sender's stream.
@@ -374,23 +388,35 @@ impl TransportState {
         &self,
         payload: &RelayPayload,
         room: Reservation,
-    ) -> Result<RelayQuestion, Report<TransportError>> {
+    ) -> Result<RelayQuestionWrite, Report<TransportError>> {
         // The question keeps all of its room: a delivery asked for in parts writes each part's
         // question into the room of the whole one, and a part's question can be longer than the
         // one before it.
-        let (bytes, room) = wire::encode_rkyv_returning(
+        //
+        // It describes every row of the batch: when it was ingested, and where its acknowledgement
+        // goes. A batch of very many small rows therefore outgrows what this node encodes for one
+        // relay operation long before its body does. Such a batch is refused here, before anything
+        // of it is sent, and its sender delivers it in parts.
+        let limit = self.executor.limits().relay_encoded_bytes.as_u64();
+        let written = wire::encode_rkyv_returning(
             &self.executor,
             CpuSemaphore::DataPath,
-            self.executor.limits().relay_encoded_bytes.as_u64(),
+            limit,
             self.relay_grant_request(payload),
             room,
         )
         .await?;
-        Ok(RelayQuestion {
-            bytes,
-            room,
-            delivery: payload.delivery,
-            admission: payload.admission.clone(),
+        Ok(match written {
+            wire::RoomWrite::Written { bytes, room } => RelayQuestionWrite::Asked(RelayQuestion {
+                bytes,
+                room,
+                delivery: payload.delivery,
+                admission: payload.admission.clone(),
+            }),
+            wire::RoomWrite::OverLimit { room, limit } => {
+                RelayQuestionWrite::TooLong { room, limit }
+            }
+            wire::RoomWrite::Short { room, needed } => RelayQuestionWrite::Short { room, needed },
         })
     }
 
@@ -429,13 +455,32 @@ impl TransportState {
         &self,
         payload: &RelayPayload,
     ) -> Result<RelayQuestion, Report<TransportError>> {
+        let limit = self.executor.limits().relay_encoded_bytes.as_u64();
         let len = self.relay_question_len(payload).await?;
+        if len > limit {
+            return Err(Report::new(TransportError::RelayRowDescriptions { limit }));
+        }
         let room = self
             .executor
             .reserve(MemoryClass::Relay, len)
             .await
             .map_err(|error| TransportError::with_cause(error, TransportError::Encode))?;
-        self.relay_question(payload, room).await
+        match self.relay_question(payload, room).await? {
+            RelayQuestionWrite::Asked(question) => Ok(question),
+            RelayQuestionWrite::TooLong { limit, .. } => {
+                Err(Report::new(TransportError::RelayRowDescriptions { limit }))
+            }
+            RelayQuestionWrite::Short { needed, .. } => {
+                let exhausted = AdmissionError::BudgetExhausted {
+                    class: MemoryClass::Relay.as_str(),
+                    requested: needed,
+                };
+                Err(TransportError::with_cause(
+                    Report::new(exhausted),
+                    TransportError::Encode,
+                ))
+            }
+        }
     }
 
     #[tracing::instrument(
@@ -477,7 +522,7 @@ impl TransportState {
         {
             return Err(Report::new(TransportError::RelayBoundsRefused(bounds)));
         }
-        let metadata = question.bytes.clone();
+        let grant = question.bytes.clone();
         let management = self
             .lease(
                 node_id,
@@ -539,7 +584,7 @@ impl TransportState {
                 self,
                 RawRequest {
                     path: RELAY_GRANT_PATH,
-                    body: Some(metadata),
+                    body: Some(grant),
                     response_class: PoolClass::Management,
                     response_limit: self.executor.limits().management_event_bytes.as_u64(),
                     deadline: None,
@@ -1102,10 +1147,20 @@ impl TransportState {
                 "the grant's declared wait overflows the clock".to_string(),
             ))
         })?;
-        let declared = declared_length(
-            request.headers(),
-            self.executor.limits().relay_encoded_bytes.as_u64(),
-        )?;
+        let declared = declared_bytes(request.headers())?;
+        let limit = self.executor.limits().relay_encoded_bytes.as_u64();
+        if declared > limit {
+            // The answer goes out before the rest of the request comes in, and the request is
+            // dropped unread. The delivery leaves no attempt here, so the batch's first part takes
+            // its position.
+            debug!(
+                declared,
+                limit, "relay grant refused: its request is too long to read"
+            );
+            return self
+                .refuse_relay_grant(respond, RelayGrantRefusal::RowDescriptions)
+                .await;
+        }
         let reading = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",

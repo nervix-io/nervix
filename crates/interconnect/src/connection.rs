@@ -115,9 +115,9 @@ mod targets;
 
 use acknowledgements::{ACKNOWLEDGEMENTS_PATH, AcknowledgementLane};
 use body::{
-    ReceivedBody, declared_length, exchange_reset, read_body, read_body_into, read_body_to_decode,
-    read_error_response, send_body, send_decode_refusal, send_response, send_static_error,
-    until_reset,
+    ReceivedBody, declared_bytes, declared_length, exchange_reset, read_body, read_body_into,
+    read_body_to_decode, read_error_response, send_body, send_decode_refusal, send_response,
+    send_static_error, until_reset,
 };
 use dial::{DialedStream, OutboundDial};
 pub(crate) use duplex::FrameReader;
@@ -131,7 +131,7 @@ pub(crate) use links::ACKNOWLEDGEMENT_LINK_BREAK;
 pub use links::MemberLink;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 pub(crate) use links::MemberLinks;
-pub use relay::{RelayQuestion, RelaySendProgress};
+pub use relay::{RelayQuestion, RelayQuestionWrite, RelaySendProgress};
 use relay_owner::{
     PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
 };

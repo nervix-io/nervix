@@ -169,6 +169,7 @@ impl ConnectionFailureReason {
             TransportError::Http2StreamCapacity { .. }
             | TransportError::PoolExhausted
             | TransportError::RelayBoundsRefused(_)
+            | TransportError::RelayRowDescriptions { .. }
             | TransportError::BulkReceiveWindowRefused { .. } => Self::Capacity,
             TransportError::ShuttingDown | TransportError::Undeliverable { .. } => Self::Closed,
             TransportError::RefusedByPeer { .. } | TransportError::IncompatiblePeer { .. } => {
@@ -199,6 +200,7 @@ impl StreamResetReason {
             | TransportError::PayloadTooLarge { .. }
             | TransportError::BulkReceiveWindowRefused { .. }
             | TransportError::RelayBoundsRefused(_)
+            | TransportError::RelayRowDescriptions { .. }
             | TransportError::RelayGrant(_) => Self::Capacity,
             TransportError::RelayGrantRefused(refusal) => {
                 if refusal.is_capacity() {

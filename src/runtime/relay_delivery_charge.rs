@@ -26,7 +26,9 @@
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{AdmissionError, ChargedBytes, MemoryClass, Reservation};
-use nervix_interconnect::{RelayDelivery, RelayPayload, RelayQuestion, Transport, TransportError};
+use nervix_interconnect::{
+    RelayDelivery, RelayPayload, RelayQuestion, RelayQuestionWrite, Transport, TransportError,
+};
 use nervix_models::{ClusterNodeName, RemoteAckRegistration, RemoteAckTiming};
 use nervix_primitives::time::{Instant, timeout_at};
 
@@ -87,12 +89,36 @@ impl OutboundQuestion {
                 .room
                 .take()
                 .ok_or_else(|| Report::new(course.send_failed()))?;
-            let question = transport
+            let written = transport
                 .relay_question(payload, room)
                 .await
                 .change_context(course.send_failed())?;
-            let asked: &RelayQuestion = self.asked.insert(question);
-            return Ok(asked);
+            let failure = match written {
+                RelayQuestionWrite::Asked(question) => {
+                    let asked: &RelayQuestion = self.asked.insert(question);
+                    return Ok(asked);
+                }
+                // A question that describes more rows than this node writes in one message sends
+                // its batch in parts, whose questions the room keeps holding.
+                RelayQuestionWrite::TooLong { room, limit } => {
+                    self.room = Some(room);
+                    Report::new(TransportError::RelayRowDescriptions { limit }).change_context(
+                        RemoteDispatchError::DescriptionLimit {
+                            target: course.node.clone(),
+                            limited_by: transport.node_id().clone(),
+                        },
+                    )
+                }
+                RelayQuestionWrite::Short { room, needed } => {
+                    self.room = Some(room);
+                    let exhausted = AdmissionError::BudgetExhausted {
+                        class: MemoryClass::Relay.as_str(),
+                        requested: needed,
+                    };
+                    Report::new(exhausted).change_context(course.send_failed())
+                }
+            };
+            return Err(failure);
         }
         self.asked
             .as_ref()
@@ -402,11 +428,11 @@ impl RemoteDispatcher {
         }
     }
 
-    /// The bytes the question of `outbound`'s delivery takes: one about its `rows` rows, with
-    /// registrations of the rows `shares` covers and an admission, counted before any of them
-    /// exists. Registrations and positions are integers of a fixed width, so the ones this node
-    /// hands out later take exactly as many bytes as the ones counted here, and so does the body's
-    /// length.
+    /// The room the questions of `outbound`'s delivery take: the bytes of one about its `rows` rows,
+    /// with registrations of the rows `shares` covers and an admission, counted before any of them
+    /// exists, and no more than this node writes in one message. Registrations and positions are
+    /// integers of a fixed width, so the ones this node hands out later take exactly as many bytes
+    /// as the ones counted here, and so does the body's length.
     async fn question_len(
         &self,
         outbound: &OutboundRelayBody<'_>,
@@ -430,7 +456,12 @@ impl RemoteDispatcher {
         };
         let mut payload = payload_of(body, registrations, COUNTED_POSITION);
         payload.admission = Some(counted);
-        self.interconnect.relay_question_len(&payload).await
+        let len = self.interconnect.relay_question_len(&payload).await?;
+        // A question longer than this node writes in one message is never written whole: its batch
+        // goes in parts, each described by a question no longer than that, so no question of the
+        // delivery needs more room.
+        let limit = self.executor().limits().relay_encoded_bytes.as_u64();
+        Ok(len.min(limit))
     }
 
     /// Takes the charge `parts` make up, while the delivery holds none of the relay class, and

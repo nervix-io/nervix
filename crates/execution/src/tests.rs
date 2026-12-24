@@ -2277,6 +2277,11 @@ async fn an_operation_limit_stops_a_writer_before_its_class_does() {
     let mut buffer = crate::BudgetedBuffer::with_limit(reservation, 100 * 1024);
     let chunk = vec![3_u8; 64 * 1024];
     buffer.write_all(&chunk).expect("the first chunk fits");
+    assert_eq!(
+        buffer.limit_exceeded(),
+        None,
+        "a writer within its limit has nothing to report"
+    );
     let error = buffer
         .write_all(&chunk)
         .expect_err("the second chunk crosses the operation limit");
@@ -2288,6 +2293,19 @@ async fn an_operation_limit_stops_a_writer_before_its_class_does() {
     assert!(
         error.to_string().contains("102400"),
         "the failure names the operation limit: {error}"
+    );
+    assert_eq!(
+        buffer.limit_exceeded(),
+        Some(BufferLimitExceeded {
+            limit: 100 * 1024,
+            required: 128 * 1024,
+        }),
+        "a serializer that drops its writer's error leaves the cause on the buffer"
+    );
+    assert_eq!(
+        buffer.shortfall(),
+        None,
+        "no larger charge would let the write through"
     );
     assert!(
         executor.snapshot().relay_memory.reserved_bytes < 100 * 1024,
@@ -2336,6 +2354,11 @@ async fn a_typed_append_tells_a_full_class_from_an_operation_limit() {
         "an io::Write writer reports the class's own refusal: {error}"
     );
     assert_eq!(buffer.len(), 4096, "a refused write keeps nothing");
+    assert_eq!(
+        buffer.limit_exceeded(),
+        None,
+        "a full class is not the operation's limit"
+    );
 
     drop(occupied);
     buffer

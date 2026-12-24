@@ -270,6 +270,7 @@ mod ingestor_intake;
 mod ingestor_payload;
 mod ingestor_rate_limit;
 mod inherited_partitions;
+mod installation_waits;
 mod kafka_metadata;
 mod kafka_producers;
 mod licensing;
@@ -334,6 +335,7 @@ mod session_settings;
 mod session_tls;
 mod standalone_transaction;
 mod start_placement;
+mod state_changes;
 mod storage_keys;
 mod storage_keys_metadata;
 mod store_encodings;
@@ -877,6 +879,10 @@ struct ScenarioWorld {
     background_plexus: Option<AbortOnDropHandle<Result<String, String>>>,
     /// A DESCRIBE a client runs in the background, with the parts it streamed so far.
     background_describe: Option<describe_summary::BackgroundDescribe>,
+    /// A change of state rows a client runs in the background, which a step can interrupt.
+    background_state_change: Option<state_changes::BackgroundStateChange>,
+    /// Events tenants post beside the statements of the scenario, and then what arrived of them.
+    posted_events: Option<state_changes::PostedEvents>,
     /// Background Plexus executions a scenario names, so that several statements can wait at
     /// once, such as a STOP and a change that both wait for one node.
     named_background_plexus: BTreeMap<String, AbortOnDropHandle<Result<String, String>>>,
@@ -21690,11 +21696,17 @@ fn avro_declared_schema(ty: &nervix_models::AvroType) -> serde_json::Value {
         AvroType::Double => serde_json::json!("double"),
         AvroType::Bytes => serde_json::json!("bytes"),
         AvroType::String => serde_json::json!("string"),
+        AvroType::Decimal(digits) => serde_json::json!({
+            "type": "bytes",
+            "logicalType": "decimal",
+            "precision": digits.precision(),
+            "scale": digits.scale(),
+        }),
     }
 }
 
 /// A JSON fixture value written as the declared wire type: an integer as the `int` or `long` the
-/// declaration names, a float as its `float` or `double`, a `bytes` value from base64 text, and an
+/// declaration names, a float as its `float` or `double`, bytes and decimals from text, and an
 /// array element by element as its items.
 fn avro_declared_value(
     value: &serde_json::Value,
@@ -21761,6 +21773,14 @@ fn avro_declared_value(
                         panic!("an avro fixture bytes value must be base64: {value}")
                     }),
             )
+        }
+        AvroType::Decimal(digits) => {
+            let text = value
+                .as_str()
+                .expect("an Avro decimal fixture is exact decimal text");
+            let value = nervix_models::DecimalValue::read(text, digits.digits())
+                .expect("the fixture decimal fits the declared digits");
+            AvroValue::Decimal(apache_avro::Decimal::from(value.unscaled().to_be_bytes()))
         }
     }
 }
@@ -25960,6 +25980,7 @@ async fn maintenance_passes(world: &ScenarioWorld, node: &str) -> Vec<f64> {
         "membership",
         "archive_retention",
         "restore_staging",
+        "runtime_installation",
     ] {
         nervix_primitives::task::consume_budget().await;
         let count = world
@@ -38379,6 +38400,30 @@ async fn when_encoded_http_payload_is_posted(
         .expect("failed to post encoded http payload");
 }
 
+#[when(expr = "hex-encoded {string} bytes are posted to host {string} path {string}")]
+async fn when_wire_fixture_is_posted(
+    world: &mut ScenarioWorld,
+    wire_format: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let body = decode_hex_payload(docstring(step).trim());
+    world
+        .cluster()
+        .publish_http_bytes(
+            "node-1",
+            &host,
+            &path,
+            &body,
+            http_content_type_for_codec(&wire_format),
+        )
+        .await
+        .expect("failed to post the wire fixture");
+}
+
 #[when(
     expr = "http CBOR payload with byte string field {string} is posted to host {string} path \
             {string}"
@@ -38835,6 +38880,35 @@ async fn when_http_payload_is_posted_to_node(
         .publish_http(&node_id, &host, &path, &payload)
         .await
         .expect("failed to post http payload");
+}
+
+/// Posts each line of the step's text as one payload to `node_id`, the next one once the endpoint has
+/// answered the last.
+#[when(
+    expr = "http payloads are posted in order to node {string} with host {string} path {string}"
+)]
+async fn when_http_payloads_are_posted_in_order_to_node(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let payloads = expand_placeholders(world, docstring(step));
+    append_cucumber_log_line(&format!(
+        "http publish in order: node={node_id} host={host} path={path} payloads={payloads:?}"
+    ));
+    for payload in payloads.lines().map(str::trim) {
+        nervix_primitives::task::consume_budget().await;
+        world
+            .cluster()
+            .publish_http(&node_id, &host, &path, payload)
+            .await
+            .expect("failed to post http payload");
+    }
 }
 
 /// How long a post the endpoint answered as temporarily unavailable waits before it asks again.
@@ -43933,6 +44007,13 @@ impl IcebergTableFixture {
                 false,
             )));
         }
+        if column_type.starts_with("DECIMAL<") {
+            let fields = client_producers::expected_fields(&format!("value {column_type}"));
+            return nervix_models::SchemaField::arrow_schema(&fields)
+                .field(0)
+                .data_type()
+                .clone();
+        }
         match column_type {
             "STRING" => ArrowDataType::Utf8,
             "I32" => ArrowDataType::Int32,
@@ -44061,6 +44142,10 @@ fn iceberg_array_value(
         )),
         ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, _) => Ok(serde_json::Value::from(
             iceberg_array::<TimestampMicrosecondArray>(array, field_name)?.value(row_index),
+        )),
+        ArrowDataType::Decimal128(_, _) => Ok(serde_json::Value::from(
+            iceberg_array::<arrow_array::Decimal128Array>(array, field_name)?
+                .value_as_string(row_index),
         )),
         ArrowDataType::List(_) => iceberg_list_values(
             iceberg_array::<ListArray>(array, field_name)?.value(row_index),
