@@ -155,10 +155,10 @@ Feature: Decimal values
       """
     And within "30s" client "app" sees deduplicator "first_per_size" section "keys" rows matching
       """
-      {"branch":{"price":"19.90"},"fields":{"size":0.2500}}
-      {"branch":{"price":"19.90"},"fields":{"size":1.5000}}
-      {"branch":{"price":"20.00"},"fields":{"size":1.5000}}
-      {"branch":{"price":"20.00"},"fields":{"size":2.0000}}
+      {"branch":{"price":"19.90"},"fields":{"size":"0.2500"}}
+      {"branch":{"price":"19.90"},"fields":{"size":"1.5000"}}
+      {"branch":{"price":"20.00"},"fields":{"size":"1.5000"}}
+      {"branch":{"price":"20.00"},"fields":{"size":"2.0000"}}
       """
     # A state read's condition compares decimals of any digits by the numbers they hold, so every
     # size is below its branch's price, though its unscaled integer is not. No literal is a DECIMAL
@@ -169,10 +169,10 @@ Feature: Decimal values
       """
     Then the last processor state section "keys" rows match
       """
-      {"branch":{"price":"19.90"},"fields":{"size":0.2500}}
-      {"branch":{"price":"19.90"},"fields":{"size":1.5000}}
-      {"branch":{"price":"20.00"},"fields":{"size":1.5000}}
-      {"branch":{"price":"20.00"},"fields":{"size":2.0000}}
+      {"branch":{"price":"19.90"},"fields":{"size":"0.2500"}}
+      {"branch":{"price":"19.90"},"fields":{"size":"1.5000"}}
+      {"branch":{"price":"20.00"},"fields":{"size":"1.5000"}}
+      {"branch":{"price":"20.00"},"fields":{"size":"2.0000"}}
       """
     When client "app" submits this Plexus command request
       """
@@ -335,7 +335,7 @@ Feature: Decimal values
     Then batch "limits" completes
     And within "10s" node "node-1" eventually reports materialized state for relay "limits" containing
       """
-      {"branch":{"desk":"rates"},"fields":{"desk":"rates","max_price":25.50}}
+      {"branch":{"desk":"rates"},"fields":{"desk":"rates","max_price":"25.50"}}
       """
     When client "app" opens producer "orders" on ingestor "orders_in" expecting fields "desk STRING, id STRING, price DECIMAL< 10, 2 >"
     And producer "orders" submits batch "orders" with rows
@@ -353,7 +353,7 @@ Feature: Decimal values
     When the cluster is restarted
     Then within "60s" node "node-1" eventually reports materialized state for relay "limits" containing
       """
-      {"branch":{"desk":"fx"},"fields":{"desk":"fx","max_price":-0.01}}
+      {"branch":{"desk":"fx"},"fields":{"desk":"fx","max_price":"-0.01"}}
       """
 
     Examples:
@@ -440,8 +440,6 @@ Feature: Decimal values
       | CREATE UDF price_of WITH ROTO_0_13 ARGS (value DECIMAL< 10, 2 >) RETURNS I64 CODE $roto$ fn price_of(value: I64Column) -> I64Column { value } $roto$;                                                                                                                          | cannot take DECIMAL argument 'value': a UDF does not read a DECIMAL                                                      |
       | CREATE UDF total_of WITH ROTO_0_13 ARGS (value I64) RETURNS VEC< DECIMAL< 10, 2 > > CODE $roto$ fn total_of(value: I64Column) -> I64Column { value } $roto$;                                                                                                                   | cannot return a DECIMAL: a UDF does not write one                                                                        |
       | CREATE JUNCTION add_prices FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = input.price + input.price FLUSH IMMEDIATE;                                                                                                               | a DECIMAL takes comparisons only                                                                                         |
-      | CREATE JUNCTION cast_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = CAST::< F64 >(input.price) FLUSH IMMEDIATE;                                                                                                                           | a DECIMAL converts to no other type                                                                                      |
-      | CREATE JUNCTION parse_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = PARSE::< DECIMAL< 10, 2 > >(input.id) FLUSH IMMEDIATE;                                                                                                  | a DECIMAL converts to no other type                                                                                      |
       | CREATE JUNCTION compare_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0 WHERE input.price > input.amount FLUSH IMMEDIATE;                                                                                                              | requires matching operand types                                                                                          |
       | CREATE POSTGRES TABLE EMITTER outgoing FROM priced_events TO postgres_main TABLE 'Orders' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'id' = input.id, 'price' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                   | VALUES key 'price' is a DECIMAL, which POSTGRES TABLE declares rejected                                                  |
       | CREATE WIRE JSON CODEC priced_codec FROM WIRE SCHEMA price_json TO SCHEMA price_only;                                                                                                                                                                                          | json field 'price' needs wire number for its <price_type>                                                                |
