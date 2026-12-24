@@ -151,7 +151,6 @@ async fn an_operation_grows_a_file_of_its_claim_until_the_area_is_full() {
     assert!(claim.hold_more_now(blocks(1)).is_none(), "the area is full");
     assert_eq!(claim.promised(), 3);
     drop(next);
-    claim.shrink_to(2);
 
     drop(claim);
     assert!(

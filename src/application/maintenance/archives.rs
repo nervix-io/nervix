@@ -1,6 +1,6 @@
 //! Archive retention: releasing the backup and restore archives this node keeps, its shares of
-//! backup cuts, the staging room it promised backups and its restored-state uploads, once nothing
-//! can take them any more.
+//! backup cuts and the staging room it promised backups once nothing can take them any more, and
+//! ending the restored-state uploads whose coordinator's run ended.
 //!
 //! Layer: control plane.
 //! - **Owns.** The archive retention loop, the instants it sleeps until and the coordinator runs
@@ -104,16 +104,14 @@ async fn until_retention_ends(due: Option<Timestamp>) {
     .await;
 }
 
-/// Sleeps until the earliest capture, promise of room or restored upload expires, or forever without
-/// one.
+/// Sleeps until the earliest capture or promise of room expires, or forever without one.
 async fn until_stage_expires(expiry: Option<Instant>) {
     let Some(expiry) = expiry else {
         return std::future::pending().await;
     };
     nervix_primitives::declare_timer!(
         deadline,
-        "Releases a backup's capture, its promised room or a restored upload at the instant its \
-         retry validity ends",
+        "Releases a backup's capture or its promised room at the instant its retry validity ends",
         sleep_until(expiry)
     )
     .await;

@@ -76,6 +76,29 @@ pub(in crate::application) fn test_execution_reference() -> CommandExecutionRefe
         .assured("a UUIDv7 in its hyphenated form is a valid execution reference")
 }
 
+/// An execution reference whose retry validity of `validity` ends `left` from now, as a client
+/// generated it that much earlier.
+pub(in crate::application) fn expiring_execution_reference(
+    validity: Duration,
+    left: Duration,
+) -> CommandExecutionReference {
+    let issued_at = nervix_primitives::time::system_time()
+        .duration_since(std::time::UNIX_EPOCH)
+        .assured("a test runs after the Unix epoch")
+        .checked_add(left)
+        .assured("the wall clock is far from its end")
+        .checked_sub(validity)
+        .assured("a retry validity is shorter than the time since the Unix epoch");
+    let millis = u64::try_from(issued_at.as_millis())
+        .assured("milliseconds since the Unix epoch fit 64 bits");
+    CommandExecutionReference::parse(
+        uuid::Builder::from_unix_timestamp_millis(millis, &[9; 10])
+            .into_uuid()
+            .to_string(),
+    )
+    .assured("a UUIDv7 in its hyphenated form is a valid execution reference")
+}
+
 /// A session command request for `query` in `domain`, with its own execution reference.
 ///
 /// Tests that append to a transaction or fence a commit set the expectation fields themselves;

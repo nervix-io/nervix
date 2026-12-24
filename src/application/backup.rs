@@ -325,6 +325,21 @@ struct CapturePass {
     coordination: CoordinationIdentity,
     purpose: CapturePurpose,
     reached: BTreeSet<ClusterNodeName>,
+    /// The node that runs the pass.
+    service: SessionServiceImpl,
+}
+
+impl Drop for CapturePass {
+    /// This node gives back what it keeps for a pass it runs itself, however the pass ends. A stop
+    /// of the node cuts a backup off where it stands, and nothing else would give its room back
+    /// while the node finishes the work that may wait for it.
+    fn drop(&mut self) {
+        self.service
+            .release_staged_backup_sections(ReleaseCapturedSections {
+                coordination: self.coordination.clone(),
+                released: ReleasedCapture::Everything,
+            });
+    }
 }
 
 /// One node's share of a domain's cut, as the node answered for it.
@@ -758,23 +773,20 @@ impl SessionServiceImpl {
             coordination,
             purpose,
             reached: BTreeSet::new(),
+            service: self.clone(),
         })
     }
 
     /// Ends `pass`: every node it reached gives back what it still keeps for it.
     async fn end_capture_pass(&self, mut pass: CapturePass) {
-        let reached = std::mem::take(&mut pass.reached);
-        self.release_captures(&pass, reached, ReleasedCapture::Everything)
-            .await;
+        self.release_other_nodes(&mut pass).await;
     }
 
-    /// Gives back what `pass` keeps on every node but this one, which still assembles the archive.
+    /// Gives back what `pass` keeps on every node but this one, which may still assemble the archive
+    /// and gives its own back once the pass goes.
     async fn release_other_nodes(&self, pass: &mut CapturePass) {
-        let local = self.inner.consensus.local_node_id();
         let mut others = std::mem::take(&mut pass.reached);
-        if others.remove(local) {
-            pass.reached.insert(local.clone());
-        }
+        others.remove(self.inner.consensus.local_node_id());
         self.release_captures(pass, others, ReleasedCapture::Everything)
             .await;
     }

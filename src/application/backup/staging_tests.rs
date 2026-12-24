@@ -15,7 +15,7 @@
 use std::io::Write as _;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_consensus::CommandExecutionEffect;
+use nervix_consensus::{CommandExecutionEffect, Consensus};
 use nervix_models::{Statement, UserName};
 use nervix_primitives::time::timeout;
 use nervix_recovery::Discarded as _;
@@ -24,9 +24,9 @@ use super::*;
 use crate::{
     application::test_fixtures::{
         TestService, build_test_service_inner, build_test_service_with_executor,
-        test_execution_reference,
+        expiring_execution_reference, test_execution_reference,
     },
-    runtime::{Runtime, StagingClaim, StagingNeed},
+    runtime::Runtime,
 };
 
 /// How long a test waits for work that nothing it left held can keep from finishing.
@@ -34,8 +34,6 @@ const PROGRESS: Duration = Duration::from_secs(20);
 
 /// How long a test watches work that must stay held back.
 const HELD_BACK: Duration = Duration::from_millis(300);
-
-const MIB: u64 = 1024 * 1024;
 
 /// A captured section of `bytes`, in a staged file of its own.
 async fn captured(runtime: &Runtime, path: SectionPath, bytes: &[u8]) -> MeasuredSection {
@@ -262,13 +260,14 @@ async fn an_archive_larger_than_half_the_staging_area_is_assembled() {
 struct BackingNode {
     service: SessionServiceImpl,
     fixture: TestService,
+    consensus: Consensus,
     runtime: Runtime,
 }
 
 impl BackingNode {
     async fn new() -> Self {
         let runtime = Runtime::with_staging_area(3, None);
-        let (fixture, _consensus) = build_test_service_inner(true, None, runtime.clone()).await;
+        let (fixture, consensus) = build_test_service_inner(true, None, runtime.clone()).await;
         let service = fixture.service.clone();
         service
             .inner
@@ -279,17 +278,9 @@ impl BackingNode {
         Self {
             service,
             fixture,
+            consensus,
             runtime,
         }
-    }
-
-    /// Promises the whole staging area to another operation, for as long as the answer is held.
-    fn fill(&self) -> StagingClaim {
-        self.runtime
-            .snapshot_staging()
-            .claim_now(StagingNeed::of_file(3 * MIB))
-            .assured("the whole area is a possible size")
-            .assured("the area is empty")
     }
 
     fn user() -> UserName {
@@ -322,15 +313,6 @@ impl BackingNode {
         )
     }
 
-    /// Whether a further operation can be promised `mebibytes` of the staging area.
-    fn has_room_for(&self, mebibytes: u64) -> bool {
-        self.runtime
-            .snapshot_staging()
-            .claim_now(StagingNeed::of_file(mebibytes * MIB))
-            .assured("the test asks for no more than the area")
-            .is_some()
-    }
-
     fn discard(self) {
         let path = self.fixture.path.clone();
         drop(self);
@@ -340,7 +322,8 @@ impl BackingNode {
     /// A backup that finds the staging area full waits, holding nothing of it, and completes once
     /// room frees. Its archive then holds what the backup reported.
     async fn completes_once_room_frees(self, capture: BackupCapture) {
-        let held = self.fill();
+        let staging = self.runtime.snapshot_staging();
+        let held = staging.filled();
         let backup = Self::backup(capture);
         let reference = test_execution_reference();
         let execution = Self::admitted(reference.clone(), &backup);
@@ -385,7 +368,7 @@ impl BackingNode {
             ArchiveDigest::from_bytes(*SectionDigester::digest_of(&bytes).as_bytes())
         );
         assert!(
-            self.has_room_for(1) && !self.has_room_for(3),
+            staging.can_promise(1) && !staging.can_promise(3),
             "the backup keeps the room of its archive alone"
         );
         drop(lease);
@@ -414,23 +397,9 @@ async fn a_live_backup_waits_for_staging_room_and_then_completes() {
 #[nervix_primitives::test]
 async fn a_backup_stops_waiting_for_staging_room_when_its_retry_validity_ends() {
     let node = BackingNode::new().await;
-    let held = node.fill();
+    let held = node.runtime.snapshot_staging().filled();
     let validity = node.service.command_execution_policy().retry_validity();
-    let issued_at = nervix_primitives::time::system_time()
-        .duration_since(std::time::UNIX_EPOCH)
-        .assured("the test runs after the Unix epoch")
-        .checked_add(HELD_BACK)
-        .assured("the wall clock is far from its end")
-        .checked_sub(validity)
-        .assured("the retry validity is shorter than the time since the Unix epoch");
-    let millis = u64::try_from(issued_at.as_millis())
-        .assured("milliseconds since the Unix epoch fit 64 bits");
-    let reference = CommandExecutionReference::parse(
-        uuid::Builder::from_unix_timestamp_millis(millis, &[9; 10])
-            .into_uuid()
-            .to_string(),
-    )
-    .assured("a UUIDv7 is a valid execution reference");
+    let reference = expiring_execution_reference(validity, HELD_BACK);
     let backup = BackingNode::backup(BackupCapture::ConfigurationOnly);
     let execution = BackingNode::admitted(reference.clone(), &backup);
 
@@ -450,7 +419,51 @@ async fn a_backup_stops_waiting_for_staging_room_when_its_retry_validity_ends() 
     assert!(!node.service.inner.retained_backups.retains(&reference));
     drop(held);
     assert!(
-        node.has_room_for(3),
+        node.runtime.snapshot_staging().can_promise(3),
+        "a backup that ended has no claim to the room any more"
+    );
+    node.discard();
+}
+
+/// The node that leads the cluster next runs an applying backup, so one that waits on a node that
+/// stops leading ends there without an outcome, for a repetition to learn.
+#[nervix_primitives::test]
+async fn a_backup_stops_waiting_for_staging_room_when_its_node_stops_leading() {
+    let node = BackingNode::new().await;
+    let held = node.runtime.snapshot_staging().filled();
+    let backup = BackingNode::backup(BackupCapture::ConfigurationOnly);
+    let reference = test_execution_reference();
+    let execution = BackingNode::admitted(reference.clone(), &backup);
+
+    let result = {
+        let mut running = std::pin::pin!(node.service.execute_backup(&execution, backup));
+        assert!(
+            timeout(HELD_BACK, running.as_mut()).await.is_err(),
+            "a backup without staging room is held back"
+        );
+        node.consensus.shutdown().await;
+        timeout(PROGRESS, running)
+            .await
+            .expect("the wait ends with the tenure of the node that leads the backup")
+    };
+
+    assert_eq!(
+        result.disposition,
+        CommandDisposition::OutcomeUnknown(OutcomeUnknownCause::LeadershipLost),
+        "{}",
+        result.message
+    );
+    assert!(
+        result
+            .message
+            .contains("backup coordinator lost its leader tenure while it waited for staging room"),
+        "{}",
+        result.message
+    );
+    assert!(!node.service.inner.retained_backups.retains(&reference));
+    drop(held);
+    assert!(
+        node.runtime.snapshot_staging().can_promise(3),
         "a backup that ended has no claim to the room any more"
     );
     node.discard();

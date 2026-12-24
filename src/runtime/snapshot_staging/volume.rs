@@ -64,17 +64,6 @@ pub(crate) struct VolumeSize {
     pub(crate) largest_file_beside: Option<u64>,
 }
 
-impl VolumeSize {
-    /// The room these files take while the largest one lies beside the complete volume.
-    pub(crate) fn needed(self) -> StagingNeed {
-        let volume = StagingNeed::of_file(self.volume_bytes);
-        match self.largest_file_beside {
-            Some(bytes) => volume.and(StagingNeed::of_file(bytes)),
-            None => volume,
-        }
-    }
-}
-
 /// A volume that still grows.
 pub(crate) struct StagedVolumeWriter {
     staging: SnapshotStaging,
@@ -254,10 +243,7 @@ impl StagedVolumeWriter {
 
     /// Counts `bytes` for parts whose source the operation could not open, because the file it is
     /// read from had no room. Only a count takes them.
-    pub(crate) fn count_unread(
-        &mut self,
-        bytes: u64,
-    ) -> Result<(), Report<SnapshotStagingError>> {
+    pub(crate) fn count_unread(&mut self, bytes: u64) -> Result<(), Report<SnapshotStagingError>> {
         self.written = self.end_with(bytes)?;
         Ok(())
     }
@@ -328,10 +314,9 @@ impl StagedVolumeWriter {
     /// encoder whose length is known only at its end asks for no more than it writes.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(
-            reason = "the caller encodes through a bounded cancellable writer inside the admitted \
-                      storage job while retaining its memory reservation"
-        )
+        nervix::dispatch(reason = "the caller encodes through a bounded cancellable writer \
+                                   inside the admitted storage job while retaining its memory \
+                                   reservation")
     )]
     pub(crate) async fn encode<T: Send + 'static>(
         &mut self,
@@ -441,9 +426,7 @@ impl StagedVolumeWriter {
 
     /// Synchronizes the complete volume and gives back the room it did not need. Nothing is left of
     /// a volume without a part, or of a count.
-    pub(crate) async fn finish(
-        self,
-    ) -> Result<Option<StagedVolume>, Report<SnapshotStagingError>> {
+    pub(crate) async fn finish(self) -> Result<Option<StagedVolume>, Report<SnapshotStagingError>> {
         let staged = match self.output {
             VolumeOutput::Counted | VolumeOutput::Unopened => return Ok(None),
             VolumeOutput::File(file) => file.staged,
@@ -477,7 +460,6 @@ impl StagedVolumeWriter {
             .await
             .change_context(SnapshotStagingError::Execution)??;
         Ok(Some(StagedVolume {
-            length,
             files: self.staging.files,
             staged,
         }))
@@ -522,8 +504,9 @@ impl Write for GrowingFile<'_> {
 
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(reason = "the admitted file writer flushes its fixed-size buffer in its \
-                                   blocking call")
+        nervix::dispatch(
+            reason = "the admitted file writer flushes its fixed-size buffer in its blocking call"
+        )
     )]
     fn flush(&mut self) -> io::Result<()> {
         self.file.flush()
@@ -533,17 +516,11 @@ impl Write for GrowingFile<'_> {
 /// A complete volume. It keeps its file and the file's room until its last holder drops it.
 #[derive(Debug)]
 pub(crate) struct StagedVolume {
-    length: u64,
     files: NodeFiles,
     staged: StagedFile,
 }
 
 impl StagedVolume {
-    /// What the volume's parts take together.
-    pub(crate) fn length(&self) -> u64 {
-        self.length
-    }
-
     /// Reads as many bytes as `into` holds from `position` on, in the caller's storage job. The
     /// read moves no file position, so any number of readers share the volume's one open file.
     pub(super) fn read_at(
@@ -694,14 +671,18 @@ mod tests {
         encoded(&mut volume, &area.executor, 2, 2 * MIB)
             .await
             .assured("the area has room for the second part");
-        assert!(area.has_room_for(2), "both parts together take three blocks");
+        assert!(
+            area.has_room_for(2),
+            "both parts together take three blocks"
+        );
         assert!(!area.has_room_for(3));
         let volume = volume
             .finish()
             .await
             .assured("the volume completes")
             .assured("a volume with parts has a file");
-        assert_eq!(volume.length(), bytes_of(2 * MIB + 10));
+        let kept = std::fs::metadata(volume.path()).assured("a complete volume has a file");
+        assert_eq!(kept.len(), bytes_of(2 * MIB + 10));
         assert!(area.has_room_for(2));
         assert!(!area.has_room_for(3));
     }
@@ -826,19 +807,31 @@ mod tests {
         drop(beside);
         let size = counted.size();
         assert_eq!(size.volume_bytes, bytes_of(MIB + 70 * 1024 + 5));
-        assert_eq!(size.needed().mebibytes(), 4);
-        assert!(counted.finish().await.assured("a count completes").is_none());
+        assert_eq!(size.largest_file_beside, Some(bytes_of(MIB + 1)));
+        assert!(
+            counted
+                .finish()
+                .await
+                .assured("a count completes")
+                .is_none()
+        );
 
+        let needed =
+            StagingNeed::of_file(size.volume_bytes).and(StagingNeed::of_file(bytes_of(MIB + 1)));
+        assert_eq!(needed.mebibytes(), 4);
         let claim = area
             .staging
-            .claim_now(size.needed())
+            .claim_now(needed)
             .assured("the counted room is a possible size")
             .assured("the area is empty");
         let mut volume = area.staging.volume_in(Arc::new(claim));
         assert_eq!(write(&mut volume, &area.executor).await, expected);
         assert_eq!(volume.size().volume_bytes, size.volume_bytes);
         let beside = volume.file_beside(bytes_of(MIB + 1));
-        assert!(beside.is_ok(), "the counted room covers the file beside the volume");
+        assert!(
+            beside.is_ok(),
+            "the counted room covers the file beside the volume"
+        );
     }
 
     /// An operation makes room for what it is about to receive before it opens a stream. It waits
@@ -871,7 +864,10 @@ mod tests {
                 .assured("the wait ends once the borrower is gone")
                 .assured("the claim covers the room");
         }
-        assert!(!area.has_room_for(2), "the volume holds two of three blocks");
+        assert!(
+            !area.has_room_for(2),
+            "the volume holds two of three blocks"
+        );
         let bytes: ChargedBytes = charged(&area.executor, vec![4_u8; 2 * MIB]).await;
         let part = volume
             .append(bytes)

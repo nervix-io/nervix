@@ -1,9 +1,9 @@
-//! A staging area of a chosen size, and an output that keeps what it takes in order, as unit tests
-//! use them.
+//! A staging area of a chosen size, how a test fills one, and an output that keeps what it takes in
+//! order, as unit tests use them.
 //!
 //! Layer: test harness.
-//! - **Owns.** A throwaway directory, its area and an executor, and the bytes an ordered output
-//!   took.
+//! - **Owns.** A throwaway directory, its area and an executor, the promise that fills an area, and
+//!   the bytes an ordered output took.
 //! - **Depends on.** Snapshot staging and the executor.
 //! - **Must not know.** What a test writes.
 
@@ -23,6 +23,7 @@ use nervix_primitives::sync::Arc;
 use super::{
     LaidOutCheckpoint, MeasuredOutput, Measuring, OrderedOutput, SnapshotStaging,
     SnapshotStagingError, SnapshotStagingLimits, StagedDestination, StagedSnapshotWriter,
+    StagingClaim, StagingNeed,
 };
 
 /// How long a test watches a wait that must not end.
@@ -41,6 +42,23 @@ pub(super) const HELD_BACK: Duration = Duration::from_millis(100);
     )
 )]
 pub(super) const PROGRESS: Duration = Duration::from_secs(20);
+
+impl SnapshotStaging {
+    /// Promises the whole area to another operation, for as long as the answer is held. Nothing else
+    /// may hold any of it yet.
+    pub(crate) fn filled(&self) -> StagingClaim {
+        self.claim_now(StagingNeed::of_file(self.area_bytes()))
+            .assured("the whole area is a possible size")
+            .assured("nothing holds any of the area")
+    }
+
+    /// Whether a further operation can be promised `mebibytes` of the area now.
+    pub(crate) fn can_promise(&self, mebibytes: u64) -> bool {
+        self.claim_now(StagingNeed::of_file(mebibytes * 1024 * 1024))
+            .assured("a test asks for no more than the area")
+            .is_some()
+    }
+}
 
 pub(super) async fn charged(executor: &Executor, bytes: impl Into<Vec<u8>>) -> ChargedBytes {
     executor

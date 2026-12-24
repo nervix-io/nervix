@@ -363,20 +363,6 @@ impl Ledger {
         self.give_back(before, excess);
     }
 
-    /// Lowers what the granted claim `id` is promised to `blocks`, but never below what its files
-    /// hold and it asks to hold.
-    pub(crate) fn shrink_claim(&mut self, id: RequestId, blocks: u64) {
-        let claim = self.claim_mut(id);
-        let kept = blocks.max(claim.used());
-        let Some(excess) = claim.promised.checked_sub(kept) else {
-            return;
-        };
-        claim.promised = kept;
-        let unheld = claim.unheld();
-        self.keep_free_at_most(id, unheld);
-        self.totals.withdraw_promise(excess);
-    }
-
     /// Takes back up to `blocks` of what the granted claim `id` was promised and has left.
     pub(crate) fn lower_claim(&mut self, id: RequestId, blocks: u64) {
         let claim = self.claim_mut(id);

@@ -735,18 +735,9 @@ impl SessionServiceImpl {
         self.announce_backup_stage();
     }
 
-    /// Gives back what this node keeps of the backups it coordinated itself. A stopping node
-    /// continues none of them, so nothing would release it any more.
-    pub(in crate::application) fn release_own_backup_captures(&self) {
-        let local = self.inner.consensus.local_node_id();
-        self.inner
-            .coordinated_captures
-            .retain(|coordination, _| coordination.coordinator() != local);
-    }
-
     /// Where a section its coordinator asks for lies. It stays until the coordinator releases it, so
     /// a fetch that failed on its way can be repeated.
-    pub(crate) fn captured_backup_section(
+    pub(super) fn captured_backup_section(
         &self,
         peer: &nervix_models::ClusterNodeName,
         request: &FetchCapturedSection,

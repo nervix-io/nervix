@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** That a live cut answers with one attempt its domain held still for, that an owner's
-//!   failure ends the cut only when the domain held still, that no other attempt leaves anything in
-//!   staging, and that a count of the domain needs neither.
+//!   failure ends the cut only when the domain held still, that neither another attempt nor a pass
+//!   that is cut off leaves anything in staging, and that a count of the domain needs neither.
 //! - **Depends on.** A one-node service with a running domain, the gate between an owner's
 //!   schedule and the state it reads, and the node's staging area.
 //! - **Must not know.** How an owner reads a state, or how the archive is assembled.
@@ -182,6 +182,15 @@ impl RunningDomain {
         described
     }
 
+    /// Checks that `captured` holds the one relay the domain starts with.
+    fn assert_captured_before_a_change(&self, captured: &CapturedDomain) {
+        let described = Self::described_relays(captured);
+        let [kept] = described.as_slice() else {
+            panic!("the schedule had one relay: {described:?}");
+        };
+        assert!(kept.contains("kept"), "{described:?}");
+    }
+
     /// Checks that `captured` is the domain after its change, whole, and that its owner keeps that
     /// share for `pass`.
     fn assert_captured_after_the_change(&self, captured: &CapturedDomain, pass: &CapturePass) {
@@ -294,6 +303,34 @@ async fn an_owners_failure_ends_a_live_cut_whose_domain_held_still() {
     running.stop();
 }
 
+/// A node's stop cuts its backups off where they stand, without a word to anybody. What the node
+/// kept for one goes with it, so nothing that still drains waits for that room.
+#[nervix_primitives::test]
+async fn a_backup_cut_off_by_its_nodes_stop_leaves_nothing_in_staging() {
+    let running = RunningDomain::start().await;
+    let staging = running.service().inner.runtime.snapshot_staging();
+    let whole = StagingNeed::of_file(staging.area_bytes()).mebibytes();
+    let mut pass = running.begin(CapturePurpose::Stage);
+    let captured = running
+        .capture(&mut pass)
+        .await
+        .assured("the domain holds still");
+    running.assert_captured_before_a_change(&captured);
+    drop(captured);
+    assert!(
+        !staging.can_promise(whole),
+        "the owner keeps its share for the pass"
+    );
+
+    drop(pass);
+
+    assert!(
+        staging.can_promise(whole),
+        "the owner gave its share back with the pass"
+    );
+    running.stop();
+}
+
 /// A backup counts what it could not stage while the staging area is full. The count only sizes the
 /// room of the next cut, so it needs neither room nor a domain that holds still.
 #[nervix_primitives::test]
@@ -312,11 +349,7 @@ async fn a_count_ends_with_its_owners_answers_although_its_domain_changed() {
     let (counted, room) = join(running.capture(&mut pass), change).await;
 
     let counted = counted.assured("the owner counts its state in a full staging area");
-    let described = RunningDomain::described_relays(&counted);
-    let [kept] = described.as_slice() else {
-        panic!("the first attempt counted the one relay its schedule had: {described:?}");
-    };
-    assert!(kept.contains("kept"), "{described:?}");
+    running.assert_captured_before_a_change(&counted);
     assert!(
         matches!(
             counted.shares[0].answer,

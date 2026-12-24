@@ -304,12 +304,6 @@ impl StagingClaim {
     pub(crate) fn lend(&self) {
         self.claim.lend();
     }
-
-    /// Gives back what is promised above the room of `needed`, but never what the operation's files
-    /// hold.
-    pub(crate) fn shrink_to(&self, needed: StagingNeed) {
-        self.claim.shrink_to(needed.blocks);
-    }
 }
 
 impl SnapshotStaging {

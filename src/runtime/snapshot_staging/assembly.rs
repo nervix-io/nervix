@@ -24,7 +24,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{ChargedBytes, Executor, MemoryClass};
 use nervix_primitives::sync::Arc;
 
-use super::{SnapshotStagingError, StagedVolume, StagedVolumeWriter, VolumePart, writer::AdmittedBytes};
+use super::{
+    SnapshotStagingError, StagedVolume, StagedVolumeWriter, VolumePart, writer::AdmittedBytes,
+};
 
 /// One part of an output and the volume it lies in.
 #[derive(Debug)]
@@ -64,11 +66,6 @@ impl StagedAssemblyBuilder {
             parts: Vec::new(),
             length: 0,
         }
-    }
-
-    /// What the output holds so far.
-    pub(crate) fn length(&self) -> u64 {
-        self.length
     }
 
     fn grown_by(&self, length: u64) -> Result<u64, Report<SnapshotStagingError>> {
@@ -155,12 +152,12 @@ async fn verified_digest(
         .change_context(SnapshotStagingError::Admission)?;
     executor
         .run_blocking(charge, move |_charge, cancellation| {
-            let mut block =
-                vec![
-                    0_u8;
-                    usize::try_from(block_bytes)
-                        .assured("the validated bulk chunk fits the node address width")
-                ];
+            let mut block = vec![
+                0_u8;
+                usize::try_from(block_bytes).assured(
+                    "the validated bulk chunk fits the node address width"
+                )
+            ];
             let mut whole = Hasher::new();
             for placed in parts.iter() {
                 let mut content = Hasher::new();
@@ -265,7 +262,11 @@ struct ReadChunk {
 
 impl StagedAssemblyReader {
     /// A reader over one part of `volume`, whose chunks are charged through `executor`.
-    pub(crate) fn of_part(volume: Arc<StagedVolume>, part: VolumePart, executor: &Executor) -> Self {
+    pub(crate) fn of_part(
+        volume: Arc<StagedVolume>,
+        part: VolumePart,
+        executor: &Executor,
+    ) -> Self {
         Self {
             parts: Arc::from(vec![PlacedPart { volume, part }]),
             next: PartPosition::default(),
@@ -432,7 +433,7 @@ mod tests {
         expected.extend_from_slice(&large);
         expected.extend_from_slice(b"betweenotherend");
         let expected_length: u64 = expected.len().arch_into();
-        assert_eq!(builder.length(), expected_length);
+        assert_eq!(builder.length, expected_length);
         let assembly = builder
             .finish(&area.executor)
             .await

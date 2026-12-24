@@ -49,8 +49,8 @@ use container_memory::{
     empty_section_length, header_bytes, identity_kept_bound, identity_kept_bytes,
     identity_open_scratch,
 };
-pub(crate) use container_writer::{IdentitySection, SealedContainer};
 pub(in crate::runtime) use container_writer::{ContainerParts, ContainerPlan, LaidOutGeneration};
+pub(crate) use container_writer::{IdentitySection, SealedContainer};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{
@@ -555,8 +555,8 @@ impl MaterializedGeneration {
     }
 
     /// The bounded resident container a window checkpoint nests inside its own admitted payload,
-    /// or an inspection page carries, with the layout it was written in. Materialized relay
-    /// persistence and transfer call [`Self::seal_into`], which retains a file instead.
+    /// or an inspection page carries, with the layout it was written in. A relay's rows are saved
+    /// and sent to other nodes as [`LaidOutGeneration`] writes them, one part in memory at a time.
     pub(in crate::runtime) async fn encode_resident_container(
         &self,
         executor: &Executor,

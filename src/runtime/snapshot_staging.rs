@@ -187,6 +187,7 @@ impl SnapshotStaging {
 
     /// Waits for the room of a snapshot or artifact of at most `length` bytes, as
     /// [`Self::reserve`] does, and opens the file it lands in.
+    #[cfg(test)]
     pub(crate) async fn stage(
         &self,
         length: u64,

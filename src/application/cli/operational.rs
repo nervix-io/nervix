@@ -39,10 +39,6 @@ pub struct OperationalArgs {
     pub control_plane_entity_gate_release_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = EntityGateEngagementRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_ENTITY_GATE_ENGAGEMENT_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.entity_gate_engagement_retry_interval()).to_string(), EntityGateEngagementRetryInterval::DERIVATION))]
     pub control_plane_entity_gate_engagement_retry_interval: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionWait::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_WAIT", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_wait()).to_string(), RestoreAdmissionWait::DERIVATION))]
-    pub control_plane_restore_admission_wait: Option<HumanDuration>,
-    #[arg(value_name = super::value_kind::DURATION, long = RestoreAdmissionRetryInterval::NAME, env = "NERVIX_CONTROL_PLANE_RESTORE_ADMISSION_RETRY_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.restore_admission_retry_interval()).to_string(), RestoreAdmissionRetryInterval::DERIVATION))]
-    pub control_plane_restore_admission_retry_interval: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = ModelInspectionTimeout::NAME, env = "NERVIX_CONTROL_PLANE_MODEL_INSPECTION_TIMEOUT", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.model_inspection_timeout()).to_string(), ModelInspectionTimeout::DERIVATION))]
     pub control_plane_model_inspection_timeout: Option<HumanDuration>,
     #[arg(value_name = super::value_kind::DURATION, long = LeaderKafkaPartitionWatchInterval::NAME, env = "NERVIX_CONTROL_PLANE_KAFKA_PARTITION_WATCH_INTERVAL", help = capability_help(HumanDuration(NodeOperationalCapabilities::default().control_plane.kafka_partition_watch_interval()).to_string(), LeaderKafkaPartitionWatchInterval::DERIVATION))]
@@ -141,12 +137,6 @@ impl OperationalArgs {
                 entity_gate_engagement_retry_interval: self
                     .control_plane_entity_gate_engagement_retry_interval
                     .map(|value| value.0),
-                restore_admission_wait: self
-                    .control_plane_restore_admission_wait
-                    .map(|value| value.0),
-                restore_admission_retry_interval: self
-                    .control_plane_restore_admission_retry_interval
-                    .map(|value| value.0),
                 model_inspection_timeout: self
                     .control_plane_model_inspection_timeout
                     .map(|value| value.0),
@@ -222,12 +212,6 @@ impl OperationalArgs {
                 settings
                     .control_plane
                     .entity_gate_engagement_retry_interval(),
-            )),
-            control_plane_restore_admission_wait: Some(HumanDuration(
-                settings.control_plane.restore_admission_wait(),
-            )),
-            control_plane_restore_admission_retry_interval: Some(HumanDuration(
-                settings.control_plane.restore_admission_retry_interval(),
             )),
             control_plane_model_inspection_timeout: Some(HumanDuration(
                 settings.control_plane.model_inspection_timeout(),
@@ -313,14 +297,6 @@ impl OperationalArgs {
         command_line.optional(
             EntityGateEngagementRetryInterval::NAME,
             self.control_plane_entity_gate_engagement_retry_interval,
-        );
-        command_line.optional(
-            RestoreAdmissionWait::NAME,
-            self.control_plane_restore_admission_wait,
-        );
-        command_line.optional(
-            RestoreAdmissionRetryInterval::NAME,
-            self.control_plane_restore_admission_retry_interval,
         );
         command_line.optional(
             ModelInspectionTimeout::NAME,

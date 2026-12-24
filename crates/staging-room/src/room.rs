@@ -358,11 +358,10 @@ impl RoomClaim {
     /// Holds `blocks` for one more file of this operation if the area has them now: what the claim
     /// has left first, and the rest by a higher promise, which passes over nobody who waits.
     pub fn hold_more_now(&self, blocks: NonZeroU64) -> Option<HeldRoom> {
-        let raised = self.given.area.change(|state| {
-            state
-                .ledger
-                .raise_to_hold_now(self.given.id, blocks.get())
-        })?;
+        let raised = self
+            .given
+            .area
+            .change(|state| state.ledger.raise_to_hold_now(self.given.id, blocks.get()))?;
         if let Ok(Some(added)) = self.hold_now(blocks) {
             return Some(added);
         }
@@ -413,13 +412,6 @@ impl RoomClaim {
         self.given
             .area
             .change(|state| state.ledger.join(room.given.id, added.id));
-    }
-
-    /// Lowers the promise to `blocks`, but never below what the operation's files hold.
-    pub fn shrink_to(&self, blocks: u64) {
-        self.given
-            .area
-            .change(|state| state.ledger.shrink_claim(self.given.id, blocks));
     }
 }
 
