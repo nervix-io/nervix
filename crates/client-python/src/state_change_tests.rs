@@ -31,6 +31,8 @@ fn outcome(report: StateChangeReport) -> host::Outcome {
         drop_report: None,
         stop_report: None,
         state_change: Some(Box::new(report)),
+        cluster_status: None,
+        sync_report: None,
     })
 }
 

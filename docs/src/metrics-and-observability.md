@@ -17,7 +17,7 @@ reported and its sensitivity and log-level rules. This chapter defines metric su
 The observability listener exposes:
 
 - `/livez`: process liveness
-- `/readyz`: readiness once a leader is known
+- `/readyz`: readiness, described below
 - `/metrics`: Prometheus text output for graph, connector, command history, interconnection and allocator metrics
 
 Use the node's observability address, not the data-plane HTTP listener:
@@ -25,6 +25,21 @@ Use the node's observability address, not the data-plane HTTP listener:
 ```bash
 curl http://127.0.0.1:<observability-port>/metrics
 ```
+
+`/readyz` answers 200 with `ready` once all of these hold, and 503 with the first one that does not:
+
+| What the node needs | The body of its 503 answer |
+| --- | --- |
+| It has installed the cluster's committed parameters and finished initializing | `waiting for live cluster parameters` |
+| It knows a Raft leader | `leader unknown` |
+| It has loaded the committed graphs once since it started | `no graph loaded; SHOW CLUSTER STATUS on this node says why` |
+
+A node that starts from a graph its own version refuses therefore stays unready until every
+committed graph builds on it, so a rolling update stops at it. Once a node has loaded the graphs,
+only losing its leader makes it unready: a later revision it cannot load leaves its graphs running,
+and leaves it ready. [The Registry View](control-plane.md#the-registry-view) says when a node loads
+the graphs. The answer names no domain and gives no reason, because the endpoint asks for no
+credentials.
 
 Prometheus metrics are intentionally branch-aggregated. They aggregate across concrete relay
 branches and do not include a branch key label. This keeps Prometheus cardinality bounded when a
@@ -612,7 +627,8 @@ Control-plane configuration:
   committed runtime state). A loop runs a pass only when an event changed what it would do or
   something it keeps became due. Once an idle node has settled, the counts stay steady. While one
   node cannot apply a revision, its `runtime_installation` count grows with every retry, and the
-  counts of the nodes that wait for it stay steady.
+  counts of the nodes that wait for it stay steady. A node whose graphs of the revision do not build
+  does not retry, so its count stays steady as well.
 - `nervix_control_plane_node_loss_proposals_total{ruling="...",outcome="..."}` counts the changes
   to the recorded node loss verdicts that the scraped node's loss judge proposed while it led, since
   it started. `ruling` is `record` (a member's recorded run is lost) or `withdraw` (that verdict),

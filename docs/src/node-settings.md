@@ -26,6 +26,8 @@ cluster state. A failed local runtime installation retries at
 resource updates can wake a failed installation sooner. A node that did its part of a revision while
 another node could not arms no retry. It waits for the other node's progress, as
 [Waiting For Another Node's Part](./command-completion.md#waiting-for-another-nodes-part) describes.
+A revision whose Models do not build into a graph is not retried either: only
+[the next change](./control-plane.md#the-registry-view) can end that failure.
 
 Canonical Kafka start admission derives its deadline from the interconnect checkpoint-transfer
 contract. Selecting and durably adopting a start cut waits for that transfer, so it shares the
@@ -2133,8 +2135,9 @@ record against consensus as it catches up.
 Public session and observability listeners start before live-policy discovery. `SHOW CLUSTER
 STATUS` and `DESCRIBE CLUSTER` remain available while an isolated returning node waits; status
 reports `node.initialization=initializing` until initialization completes, then `ready`. Liveness
-and metrics remain available, while `/readyz` returns 503 until initialization finishes and a
-leader is known. Policy-dependent commands, session attachments, resource transfers and configured
+and metrics remain available, while `/readyz` returns 503 until initialization finishes, a
+leader is known and the node has [loaded the committed graphs](control-plane.md#the-registry-view).
+Policy-dependent commands, session attachments, resource transfers and configured
 HTTP intake refuse work until the live publication is known, the local committed record has caught
 up, and initialization has registered its owners. No stale local record supplies startup policy. A durable command retains its execution reference and receives a nonterminal `OutcomeUnknown(NotYetAuthoritative)` during this wait, so reconnecting cannot turn an earlier committed result into a failure.
 Discovery waits for a live publication or the first stop request, including a typed join refusal;

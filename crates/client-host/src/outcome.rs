@@ -156,6 +156,16 @@ impl Outcome {
             .map(crate::StateChangeReport::new)
     }
 
+    /// What a cluster status says of the node that answered it, retained independently of this
+    /// outcome. `None` for every other command.
+    pub fn cluster_status(&self) -> Option<crate::ClusterStatus> {
+        self.outcome
+            .cluster_status
+            .as_deref()
+            .cloned()
+            .map(crate::ClusterStatus::new)
+    }
+
     /// How the `SYNC` the command ran ended and how far each partition came, retained independently
     /// of this outcome. Present whether it completed, was cancelled or failed, and `None` for every
     /// other command.

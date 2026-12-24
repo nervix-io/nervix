@@ -492,6 +492,15 @@ public final class VocabularyTests {
         assertEquals(List.of(changed), stateChange.partitions());
         assertEquals(List.of(failed), stateChange.failedBranches());
         assertEquals(7, stateChange.failedBranchesNotShown());
+        var refused = new Nervix.RefusedGraphs(43, "orders", "relay 'paid' names no schema");
+        assertEquals(43, refused.revision());
+        assertEquals("orders", refused.domain());
+        assertEquals("relay 'paid' names no schema", refused.reason());
+        var status = new Nervix.ClusterStatus("node-3", null, refused, "{}");
+        assertEquals("node-3", status.node());
+        assertNull(status.loadedRevision());
+        assertEquals(refused, status.refused());
+        assertEquals("{}", status.json());
         var levelled = new Nervix.PartitionSync("DEDUPLICATOR", "ledger", Nervix.InspectionUnitKind.INSTANCE, -1L, "node-1", 4294967295L, 4294967295L, Nervix.PartitionSyncOutcome.REACHED, null, null);
         assertEquals("DEDUPLICATOR", levelled.entityKind());
         assertEquals("ledger", levelled.entity());

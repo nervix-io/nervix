@@ -46,6 +46,7 @@ mod batch_builder;
 mod boundary;
 mod cancel;
 mod clock_event;
+mod cluster_status;
 mod command_reports;
 mod consumer;
 mod decimal;
@@ -59,6 +60,7 @@ mod fields;
 mod inspection;
 mod node_inspection;
 mod notice;
+pub use cluster_status::ClusterStatus;
 pub use command_reports::{
     DiscardedWork, DiscardedWorkKind, DropReport, DroppedEntity, OwnershipStateComponent,
     PartitionSync, PartitionSyncOutcome, StopCut, StopCutKind, StopCutReason, StopEnding, StopNode,

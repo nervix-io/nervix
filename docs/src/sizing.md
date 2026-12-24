@@ -526,7 +526,7 @@ binary units instead, as `largest command: 1MiB` and `largest management event: 
 lines under `[cluster parameters]`, and reports the answering node's `node.initialization`,
 `initializing` until its initialization completes and then `ready`. A node's `/readyz`, on its
 observability listener, answers 200 only once its initialization has completed with the committed
-record installed and it knows a leader.
+record installed, it has loaded the committed graphs and it knows a leader.
 
 Before you restart the next node, check that the restarted node's capability line reads `committed`
 for its new incarnation, that every node's parameter lines show the committed revision, that its

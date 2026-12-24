@@ -14,12 +14,9 @@ use nervix_models::{
 };
 use pyo3::prelude::*;
 
-fn outcome(
-    drop_report: DropReport,
-    stop_report: StopReport,
-    sync_report: SyncReport,
-) -> host::Outcome {
-    host::Outcome::new(CommandOutcome {
+/// A completed command that reported nothing.
+pub(super) fn completed() -> CommandOutcome {
+    CommandOutcome {
         execution_reference: None,
         origin: None,
         disposition: CommandDisposition::Completed {
@@ -39,11 +36,24 @@ fn outcome(
         resource_upload: None,
         backup: None,
         restore: None,
-        drop_report: Some(Box::new(drop_report)),
-        stop_report: Some(Box::new(stop_report)),
+        drop_report: None,
+        stop_report: None,
         state_change: None,
-        sync_report: Some(Box::new(sync_report)),
-    })
+        cluster_status: None,
+        sync_report: None,
+    }
+}
+
+fn outcome(
+    drop_report: DropReport,
+    stop_report: StopReport,
+    sync_report: SyncReport,
+) -> host::Outcome {
+    let mut outcome = completed();
+    outcome.drop_report = Some(Box::new(drop_report));
+    outcome.stop_report = Some(Box::new(stop_report));
+    outcome.sync_report = Some(Box::new(sync_report));
+    host::Outcome::new(outcome)
 }
 
 /// Every fact of a drop report and a stop report as the Python code writes it from the classes'

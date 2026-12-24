@@ -21,12 +21,9 @@ use nervix_models::{
 use nervix_primitives::sync::Arc;
 use sync_report::synced_text;
 
-fn outcome(
-    drop_report: Option<DropReport>,
-    stop_report: Option<StopReport>,
-    sync_report: Option<SyncReport>,
-) -> host::Outcome {
-    host::Outcome::new(CommandOutcome {
+/// A completed command that reported nothing.
+pub(super) fn completed() -> CommandOutcome {
+    CommandOutcome {
         execution_reference: None,
         origin: None,
         disposition: CommandDisposition::Completed {
@@ -46,11 +43,24 @@ fn outcome(
         resource_upload: None,
         backup: None,
         restore: None,
-        drop_report: drop_report.map(Box::new),
-        stop_report: stop_report.map(Box::new),
+        drop_report: None,
+        stop_report: None,
         state_change: None,
-        sync_report: sync_report.map(Box::new),
-    })
+        cluster_status: None,
+        sync_report: None,
+    }
+}
+
+fn outcome(
+    drop_report: Option<DropReport>,
+    stop_report: Option<StopReport>,
+    sync_report: Option<SyncReport>,
+) -> host::Outcome {
+    let mut outcome = completed();
+    outcome.drop_report = drop_report.map(Box::new);
+    outcome.stop_report = stop_report.map(Box::new);
+    outcome.sync_report = sync_report.map(Box::new);
+    host::Outcome::new(outcome)
 }
 
 /// Every fact of a drop report as Java writes it, with the stable value of each kind.

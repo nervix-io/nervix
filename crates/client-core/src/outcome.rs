@@ -18,9 +18,9 @@ use nervix_client_wire::{
     UploadFailure, UploadReply,
 };
 use nervix_models::{
-    BackupArchiveSummary, CommandExecutionReference, DropReport, ResourceDescription,
-    ResourceUploadIdentity, RestoreReport, StateChangeReport, StopReport, SyncReport,
-    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
+    BackupArchiveSummary, ClusterStatus, CommandExecutionReference, DropReport,
+    ResourceDescription, ResourceUploadIdentity, RestoreReport, StateChangeReport, StopReport,
+    SyncReport, TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
     TransactionStatus,
 };
 use url::Url;
@@ -75,6 +75,9 @@ pub struct CommandOutcome {
     /// partition. Present also when the statement was cancelled or failed on part of the table, so
     /// the caller learns what stays changed.
     pub state_change: Option<Box<StateChangeReport>>,
+    /// What `SHOW CLUSTER STATUS` says of the node that answered it: the committed graphs it
+    /// loaded, and why it could not load newer ones.
+    pub cluster_status: Option<Box<ClusterStatus>>,
     /// How far each partition a `SYNC` covered came, and which state has no saved form. Present
     /// whether the statement completed, was cancelled or failed.
     pub sync_report: Option<Box<SyncReport>>,
@@ -136,6 +139,7 @@ impl CommandOutcome {
             drop_report: None,
             stop_report: None,
             state_change: None,
+            cluster_status: None,
             sync_report: None,
         }
     }
@@ -282,6 +286,7 @@ impl From<wire::CommandOutcome> for CommandOutcome {
             drop_report: outcome.drop_report,
             stop_report: outcome.stop_report,
             state_change: outcome.state_change,
+            cluster_status: outcome.cluster_status,
             sync_report: outcome.sync_report,
         }
     }

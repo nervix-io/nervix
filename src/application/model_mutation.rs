@@ -26,10 +26,10 @@ use nervix_consensus::{
 };
 use nervix_interconnect::EntityGatePurpose;
 use nervix_models::{
-    CanonicalPlexusError, ChangeDependencies, DomainName, DomainSchedule, DomainStatus, DropReport,
-    ExecutionStepImpactReport, ImpactDiagnosticKind, ModelKind, ModelName, NodeRef,
-    OperationImpactReason, OperationImpactReport, PauseRequirement, QuiesceLevel,
-    RequestedResourceVersion, ResourceBindingImpact, ScheduledDomain, Statement,
+    CanonicalPlexusError, ChangeDependencies, ClusterStatus, DomainName, DomainSchedule,
+    DomainStatus, DropReport, ExecutionStepImpactReport, ImpactDiagnosticKind, ModelKind,
+    ModelName, NodeRef, OperationImpactReason, OperationImpactReport, PauseRequirement,
+    QuiesceLevel, RequestedResourceVersion, ResourceBindingImpact, ScheduledDomain, Statement,
     TransactionOperation, TransactionOperationNumber, TransactionStatus,
 };
 use nervix_plexus::client_statement::ClientStatement;
@@ -2552,9 +2552,14 @@ impl SessionServiceImpl {
                 let stops = self.cluster_status_stop_lines().await;
                 let syncs = self.cluster_status_sync_lines().await;
                 let node_rules = self.node_rule_annotations().await;
-                let status = render_cluster_status(
+                let status = ClusterStatus {
+                    node: self.inner.consensus.local_node_id().clone(),
+                    graphs: self.inner.runtime_admission.graphs(),
+                };
+                let text = render_cluster_status(
                     &self.inner.cluster,
                     &self.inner.consensus,
+                    &status,
                     stops,
                     syncs,
                     &node_rules,
@@ -2565,7 +2570,10 @@ impl SessionServiceImpl {
                 } else {
                     "initializing"
                 };
-                command_ok(format!("{status}\nnode.initialization={initialization}"))
+                let mut result =
+                    command_ok(format!("{text}\nnode.initialization={initialization}"));
+                result.cluster_status = Some(Box::new(status));
+                result
             }
             Statement::RefreshLicense(_) => match self.refresh_license().await {
                 Ok(()) => command_ok("License refreshed".to_owned()),

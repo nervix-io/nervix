@@ -41,8 +41,8 @@ use domain_sync::SyncFault;
 use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
-    Client, CommandOutcome, ConnectOptions, DomainClockEvent, EmitterConsumer, Producer,
-    ProducerOutcome, SubmissionId,
+    Client, ClientError, CommandOutcome, ConnectOptions, DomainClockEvent, EmitterConsumer,
+    Producer, ProducerOutcome, SubmissionId,
 };
 use nervix_client_wire::{
     CellView, Leadership, StateInspectionResult, StateTableColumnScope, StateTablePage,
@@ -51,8 +51,8 @@ use nervix_dns::{DnsResolver, DnsSettings};
 use nervix_interconnect::{TransportEntropy, domain_stop::StopDrainStep};
 use nervix_model_harness::turmoil;
 use nervix_models::{
-    AdmissionVerdict, ClientConsumerLimits, ClientProducerLimits, ClusterNodeName, DomainName,
-    NodeEndpoint, ParseAsType, SchemaField,
+    AdmissionVerdict, ClientConsumerLimits, ClientProducerLimits, ClientProducerRefusal,
+    ClusterNodeName, DomainName, NodeEndpoint, ParseAsType, SchemaField,
 };
 use nervix_primitives::{
     net::TcpStream,
@@ -4535,7 +4535,7 @@ async fn restarted_owner_history_plan(
         ),
     );
 
-    publish(&observer, EVENT_KEY + 3).await?;
+    publish_after_repair(&observer, EVENT_KEY + 3).await?;
     wait_for_checkpoint_keys_containing(&observer, &[EVENT_KEY, EVENT_KEY + 3]).await?;
     sleep(Duration::from_secs(15)).await;
     let (published_owner, published_keys) =
@@ -5779,7 +5779,44 @@ fn host_name(node: &ClusterNodeName) -> io::Result<&'static str> {
 
 async fn publish(client: &Client, key: i64) -> io::Result<()> {
     let producer = open_event_producer(client).await?;
-    let outcome = send_event(&producer, key).await?;
+    publish_through(&producer, key).await
+}
+
+/// Publishes `key` soon after the repair of a partition, through a node that may still hold a
+/// producer link the partition broke.
+///
+/// The simulated network does not repeat a lost segment, so a link that lost one stays silent. The
+/// node ends that link at its silence limit, refuses an open that waited on it, attaches nothing,
+/// and says that opening again may succeed. This client opens again, as the contract allows. Any
+/// other refusal fails the run.
+async fn publish_after_repair(client: &Client, key: i64) -> io::Result<()> {
+    let producer = timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let report = match try_open_event_producer(client).await {
+                Ok(producer) => return Ok(producer),
+                Err(report) => report,
+            };
+            let ClientError::ProducerRefused {
+                refusal: ClientProducerRefusal::EndpointUnavailable,
+                ..
+            } = report.current_context()
+            else {
+                return Err(io::Error::other(report.into_error()));
+            };
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("the ingestor's node never answered an open after the repair")
+    })??;
+    publish_through(&producer, key).await
+}
+
+/// Sends one event with `key` through `producer` and requires that it completes.
+async fn publish_through(producer: &Producer, key: i64) -> io::Result<()> {
+    let outcome = send_event(producer, key).await?;
     if outcome != ProducerOutcome::Completed {
         return Err(io::Error::other(format!(
             "the producer did not confirm the batch: {outcome:?}"
@@ -5790,6 +5827,13 @@ async fn publish(client: &Client, key: i64) -> io::Result<()> {
 
 /// A producer of the graph's `ingest` ingestor through `client`'s session.
 async fn open_event_producer(client: &Client) -> io::Result<Producer> {
+    try_open_event_producer(client)
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))
+}
+
+/// One open of a producer of the graph's `ingest` ingestor through `client`'s session.
+async fn try_open_event_producer(client: &Client) -> error_stack::Result<Producer, ClientError> {
     let limits = ClientProducerLimits {
         batches: NonZeroU32::MIN,
         bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),
@@ -5805,10 +5849,7 @@ async fn open_event_producer(client: &Client) -> io::Result<Producer> {
     let name = "ingest"
         .parse()
         .assured("the fixture ingestor name is valid");
-    client
-        .open_ingestor(domain(), name, fields, limits)
-        .await
-        .map_err(|report| io::Error::other(report.into_error()))
+    client.open_ingestor(domain(), name, fields, limits).await
 }
 
 /// Sends one event with `key` through `producer` and returns what became of it.

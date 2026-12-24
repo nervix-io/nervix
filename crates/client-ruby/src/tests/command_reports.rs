@@ -31,12 +31,9 @@ fn entity(kind: ModelKind, name: &str) -> NodeRef {
     )
 }
 
-fn outcome(
-    drop_report: Option<DropReport>,
-    stop_report: Option<StopReport>,
-    sync_report: Option<SyncReport>,
-) -> host::Outcome {
-    host::Outcome::new(CommandOutcome {
+/// A completed command that reported nothing.
+pub(super) fn reported_nothing() -> CommandOutcome {
+    CommandOutcome {
         execution_reference: None,
         origin: None,
         disposition: CommandDisposition::Completed {
@@ -56,11 +53,24 @@ fn outcome(
         resource_upload: None,
         backup: None,
         restore: None,
-        drop_report: drop_report.map(Box::new),
-        stop_report: stop_report.map(Box::new),
+        drop_report: None,
+        stop_report: None,
         state_change: None,
-        sync_report: sync_report.map(Box::new),
-    })
+        cluster_status: None,
+        sync_report: None,
+    }
+}
+
+fn outcome(
+    drop_report: Option<DropReport>,
+    stop_report: Option<StopReport>,
+    sync_report: Option<SyncReport>,
+) -> host::Outcome {
+    let mut outcome = reported_nothing();
+    outcome.drop_report = drop_report.map(Box::new);
+    outcome.stop_report = stop_report.map(Box::new);
+    outcome.sync_report = sync_report.map(Box::new);
+    host::Outcome::new(outcome)
 }
 
 /// A drop of a relay that held nothing and of a reorderer that held work of every kind, which two

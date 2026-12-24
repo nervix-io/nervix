@@ -845,6 +845,34 @@ public final class Nervix {
         }
     }
     /**
+     * What a cluster status says of the node that answered it. A revision retains unsigned bits.
+     *
+     * @param node the node that answered
+     * @param loadedRevision the runtime revision whose graphs the node loaded last, or null while it
+     *     has loaded none since it started and runs no graph
+     * @param refused the newest revision whose graphs the node could not load, or null
+     * @param json one lossless JSON document of the same facts
+     */
+    public record ClusterStatus(String node, Long loadedRevision, RefusedGraphs refused, String json) {
+        ClusterStatus(Object[] fields) {
+            this(
+                (String) fields[0],
+                fields[1] == null ? null : (Long) ((long[]) fields[1])[0],
+                fields[2] == null ? null : new RefusedGraphs((Object[]) fields[2]),
+                (String) fields[3]);
+        }
+    }
+    /**
+     * A committed revision whose graphs a node could not load. The revision retains unsigned bits.
+     *
+     * @param revision the runtime revision
+     * @param domain the domain that does not build on the node
+     * @param reason why it does not, as the node describes it
+     */
+    public record RefusedGraphs(long revision, String domain, String reason) {
+        RefusedGraphs(Object[] fields) { this(((long[]) fields[0])[0], (String) fields[1], (String) fields[2]); }
+    }
+    /**
      * How a SYNC ended, how far each partition came, and what the domain keeps that no save covers.
      *
      * @param domain the domain whose state the statement saved
@@ -1240,6 +1268,10 @@ public final class Nervix {
          */
         public StateChangeReport stateChange() {
             return read(p -> { Object[] fields = Native.outcomeStateChange(p); return fields == null ? null : new StateChangeReport(fields); });
+        }
+        /** What a cluster status says of the node that answered it, or null for another command. */
+        public ClusterStatus clusterStatus() {
+            return read(p -> { Object[] fields = Native.outcomeClusterStatus(p); return fields == null ? null : new ClusterStatus(fields); });
         }
         /**
          * How the SYNC this command ran ended and how far each partition came, whether it completed,

@@ -77,6 +77,7 @@ typedef struct nx_node_inspection nx_node_inspection;
 typedef struct nx_drop_report nx_drop_report;
 typedef struct nx_stop_report nx_stop_report;
 typedef struct nx_state_change_report nx_state_change_report;
+typedef struct nx_cluster_status nx_cluster_status;
 typedef struct nx_sync_report nx_sync_report;
 typedef enum {
     NX_ENTITY_LABEL_VIEW_COMMITTED = 1,
@@ -1129,6 +1130,25 @@ bool nx_sync_report_unsaved(const nx_sync_report *report, size_t index,
 bool nx_sync_report_unsaved_state(const nx_sync_report *report, size_t index, size_t state_index,
                                   nx_ownership_state_component *state);
 void nx_sync_report_free(nx_sync_report *report);
+
+/* ---- Cluster status ----------------------------------------------------------------------- */
+
+/* Retain what SHOW CLUSTER STATUS says of the node that answered it, independently of outcome.
+   Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with nx_cluster_status_free. */
+nx_error *nx_outcome_cluster_status(const nx_outcome *outcome, nx_cluster_status **out);
+/* The node that answered. All returned byte spans borrow status. */
+void nx_cluster_status_node(const nx_cluster_status *status, const uint8_t **data, size_t *len);
+/* The runtime revision whose graphs the node loaded last. Returns false while the node has loaded
+   none since it started: it runs no graph. */
+bool nx_cluster_status_loaded_revision(const nx_cluster_status *status, uint64_t *revision);
+/* The newest revision whose graphs the node could not load, the domain that does not build on it and
+   why. Returns false once the node loaded the graphs of that revision or of a later one. */
+bool nx_cluster_status_refused_graphs(const nx_cluster_status *status, uint64_t *revision,
+                                      const uint8_t **domain, size_t *domain_len,
+                                      const uint8_t **reason, size_t *reason_len);
+/* One lossless JSON document of the same facts. */
+void nx_cluster_status_json(const nx_cluster_status *status, const uint8_t **data, size_t *len);
+void nx_cluster_status_free(nx_cluster_status *status);
 
 /* ---- Outcomes ----------------------------------------------------------------------------- */
 

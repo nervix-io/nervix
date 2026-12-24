@@ -763,6 +763,13 @@ reasons when a value is undetected. A selector that matches no nodes returns an 
 selector error on an individual node leaves its diagnostic on the outcome. See
 [Selecting nodes](placement.md#selecting-nodes).
 
+## Read The Cluster Status
+
+`CommandOutcome::cluster_status` says, after `SHOW CLUSTER STATUS`, which committed graphs the node
+that answered has loaded. `graphs.loaded_revision` is `None` while it has loaded none since it
+started and runs no graph. `graphs.refused` names a newer revision whose graphs it could not load,
+with the domain that does not build and the reason. The rest of the status is in the message.
+
 ## Read Drop And Stop Reports
 
 `CommandOutcome::drop_report` says what dropping entities discarded, after a `DROP` or the `COMMIT` of

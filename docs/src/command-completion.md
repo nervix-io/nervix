@@ -244,6 +244,12 @@ revision prepared, so the runtime applicator records the installation in the sam
 revision prepared, or as the failure to prepare it, and one report carries both. An installation of
 a later revision replaces the one held, and a new incarnation starts with none.
 
+Until the incarnation prepares its first revision, the record also keeps the newest runtime revision
+whose graphs it could not build. Such an incarnation [runs no
+graph](./control-plane.md#a-node-that-runs-no-graph). The runtime applicator records it when the
+build is refused. An incarnation that has prepared a revision keeps running its graphs when it
+refuses a later one, so its record never says this again.
+
 The local owner publishes advances through a watch. A node pushes its newest record to its
 observed leader, which retains reports by full incarnation and merges late reports monotonically.
 A barrier combines its own record, the reports its leader received and authenticated revision-query
@@ -298,11 +304,18 @@ they hold.
 A required incarnation whose record, held report or query reply shows that it failed to prepare the
 barrier's runtime revision, or a later one, and has not prepared it since, ends a prepared or ready
 barrier at once with that node and its reason, instead of leaving it to the deadline. The command
-answers with them; the node keeps retrying, and a later success replaces the failure in its record.
+answers with them, and a later success of the node replaces the failure in its record.
 An authoritative barrier reads no runtime failure. The HTTPS listener barrier of a VHOST change reads
 each incarnation's latest listener installation instead: one made for the barrier's revision, or a
 later one, completes the incarnation when it installed and ends the barrier at once with that node
 and its reason when it failed, and an earlier one, or none, leaves the incarnation pending.
+
+A required incarnation that runs no graph, because it could not build the graphs of the barrier's
+runtime revision or of a later one, has nothing to do for that revision, and never runs it. It
+completes a prepared, a ready and an HTTPS listener barrier, so it holds up no change of the nodes
+that run graphs. A revision it has not refused may give it graphs, so a barrier of a later revision
+waits for it until it prepares that revision or refuses it. It applies the authoritative revision
+like any other node, and an authoritative barrier waits for that.
 
 A subscription refused for incomplete runtime readiness uses the same barrier to watch for
 readiness of the revision it checked. A reported failure keeps that node pending until it reaches
@@ -389,6 +402,11 @@ election or a change of the live nodes makes the wait look again, and ends it on
 left to wait for. A newer commit ends the wait too, because the node then applies the newer
 revision. The node that failed keeps retrying on its own reconciliation cadence, so the change
 completes on every node as soon as one of its attempts succeeds.
+
+A node that cannot build the revision's Models into a graph retries nothing, because only [the next
+change](./control-plane.md#the-registry-view) can help it, and that change ends the others' wait as
+well. If it runs no graph at all, it [has no part](#all-live-node-barriers) of the revision, and no
+node waits for it.
 
 ## Transactions
 

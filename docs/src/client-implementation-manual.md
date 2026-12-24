@@ -1709,6 +1709,16 @@ identify a node the selector failed to evaluate. Follow the ordinary reply-trans
 a large result. The native bindings expose an independently retained node inspection with the
 ordered names and a JSON projection of the full verified envelope.
 
+## Reading The Cluster Status
+
+Clients MUST preserve the typed `CommandOutcome.cluster_status` independently of the command's
+display message, and MUST NOT parse the message to learn whether the node runs its graphs. An absent
+`loaded_revision` says the node has loaded no graph since it started; it differs from a present
+zero. Keep the refusal's full-width revision, domain and reason, and treat the reason as display
+text. The status describes the node that answered, so a client that asks about one node opens a
+session to that node; a session that reaches the cluster through a load balancer reads whichever
+node it reached.
+
 ## Reading Drop And Stop Reports
 
 Clients MUST preserve the typed `CommandOutcome.drop_report` and `CommandOutcome.stop_report`
