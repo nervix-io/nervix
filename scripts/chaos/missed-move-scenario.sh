@@ -163,8 +163,9 @@ missed_move_settled() {
 }
 
 # True while the former and the new node both take the window node, and no other, for lost: they hear
-# nothing of it from any node, and it answers no health probe of theirs. OUTPUT_DIR keeps what each
-# of them says.
+# nothing of it from any node, and it answers no health probe of theirs. A node names application
+# health for that while it still probes the lost one, and chitchat, its gossip, once it stopped.
+# OUTPUT_DIR keeps what each of them says.
 missed_move_out_of_reach() {
     local output_dir="$1"
     mkdir -p "${output_dir}"
@@ -178,7 +179,7 @@ missed_move_out_of_reach() {
     jq -e -s --arg window "${missed_move_window_node}" '
         def named($state): [.warnings[] | capture("^raft member \u0027(?<node>[^\u0027]+)\u0027 is " + $state + "$")?.node];
         length == 2 and all(.[]; named("not currently visible in gossip") == [$window]
-                                 and named("marked unavailable by application health") == [$window])' \
+                                 and named("marked unavailable by (application health|chitchat)") == [$window])' \
         "${output_dir}/${missed_move_former_node}.json" "${output_dir}/${missed_move_new_node}.json" >/dev/null
 }
 

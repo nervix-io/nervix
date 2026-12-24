@@ -230,8 +230,10 @@ one_moved='with_entries(if .value.held == 0 then .value.claimed += 1 else .value
     }
     silent="raft member 'node-3' is not currently visible in gossip"
     unanswered="raft member 'node-3' is marked unavailable by application health"
-    lost="${silent}"$'\n'"${unanswered}"
-    warnings=([nervix-1]="${lost}" [nervix-2]="${lost}")
+    lost="${silent}"$'\n'"raft member 'node-3' is marked unavailable by chitchat"
+    warnings=([nervix-1]="${lost}" [nervix-2]="${silent}"$'\n'"${unanswered}")
+    out_of_reach || fail 'a window node the new node still probes is not taken for lost'
+    warnings[nervix-2]="${lost}"
     out_of_reach || fail 'a window node that both others take for lost is not taken as such'
     [[ "${cli_host}" == nervix-1 ]] || fail 'the CLI does not go back to the former node'
     warnings[nervix-2]=none
