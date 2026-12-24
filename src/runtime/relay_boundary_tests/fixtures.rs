@@ -6,10 +6,7 @@
 //! - **Depends on.** The relay boundary harness and its production owners.
 //! - **Must not know.** Production control-plane orchestration or external connectors.
 
-use std::num::NonZeroU16;
-
 use nervix_interconnect::RoutedReader;
-use nervix_models::ResolvedParametrizerPartitions;
 use nervix_relay_channel::PlacesUsage;
 
 use super::*;
@@ -40,53 +37,6 @@ impl RelayUnderTest {
         }
     }
 
-    /// A relay parametrized by tenant and divided into `partitions`, with one place for the branch
-    /// of each of `tenants`.
-    pub(in crate::runtime::relay_boundary) fn of_tenants(
-        partitions: NonZeroU16,
-        tenants: &[&str],
-    ) -> Self {
-        let runtime = Runtime::default();
-        let domain = domain("default");
-        install_unpaced_test_domain(&runtime, &domain);
-        let parametrizer = named("by_tenant");
-        let relay = named("orders");
-        let partitioning =
-            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(partitions));
-        for unit in partitioning.units() {
-            let mut branches = Vec::new();
-            for tenant in tenants {
-                let key = string_branch_key("tenant", tenant);
-                let holder = partitioning
-                    .unit_of(&key)
-                    .expect("a resolved partitioning places every key");
-                if holder == unit {
-                    branches.push((key.expect("one string field forms a key"), 1));
-                }
-            }
-            runtime.install_test_branch_partition(
-                &domain,
-                &parametrizer,
-                unit,
-                named("node-1"),
-                branches,
-            );
-        }
-        let fanout = RelayBoundaryFanout::parametrized_with_capacity(
-            &runtime,
-            &domain,
-            &parametrizer,
-            &relay,
-            NonZeroUsize::MIN,
-        );
-        Self {
-            runtime,
-            domain,
-            relay,
-            services: test_partitioned_services_of(fanout, partitioning),
-        }
-    }
-
     /// Registers the graph node `name` as a reader of the relay.
     pub(in crate::runtime::relay_boundary) fn reader(
         &self,
@@ -96,18 +46,6 @@ impl RelayUnderTest {
         self.services
             .fanout
             .register_reader(&test_reader(name), mode)
-    }
-
-    /// Registers the graph node `name` as a reader of one partition of the relay.
-    pub(in crate::runtime::relay_boundary) fn unit_reader(
-        &self,
-        name: &str,
-        mode: AckMode,
-        unit: Unit,
-    ) -> RelayRuntimeFanIn {
-        self.services
-            .fanout
-            .register_unit_reader(&test_reader(name), mode, unit)
     }
 
     /// Holds the registration of every reader the relay has now, as a swap does from before it stops

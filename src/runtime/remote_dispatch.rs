@@ -192,9 +192,6 @@ pub(super) enum RemoteDispatchError {
     /// This node's runtime stopped, and with it the owner of what remote deliveries wait for.
     #[error("the owner of this node's remote correlations ended")]
     CorrelationOwnerEnded,
-    #[cfg(test)]
-    #[error("remote acknowledgement owner could not reserve relay memory")]
-    CorrelationMemory,
     #[error("failed to encode a relay batch for node '{target}'")]
     Encoding { target: ClusterNodeName },
     /// The records, the encoded batch and the encoded request of one ask exceed the node's whole
@@ -287,8 +284,6 @@ impl RemoteDispatchError {
     pub(super) fn nothing_admitted(&self) -> bool {
         match self {
             Self::Unreached { .. } | Self::Unadmitted { .. } | Self::BranchEvicted { .. } => true,
-            #[cfg(test)]
-            Self::CorrelationMemory => false,
             Self::ReceiveBounds { .. }
             | Self::RowAboveReceiveBounds { .. }
             | Self::CorrelationIdentityExhausted

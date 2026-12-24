@@ -246,28 +246,9 @@ fn a_sweep_visits_only_the_positions_a_side_has_claimed() {
 }
 
 #[test]
-fn a_wide_delivery_uses_row_positions_and_refusal_returns_its_memory() {
+fn a_wide_delivery_uses_row_positions_and_returns_its_memory() {
     let owners = RemoteDispatchRegistry::new(1);
-    let capacity = owners.executor.snapshot().relay_memory.capacity_bytes;
-    let occupied = owners
-        .executor
-        .try_reserve(MemoryClass::Relay, capacity)
-        .assured("the fixture reserves exactly its relay budget");
     let (first, completion) = AckSet::root();
-    let refused = owners
-        .register_acks(receiver(), vec![first.clone()])
-        .expect_err("charged record state cannot exceed the relay budget");
-    assert_eq!(
-        *refused.current_context(),
-        RemoteDispatchError::CorrelationMemory
-    );
-    assert_eq!(
-        owners.deliveries.standing().claimed,
-        0,
-        "a memory refusal cannot claim a delivery position"
-    );
-    drop(occupied);
-
     let (last, last_completion) = AckSet::root();
     let mut rows = vec![AckSet::empty(); 9000];
     rows[0] = first;

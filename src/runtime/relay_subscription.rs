@@ -137,9 +137,7 @@ impl RelaySubscriptions {
         self.close_attached();
     }
 
-    #[allow(deprecated)] // until try_update is stabilized
     fn close_attached(&self) {
-        #[allow(deprecated)] // until try_update is stabilized
         self.epoch
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |epoch| {
                 epoch.checked_add(1)

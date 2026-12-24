@@ -30,7 +30,7 @@ use super::{
     relay_binding::BranchesOwner,
     relay_held_messages::RelayHeldMessages,
     relay_part::{PartUse, RelayEnd, RelayPart},
-    relay_readers::{KeptReaders, ReaderEnd, RelayRuntimeFanIn, UnreadBatch, UnreadThen},
+    relay_readers::{KeptReaders, ReaderEnd, RelayRuntimeFanIn, UnreadBatch},
     relay_sending::Sending,
     relay_unit::{LocalReaders, OwnedUnitMetrics, RelayGates, RelayHold, RelayUnit, RouteChange},
     *,
@@ -423,7 +423,6 @@ impl RelayShared {
         self.dropped.load(Ordering::SeqCst)
     }
 
-    #[allow(deprecated)] // until try_update is stabilized
     async fn engage_branch_dispatch_gate(
         &self,
         scope: WasmStateResetScope,
@@ -441,7 +440,6 @@ impl RelayShared {
         if !publication_fence.wait_quiescent().await {
             return None;
         }
-        #[allow(deprecated)] // until try_update is stabilized
         let id = self
             .branch_dispatch_gates
             .next_id

@@ -278,6 +278,23 @@ impl CorrelationModel {
         Some(id)
     }
 
+    /// A delivery takes a position for its records and gives it back with nothing stored in it.
+    /// The identity it had is used up.
+    pub fn abandon_records(&mut self) -> Option<u64> {
+        self.abandon(Kind::Delivery)
+    }
+
+    /// As [`Self::abandon_records`], for the position of an admission.
+    pub fn abandon_admission(&mut self) -> Option<u64> {
+        self.abandon(Kind::Admission)
+    }
+
+    fn abandon(&mut self, kind: Kind) -> Option<u64> {
+        let id = self.claim(kind)?;
+        self.recycle(id, kind);
+        Some(id)
+    }
+
     pub fn close_admission(&mut self, id: u64) {
         if let Some(admission) = self.admissions.get_mut(&id) {
             admission.update = None;

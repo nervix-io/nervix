@@ -22,8 +22,6 @@
 )]
 
 #[cfg(test)]
-use error_stack::ResultExt as _;
-#[cfg(test)]
 use nervix_execution::MemoryClass;
 use nervix_execution::Reservation;
 use nervix_models::RemoteAckTiming;
@@ -638,7 +636,7 @@ impl RemoteDispatchRegistry {
         ))
     }
 
-    /// Stores the records of `acks` at once, or refuses them when the relay budget has no room.
+    /// Stores the records of `acks` at once.
     #[cfg(all(test, not(any(feature = "loom", feature = "shuttle"))))]
     pub(super) fn register_acks(
         &self,
@@ -661,7 +659,7 @@ impl RemoteDispatchRegistry {
         let memory = self
             .executor
             .try_reserve(MemoryClass::Relay, bytes)
-            .change_context(RemoteDispatchError::CorrelationMemory)?;
+            .assured("nothing but a few test records is charged to this registry's executor");
         let position = self.reserve_now(&self.deliveries)?;
         let mut registrations = Vec::with_capacity(acks.len());
         for (row, acks) in acks.iter().enumerate() {

@@ -21,7 +21,7 @@
 )]
 
 use error_stack::Report;
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_interconnect::{RelayDelivery, RelaySliceCursor};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::time::Instant;

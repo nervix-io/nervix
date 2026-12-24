@@ -41,7 +41,7 @@ use nervix_interconnect::{
     RelayAsk, RelayAskWriter, RelayDelivery, RelayMetadata, RelayPayloadBranch, RelayPayloadRoute,
     RelayTurn,
 };
-use nervix_models::RemoteAckTiming;
+use nervix_models::{RemoteAckTiming, RemoteRuntimeRecordMetadata};
 use nervix_primitives::sync::{Mutex, MutexGuard, StdWeak, blocking::OnceLock};
 
 use super::{

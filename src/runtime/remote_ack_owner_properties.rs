@@ -14,7 +14,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::MemoryClass;
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, RemoteAckRegistration,
 };
@@ -240,34 +239,32 @@ impl CorrelationCase {
         self.owners.admit_acks(&registrations, run);
     }
 
-    fn memory_refusal(&mut self, parameter: u8, mask: u8) {
-        let reserved = self
-            .model
-            .memory(self.bytes_per_row, self.bytes_per_delivery);
-        let available = self
-            .memory_capacity
-            .checked_sub(reserved)
-            .assured("bounded deliveries fit in the relay budget");
-        let reservation = self
-            .owners
-            .executor
-            .try_reserve(MemoryClass::Relay, available)
-            .assured("this case is the executor's sole relay-memory owner");
-        let rows = self.rows(1 + usize::from(parameter % 4), mask | 1);
-        self.model.refuse(&rows.records);
-        let error = self
-            .owners
-            .register_acks(Self::node(parameter), rows.acks)
-            .expect_err("record storage cannot fit while the full relay budget is held");
-        assert_eq!(
-            *error.current_context(),
-            RemoteDispatchError::CorrelationMemory
-        );
-        assert_eq!(
-            self.owners.executor.snapshot().relay_memory.reserved_bytes,
-            self.memory_capacity
-        );
-        drop(reservation);
+    /// A delivery takes a position and is given up before anything is stored in it, as one is that
+    /// finds no relay memory before its bound passes.
+    fn abandon(&mut self, parameter: u8) {
+        let (expected, lane) = if parameter % 2 == 0 {
+            (self.model.abandon_records(), &self.owners.deliveries)
+        } else {
+            (self.model.abandon_admission(), &self.owners.admissions)
+        };
+        if expected.is_none() && !self.model.closed {
+            assert_eq!(lane.standing().free, 0);
+            return;
+        }
+        match (expected, self.owners.reserve_now(lane)) {
+            (Some(expected), Ok(reserved)) => {
+                assert_eq!(reserved.id(), expected);
+                self.probes.insert(expected);
+            }
+            (None, Err(error)) => assert_eq!(
+                *error.current_context(),
+                RemoteDispatchError::CorrelationOwnerEnded
+            ),
+            (expected, actual) => {
+                let actual = actual.map(|reserved| reserved.id());
+                panic!("a position differs: expected={expected:?}, actual={actual:?}")
+            }
+        }
     }
 
     /// Sweeps once or many times, after a newer run replaced a receiver run or membership removed
@@ -354,7 +351,7 @@ impl CorrelationCase {
             }
             12 => self.sweep(selection, parameter),
             13 => assert_eq!(self.owners.holds_ack(id), self.model.holds(id)),
-            14 => self.memory_refusal(parameter, mask),
+            14 => self.abandon(parameter),
             _ => self.shutdown(),
         }
     }
