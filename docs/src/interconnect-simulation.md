@@ -187,8 +187,15 @@ not move while that read is in flight, but the host's other tasks keep running, 
 them run before its result arrives depends on the real thread, not the seed. The connection carrying
 the archive would then cut it into simulated TCP segments differently from run to run, and every
 segment draws its latency from the seed, so one segment more or fewer moves every later delay of
-the run. Building the archive keeps Tokio's file API: it happens before the upload opens its stream,
-and it sends nothing.
+the run.
+
+The client builds the archive through the same dispatch, although building sends nothing. Each
+wake-up from a real thread is one more look of the host's scheduler for work, and how many there are
+depends on how fast that thread is. Once in 31 looks, Tokio's scheduler takes a wake-up from outside
+its runtime, such as an arriving packet, before the tasks that are ready on the host. So one look
+more or fewer during the build can decide, many simulated seconds later, whether the host sends a
+packet before or after it reads another one in the same step. A plan uploads through the suite's
+`upload`, which fails the run when the observer's runtime has started a blocking thread.
 
 A node reads the module a WASM processor pins through its executor's ordinary blocking call, which
 runs as a task of the host in this build, for the same reason. On a real thread the machine would

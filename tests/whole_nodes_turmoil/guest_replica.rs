@@ -21,7 +21,7 @@ use super::{
     CellView, Client, ClientProducerLimits, ClusterNodeName, Fault, FaultRequest, Instant, NODES,
     NonZeroU32, NonZeroU64, POLL, ParseAsType, Producer, ProducerOutcome, READY, SchemaField,
     SemanticTrace, StateInspectionResult, StateTableColumnScope, StdArc, command, consume_budget,
-    described_owner, domain, host_name, mpsc, request, sleep, timeout,
+    described_owner, domain, host_name, mpsc, request, sleep, timeout, upload,
 };
 
 /// The branches whose rows take turns through the whole check.
@@ -162,13 +162,7 @@ async fn start_counting(client: &Client, leader: &str, resource_dir: &Path) -> i
     command(client, "CREATE UNPACED DOMAIN replay_domain;").await?;
     client.set_domain(Some(domain())).await;
     command(client, "CREATE RESOURCE counting_guest;").await?;
-    let uploaded = client
-        .upload_resource_from_directory("counting_guest", resource_dir, |_| {})
-        .await
-        .map_err(|report| io::Error::other(report.into_error()))?;
-    if !uploaded.succeeded() {
-        return Err(io::Error::other(uploaded.message));
-    }
+    upload(client, "counting_guest", resource_dir).await?;
     command(client, "BEGIN;").await?;
     command(client, COUNTING_GRAPH).await?;
     command(client, "COMMIT;").await?;

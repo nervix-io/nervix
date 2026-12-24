@@ -31,7 +31,7 @@ use nervix_server::ConfiguredFaultInjection;
 
 use super::{
     Fault, FaultRequest, NODES, POLL, READY, SemanticTrace, WORKSPACE, command, domain, host_name,
-    mpsc, request, wait_for_status_line,
+    mpsc, request, upload, wait_for_status_line,
 };
 
 /// The directory whose guest counts the records of its branch and saves that count after each. The
@@ -199,20 +199,8 @@ async fn start_counting_graph(
     command(session, "CREATE UNPACED DOMAIN replay_domain;").await?;
     session.set_domain(Some(domain())).await;
     command(session, "CREATE RESOURCE counting_guest;").await?;
-    let uploaded = session
-        .upload_resource_from_directory(
-            "counting_guest",
-            Path::new(WORKSPACE).join(COUNTING_GUEST),
-            |_| {},
-        )
-        .await
-        .map_err(|report| io::Error::other(report.into_error()))?;
-    if !uploaded.succeeded() {
-        return Err(io::Error::other(format!(
-            "the counting guest was not uploaded: {}",
-            uploaded.message
-        )));
-    }
+    let guest = Path::new(WORKSPACE).join(COUNTING_GUEST);
+    upload(session, "counting_guest", &guest).await?;
     command(session, "BEGIN;").await?;
     command(session, COUNTING_GRAPH).await?;
     command(session, "COMMIT;").await?;

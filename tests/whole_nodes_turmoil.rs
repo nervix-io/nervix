@@ -3269,16 +3269,9 @@ async fn resource_join_plan(
     command(observer, "CREATE DOMAIN replay_domain;").await?;
     observer.set_domain(Some(domain())).await;
     command(observer, "CREATE RESOURCE event_archive;").await?;
-    let uploaded = timeout(
-        READY,
-        observer.upload_resource_from_directory("event_archive", resource_dir, |_| {}),
-    )
-    .await
-    .map_err(|_| io::Error::other("the upload did not complete on the two live nodes"))?
-    .map_err(|report| io::Error::other(report.into_error()))?;
-    if !uploaded.succeeded() {
-        return Err(io::Error::other(uploaded.message));
-    }
+    timeout(READY, upload(observer, "event_archive", &resource_dir))
+        .await
+        .map_err(|_| io::Error::other("the upload did not complete on the two live nodes"))??;
     trace.record("observer", format!("uploaded while {joiner} was stopped"));
 
     request(&faults, Fault::Restart(joiner)).await?;
@@ -6038,6 +6031,37 @@ async fn observe_leader(
     })
     .await
     .map_err(|_| io::Error::other("the session never observed an elected leader"))
+}
+
+/// Uploads `directory` from the observer as the next version of `resource`.
+///
+/// The observer is a simulated host too, so its client's file work has to stay on it. A blocking
+/// thread of Tokio's wakes the host at a moment no seed chooses, which can change the order of its
+/// packets long after the upload. Two runs only sometimes differ by that, so this looks for the
+/// thread itself.
+async fn upload(client: &Client, resource: &str, directory: &Path) -> io::Result<()> {
+    let uploaded = client
+        .upload_resource_from_directory(resource, directory, |_| {})
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))?;
+    if !uploaded.succeeded() {
+        return Err(io::Error::other(format!(
+            "{resource} was not uploaded: {}",
+            uploaded.message
+        )));
+    }
+    // The runner refuses to run a build without this flag, so no run goes without this look.
+    #[cfg(tokio_unstable)]
+    {
+        let runtime = nervix_primitives::runtime::Handle::current();
+        let threads = runtime.metrics().num_blocking_threads();
+        if threads > 0 {
+            return Err(io::Error::other(format!(
+                "the upload of {resource} left the simulated host for {threads} real threads"
+            )));
+        }
+    }
+    Ok(())
 }
 
 async fn command(client: &Client, query: &str) -> io::Result<CommandOutcome> {
