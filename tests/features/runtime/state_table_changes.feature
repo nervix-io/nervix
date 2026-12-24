@@ -1227,6 +1227,178 @@ Feature: Deleting rows of a state table while the graph keeps running
       | 1            |
       | 3            |
 
+  # The producer decides where a key lies when a parametrizer inherits its partitions from Kafka. Beta is
+  # still written to its old place after the topic grew, and to its new one as well, so partitions 1 and 5
+  # both keep rows of beta. Quiet is not written again, which keeps the change of the count open. Partition
+  # 1 then starts anew on another node and no longer knows which of its keys were written since the change.
+  # A delete still has to reach beta in both partitions.
+  Scenario: A key that two partitions keep after their Kafka topic grew is forgotten in both
+    Given Kafka is running
+    And runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "kept_twice_{{test_id}}" exists with 4 partitions
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA event ( tenant STRING, txn_id I64, attempt I64 );
+      CREATE SCHEMA dedup_key ( txn_id I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, txn_id integer, attempt integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR reader
+        FROM broker TOPIC 'kept_twice_{{test_id}}'
+        OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION
+        MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 5s
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR remembered FROM incoming
+        DEDUPLICATE ON SCHEMA dedup_key INHERIT txn_id
+        MAX TIME 1h PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION unique_sub TO unique_events;
+      START;
+      """
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      partitions: 4
+      external partitions: 4
+      partition epoch: 1
+      """
+    And within "60s" every instance of ingestor "reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "kept_twice_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","txn_id":1,"attempt":1}
+      """
+    And Kafka message is published to topic "kept_twice_{{test_id}}" partition 2
+      """
+      {"tenant":"quiet","txn_id":1,"attempt":1}
+      """
+    Then within "30s" the relay subscription receives payloads
+      """
+      key={"tenant":"beta"} payload={"attempt":1,"tenant":"beta","txn_id":1}
+      key={"tenant":"quiet"} payload={"attempt":1,"tenant":"quiet","txn_id":1}
+      """
+    When Kafka topic "kept_twice_{{test_id}}" partition count is changed to 8
+    Then within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" contains
+      """
+      partitions: 8
+      external partitions: 8
+      partition epoch: 2
+      previous partitions: 4
+      """
+    And within "60s" every instance of ingestor "reader" reports running and ready on its scheduled owner
+    When Kafka message is published to topic "kept_twice_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","txn_id":2,"attempt":1}
+      """
+    Then within "30s" the relay subscription receives payloads
+      """
+      key={"tenant":"beta"} payload={"attempt":1,"tenant":"beta","txn_id":2}
+      """
+    # Partition 5 has never seen beta, so it lets transaction 1 through and remembers it as well.
+    When Kafka message is published to topic "kept_twice_{{test_id}}" partition 5
+      """
+      {"tenant":"beta","txn_id":1,"attempt":2}
+      """
+    And Kafka message is published to topic "kept_twice_{{test_id}}" partition 5
+      """
+      {"tenant":"beta","txn_id":3,"attempt":1}
+      """
+    Then within "30s" the relay subscription receives payloads
+      """
+      key={"tenant":"beta"} payload={"attempt":2,"tenant":"beta","txn_id":1}
+      key={"tenant":"beta"} payload={"attempt":1,"tenant":"beta","txn_id":3}
+      """
+    # Whichever node runs partition 1, one of the two moves takes it to another one.
+    When these Plexus commands are executed on the leader node
+      """
+      RELOCATE DEDUPLICATOR remembered PARTITION 1 ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE DEDUPLICATOR remembered PARTITION 1 ONTO NODE node-2 IGNORE PREFERENCES;
+      RELOCATE RELAY incoming PARTITION 1 ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY incoming PARTITION 1 ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    # A SHOW lists beta in partition 5 alone, and the delete reaches it in both.
+    Given client "operator" is connected to node "node-3"
+    Then within "60s" client "operator" sees deduplicator "remembered" hold 3 rows
+    When client "operator" begins this state change in the background
+      """
+      DELETE DEDUPLICATOR remembered STATE keys WHERE state.txn_id = 1;
+      """
+    Then within "60s" the background state change ends
+    And the typed state change report is
+      """
+      delete keys of deduplicator remembered
+      partition 0: applied, examined 0, changed 0, rows 0, in flight 0
+      partition 1: applied, examined 1, changed 1, rows 1, in flight 0
+      partition 2: applied, examined 1, changed 1, rows 1, in flight 0
+      partition 3: applied, examined 0, changed 0, rows 0, in flight 0
+      partition 4: applied, examined 0, changed 0, rows 0, in flight 0
+      partition 5: applied, examined 1, changed 1, rows 1, in flight 0
+      partition 6: applied, examined 0, changed 0, rows 0, in flight 0
+      partition 7: applied, examined 0, changed 0, rows 0, in flight 0
+      """
+    When client "operator" begins this state change in the background
+      """
+      DELETE RELAY incoming MATERIALIZED STATE record WHERE branch.tenant = 'beta';
+      """
+    Then within "60s" the background state change ends
+    And the typed state change report is
+      """
+      delete record of relay incoming
+      partition 0: applied, examined 0, changed 0, rows 0, in flight 0
+      partition 1: applied, examined 1, changed 1, rows 1, in flight 0
+      partition 2: applied, examined 0, changed 0, rows 0, in flight 0
+      partition 3: applied, examined 0, changed 0, rows 0, in flight 0
+      partition 4: applied, examined 0, changed 0, rows 0, in flight 0
+      partition 5: applied, examined 1, changed 1, rows 1, in flight 0
+      partition 6: applied, examined 0, changed 0, rows 0, in flight 0
+      partition 7: applied, examined 0, changed 0, rows 0, in flight 0
+      """
+    And within "30s" client "operator" sees deduplicator "remembered" hold 1 rows
+    # Each partition lets transaction 1 through again and still knows the other one.
+    When Kafka message is published to topic "kept_twice_{{test_id}}" partition 5
+      """
+      {"tenant":"beta","txn_id":3,"attempt":2}
+      """
+    And Kafka message is published to topic "kept_twice_{{test_id}}" partition 5
+      """
+      {"tenant":"beta","txn_id":1,"attempt":3}
+      """
+    And Kafka message is published to topic "kept_twice_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","txn_id":2,"attempt":2}
+      """
+    And Kafka message is published to topic "kept_twice_{{test_id}}" partition 1
+      """
+      {"tenant":"beta","txn_id":1,"attempt":4}
+      """
+    Then within "30s" the relay subscription receives payloads
+      """
+      key={"tenant":"beta"} payload={"attempt":3,"tenant":"beta","txn_id":1}
+      key={"tenant":"beta"} payload={"attempt":4,"tenant":"beta","txn_id":1}
+      """
+    And the relay subscription does not receive a payload within "1s"
+    # Quiet's next record ends the change of the count. From then on a SHOW lists beta in both partitions.
+    When Kafka message is published to topic "kept_twice_{{test_id}}" partition 2
+      """
+      {"tenant":"quiet","txn_id":1,"attempt":2}
+      """
+    Then within "30s" the relay subscription receives payloads
+      """
+      key={"tenant":"quiet"} payload={"attempt":2,"tenant":"quiet","txn_id":1}
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    And within "30s" client "operator" sees deduplicator "remembered" hold 5 rows
+
   # Beta's records move from partition 1 to 5 as soon as the new count applies. One of them is held before
   # partition 1 gives it away, the other after that and before partition 5 stores it.
   Scenario Outline: A record that moves to another partition during a delete is dropped once and does not come back across <cluster_size> nodes

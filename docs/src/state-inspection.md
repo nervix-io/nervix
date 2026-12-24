@@ -698,9 +698,10 @@ keys, and only a record shows where one belongs. While older and newer records o
 side by side, two units can each have a `beta` of their own, with rows of their own. The statement
 changes both. Every unit goes first, with the branches it holds until a record shows where they
 belong, and every unit goes second, with the ones a record gave it. The reply counts `beta` in each
-of the two partitions, with the rows it lost there. A relay's consumer reads the newest record of a
-key, so once that one is deleted, it reads the older record of the other unit if the condition left
-it.
+of the two partitions, with the rows it lost there. It can count more rows than the `SHOW` before it
+listed, because a `SHOW` lists such a `beta` in only one of the two partitions until the partition
+count has finished changing. A relay's consumer reads the newest record of a key, so once that one
+is deleted, it reads the older record of the other unit if the condition left it.
 
 A relay's old unit keeps its copy of a record until the new unit has stored its own, and a consumer
 that finds no record in the new unit reads the old copy. A record is therefore deleted in its new
@@ -712,8 +713,8 @@ unit that holds it until the handover has ended, and the statement waits for it.
 Each range waits for its slowest unit. A unit that starts anew no longer knows which branches it took
 over. If the units on both sides of one branch's move start anew in the moment between the take-over
 and the old unit's forgetting, the branch can be skipped. With inherited partitions, the same can
-happen to a branch that two units have, when one of them starts anew between its two turns. A `SHOW`
-with the same condition lists what is left.
+happen to a branch that two units have, when one of them starts anew between its two turns. Once the
+partition count has finished changing, a `SHOW` with the same condition lists what is left.
 
 ### Ending A Change Early
 
