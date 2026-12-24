@@ -760,7 +760,8 @@ retry policy's optional `GIVE UP AFTER`, the client emitter description a forwar
 receives with that limit, and the dataflow node status that says whether an emitter's retried
 failure is a misconfiguration and how long remains before it gives up its oldest retried unit,
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
-and claimed key counts, the two claim requests of a partition transition, the
+and claimed key counts, the two claim requests of a partition transition with the release of one key
+and the forget of several, the
 `branch_publication` request with the revision a change follows and its answer with the revision a
 follower holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
 entity gate's drain with the hold it asks about, a paused domain's with the revision that paused it,
@@ -899,7 +900,7 @@ every kind of command that others wait for:
 
 | Use | Reserved slots | What its answer may wait for |
 | --- | ---: | --- |
-| Claims on a processor's or a relay's state | 32 | The branch's last work: its activity reports, and room in the next relay for its output |
+| Claims on a processor's or a relay's state | 32 | The branch's last work: its activity reports, and room in the next relay for its output. For a forget also a save on the node that answers |
 | Shared commands, among them branch placements and activity reports | 32 | A claim of the partition's owner on another partition, and what the owner tells its followers |
 | Claims of one partition's owner on another partition | 32 | What the other partition's owner tells its followers |
 | What a partition's owner tells its followers | 32 | The pages of the owner's complete table |
@@ -907,15 +908,16 @@ every kind of command that others wait for:
 
 Apart from the two commands named below, a command waits only for commands further down this table,
 never for one of its own kind or above it. Their waits therefore cannot form a circle, however many
-placements are in motion. The order is what rules a circle out, not the number of slots. If
-placements shared their slots with what an owner tells its followers, two nodes that place many
-branches at once could stop each other for good: every slot in both directions would hold a
-placement that waits for an owner, and every owner would wait for a slot to tell its followers. A
-new command that sends another command before it answers joins this table above everything it waits
-for. The held questions of [Awaited Materialized Units](#awaited-materialized-units) and [Awaited
-Partition Holdings](#awaited-partition-holdings) send no command before they answer: their owners
-wait only for what their own node announces. So they take shared slots, at most one each per pair of
-nodes, and need no row of their own.
+placements are in motion. The save a forget waits for takes part in no circle either: it waits for
+its node's own memory and store, never for a command. The order is what rules a circle out, not the
+number of slots. If placements shared their slots with what an owner tells its followers, two nodes
+that place many branches at once could stop each other for good: every slot in both directions would
+hold a placement that waits for an owner, and every owner would wait for a slot to tell its
+followers. A new command that sends another command before it answers joins this table above
+everything it waits for. The held questions of [Awaited Materialized
+Units](#awaited-materialized-units) and [Awaited Partition Holdings](#awaited-partition-holdings)
+send no command before they answer: their owners wait only for what their own node announces. So
+they take shared slots, at most one each per pair of nodes, and need no row of their own.
 
 Two commands wait for more than that:
 
@@ -2959,7 +2961,11 @@ owner answers through the actual state handle published when that placement was 
 the revision, length and BLAKE3 digest of the newer checkpoint its state store holds, or with
 nothing when the replica is current. An owner stores a revision before it announces or offers it,
 so the description never needs the checkpoint's bytes in memory: a checkpoint stored in pieces
-carries its length and digest in its header, and one stored whole is at most one chunk.
+carries its length and digest in its header, and one stored whole is at most one chunk. A unit's
+branch lifecycle can be the exception. While the store already keeps a later one, which the unit
+saved for its own node to [confirm a forget](./data-plane-concurrency.md#confirming-a-forget), the
+owner describes and streams the one its replicas are told of from memory, where it holds that one
+until the unit's next regular snapshot.
 
 Branch-aggregate metrics retain the exact encoded bytes first selected for each dirty revision;
 elapsed times are captured once. Describing, streaming and persisting that revision therefore
@@ -2970,12 +2976,12 @@ receive window lets the owner keep sixteen default chunks in flight. Bandwidth, 
 therefore paces a large checkpoint, and a loaded replica fetches a 40 MiB guest save in 40 window
 round trips rather than 640. Neither side holds the whole checkpoint, and no size bound applies to
 the transfer. The owner reads the described revision from its state store one chunk at a time, or
-slices a guest save it already holds, and charges each chunk to `bulk` while the chunk is in
-flight. The replica writes each chunk to its own store as it arrives, holding about one chunk, and
-waits for room in `bulk` when memory is short. The written chunks become the replica's checkpoint
-only once the last one has arrived and the stream's declared length, received length and digest
-all match, in one assignment-fenced installation that is durable before its acknowledgement; a cut
-or corrupted stream leaves the previous checkpoint in place, and the unselected chunks are deleted.
+slices a guest save or a branch lifecycle it already holds, and charges each chunk to `bulk` while
+the chunk is in flight. The replica writes each chunk to its own store as it arrives, holding about
+one chunk, and waits for room in `bulk` when memory is short. The written chunks become the replica's
+checkpoint only once the last one has arrived and the stream's declared length, received length and
+digest all match, in one assignment-fenced installation that is durable before its acknowledgement; a
+cut or corrupted stream leaves the previous checkpoint in place, and the unselected chunks are deleted.
 Only a node that decodes a copy, to run its unit after a takeover or to project or apply it,
 reserves the copy's exact size from `restore_metadata`, once, before it reads the copy, and holds
 nothing of the class while it waits. A destination whose whole `restore_metadata` pool is smaller
@@ -3066,11 +3072,11 @@ waits when it is busy; an announcement of a placement the replica holds no state
 The announcements of a branch-keyed entity's lifecycle and branch checkpoints wake the entity's one
 replica task, which takes the newest announcement of each at the start of its next round and
 fetches or acknowledges each announced revision then. The owner also offers `BranchCheckpointsChanged`,
-its newest lifecycle revision and how far its catalog of the entity's branch checkpoints reached, to
-each replica that takes the entity's offers, at most once every `--runtime-state-publication-interval`
-while the entity's branches change; a round it alone starts asks for the lifecycle or reads the
-catalog only when the replica lacks what the offer names. The branch states of an entity share the
-readiness of its lifecycle placement.
+the revision of the lifecycle it tells its replicas of and how far its catalog of the entity's branch
+checkpoints reached, to each replica that takes the entity's offers, at most once every
+`--runtime-state-publication-interval` while the entity's branches change; a round it alone starts
+asks for the lifecycle or reads the catalog only when the replica lacks what the offer names. The
+branch states of an entity share the readiness of its lifecycle placement.
 
 A replica tells the owner which copy it holds in a `StateReplicationAck`, for every kind of state
 through `Runtime::acknowledge_replica_copy`. The dispatcher sends it until the owner takes it or

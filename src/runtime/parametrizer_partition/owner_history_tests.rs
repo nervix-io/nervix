@@ -24,7 +24,7 @@ use std::{
 use nervix_checkpoint_replication::AnnouncerStep;
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, RemoteOperationFailure,
+    PartitionClaimOutcome, PartitionClaimSubject, PartitionTransitionAnswer, RemoteOperationFailure,
 };
 use nervix_models::{
     CheckpointLineage, ClusterSchedule, ParametrizerPartitionEpoch, ResolvedParametrizerPartitions,
@@ -438,7 +438,10 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
         .await
         .expect("the partition's owner releases its key");
     assert!(
-        matches!(released, PartitionClaimOutcome::Released { .. }),
+        matches!(
+            released,
+            PartitionTransitionAnswer::Claim(PartitionClaimOutcome::Released { .. })
+        ),
         "the owner hands the key's branch over, found {released:?}"
     );
 

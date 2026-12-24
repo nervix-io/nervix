@@ -71,6 +71,17 @@ impl Drop for NamedPartitionSuccessions {
     }
 }
 
+impl BranchTableView {
+    /// The incarnation of `key`'s branch, unless the branch drains: a claimant partition holds it
+    /// then.
+    fn living_incarnation(&self, key: &BranchKey) -> Option<u64> {
+        match self.entry(key) {
+            Some(entry) if !entry.draining => Some(entry.incarnation),
+            _ => None,
+        }
+    }
+}
+
 impl ParametrizerPartitionService {
     /// What `revision` makes of this partition. Nothing when its owner keeps the list, as
     /// [`Runtime::install_parametrizer_partitions`] keeps its service then.

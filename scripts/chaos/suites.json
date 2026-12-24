@@ -981,6 +981,13 @@
           "run": ["moved-branch", "--nodes", "3"]
         },
         {
+          "id": "moved-branch-holder-crash",
+          "shard": 4,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the partitions that confirmed a forget before they saved it; budget estimated before the first CI measurement",
+          "run": ["moved-branch", "--nodes", "3", "--fault", "holder-crash"]
+        },
+        {
           "id": "replaced-state",
           "shard": 13,
           "budget_minutes": 12,
@@ -996,7 +1003,7 @@
         },
         {
           "id": "resumed-owner",
-          "shard": 4,
+          "shard": 8,
           "budget_minutes": 12,
           "note": "the chaos reproduction of a server that comes back after it was replaced and gave a relay up before the records an error arm had collected for it could leave",
           "run": ["resumed-owner"]

@@ -218,6 +218,23 @@ impl FollowerNews for Runtime {
 }
 
 impl Runtime {
+    /// Read the table of `owner`, the one this node's service follows, and discard it when the
+    /// service follows another one by the time it arrived.
+    pub(super) async fn fetch_followed_view(
+        &self,
+        subject: &BranchPartitionSubject,
+        owner: &ClusterNodeName,
+        expected_version: Option<u64>,
+    ) -> error_stack::Result<BranchTableView, BranchOwnershipError> {
+        let view = self
+            .fetch_branch_partition_view(subject, owner, expected_version)
+            .await?;
+        if self.branch_partition_owner(subject)? != *owner {
+            return Err(Report::new(BranchOwnershipError::Unavailable));
+        }
+        Ok(view)
+    }
+
     /// Take the news of a partition's owner, which `peer` sent, into this node's view of its table,
     /// as [`ParametrizerPartitionService::take_news`] does.
     pub(crate) async fn answer_branch_publication(
