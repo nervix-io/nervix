@@ -985,6 +985,11 @@ artifact, so it is not an independently persisted or user-editable graph.
 
 ## Task Dependency Binding
 
+The endpoint plan resolves the domain's VHOST, path and declared kind. A running domain publishes
+its Prometheus routes on every node through the same revision as its HTTP and WebSockets routes.
+Each Prometheus endpoint has its own measurement registry on that node. Domain stop and endpoint
+removal withdraw its routes through ordinary endpoint publication.
+
 Installation publishes the bound error arms inside the domain routing snapshot. A failed record
 retains that snapshot while the arms of its route handle it. Entity state identity and
 checkpoint primary/executors/replicas publish through one stable assignment slot before reset callbacks;

@@ -2481,8 +2481,8 @@ pub struct CreateEndpoint {
 
 /// The endpoint head and the signaling data that head permits.
 ///
-/// `Protocol` is a name in a Model, a selected reference in an editor, and the
-/// prepared protocol in an execution route. Each stage preserves the same kind.
+/// `Protocol` is a name in a Model and a selected reference in an editor.
+/// An installed WebSockets route resolves the name to a compiled protocol.
 ///
 /// ```
 /// use nervix_models::{EndpointKind, EndpointType, SignalingProtocolName};
@@ -2494,7 +2494,7 @@ pub struct CreateEndpoint {
 /// assert_eq!(websocket.endpoint_type(), EndpointType::Websockets);
 /// ```
 ///
-/// The HTTP kind has no signaling field:
+/// Only the WebSockets kind has a signaling field.
 ///
 /// ```compile_fail
 /// use nervix_models::{EndpointKind, SignalingProtocolName};
@@ -2510,6 +2510,7 @@ pub enum EndpointKind<Protocol = SignalingProtocolName> {
     Websockets {
         signaling_protocol: Option<Protocol>,
     },
+    Prometheus,
 }
 
 impl<Protocol> EndpointKind<Protocol> {
@@ -2518,13 +2519,14 @@ impl<Protocol> EndpointKind<Protocol> {
         match self {
             Self::Http => EndpointType::Http,
             Self::Websockets { .. } => EndpointType::Websockets,
+            Self::Prometheus => EndpointType::Prometheus,
         }
     }
 
     /// The signaling data carried only by a WebSockets endpoint.
     pub fn signaling_protocol(&self) -> Option<&Protocol> {
         match self {
-            Self::Http => None,
+            Self::Http | Self::Prometheus => None,
             Self::Websockets { signaling_protocol } => signaling_protocol.as_ref(),
         }
     }
@@ -2555,6 +2557,7 @@ impl<Protocol> std::fmt::Display for EndpointKind<Protocol> {
 pub enum EndpointType {
     Websockets,
     Http,
+    Prometheus,
 }
 
 impl EndpointType {
@@ -2564,6 +2567,7 @@ impl EndpointType {
         match self {
             Self::Websockets => ConnectorKind::Websockets,
             Self::Http => ConnectorKind::Http,
+            Self::Prometheus => ConnectorKind::Prometheus,
         }
     }
 }

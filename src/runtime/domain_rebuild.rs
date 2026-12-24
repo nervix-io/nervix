@@ -25,7 +25,7 @@ use super::{
     relay_repartition::relay_transitions, runtime_lifecycle::ExecutionRoutes,
     signaling_protocols::DomainSignalingProtocols, state_change::StateChangeCounters, *,
 };
-use crate::emitter_execution_plan::EmitterInputUnits;
+use crate::{emitter_execution_plan::EmitterInputUnits, registry::PlannedEndpoint};
 
 /// One locally placed emitter unit a rebuild starts, with the relay consumers it reads.
 struct EmitterSpec {
@@ -128,7 +128,8 @@ impl Runtime {
 
         let mut endpoint_routes = HashMap::new();
         for endpoint in plan.endpoints.values() {
-            let route = EndpointRoute::declared(endpoint, &signaling_protocols)
+            let route = self
+                .prepare_endpoint_route(domain, endpoint, &signaling_protocols)
                 .assured("the domain plan resolved each endpoint signaling protocol");
             endpoint_routes.insert(endpoint.name.clone(), route);
         }
@@ -181,7 +182,8 @@ impl Runtime {
                     }
                 }
             }
-            if let Some(route) = EndpointRoute::declared(endpoint, &signaling_protocols) {
+            let route = self.prepare_endpoint_route(domain, endpoint, &signaling_protocols);
+            if let Some(route) = route {
                 routes.insert(endpoint.name.clone(), route);
             }
         }
@@ -189,6 +191,26 @@ impl Runtime {
             routes,
             signaling_protocols,
         }
+    }
+
+    /// Resolves a declaration while keeping its installed registry across revisions of a running
+    /// domain.
+    fn prepare_endpoint_route(
+        &self,
+        domain: &DomainName,
+        endpoint: &PlannedEndpoint,
+        protocols: &DomainSignalingProtocols,
+    ) -> Option<EndpointRoute> {
+        let previous_registry = if let nervix_models::EndpointKind::Prometheus = endpoint.kind
+            && let Some(execution) = self.inner.executions.get(domain)
+            && !execution.passive_only
+            && let Some(route) = execution.endpoint_routes.get(&endpoint.name)
+        {
+            route.kind.prometheus_registry().cloned()
+        } else {
+            None
+        };
+        EndpointRoute::declared(endpoint, protocols, previous_registry)
     }
 
     /// The fan-out of `relay`, kept across rebuilds so buffered batches and attached consumers
