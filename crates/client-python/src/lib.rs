@@ -36,6 +36,7 @@
 mod arrow;
 mod batch;
 mod clock;
+mod cluster_status;
 mod command_reports;
 mod endpoint;
 mod entity_labels;
@@ -66,6 +67,7 @@ fn nervix_client(module: &Bound<'_, PyModule>) -> PyResult<()> {
     node_inspection::register(module)?;
     command_reports::register(module)?;
     state_change::register(module)?;
+    cluster_status::register(module)?;
     clock::register(module)?;
     notice::register(module)?;
     endpoint::register(module)?;

@@ -373,6 +373,10 @@ impl ExecutionNode {
 /// A complete, in-memory revision; every plan and assignment comes from the same schedule.
 pub(crate) struct ExecutionRevision {
     pub(crate) domain: DomainName,
+    /// The committed runtime revision this was planned from, which every node numbers alike. It is
+    /// absent for a schedule no committed revision carries, as one planned ahead of its commit, and
+    /// no part of the schedule's identity: a later revision can leave this domain as it is.
+    pub(crate) runtime_revision: Option<u64>,
     pub(crate) source_digest: [u8; 32],
     pub(crate) nodes: IndexMap<NodeRef, ExecutionNode>,
     pub(crate) activation: DomainActivationPlan,
@@ -438,14 +442,25 @@ impl ExecutionRevision {
         Self::from_scheduled(&scheduled)
     }
 
-    /// Plans the domain's Models with each of its units where its committed record places it.
+    #[cfg(test)]
     pub(crate) fn from_scheduled(
         scheduled: &ScheduledDomain,
+    ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
+        Self::from_scheduled_at(scheduled, None)
+    }
+
+    /// Plans the domain's Models with each of its units where its committed record places it.
+    /// `runtime_revision` is the committed runtime revision that carries `scheduled`, when one
+    /// does.
+    fn from_scheduled_at(
+        scheduled: &ScheduledDomain,
+        runtime_revision: Option<u64>,
     ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
         Self::planned(
             scheduled,
             OwnedModels::of(&scheduled.schedule)?,
             BTreeSet::new(),
+            runtime_revision,
         )
     }
 
@@ -467,6 +482,7 @@ impl ExecutionRevision {
             scheduled,
             committed.owned_models.clone(),
             released_ingestors,
+            committed.runtime_revision,
         )
     }
 
@@ -474,6 +490,7 @@ impl ExecutionRevision {
         scheduled: &ScheduledDomain,
         owned_models: OwnedModels,
         released_ingestors: BTreeSet<DomainNodeRef>,
+        runtime_revision: Option<u64>,
     ) -> error_stack::Result<Arc<Self>, ExecutionRevisionError> {
         let ScheduledDomain {
             schedule,
@@ -535,6 +552,7 @@ impl ExecutionRevision {
             .collect();
         Ok(Arc::new(Self {
             domain: domain.clone(),
+            runtime_revision,
             source_digest,
             nodes,
             activation,
@@ -670,7 +688,7 @@ impl PlannedClusterRevision {
     pub(crate) fn of(
         desired: &ClusterSchedule,
     ) -> error_stack::Result<Self, ExecutionRevisionError> {
-        InstalledSchedule::default().changes(desired)
+        InstalledSchedule::default().changes(desired, None)
     }
 
     /// The schedule `domain`'s execution runs once it runs its change of this plan of `desired`.
@@ -701,6 +719,9 @@ impl PlannedClusterRevision {
 /// beside what the node serves now.
 #[derive(Clone, Copy)]
 pub(crate) struct CommittedRevision<'a> {
+    /// The number every node knows the revision by. It is absent for a schedule no committed
+    /// revision carries, which only a test applies.
+    pub(crate) runtime_revision: Option<u64>,
     pub(crate) schedule: &'a ClusterSchedule,
     pub(crate) domains: &'a BTreeMap<DomainName, DomainState>,
 }
@@ -747,13 +768,15 @@ impl InstalledSchedule {
     }
 
     /// The change that brings each domain of `desired` to it from what its execution runs.
+    /// `runtime_revision` is the committed runtime revision that carries `desired`, when one does.
     fn changes(
         &self,
         desired: &ClusterSchedule,
+        runtime_revision: Option<u64>,
     ) -> error_stack::Result<PlannedClusterRevision, ExecutionRevisionError> {
         let mut domains = BTreeMap::new();
         for (domain, scheduled) in &desired.domains {
-            let revision = ExecutionRevision::from_scheduled(scheduled)?;
+            let revision = ExecutionRevision::from_scheduled_at(scheduled, runtime_revision)?;
             domains.insert(domain.clone(), self.change(domain, scheduled, revision));
         }
         Ok(PlannedClusterRevision {
@@ -802,7 +825,7 @@ impl InstalledSchedule {
         committed: CommittedRevision<'_>,
         served: &ServedHostnames,
     ) -> error_stack::Result<PlannedClusterRevision, ExecutionRevisionError> {
-        let mut planned = self.changes(committed.schedule)?;
+        let mut planned = self.changes(committed.schedule, committed.runtime_revision)?;
         let transfers = HostnameTransferQuestion {
             node,
             served,
@@ -1657,6 +1680,31 @@ mod tests {
         ));
     }
 
+    /// Every domain a committed revision plans names that revision, a domain the revision leaves as
+    /// it is included, and that name is no part of what identifies the domain's execution.
+    #[test]
+    fn a_planned_domain_names_its_committed_revision_and_keeps_its_identity() {
+        let schedule = ClusterSchedule::from_iter([schedule(nonzero!(2usize))]);
+        let mut installed = InstalledSchedule::default();
+        let first = plan_of_revision(&installed, &schedule, Some(7));
+        let built = change_of(&first, "testing");
+        assert_eq!(built.revision.runtime_revision, Some(7));
+        installed.record_attempt(&first, &schedule, &every_revision_of(&first));
+
+        let later = plan_of_revision(&installed, &schedule, Some(8));
+        let unchanged = change_of(&later, "testing");
+        assert!(matches!(unchanged.delta, ExecutionDelta::Unchanged));
+        assert_eq!(unchanged.revision.runtime_revision, Some(8));
+        assert_eq!(
+            unchanged.revision.source_digest,
+            built.revision.source_digest
+        );
+        assert_eq!(
+            unchanged.predecessor_digest,
+            Some(built.revision.source_digest)
+        );
+    }
+
     /// The source digest of every domain execution of `plan`, as the runtime reports them once it
     /// applied the whole plan.
     fn every_revision_of(plan: &PlannedClusterRevision) -> BTreeMap<DomainName, [u8; 32]> {
@@ -1673,10 +1721,21 @@ mod tests {
         installed: &InstalledSchedule,
         desired: &ClusterSchedule,
     ) -> PlannedClusterRevision {
+        plan_of_revision(installed, desired, None)
+    }
+
+    /// As [`plan_without_endpoints`], with `desired` as committed runtime revision
+    /// `runtime_revision` carries it when one does.
+    fn plan_of_revision(
+        installed: &InstalledSchedule,
+        desired: &ClusterSchedule,
+        runtime_revision: Option<u64>,
+    ) -> PlannedClusterRevision {
         installed
             .plan(
                 &named::<ClusterNodeName>("node-1"),
                 CommittedRevision {
+                    runtime_revision,
                     schedule: desired,
                     domains: &BTreeMap::new(),
                 },

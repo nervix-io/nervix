@@ -835,6 +835,8 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
   if (stopped !== null) lines.push(...stopReportLines(stopped));
   const changed = outcome.stateChange();
   if (changed !== null) lines.push(...stateChangeLines(changed));
+  const status = outcome.clusterStatus();
+  if (status !== null) lines.push(...clusterStatusLines(status));
   const state = outcome.state();
   if (state !== null) lines.push(...stateInspectionLines(state));
   const labels = outcome.entityLabels();
@@ -887,6 +889,18 @@ function restoreReportLines(report: wire.RestoreReport): string[] {
 /** Renders a reference to one entity as its kind and its name. */
 function entityText(entity: wire.NodeRef): string {
   return `${wire.ModelKind[member(entity.kind())]}/${entity.name()}`;
+}
+
+/** Renders the node that answered a cluster status and the graphs it loaded. */
+function clusterStatusLines(status: wire.ClusterStatus): string[] {
+  const graphs = member(status.graphs());
+  const lines = [`CLUSTER_STATUS node=${status.node()} loaded_revision=${graphs.loadedRevision() ?? 'none'}`];
+  const refused = graphs.refused();
+  if (refused !== null) {
+    const reason = text(bytesOf((encoding) => refused.reason(encoding)));
+    lines.push(`REFUSED_GRAPHS revision=${member(refused.revision())} domain=${refused.domain()} reason=${reason}`);
+  }
+  return lines;
 }
 
 /** Renders what dropping entities discarded, by entity and kind. */

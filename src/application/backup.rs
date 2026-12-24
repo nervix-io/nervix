@@ -27,6 +27,8 @@ mod assembly;
 mod branch_state_sections;
 pub(in crate::application) mod cut_progress;
 pub(in crate::application) mod cut_reach;
+#[cfg(test)]
+mod cut_reach_tests;
 mod cut_wait;
 #[cfg(test)]
 mod failure_tests;
@@ -857,6 +859,22 @@ impl SessionServiceImpl {
         live
     }
 
+    /// The live nodes whose current run could not build the committed graphs. Such a run has applied
+    /// no schedule and is given no work. A later run of the node counts as any other until it
+    /// reports the same.
+    async fn live_nodes_without_graphs(&self) -> BTreeSet<ClusterNodeName> {
+        let without_graphs = self.incarnations_without_graphs();
+        let live = self
+            .inner
+            .cluster
+            .availability_state()
+            .await
+            .live_identities();
+        live.intersection(&without_graphs)
+            .map(|run| run.node_id().clone())
+            .collect()
+    }
+
     /// Refuses a quiesced cut, before it pauses anything, when it could not capture or drain all
     /// of the domain: the schedule places an entity whose state the archive captures on no node, or
     /// the cluster does not report live a scheduled state owner, whose state the archive would
@@ -884,12 +902,35 @@ impl SessionServiceImpl {
         Ok(())
     }
 
+    /// The nodes a cut asks to stage their state. It asks every scheduled state owner in `reach`,
+    /// so an archive never silently lacks the state of one.
+    ///
+    /// Nothing keeps a live cut's schedule from moving a placement while its owners capture, so
+    /// that cut asks every other node in `live` too, and each stages what its own applied schedule
+    /// assigns it. A node that runs no graph has applied none and is given no work. It could answer
+    /// only with the graph it refuses, which can be another domain's, so the cut leaves it out.
+    async fn nodes_to_capture(
+        &self,
+        reach: &CutReach,
+        live: &BTreeSet<ClusterNodeName>,
+        hold: CaptureHold,
+    ) -> BTreeSet<ClusterNodeName> {
+        let mut nodes = BTreeSet::new();
+        nodes.extend(reach.state_owners().cloned());
+        if !hold.holds_schedule() {
+            let without_graphs = self.live_nodes_without_graphs().await;
+            nodes.extend(live.difference(&without_graphs).cloned());
+        }
+        nodes
+    }
+
     /// Makes every scheduled state owner stage its state at the revision `capture` read, and for
-    /// a live cut every other live node too. Inventory arrives in the same publication round;
-    /// transfer waits until after resume. A remote owner's capture shares the cut's budget, which
-    /// ends at `deadline`, rather than a request deadline of its own: staging a domain's state
-    /// takes as long as that state is large. A scheduled owner the cluster does not report live,
-    /// or state the schedule places on no node, refuses the cut, because the archive would lack it.
+    /// a live cut every other live node that runs graphs too. Inventory arrives in the same
+    /// publication round; transfer waits until after resume. A remote owner's capture shares the
+    /// cut's budget, which ends at `deadline`, rather than a request deadline of its own: staging a
+    /// domain's state takes as long as that state is large. A scheduled owner the cluster does not
+    /// report live, or state the schedule places on no node, refuses the cut, because the archive
+    /// would lack it.
     async fn capture_owner_state(
         &self,
         domain: &DomainName,
@@ -907,13 +948,7 @@ impl SessionServiceImpl {
                 domain, unreached,
             )));
         }
-        let mut nodes = BTreeSet::new();
-        nodes.extend(reach.state_owners().cloned());
-        if !hold.holds_schedule() {
-            // Nothing keeps a live cut's schedule from moving a placement while its owners capture,
-            // so every live node is asked and stages what its own applied schedule assigns it.
-            nodes.extend(live);
-        }
+        let nodes = self.nodes_to_capture(&reach, &live, hold).await;
         let revision = capture.applied.index;
         let quiesced = hold.is_quiesced();
         let coordination = self
