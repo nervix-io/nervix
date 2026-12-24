@@ -134,9 +134,7 @@ pub const MYSQL_STORE_ENCODINGS: StoreEncodings = {
             ),
             ScalarEncoding::new(
                 S::Decimal,
-                E::Rejected {
-                    reason: "a MySQL emitter writes no DECIMAL",
-                },
+                E::narrowed("decimal", StorePrecision::DestinationDecimal),
             ),
         ],
         "recursive JSON text",
@@ -169,9 +167,9 @@ const MYSQL_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredWait {
-            wait: "initial validation, preparing the insert and reading the table's columns in \
-                   the table check, and each insert; also bounds opening or testing a connection \
-                   when shorter",
+            wait: "initial validation, preparing the insert, reading the table's columns, each \
+                   insert and each command that holds decimal column definitions through a write; \
+                   also bounds opening or testing a connection when shorter",
             bound: WaitBound::Key {
                 key: DeadlineKey::Timeout,
                 omitted: OmittedDeadline::Unbounded,
@@ -179,8 +177,8 @@ const MYSQL_BOUNDS: DeclaredBounds = DeclaredBounds {
         },
     ],
     driver_limits: &[
-        "Without timeout_ms, initial validation after checkout, the table check and inserts have \
-         no operation deadline.",
+        "Without timeout_ms, initial validation after checkout, the table check and commands of \
+         an insert have no operation deadline.",
         "Maximum connection age is checked on reuse, return and the driver's idle scan; active \
          inserts are not interrupted.",
         "TLS identity keys use the driver's RSA PKCS#1 private-key format.",
