@@ -194,8 +194,8 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
    rows a window retains are not held work: the window confirmed each as it admitted it, so they
    stay in its saved state, nothing about them is cut and no source sends them again. A reorderer
    saves the rows it holds only so that a crash does not lose them: the stop cuts them, and its last
-   copy is an empty one, so no row returns beside the one its source sends again. An
-   ingestor's pause buffer, retained for a pause still open at the stop, is discarded.
+   copy is an empty one, so no row returns beside the one its source sends again. What an
+   ingestor's pause buffer still retains at the stop is discarded.
 4. **The domain's tasks end** and the final snapshot is written. Apart from what step 3 cuts, a
    graceful stop negatively acknowledges nothing and drops nothing.
 
@@ -268,8 +268,8 @@ that cut nothing answers `stopped domain '<domain>': every message in motion fin
 one names the request that enforced it. A clause per reason then lists the cuts, each entity once
 with every kind it lost, as `<node>: <kind> '<entity>': <what> (<count>), <what> (<count>)`: `cut by
 enforcement` for work in motion an enforcement ended, `cut because it cannot be saved yet` for the
-held kinds of step 3, and `discarded with the ingestor session` for what a paused ingestor's buffer
-retained. A node has at most one count of an entity for each kind.
+held kinds of step 3, and `discarded with the ingestor session` for what an ingestor's pause buffer
+still retained. A node has at most one count of an entity for each kind.
 
 Work in motion is listed under the state it was in, the states `DESCRIBE DOMAIN` names while the
 stop waits. Each count has its own unit:

@@ -1583,7 +1583,6 @@ impl Runtime {
         desired: &ExecutionRevision,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<Vec<IngestorName>, RuntimeError> {
-        let dispatcher = self.inner.remote_dispatcher.load_full();
         let layouts = self.replaced_ingestor_layouts(domain, Some(desired));
         for ingestor in &layouts {
             nervix_primitives::task::consume_budget().await;
@@ -1594,11 +1593,7 @@ impl Runtime {
                     .await?;
                 journal.step(step).record_stopped(unit);
             }
-            self.inner.metrics.remove_ingestor_metrics(
-                domain,
-                ingestor,
-                dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
-            );
+            self.withdraw_ingestor_layout_metrics(domain, ingestor);
         }
         Ok(layouts)
     }

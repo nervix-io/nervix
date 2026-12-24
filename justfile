@@ -6270,6 +6270,12 @@ test-chaos-slow-replica:
 test-chaos-kept-connections:
     exec bash scripts/chaos/tests/kept-connections-self-test.sh
 
+# Run the kept-records option checks, its record generator, its graph and deployment overlay, its load
+# against a stub publisher, its choice of the slow node, its reading of the pauses and its verdict
+# without the other external harness checks; rendering the overlay needs the Compose plugin but no daemon.
+test-chaos-kept-records:
+    exec bash scripts/chaos/tests/kept-records-self-test.sh
+
 # Run the crowded-relays option checks, its record generator, its graph and placement, its readings of
 # the small server and its verdict without the other external harness checks.
 test-chaos-crowded-relays:
