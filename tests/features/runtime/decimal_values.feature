@@ -420,7 +420,7 @@ Feature: Decimal values
       CREATE SCHEMA scored (
         id STRING, score F64, total DECIMAL< 10, 2 > OPTIONAL, totals VEC< DECIMAL< 40, 4 > > OPTIONAL
       );
-      CREATE SCHEMA price_only (price DECIMAL< 10, 2 >);
+      CREATE SCHEMA price_only (price <price_type>);
       CREATE SCHEMA identified (id STRING);
       CREATE WIRE JSON SCHEMA price_json MODE STRICT (price string);
       CREATE WIRE CBOR SCHEMA price_cbor MODE STRICT (price text);
@@ -444,7 +444,7 @@ Feature: Decimal values
       | CREATE JUNCTION parse_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = PARSE::< DECIMAL< 10, 2 > >(input.id) FLUSH IMMEDIATE;                                                                                                  | a DECIMAL converts to no other type                                                                                      |
       | CREATE JUNCTION compare_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0 WHERE input.price > input.amount FLUSH IMMEDIATE;                                                                                                              | requires matching operand types                                                                                          |
       | CREATE POSTGRES TABLE EMITTER outgoing FROM priced_events TO postgres_main TABLE 'Orders' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'id' = input.id, 'price' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                   | VALUES key 'price' is a DECIMAL, which POSTGRES TABLE declares rejected                                                  |
-      | CREATE WIRE JSON CODEC priced_codec FROM WIRE SCHEMA price_json TO SCHEMA price_only;                                                                                                                                                                                          | json field 'price' needs wire number for its DECIMAL<10, 2>                                                              |
+      | CREATE WIRE JSON CODEC priced_codec FROM WIRE SCHEMA price_json TO SCHEMA price_only;                                                                                                                                                                                          | json field 'price' needs wire number for its <price_type>                                                                |
       | CREATE WIRE CBOR CODEC priced_codec FROM WIRE SCHEMA price_cbor TO SCHEMA price_only;                                                                                                                                                                                          | cbor field 'price' type mismatch: wire text                                                                              |
       | CREATE WIRE AVRO CODEC priced_codec FROM WIRE SCHEMA price_avro TO SCHEMA price_only;                                                                                                                                                                                          | avro field 'price' type mismatch: wire string                                                                            |
       | CREATE JUNCTION drop_sign FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = abs(input.price) FLUSH IMMEDIATE;                                                                                                                         | function 'abs' requires numeric input, found                                                                             |
@@ -459,9 +459,9 @@ Feature: Decimal values
       | CREATE RABBITMQ QUEUE EMITTER outgoing FROM priced_events TO rabbitmq_main QUEUE 'orders' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING identified_codec PROPERTIES { 'content_type' = input.price } SET id = input.id FLUSH IMMEDIATE; | envelope PROPERTIES key 'content_type' requires an exact, non-null, non-sensitive STRING value                           |
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | price_type     |
+      | 1            | DECIMAL<10, 2> |
+      | 3            | DECIMAL<10, 2> |
 
   Scenario Outline: A WASM processor and an inferencer tensor refuse a DECIMAL when they are created
     Given a <cluster_size> node nervix cluster is started
