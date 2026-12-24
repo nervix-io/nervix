@@ -571,6 +571,7 @@ mod tests {
         let module = WasmBranchModule {
             processor: processor.clone(),
             branch: None,
+            lifetime: nervix_branches::BranchLifetime::new(None),
             resource: ResourceId::new(domain.clone(), named("holding_guest"), 1),
             file: "guest.wasm".to_string(),
         };

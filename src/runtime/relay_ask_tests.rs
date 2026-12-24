@@ -15,7 +15,6 @@
 
 use std::pin::pin;
 
-use arrow_array::Array as _;
 use futures_util::{FutureExt as _, poll};
 use nervix_execution::Executor;
 use nervix_interconnect::TransportOptions;
@@ -92,7 +91,8 @@ async fn an_ask_takes_its_relay_memory_in_one_charge() {
             Some(1),
             "rows {rows:?} took one charge"
         );
-        assert!(node.relay_memory() > ask.body_bytes().arch_into());
+        let body_bytes: u64 = ask.body_bytes().arch_into();
+        assert!(node.relay_memory() > body_bytes);
         ask.take_back();
         assert_eq!(node.relay_memory(), 0, "the ask for {rows:?} went back");
         assert_eq!(positions(&node), NO_POSITIONS);
