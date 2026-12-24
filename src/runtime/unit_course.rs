@@ -131,3 +131,75 @@ impl BranchCourse {
         Some(self.latest)
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use futures_util::FutureExt as _;
+    use meticulous::OptionExt as _;
+
+    use super::*;
+
+    /// Only a reorderer has something to do for a change while its unit runs on. Any other branch
+    /// would wake for nothing, so it waits only once it may have left a result.
+    #[nervix_primitives::test]
+    async fn a_branch_waits_for_the_changes_it_acts_on() {
+        for (kind, waits_while_its_unit_runs_on) in [
+            (ModelKind::Reorderer, true),
+            (ModelKind::WindowProcessor, false),
+            (ModelKind::Correlator, false),
+        ] {
+            let (unit, course) = watch::channel(UnitCourse::RunsOn);
+            let mut course = BranchCourse::follow(course, kind);
+            assert_eq!(
+                course.awaits_change(),
+                waits_while_its_unit_runs_on,
+                "{kind:?}"
+            );
+
+            UnitCourse::Rests.publish(&unit);
+            assert_eq!(course.latest(), UnitCourse::RunsOn, "{kind:?}");
+            assert_eq!(course.read(), UnitCourse::Rests, "{kind:?}");
+            assert!(course.awaits_change(), "{kind:?}");
+        }
+    }
+
+    /// A branch that acts can read a change before it waits for one. The change wakes it all the
+    /// same, once, and a course that is published again wakes nobody.
+    #[nervix_primitives::test]
+    async fn a_change_that_was_read_still_wakes_the_branch_once() {
+        let (unit, course) = watch::channel(UnitCourse::RunsOn);
+        let mut course = BranchCourse::follow(course, ModelKind::Reorderer);
+
+        UnitCourse::Ends.publish(&unit);
+        assert_eq!(course.read(), UnitCourse::Ends);
+        assert_eq!(
+            course
+                .changed()
+                .now_or_never()
+                .assured("the change was read and not taken"),
+            Some(UnitCourse::Ends)
+        );
+
+        UnitCourse::Ends.publish(&unit);
+        assert!(course.changed().now_or_never().is_none());
+    }
+
+    /// A unit whose handle is gone publishes nothing any more, so its branch keeps the last course
+    /// and stops waiting instead of waking again and again.
+    #[nervix_primitives::test]
+    async fn a_branch_without_a_publisher_stops_waiting() {
+        let (unit, course) = watch::channel(UnitCourse::Ends);
+        let mut course = BranchCourse::follow(course, ModelKind::Reorderer);
+        assert!(course.awaits_change());
+
+        drop(unit);
+
+        assert_eq!(course.changed().await, None);
+        assert!(!course.awaits_change());
+        assert_eq!(course.latest(), UnitCourse::Ends);
+    }
+}
