@@ -357,6 +357,13 @@
           "run": ["kept-connections", "--nodes", "3"]
         },
         {
+          "id": "kept-records",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "An MQTT load while alterations outlast the pause of the ingestor that reads it",
+          "run": ["kept-records"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,
@@ -869,6 +876,13 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of records lost by a STOP while their ingestor held them",
           "run": ["stopped-intake", "--nodes", "3"]
+        },
+        {
+          "id": "stopped-rate-limit",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "an excess record is refused when read and accepted orders survive a STOP",
+          "run": ["stopped-rate-limit", "--nodes", "3"]
         },
         {
           "id": "stopped-poll-1",
