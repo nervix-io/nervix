@@ -291,7 +291,7 @@ async fn send_into_a_queue_its_application_closes(
     let payload = progress_payload(node_a, 1);
     let delivery = payload.delivery;
     let timing = payload.ack_timing;
-    let sending = send_asking(&transport_a, node_b, payload, progress);
+    let sending = send_asking(transport_a, node_b, payload, progress);
     let closing = async {
         timeout(Duration::from_secs(10), async {
             loop {

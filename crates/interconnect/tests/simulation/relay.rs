@@ -91,6 +91,17 @@ fn payload(case: RelayCase, sender: &Transport) -> RelayPayload {
     relay_payload(case.delivery(), case.ack_id(), sender)
 }
 
+/// Sends `payload` to `peer` as a delivery does, asking with the question it writes first.
+async fn send_asking(
+    sender: &Transport,
+    peer: &ClusterNodeName,
+    payload: RelayPayload,
+    progress: &RelaySendProgress,
+) -> Result<(), error_stack::Report<TransportError>> {
+    let question = sender.relay_question_charged(&payload).await?;
+    sender.send_relay(peer, payload, &question, progress).await
+}
+
 fn relay_payload(delivery: RelayDelivery, ack_id: u64, sender: &Transport) -> RelayPayload {
     let batch_ipc = Executor::default()
         .try_charge_owned(MemoryClass::Relay, arrow_batch())
@@ -966,9 +977,7 @@ fn restarted_receiver_fences_unresolved_relay(
                         let sending_progress = progress.clone();
                         let first = nervix_primitives::task::spawn(async move {
                             let payload = relay_payload(FIRST, 81, &sending);
-                            sending
-                                .send_relay(&target, payload, &sending_progress)
-                                .await
+                            send_asking(&sending, &target, payload, &sending_progress).await
                         });
                         wait_for_count(&mut ready, 2).await;
                         let first_outcome = first.await.assured("first relay task joins");
@@ -1019,9 +1028,8 @@ fn restarted_receiver_fences_unresolved_relay(
                                 RelayAdmissionStatus::Indeterminate
                             );
                         } else {
-                            let error = match client
-                                .send_relay(&peer, relay_payload(FIRST, 81, &client), &progress)
-                                .await
+                            let payload = relay_payload(FIRST, 81, &client);
+                            let error = match send_asking(&client, &peer, payload, &progress).await
                             {
                                 Ok(()) => {
                                     panic!("the retained relay cannot cross the receiver epoch")
@@ -1047,8 +1055,8 @@ fn restarted_receiver_fences_unresolved_relay(
                             ..FIRST
                         };
                         let unopened = RelaySendProgress::default();
-                        let error = client
-                            .send_relay(&peer, relay_payload(continued, 83, &client), &unopened)
+                        let payload = relay_payload(continued, 83, &client);
+                        let error = send_asking(&client, &peer, payload, &unopened)
                             .await
                             .expect_err("a new receiver cannot continue a channel it never opened");
                         assert!(

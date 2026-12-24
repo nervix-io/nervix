@@ -125,7 +125,7 @@ impl<'a> OutboundRelayBody<'a> {
     /// soon as no send holds the body either. A part of the rows encodes into no more bytes than
     /// all of them, since the writer truncates every buffer to the rows it writes, so every part
     /// fits that room. `None` when this holds no body, which a delivery that sent one always does.
-    fn into_room(&mut self, sent: ChargedBytes) -> Option<ChargeReturn> {
+    fn give_back_for_room(&mut self, sent: ChargedBytes) -> Option<ChargeReturn> {
         drop(sent);
         let HeldRelayBody { body, room } = self.held.take()?;
         drop(body);
@@ -206,7 +206,7 @@ impl RemoteDispatcher {
                     acks,
                     ..
                 } = payload;
-                let mut part_room = outbound.into_room(batch_ipc).ok_or_else(|| {
+                let mut part_room = outbound.give_back_for_room(batch_ipc).ok_or_else(|| {
                     Report::new(RemoteDispatchError::Send {
                         target: node.clone(),
                     })
