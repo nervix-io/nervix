@@ -196,9 +196,9 @@ others keep running and changing their graphs without it:
   knows its branch, and waits for no follower that runs no graph. The records of a partition this
   node owned wait until the partition has moved.
 - **Clocks.** It produces no domain clock.
-- **Backups.** Work can move while a backup [without a pause](./backup-and-restore.md) runs, so that
-  backup asks every live node for the state it owns. It does not ask this node, which is given no
-  work and would answer even for a healthy domain with the graph it refuses.
+- **Backups.** A [backup](./backup-and-restore.md) asks only the nodes that own state of its domain in
+  the committed schedule. This node is given no work, so a healthy domain is backed up without it.
+  While the schedule still places state of the domain on it, its refusal fails the backup.
 - **Leadership.** It still votes, so an election can make it the leader. A leader without graphs
   moves no work and answers a committed change of a graph as failed, so it asks the voters to elect
   another node: the first in name order that is live, is not stopping and has reported that it runs
@@ -788,7 +788,7 @@ processor. A one-branch gate waits for dispatches already admitted to that branc
 branches open; the unparametrized and all-branches forms select their complete declared scope. The owner
 then drains accepted input and stops each selected branch task at its serialized callback boundary.
 Completed callbacks and their buffered output are finalized once through the ordinary output,
-checkpoint, and acknowledgement paths. Work still suspended on a materialized dependency is
+save, and acknowledgement paths. Work still suspended on a materialized dependency is
 discarded with the old task and negatively acknowledged, and old timeout handles are cancelled.
 
 Before changing durable state, the owner creates a fresh guest for every selected live branch,
@@ -799,26 +799,29 @@ stored checkpoints, and branch lifetimes remain unchanged.
 Publication is a two-phase schedule transition identified by the administrative command's stable
 execution reference:
 
-1. `Publishing` advances the selected branch generation in the Raft-backed schedule. Every live
-   replica installs the new state identity before the owner while the selected relay scope remains
-   gated. This ordered local activation does not wait on the ordinary cluster runtime-revision
-   barrier, because a failed owner checkpoint leaves that same barrier incomplete. This is the
-   point of no return: checkpoints and replica state of the replaced generation can no longer
-   address current state.
-2. The owner installs the selected fresh branch tasks, durably publishes their branch lifecycle,
-   writes each initial guest checkpoint, and waits for every assigned replica. Only then does the
-   coordinator publish `Ready` and release the gates.
+1. `Publishing` advances the selected branch generation in the Raft-backed schedule. The coordinator
+   asks every live replica to install the new state identity before it asks the owner, while the
+   selected relay scope remains gated. This ordered local activation does not wait on the ordinary
+   cluster runtime-revision barrier, because an owner that cannot start its fresh guests leaves that
+   same barrier incomplete. Every node also installs the committed schedule on its own, so an owner
+   can be ahead of a slower replica, which copies the new generation once it has installed it too.
+   This is the point of no return: checkpoints and replica state of the replaced generation can no
+   longer address current state.
+2. The owner makes each fresh guest's first save the newest save of the new generation, in memory,
+   and installs the selected fresh branch tasks. The coordinator then publishes `Ready` and releases
+   the gates. No replica and no disk is waited for: the lifecycle and the saves of the new lifetime
+   are copied afterwards, as those of any branch.
 
 A failure before `Publishing` preserves the previous lifetime. A failure after it reports that the
 reset is committed but not usable and leaves the scope fenced. Repeating the same execution
-reference resumes the same generation and missing durability work; it does not start another
-lifetime. Restart, leadership change, and owner recovery read the published phase and follow the
-same path. Offline replicas catch up under the new generation, and a stale former owner, replica, or
-handoff preparation cannot reinstall bytes from the generation that was replaced. This one
-operation serves every trigger: the `RESET WASM PROCESSOR ... STATE` statement, which a transaction
-records as an ordered effect rather than a model mutation, a guest's request for a new lifetime of
-its own branch, and `ON REJECTED STATE RESET`. See
-[Coordinated Reset](./wasm-state.md#coordinated-reset).
+reference resumes the same generation and starts the branches that have not started; it does not
+start another lifetime. Restart, leadership change, and owner recovery read the published phase and
+follow the same path. Offline replicas catch up under the new generation, and a stale former owner,
+replica, or handoff preparation cannot reinstall bytes from the generation that was replaced. This
+one operation serves every trigger: the `RESET WASM PROCESSOR ... STATE` statement, which a
+transaction records as an ordered effect rather than a model mutation, a guest's request for a new
+lifetime of its own branch, and `ON REJECTED STATE RESET`. See [Coordinated
+Reset](./wasm-state.md#coordinated-reset).
 
 ## Starting A Domain
 
@@ -912,9 +915,10 @@ the domain and explicitly releases that domain's lease before transferring its s
 archive. A cluster backup repeats this process per domain, so one domain's archive transfer does
 not hold another domain paused or mutation locked. A stopped domain is confirmed under its lease
 and has no intake to pause; `WITHOUT STATE` takes no mutation lease, and `WITHOUT PAUSE` takes none
-either and reads a live checkpoint without quiescing. A retry still uses the command execution's
-stable identity and outcome, and a new leader re-executes an applying backup under it. [The
-Quiesced Cut](./backup-and-restore-architecture.md#the-quiesced-cut) describes the protocol.
+either and reads a live checkpoint without quiescing, again when the domain changed meanwhile ([The
+Live Cut](./backup-and-restore-architecture.md#the-live-cut)). A retry still uses the command
+execution's stable identity and outcome, and a new leader re-executes an applying backup under it.
+[The Quiesced Cut](./backup-and-restore-architecture.md#the-quiesced-cut) describes the protocol.
 The backup drain reads admitted work on every live node and every node the schedule assigns the
 domain's work to, and uses a separate confirming force-flush
 round after the cluster first appears quiet. A parked materialized-state wait is reported but does
@@ -1156,11 +1160,11 @@ attempted and releases the hold.
 Capture reads what each frozen branch publishes, not the last periodic snapshot. The freeze asks
 every branch of a moved processor to publish its live state, so a deduplicator's keys, a window's
 rows and a stateful inferencer's tensors reach the destination with every input the source
-admitted before the hold, even when no periodic snapshot covers them yet. A WASM branch carries
-its committed guest checkpoint. A branch with nothing published, as in a stopped domain, carries
-the newest checkpoint on the source's storage. The destination stages the transferred checkpoints
-durably before the schedule changes, installs them when it activates the new revision, and each
-branch restores from them when it starts again.
+admitted before the hold, even when no periodic snapshot covers them yet. A WASM guest saves once
+more as its branch freezes, and that save goes with the branch. A branch with nothing published, as
+in a stopped domain, carries the newest checkpoint on the source's storage. The destination stages
+the transferred checkpoints durably before the schedule changes, installs them when it activates the
+new revision, and each branch restores from them when it starts again.
 
 Nervix writes the new schedule only after that drain succeeds. A drain writes and activates one hard
 group or independent node at a time. Placement consolidation gates all of its moved groups together

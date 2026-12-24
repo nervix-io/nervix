@@ -18,10 +18,7 @@ use meticulous::ResultExt as _;
 use nervix_client_core::Client;
 use nervix_interconnect::RuntimeStateKind;
 use nervix_models::{ClusterNodeName, DomainNodeRef, ModelKind};
-use nervix_primitives::{
-    task::{AbortOnDropHandle, spawn},
-    time::{sleep, timeout},
-};
+use nervix_primitives::time::{sleep, timeout};
 use nervix_server::ConfiguredFaultInjection;
 
 use super::{
@@ -56,12 +53,8 @@ pub(super) async fn ready_replica_plan(
     );
 
     pauses.decline_state_replica_offers();
-    // The record is answered only once its checkpoint is confirmed, so it is sent from a task of
-    // its own.
-    let waiting = {
-        let session = session.clone();
-        AbortOnDropHandle::new(spawn(async move { publish(&session, 2).await }))
-    };
+    // No record waits for a copy, so this one is answered although the replica takes none.
+    publish(session, 2).await?;
     // A replica answers for every branch of the counter at once, by the list that names them.
     let counter = DomainNodeRef::node_in(
         domain(),
@@ -97,10 +90,6 @@ pub(super) async fn ready_replica_plan(
 
     nodes.reunite(faults, pauses).await?;
     wait_until_confirmed(session, replica, "second", RETURN_BOUND).await?;
-    timeout(RETURN_BOUND, waiting)
-        .await
-        .map_err(|_| io::Error::other("the confirmed second record was never answered"))?
-        .map_err(io::Error::other)??;
     trace.record(
         "observer",
         format!("{owner} offered {replica} the second record's checkpoint once it was back"),
