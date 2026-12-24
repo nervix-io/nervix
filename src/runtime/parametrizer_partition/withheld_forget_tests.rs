@@ -4,9 +4,10 @@
 //! - **Owns.** The claims that a former partition keeps a key until every node that runs a part
 //!   with state of the key confirmed a table that names the key in its new partition, whatever took
 //!   the key over; that a partition which starts again meanwhile keeps the key and still has it
-//!   forgotten; that such a node holds back nothing else, neither a record nor a takeover nor a key
-//!   it has no state of; that a node without state of the key holds nothing back; and that the
-//!   schedule which replaces such a node names whom the partition waits for from then on.
+//!   forgotten; that such a node holds back nothing else in the new partition, neither a record nor a
+//!   takeover, nor a key it has no state of; that an older record which still arrives in the former
+//!   partition waits for the forget; that a node without state of the key holds nothing back; and
+//!   that the schedule which replaces such a node names whom the partition waits for from then on.
 //! - **Depends on.** The production schedule application and partition owner services of one node,
 //!   and the transports of two more.
 //! - **Must not know.** How a node tells from its tables that a key's state may go.
@@ -319,6 +320,46 @@ async fn a_restarted_partition_still_has_an_inherited_key_forgotten() {
         0,
         "no partition holds a key to move"
     );
+}
+
+/// Older records of a key can still arrive in the former partition of a grown topic. One that began
+/// a branch there while the former branch waits to be forgotten would put another lifetime of the key
+/// in its place, and the node out of reach would drop the state it has. So the record waits as well,
+/// and begins its branch once that node knows where the key lies.
+#[nervix_primitives::test]
+async fn an_older_record_of_an_inherited_key_waits_until_its_former_partition_forgot_the_key() {
+    let cluster = Cluster::start().await;
+    let node = &cluster.node;
+    let moving = KeyToMove::start_inherited_on(node, |epoch| {
+        scheduled_with_rows(epoch, |_| cluster.second.name.clone())
+    })
+    .await;
+    let moved = node
+        .place(&moving.key, at(2))
+        .await
+        .assured("a node out of reach holds back no record of the new partition");
+    moving.stays_while_a_follower_may_not_know_it(node).await;
+
+    let older = moving.named_by_an_older_record();
+    let refused = node
+        .place(&older, at(3))
+        .await
+        .expect_err("the former branch would give way to another lifetime of the key");
+    assert!(
+        matches!(
+            refused.current_context(),
+            BranchOwnershipError::Refused(RemoteOperationFailure::NotReady { .. })
+        ),
+        "the entry point asks again: {refused:?}"
+    );
+
+    cluster.reaches(&[&cluster.second]);
+    moving.moves_once_every_follower_knows_it(node).await;
+    let begun = node
+        .place(&older, at(3))
+        .await
+        .assured("the record begins a branch where it arrives");
+    assert_ne!(begun, moved, "the branch that moved is not begun twice");
 }
 
 /// A node that could not build its graphs answers that it has no table, and no record waits for it.

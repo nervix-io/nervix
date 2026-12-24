@@ -711,7 +711,7 @@ impl KeyToMove {
 
     /// The key as an older record names it, which still arrives from the former partition of a
     /// grown topic.
-    fn named_by_an_older_record(&self) -> BranchKey {
+    pub(super) fn named_by_an_older_record(&self) -> BranchKey {
         inherited_tenant("acme", 1, &self.epoch)
     }
 

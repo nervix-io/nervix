@@ -11,17 +11,37 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use super::{transition::BranchStateKeepers, *};
 use crate::registry::ExecutionNode;
 
-/// The other nodes that a schedule has follow the partitions of one parametrizer.
-struct ScheduledFollowers<'schedule> {
+/// The other nodes that a schedule has follow the partitions of its parametrizers.
+struct ScheduledFollowers {
     /// Every node that runs a unit of the graph. Each gets the tables.
-    peers: &'schedule [ClusterNodeName],
-    /// Those that may keep state of the parametrizer's branches, while its partition count changes.
-    keepers: Arc<BranchStateKeepers>,
+    peers: Vec<ClusterNodeName>,
+    /// Those that may keep state of a parametrizer's branches while its partition count changes.
+    keepers: BTreeMap<ParametrizerName, Arc<BranchStateKeepers>>,
+}
+
+impl ScheduledFollowers {
+    fn keepers_of(&self, parametrizer: &ParametrizerName) -> Arc<BranchStateKeepers> {
+        match self.keepers.get(parametrizer) {
+            Some(keepers) => keepers.clone(),
+            // Its count does not change, or no other node keeps state per key.
+            None => Arc::default(),
+        }
+    }
+}
+
+impl ParametrizerPartition {
+    /// Goes on under a newly applied schedule that keeps this owner and names `followers`.
+    fn reschedule(&mut self, followers: &ScheduledFollowers) {
+        self.followers.reschedule(&followers.peers);
+        if let Some(transition) = self.transition.as_mut() {
+            transition.reschedule(followers.keepers_of(&self.subject.parametrizer));
+        }
+    }
 }
 
 impl Runtime {
@@ -92,7 +112,7 @@ impl Runtime {
         subject: &BranchPartitionSubject,
         limit: NonZeroUsize,
         ttl: Duration,
-        followers: &ScheduledFollowers<'_>,
+        followers: &ScheduledFollowers,
         retained: Option<(Vec<BranchSnapshotEntry<BranchKey>>, u64)>,
     ) -> error_stack::Result<ParametrizerPartition, BranchOwnershipError> {
         let placement = self
@@ -109,7 +129,7 @@ impl Runtime {
             subject.clone(),
             limit,
             ttl,
-            followers.peers.to_vec(),
+            followers.peers.clone(),
             BranchRegistry::new(),
             placement.checkpoint_lineage.clone(),
         );
@@ -153,7 +173,7 @@ impl Runtime {
                 self,
                 subject,
                 unit,
-                followers.keepers.clone(),
+                followers.keepers_of(&subject.parametrizer),
                 &owner.registry,
             ));
         }
@@ -194,7 +214,10 @@ impl Runtime {
             .into_iter()
             .filter(|peer| peer != local_node_id)
             .collect::<Vec<_>>();
-        let mut keepers = BranchStateKeepers::scheduled_by(revision, local_node_id);
+        let followers = ScheduledFollowers {
+            peers,
+            keepers: BranchStateKeepers::scheduled_by(revision, local_node_id),
+        };
         let mut expected = Vec::new();
         for node in revision.nodes.values() {
             let Some(declaration) = &node.parametrizer else {
@@ -214,10 +237,6 @@ impl Runtime {
                 .partition_transition
                 .as_ref()
                 .map(|transition| RelayPartitioning::of_partitions(transition.previous));
-            let followers = ScheduledFollowers {
-                peers: &peers,
-                keepers: Arc::new(keepers.remove(&declaration.name).unwrap_or_default()),
-            };
             for unit in node.units.keys().copied() {
                 // The declaration is one total. Each scheduled owner enforces only its share,
                 // including a retiring unit that still holds keys from the previous layout.
@@ -259,10 +278,7 @@ impl Runtime {
                         // An ingress node can keep using an existing branch without another
                         // place request. Keep its publication subscription across a revision
                         // that leaves this owner in place.
-                        current.followers.reschedule(followers.peers);
-                        if let Some(transition) = current.transition.as_mut() {
-                            transition.reschedule(followers.keepers.clone());
-                        }
+                        current.reschedule(&followers);
                         self.enforce_installed_partition_limit(current, Some(existing))?;
                         continue;
                     }

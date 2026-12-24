@@ -21,6 +21,7 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use crate::runtime::partition_claims::CatalogedKey;
 
 /// The nodes that may keep state of a parametrizer's branches while its partition count changes, by
 /// the unit they run. The owners of its partitions on one node share one value.
@@ -43,7 +44,7 @@ impl BranchStateKeepers {
     pub(super) fn scheduled_by(
         revision: &ExecutionRevision,
         local: &ClusterNodeName,
-    ) -> BTreeMap<ParametrizerName, Self> {
+    ) -> BTreeMap<ParametrizerName, Arc<Self>> {
         let mut keepers = BTreeMap::<ParametrizerName, Self>::new();
         for node in revision.nodes.values() {
             let Some(transition) = &node.partition_transition else {
@@ -60,6 +61,9 @@ impl BranchStateKeepers {
             }
         }
         keepers
+            .into_iter()
+            .map(|(parametrizer, keepers)| (parametrizer, Arc::new(keepers)))
+            .collect()
     }
 
     /// Adds `keeper`, which runs `unit`.
@@ -103,8 +107,11 @@ impl OwnerTransition {
             registry.branches().map(|(key, _)| Some(key.clone())),
         );
         // A partition only the previous count has takes over no key. An inherited key is taken
-        // over once its producer shows where it lies, since no catalog can name its partition.
-        let catalog_done = !unit.is_current_unit() || unit.needs_key_lookup();
+        // over once its producer shows where it lies, since no catalog names its partition before
+        // that. An owner that starts again may have taken such keys over already, and only the
+        // catalogs still say which partitions have yet to forget them.
+        let catalog_done = !unit.is_current_unit()
+            || (unit.needs_key_lookup() && !Self::may_have_taken_over(&unit, registry));
         Self {
             unit,
             keepers,
@@ -113,6 +120,23 @@ impl OwnerTransition {
             first_scan: None,
             gave_since_scan: false,
         }
+    }
+
+    /// Whether a record of the epoch of `unit` may have brought one of the keys in `registry`. An
+    /// inherited key that has been there for longer names an earlier epoch as its origin.
+    fn may_have_taken_over(
+        unit: &UnitPartitionTransition,
+        registry: &BranchRegistry<BranchKey, ()>,
+    ) -> bool {
+        for (key, _) in registry.branches() {
+            let Some(origin) = key.inherited_origin() else {
+                return true;
+            };
+            if origin.epoch == unit.epoch {
+                return true;
+            }
+        }
+        false
     }
 
     /// Follows a newly applied schedule that keeps this owner. From now on `keepers` may keep state
@@ -148,9 +172,17 @@ impl OwnerTransition {
         }
     }
 
-    /// Notes that a claimant takes a key over from this partition.
-    pub(super) fn gave_one(&mut self) {
+    /// Notes that the partition `key` belongs to now takes it over from this one. From now on this
+    /// partition's catalog names an inherited key for that partition too, so that its owner finds
+    /// the key there if it starts again before the key was forgotten here.
+    pub(super) fn gave(&mut self, key: &BranchKey) {
         self.gave_since_scan = true;
+        let Ok(claimant) = self.unit.current.unit_of(&Some(key.clone())) else {
+            return;
+        };
+        if self.holdings.gave_to(key, claimant) {
+            self.holdings.publish(0, 0);
+        }
     }
 
     /// Begins the scan at `now` for branches idle longer than `ttl`. Returns whether it passes over
@@ -189,6 +221,24 @@ impl OwnerTransition {
         if self.holdings.retain(|key| registry.contains_key(key)) {
             self.holdings.publish(0, 0);
         }
+    }
+}
+
+impl ParametrizerPartition {
+    /// Notes that the partition whose catalog names `cataloged` has yet to forget the key, if this
+    /// owner has the key already. An owner that starts again during the change knows of no forget it
+    /// owes until then.
+    ///
+    /// Returns the key as this owner has it. For an inherited key that names the external partition
+    /// its records come from now, and a request about the key has to name it too.
+    pub(super) fn note_former_holder(&mut self, cataloged: &CatalogedKey) -> Option<BranchKey> {
+        let held = self.registry.stored_key(&cataloged.key)?.clone();
+        self.table
+            .branches
+            .get_mut(&held)
+            .verified("every branch in the registry has one published table entry")
+            .pending_forget = Some(cataloged.holder);
+        Some(held)
     }
 }
 

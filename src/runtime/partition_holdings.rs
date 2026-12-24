@@ -79,7 +79,8 @@ pub(super) type MisplacedKeys = GenericOrdMap<BranchKeyFingerprint, MisplacedKey
 #[derive(Debug, Clone)]
 pub(super) struct MisplacedKey {
     pub(super) key: BranchKey,
-    /// The unit the current count places the key in.
+    /// The unit the key goes to: the one the current count places it in, or the one that took an
+    /// inherited key over. No unit is known for an inherited key before that.
     pub(super) target: KeyPartitionTarget,
 }
 
@@ -688,6 +689,20 @@ impl HoldingsTracker {
             Some(incarnation) => incarnation == named,
             None => true,
         }
+    }
+
+    /// Notes that `claimant` takes `key` over from this unit. Returns whether the unit's catalog for
+    /// that claimant did not name the key before, so its holdings are published again.
+    pub(super) fn gave_to(&mut self, key: &BranchKey, claimant: Unit) -> bool {
+        let target = KeyPartitionTarget::Known(claimant);
+        let Some(misplaced) = self.misplaced.get_mut(&key.fingerprint()) else {
+            return false;
+        };
+        if misplaced.target == target {
+            return false;
+        }
+        misplaced.target = target;
+        true
     }
 
     /// Counts one key claimed into this unit.

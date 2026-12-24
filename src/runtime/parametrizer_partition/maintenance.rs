@@ -235,42 +235,42 @@ impl Runtime {
                 break;
             }
             let held_here = {
-                let owner = nervix_primitives::expect_lint!(
+                let mut owner = nervix_primitives::expect_lint!(
                     nervix::sync_acquisition,
                     "one short owner lock per cataloged key finds a key this owner already holds",
                     service.owner.lock().await,
                 );
-                owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.registry.contains_key(&cataloged.key))
+                match owner.as_mut() {
+                    Some(owner) => owner.note_former_holder(&cataloged),
+                    None => None,
+                }
             };
-            let moved = if held_here {
-                // The owner may have no mark that the holder still has to forget this key. Then
-                // only the next read of the catalog repeats a request that failed or was withheld.
-                let forgotten = nervix_primitives::expect_lint!(
+            if let Some(held) = held_here {
+                // From now on the owner's own mark has a request repeated that failed or was
+                // withheld. The catalog does not have to be read again for it.
+                nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "one already held catalog key is forgotten from its previous partition after \
                      this owner has it",
-                    self.forget_claimed_partition_key(
-                        service,
-                        turn,
-                        &cataloged.key,
-                        cataloged.holder,
-                    ),
-                )
-                .await;
-                matches!(forgotten, Ok(FormerPartitionForget::Confirmed))
-            } else {
-                nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "one catalog key is claimed from its previous partition during this \
-                     repartition epoch",
-                    self.take_over_cataloged_key(service, turn, &cataloged.key),
+                    self.forget_claimed_partition_key(service, turn, &held, cataloged.holder),
                 )
                 .await
-                .is_ok()
-            };
-            if !moved {
+                .reported("have a cataloged key's former partition forget it");
+                continue;
+            }
+            if transition.needs_key_lookup() {
+                // A partition gives an inherited key away for a record of it, and that record still
+                // asks for the key here.
+                continue;
+            }
+            let claimed = nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "one catalog key is claimed from its previous partition during this repartition \
+                 epoch",
+                self.take_over_cataloged_key(service, turn, &cataloged.key),
+            )
+            .await;
+            if claimed.is_err() {
                 complete = false;
             }
         }
