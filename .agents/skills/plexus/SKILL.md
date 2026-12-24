@@ -240,9 +240,9 @@ Creation Coverage section for which form creates each statement.
 
 For materialized relay inspection, read [Relay → Inspect Materialized State](../../../docs/src/relay.md#inspect-materialized-state)
 for required table name (`record`), `WHERE` filtering over `partition` (`U32`), `branch.<field>`,
-and `state.<column>`, `LIMIT/AFTER` and `FORMAT` clause order, typed flat-table rows and their order,
-sensitivity and continuations. Use `DESCRIBE RELAY <relay>` for per-unit branch, row, byte and
-resident memory counts.
+and `state.<column>`, `LIMIT/AFTER` and `FORMAT` clause order, typed flat-table rows and their
+order, sensitivity and continuations. Use `DESCRIBE RELAY <relay>` for per-unit branch, row, byte
+and resident memory counts.
 Before explaining a refusal (including `unknown_table`, `unknown_column`, `invalid_condition`), a
 count or a continuation of any `SHOW ... STATE` read, read
 [State Inspection](../../../docs/src/state-inspection.md) for how the read is answered. A

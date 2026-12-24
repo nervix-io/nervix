@@ -935,8 +935,8 @@ out of the read.
 A continuation holds for the processor, the selection and the pinned module it was issued under, and
 names the last entry returned. The next read goes on with the entries after it, in the order of the
 units and of the branch fingerprints, whatever happened to the state in between: saves and their
-copies advance, branches begin and end, and a reset or a recovery starts a new lifetime. Each reply reads
-one committed schedule, so two replies can show different lifetimes, and every entry names its
+copies advance, branches begin and end, and a reset or a recovery starts a new lifetime. Each reply
+reads one committed schedule, so two replies can show different lifetimes, and every entry names its
 generation. A continuation is refused as `stale_continuation` once an alteration gave the
 processor's state another identity, a rebinding gave it another module, the partition count changed,
 or the [continuation secret](./state-inspection.md#sealing) was replaced.

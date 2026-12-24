@@ -2610,7 +2610,8 @@ way. The run reads in four phases:
   node in the incarnation `DESCRIBE CLUSTER` lists for it then. Its owner is never among its
   replicas. At the milestone the owner is the state owner. During the outage and the failover it is
   never the killed node.
-- **Stages.** Every unit of the WASM page reads as `live`, and the verdict records the stages it saw.
+- **Stages.** Every unit of the WASM page reads as `live`, and the verdict records the stages it
+  saw.
 - **The outage.** An outage read, and each failover attempt before its page, is either refused as
   `owner_unavailable`, `not_ready` or `deadline`, or is a page a live owner served.
 - **Durable state.** At the milestone the state is known exactly: both branches hold profile
