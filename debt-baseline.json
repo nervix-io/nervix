@@ -1,6 +1,6 @@
 {
   "as_casts": 3,
-  "branch_inversions": 113,
+  "branch_inversions": 101,
   "files_over_3000_lines": 8,
   "functions_over_complexity_30": 102,
   "non_aws_lc_crypto": 60,
