@@ -520,6 +520,7 @@ impl OpenWindowFixture {
                 commands: command_rx,
                 reads: read_rx,
                 claim_reports,
+                told_to_end: CancellationToken::new(),
             },
             handoffs,
             expiration_scan_interval,
@@ -2839,7 +2840,7 @@ fn offered_branches(
 ) -> Option<BTreeSet<String>> {
     let placement = branch_lru_placement(runtime, domain, &fixture.template)
         .expect("the window processor's lifecycle is placed");
-    let offered = runtime.branch_lifecycle(&placement)?.latest()?;
+    let offered = runtime.branch_lifecycle(&placement)?.offered()?;
     Some(lifecycle_branches(&offered.snapshot().payload))
 }
 

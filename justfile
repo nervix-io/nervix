@@ -756,12 +756,15 @@ test-outward-tls-policy *args: build-deps build-plexus-format build-test-cli bui
 test-kafka-sign-in build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
-    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
+    export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
         --input {{ quote(justfile_directory() / "tests/features/runtime/kafka_{authentication,tls_resource_mounts}.feature") }} \
         {{ quote(args) }}
 
 server_build_features(build) := if build == "ordinary" { "" } else if build == "fips" { "--features nervix-server/fips" } else { error("the AWS-LC build is ordinary or fips, not " + build) }
+
+scenario_onnxruntime_path_command(build) := if build == "fips" { "bash scripts/require_packaged_onnxruntime.sh" } else { "bash scripts/download_onnxruntime.sh --print-path" }
 
 # Guard Kafka OIDC sign-in when curl opens sockets above FD_SETSIZE.
 test-kafka-sign-in-high-fd: build-deps build-plexus-format build-test-cli build-deadlock-report
@@ -2627,7 +2630,8 @@ test-crypto-scenarios *args: build-deps build-plexus-format build-test-cli build
 test-password-scenarios build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
-    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
+    export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
         --input {{ quote(justfile_directory() / "tests/features/{cluster/password_credentials,cluster/password_profile,cluster/authentication,runtime/client_traffic}.feature") }} \
         {{ quote(args) }}
@@ -2640,7 +2644,8 @@ test-interconnect *args:
 test-interconnect-scenarios build="ordinary" *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     #!/usr/bin/env bash
     set -euo pipefail
-    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    ORT_DYLIB_PATH="$({{ scenario_onnxruntime_path_command(build) }})"
+    export ORT_DYLIB_PATH
     cargo test --package nervix-scenarios --test scenarios {{ server_build_features(build) }} -- \
         --input {{ quote(justfile_directory() / "tests/features/cluster/internal_tls.feature") }} \
         --retry 0 {{ quote(args) }}
@@ -4414,6 +4419,12 @@ bench-inferencer *args: build-web-console download-onnxruntime generate-test-onn
 bench-inferencer-state-cluster: build-deps
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "benches/inferencer-state.feature") }} --concurrency 1 --retry 0 --suite-budget 15m
 
+# Time the callbacks of a WASM guest that keeps small and large state, with no replica and with one.
+# Its timed cases run one at a time, a test contract: each measures throughput and latency on an
+# otherwise idle host (benches/README.md), which another case beside it would distort.
+bench-wasm-state-cluster: build-deps
+    ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "benches/wasm-state.feature") }} --concurrency 1 --retry 0 --suite-budget 15m
+
 # Measure retained full emitter flushes; every iteration checks the delivered-row count.
 bench-emitter-flush *args: build-web-console
     cargo bench --package nervix-server --bench emitter_flush --features benchmarks -- {{ quote(args) }}
@@ -6131,11 +6142,21 @@ test-chaos-window-terminal:
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
-# Run the moved-branch option checks, its record generator, its expected results, the readings it
-# names as lost, the moves it waits for and its strict verdict without the other external harness
-# checks.
+# Run the moved-branch option checks, its record generator, its placement, its expected results, the
+# readings it names as lost, the moves it waits for, the branches it names as having come back and
+# its strict verdict without the other external harness checks.
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
+
+# Run the wasm-replica-loss option checks, its record generator, what it reads from a placement and
+# from its bursts, and its strict verdict without the other external harness checks.
+test-chaos-wasm-replica-loss:
+    exec bash scripts/chaos/tests/wasm-replica-loss-self-test.sh
+
+# Run the wasm-reset-owner-loss option checks, its rounds, the resets it asks for, how it recognizes
+# the server that took over, and its strict verdict without the other external harness checks.
+test-chaos-wasm-reset-owner-loss:
+    exec bash scripts/chaos/tests/wasm-reset-owner-loss-self-test.sh
 
 # Run the replaced-owner option checks, its record generator, the parts it gives the nodes, the lead
 # it requires of the former owner, its expected results and its strict verdict without the other
@@ -6178,6 +6199,11 @@ test-chaos-node-file-failure:
 # external harness checks.
 test-chaos-observed-handoff:
     exec bash scripts/chaos/tests/observed-handoff-self-test.sh
+
+# Run the moved-partition option checks, its record generator, how it reads a drain's answer and its
+# strict verdict without the other external harness checks.
+test-chaos-moved-partition:
+    exec bash scripts/chaos/tests/moved-partition-self-test.sh
 
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.
@@ -6238,6 +6264,12 @@ test-chaos-slow-replica:
 # connections mode and its verdict without the other external harness checks.
 test-chaos-kept-connections:
     exec bash scripts/chaos/tests/kept-connections-self-test.sh
+
+# Run the kept-records option checks, its record generator, its graph and deployment overlay, its load
+# against a stub publisher, its choice of the slow node, its reading of the pauses and its verdict
+# without the other external harness checks; rendering the overlay needs the Compose plugin but no daemon.
+test-chaos-kept-records:
+    exec bash scripts/chaos/tests/kept-records-self-test.sh
 
 # Run the crowded-relays option checks, its record generator, its graph and placement, its readings of
 # the small server and its verdict without the other external harness checks.

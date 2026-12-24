@@ -7,8 +7,9 @@
 //!   drops; the expiry of an inherited branch during its transition and after it; what keeps a
 //!   branch that was taken over in a full partition, and whom that makes wait; what a claim in
 //!   progress keeps from another partition's claim, a copy of its owner, another request and a
-//!   retirement; what the followers of both partitions learn of a claim that ends early; and what
-//!   the former partition keeps of a claim whose owner was already replaced.
+//!   retirement; what the followers of both partitions learn of a claim that ends early; what the
+//!   former partition keeps of a claim whose owner was already replaced; and what a backup's cut
+//!   keeps from the former partition.
 //! - **Depends on.** The production schedule application, partition owner services and a loopback
 //!   cluster of one node.
 //! - **Must not know.** How the leader finds a transition settled, or how a processor or relay unit
@@ -19,11 +20,13 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{collections::BTreeMap, num::NonZeroU16, time::Duration};
+use std::{collections::BTreeMap, num::NonZeroU16, pin::pin, time::Duration};
 
+use futures_util::FutureExt as _;
 use meticulous::ResultExt as _;
 use nervix_interconnect::{
-    BranchPublicationResponse, PartitionTransitionAnswer, PartitionTransitionRequest, Transport,
+    BranchPublicationResponse, PartitionCatalogKey, PartitionTransitionAnswer,
+    PartitionTransitionRequest, Transport,
 };
 use nervix_models::{
     AckMode, CheckpointLineage, ClusterSchedule, CreateParametrizer, CreateRelay, CreateSchema,
@@ -660,12 +663,19 @@ impl KeyToMove {
         }
     }
 
-    /// The claimant's request for one step of the move.
-    fn claim(&self, step: PartitionClaimStep) -> PartitionTransitionRequest {
-        PartitionTransitionRequest::Claim {
+    /// The claimant's request to release the key.
+    fn release(&self) -> PartitionTransitionRequest {
+        PartitionTransitionRequest::Release {
             subject: self.claim_subject(),
             key: BranchKey::to_remote_key(&Some(self.key.clone())),
-            step,
+        }
+    }
+
+    /// The claimant's request to forget the key.
+    fn forget(&self) -> PartitionTransitionRequest {
+        PartitionTransitionRequest::Forget {
+            subject: self.claim_subject(),
+            keys: vec![PartitionCatalogKey::from(&self.key)],
         }
     }
 
@@ -930,19 +940,25 @@ async fn an_owner_that_ended_its_transition_holds_nothing_for_a_late_claimant() 
         };
         assert!(shard.keys.is_empty());
         assert_eq!(shard.next, None);
-        for (step, outcome) in [
-            (PartitionClaimStep::Release, PartitionClaimOutcome::NotHeld),
-            (PartitionClaimStep::Forget, PartitionClaimOutcome::Forgotten),
-        ] {
-            let answer = node
-                .ask(PartitionTransitionRequest::Claim {
-                    subject: subject.clone(),
-                    key: BranchKey::to_remote_key(&Some(demanded.clone())),
-                    step,
-                })
-                .await;
-            assert_eq!(answer, Ok(PartitionTransitionAnswer::Claim(outcome)));
-        }
+        let released = node
+            .ask(PartitionTransitionRequest::Release {
+                subject: subject.clone(),
+                key: BranchKey::to_remote_key(&Some(demanded.clone())),
+            })
+            .await;
+        assert_eq!(
+            released,
+            Ok(PartitionTransitionAnswer::Claim(
+                PartitionClaimOutcome::NotHeld
+            ))
+        );
+        let forgotten = node
+            .ask(PartitionTransitionRequest::Forget {
+                subject,
+                keys: vec![PartitionCatalogKey::from(&demanded)],
+            })
+            .await;
+        assert_eq!(forgotten, Ok(PartitionTransitionAnswer::Forgotten));
 
         node.owner(holder, |owner| {
             assert_eq!(owner.registry.len(), 1);
@@ -1060,7 +1076,7 @@ async fn a_repeated_forget_tells_the_followers_that_the_first_one_did_not_reach(
     let follower = node.follow_silently(moving.holder).await;
     let mut answers = Vec::new();
     for _ in 0..2 {
-        let forget = node.ask(moving.claim(PartitionClaimStep::Forget));
+        let forget = node.ask(moving.forget());
         answers.push(follower.cut_short(forget).await);
     }
 
@@ -1070,6 +1086,27 @@ async fn a_repeated_forget_tells_the_followers_that_the_first_one_did_not_reach(
         (vec![None, None], 0),
         "the partition answers only once its follower knows that the branch left"
     );
+}
+
+/// A backup reads each partition on that partition's own node. When it reads the claimant before the
+/// claimant took a branch over, and the former partition after it forgot the branch, the archive
+/// holds the branch nowhere. So the former partition forgets nothing from the moment a quiesced cut
+/// asks for its instant until that cut has ended.
+#[nervix_primitives::test]
+async fn a_branch_is_forgotten_only_after_a_cut_that_asked_before_it() {
+    let (node, moving) = KeyToMove::start().await;
+    let cut = node.runtime.hold_backup_cut(&domain("default"));
+    let mut forget = pin!(node.ask(moving.forget()));
+    assert!(
+        forget.as_mut().now_or_never().is_none(),
+        "the former partition waits for the cut"
+    );
+    assert_eq!(node.reported_branches(), 1, "the cut finds the branch");
+
+    drop(cut);
+
+    assert_eq!(forget.await, Ok(PartitionTransitionAnswer::Forgotten));
+    assert!(!node.holds(moving.holder, &moving.key).await);
 }
 
 /// A topic that grew can still hold older records of a key in the partition the key moved away from.
@@ -1098,13 +1135,8 @@ async fn a_repeated_forget_leaves_a_branch_that_began_after_the_claim() {
         .await
         .assured("an older record of the key begins a branch where it arrives");
 
-    let answer = node.ask(moving.claim(PartitionClaimStep::Forget)).await;
-    assert_eq!(
-        answer,
-        Ok(PartitionTransitionAnswer::Claim(
-            PartitionClaimOutcome::Forgotten
-        ))
-    );
+    let answer = node.ask(moving.forget()).await;
+    assert_eq!(answer, Ok(PartitionTransitionAnswer::Forgotten));
     assert!(
         node.holds(moving.holder, &late).await,
         "a repeated forget takes only the branch that was claimed"
@@ -1140,7 +1172,7 @@ async fn a_key_that_input_confirmed_is_not_given_to_a_claimant_that_found_it_bef
                 .assured("an older record reaches the partition that holds the key");
         }
 
-        let released = node.ask(moving.claim(PartitionClaimStep::Release)).await;
+        let released = node.ask(moving.release()).await;
         assert_eq!(
             released,
             Ok(PartitionTransitionAnswer::Claim(
@@ -1346,7 +1378,7 @@ async fn a_branch_taken_over_outlives_its_ttl_until_its_former_partition_forgot_
 #[nervix_primitives::test]
 async fn a_branch_whose_forget_was_never_confirmed_expires_once_its_transition_retired() {
     let (node, moving) = KeyToMove::start().await;
-    node.ask(moving.claim(PartitionClaimStep::Release))
+    node.ask(moving.release())
         .await
         .assured("the former partition gives the branch to its new one");
     let follower = node.follow_silently(moving.holder).await;
@@ -1690,7 +1722,7 @@ async fn a_branch_a_replaced_owner_took_over_stays_with_its_former_partition() {
     );
     node.take_keys_over(moving.claimant).await;
 
-    let given = node.ask(moving.claim(PartitionClaimStep::Release)).await;
+    let given = node.ask(moving.release()).await;
     assert!(
         matches!(
             given,
@@ -1851,10 +1883,9 @@ async fn a_retired_shrink_sets_its_dropped_partitions_aside_until_activation() {
             moved_tenant(from, Unit::partition(5), to, Unit::partition(1))
         };
         let released = node
-            .ask(PartitionTransitionRequest::Claim {
+            .ask(PartitionTransitionRequest::Release {
                 subject,
                 key: BranchKey::to_remote_key(&Some(demanded)),
-                step: PartitionClaimStep::Release,
             })
             .await;
         assert_eq!(

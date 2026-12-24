@@ -40,7 +40,7 @@ use super::*;
 ))]
 mod fips_tls;
 
-mod backup_opening;
+mod departed_openings;
 
 /// Counts allocations per thread, so a test can prove that an operation allocates nothing.
 #[global_allocator]

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Sourced by the scenarios whose clients keep an endpoint busy while statements change its domain,
-# paused-endpoint and kept-connections, after recovery-scenario.sh. Owns what they share: the nodes'
-# listeners, the client's ledger and the end of its container, one statement at a time with its
-# record, the restarts of an ingestor in the node logs, and an output at rest.
+# Sourced by the scenarios whose clients keep an ingestor busy while statements change its domain,
+# paused-endpoint, kept-connections and kept-records, after recovery-scenario.sh. Owns what they share:
+# the nodes' listeners, the client's ledger and the end of its container, one statement at a time with
+# its record, the restarts of an ingestor in the node logs, and an output at rest.
 
 # The HTTP listener of every node, as an endpoint client addresses them.
 endpoint_statement_targets() {

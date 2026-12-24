@@ -277,7 +277,8 @@ them in, together with the claims in flight; `keys claimed` counts the keys the 
 owners claimed in this epoch. Each unit line names the unit's owner and counts:
 
 - `held`: the keys the unit holds that the current count places in another partition, a released
-  key included until the partition that claimed it tells the unit to forget it;
+  key included until the partition that claimed it has told the unit to forget it and the unit has
+  saved that;
 - `claiming`: the keys whose claim from another partition the unit has in flight;
 - `waiting`: the keys whose records wait in the unit for their key to be found or claimed;
 - `claimed`: the keys the unit claimed from another partition in this epoch.
@@ -310,8 +311,10 @@ parametrizer 'by_tenant' in domain 'payments' is still moving keys placed under 
 Each node also reports its own part: `nervix_parametrizer_partition_epoch`,
 `nervix_parametrizer_partition_keys_pending` and `nervix_parametrizer_partition_keys_claimed_total`,
 described in [Metrics And Observability](metrics-and-observability.md). A backup cut while keys move
-restores every key into the partition the restored count places it in, and the restored parametrizer
-begins its first partition epoch with no keys pending.
+restores every key it holds into the partition the restored count places it in, and the restored
+parametrizer begins its first partition epoch with no keys pending. Such a backup taken `WITHOUT
+PAUSE` [can miss a key](backup-and-restore-architecture.md#guarantees-and-limits) that is on its way
+between two nodes.
 
 The parametrizer's own partitions hold the lifetime of every branch, which moves with its key, so
 every count change begins a transition. When none of its entities keeps state per key, no

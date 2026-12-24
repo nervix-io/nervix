@@ -42,6 +42,7 @@ regex = { workspace = true }
 regex-automata = { workspace = true }
 # Integers beyond 64 bits read as the nearest F64, so a document holding one is still valid JSON
 # and an extraction reports the number as out of range rather than the document as malformed.
+hifijson = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 nervix-recovery = { workspace = true }
 simd-json = { workspace = true, features = ["big-int-as-float"] }

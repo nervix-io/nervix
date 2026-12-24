@@ -149,6 +149,20 @@ so the `loom` job's instrumented server build fits its runner ([CI runners](#ci-
 failure still reports its panic location, Loom's location trace and its replay checkpoint, and its
 backtraces name functions without their files and lines. The `fuzz` profile sets its own.
 
+## Maintaining The OpenRaft Pin
+
+Nervix pins a reviewed commit on the fork’s
+[`nervix-integration` branch](https://github.com/nervix-io/openraft/tree/nervix-integration).
+The branch carries the fixes that keep heartbeat replies valid within the leader lease, finish
+interrupted changes to the voting servers, and resolve OpenRaft’s support crates from the
+registry.
+
+Land patches through pull requests in the Nervix fork. When updating OpenRaft, merge the chosen
+upstream release into the integration branch and review which patches it still needs. Update the
+exact revision in `[patch.crates-io]` and `Cargo.lock` together after review. For a source-only move,
+compare the locked packages and features and rerun the existing membership, heartbeat and leader
+recovery regressions.
+
 ## Build Container Images
 
 ```bash
@@ -613,6 +627,37 @@ format-only graph, `just test-nkeys-signing <checkout>` for the default/XKey API
 `just test-nats-driver <checkout> auth_utils::tests` for borrowed credentials parsing.
 `just fmt-nkeys-codec <checkout>` formats that dependency without changing this repository's
 package selection. Ordinary Nervix connector tests exercise the immutable dependency pins.
+
+### FIPS Authentication Scenarios
+
+The Kafka sign-in, password and interconnect scenario recipes accept `fips` as their first
+argument. Nodes in these tests load the ONNX Runtime library from a Nervix CPU FIPS image for the
+test machine's architecture. [Build Container Images](#build-container-images) shows how to build
+the image.
+
+Set `fips_image` to the name of your local CPU FIPS image. Extract the two ONNX Runtime files from
+the image and install or mount them under `/usr/local/lib` in the environment that runs `just`.
+The `-L` option copies the library itself when the packaged path is a symbolic link.
+
+```bash
+runtime_dir=$(mktemp -d)
+container=$(docker create "$fips_image")
+docker cp -L "$container:/usr/local/lib/libonnxruntime.so" "$runtime_dir/"
+docker cp -L "$container:/usr/local/lib/libonnxruntime_providers_shared.so" "$runtime_dir/"
+docker rm "$container"
+```
+
+Once `/usr/local/lib/libonnxruntime.so` is readable in that environment, run the recipes there.
+
+```bash
+just test-kafka-sign-in fips --retry 0
+just test-password-scenarios fips --retry 0
+just test-interconnect-scenarios fips
+```
+
+If the packaged library is missing or unreadable, the recipe reports the required path before
+launching the scenarios. Every node still checks and loads the library at startup. Omit `fips` to
+run with the ordinary build and its development ONNX Runtime.
 
 ### How much runs at once
 

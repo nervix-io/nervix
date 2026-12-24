@@ -465,7 +465,7 @@ Feature: Placement policies apply to corresponding execution units
       """
       {"tenant":"acme","sequence":1}
       """
-    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with 0 confirmed replicas
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on 0 replicas
     When node "{{failed_owner}}" is stopped
     Then within "90s" node "{{survivor}}" eventually reports wasm_processor "counting_guest" partitions moved from node "{{failed_owner}}" and all other owners unchanged from placeholder prefix "guest_before"
     When the cluster is restarted

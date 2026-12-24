@@ -172,17 +172,26 @@ impl HeldCopy {
     }
 }
 
-/// Write `payload` as the chunks that follow `prefix`, one bounded write each. Nothing selects
-/// them until a header names them, and every write lands in the database's one journal before
-/// that header, so a header that survives a crash finds its chunks.
+/// Write `payload` as the chunks that follow `prefix`, one bounded write each, with `check` before
+/// each one. Nothing selects them until a header names them, and every write lands in the
+/// database's one journal before that header, so a header that survives a crash finds its chunks.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the admitted storage caller supplies the check of one bounded chunk write; \
+                  local callbacks remain analyzed"
+    )
+)]
 pub(super) fn write_chunks(
     failures: &StoreFailures,
     chunks: &Keyspace,
     prefix: &[u8],
     payload: &[u8],
+    check: &mut impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
 ) -> error_stack::Result<(), RuntimePersistenceError> {
     let mut offset = 0_u64;
     for chunk in payload.chunks(RESTORE_STATE_CHUNK_BYTES) {
+        check()?;
         write_chunk(failures, chunks, prefix, offset, chunk)?;
         offset = offset
             .checked_add(u64::try_from(chunk.len()).verified("one chunk fits u64"))
@@ -432,6 +441,7 @@ impl RuntimeStateStore {
                     &writer.checkpoint_chunks,
                     &prefix,
                     &entry.payload,
+                    &mut || Ok(()),
                 )?;
                 Ok::<_, Report<RuntimePersistenceError>>(held)
             })
@@ -463,6 +473,7 @@ impl RuntimeStateStore {
             &self.checkpoint_chunks,
             &prefix,
             &entry.payload,
+            &mut || Ok(()),
         )?;
         Ok(held)
     }
@@ -850,7 +861,7 @@ impl ReceivedCopy {
                     .executor
                     .run_blocking(charge, move |_charge, _cancellation| {
                         let _written = written;
-                        write_chunks(&failures, &chunks, &prefix, &payload)
+                        write_chunks(&failures, &chunks, &prefix, &payload, &mut || Ok(()))
                     })
                     .await
                     .change_context(RuntimePersistenceError::StorageExecution)??;
