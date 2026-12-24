@@ -26,6 +26,7 @@ mod named_branch_tests;
 #[cfg(test)]
 mod paused_takeover_tests;
 mod publication;
+mod registry_saves;
 mod requests;
 mod service_restore;
 #[cfg(test)]
@@ -61,11 +62,13 @@ use nervix_primitives::{
 };
 use nervix_recovery::Reported as _;
 
-use self::{followers::PartitionFollowers, transition::OwnerTransition};
+use self::{
+    followers::PartitionFollowers, registry_saves::RegistrySave, transition::OwnerTransition,
+};
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,
-    PersistedRuntimeStateEntry, RelayPartitioning, Runtime, RuntimeStatePlacement,
-    branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
+    PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
+    branch_lru_state::encode_branch_lru_snapshot,
     partition_claims::{PartitionClaimError, UnitPartitionTransition},
     partition_holdings::HoldingsTracker,
     unit_sync::UnitSaves,
@@ -218,17 +221,6 @@ pub(super) struct ParametrizerPartition {
     pub(super) limit_needs_trim: bool,
     /// This owner's part in its parametrizer's partition transition, until the transition retires.
     transition: Option<OwnerTransition>,
-}
-
-/// What became of a save of a partition's registry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[must_use = "what a superseded registry holds is not stored"]
-enum RegistrySave {
-    /// The store holds the registry as it stands, or a later one of the same owner.
-    Stored,
-    /// The store keeps the registry of a later owner. This one still tells the nodes that follow it
-    /// what it decides, but no other partition may rely on what it took over, released or forgot.
-    Superseded,
 }
 
 pub(super) struct PlacedBranch {
@@ -2236,98 +2228,6 @@ impl Runtime {
                 .await?;
         }
         Ok(outcome)
-    }
-
-    /// Store the registry of `owner` and offer it to the partition's replicas, unless it is stored as
-    /// it stands.
-    fn persist_partition_registry(
-        &self,
-        owner: &mut ParametrizerPartition,
-    ) -> error_stack::Result<RegistrySave, BranchOwnershipError> {
-        if owner.registry.version() <= owner.last_persisted_lsm {
-            return Ok(RegistrySave::Stored);
-        }
-        let placement = self.owner_registry_placement(owner)?;
-        self.store_partition_registry(owner, placement)
-    }
-
-    /// Store and offer the registry of `owner` for a sync. A partition that never held a branch has
-    /// nothing to store.
-    ///
-    /// A registry that changed since it was stored last is stored as the partition's maintenance
-    /// stores it. So is one the owner restored and has not offered since, because a replica is only
-    /// sent the registry its owner published.
-    fn save_partition_registry(
-        &self,
-        owner: &mut ParametrizerPartition,
-    ) -> error_stack::Result<RegistrySave, BranchOwnershipError> {
-        let lsm = owner.registry.version();
-        if lsm == 0 {
-            return Ok(RegistrySave::Stored);
-        }
-        let placement = self.owner_registry_placement(owner)?;
-        if lsm <= owner.last_persisted_lsm && self.publishes_branch_list(&placement, lsm) {
-            return Ok(RegistrySave::Stored);
-        }
-        self.store_partition_registry(owner, placement)
-    }
-
-    /// Where the registry of the partition `subject` names is stored, in the history of the
-    /// partition's committed owner.
-    fn partition_registry_placement(
-        &self,
-        subject: &BranchPartitionSubject,
-    ) -> error_stack::Result<RuntimeStatePlacement, BranchOwnershipError> {
-        self.owner_state_placement_for_unit(
-            &subject.domain,
-            RuntimeStateKind::BranchLru,
-            ModelKind::Parametrizer,
-            ModelName::from(&subject.parametrizer),
-            subject.unit,
-            None,
-        )
-        .change_context(BranchOwnershipError::StatePlacement)
-    }
-
-    /// Where `owner` stores its registry. The published schema identity places the registry, and
-    /// `owner` itself says which history it forms it in.
-    fn owner_registry_placement(
-        &self,
-        owner: &ParametrizerPartition,
-    ) -> error_stack::Result<RuntimeStatePlacement, BranchOwnershipError> {
-        let mut placement = self.partition_registry_placement(&owner.subject)?;
-        placement.checkpoint_lineage = owner.checkpoint_lineage.clone();
-        Ok(placement)
-    }
-
-    fn store_partition_registry(
-        &self,
-        owner: &mut ParametrizerPartition,
-        placement: RuntimeStatePlacement,
-    ) -> error_stack::Result<RegistrySave, BranchOwnershipError> {
-        let registry = owner.registry_checkpoint()?;
-        let lsm = registry.lsm;
-        let saved = match self.persist_branch_lru_snapshot(placement, registry) {
-            Ok(()) => {
-                owner.last_persisted_lsm = lsm;
-                RegistrySave::Stored
-            }
-            Err(error) => {
-                let BranchLruSnapshotError::Superseded { .. } = error.current_context() else {
-                    return Err(error.change_context(BranchOwnershipError::Persist));
-                };
-                tracing::debug!(
-                    domain = owner.subject.domain.as_str(),
-                    parametrizer = owner.subject.parametrizer.as_str(),
-                    unit = ?owner.subject.unit,
-                    lsm,
-                    "the registry of a partition's later owner stays stored"
-                );
-                RegistrySave::Superseded
-            }
-        };
-        owner.last_save = saved;
-        Ok(saved)
     }
 }
 
