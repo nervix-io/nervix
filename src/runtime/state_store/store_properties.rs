@@ -1,11 +1,11 @@
 //! Checkpoints stored through a node's runtime-state store and read back, inline or in chunks.
 //!
 //! Layer: test harness.
-//! - **Owns.** Generated checkpoints of every placement in one domain, stored inline, as a chunked
-//!   stream or in a published restore generation, with lengths at and between the chunk
-//!   boundaries, beside checkpoints a cut of that domain never lists; and their reads through the
-//!   latest-snapshot read, the streaming reader and a backup cut's listing, before and after the
-//!   database reopens.
+//! - **Owns.** Generated checkpoints of every placement in one domain, stored whole, from a buffer
+//!   its readers share, as a chunked stream or in a published restore generation, with lengths at
+//!   and between the chunk boundaries, beside checkpoints a cut of that domain never lists; their
+//!   reads through the latest-snapshot read, the streaming reader and a backup cut's listing,
+//!   before and after the database reopens; and what a purge of the domain leaves.
 //! - **Depends on.** The runtime-state store, its checkpoint writers and readers, a temporary
 //!   database, and the vocabulary generators.
 //! - **Must not know.** Replication, assignment authority, or what a payload encodes.
@@ -68,6 +68,14 @@ fn payload(arbitrary: &mut Arbitrary<'_>) -> Vec<u8> {
     payload
 }
 
+/// The runtime a case waits for its bounded storage jobs on.
+fn storage_runtime() -> nervix_primitives::runtime::Runtime {
+    nervix_primitives::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .assured("the case runtime opens")
+}
+
 fn open_store(path: &std::path::Path) -> RuntimeStateStore {
     let database = Database::builder(path)
         .open()
@@ -87,6 +95,9 @@ enum Writer {
     /// A sealed snapshot, stored whole beside its header when it fits one chunk and in chunks
     /// otherwise.
     Sealed,
+    /// A buffer its other readers go on sharing, such as a guest's save, stored in the same two
+    /// forms as a sealed snapshot.
+    Shared,
     /// A periodic checkpoint stream, stored in chunks.
     Streamed,
     /// A restore's staged checkpoint, stored in chunks and selected when its generation publishes.
@@ -120,7 +131,7 @@ impl GeneratedCheckpoint {
     /// value, which holds the payload beside its header, or a chunked checkpoint's payload.
     fn stored_bytes(&self) -> u64 {
         match self.writer {
-            Writer::Sealed if self.payload.len() <= RESTORE_STATE_CHUNK_BYTES => {
+            Writer::Sealed | Writer::Shared if self.payload.len() <= RESTORE_STATE_CHUNK_BYTES => {
                 let entry = PersistedRuntimeStateEntry {
                     lineage: self.placement.checkpoint_lineage.current(),
                     lsm: self.lsm,
@@ -131,7 +142,7 @@ impl GeneratedCheckpoint {
                     .assured("an inline checkpoint of a bounded payload encodes");
                 u64::try_from(stored.len()).assured("a stored value's length fits in u64")
             }
-            Writer::Sealed | Writer::Streamed | Writer::Restored => self.length(),
+            Writer::Sealed | Writer::Shared | Writer::Streamed | Writer::Restored => self.length(),
         }
     }
 }
@@ -144,9 +155,18 @@ struct GeneratedDomain {
     checkpoints: BTreeMap<Vec<u8>, GeneratedCheckpoint>,
 }
 
+/// The namespace that is active for a domain once the generation of `restore` was published for
+/// it, or the initial one without a restore.
+fn active_namespace(restore: Option<&RestoreStateAuthority>) -> StateNamespace {
+    match restore {
+        Some(authority) => StateNamespace::Restored(authority.generation),
+        None => StateNamespace::Initial,
+    }
+}
+
 impl GeneratedDomain {
-    /// Up to three placements of one domain, each with a checkpoint stored inline or as a stream,
-    /// or, when the domain has a published restore generation, staged in it.
+    /// Up to three placements of one domain, each with a checkpoint stored whole, from a shared
+    /// buffer or as a stream, or, when the domain has a published restore generation, staged in it.
     fn generated(arbitrary: &mut Arbitrary<'_>) -> Self {
         let first = generated_placement(arbitrary);
         let domain = first.domain.clone();
@@ -155,10 +175,7 @@ impl GeneratedDomain {
         } else {
             None
         };
-        let namespace = match &restore {
-            Some(authority) => StateNamespace::Restored(authority.generation),
-            None => StateNamespace::Initial,
-        };
+        let namespace = active_namespace(restore.as_ref());
         let mut placements = vec![first];
         let count = arbitrary
             .entropy()
@@ -175,11 +192,16 @@ impl GeneratedDomain {
                     arbitrary.entropy().any_u64(),
                 ));
             let writer = if restore.is_some() {
+                arbitrary.entropy().pick([
+                    Writer::Sealed,
+                    Writer::Shared,
+                    Writer::Streamed,
+                    Writer::Restored,
+                ])
+            } else {
                 arbitrary
                     .entropy()
-                    .pick([Writer::Sealed, Writer::Streamed, Writer::Restored])
-            } else {
-                arbitrary.entropy().pick([Writer::Sealed, Writer::Streamed])
+                    .pick([Writer::Sealed, Writer::Shared, Writer::Streamed])
             };
             let lsm = arbitrary.entropy().any_u64();
             let payload = payload(arbitrary);
@@ -205,7 +227,7 @@ impl GeneratedDomain {
 
     /// Stores every checkpoint: the staged ones first, in the restore generation that then
     /// publishes, and the others through the writers of the namespace that is active after it.
-    fn store(&self, store: &RuntimeStateStore) {
+    fn store(&self, store: &RuntimeStateStore, runtime: &nervix_primitives::runtime::Runtime) {
         if let Some(authority) = &self.restore {
             let mut inventory = RestoreStateInventory::default();
             for checkpoint in self.checkpoints.values() {
@@ -243,6 +265,19 @@ impl GeneratedDomain {
                         &checkpoint.payload,
                     )
                     .assured("a bounded sealed checkpoint stores"),
+                Writer::Shared => {
+                    let written = runtime
+                        .block_on(store.persist_shared_snapshot(
+                            &checkpoint.placement,
+                            CheckpointRevision::new(
+                                checkpoint.placement.checkpoint_lineage.current(),
+                                checkpoint.lsm,
+                            ),
+                            checkpoint.payload.clone(),
+                        ))
+                        .assured("a bounded shared checkpoint stores");
+                    assert!(written, "the placement holds no newer checkpoint");
+                }
                 Writer::Streamed => store
                     .checkpoint_stream_writer()
                     .publish_checkpoint_stream(
@@ -333,6 +368,26 @@ impl GeneratedDomain {
         assert_eq!(listed.len(), expected.len());
         for (listed, expected) in listed.iter().zip(expected) {
             assert_listed_placement(listed, expected);
+        }
+    }
+
+    /// Purges the domain, as a schedule that names none of its state does, and asserts that
+    /// reclaiming exactly what the purge announced leaves no header, index entry or chunk of the
+    /// domain in its active namespace.
+    fn assert_purge_leaves_nothing(&self, store: &RuntimeStateStore) {
+        store
+            .purge_stale_state_identities(&self.domain, &HashMap::default())
+            .assured("the purge of a stored domain completes");
+        let announced = store.staging_signals().take().released;
+        store
+            .reclaim_released_copies(&announced, || Ok(()))
+            .assured("the chunk sets a purge announced are reclaimed");
+        let prefix = active_namespace(self.restore.as_ref()).prefix(&self.domain);
+        for keyspace in [&store.latest, &store.lsm_index, &store.checkpoint_chunks] {
+            assert!(
+                keyspace.prefix(&prefix).next().is_none(),
+                "a purged domain leaves nothing in its active namespace"
+            );
         }
     }
 }
@@ -556,14 +611,17 @@ fn replacing_checkpoints_keeps_only_the_current_revision_index() {
     assert_current_checkpoint(&reopened, &placement, 7, b"replica-7");
 }
 
-/// Checkpoints of up to three placements of one domain, stored inline, as chunked streams or in a
-/// published restore generation, at, beside and between the chunk boundaries, read back byte for
-/// byte at their revisions through the latest-snapshot read and the streaming reader. A backup cut
-/// of the domain lists exactly them in key order, ignoring a later unpublished generation and
-/// another domain, and each listed checkpoint reports its stored size and reads back whole through
-/// its aligned, entry and streaming readers, before and after the database reopens.
+/// Checkpoints of up to three placements of one domain, stored whole, from a buffer their readers
+/// share, as chunked streams or in a published restore generation, at, beside and between the chunk
+/// boundaries, read back byte for byte at their revisions through the latest-snapshot read and the
+/// streaming reader. A backup cut of the domain lists exactly them in key order, ignoring a later
+/// unpublished generation and another domain, and each listed checkpoint reports its stored size
+/// and reads back whole through its aligned, entry and streaming readers, before and after the
+/// database reopens. A purge of the domain then announces every chunk set it left, so reclaiming
+/// those alone leaves nothing of the domain in its active namespace.
 #[test]
 fn bolero_runtime_state_checkpoints_read_back_from_the_store() {
+    let runtime = storage_runtime();
     bolero::check!()
         .with_iterations(64)
         .with_max_len(4096)
@@ -574,17 +632,19 @@ fn bolero_runtime_state_checkpoints_read_back_from_the_store() {
                 .assured("the test host provides a writable temporary directory");
             {
                 let store = open_store(directory.path());
-                case.store(&store);
+                case.store(&store, &runtime);
                 case.store_unlisted(&store, &mut arbitrary);
                 case.assert_reads_back(&store);
             }
             let store = open_store(directory.path());
             case.assert_reads_back(&store);
+            case.assert_purge_leaves_nothing(&store);
         });
 }
 
-/// A small reference model of publication, owner persistence, replica catch-up and restart. A
-/// restarted owner may reuse a local number; only its later committed history makes that copy
+/// A small reference model of publication, owner persistence, replica catch-up and restart. The
+/// owner writes a captured copy or, as it does with a guest's save, the shared publication itself.
+/// A restarted owner may reuse a local number; only its later committed history makes that copy
 /// newer. A former owner's last save loses to a copy of a later history, and the store says so.
 /// Reopening both stores checks the same selection survives a process restart.
 #[test]
@@ -610,6 +670,7 @@ fn bolero_checkpoint_owner_history_survives_publish_persist_crash_restore_and_ca
         }
     }
 
+    let runtime = storage_runtime();
     bolero::check!()
         .with_iterations(32)
         .with_max_len(64)
@@ -643,12 +704,34 @@ fn bolero_checkpoint_owner_history_survives_publish_persist_crash_restore_and_ca
                     }
                     1 => {
                         if let Some(copy) = published.as_ref() {
-                            persist_on_owner(
-                                owner_store.as_ref(),
-                                &placement,
-                                copy,
-                                &mut owner_persisted,
-                            );
+                            if step[1] % 2 == 0 {
+                                persist_on_owner(
+                                    owner_store.as_ref(),
+                                    &placement,
+                                    copy,
+                                    &mut owner_persisted,
+                                );
+                            } else {
+                                let written = runtime
+                                    .block_on(
+                                        owner_store
+                                            .as_ref()
+                                            .assured("the owner store is open")
+                                            .persist_shared_snapshot(
+                                                &placement,
+                                                copy.revision(),
+                                                copy.payload.clone(),
+                                            ),
+                                    )
+                                    .assured("the owner persists its shared publication");
+                                let model_writes = owner_persisted
+                                    .as_ref()
+                                    .is_none_or(|previous| copy.revision() >= previous.revision());
+                                assert_eq!(written, model_writes);
+                                if model_writes {
+                                    owner_persisted = Some(copy.clone());
+                                }
+                            }
                         }
                     }
                     2 => {

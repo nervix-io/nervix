@@ -52,9 +52,9 @@ Feature: Backup and restore of DECIMAL values
     Then batch "before" completes
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"desk":"rates","price":"19.90"} | "id":"q1" | "notional":"999999999999999999999999999999999999.9999"
-      key={"desk":"fx","price":"-99999999.99"} | "id":"q2" | "notional":"-999999999999999999999999999999999999.9999"
-      key={"desk":"rates","price":"20.00"} | "id":"q3" | "notional":"1.5000"
+      key={"desk":"rates","price":"19.90"} | "id":"q1" | "notional":999999999999999999999999999999999999.9999
+      key={"desk":"fx","price":"-99999999.99"} | "id":"q2" | "notional":-999999999999999999999999999999999999.9999
+      key={"desk":"rates","price":"20.00"} | "id":"q3" | "notional":1.5000
       """
     And within "30s" node "node-1" eventually reports materialized state for relay "quotes" containing
       """
@@ -115,8 +115,8 @@ Feature: Backup and restore of DECIMAL values
     Then batch "after" completes
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"desk":"rates","price":"19.90"} | "id":"q5" | "notional":"1.5000"
-      key={"desk":"rates","price":"20.00"} | "id":"q6" | "notional":"1.5100"
+      key={"desk":"rates","price":"19.90"} | "id":"q5" | "notional":1.5000
+      key={"desk":"rates","price":"20.00"} | "id":"q6" | "notional":1.5100
       """
     And the relay subscription does not receive a payload containing fragments within "1s"
       """

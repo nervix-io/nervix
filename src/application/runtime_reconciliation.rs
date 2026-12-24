@@ -31,6 +31,15 @@ use crate::runtime::RuntimeError;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
 
+/// Whether trying the same committed revision again can end differently than `cause` did.
+///
+/// A revision whose graphs do not build is refused again however often this node tries it, because
+/// the build reads only what the revision committed. Only a newer commit changes that, and it wakes
+/// the supervisor itself.
+fn can_clear_without_a_commit(cause: &RuntimeError) -> bool {
+    !matches!(cause, RuntimeError::InstallRegistryView { .. })
+}
+
 /// What a failed attempt waits for before the next one, beside a newer commit.
 struct Retry {
     /// Which files each node holds, which this node's part of a revision can need.
@@ -46,6 +55,9 @@ impl Retry {
         L: ObservedLeadership,
         A: ObservedAvailability,
     {
+        if !can_clear_without_a_commit(cause) {
+            return std::future::pending().await;
+        }
         let needs_files = match cause {
             // This node did its part of the revision, so another attempt changes nothing before
             // the others did theirs. Their progress announces that, and no timer is needed.
@@ -105,6 +117,9 @@ impl RuntimeReconciliation {
     /// attempt takes and returns its local observation state, including after a refusal. After an
     /// attempt that failed on this node, the next one starts at the retry interval. After one that
     /// failed on another node, it starts once `barrier_node` shows that the revision can go on.
+    /// After one whose graphs do not build, only the next commit starts another. A failure is
+    /// logged when it differs from the one before it, and the runtime admission logs why graphs do
+    /// not build.
     pub(in crate::application) async fn run<L, A, State, Apply, Applying>(
         mut self,
         barrier_node: BarrierNode<'_, L, A>,
@@ -116,6 +131,8 @@ impl RuntimeReconciliation {
         Apply: FnMut(State) -> Applying,
         Applying: Future<Output = (State, error_stack::Result<(), RuntimeError>)>,
     {
+        // The failure logged last, until an attempt succeeds.
+        let mut logged: Option<String> = None;
         loop {
             nervix_primitives::task::consume_budget().await;
             if self.shutdown.is_cancelled() {
@@ -130,11 +147,19 @@ impl RuntimeReconciliation {
             let (updated_state, outcome) = apply(state).await;
             state = updated_state;
             let refusal = outcome.err();
-            if let Some(error) = &refusal {
-                warn!(
-                    error = format!("{error:#}"),
-                    "failed to install committed runtime state; retrying"
-                );
+            match &refusal {
+                Some(error) if can_clear_without_a_commit(error.current_context()) => {
+                    let failure = format!("{error:#}");
+                    if logged.as_ref() != Some(&failure) {
+                        warn!(
+                            error = %failure,
+                            "failed to install committed runtime state; retrying"
+                        );
+                        logged = Some(failure);
+                    }
+                }
+                Some(_) => {}
+                None => logged = None,
             }
             nervix_primitives::select! {
                 biased;
@@ -339,6 +364,51 @@ mod tests {
         advance(Duration::from_secs(10)).await;
         nervix_primitives::task::yield_now().await;
         assert!(observed.try_recv().is_err());
+        inputs.shutdown.cancel();
+        task.await
+            .assured("the controlled callbacks only use channel endpoints retained by this test");
+    }
+
+    /// The build of a revision's graphs reads only what the revision committed, so a revision that
+    /// does not build is tried once. Neither time nor a file that arrives tries it again, only the
+    /// next commit does.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_revision_that_does_not_build_is_tried_again_only_after_the_next_commit() {
+        let inputs = Inputs::new();
+        let supervisor = inputs.supervisor();
+        let (attempts, mut observed) = mpsc::channel(4);
+        let task = nervix_primitives::task::spawn(async move {
+            supervisor
+                .run(lone_node().barrier(), (), move |()| {
+                    let attempts = attempts.clone();
+                    async move {
+                        attempts.send(()).await.assured(
+                            "the test retains the observation receiver until the supervisor joins",
+                        );
+                        let does_not_build = RuntimeError::InstallRegistryView { revision: 1 };
+                        ((), Err(Report::new(does_not_build)))
+                    }
+                })
+                .await;
+        });
+
+        assert_eq!(observed.recv().await, Some(()));
+        inputs
+            .resources
+            .send(1)
+            .assured("the supervisor retains its resource receiver until shutdown");
+        settle().await;
+        advance(LONG_AFTER).await;
+        settle().await;
+        assert!(
+            observed.try_recv().is_err(),
+            "the supervisor tried a revision that does not build again without a commit"
+        );
+        inputs
+            .schedules
+            .send(1)
+            .assured("the supervisor retains its schedule receiver until shutdown");
+        assert_eq!(observed.recv().await, Some(()));
         inputs.shutdown.cancel();
         task.await
             .assured("the controlled callbacks only use channel endpoints retained by this test");
@@ -752,6 +822,32 @@ mod tests {
         healthy.rests("while the failing node was live").await;
 
         healthy.node.availability.leave(&other());
+        healthy.applies_at_once().await;
+    }
+
+    /// A failing node that starts again and cannot build the revision's graphs runs none, so it
+    /// never does its part. It has no part either, and the others go on without it.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_failing_node_that_starts_again_without_graphs_ends_the_wait() {
+        let mut healthy = Supervised::after_a_failed_attempt(
+            ChangingAvailability::new(BTreeSet::from([other()])),
+            failed(other(), REVISION, "the swap failed"),
+        )
+        .await;
+        healthy.rests("while the failing node was live").await;
+
+        let started_again = identity("failing", 2);
+        healthy
+            .node
+            .availability
+            .replace(&other(), started_again.clone());
+        healthy
+            .rests("before the new run of the failing node reported")
+            .await;
+        healthy.other = started_again.clone();
+        let mut without_graphs = ApplicationProgress::new(started_again);
+        assert!(without_graphs.refuse_graphs(REVISION));
+        healthy.reports(without_graphs);
         healthy.applies_at_once().await;
     }
 

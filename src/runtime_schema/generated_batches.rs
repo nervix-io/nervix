@@ -83,8 +83,8 @@ impl GeneratedDomain {
     /// field of its type would. CBOR's bare arrays cannot declare decimal elements.
     fn admits_field_type(self, ty: &ParseAsType) -> bool {
         match self {
-            Self::Arrow => true,
-            Self::Json | Self::Codec => !ty.holds_decimal(),
+            Self::Arrow | Self::Json => true,
+            Self::Codec => !ty.holds_decimal(),
             Self::Cbor => !ty.holds_decimal() || matches!(ty, ParseAsType::Decimal(_)),
             Self::Avro => matches!(
                 ty.innermost_element(),

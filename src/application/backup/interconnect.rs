@@ -613,6 +613,7 @@ impl SessionServiceImpl {
                 .keep(
                     request.coordination.clone(),
                     request.domain.clone(),
+                    request.revision,
                     share,
                     self.capture_expiry(),
                 )
@@ -1362,6 +1363,7 @@ mod tests {
             .keep(
                 coordination,
                 domain.clone(),
+                1,
                 share,
                 Instant::now() + Duration::from_secs(3600),
             )

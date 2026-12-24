@@ -60,7 +60,7 @@ use observation::{
 #[cfg(test)]
 pub(in crate::application) use progress::record_authoritative_progress;
 pub(in crate::application) use progress::{
-    ApplicationProgressState, register_application_progress_report_handler,
+    ApplicationProgressState, RunsWithoutGraphs, register_application_progress_report_handler,
     spawn_application_progress_reporting, spawn_authoritative_progress_recording,
 };
 pub(in crate::application) use rounds::{CompletionRounds, FirstRound, Round, Rounds};
@@ -266,7 +266,8 @@ trait RecordTarget: Copy {
     /// Why a participant cannot do the barrier's revision.
     type Failure: Clone;
 
-    /// Whether `progress` shows `revision`, or a later revision, done.
+    /// Whether `progress` shows `revision`, or a later revision, done, or nothing for its
+    /// incarnation to do at that revision.
     fn is_complete(self, progress: &ApplicationProgress, revision: u64) -> bool;
 
     /// The failure that keeps `progress` from doing `revision`, absent while none does.
@@ -277,12 +278,19 @@ impl RecordTarget for ApplicationRevisionPhase {
     type Failure = RuntimeApplicationFailure;
 
     /// Whether `progress` reached `revision`, or a later revision, in this phase. A phase the
-    /// incarnation has not reached completes no revision.
+    /// incarnation has not reached completes no revision, except a runtime phase of an incarnation
+    /// that could not build that revision's graphs and runs none: it has no graph to prepare or to
+    /// make ready, and never runs that revision.
     fn is_complete(self, progress: &ApplicationProgress, revision: u64) -> bool {
-        let Some(reached) = progress.reached(self.progress_phase()) else {
-            return false;
-        };
-        reached >= revision
+        if let Some(reached) = progress.reached(self.progress_phase())
+            && reached >= revision
+        {
+            return true;
+        }
+        match self {
+            Self::Authoritative => false,
+            Self::RuntimePrepared | Self::RuntimeReady => progress.runs_nothing_of(revision),
+        }
     }
 
     /// The runtime failure that keeps `progress` from reaching `revision` in this phase: the
@@ -309,7 +317,8 @@ impl RecordTarget for ApplicationRevisionPhase {
 /// A barrier that waits for every participant's HTTPS listener to install the TLS VHOSTs of its
 /// revision, or of a later one. The listener's latest installation, recorded with the revision its
 /// incarnation prepared or failed to prepare, answers: an installation of an earlier revision, or
-/// none, leaves the participant pending.
+/// none, leaves the participant pending. An incarnation that could not build that revision's graphs
+/// and runs none serves no VHOST, so its listener has nothing to install.
 #[derive(Clone, Copy)]
 struct HttpsListenerInstalled;
 
@@ -326,6 +335,9 @@ impl RecordTarget for HttpsListenerInstalled {
     type Failure = HttpsListenerFailure;
 
     fn is_complete(self, progress: &ApplicationProgress, revision: u64) -> bool {
+        if progress.runs_nothing_of(revision) {
+            return true;
+        }
         let Some(HttpsListenerInstallation::Installed {
             revision: installed,
         }) = progress.https_listener()
@@ -480,8 +492,9 @@ enum RevisionWait<'a> {
 
 /// What the records a barrier followed answered about its revision: the incarnations that did it,
 /// and those that cannot. An incarnation that did the revision stays complete after the barrier
-/// stops following its record: a phase only advances, and an HTTPS listener that installed the
-/// revision presented its certificates.
+/// stops following its record: a phase only advances, an HTTPS listener that installed the
+/// revision presented its certificates, and one that could not build the revision's graphs while it
+/// ran none never runs that revision.
 struct FollowedOutcomes<F> {
     completed: BTreeSet<ClusterNodeIdentity>,
     failed: BTreeMap<ClusterNodeIdentity, F>,
@@ -1340,6 +1353,102 @@ mod tests {
 
         drop(service);
         std::fs::remove_dir_all(&path).expect("the test database directory is removed");
+    }
+
+    /// A live node that could not build a revision's graphs and runs none has nothing to do for it,
+    /// so it holds no runtime barrier of that revision, or of an earlier one, while the other
+    /// participants go on. It still applies the authoritative revision, and a later revision may
+    /// give it graphs, so barriers for those wait for it.
+    #[test]
+    fn a_node_that_refused_a_revision_and_runs_no_graph_holds_only_later_runtime_barriers() {
+        let local = super::model::identity("node-1", 1);
+        let refusing = super::model::identity("node-3", 4);
+        let mut local_record = ApplicationProgress::new(local.clone());
+        for phase in [
+            ApplicationProgressPhase::Authoritative,
+            ApplicationProgressPhase::RuntimePrepared,
+            ApplicationProgressPhase::RuntimeReady,
+        ] {
+            local_record.advance(phase, 9);
+        }
+        local_record.install_https_listener(HttpsListenerInstallation::Installed { revision: 9 });
+        let mut refused_record = ApplicationProgress::new(refusing.clone());
+        assert!(refused_record.refuse_graphs(8));
+
+        /// The nodes a barrier for `revision` still waits for, as the leader holds `refused`.
+        fn pending<T: super::RecordTarget>(
+            reads: T,
+            revision: u64,
+            local: &ApplicationProgress,
+            refused: &ApplicationProgress,
+        ) -> BTreeSet<ClusterNodeIdentity> {
+            let target = RevisionTarget {
+                revision,
+                reads,
+                participants: ApplicationRevisionParticipants::EveryLiveNode,
+            };
+            let participants = CompletionParticipants {
+                peers: BTreeSet::from([local.identity.clone(), refused.identity.clone()]),
+                progress: vec![local.clone(), refused.clone()],
+            };
+            let mut pending_nodes = Vec::new();
+            let evaluated = target.evaluate(
+                participants,
+                local,
+                &std::collections::BTreeMap::new(),
+                &mut super::FollowedOutcomes::default(),
+                &super::RevisionWait::ReportIncomplete {
+                    pending_nodes: &mut pending_nodes,
+                },
+            );
+            let Ok(pending) = evaluated else {
+                panic!("a node that runs no graph failed a barrier of revision {revision}");
+            };
+            pending
+        }
+
+        for revision in [7, 8] {
+            for phase in [
+                ApplicationRevisionPhase::RuntimePrepared,
+                ApplicationRevisionPhase::RuntimeReady,
+            ] {
+                assert!(
+                    pending(phase, revision, &local_record, &refused_record).is_empty(),
+                    "a node without a graph held a runtime barrier of revision {revision}"
+                );
+            }
+            assert!(
+                pending(
+                    HttpsListenerInstalled,
+                    revision,
+                    &local_record,
+                    &refused_record
+                )
+                .is_empty(),
+                "a node without a VHOST held the listener barrier of revision {revision}"
+            );
+        }
+        let waiting = BTreeSet::from([refusing]);
+        assert_eq!(
+            pending(
+                ApplicationRevisionPhase::Authoritative,
+                8,
+                &local_record,
+                &refused_record
+            ),
+            waiting,
+            "a node without a graph still applies the authoritative revision"
+        );
+        assert_eq!(
+            pending(
+                ApplicationRevisionPhase::RuntimePrepared,
+                9,
+                &local_record,
+                &refused_record
+            ),
+            waiting,
+            "a revision the node has not refused may give it graphs"
+        );
     }
 
     #[nervix_primitives::test]

@@ -29,6 +29,7 @@ mod client_consumer;
 mod client_producer;
 mod cluster_node;
 mod cluster_parameters;
+mod cluster_status;
 mod command;
 mod completion;
 mod connector;
@@ -120,6 +121,7 @@ mod statement;
 mod timestamp;
 mod udf;
 mod unit_placement;
+mod vhost_hostnames;
 mod wasm_state_generation;
 mod wasm_state_inspection;
 mod window_model_digest;
@@ -150,6 +152,7 @@ pub use client_producer::{
 };
 pub use cluster_node::{ClusterNodeIdentity, ClusterNodeIncarnation, CoordinationIdentity};
 pub use cluster_parameters::*;
+pub use cluster_status::{ClusterStatus, NodeGraphs, RefusedGraphs};
 pub use command::{
     CommandExecutionReference, CommandExecutionReferenceError,
     CommandExecutionReferenceTimestampError,
@@ -585,18 +588,21 @@ pub use unit_placement::{
     DomainPlacement, NodePlacement, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
 };
+pub use vhost_hostnames::{
+    HostnameClaim, HostnameOwner, HostnameOwners, comparable_hostname, vhosts_among,
+};
 pub use wasm_state_generation::{
     InvalidWasmStateGeneration, WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations,
     WasmStateRecoveries, WasmStateRecovery, WasmStateRecoveryAdmission, WasmStateRecoveryOutcome,
     WasmStateReset, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
 };
 pub use wasm_state_inspection::{
-    WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection, WasmCheckpointStage,
-    WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
+    WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection, WasmCheckpointState,
+    WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
     WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts, WasmRecoveryInspection,
-    WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError, WasmStateResetInspection,
-    WasmStateResetReadiness, WasmUnitGuests, WasmUnitStateInspection, WasmUnitStatePage,
-    WasmUnitStateSelection,
+    WasmReplicaProgress, WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError,
+    WasmStateProgress, WasmStateResetInspection, WasmStateResetReadiness, WasmUnitDescription,
+    WasmUnitGuests, WasmUnitStateInspection, WasmUnitStatePage, WasmUnitStateSelection,
 };
 pub use window_model_digest::WindowModelDigest;
 pub use wire_schema_definition::{WireSchemaDefinition, WireSchemaRef};

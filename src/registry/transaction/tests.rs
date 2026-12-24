@@ -49,6 +49,7 @@ pub(super) fn snapshot(
         schedule: None,
         basis: ImpactPlanningBasis::new([7; 32]),
         operation_references: Vec::new(),
+        hostname_owners: nervix_models::HostnameOwners::default(),
     }
 }
 
@@ -81,6 +82,7 @@ pub(super) fn scheduled_snapshot(
         schedule: Some(schedule),
         basis: ImpactPlanningBasis::new([7; 32]),
         operation_references: Vec::new(),
+        hostname_owners: nervix_models::HostnameOwners::default(),
     }
 }
 
@@ -505,6 +507,43 @@ fn an_incomplete_model_run_cannot_be_repaired_after_a_resource_boundary() {
         error.current_context(),
         TransactionPlanningError::ModelPreflight { operation, .. }
             if operation.get() == 1
+    ));
+}
+
+#[test]
+fn a_queued_vhost_that_claims_a_hostname_another_domain_serves_is_refused() {
+    let mut captured = snapshot(DomainStatus::Running, []);
+    captured.hostname_owners.record(
+        &named("orders"),
+        [&CreateVhost {
+            labels: nervix_models::EntityLabels::default(),
+            name: named("web"),
+            hostnames: vec!["shop.example.com".to_string()],
+            tls: None,
+        }],
+    );
+    let claim: Model = Model::Vhost(CreateVhost {
+        labels: nervix_models::EntityLabels::default(),
+        name: named("edge"),
+        hostnames: vec!["shop.example.com".to_string()],
+        tls: None,
+    });
+    let statements = vec![Statement::Create(CreateStatement::new(
+        Box::new(claim.into()),
+        false,
+    ))];
+
+    let error = Registry::plan_transaction(captured, &statements, 0, true, preserve_schedule)
+        .expect_err("a queued vhost cannot claim a hostname another domain serves");
+
+    assert!(matches!(
+        error.current_context(),
+        TransactionPlanningError::ModelPreflight { .. }
+    ));
+    assert!(matches!(
+        error.downcast_ref::<crate::registry::RegistryError>(),
+        Some(crate::registry::RegistryError::HostnameServedByAnotherDomain { owner_domain, .. })
+            if owner_domain.as_str() == "orders"
     ));
 }
 

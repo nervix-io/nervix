@@ -150,6 +150,16 @@ impl StateNamespace {
         prefix
     }
 
+    /// The prefix of every key of `domain` that holds state of `kind`, which no other kind's key
+    /// starts with.
+    pub(super) fn kind_prefix(self, domain: &DomainName, kind: RuntimeStateKind) -> Vec<u8> {
+        let mut prefix = self.prefix(domain);
+        // The start of `RuntimeStatePlacement::as_storage_key`.
+        prefix.extend_from_slice(&domain_prefix(domain));
+        prefix.extend_from_slice(&[u8::from(kind), 0]);
+        prefix
+    }
+
     pub(super) fn key(
         self,
         placement: &RuntimeStatePlacement,

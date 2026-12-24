@@ -39,8 +39,8 @@ pub enum WasmStateInspectionFormat {
     Jsonl,
 }
 
-/// `SHOW WASM PROCESSOR ... STATE`: one bounded read of a WASM processor's committed guest-state
-/// facts, with the inspection clauses every state read shares.
+/// `SHOW WASM PROCESSOR ... STATE`: one bounded read of a WASM processor's guest-state facts, with
+/// the inspection clauses every state read shares.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]

@@ -719,7 +719,7 @@ resubmitting an outcome that might already have produced output.
 | HTTP receivers | One dedicated runtime worker per receiver binds the socket and runs the listener and its connection tasks. The scenario owns the receiver and waits for its bounded stop. | The HTTP receiver fixture, `tests/common/http_receiver.rs` |
 | HTTP proxies | Tasks on the binary's runtime, one listener and one task per connection, owned by the scenario that started them | The HTTP proxy fixture, `tests/common/http_proxy.rs` |
 | Unaccepted addresses | No task: a listening socket at a chosen loopback address and the one connection that fills its accept queue, so the kernel drops every later handshake. The scenario world owns both until the scenario ends | `tests/common/unaccepted_address.rs` |
-| Backup cut holds | No harness task: the fault injector's lease, committed-pause, drain or capture gate holds each backup cut that reaches it on that cut's own task in the node, and its pause-application gate holds each node's wait for the cluster to ready a revision that pauses the domain on the task applying that revision, until the scenario releases the gate or for the duration the scenario timed from each arrival | `src/fault_injection/backup_cut.rs`, driven by the backup steps in `tests/backup/mod.rs` and `tests/backup/wait.rs` |
+| Backup cut holds | No harness task: the fault injector's lease, committed-pause, drain or capture gate holds each backup cut that reaches it on that cut's own task in the node, and its pause-application gate holds each node's wait for the cluster to ready a revision that pauses the domain on the task applying that revision, until the scenario releases the gate or for the duration the scenario timed from each arrival. Its copy gate holds one named node, on the task that answers its capture request, after it knows which state to read and before it reads any, until a step lets the node copy | `src/fault_injection/backup_cut.rs`, driven by the backup steps in `tests/backup/mod.rs`, `tests/backup/wait.rs` and `tests/backup/copy_order.rs` |
 | Ingestor intake pauses | No harness task: the fault injector holds the loop of an ingestor the scenario named, on the loop's own task and once, between what the loop read and its host's intake. A step releases it, and teardown releases every pause before it stops the nodes, because a node's shutdown waits for what the loop read | `src/fault_injection/ingestor_intake_pause.rs`, driven by the steps in `tests/ingestor_intake.rs` |
 | Held applications | No harness task: a node's state machine holds back one committed entry the scenario named, a licensing write or the admission or outcome of a command, and every entry after it, on the node's own application task. A step releases it, and teardown releases every held application before it stops the nodes | `crates/consensus/src/application_hold.rs`, driven through `src/fault_injection/consensus.rs` by the steps in `tests/licensing.rs` and `tests/scenarios.rs` |
 | Iceberg staging file removal holds | No harness task: the fault injector's hold for a named Iceberg emitter holds the first removal of the staging files of a commit its catalog applied, on the emitter's own task in whichever node opened it, once the commit has acknowledged its rows and kept its report. The hold lasts until the host ends that commit there, as a drop does, or teardown releases every hold before it stops the nodes | `crates/connectors/iceberg/src/table/staging_removal_hold.rs`, driven through `src/fault_injection/iceberg_staging_removal.rs` by the steps in `tests/iceberg_delivery/mod.rs` |
@@ -732,7 +732,7 @@ resubmitting an outcome that might already have produced output.
 | Undecided request routing | On the step or background task that sends a replay session's attach, a scenario-shaped upload or a restore stream. A redirect that names a node of the cluster sends the request there next; any other answer that decides nothing sends it to the next node in node order. The request keeps its identity and its existing bound | `LeaderRoutes::after` in `tests/common/command_recovery.rs`, used by the replay attach in `tests/scenarios.rs`, the shaped uploads in `tests/common/cluster.rs` and the restore streams in `tests/backup/restore.rs` |
 | Armed command observations | On the command's background task or the step awaiting a named request. Earlier unresolved outcomes repeat the original request; a witness retains its node and command stage, and preserves the raw outcome only for an attempt that can reach that boundary on that node. A scenario whose requests outlive a delayed quorum has them repeated while a node answers that it does not lead or cannot confirm its lease, and keeps the first other answer. Named cancellation follows the repeated request's correlation id | `tests/common/command_probe.rs`, `tests/session_protocol/mod.rs`, and the command steps in `tests/scenarios.rs` |
 | Publication-relative receipt timing | A runtime task owns the subscription read before publication and retains its receipt timestamp. The assertion bounds completion after the HTTP publishing step returns; scenario teardown cancels an unfinished reader before stopping nodes | `tests/common/runner_observation.rs`, `tests/common/raw_session.rs` and the timed subscription steps in `tests/scenarios.rs` |
-| Synchronous step work | One task on the runtime's blocking pool per job a step hands off the runner task, such as reading, verifying or rewriting a backup archive, preparing ONNX fixtures or inspecting a stopped node's database; the step awaits the job and fails with its panic | `tests/common/runner_offload.rs` |
+| Synchronous step work | One task on the runtime's blocking pool per job a step hands off the runner task, such as reading, verifying or rewriting a backup archive, preparing ONNX fixtures, inspecting a stopped node's database or asking the Kafka broker about a failed scenario's consumer groups; the step awaits the job and fails with its panic | `tests/common/runner_offload.rs` |
 | Runner-lag observer | A tick polled beside the whole run on the runner task, which logs every stall of that task of one second or more | `tests/common/runner_lag.rs`, wrapped around the run in `tests/scenarios.rs` |
 | gRPC receivers | Tasks on the binary's runtime, one listener, one task per connection and one per call, owned by the scenario that started them | The gRPC receiver fixture, `tests/common/grpc_receiver.rs` |
 | Broker observers | One task on the binary's runtime per observer, which reads the broker's client and hands each message to the step over a bounded channel and is aborted when the scenario drops the observer. A core NATS observer has no task of its own, because its client already buffers what the server delivers | The cluster fixture, `tests/common/cluster.rs`, the delivery owner, `tests/common/broker_observer.rs`, and the NATS observer, `tests/common/nats_observer.rs` |
@@ -918,18 +918,15 @@ waits three seconds, so the relay needs a minute to deliver them. An unacknowled
 same rows finishes within seconds and leaves most of them queued past the console's wait.
 
 The fixture of guest saves above the bulk budget feeds its WASM processor from a Kafka ingestor in
-`MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest checkpoint that the processor's
-replica confirms before the ingestor reads the next input. Every wait that follows published input
-covers at least one such checkpoint, and a wait for a sent-message total up to two in sequence. A
-checkpoint has no deadline of its own and waits for its replica for as long as the replica lives, so
-these waits are bounded at 300 seconds: on a loaded runner, two checkpoints outlasted the former
-120-second bound of a sent-message total. A sent total counts the inputs the ingestor sent, not the
-ones the guest has saved, so before its first cut the fixture waits until both branches have
-committed the save of their third input, every replica has confirmed it and no checkpoint has
-failed. No cut then drains an input still on its way. It then holds the next guest checkpoint
-before its save across the source domain's three cuts. A cut that asked a guest to save again would
-stall on that checkpoint, so the fixture shows that every cut archives the saves the branches
-committed.
+`MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest save in the owner's memory. The disk
+writes and replica copies of earlier saves share the runner's CPU, memory and disk with the input
+that follows them, so every wait after published input is bounded at 300 seconds. A sent total
+counts the inputs the ingestor sent, not the ones the guest has saved, so before its first cut the
+fixture waits until both branches have published the save of their third input. No cut then drains
+an input still on its way. Runtime snapshots wait for stable storage on every node from before that
+third input until the source domain's last cut, so its saves are in the owners' memory alone and
+every cut can take them only from there. After the cuts both branches are still at their third
+revision: a cut that asked a guest to save again would have published another.
 
 The large materialized restore fixture prepares its rows through an acknowledged client producer.
 One round has a 120-second budget and one in-flight batch, including explicit replays of reported
@@ -2644,11 +2641,12 @@ start at the acknowledged boundary, including when ticks arrived while the clien
 
 A scenario moves leadership with `leadership is transferred from node … to node …`, with
 `leadership is transferred to node …`, which starts from the running leader, with the moves a
-scenario arms under a held command, and when a restore coordinator yields leadership in a
-multi-node cluster. Only the harness asks for a transfer: a node never transfers leadership on its
-own, not even when it stops. Every move ends only when its target reports itself the leader, within
-the 40-second status wait budget, so the step that follows starts from the leadership the scenario
-named.
+scenario arms under a held command, and when a restore coordinator yields leadership in a multi-node
+cluster. A node asks for a transfer on its own in one case only: when it leads [without
+graphs](control-plane.md#a-node-that-runs-no-graph). It does not ask for one when it stops. Every
+move ends only when its target reports itself the leader, within the 40-second status wait budget,
+so the step that follows starts from the leadership the scenario named. A move to a node without
+graphs ends the same way, and that node then gives leadership to one that runs graphs.
 
 A transfer is a request, not a reservation of the next election. The leader stops sending
 heartbeats, every voter is told to grant the target's vote despite the leader's lease, and the
@@ -4954,6 +4952,11 @@ neither a passing replay nor a final leader snapshot establishes why an earlier 
 Compare the same cluster's request, processing and reply boundaries with runner load and scheduler
 evidence; the Cucumber task's stall detector does not observe every node worker.
 
+The default also selects `librdkafka=debug`. The Kafka driver writes the debug lines a client's
+`debug` key asks for only when the process that creates the client records that target at `debug`,
+so without the directive a scenario that sets the key would drive a driver that stays quiet. A
+client without the key writes nothing more.
+
 The default selects nothing more verbose than `debug`, which
 `the_scenario_default_selects_nothing_more_verbose_than_debug` in
 `src/application/tracing_setup_filter_tests.rs` holds. A scenario run records through one process
@@ -5014,6 +5017,7 @@ or extend the client's deadline.
 | --- | --- |
 | A step assertion | The step fails with its message; Cucumber retries the scenario and repeats the failure at the end of the report |
 | A status wait that expired | The step fails with the elapsed time, the last status text, and the last typed failure |
+| A rate-limit step that missed a payload | The step fails with the payloads it still expected and what the scenario's sources say of themselves: the `DESCRIBE INGESTOR` of every ingestor of its domain, with its status and hold counters, and, where the scenario has a Kafka broker, the offsets its topics hold and the state, members and committed offsets of its consumer groups. The cluster and the broker are asked at once within one status diagnostic budget, and a question neither answers becomes a line of the message |
 | A node that never became ready | The step fails with every attempt's record, and a failed construction logs `cluster start failed:` |
 | A teardown diagnostic that failed or timed out | The node's `status_error=` or `status_timeout=` line, and cleanup continues |
 | A node a scenario stopped that outlived its watchdog | The step fails with the node's stop record: how long it had been stopping, the shutdown phase it was in, and whether its own deadline had passed |

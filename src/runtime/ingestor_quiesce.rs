@@ -631,9 +631,6 @@ pub(in crate::runtime) struct IngestorQuiesceControl {
     pub(super) rejected_total: AtomicU64,
     pub(super) metrics: RuntimeMetrics,
     pub(super) metric_labels: IngestorQuiesceMetrics,
-    /// Whether an endpoint's requests reach this quiesce, through the seat its ingestor has on the
-    /// endpoint's routes.
-    endpoint: bool,
 }
 
 /// The exact publication an ingestor host last observed before it awaited dispatch or a new batch.
@@ -706,21 +703,18 @@ impl IngestorQuiesceControl {
             rejected_total: AtomicU64::new(0),
             metrics,
             metric_labels,
-            endpoint,
         }
+    }
+
+    /// The entity whose payloads this quiesce keeps, which its metric series name.
+    pub(super) fn entity(&self) -> nervix_models::IngestorEntityKind {
+        self.metric_labels.entity()
     }
 
     /// Whether this is the quiesce of an ingestor that reads `entity`. No other one can deliver what
     /// it keeps.
     fn belongs_to(&self, entity: nervix_models::IngestorEntityKind) -> bool {
-        self.metric_labels.entity() == entity
-    }
-
-    /// Whether this quiesce lasts until its ingestor ends on this node, rather than only until a
-    /// copy of it stops outside a pause. An endpoint's requests reach it also while no copy runs,
-    /// and what it keeps then is the next copy's to deliver.
-    pub(super) fn outlives_its_copies(&self) -> bool {
-        self.endpoint
+        self.entity() == entity
     }
 
     pub(super) fn endpoint_request_policy(
@@ -847,12 +841,26 @@ impl IngestorQuiesceControl {
         observation.publication = self.published.load_full();
     }
 
+    /// What becomes of `payload` under the decision in effect now.
+    #[cfg(test)]
     pub(in crate::runtime) fn intake(
         &self,
         payload: BufferedIngestPayload,
         endpoint: bool,
     ) -> IngestorQuiesceIntake {
-        let IngestorQuiesceDecision::Quiesced { handling, .. } = self.decision() else {
+        self.intake_under(&self.observation(), payload, endpoint)
+    }
+
+    /// What becomes of `payload` under `decided`, the decision its host takes it in under. The host
+    /// observed it once nothing retained could still go ahead of the payload.
+    pub(in crate::runtime) fn intake_under(
+        &self,
+        decided: &IngestorQuiesceObservation,
+        payload: BufferedIngestPayload,
+        endpoint: bool,
+    ) -> IngestorQuiesceIntake {
+        let IngestorQuiesceDecision::Quiesced { handling, .. } = decided.publication.decision
+        else {
             return IngestorQuiesceIntake::Dispatch(payload);
         };
         match handling {
@@ -878,6 +886,30 @@ impl IngestorQuiesceControl {
             }
             IngestorQuiesceHandling::Buffer { max_size, overflow } => {
                 self.retain(payload, max_size, RetentionOverflow::Declared(overflow))
+            }
+        }
+    }
+
+    /// Takes over `payload`, which a copy of this unit has in hand as it stops, as an entity hold
+    /// would: a mode that buffers retains it for the next copy, behind everything retained before
+    /// it, within its `MAX SIZE` and by its `ON OVERFLOW`. Under any other mode, or while a reason
+    /// that outranks the hold is engaged and buffers nothing, the payload goes back to its host.
+    pub(in crate::runtime) fn retain_for_next_copy(
+        &self,
+        payload: BufferedIngestPayload,
+    ) -> IngestorQuiesceIntake {
+        let held = {
+            self.published
+                .load()
+                .engaging(IngestorQuiesceCause::EntityHold)
+        };
+        match held.decision {
+            IngestorQuiesceDecision::Quiesced {
+                handling: IngestorQuiesceHandling::Buffer { max_size, overflow },
+                ..
+            } => self.retain(payload, max_size, RetentionOverflow::Declared(overflow)),
+            IngestorQuiesceDecision::Quiesced { .. } | IngestorQuiesceDecision::Open => {
+                IngestorQuiesceIntake::Dispatch(payload)
             }
         }
     }
@@ -1421,7 +1453,8 @@ impl Runtime {
     }
 
     /// Ends the quiesce of one ingestor unit for good, as `end` says, with the seats an endpoint's
-    /// ingestor has on its routes: nothing keeps a request for a next copy any more.
+    /// ingestor has on its routes: nothing keeps a payload or a request for a next copy any more.
+    /// What the quiesce still kept is lost with it, which the node reports.
     pub(super) fn remove_ingestor_quiescence(
         &self,
         domain: &DomainName,
@@ -1434,7 +1467,16 @@ impl Runtime {
             unit,
         );
         if let Some((_, control)) = self.inner.ingestor_quiescence.remove(&key) {
-            control.terminate(end);
+            let discarded = control.terminate(end);
+            if discarded > 0 {
+                warn!(
+                    domain = domain.as_str(),
+                    ingestor = ingestor.as_str(),
+                    unit = ?unit,
+                    payloads = discarded,
+                    "an ended ingestor unit discarded the payloads its pause buffer retained"
+                );
+            }
         }
         self.inner.endpoint_intake_routes.retire(&key.entity);
     }

@@ -43,10 +43,12 @@ must survive the fault.
 enrich requires every record to be emitted with its own branch's materialized profile, never the
 default, and with at least the version durable at the milestone once the milestone has passed.
 
-counter requires each record's guest count to equal its branch index before the fault and never
-fall below it, and to advance by one per record after recovery. Volatile inputs may be replayed
-repeatedly, including when the restored checkpoint already reflects them; the output ledger does
-not bound the resulting count excess.
+counter requires each record's guest count to equal its branch index before the fault. After it a
+branch may continue from the newest copy of its guest's state, which skips the changes made since
+that copy, but the copy must hold every record before the milestone, and every record produced after
+recovery must advance the count by exactly one. Volatile inputs may be replayed repeatedly,
+including when the restored copy already reflects them; the output ledger does not bound the
+resulting count excess.
 
 partitioned reads the counted records an INSTANCES PER PARTITION emitter published with PARTITION FROM
 BRANCH, one {"partition", "offset", "record"} line each, against the boundaries' partitioned_output:
@@ -529,23 +531,36 @@ counter() {
                   value: ([.[] | select(.sequence >= ($b.fault_records // $b.recovered_records)) | .branch_index]
                           | min)})
            | from_entries) as $restart_index
+        # The records of each branch the milestone made durable, and those before its first record
+        # produced after recovery.
+        | ($input | group_by(.branch_name)
+           | map({key: .[0].branch_name,
+                  value: {durable: (map(select(class(.sequence) == "milestone")) | length),
+                          unrecovered: (map(select(class(.sequence) != "recovered")) | length)}})
+           | from_entries) as $before
         | [$rows[] | select($by_id[.record.event_id] != null) | . as $row
            | $by_id[$row.record.event_id] as $record
+           | $before[$record.branch_name] as $branch
            | {offset, event_id: $record.event_id, branch_name: $record.branch_name,
               branch_index: $record.branch_index, sequence: $record.sequence,
               class: class($record.sequence), count: $row.record.branch_count,
               excess: ($row.record.branch_count - $record.branch_index),
+              # What a guest restored after the fault counts at least: the records durable at the
+              # milestone, this one, and every one since recovery before it.
+              least_after_fault: ($branch.durable + ([$record.branch_index - $branch.unrecovered, 1] | max)),
+              after_fault: (($strict | not) and .offset >= $pre),
               after_reset: (reset("wasm_processor"; $record.branch_name) and .offset >= $pre)}
            | if .after_reset
              then . + {since_reset: (.branch_index - ($restart_index[.branch_name] // .branch_index) + 1)}
              else . end] as $counted
-        | [$counted[] | select(.excess < 0 and (.after_reset | not))] as $below
+        | [$counted[] | select(.after_fault and (.after_reset | not) and .count < .least_after_fault)] as $below
         # After a reported reset the guest counts every record from the restart at least once.
         | [$counted[] | select(.after_reset and .count < .since_reset)] as $below_reset
         | [reset_branches("wasm_processor")[] as $branch
            | {branch_name: $branch, restart_index: $restart_index[$branch],
-              counted_below_index_after_reset: ([$counted[] | select(.branch_name == $branch and .after_reset
-                                                                     and .excess < 0)] | length)}]
+              # A guest that kept its state counts above the records durable at the milestone.
+              counted_below_milestone_after_reset: ([$counted[] | select(.branch_name == $branch and .after_reset
+                                                                         and .count <= $before[$branch].durable)] | length)}]
           as $reset_evidence
         | [$counted[] | select(($strict or .offset < $pre) and .excess != 0)] as $inexact
         | [$counted | map(select(.class == "recovered")) | group_by(.branch_name)[]
@@ -561,7 +576,7 @@ counter() {
             (if ($unexpected | length) > 0 then "output records the source never accepted" else empty end),
             (if ($incorrect | length) > 0 then "output records with wrong content or branch" else empty end),
             (if ($missing | length) > 0 then "accepted records missing from the guest output" else empty end),
-            (if ($below | length) > 0 then "a guest count fell below the branch index: acknowledged input was lost from guest state" else empty end),
+            (if ($below | length) > 0 then "a guest count after the fault fell below the records durable at the milestone and since recovery: state durable at the milestone was lost" else empty end),
             (if ($inexact | length) > 0 then "a guest count differed from the branch index while no fault had occurred" else empty end),
             (if ($unsteady | length) > 0 then "guest counts after recovery did not advance by one per record" else empty end),
             (if ($violating_replays | length) > 0 then "records were emitted twice while no fault had occurred" else empty end),
@@ -569,7 +584,7 @@ counter() {
              then "no record produced after recovery was counted, so durability is unverified" else empty end),
             (if ($below_reset | length) > 0
              then "a guest count after the reported reset fell below the records since the fault: input after the reset was lost from guest state" else empty end),
-            (if ($reset_evidence | map(select(.counted_below_index_after_reset == 0)) | length) > 0
+            (if ($reset_evidence | map(select(.counted_below_milestone_after_reset == 0)) | length) > 0
              then "a reset was reported but the guest count kept the state it held when the fault began" else empty end)
           ] as $failures
         | {
@@ -579,20 +594,23 @@ counter() {
             input_records: ($input | length),
             output_records: ($output | length),
             checks: {missing: ($missing | length), unexpected: ($unexpected | length),
-                     incorrect_content: ($incorrect | length), below_branch_index: ($below | length),
+                     incorrect_content: ($incorrect | length), below_durable_state: ($below | length),
                      below_records_since_reset: ($below_reset | length),
                      inexact_without_a_fault: ($inexact | length),
                      unsteady_after_recovery: ($unsteady | length),
                      replays_without_a_fault: ($violating_replays | length)},
             reported_reset: {branches: reset_branches("wasm_processor"), evidence: $reset_evidence},
             state_loss: state_loss("wasm_processor";
-              [$counted[] | select(.excess < 0 and .offset >= $pre) | .branch_name]),
-            replay_excess_after_recovery: ($recovered | group_by(.branch_name)
-                                           | map({key: .[0].branch_name, value: (map(.excess) | max)})
-                                           | from_entries),
+              [$below[].branch_name,
+               ($reset_evidence[] | select(.counted_below_milestone_after_reset > 0) | .branch_name)]),
+            # Above zero, replays were counted again; below zero, the restored copy skipped changes.
+            count_excess_after_recovery: ($recovered | group_by(.branch_name)
+                                          | map({key: .[0].branch_name, value: (map(.excess) | max)})
+                                          | from_entries),
             replay_duplicates: {records: ([$replays[].count - 1] | add // 0), events: ($replays | length)},
             durability: (if $strict then null else
-              {milestone: "every input acknowledged before the fault is reflected in the restored guest count",
+              {milestone: "every record before the milestone is reflected in the guest count restored after the fault",
+               milestone_records: ($before | map_values(.durable)),
                counted_after_recovery: ($recovered | length)} end),
             missing_ids: $missing,
             unexpected: $unexpected,

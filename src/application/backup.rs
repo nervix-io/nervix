@@ -15,6 +15,7 @@
 //! A normal backup leases one domain at a time and pauses a running one for its state cut. It
 //! resumes and releases the lease before it receives that domain's staged sections from the nodes
 //! that captured them. Configuration-only and live captures have their own explicit cut semantics.
+//! A live capture holds nothing and is taken again until its domain held still.
 //!
 //! Every captured or received section is written once. The archive is those files and one more that
 //! holds the bytes between their sections.
@@ -38,6 +39,9 @@ mod cut_wait;
 mod failure_tests;
 mod inferencer_state_sections;
 pub(in crate::application) mod interconnect;
+mod live_cut;
+#[cfg(all(test, feature = "testing"))]
+mod live_cut_tests;
 mod materialized_sections;
 mod native_metadata_sections;
 pub(in crate::application) mod restore_storage;
@@ -300,7 +304,8 @@ enum CaptureHold {
     Quiesced,
     /// The cut's lease over a stopped domain: each owner reads its stored checkpoints.
     Stopped,
-    /// Nothing: the latest published checkpoints, while the schedule may move a placement.
+    /// Nothing: each owner reads its latest published checkpoints. The cut finds a change that
+    /// committed meanwhile once the owners answered, and is then taken again.
     Live,
 }
 
@@ -310,14 +315,6 @@ impl CaptureHold {
         match self {
             Self::Quiesced => true,
             Self::Stopped | Self::Live => false,
-        }
-    }
-
-    /// Whether the cut's mutation lease keeps the domain's schedule from moving a placement.
-    fn holds_schedule(self) -> bool {
-        match self {
-            Self::Quiesced | Self::Stopped => true,
-            Self::Live => false,
         }
     }
 }
@@ -338,12 +335,55 @@ struct OwnerShare {
     sections: Vec<CapturedSectionInventory>,
 }
 
-/// One domain at its cut: the configuration read there, and every node's share of its state.
+/// What the scheduled state owners of one cut answered.
+#[derive(Default)]
+struct OwnerCaptures {
+    /// Every owner that was asked. One that failed can hold what it staged all the same, when only
+    /// its answer was lost.
+    asked: BTreeSet<ClusterNodeName>,
+    /// The share of every owner that captured its state.
+    shares: Vec<OwnerShare>,
+    /// Why the cut lacks an owner's state: the first owner's failure, or the refusal that kept every
+    /// owner from being asked. An owner logs its own failure, so the others are not kept.
+    failure: Option<Report<BackupError>>,
+}
+
+impl OwnerCaptures {
+    /// A cut that asked no owner.
+    fn refused(failure: Report<BackupError>) -> Self {
+        Self {
+            failure: Some(failure),
+            ..Self::default()
+        }
+    }
+
+    /// What every owner captured, for a cut nothing can change while they capture it.
+    fn complete(self) -> error_stack::Result<Vec<OwnerShare>, BackupError> {
+        match self.failure {
+            Some(failure) => Err(failure),
+            None => Ok(self.shares),
+        }
+    }
+}
+
+/// One domain at its cut: the configuration read there, and every owner's share of its state.
 struct CapturedDomain {
     capture: ConfigurationCapture,
     cut: BackupCut,
     captured_at: Timestamp,
     shares: Vec<OwnerShare>,
+}
+
+impl CapturedDomain {
+    /// A domain a backup takes the configuration of alone.
+    fn configuration_only(capture: ConfigurationCapture, captured_at: Timestamp) -> Self {
+        Self {
+            capture,
+            cut: BackupCut::ConfigurationOnly,
+            captured_at,
+            shares: Vec::new(),
+        }
+    }
 }
 
 /// A complete archive, and what its backup reports about it.
@@ -592,17 +632,17 @@ impl SessionServiceImpl {
         backup: &Backup,
         pass: &mut CapturePass,
     ) -> error_stack::Result<BackupNeeds, BackupError> {
-        let Some(capture) = self.inner.consensus.configuration_capture().await else {
+        let Some(initial) = self.inner.consensus.configuration_capture().await else {
             return Err(Report::new(BackupError::NoConfiguration));
         };
         let captured_at = current_timestamp();
-        let planned_scope = resolve_scope(&backup.scope, execution, &capture)?;
+        let planned_scope = resolve_scope(&backup.scope, execution, &initial)?;
         let mut files = CountedFiles::default();
         let mut sections = Vec::new();
         let mut captured_bytes = 0_u64;
         if planned_scope.with_users() {
             let planned = plan_sections(
-                &capture,
+                &initial,
                 &PlannedScope::users(),
                 backup.resources,
                 captured_at,
@@ -614,44 +654,42 @@ impl SessionServiceImpl {
         let mut captures = Vec::with_capacity(planned_scope.domains.len());
         for domain in &planned_scope.domains {
             nervix_primitives::task::consume_budget().await;
-            let Some(capture) = self.inner.consensus.configuration_capture().await else {
-                return Err(Report::new(BackupError::NoConfiguration));
+            let counted = match self.state_capture_budget(backup.capture) {
+                Some(budget) => {
+                    self.capture_live_domain(&execution.reference, domain, budget, pass)
+                        .await?
+                }
+                None => CapturedDomain::configuration_only(initial.clone(), captured_at),
             };
             let planned = plan_sections(
-                &capture,
+                &counted.capture,
                 &PlannedScope::domain(domain),
                 backup.resources,
-                current_timestamp(),
+                counted.captured_at,
             )?;
             for section in self.measure_sections(planned).await? {
                 sections.push(section.entry);
             }
-            if let Some(budget) = self.state_capture_budget(backup.capture) {
-                let deadline = nervix_primitives::time::Instant::now() + budget;
-                let shares = self
-                    .capture_owner_state(domain, &capture, CaptureHold::Live, deadline, pass)
-                    .await?;
-                for share in shares {
-                    let DomainStateCapture::Measured { room } = share.answer else {
-                        return Err(Report::new(BackupError::CaptureDomain {
-                            domain: domain.clone(),
-                            reason: "an owner staged state it was only asked to count".to_string(),
-                        }));
-                    };
-                    if &share.node == self.inner.consensus.local_node_id() {
-                        files.own_share(room);
-                    } else {
-                        files.received_share(&share.node, room);
-                    }
-                    for section in &share.sections {
-                        captured_bytes = captured_bytes
-                            .checked_add(section.length)
-                            .ok_or_else(|| Report::new(BackupError::Encoding))?;
-                        sections.push(captured_entry(domain, section)?);
-                    }
+            for share in &counted.shares {
+                let DomainStateCapture::Measured { room } = share.answer else {
+                    return Err(Report::new(BackupError::CaptureDomain {
+                        domain: domain.clone(),
+                        reason: "an owner staged state it was only asked to count".to_string(),
+                    }));
+                };
+                if &share.node == self.inner.consensus.local_node_id() {
+                    files.own_share(room);
+                } else {
+                    files.received_share(&share.node, room);
+                }
+                for section in &share.sections {
+                    captured_bytes = captured_bytes
+                        .checked_add(section.length)
+                        .ok_or_else(|| Report::new(BackupError::Encoding))?;
+                    sections.push(captured_entry(domain, section)?);
                 }
             }
-            captures.push(domain_capture(&capture, domain, BackupCut::Live)?);
+            captures.push(domain_capture(&counted.capture, domain, counted.cut)?);
         }
         let layout = self
             .archive_layout(backup, planned_scope.scope, captured_at, captures, sections)
@@ -667,8 +705,8 @@ impl SessionServiceImpl {
         ))
     }
 
-    /// How long the owners of a domain have to capture its state, or none when the backup reads no
-    /// state. A count has the longer of what a cut has and what a capture without one takes.
+    /// How long the owners of a domain have to count its state, or none when the backup reads no
+    /// state. It is the longer of what the backup's own cut has and what a live cut has.
     fn state_capture_budget(&self, capture: BackupCapture) -> Option<Duration> {
         let uncut = self.inner.runtime.domain_drain_timeout();
         match capture {
@@ -815,9 +853,9 @@ impl SessionServiceImpl {
     }
 
     /// Reads one domain while its mutation lease prevents a concurrent configuration change.
-    /// A stopped domain has no intake to quiesce; a live cut keeps intake running while its owners
-    /// publish inference state and read current checkpoints. The quiesced path resumes before
-    /// archive transfer begins.
+    /// A stopped domain has no intake to quiesce. A live cut takes no lease and keeps intake running
+    /// while its owners publish inference state and read current checkpoints; a change that commits
+    /// meanwhile has it taken again. The quiesced path resumes before archive transfer begins.
     async fn capture_backup_domain(
         &self,
         execution: &CommandExecution,
@@ -829,34 +867,20 @@ impl SessionServiceImpl {
     ) -> error_stack::Result<CapturedDomain, BackupError> {
         match mode {
             BackupCapture::ConfigurationOnly => {
-                return Ok(CapturedDomain {
-                    capture: initial.clone(),
-                    cut: BackupCut::ConfigurationOnly,
-                    captured_at: initial_captured_at,
-                    shares: Vec::new(),
-                });
+                return Ok(CapturedDomain::configuration_only(
+                    initial.clone(),
+                    initial_captured_at,
+                ));
             }
             BackupCapture::Live => {
-                let capture = self
-                    .inner
-                    .consensus
-                    .configuration_capture()
-                    .await
-                    .ok_or_else(|| Report::new(BackupError::NoConfiguration))?;
-                let domain_captured_at = current_timestamp();
-                // A live capture has no cut of its own to bound it, and takes the budget a
-                // quiesced cut without TIMEOUT has.
-                let deadline = nervix_primitives::time::Instant::now()
-                    + self.inner.runtime.domain_drain_timeout();
-                let shares = self
-                    .capture_owner_state(domain, &capture, CaptureHold::Live, deadline, pass)
-                    .await?;
-                return Ok(CapturedDomain {
-                    capture,
-                    cut: BackupCut::Live,
-                    captured_at: domain_captured_at,
-                    shares,
-                });
+                return self
+                    .capture_live_domain(
+                        &execution.reference,
+                        domain,
+                        self.inner.runtime.domain_drain_timeout(),
+                        pass,
+                    )
+                    .await;
             }
             BackupCapture::Quiesced { .. } => {}
         }
@@ -931,7 +955,8 @@ impl SessionServiceImpl {
                 progress.enter_within(CutPhase::OwnerCapture, deadline)?;
                 let shares = self
                     .capture_owner_state(domain, &before_cut, CaptureHold::Stopped, deadline, pass)
-                    .await?;
+                    .await
+                    .complete()?;
                 progress.ensure_within(deadline)?;
                 progress.log_completed();
                 return Ok(CapturedDomain {
@@ -1022,7 +1047,8 @@ impl SessionServiceImpl {
                             deadline,
                             pass,
                         )
-                        .await;
+                        .await
+                        .complete();
                     let shares = match shares {
                         Ok(shares) => shares,
                         Err(error) => {
@@ -1204,13 +1230,13 @@ impl SessionServiceImpl {
         Ok(())
     }
 
-    /// Makes every scheduled state owner stage its state at the revision `capture` read, or only
-    /// count it if that is what `pass` is for, and for a live cut every other live node too.
-    /// Inventory arrives in the same publication round; transfer waits until after resume. A
-    /// remote owner's capture shares the cut's budget, which ends at `deadline`, rather than a
-    /// request deadline of its own: staging a domain's state takes as long as that state is large.
-    /// A scheduled owner the cluster does not report live, or state the schedule places on no
-    /// node, refuses the cut, because the archive would lack it.
+    /// Makes every scheduled state owner stage its state, or only count it if that is what `pass` is
+    /// for, at the revision `capture` read, or at a later one for a live cut, which holds no lease
+    /// and checks afterwards whether the domain changed. Inventory arrives in the same publication
+    /// round; transfer waits until after resume. A remote owner's capture shares the cut's budget,
+    /// which ends at `deadline`, rather than a request deadline of its own: staging a domain's state
+    /// takes as long as that state is large. A scheduled owner the cluster does not report live, or
+    /// state the schedule places on no node, refuses the cut, because the archive would lack it.
     async fn capture_owner_state(
         &self,
         domain: &DomainName,
@@ -1218,33 +1244,28 @@ impl SessionServiceImpl {
         hold: CaptureHold,
         deadline: nervix_primitives::time::Instant,
         pass: &mut CapturePass,
-    ) -> error_stack::Result<Vec<OwnerShare>, BackupError> {
+    ) -> OwnerCaptures {
         let reach = CutReach::of(capture.schedule.domain(domain));
         if let Some(entity) = reach.unplaced_state() {
-            return Err(Report::new(BackupError::state_unplaced(domain, entity)));
+            return OwnerCaptures::refused(Report::new(BackupError::state_unplaced(
+                domain, entity,
+            )));
         }
         let live = self.cut_live_nodes().await;
         if let Some(unreached) = reach.unreached_state_owner(&live) {
-            return Err(Report::new(BackupError::state_owner_unreachable(
+            return OwnerCaptures::refused(Report::new(BackupError::state_owner_unreachable(
                 domain, unreached,
             )));
         }
-        let mut nodes = BTreeSet::new();
-        nodes.extend(reach.state_owners().cloned());
-        if !hold.holds_schedule() {
-            // Nothing keeps a live cut's schedule from moving a placement while its owners capture,
-            // so every live node is asked and stages what its own applied schedule assigns it.
-            nodes.extend(live);
-        }
+        let owners: BTreeSet<ClusterNodeName> = reach.state_owners().cloned().collect();
         let revision = capture.applied.index;
         let quiesced = hold.is_quiesced();
         // Each of them keeps something for the pass from the moment it is asked.
-        pass.reached.extend(nodes.iter().cloned());
+        pass.reached.extend(owners.iter().cloned());
         let coordination = pass.coordination.clone();
         let purpose = pass.purpose;
-        let results = futures_util::future::join_all(nodes.into_iter().map(|node| {
+        let results = futures_util::future::join_all(owners.iter().map(|node| {
             let coordination = coordination.clone();
-            let domain = domain.clone();
             async move {
                 let mut progress = CutProgress::at(
                     domain.clone(),
@@ -1266,14 +1287,14 @@ impl SessionServiceImpl {
                     quiesced,
                     purpose,
                 };
-                let captured = if &node == self.inner.consensus.local_node_id() {
-                    self.handle_backup_capture_request(&node, capture_request)
+                let captured = if node == self.inner.consensus.local_node_id() {
+                    self.handle_backup_capture_request(node, capture_request)
                         .await
                 } else {
                     self.inner
                         .interconnect
                         .request_by(
-                            &node,
+                            node,
                             capture_request,
                             nervix_interconnect::ExchangeDeadline::OperationCeiling(deadline),
                         )
@@ -1283,21 +1304,23 @@ impl SessionServiceImpl {
                 let answer = captured.change_context_lazy(|| failed("owner capture failed"))?;
                 if answer == DomainStateCapture::NoRoomNow {
                     progress.log_failed();
-                    return Err(Report::new(BackupError::StagingRoomShort { node }));
+                    return Err(Report::new(BackupError::StagingRoomShort {
+                        node: node.clone(),
+                    }));
                 }
                 progress.enter_within(CutPhase::OwnerInventory, deadline)?;
                 let inventory_request = CaptureInventoryRequest {
                     coordination,
                     domain: domain.clone(),
                 };
-                let inventory = if &node == self.inner.consensus.local_node_id() {
-                    self.handle_backup_inventory_request(&node, inventory_request)
+                let inventory = if node == self.inner.consensus.local_node_id() {
+                    self.handle_backup_inventory_request(node, inventory_request)
                         .await
                 } else {
                     self.inner
                         .interconnect
                         .request_by(
-                            &node,
+                            node,
                             inventory_request,
                             nervix_interconnect::ExchangeDeadline::OperationCeiling(deadline),
                         )
@@ -1309,15 +1332,29 @@ impl SessionServiceImpl {
                 progress.ensure_within(deadline)?;
                 progress.log_completed();
                 Ok::<_, Report<BackupError>>(OwnerShare {
-                    node,
-                    domain,
+                    node: node.clone(),
+                    domain: domain.clone(),
                     answer,
                     sections,
                 })
             }
         }))
         .await;
-        results.into_iter().collect()
+        let mut captures = OwnerCaptures {
+            asked: owners,
+            ..OwnerCaptures::default()
+        };
+        for result in results {
+            match result {
+                Ok(share) => captures.shares.push(share),
+                Err(failure) => {
+                    if captures.failure.is_none() {
+                        captures.failure = Some(failure);
+                    }
+                }
+            }
+        }
+        captures
     }
 
     /// Brings every section of `shares` within this node's reach, share by share, until one fails.

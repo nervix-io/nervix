@@ -59,6 +59,7 @@ use super::{
     configured_choices::{ConfiguredChoices, ConfiguredQuery},
     describe_output::placement_runtime_node_ref_suggestions,
     model_mutation::command_error,
+    observability_http::ObservedNode,
     resource::{
         ResourceUploadExecutions, completed_resource_version_suggestions,
         resource_named_before_version, resource_ref_suggestions, resource_version_suggestions,
@@ -294,6 +295,18 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) continuations: crate::state_inspection_cursor::ContinuationSeal,
 }
 
+impl SessionServiceInner {
+    /// What the probes of this node are answered from.
+    pub(in crate::application) fn observed_node(&self) -> ObservedNode {
+        ObservedNode {
+            consensus: self.consensus.observer(),
+            initialization: self.initialization.clone(),
+            runtime_admission: self.runtime_admission.clone(),
+            runtime: self.runtime.clone(),
+        }
+    }
+}
+
 pub(in crate::application) fn error_response(
     kind: &str,
     diagnostics: &[ParseDiagnostic],
@@ -380,6 +393,11 @@ pub(in crate::application) fn create_registry_error_response(
         RegistryError::IngestorEndpointTypeMismatch { endpoint, .. } => failed_at(
             format!("{err}"),
             find_identifier_span(query, &ModelName::from(endpoint)),
+        ),
+        // The vhost that claims another domain's hostname is what the statement got wrong.
+        RegistryError::HostnameServedByAnotherDomain { vhost, .. } => failed_at(
+            format!("{err}"),
+            find_identifier_span(query, &ModelName::from(vhost)),
         ),
         // The refused key is the frame beneath the binding's context.
         RegistryError::IngestorClientConfig { client, .. }

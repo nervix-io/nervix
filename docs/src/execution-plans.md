@@ -39,8 +39,9 @@ new cluster schedule with the last schedule successfully applied on this node. F
 in the desired schedule, it builds a complete `ExecutionRevision` before asking the runtime to
 apply anything. The revision holds:
 
-- the domain and one source digest derived from the scheduled domain's execution configuration,
-  placement and state contracts, and from the committed Models its units are owned under;
+- the domain, the committed runtime revision that carries the schedule, and one source digest
+  derived from the scheduled domain's execution configuration, placement and state contracts, and
+  from the committed Models its units are owned under;
 - typed nodes with identity, schema fingerprint, resolved parametrization, gate relays, and
   unit-keyed placement, ownership transitions, and applicable state generations;
 - activation, resource, entrypoint, emitter, processor, and message-error plans from that same
@@ -84,6 +85,13 @@ are dealt for the target count in the same committed schedule. Offset joins reta
 canonical start, prefer the actual preceding owner's progress over a pending seed, and retain
 seeds for an instance that had not initialized. Metric series retain their complete origin labels
 and values, with one checkpoint owner for each historical instance.
+
+The committed runtime revision is absent for a schedule planned ahead of its commit, and is no part
+of the source digest, because a later revision can leave a domain as it is. Application installs it
+with every relay's owner table, where a [delivery to that
+owner](interconnect.md#cancellation-and-branch-changes) takes it from. A domain that still answers a
+hostname it gave up names the revision that took the hostname, because its relays already have the
+owners of that revision.
 
 The source digest identifies which schedule produced the installed revision, and the committed
 Models its units are owned under. The two come apart only in a domain that still answers a hostname
@@ -225,8 +233,9 @@ An ingestor plan also carries its typed rate-limit plan: each `RATE LIMIT` claus
 into the allowance's quota, within the engine's bounds, and the charge a payload pays in it, one
 unit, a payload fact read directly such as `payload.bytes`, or a measure lowered into the program
 the host compiles against the payload facts, metadata and headers the entity declares. The plan
-also states whether an empty allowance holds the source or consumes an excess payload immediately
-as a `THROTTLED` error, as the entity and delivery mode declare. A clause
+also states whether the ingestor's entity and delivery mode can use an empty allowance to hold
+the source before a read. Every payload the ingestor reads that exceeds its current allowance
+is consumed as a `THROTTLED` error. A clause
 the conversion refuses fails the plan as `EntrypointPlanError::InvalidRateLimit`; `CREATE` and
 `ALTER` refuse it before through the same conversion. Binding compiles each measure once per node
 with the projection of what the measures read, and every execution unit's allowance starts from
@@ -354,12 +363,13 @@ on this node, it reports the complete error chain and retries on the admission l
 cadence even when neither committed value changes. If this node installed the revision and another
 node did not, the supervisor starts no attempt until the other node's progress lets one succeed
 ([Waiting for another node's part](./command-completion.md#waiting-for-another-nodes-part)). A new
-schedule or domain update wakes it sooner in both cases. Each attempt
-reads the current coherent state through the same admission and installation sequence; it does not
-replay a captured failed revision or issue another configuration command. Successful installation
-waits for the next committed update without periodic application. The callback retains its local
-parameter-notice observation across awaits and announces each installed revision once, after
-successful application. Shutdown ends a pending retry wait.
+schedule or domain update wakes it sooner in both cases. A revision whose Models do not build into a
+graph has no retry at all: only [the next change](./control-plane.md#the-registry-view) starts
+another attempt. Each attempt reads the current coherent state through the same admission and
+installation sequence; it does not replay a captured failed revision or issue another configuration
+command. Successful installation waits for the next committed update without periodic application.
+The callback retains its local parameter-notice observation across awaits and announces each
+installed revision once, after successful application. Shutdown ends a pending retry wait.
 
 Forced-recovery preparation subscribes to domain installation before checking for its execution,
 and takes the runtime's application sequence while selecting that execution. This waits for a
@@ -461,9 +471,11 @@ owns a cut's refusal and resumption after its pause commits beyond that deadline
 ### Hostnames That Pass Between Domains
 
 A hostname can pass from one domain to another. Say `orders` drops the VHOST of `shop.example.com`
-with its endpoints and ingestors, and `billing` starts with a VHOST of the same name. These are two
-changes, but a node often installs both at once: it was away for a while, or the second one committed
-while it was still installing something else. The node goes through its domains one after another, and
+with its endpoints and ingestors, and `billing` starts with a VHOST of the same name. A hostname
+belongs to one domain, so `billing` can declare it only once `orders` released it
+([Ingestors](./ingestors.md)). These are two changes, but a node can install both at once, for
+example when it was cut off for a while and the cluster went on without it. The node goes through
+its domains one after another, and
 the ingestors of `billing` start only in the activation, after every node prepared the revision. In
 between, a request must find every path of `orders` or every path of `billing`, never some of each and
 never none. So the node hands the hostname over in four steps.
@@ -754,12 +766,14 @@ This removes the remote admission wait on a paused or partitioned former owner f
 installation. Admission reconciliation asks the former owner again until it answers, membership
 removes it, or the delivery's admission bound passes, independently of the entity gate deadline.
 Other local preparation and drain work retain their own bounds. Admission that already won keeps
-its record-ACK obligations; an unconfirmed outcome fails those obligations and the acknowledged
-ingestor retries using the replacement channel. Recovery can replay records already processed, so
-this is not an exactly-once guarantee. Prepared forced-recovery checkpoints still activate under
-the desired placement before its tasks start. [Cluster Interconnect](./interconnect.md#cancellation-and-branch-changes)
-owns cancellation and its uncertainty; [Data-Plane Concurrency](./data-plane-concurrency.md#dispatch-gate-engagement)
-owns the local routing-generation fence.
+its record-ACK obligations. Rows the former owner confirms it never admitted go to the replacement
+owner through the published routes. An unconfirmed outcome fails the obligations and the
+acknowledged ingestor retries using the replacement channel. Recovery can replay records already
+processed, so this is not an exactly-once guarantee. Prepared forced-recovery checkpoints still
+activate under the desired placement before its tasks start. [Cluster
+Interconnect](./interconnect.md#cancellation-and-branch-changes) owns cancellation and its
+uncertainty; [Data-Plane Concurrency](./data-plane-concurrency.md#dispatch-gate-engagement) owns the
+local routing-generation fence.
 
 Dynamic processor revisions reuse unchanged prepared plans, while a changed node gets a new
 typed plan identity. [Transaction Quiescence And Impact Inspection](./transaction-quiescence.md)

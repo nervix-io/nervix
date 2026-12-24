@@ -73,8 +73,6 @@ async fn releasing_an_ended_unit_leaves_its_prepared_replacement_and_sibling_ins
         sibling.clone(),
     );
     Runtime::release_entity_alter_hold(
-        &runtime.inner.ingestors,
-        &runtime.inner.ingestor_quiescence,
         &runtime.inner.frozen_ownership_handoff_entities,
         &domain,
         EntityAlterHold {
@@ -89,7 +87,6 @@ async fn releasing_an_ended_unit_leaves_its_prepared_replacement_and_sibling_ins
             )]),
             purpose: EntityGatePurpose::OwnershipHandoff,
             quiesced_ingestors: vec![QuiescedIngestorHold {
-                unit: Unit::FIRST_INSTANCE,
                 ingestor: ingestor.clone(),
                 cause: IngestorQuiesceCause::OwnershipHandoff,
                 control: ending.clone(),

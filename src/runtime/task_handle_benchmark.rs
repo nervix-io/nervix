@@ -30,7 +30,7 @@ pub enum TaskHandlePath {
     IngestClock,
     KafkaGeneration,
     ProcessorClock,
-    WasmBoundary,
+    WasmAuthority,
     IdleForceFlush,
     ClientOutcome,
     QuiescedPayload,
@@ -49,7 +49,7 @@ pub const TASK_HANDLE_PATHS: [TaskHandlePath; 16] = [
     TaskHandlePath::IngestClock,
     TaskHandlePath::KafkaGeneration,
     TaskHandlePath::ProcessorClock,
-    TaskHandlePath::WasmBoundary,
+    TaskHandlePath::WasmAuthority,
     TaskHandlePath::IdleForceFlush,
     TaskHandlePath::ClientOutcome,
     TaskHandlePath::QuiescedPayload,
@@ -277,13 +277,10 @@ impl TaskHandleBenchmark {
                         .assured("the fixture clock is installed"),
                 );
             }
-            TaskHandlePath::WasmBoundary => {
-                std::hint::black_box(
-                    self.runtime
-                        .wasm_checkpoint_boundary(&self.wasm)
-                        .assured("the guest is in its assigned generation"),
-                );
-            }
+            TaskHandlePath::WasmAuthority => self
+                .runtime
+                .check_wasm_state_authority(&self.wasm)
+                .assured("the guest is in its assigned generation"),
             TaskHandlePath::IdleForceFlush => assert!(
                 self.force_flush
                     .pending_completion()

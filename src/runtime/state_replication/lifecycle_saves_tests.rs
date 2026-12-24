@@ -3,8 +3,9 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests of a save and of an offer that find the lifecycle of a later owner in
-//!   the node's store or in its memory, of a save that finds a later one of its own run, and of the
-//!   announcement that wakes what waits for a lifecycle on this node.
+//!   the node's store or in its memory, of a save that finds a later one of its own run, of what the
+//!   store keeps where the run's owner history went on during a save, and of the announcement that
+//!   wakes what waits for a lifecycle on this node.
 //! - **Depends on.** The production save, a state store in a temporary directory and a published
 //!   state identity.
 //! - **Must not know.** When a unit saves its lifecycle, branch tasks or schedules.
@@ -125,6 +126,27 @@ impl SavingRun {
         Some(held.snapshot().clone())
     }
 
+    /// Ends a save of `saved`, which the store has `written` or refused.
+    fn settle(
+        &self,
+        saved: &PersistedRuntimeStateEntry,
+        written: bool,
+    ) -> error_stack::Result<(), BranchLruSnapshotError> {
+        let store = self
+            .runtime
+            .inner
+            .state_store
+            .as_deref()
+            .expect("the runtime has a state store");
+        settle_stored_lifecycle(
+            store,
+            &self.placement,
+            &self.runtime.replicated_branch_lifecycle(&self.placement),
+            saved.revision(),
+            written,
+        )
+    }
+
     /// Whether `act` announced a lifecycle to what waits for one on this node, as a restore does.
     fn announces(&self, act: impl FnOnce(&Self)) -> bool {
         let installs = self.runtime.branch_lifecycle_installs();
@@ -219,6 +241,64 @@ async fn a_save_succeeds_when_the_store_keeps_a_later_lifecycle_of_the_same_run(
         .expect("a later lifecycle of the run is stored");
 
     assert_eq!(run.stored(), Some(later));
+}
+
+/// The node installs a later history of the same owner while the run's lifecycle is being written.
+/// An answer to a replica has read the lifecycle held before, by then in the later history, and
+/// stores it there after the run's own was stored in the earlier one. It would be the one a crash
+/// brings back, with a branch that the run had already said it forgot. So the save has ended only
+/// once the store keeps the run's own in the later history.
+#[nervix_primitives::test]
+async fn a_lifecycle_saved_as_its_owners_history_went_on_ends_up_stored_in_the_later_one() {
+    let run = SavingRun::new();
+    let saved = lifecycle(OWN_HISTORY, 7, &["alpha"]);
+    run.store(&saved);
+    run.store(&lifecycle(LATER_HISTORY, 6, &["alpha", "forgotten"]));
+    run.placement.checkpoint_lineage.store(LATER_HISTORY);
+    let continued = lifecycle(LATER_HISTORY, 7, &["alpha"]);
+    run.hold(&continued);
+
+    run.settle(&saved, true)
+        .expect("the store takes the lifecycle in the later history");
+
+    assert_eq!(run.stored(), Some(continued));
+}
+
+/// A save beside the run's loop can end after the loop stored a later lifecycle, which the store
+/// kept in its place. When the run's history goes on just then, the later lifecycle is what goes on
+/// into it in the store, as it does in the node's memory, and never the earlier one.
+#[nervix_primitives::test]
+async fn a_save_that_ends_late_takes_the_newest_lifecycle_into_a_later_owner_history() {
+    let run = SavingRun::new();
+    run.store(&lifecycle(OWN_HISTORY, 9, &["alpha", "beta"]));
+    run.placement.checkpoint_lineage.store(LATER_HISTORY);
+    let continued = lifecycle(LATER_HISTORY, 9, &["alpha", "beta"]);
+    run.hold(&continued);
+
+    run.settle(&lifecycle(OWN_HISTORY, 7, &["alpha"]), false)
+        .expect("a later lifecycle of the run is stored");
+
+    assert_eq!(run.stored(), Some(continued));
+}
+
+/// The node has lost the unit to another owner, whose lifecycle it holds by now, as the run learns
+/// that its own history went on. The run's save fails and leaves the store as it is: what the node
+/// holds is not the run's.
+#[nervix_primitives::test]
+async fn a_save_whose_node_holds_another_owners_lifecycle_takes_none_into_a_later_history() {
+    let run = SavingRun::new();
+    let saved = lifecycle(OWN_HISTORY, 7, &["alpha"]);
+    run.store(&saved);
+    run.placement.checkpoint_lineage.store(LATER_HISTORY);
+    run.hold(&lifecycle(
+        CheckpointLineage::new(12),
+        3,
+        &["alpha", "beta"],
+    ));
+
+    assert_superseded(run.settle(&saved, true), 7);
+
+    assert_eq!(run.stored(), Some(saved));
 }
 
 /// A run that begins again in the same history can number its lifecycles below those of an attempt

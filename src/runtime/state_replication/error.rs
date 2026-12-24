@@ -78,34 +78,12 @@ pub(crate) enum StateReplicationError {
     ReplaceKafkaOffsets { placement: RuntimeStatePlacement },
     #[error("this node no longer holds the lifetime or ownership of {placement}")]
     Superseded { placement: RuntimeStatePlacement },
-    #[error(
-        "the schedule assigns {assigned} replicas to {placement}, but lsm {lsm} was captured for \
-         {required}"
-    )]
-    ReplicaPlanShrunk {
-        placement: RuntimeStatePlacement,
-        lsm: u64,
-        required: usize,
-        assigned: usize,
-    },
 }
 
 impl StateReplicationError {
     /// Whether the node failed to write the state to its own store, rather than to synchronize it.
     pub(crate) const fn is_local_persistence(&self) -> bool {
         matches!(self, Self::Persist { .. })
-    }
-
-    /// Whether the state's authority refused the operation, rather than failing it: a peer that is
-    /// not the state's authority, or this node after the state's lifetime or ownership moved on.
-    pub(crate) const fn is_authority_rejection(&self) -> bool {
-        matches!(
-            self,
-            Self::RemoteFailure {
-                failure: nervix_interconnect::RemoteOperationFailure::Rejected { .. },
-                ..
-            } | Self::Superseded { .. }
-        )
     }
 
     /// Whether a replica's synchronization that failed with `report` ends its part in the

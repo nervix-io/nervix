@@ -56,8 +56,9 @@ const ATTEMPT_VARIABLE: &str = "NERVIX_TURMOIL_ATTEMPT";
 const ATTEMPT_PROCESS_MARGIN: Duration = Duration::from_secs(30);
 /// How often the driver checks whether an attempt's process has exited.
 const ATTEMPT_POLL: Duration = Duration::from_millis(5);
-/// How much of an unreported attempt's output its record keeps.
-const OUTPUT_TAIL_LINES: usize = 40;
+/// How much of an unreported attempt's output its record keeps, from its first panic and again from
+/// its end.
+const OUTPUT_EXCERPT_LINES: usize = 40;
 /// The line a replay prints when it reproduced the recorded outcome and every recorded event.
 const REPRODUCED: &str = "turmoil replay: reproduced the recorded outcome and trace";
 
@@ -666,7 +667,8 @@ enum Outcome {
         repeat: Option<RecordedEvent>,
     },
     /// The attempt's process ended without reporting what it observed: it aborted, or it outlived
-    /// its real-time bound and was killed. `output` is the end of what it printed.
+    /// its real-time bound and was killed. `output` is its first panic and the end of what it
+    /// printed.
     Unreported {
         ending: String,
         output: String,
@@ -698,8 +700,8 @@ impl fmt::Display for Outcome {
             ),
             Self::Unreported { ending, output } => write!(
                 formatter,
-                "its process {ending} without reporting an outcome; its output ended \
-                 with:\n{output}"
+                "its process {ending} without reporting an outcome; of its output, the first \
+                 panic and the end:\n{output}"
             ),
         }
     }
@@ -997,7 +999,7 @@ impl AttemptRequest {
                 return Ok(Attempt {
                     outcome: Outcome::Unreported {
                         ending: ending.to_string(),
-                        output: Self::output_tail(output_path),
+                        output: Self::output_excerpt(output_path),
                     },
                     events: Vec::new(),
                 });
@@ -1039,15 +1041,27 @@ impl AttemptRequest {
         })
     }
 
-    /// The last lines an attempt's process printed.
-    fn output_tail(path: &Path) -> String {
+    /// The first panic an attempt's process printed and its last lines.
+    ///
+    /// A panic that ends the process while it unwinds from an earlier one prints a backtrace that
+    /// fills the end of the output, and only the earlier panic names the cause.
+    fn output_excerpt(path: &Path) -> String {
         let output = match fs::read(path) {
             Ok(output) => String::from_utf8_lossy(&output).into_owned(),
             Err(error) => return format!("its output is unreadable: {error}"),
         };
-        let mut tail: Vec<&str> = output.lines().rev().take(OUTPUT_TAIL_LINES).collect();
-        tail.reverse();
-        tail.join("\n")
+        let lines: Vec<&str> = output.lines().collect();
+        let (earlier, end) = lines.split_at(lines.len().saturating_sub(OUTPUT_EXCERPT_LINES));
+        let mut excerpt: Vec<&str> = Vec::new();
+        if let Some(first) = earlier
+            .iter()
+            .position(|line| line.contains(" panicked at "))
+        {
+            let (_, panic) = earlier.split_at(first);
+            excerpt.extend(panic.iter().take(OUTPUT_EXCERPT_LINES));
+        }
+        excerpt.extend(end);
+        excerpt.join("\n")
     }
 }
 
@@ -1580,11 +1594,43 @@ mod tests {
         let passed = request.collect(AttemptEnding::Exited(ExitStatus::from_raw(0)), &output_path);
         assert!(matches!(passed, Err(DriverError::AttemptNotRun { .. })));
 
-        let unreadable = AttemptRequest::output_tail(&directory.path().join("missing.log"));
+        let unreadable = AttemptRequest::output_excerpt(&directory.path().join("missing.log"));
         assert!(
             unreadable.starts_with("its output is unreadable"),
             "{unreadable}"
         );
+    }
+
+    #[test]
+    fn an_aborted_attempt_keeps_the_panic_that_came_first() {
+        let directory = tempfile::tempdir().assured("the test creates a directory");
+        let output_path = directory.path().join("output.log");
+        let mut printed = vec![
+            "running 1 test".to_owned(),
+            "thread 'scheduler' (7) panicked at src/first.rs:1:2:".to_owned(),
+            "the cause".to_owned(),
+        ];
+        for frame in 0..100 {
+            printed.push(format!("first {frame}"));
+        }
+        printed.push("thread 'scheduler' (7) panicked at src/second.rs:3:4:".to_owned());
+        printed.push("panic in a destructor during cleanup".to_owned());
+        fs::write(&output_path, printed.join("\n")).assured("the test writes output");
+
+        let excerpt = AttemptRequest::output_excerpt(&output_path);
+        let lines: Vec<&str> = excerpt.lines().collect();
+        assert_eq!(lines.len(), 80, "{excerpt}");
+        assert_eq!(
+            lines.first(),
+            Some(&"thread 'scheduler' (7) panicked at src/first.rs:1:2:")
+        );
+        assert_eq!(lines.get(1), Some(&"the cause"));
+        assert_eq!(lines.last(), Some(&"panic in a destructor during cleanup"));
+
+        // Output that the end holds whole is kept once.
+        let short = printed.split_off(printed.len() - 3).join("\n");
+        fs::write(&output_path, &short).assured("the test writes output");
+        assert_eq!(AttemptRequest::output_excerpt(&output_path), short);
     }
 
     #[test]

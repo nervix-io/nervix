@@ -324,10 +324,10 @@ async fn an_owners_publication_advances_with_every_shared_command_stream_occupie
     transport_b.shutdown(crate::test_teardown_ceiling()).await;
 }
 
-/// A step of the claim on the key of tenant `acme`, which one partition of `entity` still holds
-/// after the partition count changed.
+/// The release of the key of tenant `acme`, which one partition of `entity` still holds after the
+/// partition count changed.
 fn claim_of_acme(entity: ModelKind, name: &str) -> PartitionTransitionRequest {
-    PartitionTransitionRequest::Claim {
+    PartitionTransitionRequest::Release {
         subject: PartitionClaimSubject {
             domain: DomainName::parse("test").expect("valid domain"),
             entity: NodeRef::new(entity, ModelName::parse(name).expect("valid entity")),
@@ -336,7 +336,6 @@ fn claim_of_acme(entity: ModelKind, name: &str) -> PartitionTransitionRequest {
             claimant: Unit::partition(5),
         },
         key: acme(),
-        step: PartitionClaimStep::Release,
     }
 }
 

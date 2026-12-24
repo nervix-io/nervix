@@ -37,6 +37,10 @@ use crate::topic::retirement_tests::{
 /// How long a test lets the consumer fetch before it reads again.
 const FETCH_INTERVAL: Duration = Duration::from_millis(10);
 
+/// How often a test polls a held consumer, each time after it could have fetched for
+/// [`FETCH_INTERVAL`].
+const HELD_POLLS: usize = 50;
+
 #[nervix_primitives::test]
 async fn a_group_assignment_uses_a_connector_worker_before_the_first_read() {
     for (strategy, expected_protocol) in [
@@ -333,15 +337,21 @@ async fn a_held_group_poll_preserves_the_next_position_until_an_admitted_read() 
         .await
         .assured("the broker commits the first read");
 
-    let before_hold = executor.connector_blocking().completed;
+    let before_hold = executor.connector_blocking().submitted;
     let held = ingestor
         .hold_maintenance()
         .assured("a limited group consumer services its membership during a hold");
     let hold_deadline = Instant::now()
         .checked_add(READ_DEADLINE)
         .assured("the test's short hold fits the monotonic clock");
+    // Each of these waits wakes the task that also polls the service, which then polls the driver.
     let observe_hold = async {
-        while executor.connector_blocking().completed < before_hold + 2 {
+        connector_workers_reach(&executor, "the service pauses the consumer", |workers| {
+            workers.submitted > before_hold && workers.active == 0
+        })
+        .await;
+        for _ in 0..HELD_POLLS {
+            nervix_primitives::task::consume_budget().await;
             sleep(FETCH_INTERVAL).await;
         }
     };
@@ -350,9 +360,14 @@ async fn a_held_group_poll_preserves_the_next_position_until_an_admitted_read() 
             panic!("servicing the held group should continue without taking a record: {failed:?}");
         }
         observed = timeout(READ_DEADLINE, observe_hold) => {
-            observed.assured("the assignment query and a held poll each execute");
+            observed.assured("the service pauses the consumer and polls it");
         }
     }
+    assert_eq!(
+        executor.connector_blocking().submitted,
+        before_hold + 1,
+        "the service pauses the consumer in one job, and its polls take none"
+    );
 
     let second = read_positions(&mut ingestor, &host).await;
     assert_eq!(

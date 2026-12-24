@@ -1,6 +1,7 @@
 //! Opaque drivers for measuring data-plane work the node admits through its bounded executor:
 //! preparing a parametrized entrypoint input, encoding an emitter's rows through a codec
-//! transformation, and flushing those rows through the production emitter host.
+//! transformation, and flushing those rows through the production emitter host. The schemaful
+//! JSON comparison measures its decoder directly.
 //!
 //! Layer: test harness.
 //! - **Owns.** Opaque benchmark drivers and their initialized runtime contexts.
@@ -20,10 +21,11 @@ use std::num::NonZeroU64;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     BatchMessageLimit, ByteSizeUnit, CodecJaqFormat, CodecJaqTransformations, CodecWireFormat,
-    CreateCodec, DomainClockAuthority, DomainConfig, DomainName, DomainNodeRef, DomainPace,
-    DomainStartPoint, DomainState, DomainStatus, EmitterBatchPolicy, EmitterName, FieldName,
-    ModelKind, ParseAsType, PayloadSizeLimit, ResolvedCodecWireFormat, SchemaDefinition,
-    SchemaName, Timestamp,
+    CreateCodec, CreateJsonWireSchema, DecimalType, DomainClockAuthority, DomainConfig, DomainName,
+    DomainNodeRef, DomainPace, DomainStartPoint, DomainState, DomainStatus, EmitterBatchPolicy,
+    EmitterName, FieldName, JsonType, ModelKind, ParseAsType, PayloadSizeLimit,
+    ResolvedCodecWireFormat, SchemaDefinition, SchemaName, Timestamp, WireSchemaField,
+    WireSchemaStrictness,
 };
 
 use super::{
@@ -35,8 +37,8 @@ use super::{
 use crate::{
     runtime_ack::AckSet,
     runtime_schema::{
-        CompiledSchema, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow, RuntimeValue,
-        compile_codec, compile_schema,
+        CompiledSchema, JsonDecoder, RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow,
+        RuntimeValue, compile_codec, compile_schema, decode_with_codec,
     },
 };
 
@@ -76,6 +78,79 @@ fn benchmark_schema() -> nervix_primitives::sync::Arc<CompiledSchema> {
         }
         .as_ref(),
     ))
+}
+
+/// Decodes the same JSON record through the runtime's float and exact decimal paths.
+pub struct JsonNumberDecodingBenchmark {
+    codec: nervix_primitives::sync::Arc<CompiledCodec>,
+    reader: JsonDecoder,
+}
+
+impl JsonNumberDecodingBenchmark {
+    pub fn new(decimal: bool) -> Self {
+        let name = identifier::<SchemaName>("number_benchmark");
+        let field = identifier::<FieldName>("price");
+        let ty = if decimal {
+            ParseAsType::Decimal(DecimalType::new(20, 2).assured("the price has valid digits"))
+        } else {
+            ParseAsType::F64
+        };
+        let schema = SchemaDefinition {
+            name: name.clone(),
+            fields: vec![nervix_models::SchemaField {
+                name: field.clone(),
+                ty,
+                optional: false,
+                sensitive: false,
+            }],
+        };
+        let wire = CreateJsonWireSchema {
+            labels: Default::default(),
+            name: identifier("number_json"),
+            strictness: WireSchemaStrictness::Strict,
+            fields: vec![WireSchemaField {
+                name: field,
+                ty: JsonType::Number,
+                optional: false,
+            }],
+        };
+        let codec = compile_codec(
+            &CreateCodec {
+                labels: Default::default(),
+                name: identifier("number_codec"),
+                wire_format: CodecWireFormat::Json {
+                    wire_schema: wire.name.clone(),
+                },
+                schema: name,
+                encoding_rules: Vec::new(),
+            },
+            nervix_primitives::sync::Arc::new(compile_schema(schema.as_ref())),
+            ResolvedCodecWireFormat::Json((&wire).into()),
+        )
+        .assured("a JSON number binds both benchmark schema types");
+        Self {
+            codec,
+            reader: JsonDecoder::default(),
+        }
+    }
+
+    pub fn decode(&mut self, rows: usize) -> usize {
+        let mut builder = self.codec.schema().batch_builder(rows);
+        for _ in 0..rows {
+            decode_with_codec(
+                &self.codec,
+                br#"{"price":1234567890123456.78}"#,
+                &mut self.reader,
+                &mut builder,
+            )
+            .assured("each record fits the benchmark schema");
+        }
+        builder
+            .finish()
+            .assured("every completed record contributes one row")
+            .batch()
+            .num_rows()
+    }
 }
 
 /// `rows` rows spread evenly over `branches` tenants, one relay batch per tenant, in tenant order.

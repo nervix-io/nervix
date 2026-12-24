@@ -1,0 +1,67 @@
+BEGIN;
+
+CREATE SCHEMA chaos_kept_records_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+
+CREATE WIRE JSON SCHEMA chaos_kept_records_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+
+CREATE WIRE JSON CODEC chaos_kept_records_json
+  FROM WIRE SCHEMA chaos_kept_records_wire
+  TO SCHEMA chaos_kept_records_record;
+
+// The same codec under another name. The scenario alters its ingestor to decode with the one and then
+// with the other, which replaces its copy and changes nothing it does.
+CREATE WIRE JSON CODEC chaos_kept_records_json_again
+  FROM WIRE SCHEMA chaos_kept_records_wire
+  TO SCHEMA chaos_kept_records_record;
+
+CREATE SCHEMA chaos_kept_records_branch_key (
+  branch_name STRING
+);
+
+CREATE PARAMETRIZER chaos_kept_records_branch SCHEMA chaos_kept_records_branch_key TTL 1h PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+
+CREATE RELAY chaos_kept_records_relay SCHEMA chaos_kept_records_record PARAMETRIZED BY chaos_kept_records_branch CAPACITY 1;
+
+CREATE MQTT CLIENT chaos_kept_records_mqtt
+  CONFIG {
+    'addr' = 'mqtt://mqtt:1883',
+    'client_id' = 'chaos-kept-records'
+  };
+
+CREATE KAFKA CLIENT chaos_kept_records_kafka
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+// The broker sends one record at a time and gets its acknowledgement once the record has reached the
+// output, or once the pause buffer has it. The broker never sends an acknowledged record again. The
+// session persists, so the broker keeps what is published while no copy of the ingestor runs.
+CREATE MQTT TOPIC INGESTOR chaos_kept_records_source
+  FROM chaos_kept_records_mqtt TOPIC 'chaos/kept-records' SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 2m RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST
+  DECODE USING chaos_kept_records_json
+  TO chaos_kept_records_relay
+    INHERIT ALL
+    PARAMETRIZED BY chaos_kept_records_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER chaos_kept_records_emitter
+  FROM chaos_kept_records_relay
+  ATTACHED
+  TO chaos_kept_records_kafka TOPIC 'chaos_kept_records_output'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 5m RETRY POLICY BACKOFF 200ms MAX 5s
+    ENCODE USING chaos_kept_records_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

@@ -289,11 +289,14 @@ impl RuntimeStateStore {
         })
     }
 
-    /// Reclaim the chunk sets at `addresses`, whose last holds were released, where a whole sweep
-    /// would: each lies in its domain's active namespace, no header selects it and nothing holds
-    /// it again. A set a header selects, a set held again and a set of a restored namespace stay;
-    /// a restored namespace is reclaimed whole by a sweep once nothing retains it. Returns the
-    /// bytes removed.
+    /// Reclaim the chunk sets at `addresses`, whose last holds were released, whose writes were cut
+    /// short or whose headers a purge removed, where a whole sweep would: each lies in its domain's
+    /// active namespace, no header selects it and nothing holds it again. A set a header selects, a
+    /// set held again and a set of a restored namespace stay; a restored namespace is reclaimed
+    /// whole by a sweep once nothing retains it. Returns the bytes removed.
+    ///
+    /// Each set takes the installation barrier for itself, so however many sets one purge left, a
+    /// checkpoint writer waits for the removal of one of them.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the admitted maintenance owner checks cancellation between \
@@ -304,58 +307,71 @@ impl RuntimeStateStore {
         addresses: &BTreeSet<Vec<u8>>,
         mut check: impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
     ) -> error_stack::Result<u64, RuntimePersistenceError> {
-        self.latest_snapshot_writer().with_installation(|| {
+        let writer = self.latest_snapshot_writer();
+        let mut reclaimed = 0_u64;
+        for address in addresses {
             check()?;
-            let view = self.db.snapshot();
-            let mut reclaimed = 0_u64;
-            for address in addresses {
-                check()?;
-                if self.copy_holds.holds(address) {
-                    continue;
-                }
-                let (namespace, tail) = physical_namespace(address)?;
-                let domain = Self::restore_key_domain(tail)?;
-                if self.active_namespace(&view, &domain)? != namespace {
-                    continue;
-                }
-                let Some(item) = view
-                    .range::<&[u8], _>(&self.checkpoint_chunks, address.as_slice()..)
-                    .next()
-                else {
-                    continue;
-                };
-                let key = item
-                    .key()
-                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
-                    .change_context(RuntimePersistenceError::ReadValue)?;
-                if !key.starts_with(address) {
-                    continue;
-                }
-                let chunks = CheckpointChunkSet::try_from(key.as_ref())?;
-                if chunks.is_selected(&self.failures, &view, &self.latest)? {
-                    continue;
-                }
-                let bytes = remove_bounded(
-                    &self.failures,
-                    &self.db,
-                    &self.checkpoint_chunks,
-                    address,
-                    |_| Ok(true),
-                    &mut check,
-                )?;
-                reclaimed = reclaimed
-                    .checked_add(bytes)
-                    .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
-            }
-            drop(view);
-            if reclaimed > 0 {
-                self.db
-                    .persist(PersistMode::SyncAll)
-                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Sync)
-                    .change_context(RuntimePersistenceError::Synchronize)?;
-            }
-            Ok(reclaimed)
-        })
+            let bytes =
+                writer.with_installation(|| self.reclaim_released_copy(address, &mut check))?;
+            reclaimed = reclaimed
+                .checked_add(bytes)
+                .ok_or(RuntimePersistenceError::RestoreStagingSize)?;
+        }
+        if reclaimed > 0 {
+            self.db
+                .persist(PersistMode::SyncAll)
+                .stop_on_failure(&self.failures, LocalDatabaseOperation::Sync)
+                .change_context(RuntimePersistenceError::Synchronize)?;
+        }
+        Ok(reclaimed)
+    }
+
+    /// Reclaim the chunk set at `address` where [`Self::reclaim_released_copies`] does, and return
+    /// the bytes removed. Runs under the installation barrier.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the admitted maintenance owner checks cancellation between \
+                                   bounded deletion batches")
+    )]
+    fn reclaim_released_copy(
+        &self,
+        address: &[u8],
+        check: &mut impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
+    ) -> error_stack::Result<u64, RuntimePersistenceError> {
+        if self.copy_holds.holds(address) {
+            return Ok(0);
+        }
+        let view = self.db.snapshot();
+        let (namespace, tail) = physical_namespace(address)?;
+        let domain = Self::restore_key_domain(tail)?;
+        if self.active_namespace(&view, &domain)? != namespace {
+            return Ok(0);
+        }
+        let Some(item) = view
+            .range::<&[u8], _>(&self.checkpoint_chunks, address..)
+            .next()
+        else {
+            return Ok(0);
+        };
+        let key = item
+            .key()
+            .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
+            .change_context(RuntimePersistenceError::ReadValue)?;
+        if !key.starts_with(address) {
+            return Ok(0);
+        }
+        let chunks = CheckpointChunkSet::try_from(key.as_ref())?;
+        if chunks.is_selected(&self.failures, &view, &self.latest)? {
+            return Ok(0);
+        }
+        remove_bounded(
+            &self.failures,
+            &self.db,
+            &self.checkpoint_chunks,
+            address,
+            |_| Ok(true),
+            check,
+        )
     }
 
     #[cfg_attr(

@@ -1,5 +1,5 @@
 Feature: Published endpoint route lifetimes
-  Scenario Outline: Tearing down one domain keeps another domain's intake on the same HTTP route
+  Scenario Outline: A hostname another domain serves is refused until that domain releases it
     Given a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
@@ -13,8 +13,8 @@ Feature: Published endpoint route lifetimes
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
-      CREATE VHOST edge shared-{{test_id}}.example.com;
-      CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
+      CREATE VHOST web shared-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON web PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
         FROM ingress MODE NO ACK
         ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
@@ -22,12 +22,32 @@ Feature: Published endpoint route lifetimes
       START;
       """
     And the active domain is "intake_peer_{{test_id}}"
-    And the leader node is configured with these Plexus commands
+    When these Plexus commands fail with "vhost 'edge' in domain 'intake_peer_{{test_id}}' claims hostname 'shared-{{test_id}}.example.com', which vhost 'web' in domain 'intake_{{test_id}}' already serves"
+      """
+      CREATE VHOST edge shared-{{test_id}}.example.com;
+      """
+    And endpoint request "owner" is posted on node "<request_node>" host "shared-{{test_id}}.example.com" path "/events"
+      """
+      {"user_id":41}
+      """
+    Then endpoint request "owner" answers HTTP 202
+    When a new session executes these Plexus commands
       """
       CREATE SCHEMA event ( user_id I64 );
       CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( user_id integer );
       CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      """
+    And the active session targets domain "intake_{{test_id}}"
+    And these Plexus commands are executed on the active session
+      """
+      DROP INGESTOR event_ingestor;
+      DROP ENDPOINT ingress;
+      DROP VHOST web;
+      """
+    And the active session targets domain "intake_peer_{{test_id}}"
+    And these Plexus commands are executed on the active session
+      """
       CREATE VHOST edge shared-{{test_id}}.example.com;
       CREATE HTTP ENDPOINT ingress ON edge PATH '/events';
       CREATE HTTP ENDPOINT INGESTOR event_ingestor
@@ -37,20 +57,6 @@ Feature: Published endpoint route lifetimes
       CREATE SUBSCRIPTION event_subscription TO events;
       START;
       """
-    When http payload is posted to node "<request_node>" with host "shared-{{test_id}}.example.com" path "/events"
-      """
-      {"user_id":41}
-      """
-    Then the relay subscription receives a payload
-      """
-      {"user_id":41}
-      """
-    When the active session targets domain "intake_{{test_id}}"
-    And these Plexus commands are executed on the active session
-      """
-      STOP;
-      """
-    And the active session targets domain "intake_peer_{{test_id}}"
     And http payload is posted to node "<request_node>" with host "shared-{{test_id}}.example.com" path "/events"
       """
       {"user_id":42}
@@ -64,6 +70,47 @@ Feature: Published endpoint route lifetimes
       | cluster_size | request_node |
       | 1            | node-1       |
       | 3            | node-3       |
+
+  # A statement sent outside BEGIN/COMMIT applies through a transaction of its own, so a hostname it
+  # gives up stays its domain's until that transaction's step has finished: until every live node
+  # installed the change, undoing the step could still give the vhost back. The confirmation pause
+  # holds the step after its change committed, so the other domain's claim meets it while it applies.
+  Scenario Outline: A hostname a running statement gives up stays its domain's until the statement ends on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
+    And node "node-1" eventually reports leader "node-1"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN intake_{{test_id}};
+      CREATE UNPACED DOMAIN intake_peer_{{test_id}};
+      """
+    And the active domain is "intake_{{test_id}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE VHOST web released-{{test_id}}.example.com;
+      START;
+      """
+    And the next HTTPS listener confirmation on node "node-1" pauses
+    When these Plexus commands begin executing in the background
+      """
+      DROP VHOST web;
+      """
+    Then within "60s" the HTTPS listener confirmation pause on node "node-1" is reached
+    Given the active domain is "intake_peer_{{test_id}}"
+    When these Plexus commands fail with "vhost 'edge' in domain 'intake_peer_{{test_id}}' claims hostname 'released-{{test_id}}.example.com', which vhost 'web' in domain 'intake_{{test_id}}' already serves"
+      """
+      CREATE VHOST edge released-{{test_id}}.example.com;
+      """
+    When the HTTPS listener confirmation pause on node "node-1" is released
+    Then the background Plexus execution succeeds
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE VHOST edge released-{{test_id}}.example.com;
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
 
   Scenario Outline: A WebSocket connection keeps its intake lifetime across source replacement
     Given a <cluster_size> node nervix cluster is started

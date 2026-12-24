@@ -34,9 +34,9 @@ use crate::local_database::{LocalDatabaseResultExt as _, StoreFailures};
 /// A writer applies its write and then takes a ticket. A synchronization covers every ticket issued
 /// before it starts, because each of those writes was applied before its ticket was taken. At most
 /// one synchronization runs at a time; the writers that asked meanwhile wait for it, and one of
-/// them starts the next synchronization when the finished one did not cover them. Every branch that
-/// checkpoints at the same time therefore shares a synchronization of the node's storage instead of
-/// queuing one blocking call each.
+/// them starts the next synchronization when the finished one did not cover them. Every branch whose
+/// copy a replica installs at the same time therefore shares a synchronization of the node's storage
+/// instead of queuing one blocking call each.
 ///
 /// A synchronization is a [`DurabilityRound`] that the job flushing the storage owns and that
 /// records its own outcome. The writer that started it may stop waiting, but the flush runs on, so

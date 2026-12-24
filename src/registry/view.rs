@@ -33,9 +33,9 @@ use meticulous::OptionExt;
 use nervix_models::{AlterRelay, DropModel};
 use nervix_models::{
     ClusterParameterValues, ClusterSchedule, CreateCodec, CreateEmitter, CreateRelay, CreateSchema,
-    CreateWindowProcessor, DomainName, EmitterPayloadPresentation, FieldName, Model, ModelIndex,
-    ModelKind, ModelName, NodeRef, RelayName, RequestedResourceVersion, SchemaField,
-    TransactionModelTransition, UniquelyKindedModel,
+    CreateWindowProcessor, DomainName, EmitterPayloadPresentation, FieldName, HostnameOwners,
+    Model, ModelIndex, ModelKind, ModelName, NodeRef, RelayName, RequestedResourceVersion,
+    SchemaField, TransactionModelTransition, UniquelyKindedModel,
 };
 use nervix_primitives::{
     publication::ArcSwapOption,
@@ -58,6 +58,7 @@ use crate::registry::{
         classify_quiesce,
     },
     placement::PlacementPlan,
+    validation::connector::validate_vhost_hostname_claims,
 };
 
 /// Why applying one alteration of a batch discards its outcome.
@@ -148,6 +149,18 @@ pub(crate) struct ViewStage {
     rebuilt: Vec<DomainName>,
     /// How many domains kept the state of the base view.
     reused: usize,
+}
+
+/// A domain of a committed revision whose Models do not build into a graph on this node.
+///
+/// The revision was committed, so the Models passed validation before it, on this version or on
+/// another one. The build reads only the revision's Models and cluster parameters, so building the
+/// same revision again refuses it again.
+#[derive(Debug)]
+pub(crate) struct RefusedDomain {
+    pub(crate) domain: DomainName,
+    /// The validation failure, which names the entities it is about.
+    pub(crate) cause: Report<RegistryError>,
 }
 
 /// A finished stage: the view and what building it took.
@@ -244,6 +257,7 @@ impl Registry {
         domain: &DomainName,
         base_models: ModelIndex,
         parameters: &ClusterParameterValues,
+        owners: &HostnameOwners,
         mutations: &[RegistryMutation],
     ) -> Result<PlannedMutations, Report<RegistryError>> {
         Ok(Self::plan_mutations_against(
@@ -251,6 +265,7 @@ impl Registry {
             mutations,
             "mixed mutation batch",
             parameters,
+            owners,
             false,
             base_models,
         )?
@@ -269,6 +284,7 @@ impl Registry {
         domain: &DomainName,
         base_models: ModelIndex,
         parameters: &ClusterParameterValues,
+        owners: &HostnameOwners,
         mutations: &[RegistryMutation],
         allow_incomplete_candidate: bool,
     ) -> Result<TransactionMutationPreflight, Report<RegistryError>> {
@@ -277,16 +293,22 @@ impl Registry {
             mutations,
             "ordered transaction planning",
             parameters,
+            owners,
             allow_incomplete_candidate,
             base_models,
         )
     }
 
+    /// Plans `mutations` of `domain` against `current_models`. A vhost the batch gives the domain may
+    /// not claim a hostname that `owners`, read with those Models, gives to a vhost of another
+    /// domain; that holds for a candidate that does not build yet too, since no later step of a
+    /// transaction changes another domain.
     fn plan_mutations_against(
         domain: &DomainName,
         mutations: &[RegistryMutation],
         operation_name: &str,
         parameters: &ClusterParameterValues,
+        owners: &HostnameOwners,
         allow_incomplete_candidate: bool,
         current_models: ModelIndex,
     ) -> Result<TransactionMutationPreflight, Report<RegistryError>> {
@@ -300,6 +322,7 @@ impl Registry {
 
         let current_state = DomainState::build(domain, &current_models)?;
         let run = AppliedModelRun::apply(domain, current_models, mutations)?;
+        validate_vhost_hostname_claims(domain, run.base(), run.result(), owners)?;
         let ordered = in_node_order(run.result());
         super::validate_model_parameters(
             domain,
@@ -417,15 +440,10 @@ impl ViewStage {
     ///
     /// The revision was committed, so the Models of every domain passed validation before it.
     /// A domain that fails here is a committed revision this node cannot use, which is reported
-    /// with the domain and the revision, never a local cache that is merely incomplete.
-    pub(crate) fn build_next(&mut self) -> Result<bool, Report<RegistryError>> {
+    /// with the domain, never a local cache that is merely incomplete.
+    pub(crate) fn build_next(&mut self) -> Result<bool, RefusedDomain> {
         let Some((domain, models)) = self.pending.next() else {
             return Ok(false);
-        };
-        let revision = self.revision.runtime;
-        let committed_domain = || RegistryError::CommittedDomain {
-            domain: domain.clone(),
-            revision,
         };
         let (reusable, parameters_changed) = match &self.base {
             Some(base) => {
@@ -439,9 +457,11 @@ impl ViewStage {
         };
         let state = match reusable {
             Some(state) => {
-                if parameters_changed {
-                    super::validate_model_parameters(&domain, models.models(), &self.parameters)
-                        .change_context_lazy(committed_domain)?;
+                if parameters_changed
+                    && let Err(cause) =
+                        super::validate_model_parameters(&domain, models.models(), &self.parameters)
+                {
+                    return Err(RefusedDomain { domain, cause });
                 }
                 self.reused = self
                     .reused
@@ -449,17 +469,27 @@ impl ViewStage {
                     .assured("one stage counts at most one reuse per committed domain");
                 state
             }
-            None => {
-                super::validate_model_parameters(&domain, models.models(), &self.parameters)
-                    .change_context_lazy(committed_domain)?;
-                let state =
-                    DomainState::build(&domain, &models).change_context_lazy(committed_domain)?;
-                self.rebuilt.push(domain.clone());
-                Arc::new(state)
-            }
+            None => match Self::build_domain(&domain, &models, &self.parameters) {
+                Ok(state) => {
+                    self.rebuilt.push(domain.clone());
+                    Arc::new(state)
+                }
+                Err(cause) => return Err(RefusedDomain { domain, cause }),
+            },
         };
         self.built.insert(domain, state);
         Ok(true)
+    }
+
+    /// Validates the committed `models` of `domain` against the revision's cluster parameters and
+    /// builds their graph.
+    fn build_domain(
+        domain: &DomainName,
+        models: &ModelIndex,
+        parameters: &ClusterParameterValues,
+    ) -> Result<DomainState, Report<RegistryError>> {
+        super::validate_model_parameters(domain, models.models(), parameters)?;
+        DomainState::build(domain, models)
     }
 
     /// The finished view, once [`Self::build_next`] built every domain.
@@ -573,6 +603,19 @@ impl RegistryView {
     pub(crate) fn active_graph(&self, domain: &DomainName) -> Option<ActiveGraph> {
         let state = self.domains.get(domain)?;
         Some(state.graph.clone())
+    }
+
+    /// The owner of each hostname the vhosts of every domain but `domain` serve in this view, which
+    /// the test registry plans a change against as consensus captures them for a session.
+    #[cfg(test)]
+    fn hostname_owners_beside(&self, domain: &DomainName) -> HostnameOwners {
+        let mut owners = HostnameOwners::default();
+        for (other, state) in &self.domains {
+            if other != domain {
+                owners.record(other, nervix_models::vhosts_among(state.models.models()));
+            }
+        }
+        owners
     }
 
     /// The complete Models of `domain`, empty for a domain without any.
@@ -874,15 +917,24 @@ impl Registry {
         operation_name: &str,
         allow_incomplete_candidate: bool,
     ) -> Result<TransactionMutationPreflight, Report<RegistryError>> {
-        let (current_models, parameters) = match self.view() {
-            Some(view) => (view.domain_models(domain), view.parameters),
-            None => (ModelIndex::new(), ClusterParameterValues::default()),
+        let (current_models, parameters, owners) = match self.view() {
+            Some(view) => (
+                view.domain_models(domain),
+                view.parameters,
+                view.hostname_owners_beside(domain),
+            ),
+            None => (
+                ModelIndex::new(),
+                ClusterParameterValues::default(),
+                HostnameOwners::default(),
+            ),
         };
         Self::plan_mutations_against(
             domain,
             mutations,
             operation_name,
             &parameters,
+            &owners,
             allow_incomplete_candidate,
             current_models,
         )

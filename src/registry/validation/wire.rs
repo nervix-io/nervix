@@ -252,10 +252,7 @@ pub(in crate::registry) fn ensure_codec_schema_compatibility(
     schema: &CreateSchema,
     encoding_rules: &[CodecEncodingRule],
 ) -> Result<(), Report<RegistryError>> {
-    if !matches!(
-        wire_format,
-        ResolvedCodecWireFormat::Avro(_) | ResolvedCodecWireFormat::Cbor(_)
-    ) {
+    if matches!(wire_format, ResolvedCodecWireFormat::Syslog) {
         ensure_codec_carries_no_decimal(domain, identifier, schema)?;
     }
     let field_encodings = if let ResolvedCodecWireFormat::Syslog = wire_format {
@@ -323,7 +320,7 @@ pub(in crate::registry) fn ensure_codec_schema_compatibility(
     }
 }
 
-/// Refuses the first scalar or list `DECIMAL` field on a codec without a decimal wire type.
+/// Refuses the first scalar or list `DECIMAL` field on the fixed Syslog format.
 fn ensure_codec_carries_no_decimal(
     domain: &DomainName,
     identifier: &ModelName,
@@ -470,6 +467,8 @@ fn ensure_supported_codec_encoding_rules(
 enum WireBindingRefusal {
     /// The wire type holds another kind of value than the internal type.
     Type,
+    /// The JSON field requires a number, or an array with decimal elements.
+    JsonDecimal(JsonType),
     /// The AVRO arrays nest to another depth than the internal `ARRAY` and `VEC` levels.
     Depth { wire: usize, internal: usize },
     /// The innermost internal values travel in the wire type only under one of these rules, none
@@ -495,6 +494,9 @@ impl WireBindingRefusal {
                 format!(
                     "{wire_kind} field '{field}' type mismatch: wire {wire}, internal {internal}"
                 )
+            }
+            Self::JsonDecimal(expected) => {
+                format!("json field '{field}' needs wire {expected} for its {internal}")
             }
             Self::Depth {
                 wire: wire_depth,
@@ -546,6 +548,14 @@ impl WireTypeBinding for JsonType {
         ty: &ParseAsType,
         encoding: Option<CodecEncoding>,
     ) -> Option<WireBindingRefusal> {
+        if ty.holds_decimal() {
+            let expected = if ty.list_depth() == 0 {
+                Self::Number
+            } else {
+                Self::Array
+            };
+            return (*self != expected).then_some(WireBindingRefusal::JsonDecimal(expected));
+        }
         match self {
             Self::String => text_refusal(ty, encoding),
             Self::Number => number_refusal(ty, encoding, ty_is_float(ty)),
@@ -1426,10 +1436,19 @@ mod tests {
                 vec![None],
             ),
             row(Json(JsonType::Integer), vec![Duration], counts.clone()),
-            row(Json(JsonType::Number), vec![F32, F64], vec![None]),
+            row(
+                Json(JsonType::Number),
+                vec![F32, F64, decimal.clone()],
+                vec![None],
+            ),
             row(Json(JsonType::Number), vec![Duration], counts.clone()),
             row(Json(JsonType::Boolean), vec![Bool], vec![None]),
             row(Json(JsonType::Array), plain_lists.clone(), vec![None]),
+            row(
+                Json(JsonType::Array),
+                vec![decimal_list.clone()],
+                vec![None],
+            ),
             row(
                 Json(JsonType::Array),
                 vec![duration_list.clone()],
@@ -1742,24 +1761,24 @@ mod tests {
     }
 
     #[test]
-    fn a_json_codec_with_a_decimal_at_any_depth_is_refused_naming_the_field() {
+    fn a_json_codec_requires_number_for_a_decimal_and_array_for_a_list() {
         let decimal = ParseAsType::Decimal(
             nervix_models::DecimalType::new(40, 4).assured("forty digits, four after the point"),
         );
-        for internal in [
-            decimal.clone(),
-            ParseAsType::Vec {
-                element: Box::new(decimal),
-            },
+        let list = ParseAsType::Vec {
+            element: Box::new(decimal.clone()),
+        };
+        for (wire, internal, needed) in [
+            (JsonType::String, &decimal, "number"),
+            (JsonType::Integer, &decimal, "number"),
+            (JsonType::Number, &list, "array"),
         ] {
-            let error = CodecBindingCase::new(WireCase::Json(JsonType::String), internal, None)
+            let error = CodecBindingCase::new(WireCase::Json(wire), internal.clone(), None)
                 .validate()
-                .expect_err("a JSON codec does not carry a DECIMAL");
+                .expect_err("a JSON schema must name the wire type the decimal needs");
             assert!(
-                matches!(
-                    error.current_context(),
-                    RegistryError::CodecDecimalField { field, .. } if field.as_str() == "value"
-                ),
+                matches!(error.current_context(), RegistryError::IncompatibleSchema { reason, .. }
+                    if reason.contains(&format!("json field 'value' needs wire {needed}"))),
                 "{error:#}"
             );
         }

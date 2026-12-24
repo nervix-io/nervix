@@ -26,6 +26,38 @@ fn progress_at(started: Instant) -> CutProgress {
 }
 
 #[test]
+fn another_attempt_names_its_own_phases_and_the_age_of_the_whole_cut() {
+    let started = Instant::now();
+    let mut progress = progress_at(started);
+    progress.enter_at(CutPhase::OwnerCapture, started + Duration::from_secs(1));
+    progress.enter_at(CutPhase::DomainRecheck, started + Duration::from_secs(2));
+
+    progress.start_over(CutPhase::ConfigurationRead);
+
+    assert_eq!(progress.phase, CutPhase::ConfigurationRead);
+    assert_eq!(progress.completed, CompletedPhases::default());
+    progress.enter_at(CutPhase::OwnerCapture, started + Duration::from_secs(5));
+    let error = progress.timeout_at(started + Duration::from_secs(10));
+    let BackupError::CaptureTimeout {
+        phase,
+        elapsed,
+        completed,
+        ..
+    } = &error
+    else {
+        panic!("a cut expiry is a typed capture timeout");
+    };
+    assert_eq!(*phase, CutPhase::OwnerCapture);
+    assert_eq!(*elapsed, Duration::from_secs(10));
+    let named: Vec<CutPhase> = completed
+        .phases
+        .iter()
+        .map(|measurement| measurement.phase)
+        .collect();
+    assert_eq!(named, [CutPhase::ConfigurationRead]);
+}
+
+#[test]
 fn a_capture_timeout_retains_every_completed_phase_and_its_own_age() {
     let started = Instant::now();
     let mut progress = progress_at(started);

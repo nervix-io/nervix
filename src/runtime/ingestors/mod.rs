@@ -41,6 +41,10 @@ pub(in crate::runtime) mod http;
 #[cfg(all(test, feature = "shuttle"))]
 mod intake_drain_shuttle_tests;
 pub(in crate::runtime) mod kafka;
+#[cfg(all(test, feature = "shuttle"))]
+mod kept_payload_shuttle_tests;
+#[cfg(test)]
+mod kept_payload_tests;
 pub(in crate::runtime) mod mqtt;
 pub(in crate::runtime) mod nats;
 pub(in crate::runtime) mod prometheus;

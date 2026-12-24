@@ -2372,6 +2372,72 @@ fn apply_batch_rejects_duplicate_vhost_hostnames() {
 }
 
 #[test]
+fn a_vhost_that_claims_another_domains_hostname_is_refused_naming_both_vhosts() {
+    let registry = Registry::new();
+    let orders = DomainName::parse("orders").expect("valid domain");
+    let billing = DomainName::parse("billing").expect("valid domain");
+    registry
+        .apply_batch(&orders, vec![vhost("web", &["shop.example.com"])])
+        .expect("the first domain claims a free hostname");
+
+    let err = registry
+        .apply_batch(
+            &billing,
+            vec![vhost("edge", &["api.example.com", "SHOP.example.com"])],
+        )
+        .expect_err("a hostname another domain serves cannot be claimed");
+
+    assert_eq!(
+        err.current_context(),
+        &RegistryError::HostnameServedByAnotherDomain {
+            domain: billing.clone(),
+            vhost: named("edge"),
+            hostname: "SHOP.example.com".to_string(),
+            owner_domain: orders.clone(),
+            owner_vhost: named("web"),
+        }
+    );
+    assert_eq!(
+        err.current_context().to_string(),
+        "vhost 'edge' in domain 'billing' claims hostname 'SHOP.example.com', which vhost 'web' \
+         in domain 'orders' already serves"
+    );
+    assert!(
+        registry
+            .get::<nervix_models::CreateVhost>(&billing, named::<ModelName>("edge"))
+            .is_none(),
+        "a refused claim publishes nothing"
+    );
+}
+
+#[test]
+fn a_vhost_takes_a_hostname_no_other_domain_serves_and_one_another_domain_released() {
+    let registry = Registry::new();
+    let orders = DomainName::parse("orders").expect("valid domain");
+    let billing = DomainName::parse("billing").expect("valid domain");
+    registry
+        .apply_batch(&orders, vec![vhost("web", &["shop.example.com"])])
+        .expect("the first domain claims a free hostname");
+    registry
+        .apply_batch(&billing, vec![vhost("edge", &["api.example.com"])])
+        .expect("a hostname no other domain serves is free beside another domain's");
+
+    registry
+        .drop_batch(
+            &orders,
+            vec![nervix_models::DropModel {
+                kind: nervix_models::ModelKind::Vhost,
+                name: named("web"),
+            }],
+        )
+        .expect("the first domain drops its vhost");
+
+    registry
+        .apply_batch(&billing, vec![vhost("front", &["shop.example.com"])])
+        .expect("a hostname is free once the vhost that served it is dropped");
+}
+
+#[test]
 fn a_prometheus_client_is_created_only_with_a_config_its_source_can_use() {
     let registry = Registry::new();
     let domain = DomainName::parse("default").expect("valid domain");

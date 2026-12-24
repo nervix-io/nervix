@@ -3,14 +3,14 @@
 # the list of branches that names it. Owns what every such scenario does the same way: installing its
 # domain, sending a step's records and waiting until they settled, moving the state snapshot interval,
 # a crash of every node between the two saves, and the ledgers its verdict reads. The scenario owns
-# its graph, its records, the order of its steps and its verdict.
+# its graph, its records, the order of its steps, a crash that spares nodes and its verdict.
 #
-# A processor saves the list of its branches one RUNTIME_STATE_SNAPSHOT_INTERVAL after its last
-# save, as the interval stood then, while each branch's window saves on the interval in force. Once
-# the interval rose to an hour, the list's next save is an hour away. When it falls back, every
-# window saves at once, and the list still names only the branches it named before. A scenario whose
-# deployment starts with the hour moves no interval: its lists save as branches appear, and nothing
-# else within the run saves them.
+# A processor saves the list of its branches one RUNTIME_STATE_SNAPSHOT_INTERVAL after its last save
+# or its start, as the interval stood then, while each branch's window saves on the interval in
+# force. Once the interval rose to an hour, the list's next save is an hour away. When it falls back,
+# every window saves at once, and the list still names only the branches it named before. A scenario
+# whose deployment starts with the hour moves no interval: its lists save as branches appear, and
+# nothing else within the run saves them.
 #
 # The scenario assigns these before it calls a function of this file:
 #
@@ -51,8 +51,10 @@ branch_saves_hold() {
     sleep "${branch_saves_hold_seconds}"
 }
 
+# Runs STATEMENT in the scenario's domain, as run_cli does, keeping the CLI's stderr in the optional
+# STDERR file.
 branch_saves_cli() {
-    run_cli "${branch_saves_domain}" "$1"
+    run_cli "${branch_saves_domain}" "$1" "${2:-}"
 }
 
 # Creates the domain, installs the scenario's graph in it and starts it. PREPARE, when named, gives
@@ -276,13 +278,17 @@ branch_saves_judge_readings() {
     branch_saves_report "${case_dir}"
 }
 
-# Records the symptoms of CASE_DIR/verdict.json as the run's, each one as a finding.
+# Records the symptoms of CASE_DIR/verdict.json as the run's, each one as a finding that names the
+# event, the readings, the branches or the partitions it was seen in.
 branch_saves_report() {
     local case_dir="$1"
     cp "${case_dir}/verdict.json" "${artifact_dir}/results/symptoms.json"
     local symptom
     while IFS= read -r symptom; do
         recovery_finding "${case_dir}" "${symptom}; see ${branch_saves_scenario}/verdict.json"
-    done < <(jq -r '.symptoms[] | [.name, .event_id // empty, .readings[]?, .branches[]?.branch] | join(" ")' \
-        "${case_dir}/verdict.json")
+    done < <(jq -r '
+        .symptoms[]
+        | [.name, .event_id // empty, .readings[]?, .branches[]?.branch,
+           (.partitions // empty | join("; "))]
+        | join(" ")' "${case_dir}/verdict.json")
 }

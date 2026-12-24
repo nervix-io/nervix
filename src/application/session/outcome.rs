@@ -53,6 +53,7 @@ pub(in crate::application) fn command_outcome(
         drop_report,
         stop_report,
         state_change,
+        cluster_status,
     } = result;
     let origin = match origin {
         CommandOrigin::Executed => OutcomeOrigin::Executed,
@@ -77,6 +78,7 @@ pub(in crate::application) fn command_outcome(
         drop_report,
         stop_report,
         state_change,
+        cluster_status,
     }
 }
 

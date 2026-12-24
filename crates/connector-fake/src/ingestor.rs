@@ -39,6 +39,8 @@ pub struct IngestorObservations {
     /// Replays the host still has to deliver, as a quiesce buffer would.
     pub pending_replays: usize,
     pub requests: Vec<IngestorBatchRequest>,
+    /// The position of every message a read returned, in the order they were read.
+    pub read: Vec<u64>,
     pub intake: Vec<(RecordedIntake, usize)>,
     pub acknowledged: Vec<Vec<u64>>,
     pub rejected: Vec<Vec<u64>>,
@@ -365,9 +367,10 @@ impl BrokerIngestorConnector for FakeIngestor {
         nervix::context(
             bounded,
             reason = "The test harness records the read request before waiting for input or \
-                      cancellation",
+                      cancellation, and what the read returned",
             key = "one scripted ingestor observation log",
-            bound = "one synchronous request observation; guards end before any await"
+            bound = "one synchronous request observation and one of the batch a read returned; \
+                     guards end before any await"
         )
     )]
     async fn next_batch(
@@ -423,6 +426,10 @@ impl BrokerIngestorConnector for FakeIngestor {
                 }
             }
         };
+        if let IngestorBatch::Messages(messages) = &batch {
+            let read = messages.iter().map(|message| message.position);
+            self.observations.lock().read.extend(read);
+        }
         self.reading = false;
         Ok(batch)
     }

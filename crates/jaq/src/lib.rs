@@ -38,10 +38,11 @@ use jaq_fmts::{
 use jaq_json::{Num as JaqNum, Val as JaqVal};
 use nervix_models::{CodecJaqFormat, HttpResponseFormat};
 use serde::Deserialize as _;
-use serde_json::{Map as JsonMap, Value as JsonValue};
+use serde_json::{Map as JsonMap, Value as JsonValue, value::RawValue};
 use strum::IntoStaticStr;
 use thiserror::Error;
 
+mod exact_json;
 mod streaming;
 
 pub use streaming::{JaqStreamingFormat, PieceReach, PieceValue, PieceValues};
@@ -95,6 +96,8 @@ pub enum JaqProgramError {
         line: usize,
         column: usize,
     },
+    #[error("jaq output could not be written as exact JSON")]
+    ExactJson,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
@@ -178,6 +181,31 @@ impl TryFrom<JsonValue> for JaqInput {
 #[derive(Debug)]
 pub struct JaqOutput(JaqVal);
 
+impl JaqOutput {
+    /// A JSON document that keeps decimal number text and the exact value of a binary float.
+    pub fn into_exact_json(self) -> error_stack::Result<Box<RawValue>, JaqProgramError> {
+        serde_json::value::to_raw_value(&exact_json::Exact(&self.0))
+            .change_context(JaqProgramError::ExactJson)
+    }
+}
+
+/// The exact JSON number of a binary float passed into a codec program.
+///
+/// A non-finite float has no JSON number and serializes as null, as in the standard JSON view.
+pub struct ExactJsonFloat(pub f64);
+
+impl serde::Serialize for ExactJsonFloat {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+
+        let Some(text) = exact_json::binary_float_text(self.0) else {
+            return serializer.serialize_unit();
+        };
+        let value = RawValue::from_string(text).map_err(S::Error::custom)?;
+        serde::Serialize::serialize(&value, serializer)
+    }
+}
+
 impl TryFrom<JaqOutput> for JsonValue {
     type Error = Report<JaqProgramError>;
 
@@ -215,6 +243,14 @@ impl CompiledJaqProgram {
     /// Run the program and require exactly one output.
     pub fn run_single(&self, input: JsonValue) -> error_stack::Result<JsonValue, JaqProgramError> {
         run_single(&self.filter, JaqInput::try_from(input)?, Vec::new())
+    }
+
+    /// Run the program and require one output without projecting its numbers through serde.
+    pub fn run_single_output(
+        &self,
+        input: JaqInput,
+    ) -> error_stack::Result<JaqOutput, JaqProgramError> {
+        single_output(run(&self.filter, input, Vec::new()))
     }
 
     /// Run the program and take its first output, if it produces any.
@@ -357,7 +393,10 @@ fn run_single(
     input: JaqInput,
     vars: Vec<JaqVal>,
 ) -> error_stack::Result<JsonValue, JaqProgramError> {
-    let mut outputs = run(filter, input, vars);
+    JsonValue::try_from(single_output(run(filter, input, vars))?)
+}
+
+fn single_output(mut outputs: JaqOutputs<'_>) -> error_stack::Result<JaqOutput, JaqProgramError> {
     let Some(output) = outputs.next() else {
         return Err(Report::new(JaqProgramError::NoOutput));
     };
@@ -365,7 +404,7 @@ fn run_single(
     if outputs.next().is_some() {
         return Err(Report::new(JaqProgramError::MultipleOutputs));
     }
-    JsonValue::try_from(output)
+    Ok(output)
 }
 
 fn run_first(
@@ -404,6 +443,8 @@ pub enum JaqFormatError {
     /// A `RAW` payload is written from a string value only, and the value was not one.
     #[error("failed to encode RAW payload: the value is not a string")]
     RawRequiresString,
+    #[error("failed to encode {} payload: a number would lose digits", .format.name())]
+    InexactNumber { format: JaqNativeFormat },
 }
 
 /// A YAML scalar its tag cannot type, the cause beneath [`JaqFormatError::Decode`].
@@ -591,6 +632,39 @@ impl JaqNativeFormat {
             return output.write_all(value.as_bytes()).change_context(context);
         }
         let value = JaqVal::deserialize(value).change_context(context)?;
+        self.write_jaq_value(&value, output)
+    }
+
+    /// Writes the exact number text of a program result under this format's numeric limits.
+    pub fn write_exact_value_into(
+        self,
+        value: &RawValue,
+        output: &mut impl io::Write,
+    ) -> error_stack::Result<(), JaqFormatError> {
+        let context = JaqFormatError::Encode { format: self };
+        let input = Self::Json
+            .read_single_input(&Bytes::copy_from_slice(value.get().as_bytes()))
+            .change_context(context)?;
+        if self == Self::Raw {
+            let JaqVal::TStr(value) = input.0 else {
+                return Err(Report::new(JaqFormatError::RawRequiresString));
+            };
+            return output.write_all(&value).change_context(context);
+        }
+        if matches!(self, Self::Toml | Self::Cbor)
+            && !exact_json::numbers_fit(&input.0, self == Self::Toml)
+        {
+            return Err(Report::new(JaqFormatError::InexactNumber { format: self }));
+        }
+        self.write_jaq_value(&input.0, output)
+    }
+
+    fn write_jaq_value(
+        self,
+        value: &JaqVal,
+        output: &mut impl io::Write,
+    ) -> error_stack::Result<(), JaqFormatError> {
+        let context = JaqFormatError::Encode { format: self };
         let writer = JaqWriter {
             // JSON-compatible YAML flow syntax quotes every string, preserving its contents.
             format: match self {
@@ -603,7 +677,7 @@ impl JaqNativeFormat {
             },
             join: true,
         };
-        jaq_write::write(output, &writer, &value).change_context(context)
+        jaq_write::write(output, &writer, value).change_context(context)
     }
 }
 
@@ -1047,6 +1121,52 @@ mod tests {
                 .expect("program should run"),
             json!({"user_id": 7})
         );
+    }
+
+    #[test]
+    fn exact_json_keeps_a_written_decimal_and_exposes_the_stored_binary_fraction() {
+        let original = br#"{"amount":1234567890123456.78}"#;
+        let input = JaqNativeFormat::Json
+            .read_single_input(&Bytes::from_static(original))
+            .expect("the JSON input is valid");
+        let program = CompiledJaqProgram::compile(".").expect("identity compiles");
+        let value = program
+            .run_single_output(input)
+            .expect("identity returns one value")
+            .into_exact_json()
+            .expect("the output is a JSON object");
+        assert_eq!(value.get().as_bytes(), original);
+
+        let input = JaqInput::try_from(json!(0.1)).expect("a float is a JAQ input");
+        let value = program
+            .run_single_output(input)
+            .expect("identity returns one value")
+            .into_exact_json()
+            .expect("the binary fraction has an exact decimal expansion");
+        assert_eq!(
+            value.get(),
+            "0.1000000000000000055511151231257827021181583404541015625",
+        );
+    }
+
+    #[test]
+    fn toml_and_cbor_refuse_a_number_their_jaq_writer_would_round() {
+        let lossy = RawValue::from_string(r#"{"amount":19.99}"#.to_string())
+            .expect("the value is valid JSON");
+        let exact = RawValue::from_string(r#"{"amount":19.75}"#.to_string())
+            .expect("the value is valid JSON");
+        for format in [JaqNativeFormat::Toml, JaqNativeFormat::Cbor] {
+            let refused = format
+                .write_exact_value_into(&lossy, &mut io::sink())
+                .expect_err("the format cannot keep 19.99 as its float");
+            assert_eq!(
+                refused.current_context(),
+                &JaqFormatError::InexactNumber { format }
+            );
+            format
+                .write_exact_value_into(&exact, &mut io::sink())
+                .expect("a binary float holds 19.75 exactly");
+        }
     }
 
     #[test]

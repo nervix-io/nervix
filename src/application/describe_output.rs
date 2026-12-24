@@ -37,7 +37,7 @@ use nervix_models::{
     ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule, NodeUnitRef,
     OwnershipStateComponent, PlacementName, PlacementPolicy, ProcessorInputs, ProcessorOutputs,
     RequestedResourceVersion, ResourceDescription, ResourceEntryContent, ResourceManifestEntry,
-    ResourceUsage, ResourceVersionEntries, Unit, UnitKind, WasmUnitStateInspection,
+    ResourceUsage, ResourceVersionEntries, Unit, UnitKind, WasmUnitDescription,
     expression_to_plexus,
 };
 use nervix_vm::window::{
@@ -1367,8 +1367,7 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
     name: impl Into<ModelName>,
     processor: &nervix_models::CreateWasmProcessor,
     scheduled_node: Option<&NodeSchedule>,
-    summaries: &[(Unit, WasmUnitStateInspection)],
-    guests: &[nervix_models::WasmUnitGuests],
+    units: &[WasmUnitDescription],
 ) -> error_stack::Result<String, CanonicalPlexusError> {
     let name = name.into();
     let mut lines = vec![
@@ -1409,25 +1408,17 @@ pub(in crate::application) fn format_wasm_processor_describe_output(
     ));
     lines.extend(format_error_arm_lines("", &processor.error_arms)?);
     lines.extend(format_processor_output_lines(&processor.output_routes)?);
-    // What the live guests of each unit hold on its owner, by unit.
-    let mut held = std::collections::BTreeMap::new();
-    for unit_guests in guests {
-        held.insert(unit_guests.unit, unit_guests);
-    }
-    // The summary of each unit's lifetimes and counts; `SHOW WASM PROCESSOR ... STATE` pages the
-    // branch entries behind them.
-    for (unit, summary) in summaries {
-        if let nervix_models::UnitKind::Partition(partition) = unit.kind() {
+    // The summary of each unit's lifetimes and counts, and what the unit's live guests hold on its
+    // owner; `SHOW WASM PROCESSOR ... STATE` pages the branch entries behind the summary.
+    for described in units {
+        if let UnitKind::Partition(partition) = described.unit.kind() {
             lines.push(format!("state partition: {partition}"));
         }
-        lines.extend(nervix_client_wire::wasm_unit_summary_lines(summary));
-        // A unit whose owner reported no guests holds none.
-        let (count, bytes) = match held.get(unit) {
-            Some(unit_guests) => (unit_guests.guests, unit_guests.bytes),
-            None => (0, 0),
-        };
-        lines.push(format!("guests: {count}"));
-        lines.push(format!("guest bytes: {bytes}"));
+        lines.extend(nervix_client_wire::wasm_unit_summary_lines(
+            &described.state,
+        ));
+        lines.push(format!("guests: {}", described.guests.guests));
+        lines.push(format!("guest bytes: {}", described.guests.bytes));
     }
     append_entity_label_lines(&mut lines, &processor.labels);
     Ok(lines.join("\n"))

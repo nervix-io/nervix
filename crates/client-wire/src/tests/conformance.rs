@@ -22,7 +22,7 @@ use nervix_models::{
     AckWindow, ArchiveDigest, BackupArchiveSummary, BackupDomainSummary, BackupResources,
     ClientBatchDefect, ClientConsumerLimits, ClientOutcomeUncertainty, ClientProcessingFailure,
     ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
-    ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
+    ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterStatus,
     CommandExecutionReference, DomainClockObservation, DomainClockObservedState,
     DomainClockTickObservation, DropReport, MessageErrorClass, ModelKind, ModelName, NodeRef,
     NodeStopReport, ParseAsType, PartitionChangeOutcome, PlacementPolicy, ReportedError,
@@ -502,6 +502,36 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
         (
             "server_command_backup.nxsm",
             reply(6, ReplyBody::Command(Box::new(backup))),
+        ),
+        (
+            "server_command_cluster_status.nxsm",
+            reply(
+                36,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.cluster_status = Some(Box::new(crate::cluster_status::tests::example(
+                        Some(7),
+                        true,
+                    )));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_cluster_status_unloaded.nxsm",
+            reply(
+                37,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.cluster_status =
+                        Some(Box::new(crate::cluster_status::tests::example(None, false)));
+                    outcome
+                })),
+            ),
         ),
         (
             "server_command_domain_labels.nxsm",
@@ -2709,6 +2739,9 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
     if let Some(report) = &outcome.state_change {
         render_state_change(report, lines);
     }
+    if let Some(status) = &outcome.cluster_status {
+        render_cluster_status(status, lines);
+    }
     if let Some(state) = &outcome.state {
         render_state_inspection(state, lines);
     }
@@ -2811,6 +2844,25 @@ fn render_restore_report(report: &RestoreReport, lines: &mut Vec<String>) {
         lines.push(format!(
             "RESTORE_STEP kind={kind} domain={domain} outcome={:?}",
             step.outcome
+        ));
+    }
+}
+
+fn render_cluster_status(status: &ClusterStatus, lines: &mut Vec<String>) {
+    let loaded = match status.graphs.loaded_revision {
+        Some(revision) => revision.to_string(),
+        None => "none".to_string(),
+    };
+    lines.push(format!(
+        "CLUSTER_STATUS node={} loaded_revision={loaded}",
+        status.node
+    ));
+    if let Some(refused) = &status.graphs.refused {
+        lines.push(format!(
+            "REFUSED_GRAPHS revision={} domain={} reason={}",
+            refused.revision,
+            refused.domain,
+            text(&refused.reason)
         ));
     }
 }
@@ -3528,18 +3580,19 @@ fn describe_lines(shown: &[String], lines: &mut Vec<String>) {
 fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines: &mut Vec<String>) {
     let counts = &state.checkpoints;
     lines.push(format!(
-        "STATE_WASM_UNIT default_generation={} entries={} total={} empty={} captured={} \
-         locally_durable={} awaiting_replicas={} replica_confirmed={} failed={} attempted={} \
+        "STATE_WASM_UNIT default_generation={} entries={} total={} empty={} awaiting_storage={} \
+         awaiting_replicas={} failed={} published={} persisted={} replicas={} attempted={} \
          recovered={} recovery_failed={}",
         state.default_generation,
         state.entries,
         counts.total,
         counts.empty,
-        counts.captured,
-        counts.locally_durable,
+        counts.awaiting_storage,
         counts.awaiting_replicas,
-        counts.replica_confirmed,
         counts.failed,
+        optional_text(state.progress.published_revision),
+        optional_text(state.progress.persisted_revision),
+        wasm_replicas(&state.progress.replicas),
         state.recoveries.attempted,
         state.recoveries.recovered,
         state.recoveries.failed
@@ -3562,6 +3615,21 @@ fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines:
     }
 }
 
+/// The replicas of a unit or of a branch's newest save, each with the revision it reported.
+fn wasm_replicas(replicas: &[nervix_models::WasmReplicaProgress]) -> String {
+    replicas
+        .iter()
+        .map(|replica| {
+            format!(
+                "{}:{}",
+                replica.node.as_str(),
+                optional_text(replica.replicated_revision)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn render_wasm_branch(entry: &nervix_models::WasmBranchStateInspection, lines: &mut Vec<String>) {
     let branch = match &entry.branch {
         Some(branch) => branch.to_string(),
@@ -3569,14 +3637,13 @@ fn render_wasm_branch(entry: &nervix_models::WasmBranchStateInspection, lines: &
     };
     if let Some(checkpoint) = &entry.checkpoint {
         lines.push(format!(
-            "STATE_WASM_CHECKPOINT branch={branch} generation={} committed={} latest={} \
-             stage={:?} required={} confirmed={}",
+            "STATE_WASM_CHECKPOINT branch={branch} generation={} published={} persisted={} \
+             replicas={} latest_save_failed={}",
             checkpoint.generation,
-            optional_text(checkpoint.committed_revision),
-            optional_text(checkpoint.latest_revision),
-            checkpoint.stage,
-            optional_text(checkpoint.required_replicas),
-            optional_text(checkpoint.confirmed_replicas)
+            optional_text(checkpoint.published_revision),
+            optional_text(checkpoint.persisted_revision),
+            wasm_replicas(&checkpoint.replicas),
+            checkpoint.latest_save_failed
         ));
     }
     if let Some(recovery) = &entry.recovery {

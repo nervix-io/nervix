@@ -26,6 +26,8 @@ cluster state. A failed local runtime installation retries at
 resource updates can wake a failed installation sooner. A node that did its part of a revision while
 another node could not arms no retry. It waits for the other node's progress, as
 [Waiting For Another Node's Part](./command-completion.md#waiting-for-another-nodes-part) describes.
+A revision whose Models do not build into a graph is not retried either: only
+[the next change](./control-plane.md#the-registry-view) can end that failure.
 
 Canonical Kafka start admission derives its deadline from the interconnect checkpoint-transfer
 contract. Selecting and durably adopting a start cut waits for that transfer, so it shares the
@@ -1273,14 +1275,13 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 
 Each recheck, retry delay and interval is positive and at most `u32::MAX` seconds. The relay hold
 checks at the earlier of its next recheck and the delivery's admission deadline. A checkpoint offer
-is sent once to each replica that takes offers, and a replica report or a changed assignment wakes
-a waiting WASM checkpoint or reset. The publication interval is a declared pacing: after a change,
-a branch's next publication, an entity's next offer of its changed branches, a processor's or
-parametrizer partition's next offer of the lifecycle that names its new branches and the next offer
-of a node's changed metric totals follow no sooner than one interval after the previous one, and a
-state that is not changing holds no timer. A message that `REQUIRED WAIT` holds is released when
-the row it waits for arrives, and a branch restore or a partition claim step that failed waits for
-what ends its failure; none of them takes a cadence from the node's settings
+is sent once to each replica that takes offers. The publication interval is a declared pacing: after
+a change, a branch's next publication, an entity's next offer of its changed branches, a processor's
+or parametrizer partition's next offer of the lifecycle that names its new branches and the next
+offer of a node's changed metric totals follow no sooner than one interval after the previous one,
+and a state that is not changing holds no timer. A message that `REQUIRED WAIT` holds is released
+when the row it waits for arrives, and a branch restore or a partition claim step that failed waits
+for what ends its failure; none of them takes a cadence from the node's settings
 ([Materialized relay entries](data-plane-concurrency.md#materialized-relay-entries)).
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive
@@ -2132,8 +2133,9 @@ record against consensus as it catches up.
 Public session and observability listeners start before live-policy discovery. `SHOW CLUSTER
 STATUS` and `DESCRIBE CLUSTER` remain available while an isolated returning node waits; status
 reports `node.initialization=initializing` until initialization completes, then `ready`. Liveness
-and metrics remain available, while `/readyz` returns 503 until initialization finishes and a
-leader is known. Policy-dependent commands, session attachments, resource transfers and configured
+and metrics remain available, while `/readyz` returns 503 until initialization finishes, a
+leader is known and the node has [loaded the committed graphs](control-plane.md#the-registry-view).
+Policy-dependent commands, session attachments, resource transfers and configured
 HTTP intake refuse work until the live publication is known, the local committed record has caught
 up, and initialization has registered its owners. No stale local record supplies startup policy. A durable command retains its execution reference and receives a nonterminal `OutcomeUnknown(NotYetAuthoritative)` during this wait, so reconnecting cannot turn an earlier committed result into a failure.
 Discovery waits for a live publication or the first stop request, including a typed join refusal;

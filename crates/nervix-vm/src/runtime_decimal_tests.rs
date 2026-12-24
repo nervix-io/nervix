@@ -15,7 +15,7 @@
 )]
 
 use arrow_array::{
-    Array as _, Decimal128Array, Decimal256Array, Float64Array, ListArray,
+    Array as _, Decimal128Array, Decimal256Array, Float64Array, ListArray, StringArray,
     builder::{Decimal128Builder, ListBuilder},
     cast::AsArray as _,
     types::Decimal128Type,
@@ -26,8 +26,8 @@ use nervix_primitives::sync::StdArc;
 
 use super::execute_program_sync;
 use crate::{
-    CompileBinding, CompiledProgram, TypedArray, TypedBatch, compile_program_for_bindings,
-    test_support::parse_program,
+    CompileBinding, CompiledProgram, SemanticScopePolicy, TypedArray, TypedBatch,
+    compile_program_for_bindings, lower_declared_route_construction,
 };
 
 fn price() -> DataType {
@@ -57,16 +57,24 @@ fn compile(
     input: &StdArc<Schema>,
     outputs: Vec<Field>,
 ) -> Result<CompiledProgram, String> {
-    let program = parse_program(source)?;
+    let construction =
+        nervix_plexus::parse_route_construction(source).map_err(|error| error.to_string())?;
     let mut fields = input
         .fields()
         .iter()
         .map(|field| field.as_ref().clone())
         .collect::<Vec<_>>();
     fields.extend(outputs);
+    let output = StdArc::new(Schema::new(fields));
+    let program = lower_declared_route_construction(
+        &construction,
+        SemanticScopePolicy::read_write("input", "input"),
+        &output,
+    )
+    .map_err(|error| error.to_string())?;
     compile_program_for_bindings(
         &program,
-        StdArc::new(Schema::new(fields)),
+        output,
         [CompileBinding::writable("input", input.clone())],
     )
     .map_err(|error| format!("{error:#}"))
@@ -151,6 +159,43 @@ fn price_schema() -> StdArc<Schema> {
         field("coarse", coarse()),
         field("other", price()),
     ]))
+}
+
+#[test]
+fn exact_decimal_constants_execute_in_comparisons_sets_and_conditional_arms() {
+    let input = price_schema();
+    let compiled = compile(
+        "SET above = input.price > PARSE::<DECIMAL<10, 2>>('0'), selected = CASE WHEN input.price \
+         IN (PARSE::<DECIMAL<40, 4>>('19.9000'), TRY_PARSE::<DECIMAL<10, 2>>('1e2')) THEN \
+         PARSE('2.50') ELSE input.price END, exact_wide = PARSE('1234567890123456.7800'), absent \
+         = TRY_PARSE('1e2')",
+        &input,
+        vec![
+            field("above", DataType::Boolean),
+            field("selected", price()),
+            field("exact_wide", wide()),
+            field("absent", price()),
+        ],
+    )
+    .expect("decimal constants compile across scalar contexts");
+    let output =
+        execute_program_sync(&compiled, &price_batch(&input)).expect("execution must succeed");
+    assert_eq!(
+        flags(&output, "above"),
+        [Some(true), Some(false), None, Some(false)]
+    );
+    assert_eq!(
+        hundredths(&output, "selected"),
+        [Some(250), Some(-5), Some(250), Some(0)]
+    );
+    assert_eq!(hundredths(&output, "absent"), [None; 4]);
+    let actual = column(&output, "exact_wide")
+        .as_decimal256()
+        .expect("a wide decimal column");
+    assert_eq!(
+        actual,
+        &decimal256(vec![Some(12_345_678_901_234_567_800); 4], wide())
+    );
 }
 
 #[test]
@@ -368,37 +413,6 @@ fn refusal(source: &str, output: DataType) -> String {
 }
 
 #[test]
-fn a_decimal_converts_to_no_other_type() {
-    for (source, output) in [
-        ("SET result = CAST::<F64>(input.price)", DataType::Float64),
-        ("SET result = CAST::<I64>(input.price)", DataType::Int64),
-        ("SET result = CAST::<STRING>(input.price)", DataType::Utf8),
-        (
-            "SET result = CAST::<DECIMAL<12, 4>>(input.price)",
-            DataType::Decimal128(12, 4),
-        ),
-        ("SET result = CAST::<DECIMAL<10, 2>>(input.amount)", price()),
-        ("SET result = CAST::<DECIMAL<10, 2>>(input.count)", price()),
-        ("SET result = PARSE::<DECIMAL<10, 2>>(input.text)", price()),
-        ("SET result = TRY_PARSE::<DECIMAL<10, 2>>('19.99')", price()),
-        (
-            "SET result = CAST::<VEC<DECIMAL<12, 4>>>(input.prices)",
-            DataType::List(StdArc::new(Field::new(
-                "item",
-                DataType::Decimal128(12, 4),
-                false,
-            ))),
-        ),
-    ] {
-        let message = refusal(source, output);
-        assert!(
-            message.contains("a DECIMAL converts to no other type"),
-            "{source}: {message}"
-        );
-    }
-}
-
-#[test]
 fn a_decimal_takes_comparisons_only() {
     for (source, output, expected) in [
         (
@@ -462,12 +476,17 @@ fn a_decimal_takes_comparisons_only() {
         (
             "SET result = input.price = 1",
             DataType::Boolean,
-            "requires matching operand types",
+            "Use PARSE::<DECIMAL<10, 2>>('<original digits>')",
         ),
         (
             "SET result = input.price < 19.99",
             DataType::Boolean,
-            "requires matching operand types",
+            "Use PARSE::<DECIMAL<10, 2>>('<original digits>')",
+        ),
+        (
+            "SET result = 19.99 > input.price",
+            DataType::Boolean,
+            "Use PARSE::<DECIMAL<10, 2>>('<original digits>')",
         ),
         (
             "SET result = input.price BETWEEN 1 AND input.wide",
@@ -496,19 +515,39 @@ fn a_decimal_takes_comparisons_only() {
 }
 
 #[test]
-fn json_value_reads_no_decimal() {
-    // A program takes a read's type from its type argument; the frontend's table of unreadable
-    // types holds a read that takes the type of the decimal field it fills to the same refusal.
-    for source in [
-        "SET result = JSON_VALUE::<DECIMAL<10, 2>>(input.text, '$.price')",
-        "SET result = TRY_JSON_VALUE::<DECIMAL<10, 2>>(input.text, '$.price')",
-    ] {
-        let message = refusal(source, price());
-        assert!(
-            message.contains("DECIMAL<10, 2>, which a JSON read does not produce"),
-            "{source}: {message}"
-        );
-    }
+fn json_value_reads_both_decimal_widths_from_the_written_digits() {
+    let input = StdArc::new(Schema::new(vec![field("text", DataType::Utf8)]));
+    let compiled = compile(
+        "SET result = JSON_VALUE::<DECIMAL<10, 2>>(input.text, '$.price'), wide_result = \
+         JSON_VALUE::<DECIMAL<40, 4>>(input.text, '$.wide'), possible = \
+         TRY_JSON_VALUE::<DECIMAL<10, 2>>(input.text, '$.possible')",
+        &input,
+        vec![
+            field("result", price()),
+            field("wide_result", wide()),
+            field("possible", price()),
+        ],
+    )
+    .expect("each JSON read has a decimal target");
+    let batch = TypedBatch::try_new(
+        input,
+        vec![TypedArray::Utf8(StringArray::from(vec![
+            r#"{"price":19.9,"wide":999999999999999999999999999999999999.1234,"possible":19.999}"#,
+            r#"{"price":-0.05,"wide":0.0,"possible":1.99e1}"#,
+        ]))],
+    )
+    .expect("the input contains one text column");
+    let output = execute_program_sync(&compiled, &batch).expect("the JSON reads must run");
+    assert_eq!(hundredths(&output, "result"), [Some(1_990), Some(-5)]);
+    assert_eq!(hundredths(&output, "possible"), [None, Some(1_990)]);
+    let TypedArray::Decimal256(values) = column(&output, "wide_result") else {
+        panic!("the wide read produces a Decimal256 value");
+    };
+    let exact = "9999999999999999999999999999999999991234"
+        .parse::<i256>()
+        .expect("the exact coefficient fits Decimal256");
+    assert_eq!(values.data_type(), &wide());
+    assert_eq!(values.values().as_ref(), &[exact, i256::ZERO]);
 }
 
 #[test]

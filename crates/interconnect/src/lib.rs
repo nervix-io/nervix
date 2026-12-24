@@ -35,12 +35,13 @@ use rkyv::{Archive, Deserialize, Serialize};
 use strum::IntoStaticStr;
 use thiserror::Error;
 
+mod application_progress;
 mod authentication;
 mod branch_ownership;
 pub use branch_ownership::{
-    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
-    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchPublicationRequest, BranchPublicationResponse, BranchTableEntryWire,
+    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
+    BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
+    BranchPlaceMode, BranchPublicationRequest, BranchPublicationResponse, BranchTableEntryWire,
     BranchTablePageRequest, BranchTablePublication, HeldBranchTable,
 };
 pub mod backup;
@@ -82,6 +83,11 @@ pub mod state_change;
 mod wasm_state;
 mod wire;
 
+pub use application_progress::{
+    ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationProgress,
+    ApplicationProgressPhase, ApplicationProgressReceipt, ApplicationProgressReport,
+    ApplicationRevisionRequest, HttpsListenerInstallation, RuntimeApplicationFailure,
+};
 pub use authentication::TransportClock;
 pub use client_endpoints::{
     ClientEndpoint, ClientEndpointEntity, ClientEndpointsAwaitedRequest,
@@ -118,7 +124,7 @@ pub use observation::{
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{
     AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, PartitionCatalogKey,
-    PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject,
+    PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimSubject,
     PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
     PartitionHoldingsResponse, PartitionKeyLocation, PartitionTransitionAnswer,
     PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
@@ -137,13 +143,10 @@ pub use publication_rehearsal::{
 #[doc(hidden)]
 pub use request::RkyvMessage;
 pub use request::{
-    ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationHealthProbe,
-    ApplicationProgress, ApplicationProgressPhase, ApplicationProgressReceipt,
-    ApplicationProgressReport, ApplicationRevisionRequest, DomainClockAttachReceipt,
-    DomainClockAttachRequest, HandlerRegistrationError, HttpsListenerInstallation,
-    InterconnectDuplexRequest, InterconnectRequest, InterconnectStreamRequest,
-    RemoteRequestFailure, RequestContext, RequestError, RequestFitError, RequestSubquota,
-    RuntimeApplicationFailure, StreamHandlerError, StreamingResponse,
+    ApplicationHealthProbe, DomainClockAttachReceipt, DomainClockAttachRequest,
+    HandlerRegistrationError, InterconnectDuplexRequest, InterconnectRequest,
+    InterconnectStreamRequest, RemoteRequestFailure, RequestContext, RequestError, RequestFitError,
+    RequestSubquota, StreamHandlerError, StreamingResponse,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
 pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
@@ -169,7 +172,6 @@ pub use settings::{
 };
 pub use wasm_state::{
     CoordinateWasmStateResetRequest, CoordinateWasmStateResetResponse,
-    DescribeInheritedWasmStateRequest, DescribeInheritedWasmStateResponse,
     RecoverWasmProcessorStateRequest, RecoverWasmProcessorStateResponse,
     WasmStateResetRuntimeAction, WasmStateResetRuntimeRequest, WasmStateResetRuntimeResponse,
     WasmStateResetTarget,
@@ -465,7 +467,16 @@ pub enum RelayPayloadKind {
 pub enum RelayPayloadRoute {
     Routed(#[rkyv(with = rkyv::with::AsBox)] RelayMessagePosition),
     SubscriptionFanout,
-    Ingress,
+    /// The rows enter the relay at the owner of their unit, which the sender's route names.
+    ///
+    /// Every node installs a route change on its own, so the receiver can still be on the route the
+    /// change replaced. `installed_by` is the committed runtime revision that installed the
+    /// sender's route, by which a receiver that does not own the unit tells which of the two is
+    /// behind. It is absent for a route no committed revision installed.
+    Ingress {
+        #[rkyv(with = rkyv::with::AsBox)]
+        installed_by: Option<u64>,
+    },
 }
 
 impl RelayPayloadRoute {
@@ -474,7 +485,7 @@ impl RelayPayloadRoute {
         match self {
             Self::Routed(_) => RelayPayloadKind::Routed,
             Self::SubscriptionFanout => RelayPayloadKind::SubscriptionFanout,
-            Self::Ingress => RelayPayloadKind::Ingress,
+            Self::Ingress { .. } => RelayPayloadKind::Ingress,
         }
     }
 
@@ -482,7 +493,7 @@ impl RelayPayloadRoute {
     pub fn at_offset(self, rows: u64) -> Option<Self> {
         match self {
             Self::Routed(first) => Some(Self::Routed(first.offset(rows)?)),
-            Self::SubscriptionFanout | Self::Ingress => Some(self),
+            Self::SubscriptionFanout | Self::Ingress { .. } => Some(self),
         }
     }
 }
@@ -1178,15 +1189,7 @@ pub struct DescribeMetricsRequest {
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DescribeMetricsResponse {
-    pub result: Result<DescribeMetricsEnvelope, RemoteOperationFailure>,
-}
-
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DescribeMetricsEnvelope {
-    pub metrics: Vec<String>,
-    pub checkpoints: Vec<nervix_models::WasmCheckpointInspection>,
-    /// What the guests of each unit the answering node executes hold, for a WASM processor.
-    pub guests: Vec<nervix_models::WasmUnitGuests>,
+    pub result: Result<Vec<String>, RemoteOperationFailure>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -2159,4 +2162,7 @@ pub use state_inspection::{
 };
 
 mod wasm_state_inspection;
-pub use wasm_state_inspection::{ReadWasmStatePage, WasmStatePageFrame};
+pub use wasm_state_inspection::{
+    DescribeWasmProcessorUnits, ReadWasmStatePage, WasmProcessorDescriptionFrame,
+    WasmStatePageFrame,
+};

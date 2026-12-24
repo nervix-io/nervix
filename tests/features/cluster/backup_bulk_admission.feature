@@ -58,6 +58,14 @@ Feature: Materialized capture under bulk memory contention
     When bulk memory on every node is released
     Then the background CLI backup finishes
     And the CLI backup succeeded with a JSON report naming domain "{{domain}}"
+    # A hostname belongs to one domain, so the original gives its own up before its copy is
+    # restored beside it.
+    When these Plexus commands are executed on the leader node
+      """
+      DROP INGESTOR ingestor;
+      DROP ENDPOINT ingress;
+      DROP VHOST edge;
+      """
     Given the restore coordinator uses remote placement in a multi-node cluster
     When the CLI restores "domain {{domain}} --as {{domain}}_copy --resume" from "accepted.nvxb" on node "{{leader}}" reporting JSON
     Then the CLI restore succeeded, restoring domain "{{domain}}_copy" with 0 resource versions and 11 models

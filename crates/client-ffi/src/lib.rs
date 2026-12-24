@@ -28,6 +28,7 @@ mod batch;
 mod batch_builder;
 mod cancel;
 mod clock_event;
+mod cluster_status;
 mod command_reports;
 mod connect_options;
 mod consumer;
@@ -150,6 +151,7 @@ pub use suggestions::{
 #[cfg(test)]
 mod tests;
 
+pub use cluster_status::*;
 pub use command_reports::*;
 pub use entity_labels::*;
 pub use inspection::{
@@ -160,9 +162,9 @@ pub use inspection::{
     nx_outcome_inspection,
 };
 pub use nervix_client_host::{
-    DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection, Inspection,
-    PartitionChangeOutcome, StateChangeCancellation, StateChangeFailure, StateChangeOperation,
-    StateChangeReport, StopCutKind, StopCutReason, StopEnding, StopReport,
+    ClusterStatus, DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection,
+    Inspection, PartitionChangeOutcome, StateChangeCancellation, StateChangeFailure,
+    StateChangeOperation, StateChangeReport, StopCutKind, StopCutReason, StopEnding, StopReport,
 };
 pub use node_inspection::*;
 pub use state_change::*;

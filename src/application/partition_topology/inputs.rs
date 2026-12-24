@@ -34,8 +34,8 @@ use nervix_primitives::{sync::watch, time::Instant};
 use super::retry::{DecidingInputs, InputChanges};
 use crate::{
     application::{
-        maintenance::PassInputs, member_runs::MemberRuns, node_loss::until_silence_transition,
-        session_service::SessionServiceImpl,
+        completion::RunsWithoutGraphs, maintenance::PassInputs, member_runs::MemberRuns,
+        node_loss::until_silence_transition, session_service::SessionServiceImpl,
     },
     cluster::{ClusterHandle, LiveNodeWatcher},
 };
@@ -157,6 +157,8 @@ pub(super) struct ClusterInputChanges<'a> {
     committed: PassInputs,
     leadership: RaftTopologyWatcher,
     probes: watch::Receiver<RunProbes>,
+    /// The runs that could not build the committed graphs, on which no plan counts.
+    without_graphs: watch::Receiver<RunsWithoutGraphs>,
     advertised: LiveNodeWatcher,
     /// When the standing of a run next changes by silence alone, as the changes were last marked
     /// seen.
@@ -178,6 +180,10 @@ impl<'a> ClusterInputChanges<'a> {
             ]),
             leadership: consensus.subscribe_topology(),
             probes: cluster.subscribe_run_probes(),
+            without_graphs: service
+                .inner
+                .application_progress
+                .subscribe_incarnations_without_graphs(),
             advertised: cluster.watch_live_nodes().await,
             silence: cluster.next_run_transition(),
         }
@@ -189,6 +195,7 @@ impl InputChanges for ClusterInputChanges<'_> {
         self.committed.mark_seen();
         self.leadership.mark_seen();
         self.probes.mark_unchanged();
+        self.without_graphs.mark_unchanged();
         self.advertised.mark_seen();
         self.silence = self.cluster.next_run_transition();
     }
@@ -198,6 +205,7 @@ impl InputChanges for ClusterInputChanges<'_> {
             () = self.committed.changed() => true,
             open = self.leadership.changed() => open,
             probed = self.probes.changed() => probed.is_ok(),
+            refused = self.without_graphs.changed() => refused.is_ok(),
             open = self.advertised.changed() => open,
             () = until_silence_transition(self.silence) => true,
         };

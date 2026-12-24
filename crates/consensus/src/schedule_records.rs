@@ -421,6 +421,12 @@ impl ScheduleRecords {
         Ok(records)
     }
 
+    /// The key the Models of `domain` are stored under, for a test that edits a stopped store.
+    #[cfg(feature = "testing")]
+    pub(crate) fn stored_models_key(domain: &DomainName) -> io::Result<Vec<u8>> {
+        crate::records::encode_key(MODELS_TAG, domain)
+    }
+
     /// How many keyed records the schedule stores.
     pub(crate) fn stored_records(&self) -> Option<usize> {
         let mut records = self.models.len();

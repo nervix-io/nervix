@@ -1,0 +1,108 @@
+BEGIN;
+
+CREATE SCHEMA replica_loss_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  branch_index I64,
+  dedup_key STRING,
+  content STRING
+);
+CREATE SCHEMA replica_loss_key (
+  branch_name STRING
+);
+CREATE SCHEMA replica_loss_counted_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  branch_index I64,
+  dedup_key STRING,
+  content STRING,
+  branch_count I64
+);
+
+CREATE WIRE JSON SCHEMA replica_loss_record_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  branch_index INTEGER,
+  dedup_key STRING,
+  content STRING
+);
+CREATE WIRE JSON SCHEMA replica_loss_counted_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  branch_index INTEGER,
+  dedup_key STRING,
+  content STRING,
+  branch_count INTEGER
+);
+CREATE WIRE JSON CODEC replica_loss_record_json
+  FROM WIRE SCHEMA replica_loss_record_wire
+  TO SCHEMA replica_loss_record;
+CREATE WIRE JSON CODEC replica_loss_counted_json
+  FROM WIRE SCHEMA replica_loss_counted_wire
+  TO SCHEMA replica_loss_counted_record;
+
+CREATE PARAMETRIZER by_replica_loss_branch SCHEMA replica_loss_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY replica_loss_input SCHEMA replica_loss_record PARAMETRIZED BY by_replica_loss_branch CAPACITY 16;
+CREATE RELAY chaos_counted SCHEMA replica_loss_counted_record PARAMETRIZED BY by_replica_loss_branch CAPACITY 16;
+
+CREATE KAFKA CLIENT replica_loss_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT replica_loss_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR replica_loss_no_ack
+  FROM replica_loss_source TOPIC 'chaos_replica_loss_no_ack_input' OFFSET BY CONSUMER GROUP 'chaos_replica_loss_no_ack' START AT EARLIEST MODE NO ACK ON QUIESCE SUSPEND
+  DECODE USING replica_loss_record_json
+  TO replica_loss_input
+    INHERIT ALL
+    PARAMETRIZED BY by_replica_loss_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC INGESTOR replica_loss_ack
+  FROM replica_loss_source TOPIC 'chaos_replica_loss_ack_input' OFFSET BY CONSUMER GROUP 'chaos_replica_loss_ack' START AT EARLIEST MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING replica_loss_record_json
+  TO replica_loss_input
+    INHERIT ALL
+    PARAMETRIZED BY by_replica_loss_branch SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE WASM PROCESSOR replica_loss_counter
+  FROM replica_loss_input
+  ATTACHED
+  USING RESOURCE chaos_counter_guest VERSION 1
+  FILE 'processors/branch-counter.wat'
+  MAX FUEL 100000000
+  MAX MEMORY 16MiB
+  MAX TABLE ELEMENTS 0
+  PARAMETRIZED BY by_replica_loss_branch
+  TO chaos_counted
+    SET event_id = event_id,
+        branch_name = branch_name,
+        sequence = sequence,
+        branch_index = branch_index,
+        dedup_key = dedup_key,
+        content = content,
+        branch_count = branch_count
+  ON REJECTED STATE PRESERVE;
+
+CREATE KAFKA TOPIC EMITTER replica_loss_out
+  FROM chaos_counted
+  ATTACHED
+  TO replica_loss_destination TOPIC 'chaos_replica_loss_counted'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING replica_loss_counted_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE PLACEMENT replica_loss_one_server DOMAIN WIDE REQUIRE COLOCATION;
+
+COMMIT;

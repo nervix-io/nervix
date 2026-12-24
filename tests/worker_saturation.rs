@@ -173,6 +173,35 @@ fn then_connector_call_count_is_unchanged(
     );
 }
 
+/// Bounds the connector calls a node submitted since an earlier step saved their number. A wait
+/// whose calls each answer an event submits a few, and one that repeats a call submits more the
+/// longer it lasts.
+#[then(
+    expr = "node {string} submitted at most {int} connector calls since it saved placeholder \
+            {string}"
+)]
+fn then_connector_calls_since_saved_are_bounded(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    bound: u64,
+    name: String,
+) {
+    let saved = world.placeholders[&name]
+        .parse::<u64>()
+        .expect("the earlier step saved a count");
+    let node_id = expand_placeholders(world, &node_id);
+    let submitted = node_executor(world, &node_id)
+        .connector_blocking()
+        .submitted
+        .checked_sub(saved)
+        .expect("a node's count of submitted connector calls never falls");
+    assert!(
+        submitted <= bound,
+        "'{node_id}' submitted {submitted} connector calls since it saved '{name}', more than \
+         {bound}"
+    );
+}
+
 /// Hold every permit of the semaphore on every node, so the next job a node is handed for that
 /// semaphore waits for one.
 #[when(regex = r"^(data-path|password|control) execution is saturated on every node$")]

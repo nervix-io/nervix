@@ -172,8 +172,8 @@ none = "The ingestor acknowledges nothing on its transport."
 written = "Once the acknowledgement is written to the connection. AMQP does not answer a `basic.ack`, and MQTT answers a `PUBACK` with nothing and a QoS 2 `PUBREC` only with the `PUBREL` the client completes on its own, so nothing more can be confirmed. An MQTT ingestor returns once the client's event loop, which its connection's driver task keeps polling, has flushed every `PUBACK` and `PUBREC` the batch asks for to the connection. An MQTT subscription becomes ready only when its declared QoS is granted; a lower `SUBACK` grant fails in every mode, including `NO ACK`."
 
 [rate_limit]
-held = "In every mode the table lists, the transport keeps what the host has not taken, within its own bounds, so the ingestor reads no more than its allowance admits and waits while it admits nothing."
-held_or_throttled = "The transport can hold its source in acknowledged modes. In `NO ACK`, excess payloads become `THROTTLED` errors at arrival."
+held = "The host budgets each read, and the transport keeps unread payloads within its own bounds. The host can still throttle a measured payload once it reads it."
+held_or_throttled = "Acknowledged modes budget their reads. `NO ACK` reads within its ordinary window. Every excess payload the host reads becomes a `THROTTLED` error."
 paced = "The entity reads on its `EVERY` cadence, which already decides how often it reads."
-throttled = "The source cannot be held back; excess payloads become `THROTTLED` errors at arrival."
+throttled = "The host judges each payload it takes in. An excess payload becomes a `THROTTLED` error at intake."
 unheld = "This endpoint does not yet admit a rate-limit clause."

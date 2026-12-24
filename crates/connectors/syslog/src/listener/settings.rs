@@ -2,7 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** Stream queue and read-chunk capabilities, their defaults and channel-bound checks.
-//! - **Depends on.** Vocabulary setting classes and the native primitive channel bound.
+//! - **Depends on.** Vocabulary setting classes, the `nervix-primitives` channel bound,
+//!   `error-stack`, `meticulous` and `thiserror`.
 //! - **Must not know.** Graphs, message framing syntax, external client keys or CLI parsing.
 
 #![cfg_attr(

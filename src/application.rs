@@ -176,6 +176,7 @@ mod http_endpoint;
 mod interconnect_relay;
 mod join_supervision;
 mod leader_redirect;
+mod leadership_hand_over;
 mod license_description;
 pub mod licensing;
 mod maintenance;
@@ -956,7 +957,6 @@ impl Application {
         #[cfg(feature = "testing")]
         let scheduler_mode = runtime.scheduler_mode();
 
-        let cluster_for_reconcile = cluster.clone();
         #[cfg(feature = "testing")]
         let fault_injection_for_reconcile = fault_injection.clone();
         let consensus_for_reconcile = consensus.proposer();
@@ -1287,9 +1287,7 @@ impl Application {
             listener_shutdown.clone(),
         );
         let observability_server = serve_observability_http(
-            consensus.observer(),
-            service.inner.initialization.clone(),
-            runtime.clone(),
+            service.inner.observed_node(),
             observability_listener,
             listener_shutdown.clone(),
         );
@@ -1583,14 +1581,15 @@ impl Application {
                             .map(|transaction| transaction.domain)
                             .collect::<HashSet<_>>();
                         let topology = automatic_schedule_input.topology();
-                        let run_evidence = cluster_for_reconcile.run_evidence().await;
+                        let run_evidence = service_for_reconcile.run_evidence().await;
                         let member_runs = MemberRuns::of(topology, &run_evidence);
                         #[cfg(feature = "testing")]
                         {
+                            let gossip = service_for_reconcile.inner.cluster.gossip_state().await;
                             fault_injection_for_reconcile
                                 .pause_relayed_voter_scheduling_if_armed(
                                     consensus_for_reconcile.local_node_id(),
-                                    &cluster_for_reconcile.gossip_state().await.dead_node_ids,
+                                    &gossip.dead_node_ids,
                                 )
                                 .await;
                             if MemberRuns::every_voter_is_judged(topology, &run_evidence) {
@@ -1821,6 +1820,7 @@ impl Application {
             fault_injection.clone(),
             shutdown.clone(),
         ));
+        background_tasks.push(leadership_hand_over::spawn(&service, shutdown.clone()));
         background_tasks.push(nervix_primitives::task::spawn({
             let wire = completion::TransportWire::new(
                 interconnect.clone(),

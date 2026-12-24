@@ -1,9 +1,9 @@
 //! Selecting current WASM guest saves and streaming their archive sections one at a time.
 //!
 //! Layer: control plane.
-//! - **Owns.** Checking scheduled guest generations before opening stored payloads, admitting one
+//! - **Owns.** Checking scheduled guest generations before opening a save's payload, admitting one
 //!   save's conversion, and writing its raw bytes and descriptor into the node's share from the same
-//!   checkpoint read.
+//!   read of the save.
 //! - **Depends on.** Typed runtime checkpoints, the archive format, the executor's memory classes,
 //!   and vocabulary identities.
 //! - **Must not know.** The runtime's stored key encoding or how the archive reaches a client.
@@ -51,9 +51,9 @@ fn guest_writer_bytes(executor: &Executor) -> u64 {
 }
 
 impl SessionServiceImpl {
-    /// A save superseded by a scheduled generation never opens its checkpoint payload. Only one
-    /// selected save at a time holds a conversion charge, and the descriptor uses the revision
-    /// returned by the same read that produced its blob.
+    /// A save superseded by a scheduled generation never opens its payload. Only one selected save
+    /// at a time holds a conversion charge, the descriptor uses the revision returned by the same
+    /// read that produced its blob, and a save taken from memory is let go once it is staged.
     pub(super) async fn stage_guest_state_sections(
         &self,
         executor: &Executor,
@@ -148,22 +148,24 @@ impl SessionServiceImpl {
     ) -> Result<EncodedPart<u64>, Report<RemoteOperationFailure>> {
         let executor = executor.clone();
         let entity = save.placement.identifier.clone();
-        let (stored_bytes, conversion_bytes) =
-            save.size_and_conversion_charge().map_err(|error| {
-                error.change_context(failure_context(
-                    domain,
-                    &format!("guest save of '{}' could not be inspected", entity.as_str()),
-                ))
-            })?;
-        let conversion = executor
-            .reserve(MemoryClass::RestoreMetadata, conversion_bytes)
-            .await
-            .map_err(|error| {
-                error.change_context(failure_context(
-                    domain,
-                    &format!("guest save of '{}' could not be admitted", entity.as_str()),
-                ))
-            })?;
+        let conversion_bytes = save.conversion_bytes().map_err(|error| {
+            error.change_context(failure_context(
+                domain,
+                &format!("guest save of '{}' could not be inspected", entity.as_str()),
+            ))
+        })?;
+        let conversion = match conversion_bytes {
+            Some(bytes) => executor
+                .reserve(MemoryClass::RestoreMetadata, bytes)
+                .await
+                .map_err(|error| {
+                    error.change_context(failure_context(
+                        domain,
+                        &format!("guest save of '{}' could not be admitted", entity.as_str()),
+                    ))
+                })?,
+            None => executor.charge_nothing(MemoryClass::RestoreMetadata),
+        };
         let working = executor
             .reserve(MemoryClass::Bulk, guest_writer_bytes(&executor))
             .await
@@ -173,13 +175,14 @@ impl SessionServiceImpl {
                     &format!("guest save of '{}' could not be admitted", entity.as_str()),
                 ))
             })?;
+        let staged_bytes = save.staged_bytes();
         let interruption = self
             .inner
             .runtime
             .guest_save_capture_interruption(domain, &save.placement.identifier);
         capture
             .volume()
-            .encode(stored_bytes, working, move |output, cancellation| {
+            .encode(staged_bytes, working, move |output, cancellation| {
                 let _conversion = conversion;
                 save.write(output, cancellation, interruption)
                     .change_context(SnapshotStagingError::Encode)

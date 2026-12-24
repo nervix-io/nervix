@@ -547,6 +547,8 @@ impl RuntimeMetrics {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
 
     #[test]
@@ -582,7 +584,7 @@ mod tests {
             28,
             "seven read lines and twenty-one acknowledgement and lifecycle lines"
         );
-        metrics.remove_ingestor_unit(&domain, &name, units[0], Some(&node));
+        metrics.remove_ingestor_unit(&domain, &name, units[0], Some(&node), None);
         assert!(
             metrics
                 .describe_ingestor_interactions(&entity(units[0]))
@@ -599,7 +601,7 @@ mod tests {
         let recreated =
             metrics.register_ingestor_reads(&domain, &name, units[0], Some(&node), kind);
         assert_eq!(recreated.series.delivered.prometheus.get(), 0);
-        metrics.remove_ingestor_metrics(&domain, &name, Some(&node));
+        metrics.remove_ingestor_metrics(&domain, &name, Some(&node), &BTreeMap::new());
         assert!(
             metrics
                 .describe_ingestor_interactions(&entity(units[0]))
@@ -633,7 +635,7 @@ mod tests {
                     .get_label()
                     .iter()
                     .map(|pair| (pair.name(), pair.value()))
-                    .collect::<std::collections::BTreeMap<_, _>>();
+                    .collect::<BTreeMap<_, _>>();
                 assert_eq!(labels["connector"], "HTTP");
                 assert_eq!(labels["entity"], "REQUEST");
                 assert_eq!(labels["domain"], "read_metrics");

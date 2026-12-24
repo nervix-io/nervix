@@ -5,9 +5,10 @@
 //! never leaves the server. The row of a parametrized relay is prefixed with the branch key,
 //! as `key=<object> payload=<object>`, the key object holding its fields in key order. Datetimes
 //! render in RFC 3339, durations as a string in their Plexus literal form such as `"1h 30m"`,
-//! decimals as a string of their canonical text such as `"19.90"`, every digit of the field's scale
-//! written, bytes as padded standard base64, and floats as the shortest JSON number that reads back
-//! as the same value, a single-precision float widened to double precision first.
+//! decimal cells as JSON numbers such as `19.90` with every digit of their scale written, bytes
+//! as padded standard base64, and floats as the shortest JSON number that reads back as the same
+//! value, a single-precision float widened to double precision first. Branch keys use the
+//! decimal's exact text as a JSON string.
 //!
 //! Every client that shows rows as text renders them here, so one batch reads the same in the CLI,
 //! the console and any other client built on this crate. Rendering writes JSON; it never parses
@@ -40,7 +41,7 @@ impl RowBatchView<'_> {
                     .enumerate()
                     .map(RenderedField::new)
                     .collect::<Vec<_>>();
-                Some(render_object(key, &names))
+                Some(render_object(key, &names, DecimalText::String))
             }
             _ => None,
         };
@@ -58,7 +59,7 @@ impl RowBatchView<'_> {
         });
         let mut lines = Vec::with_capacity(self.len());
         for row in self.rows() {
-            let payload = render_object(row, &names);
+            let payload = render_object(row, &names, DecimalText::Number);
             let line = match &key {
                 Some(key) => format!("key={key} payload={payload}"),
                 None => payload,
@@ -98,12 +99,22 @@ impl RenderedField {
 /// Renders a flat state-table row under its columns, in column order. The batch was held to the
 /// table's row schema, so each cell holds a value of its column's type.
 pub(crate) fn render_state_table_row(cells: CellsView<'_>, columns: &[RenderedField]) -> String {
-    render_object(cells, columns)
+    render_object(cells, columns, DecimalText::Number)
+}
+
+#[derive(Clone, Copy)]
+enum DecimalText {
+    Number,
+    String,
 }
 
 /// Renders a row or branch key under its fields. The cells were already held to the schema, so
 /// there is one per field and each holds a value of its field's type.
-fn render_object(cells: CellsView<'_>, fields: &[RenderedField]) -> String {
+fn render_object(
+    cells: CellsView<'_>,
+    fields: &[RenderedField],
+    decimal_text: DecimalText,
+) -> String {
     let mut object = String::from("{");
     let mut first = true;
     for field in fields {
@@ -119,7 +130,7 @@ fn render_object(cells: CellsView<'_>, fields: &[RenderedField]) -> String {
         first = false;
         object.push_str(&field.name);
         object.push(':');
-        push_cell(&mut object, cell, field.decimal);
+        push_cell(&mut object, cell, field.decimal, decimal_text);
     }
     object.push('}');
     object
@@ -127,7 +138,12 @@ fn render_object(cells: CellsView<'_>, fields: &[RenderedField]) -> String {
 
 /// Appends one cell as a JSON value. `decimal` is the decimal type of the field the cell belongs
 /// to, at any list depth, under which a decimal cell is read.
-fn push_cell(output: &mut String, cell: CellView<'_>, decimal: Option<DecimalType>) {
+fn push_cell(
+    output: &mut String,
+    cell: CellView<'_>,
+    decimal: Option<DecimalType>,
+    decimal_text: DecimalText,
+) {
     match cell {
         CellView::Null => output.push_str("null"),
         CellView::Redacted => push_json_string(output, MASKED),
@@ -158,7 +174,11 @@ fn push_cell(output: &mut String, cell: CellView<'_>, decimal: Option<DecimalTyp
                 "a rendered batch was held to its schema, so a decimal cell fits its field's \
                  digits",
             );
-            push_json_string(output, &value.to_string());
+            let text = value.to_string();
+            match decimal_text {
+                DecimalText::Number => output.push_str(&text),
+                DecimalText::String => push_json_string(output, &text),
+            }
         }
         CellView::List(elements) => {
             output.push('[');
@@ -166,7 +186,7 @@ fn push_cell(output: &mut String, cell: CellView<'_>, decimal: Option<DecimalTyp
                 if index > 0 {
                     output.push(',');
                 }
-                push_cell(output, element, decimal);
+                push_cell(output, element, decimal, decimal_text);
             }
             output.push(']');
         }

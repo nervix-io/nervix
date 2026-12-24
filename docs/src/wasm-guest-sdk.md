@@ -142,9 +142,9 @@ callbacks onto the trait:
 | `process_batch` | One input envelope, decoded into an `InputBatch`: Arrow record batches and the ACK sidecar. |
 | `on_timeout` | A previously requested domain-clock timeout fired. |
 | `flush` | The runtime is quiescing this branch: for an entity or domain pause, an ownership move, a coordinated reset, or a shutdown. Emit everything the processor still buffers; whatever it keeps stays unacknowledged until the branch resumes. |
-| `save_state` | After every `process_batch` and `on_timeout` call, whether it succeeded or failed, unless it exhausted a limit or requested a new state lifetime; after a `flush` that emitted output; and when the host checkpoints the branch for an ownership handoff. Return the processor's durable computation state, or an error when it cannot be serialized. |
-| `restore` | The host recreates the branch, for example after a restart or on the node a branch moved to, and hands it the application state of the checkpoint the branch continues from. |
-| `describe_state` | A state inspection reads the branch, on a scratch instance restored from the committed checkpoint that the host discards afterwards. Return the [description of the processor's state](#describing-state). |
+| `save_state` | After every `process_batch` and `on_timeout` call that succeeded, unless it requested a new state lifetime; after a successful `flush` that emitted output; and once more as the branch moves to another node. Return the processor's durable computation state, or an error when it cannot be serialized. |
+| `restore` | The host recreates the branch, for example after a restart or on the node a branch moved to, and hands it the application state of the save the branch continues from. |
+| `describe_state` | A state inspection reads the branch, on a scratch instance the host restores from the branch's newest save and discards afterwards. Return the [description of the processor's state](#describing-state). |
 
 Keep all state branch-local. Never aggregate across branch keys inside one
 guest, and reject init payloads whose schemas the guest does not implement
@@ -197,15 +197,19 @@ guest ABI, so its Rust callers can still inspect typed causes.
 - Message errors are lineage: route the affected tokens through the
   `message_errors` sidecar of an emitted envelope. The host offers each to the route's error arms.
 - `GuestContext::report_global_error(reason)` reports a global processor error
-  while the current callback still succeeds. The host offers it to the
-  processor's own error arms as an `INTERNAL`
-  [guest failure](./wasm-processor-guests.md#guest-failures), and the guest
-  latches into error state.
+  from a callback that returns successfully. The host treats the callback as failed: it dispatches
+  none of its output and offers the failure to the processor's own error arms as an `INTERNAL`
+  [guest failure](./wasm-processor-guests.md#guest-failures). The guest latches into error state.
 - Returning `Err(GuestError::failed(reason))` from a callback reports the
   reason through the global-error channel, fails the callback, and latches the
   guest into error state. `GuestError::failed` creates the report for that
   failure. Other `GuestError` variants return their negative ABI code without
   latching.
+
+After a failed callback the host saves nothing and discards the instance. The next input for the
+branch creates another one from the state saved last, so nothing the failed callback changed is
+kept, and neither is its error state. The latch only makes whatever is still called on the failed
+instance report the same failure.
 
 The guest ABI fixes only that a failure is negative, and reserves `-7` and `-8`
 for `nervix_load_state` verdicts and `-9` for a refused reset request. The SDK
@@ -248,11 +252,10 @@ empty emit queue, and without pending timeouts.
 
 `save_state` is fallible. Return an error when the state cannot be serialized:
 Nervix reports a `state snapshot`
-[failure](./wasm-processor-guests.md#failure-diagnostics) and keeps the state
-saved last, so a recreated instance restores that state rather than a save that
-never completed. The error follows the same rules as a callback error:
-`GuestError::failed` puts its reason on the global-error channel and latches
-the instance into error state.
+[failure](./wasm-processor-guests.md#failure-diagnostics), refuses the inputs of the callback it
+followed and discards the instance. It keeps the state saved last, and the next instance restores
+that. The error follows the same rules as a callback error: `GuestError::failed` puts its reason on
+the global-error channel and latches the instance into error state.
 
 `restore` must stay strict: reject bytes the current build cannot interpret
 instead of silently resetting. Empty application bytes are the valid state of a
@@ -300,8 +303,8 @@ Section and field names follow the
 [name rules](./wasm-processor-guests.md#state-description), and the sections are reported in the
 order they are added. The default describes no state.
 
-The host calls `describe_state` only on a scratch instance it restored from the branch's committed
-checkpoint and discards afterwards, never on the instance that processes input, so describing state
+The host calls `describe_state` only on a scratch instance it restored from the branch's newest save
+and discards afterwards, never on the instance that processes input, so describing state
 cannot change, delay or fail the branch, and `GuestContext` is not available. An error is reported
 with its reason in the branch's entry of the inspection, under the `state description`
 [failure stage](./wasm-processor-guests.md#failure-diagnostics), without latching error state.
@@ -317,15 +320,14 @@ describes the read that carries the description.
 the branch the callback is running in. Nervix performs the replacement after the callback returns
 and never calls back into the guest to do it, so the SDK is never re-entered. The request selects
 nothing: it is scoped to the calling branch and to the generation it runs in, and it is routed
-through the same coordinated reset an operator triggers, with the same durability and replica
-guarantees.
+through the same coordinated reset an operator triggers, with the same guarantees.
 
 The request is terminal for the callback that made it. Output queued with `GuestContext::emit` is
-discarded, the input the branch holds is left unacknowledged for its ingestor to redeliver, no
-checkpoint is taken, and the instance is dropped with its pending timeouts. Effects earlier
-callbacks published stand, because their checkpoints completed. The processor is then created by
-`Processor::create` in the new lifetime, without a `Processor::restore` call, and it is that
-initialization — not the returned `Ok(())` — that tells the guest the new lifetime is durable.
+discarded, the input the branch holds is left unacknowledged for its ingestor to redeliver, nothing
+is saved, and the instance is dropped with its pending timeouts. Effects earlier callbacks published
+stand. The processor is then created by `Processor::create` in the new lifetime, without a
+`Processor::restore` call, and it is that initialization — not the returned `Ok(())` — that tells
+the guest its new lifetime began.
 
 Asking repeatedly, in one callback or across the callbacks of one lifetime, replaces that lifetime
 exactly once. The call returns the host's own answer, `StateResetRequestAnswer`. A `GuestContext`
@@ -335,7 +337,7 @@ about which operation is in progress.
 
 Use it when the processor's own state is unusable and must be abandoned, not to clear fields.
 Clearing fields is an ordinary application-state mutation that the next
-[checkpoint](./wasm-processor-guests.md#checkpoints-and-acknowledgements) saves.
+[save](./wasm-processor-guests.md#saves-and-acknowledgements) records.
 
 ```rust,ignore
 fn process_batch(

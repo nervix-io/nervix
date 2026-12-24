@@ -2839,7 +2839,7 @@ fn offered_branches(
 ) -> Option<BTreeSet<String>> {
     let placement = branch_lru_placement(runtime, domain, &fixture.template)
         .expect("the window processor's lifecycle is placed");
-    let offered = runtime.branch_lifecycle(&placement)?.latest()?;
+    let offered = runtime.branch_lifecycle(&placement)?.offered()?;
     Some(lifecycle_branches(&offered.snapshot().payload))
 }
 

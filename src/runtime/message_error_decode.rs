@@ -384,25 +384,26 @@ pub(super) async fn offer_refused_payload(
     };
     let occurred_at = error.occurred_at;
     let taken_in = RuntimeRecordMetadata::from_ingested_at_watermarks(occurred_at, occurred_at);
-    runtime
-        .handle_payload_message_error(
-            MessageErrorSourceContext {
-                routing: Some(&routing),
-                domain,
-                node_kind: node.kind,
-                node: &node.identifier,
-                execution_now: occurred_at,
-            },
-            FailedPayload {
-                acks: &acks,
-                metadata: &taken_in,
-                ingest_metadata: ingest_metadata.as_ref(),
-                bytes: bytes.as_ref(),
-            },
-            error,
-            UnfinishedErrorEnding::Consume,
-        )
-        .await;
+    let handling = runtime.handle_payload_message_error(
+        MessageErrorSourceContext {
+            routing: Some(&routing),
+            domain,
+            node_kind: node.kind,
+            node: &node.identifier,
+            execution_now: occurred_at,
+        },
+        FailedPayload {
+            acks: &acks,
+            metadata: &taken_in,
+            ingest_metadata: ingest_metadata.as_ref(),
+            bytes: bytes.as_ref(),
+        },
+        error,
+        UnfinishedErrorEnding::Consume,
+    );
+    // Boxed, because only a refused payload runs its ingestor's arms, and the future of every
+    // intake would carry them otherwise.
+    Box::pin(handling).await;
 }
 
 /// Whether a payload `node` refuses before it becomes rows keeps its bytes for the node's own arms,

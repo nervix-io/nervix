@@ -46,12 +46,19 @@ struct KeptCapture {
 enum KeptContents {
     /// The coordinator may still ask for the shares, and capture into the room.
     Running {
-        shares: BTreeMap<DomainName, CapturedShare>,
+        shares: BTreeMap<DomainName, KeptShare>,
         room: Option<Arc<StagingClaim>>,
     },
     /// The coordinator needs nothing more. A request it gave up on can still be running here, and
     /// what comes of it is given back at once.
     Released,
+}
+
+/// This node's share of a domain's cut.
+struct KeptShare {
+    /// The revision its coordinator asked for the share at.
+    revision: u64,
+    share: CapturedShare,
 }
 
 impl KeptContents {
@@ -70,11 +77,16 @@ pub(in crate::application) struct CoordinatedCaptures {
 }
 
 impl CoordinatedCaptures {
-    /// Keeps `share` for `coordination`, in place of an earlier one of the same domain.
+    /// Keeps `share` of `domain`, which `coordination` asked for at `revision`, in place of one it
+    /// asked for at an older revision.
+    ///
+    /// A coordinator can ask for a domain again while this node still works on what it asked for
+    /// before. A share of an older request, or another one of the same revision, is given back.
     pub(super) fn keep(
         &self,
         coordination: CoordinationIdentity,
         domain: DomainName,
+        revision: u64,
         share: CapturedShare,
         expires_at: Instant,
     ) -> Result<(), Report<CoordinationReleased>> {
@@ -88,7 +100,12 @@ impl CoordinatedCaptures {
         let KeptContents::Running { shares, .. } = &mut kept.contents else {
             return Err(Report::new(CoordinationReleased));
         };
-        shares.insert(domain, share);
+        if let Some(current) = shares.get(&domain)
+            && current.revision >= revision
+        {
+            return Ok(());
+        }
+        shares.insert(domain, KeptShare { revision, share });
         kept.expires_at = kept.expires_at.max(expires_at);
         Ok(())
     }
@@ -136,7 +153,7 @@ impl CoordinatedCaptures {
     ) -> Option<Vec<CapturedSectionInventory>> {
         let kept = self.kept.get(coordination)?;
         match &kept.contents {
-            KeptContents::Running { shares, .. } => Some(shares.get(domain)?.inventory()),
+            KeptContents::Running { shares, .. } => Some(shares.get(domain)?.share.inventory()),
             KeptContents::Released => None,
         }
     }
@@ -150,7 +167,7 @@ impl CoordinatedCaptures {
     ) -> Option<PlacedSection> {
         let kept = self.kept.get(coordination)?;
         match &kept.contents {
-            KeptContents::Running { shares, .. } => shares.get(domain)?.section(path),
+            KeptContents::Running { shares, .. } => shares.get(domain)?.share.section(path),
             KeptContents::Released => None,
         }
     }
@@ -206,6 +223,9 @@ mod tests {
         runtime::{Runtime, StagingNeed},
     };
 
+    /// The revision a coordinator asks for its shares at.
+    const FIRST_REVISION: u64 = 40;
+
     /// A node whose staging area holds three files of up to one MiB, and one coordination of it.
     struct KeepingNode {
         runtime: Runtime,
@@ -236,6 +256,10 @@ mod tests {
 
         /// A share of one small section, which takes one MiB of the staging area.
         async fn share(&self) -> CapturedShare {
+            self.share_of(vec![1, 2, 3]).await
+        }
+
+        async fn share_of(&self, section: Vec<u8>) -> CapturedShare {
             let staging = self.runtime.snapshot_staging();
             let mut capture = SectionCapture::into_volume(&self.domain, staging.volume());
             capture
@@ -243,10 +267,10 @@ mod tests {
                     self.runtime.executor(),
                     self.path(),
                     RecordKind::KafkaOffsets,
-                    vec![1, 2, 3],
+                    section,
                 )
                 .await
-                .assured("a three-byte section fits the area");
+                .assured("a small section fits the area");
             capture
                 .finish(staging.area_bytes())
                 .await
@@ -286,6 +310,7 @@ mod tests {
             .keep(
                 node.coordination.clone(),
                 node.domain.clone(),
+                FIRST_REVISION,
                 share,
                 node.later,
             )
@@ -332,6 +357,47 @@ mod tests {
         assert_eq!(node.free_mebibytes(), 3);
     }
 
+    /// A live cut asks for its domain again when the domain changed, and this node may finish an
+    /// earlier request only then. Its share describes the domain before the change.
+    #[nervix_primitives::test]
+    async fn the_share_of_an_overtaken_request_never_replaces_a_later_one() {
+        let node = KeepingNode::new();
+        let keep = |revision: u64, share: CapturedShare| {
+            node.captures
+                .keep(
+                    node.coordination.clone(),
+                    node.domain.clone(),
+                    revision,
+                    share,
+                    node.later,
+                )
+                .assured("the coordination still runs");
+        };
+        let kept_length = || {
+            let inventory = node
+                .captures
+                .inventory(&node.coordination, &node.domain)
+                .assured("the node keeps a share");
+            inventory[0].length
+        };
+
+        keep(FIRST_REVISION, node.share_of(vec![1]).await);
+        assert_eq!(kept_length(), 1);
+        keep(FIRST_REVISION + 1, node.share_of(vec![1, 2]).await);
+        assert_eq!(kept_length(), 2, "the domain was asked for again");
+        assert_eq!(node.free_mebibytes(), 2, "the replaced share is gone");
+
+        for overtaken in [FIRST_REVISION, FIRST_REVISION + 1] {
+            keep(overtaken, node.share_of(vec![1, 2, 3]).await);
+            assert_eq!(
+                kept_length(),
+                2,
+                "the share of revision {overtaken} is late"
+            );
+            assert_eq!(node.free_mebibytes(), 2, "the late share is given back");
+        }
+    }
+
     /// The coordinator can give up on a request while this node still works on it. What comes of it
     /// after the release has no one to take it, so its room is given back at once.
     #[nervix_primitives::test]
@@ -355,6 +421,7 @@ mod tests {
             .keep(
                 node.coordination.clone(),
                 node.domain.clone(),
+                FIRST_REVISION,
                 share,
                 node.later,
             )
@@ -385,6 +452,7 @@ mod tests {
             .keep(
                 node.coordination.clone(),
                 node.domain.clone(),
+                FIRST_REVISION,
                 share,
                 node.later,
             )
@@ -410,6 +478,7 @@ mod tests {
             .keep(
                 node.coordination.clone(),
                 node.domain.clone(),
+                FIRST_REVISION,
                 share,
                 node.later,
             )

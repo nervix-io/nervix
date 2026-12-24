@@ -234,6 +234,7 @@ impl Node {
             .plan(
                 &local(),
                 CommittedRevision {
+                    runtime_revision: None,
                     schedule: &self.desired(),
                     domains: &self.states,
                 },
@@ -935,6 +936,7 @@ fn a_revision_that_holds_a_hostname_completes_after_the_switch() {
     let node = handover("", "");
     let desired = node.desired();
     let committed = |schedule| CommittedRevision {
+        runtime_revision: Some(7),
         schedule,
         domains: &node.states,
     };
@@ -948,6 +950,11 @@ fn a_revision_that_holds_a_hostname_completes_after_the_switch() {
     assert!(
         matches!(&giver.delta, ExecutionDelta::Dynamic(updates) if updates.is_empty()),
         "the giver takes the revision in place and keeps its ingestor"
+    );
+    assert_eq!(
+        giver.revision.runtime_revision,
+        Some(7),
+        "the giver's relays have the owners of the committed revision, so its plan names it"
     );
     installed.record_attempt(&prepared, &desired, &running(&prepared));
 
@@ -1010,6 +1017,7 @@ fn a_revision_that_holds_a_hostname_completes_after_the_switch() {
 fn a_giver_that_gets_its_hostname_back_takes_the_revision_in_place() {
     let node = handover("", "");
     let committed = |schedule| CommittedRevision {
+        runtime_revision: None,
         schedule,
         domains: &node.states,
     };

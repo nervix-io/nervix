@@ -235,3 +235,217 @@ pub(in super::super) fn retiring_a_scheduled_identity_reclaims_only_its_checkpoi
             .is_none()
     );
 }
+
+/// A purge announces exactly the chunk sets whose headers it removed, and their reclamation lets
+/// every other checkpoint writer in between two of them. A set something still holds goes once its
+/// hold ends, a checkpoint that lay beside its header leaves nothing to announce, and the checkpoint
+/// of a node that is still scheduled stays whole.
+#[test]
+pub(in super::super) fn a_purge_announces_exactly_the_chunk_sets_it_left() {
+    let directory = tempfile::tempdir().assured("the test directory opens");
+    let store = store(
+        directory.path(),
+        RestoreStagingMaxBytes::default_value(&()).as_u64(),
+    );
+    let scheduled = placement("orders");
+    let [dropped, offered, small] =
+        ["dropped", "offered", "small"].map(|name| RuntimeStatePlacement {
+            identifier: ModelName::parse(name).assured("the test name is valid"),
+            ..placement("orders")
+        });
+    let chunked = vec![7; RESTORE_STATE_CHUNK_BYTES * 2 + 3];
+    for (checkpoint, payload) in [
+        (&scheduled, chunked.as_slice()),
+        (&dropped, chunked.as_slice()),
+        (&offered, chunked.as_slice()),
+        (&small, b"beside its header".as_slice()),
+    ] {
+        store
+            .persist_latest_snapshot(checkpoint, 3, payload)
+            .assured("the checkpoint is stored");
+    }
+    let metadata = CheckpointMetadata {
+        lineage: nervix_models::CheckpointLineage::new(0),
+        lsm: 3,
+        length: u64::try_from(chunked.len()).verified("test payload fits u64"),
+        digest: *blake3::hash(&chunked).as_bytes(),
+    };
+    let address = |checkpoint: &RuntimeStatePlacement| {
+        let key = StateNamespace::Initial
+            .key(checkpoint)
+            .assured("the placement fits");
+        chunk_prefix(&key, &metadata)
+    };
+    let offer = store
+        .hold_selected(&offered, metadata)
+        .assured("the offered copy holds")
+        .assured("the offered copy is selected");
+    assert!(
+        store.staging_signals().take().released.is_empty(),
+        "storing checkpoints leaves nothing to reclaim"
+    );
+
+    store
+        .purge_stale_state_identities(
+            &scheduled.domain,
+            &HashMap::from_iter([(
+                NodeUnitRef::new(
+                    NodeRef::new(scheduled.kind, scheduled.identifier.clone()),
+                    scheduled.unit,
+                ),
+                ScheduledStateIdentity {
+                    inferencer_model: None,
+                    schema_fingerprint: SchemaFingerprint::from_digest([1; 32]),
+                    wasm_state_generations: None,
+                },
+            )]),
+        )
+        .assured("the purge of the dropped nodes completes");
+
+    let announced = store.staging_signals().take();
+    assert!(!announced.sweep, "a purge owes no sweep of the whole store");
+    assert_eq!(
+        announced.released,
+        BTreeSet::from([address(&dropped), address(&offered)])
+    );
+    // One check precedes the barrier of each chunk set, and one precedes the removal of each of
+    // its three chunks. The set that is still offered loses none.
+    let mut checks = 0;
+    let reclaimed = store
+        .reclaim_released_copies(&announced.released, || {
+            if checks % 4 == 0 {
+                assert!(
+                    store.replica_installs.try_lock().is_some(),
+                    "a checkpoint writer gets its turn before each chunk set"
+                );
+            }
+            checks += 1;
+            Ok(())
+        })
+        .assured("the maintenance reclaims what the purge left");
+    assert_eq!(checks, 5);
+    assert!(reclaimed > metadata.length);
+    assert_eq!(
+        store.checkpoint_chunks.len().assured("chunk count reads"),
+        6,
+        "the scheduled checkpoint and the copy still offered keep their chunks"
+    );
+
+    drop(offer);
+    let announced = store.staging_signals().take().released;
+    assert_eq!(announced, BTreeSet::from([address(&offered)]));
+    store
+        .reclaim_released_copies(&announced, || Ok(()))
+        .assured("the maintenance reclaims the copy nobody reads any more");
+    assert_eq!(
+        store.checkpoint_chunks.len().assured("chunk count reads"),
+        3
+    );
+    assert_eq!(
+        store
+            .latest_snapshot(&scheduled)
+            .assured("the scheduled checkpoint reads")
+            .assured("the scheduled checkpoint exists")
+            .payload,
+        chunked
+    );
+}
+
+/// The purge of one entity announces its chunk sets too, in the namespace a restore published.
+#[test]
+pub(in super::super) fn an_entity_purge_announces_its_chunk_sets() {
+    let directory = tempfile::tempdir().assured("the test directory opens");
+    let store = store(
+        directory.path(),
+        RestoreStagingMaxBytes::default_value(&()).as_u64(),
+    );
+    let checkpoint = placement("orders");
+    let payload = vec![9; RESTORE_STATE_CHUNK_BYTES * 2];
+    publish(&store, &checkpoint, &payload);
+    assert!(
+        store.staging_signals().take().sweep,
+        "a restore owes a sweep"
+    );
+
+    store
+        .purge_entity(
+            &checkpoint.domain,
+            checkpoint.state.kind(),
+            checkpoint.kind,
+            checkpoint.identifier.clone(),
+        )
+        .assured("the production entity purge completes");
+
+    let announced = store.staging_signals().take();
+    assert!(!announced.sweep, "a purge owes no sweep of the whole store");
+    assert_eq!(announced.released.len(), 1);
+    let reclaimed = store
+        .reclaim_released_copies(&announced.released, || Ok(()))
+        .assured("the maintenance reclaims what the purge left");
+    assert!(reclaimed > u64::try_from(payload.len()).verified("test payload fits u64"));
+    assert_eq!(
+        store.checkpoint_chunks.len().assured("chunk count reads"),
+        0
+    );
+}
+
+/// A purge removes a header that does not decode, which refuses every later checkpoint of its
+/// placement. Such a header names no chunk set, so the next whole sweep reclaims its chunks.
+#[test]
+pub(in super::super) fn a_purge_removes_a_header_that_does_not_decode() {
+    let directory = tempfile::tempdir().assured("the test directory opens");
+    let store = store(
+        directory.path(),
+        RestoreStagingMaxBytes::default_value(&()).as_u64(),
+    );
+    let checkpoint = placement("orders");
+    store
+        .persist_latest_snapshot(&checkpoint, 3, &[7; RESTORE_STATE_CHUNK_BYTES * 2])
+        .assured("the checkpoint is stored");
+    let key = StateNamespace::Initial
+        .key(&checkpoint)
+        .assured("the placement fits");
+    store
+        .latest
+        .insert(&key, [0xff_u8; StoredCheckpoint::SEGMENTED_BYTES])
+        .assured("the damaged header is stored");
+    let Err(refused) = store.persist_latest_snapshot(&checkpoint, 4, b"refused") else {
+        panic!("a header that does not decode refuses the next checkpoint");
+    };
+    assert!(matches!(
+        refused.current_context(),
+        RuntimePersistenceError::DecodeState
+    ));
+
+    store
+        .purge_entity(
+            &checkpoint.domain,
+            checkpoint.state.kind(),
+            checkpoint.kind,
+            checkpoint.identifier.clone(),
+        )
+        .assured("the production entity purge completes");
+
+    assert!(
+        store.staging_signals().take().released.is_empty(),
+        "the damaged header names no chunk set"
+    );
+    store
+        .persist_latest_snapshot(&checkpoint, 1, b"a new start")
+        .assured("the placement stores a checkpoint again");
+    store
+        .reclaim_restore_staging(|_, _| false, || Ok(()))
+        .assured("the whole sweep completes");
+    assert_eq!(
+        store.checkpoint_chunks.len().assured("chunk count reads"),
+        0
+    );
+    assert_eq!(
+        store
+            .latest_snapshot(&checkpoint)
+            .assured("the new checkpoint reads")
+            .assured("the new checkpoint exists")
+            .payload,
+        b"a new start"
+    );
+}

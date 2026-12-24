@@ -6,7 +6,8 @@
 //!
 //! - **Owns.** The incarnation-bound progress record and the advances of its writers, the answer to
 //!   an asker once the record differs from the one it holds, the reports this node holds while it
-//!   leads, and the delivery of its own record to the leader it observes until that leader holds it.
+//!   leads, which incarnations run no graph as those records say, and the delivery of its own record
+//!   to the leader it observes until that leader holds it.
 //! - **Depends on.** Consensus for the applied revision and the leader tenure, cluster availability
 //!   for which reports stay held, and typed interconnect progress requests.
 //! - **Must not know.** What a revision changed, the graph or the runtime that applied it.
@@ -54,10 +55,60 @@ pub(in crate::application) struct ApplicationProgressState {
 
 struct ApplicationProgressStateInner {
     /// The one record of this incarnation's progress. Its writers only move it forward: they
-    /// advance a phase, or record a runtime failure or a newer HTTPS listener installation.
+    /// advance a phase, or record a runtime failure, a newer HTTPS listener installation or a
+    /// refusal of the committed graphs.
     local: watch::Sender<ApplicationProgress>,
     /// The latest progress each other incarnation reported to this node while it led.
     reported: watch::Sender<ReportedProgress>,
+    /// Which of those incarnations run no graph. Each update reads the record it follows while it
+    /// holds this channel, so updates that race leave what the newest record says.
+    without_graphs: watch::Sender<RunsWithoutGraphs>,
+}
+
+/// The incarnations a node knows to run no graph, because they could not build the committed ones
+/// and prepared no revision since they started.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::application) struct RunsWithoutGraphs {
+    /// Whether this incarnation is one.
+    local: bool,
+    /// The newest term in which another incarnation reported to this node as the leader. Reports of
+    /// an earlier term say nothing any more, because an incarnation that prepared a revision since
+    /// told only the leader it observed then.
+    term: u64,
+    /// The incarnations that reported so in `term`.
+    reported: BTreeSet<ClusterNodeIdentity>,
+}
+
+impl RunsWithoutGraphs {
+    /// Takes whether `reporter`, which reported in `term`, runs no graph, and keeps the other
+    /// incarnations of that term `live` holds. A report of an earlier term that arrives late changes
+    /// nothing: its reporter told the newer term's leader, and does not tell it again. Answers
+    /// whether anything changed.
+    fn record(
+        &mut self,
+        reporter: &ClusterNodeIdentity,
+        runs_no_graph: bool,
+        term: u64,
+        live: &BTreeSet<ClusterNodeIdentity>,
+    ) -> bool {
+        if term < self.term {
+            return false;
+        }
+        let held = self.reported.len();
+        if self.term != term {
+            self.term = term;
+            self.reported.clear();
+        }
+        self.reported
+            .retain(|identity| identity == reporter || live.contains(identity));
+        let mut changed = self.reported.len() != held;
+        if runs_no_graph {
+            changed |= self.reported.insert(reporter.clone());
+        } else {
+            changed |= self.reported.remove(reporter);
+        }
+        changed
+    }
 }
 
 /// The latest progress other incarnations reported, keyed by incarnation.
@@ -136,8 +187,13 @@ impl ApplicationProgressState {
     pub(in crate::application) fn new(identity: ClusterNodeIdentity) -> Self {
         let (local, _) = watch::channel(ApplicationProgress::new(identity));
         let (reported, _) = watch::channel(ReportedProgress::default());
+        let (without_graphs, _) = watch::channel(RunsWithoutGraphs::default());
         Self {
-            inner: Arc::new(ApplicationProgressStateInner { local, reported }),
+            inner: Arc::new(ApplicationProgressStateInner {
+                local,
+                reported,
+                without_graphs,
+            }),
         }
     }
 
@@ -168,6 +224,58 @@ impl ApplicationProgressState {
         self.inner
             .local
             .send_if_modified(|progress| progress.prepare_runtime(revision, https_listener));
+        self.follow_local_graphs();
+    }
+
+    /// Records that this incarnation could not build the graphs of runtime revision `revision`. It
+    /// changes something only while the incarnation has prepared no revision, so it runs no graph:
+    /// the runtime barriers of that revision then have nothing to wait for here, and placement gives
+    /// its work to nodes that run graphs.
+    pub(in crate::application) fn refuse_graphs(&self, revision: u64) {
+        self.inner
+            .local
+            .send_if_modified(|progress| progress.refuse_graphs(revision));
+        self.follow_local_graphs();
+    }
+
+    /// Publishes whether this incarnation's record says that it runs no graph.
+    fn follow_local_graphs(&self) {
+        self.inner.without_graphs.send_if_modified(|known| {
+            let runs_no_graph = self.runs_no_graph();
+            let changed = known.local != runs_no_graph;
+            known.local = runs_no_graph;
+            changed
+        });
+    }
+
+    /// Whether this incarnation runs no graph, because it could not build the committed ones and
+    /// prepared no revision since it started.
+    pub(in crate::application) fn runs_no_graph(&self) -> bool {
+        self.inner.local.borrow().runs_no_graph()
+    }
+
+    /// The incarnations that run no graph because they could not build the committed ones, as this
+    /// node knows while it leads `term`: itself, and those that reported so in that term.
+    pub(in crate::application) fn incarnations_without_graphs(
+        &self,
+        term: u64,
+    ) -> BTreeSet<ClusterNodeIdentity> {
+        let known = self.inner.without_graphs.borrow();
+        let mut incarnations = BTreeSet::new();
+        if known.local {
+            incarnations.insert(self.identity());
+        }
+        if known.term == term {
+            incarnations.extend(known.reported.iter().cloned());
+        }
+        incarnations
+    }
+
+    /// Changes of [`Self::incarnations_without_graphs`]. Subscribe before reading them.
+    pub(in crate::application) fn subscribe_incarnations_without_graphs(
+        &self,
+    ) -> watch::Receiver<RunsWithoutGraphs> {
+        self.inner.without_graphs.subscribe()
     }
 
     /// Records that this incarnation failed to prepare runtime revision `revision`, for `reason`,
@@ -207,6 +315,25 @@ impl ApplicationProgressState {
         self.inner
             .reported
             .send_if_modified(|reported| reported.record(report, live));
+    }
+
+    /// Takes a report addressed to this node as the leader of `term`, as [`Self::record_report`]
+    /// does, and publishes whether the reporter runs no graph.
+    fn accept_report(
+        &self,
+        report: ApplicationProgress,
+        term: u64,
+        live: &BTreeSet<ClusterNodeIdentity>,
+    ) {
+        let reporter = report.identity.clone();
+        self.record_report(report, live);
+        self.inner.without_graphs.send_if_modified(|known| {
+            let runs_no_graph = match self.inner.reported.borrow().of(&reporter) {
+                Some(record) => record.runs_no_graph(),
+                None => false,
+            };
+            known.record(&reporter, runs_no_graph, term, live)
+        });
     }
 
     /// The receipt this node answers for `report`, which arrived over a connection authenticated
@@ -332,7 +459,7 @@ pub(in crate::application) fn register_application_progress_report_handler(
                 };
                 if receipt == ApplicationProgressReceipt::Accepted {
                     let live = cluster.availability_state().await.live_identities();
-                    progress.record_report(report.progress, &live);
+                    progress.accept_report(report.progress, report.term, &live);
                 }
                 return receipt;
             }
@@ -827,6 +954,73 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_runs_no_graph_is_known_in_the_term_it_reports_so_until_it_prepares_a_revision() {
+        let local = identity("node-1", 1);
+        let refusing = identity("node-3", 3);
+        let state = ApplicationProgressState::new(local.clone());
+        let mut changes = state.subscribe_incarnations_without_graphs();
+        let live = BTreeSet::from([refusing.clone()]);
+        let mut refused = ApplicationProgress::new(refusing.clone());
+        assert!(refused.refuse_graphs(4));
+
+        state.accept_report(refused.clone(), 5, &live);
+        assert_eq!(
+            state.incarnations_without_graphs(5),
+            BTreeSet::from([refusing.clone()])
+        );
+        assert_eq!(
+            state.incarnations_without_graphs(6),
+            BTreeSet::new(),
+            "a report of an earlier term says nothing about the current one"
+        );
+        let other = ApplicationProgress::new(identity("node-2", 2));
+        state.accept_report(other, 4, &live);
+        assert_eq!(
+            state.incarnations_without_graphs(5),
+            BTreeSet::from([refusing.clone()]),
+            "a report of an earlier term that arrives late takes nothing back"
+        );
+        drop(changes.borrow_and_update());
+
+        assert!(refused.refuse_graphs(5));
+        state.accept_report(refused.clone(), 5, &live);
+        assert!(
+            !changes
+                .has_changed()
+                .assured("the state owns the sender of its own channel"),
+            "refusing a later revision too changes nothing about which nodes run no graph"
+        );
+
+        let prepared = reached(
+            refusing.clone(),
+            ApplicationProgressPhase::RuntimePrepared,
+            6,
+        );
+        state.accept_report(prepared, 5, &live);
+        state.accept_report(refused, 5, &live);
+        assert_eq!(
+            state.incarnations_without_graphs(5),
+            BTreeSet::new(),
+            "a late report of the refusal does not take back the prepared revision"
+        );
+
+        state.refuse_graphs(7);
+        assert_eq!(
+            state.incarnations_without_graphs(6),
+            BTreeSet::from([local]),
+            "a node knows of itself in every term"
+        );
+        state.record_runtime_prepared(8, None);
+        assert_eq!(state.incarnations_without_graphs(6), BTreeSet::new());
+        state.refuse_graphs(9);
+        assert_eq!(
+            state.incarnations_without_graphs(6),
+            BTreeSet::new(),
+            "a node that prepared a revision keeps running its graphs when it refuses a later one"
+        );
+    }
+
+    #[test]
     fn progress_of_answers_the_local_record_and_each_peer_that_reported() {
         let local = identity("node-1", 1);
         let reporting = identity("node-2", 2);
@@ -1276,6 +1470,52 @@ mod shuttle_tests {
         );
     }
 
+    /// The leader knows that an incarnation runs no graph. That report, sent again late, races the
+    /// report of the revision the incarnation prepared since, and a waiter that subscribes before it
+    /// reads who runs no graph. Whatever the order, the waiter learns that the incarnation runs
+    /// graphs, and the late report does not take that back.
+    fn a_late_refusal_racing_the_report_of_a_prepared_revision() {
+        const TERM: u64 = 3;
+        let local = identity("leader", 1);
+        let reporter = identity("follower-a", 2);
+        let state = ApplicationProgressState::new(local);
+        let live = BTreeSet::from([reporter.clone()]);
+        let mut refused = ApplicationProgress::new(reporter.clone());
+        assert!(refused.refuse_graphs(REVISION - 1));
+        state.accept_report(refused.clone(), TERM, &live);
+
+        let late_state = state.clone();
+        let late_live = live.clone();
+        let late = thread::spawn(move || late_state.accept_report(refused, TERM, &late_live));
+        let newer_state = state.clone();
+        let newer = thread::spawn(move || {
+            let mut prepared = ApplicationProgress::new(reporter);
+            prepared.advance(ApplicationProgressPhase::RuntimePrepared, REVISION);
+            newer_state.accept_report(prepared, TERM, &live);
+        });
+        let waiting = state.clone();
+        let waiter = thread::spawn(move || {
+            block_on(async move {
+                let mut changes = waiting.subscribe_incarnations_without_graphs();
+                loop {
+                    drop(changes.borrow_and_update());
+                    if waiting.incarnations_without_graphs(TERM).is_empty() {
+                        return;
+                    }
+                    changes
+                        .changed()
+                        .await
+                        .assured("the waiter keeps the state, which owns the sender");
+                }
+            });
+        });
+
+        late.join().assured(MODEL_THREAD_JOINS);
+        newer.join().assured(MODEL_THREAD_JOINS);
+        waiter.join().assured(MODEL_THREAD_JOINS);
+        assert_eq!(state.incarnations_without_graphs(TERM), BTreeSet::new());
+    }
+
     /// An asker holds the asked incarnation's current record while that incarnation advances. The
     /// held answer registers before it reads the record, so an advance between its read and its
     /// wait answers the asker; a lost wake would leave the answer waiting with no advance to come,
@@ -1622,6 +1862,19 @@ mod shuttle_tests {
     fn shuttle_a_barrier_that_observes_before_it_reads_sees_every_racing_report_and_advance() {
         check_random(reports_racing_a_waiting_barrier, RANDOM_ITERATIONS);
         check_pct(reports_racing_a_waiting_barrier, PCT_ITERATIONS, PCT_DEPTH);
+    }
+
+    #[test]
+    fn shuttle_a_late_refusal_never_hides_the_graphs_an_incarnation_prepared_since() {
+        check_random(
+            a_late_refusal_racing_the_report_of_a_prepared_revision,
+            RANDOM_ITERATIONS,
+        );
+        check_pct(
+            a_late_refusal_racing_the_report_of_a_prepared_revision,
+            PCT_ITERATIONS,
+            PCT_DEPTH,
+        );
     }
 
     #[test]
