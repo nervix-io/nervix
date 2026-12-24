@@ -53,6 +53,7 @@ tests = [
   "peer_resolution_uses_simulated_dns",
   "scenario::tests::a_divergence_names_both_runs_first_differing_events",
   "scenario::tests::a_replay_takes_only_its_recorded_inputs",
+  "scenario::tests::an_aborted_attempt_keeps_the_panic_that_came_first",
   "scenario::tests::an_attempt_process_reports_to_its_driver",
   "scenario::tests::an_attempt_process_that_never_reports_is_named_by_its_ending",
   "scenario::tests::exploring_runs_committed_seeds_or_one_sweep_range",
