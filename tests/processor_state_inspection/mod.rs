@@ -1106,19 +1106,39 @@ async fn save_page(world: &mut ScenarioWorld, client: String, kind: String, name
 
 #[when(expr = "client {string} resumes the saved {word} {string} state page")]
 async fn resume(world: &mut ScenarioWorld, client: String, kind: String, name: String) {
+    read_behind_saved_page(world, &client, &kind, &name, Some(1)).await;
+}
+
+#[when(expr = "client {string} reads everything behind the saved {word} {string} state page")]
+async fn read_the_rest(world: &mut ScenarioWorld, client: String, kind: String, name: String) {
+    read_behind_saved_page(world, &client, &kind, &name, None).await;
+}
+
+/// Reads `rows` rows behind the saved page, or as many as one reply takes by default.
+async fn read_behind_saved_page(
+    world: &mut ScenarioWorld,
+    client: &str,
+    kind: &str,
+    name: &str,
+    rows: Option<u64>,
+) {
     let token = world
         .processor_state_observations
         .continuation
         .clone()
         .assured("a page was saved before it is resumed");
+    let limit = match rows {
+        Some(rows) => format!("LIMIT {rows} "),
+        None => String::new(),
+    };
     let statement = format!(
-        "SHOW {} {} STATE {} LIMIT 1 AFTER '{}' FORMAT JSON;",
-        statement_kind(&kind),
-        expand_placeholders(world, &name),
-        primary_table(&kind),
+        "SHOW {} {} STATE {} {limit}AFTER '{}' FORMAT JSON;",
+        statement_kind(kind),
+        expand_placeholders(world, name),
+        primary_table(kind),
         token.replace('\'', "''")
     );
-    let outcome = execute(world, &client, statement).await;
+    let outcome = execute(world, client, statement).await;
     record(world, outcome);
 }
 

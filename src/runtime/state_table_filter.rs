@@ -15,21 +15,24 @@
 )]
 
 use arrow_array::{Array, ArrayRef, UInt32Array};
-use arrow_schema::{DataType as ArrowDataType, Field as ArrowField, Schema as ArrowSchema};
+use arrow_schema::{
+    DataType as ArrowDataType, Field as ArrowField, FieldRef, Schema as ArrowSchema,
+};
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Executor, Reservation};
+use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_models::{Expression, ORDERING_KEY_SCOPE, SchemaField, Timestamp};
 use nervix_primitives::sync::StdArc;
 use nervix_vm::{
     CompileBinding, CompileError, CompileErrorCode, CompiledPredicate, ExecutionContext,
-    PredicateCompileOptions, RowSelection, SchemaSensitivity, SemanticScopePolicy, TypedArray,
-    TypedBatch, UdfSignatures, Volatility, compile_predicate_with_options_for_bindings,
-    expr_semantics, lower_expression, program::Expr,
+    PredicateCompileOptions, PredicateExecutionResult, RowSelection, SchemaSensitivity,
+    SemanticScopePolicy, TypedArray, TypedBatch, UdfSignatures, Volatility,
+    compile_predicate_with_options_for_bindings, expr_semantics, lower_expression, program::Expr,
 };
 
 use super::{
-    BranchKey, RuntimeRow, UdfExecutor, execute_vm_predicate_in_context,
-    vm_input::runtime_values_input_column,
+    BranchKey, RuntimeRow, UdfExecutor, deduplicator::PublishedDeduplicatorKey,
+    execute_vm_predicate_in_context, processor_key_columns::named_key_column,
+    processor_state_inspection::timestamp_column, vm_input::runtime_values_input_column,
 };
 
 /// Maximum number of rows projected and evaluated in one owner-side filter chunk.
@@ -84,6 +87,8 @@ pub(crate) enum StateTableFilterError {
     Compile,
     #[error("failed to project state-table columns into a VM filter batch")]
     Projection,
+    #[error("state-table filter batch memory admission failed")]
+    Admission,
     #[error("state-table filter VM execution failed")]
     Execution,
 }
@@ -292,6 +297,56 @@ impl CompiledStateTableFilter {
         Ok(columns)
     }
 
+    /// Projects the `state.` columns this condition reads from rows of a deduplicator's `keys`
+    /// table, whose key has the declared `fields`.
+    pub(in crate::runtime) fn project_deduplicator_keys<'a>(
+        &self,
+        fields: &[FieldRef],
+        keys: impl Iterator<Item = &'a PublishedDeduplicatorKey> + Clone,
+        row_count: usize,
+    ) -> error_stack::Result<Vec<TypedArray>, StateTableFilterError> {
+        let mut columns = Vec::with_capacity(self.state_columns.len());
+        for &column in &self.state_columns {
+            let keys = keys.clone();
+            columns.push(deduplicator_key_column(fields, column, keys, row_count)?);
+        }
+        Ok(columns)
+    }
+
+    /// Projects the `state.` columns this condition reads from rows of a materialized relay's
+    /// `record` table, whose record has `payload_columns` fields.
+    pub(in crate::runtime) fn project_materialized_rows(
+        &self,
+        payload_columns: usize,
+        rows: &[&RuntimeRow],
+    ) -> error_stack::Result<Vec<TypedArray>, StateTableFilterError> {
+        let mut columns = Vec::with_capacity(self.state_columns.len());
+        for &column in &self.state_columns {
+            columns.push(materialized_record_column(payload_columns, column, rows)?);
+        }
+        Ok(columns)
+    }
+
+    /// Evaluates the condition over one projected chunk of `row_count` rows, waiting for the bulk
+    /// memory the chunk takes, and tells the rows it holds for from those it failed on.
+    pub(in crate::runtime) async fn judge_chunk(
+        &self,
+        executor: &Executor,
+        partition: u32,
+        columns: ChunkColumns,
+        row_count: usize,
+        now: Timestamp,
+    ) -> error_stack::Result<JudgedChunk, StateTableFilterError> {
+        let chunk = self.chunk(partition, columns, row_count)?;
+        let charge = executor
+            .reserve(MemoryClass::Bulk, chunk.bytes())
+            .await
+            .change_context(StateTableFilterError::Admission)?;
+        let judged = chunk.judge(executor, charge, now).await?;
+        nervix_execution::yield_unit().await;
+        Ok(judged)
+    }
+
     /// The projected columns of `row_count` rows of one unit, ready for the condition. Nothing is
     /// charged or evaluated yet.
     pub(in crate::runtime) fn chunk(
@@ -341,14 +396,13 @@ impl FilterChunk<'_> {
         self.batch.payload_bytes().unwrap_or(0).max(1)
     }
 
-    /// Evaluates the condition while `charge` holds the chunk's bytes, and tells the rows it holds
-    /// for by their index in the chunk. A row it is null for, or fails on, is none of them.
-    pub(in crate::runtime) async fn evaluate(
+    /// Evaluates the condition while `charge` holds the chunk's bytes.
+    pub(in crate::runtime) async fn judge(
         self,
         executor: &Executor,
         charge: Reservation,
         now: Timestamp,
-    ) -> error_stack::Result<RowSelection, StateTableFilterError> {
+    ) -> error_stack::Result<JudgedChunk, StateTableFilterError> {
         let context = ExecutionContext::new(now);
         let result =
             execute_vm_predicate_in_context(executor, self.predicate, &self.batch, &context)
@@ -356,18 +410,88 @@ impl FilterChunk<'_> {
                 .change_context(StateTableFilterError::Execution)?;
         drop(self);
         drop(charge);
-        if result.errors().is_error_free() {
-            return Ok(result.selected_rows().clone());
+        Ok(JudgedChunk { result })
+    }
+}
+
+/// What a condition said about the rows of one chunk.
+///
+/// The VM keeps a row its predicate failed on among the rows it selects, and numbers the failures
+/// by the order of that selection. A statement that took the selection for the matching rows would
+/// therefore show, or change, rows its condition never held for, so this type alone reads it.
+pub(in crate::runtime) struct JudgedChunk {
+    result: PredicateExecutionResult,
+}
+
+impl JudgedChunk {
+    /// The rows the condition holds for, by their index in the chunk. A row it is null for, or
+    /// fails on, is none of them.
+    pub(in crate::runtime) fn matched(&self) -> impl Iterator<Item = usize> + '_ {
+        self.kept(false)
+    }
+
+    /// The rows the condition could not be evaluated on, by their index in the chunk.
+    pub(in crate::runtime) fn failed(&self) -> impl Iterator<Item = usize> + '_ {
+        self.kept(true)
+    }
+
+    /// [`Self::matched`] as a selection. The VM's own serves when the condition failed on no row.
+    pub(in crate::runtime) fn into_matched(self) -> RowSelection {
+        if self.result.errors().is_error_free() {
+            return self.result.selected_rows().clone();
         }
-        // The VM keeps a row its predicate failed on among the rows it selects, and numbers the
-        // failures by the order of that selection.
-        let mut matched = Vec::with_capacity(result.selected_rows().len());
-        for (selected, row) in result.selected_rows().iter().enumerate() {
-            if result.errors().row(selected).is_empty() {
-                matched.push(row);
-            }
-        }
-        Ok(RowSelection::Selected(matched))
+        RowSelection::Selected(self.matched().collect())
+    }
+
+    fn kept(&self, failed: bool) -> impl Iterator<Item = usize> + '_ {
+        let errors = self.result.errors();
+        self.result
+            .selected_rows()
+            .iter()
+            .enumerate()
+            .filter(move |(position, _)| errors.row(*position).is_empty() != failed)
+            .map(|(_, row)| row)
+    }
+}
+
+/// Column `index` of a deduplicator's `keys` table over `row_count` `rows`: the key's declared
+/// `fields`, in key order, then `seen_at`.
+pub(in crate::runtime) fn deduplicator_key_column<'a>(
+    fields: &[FieldRef],
+    index: usize,
+    rows: impl Iterator<Item = &'a PublishedDeduplicatorKey> + Clone,
+    row_count: usize,
+) -> error_stack::Result<TypedArray, StateTableFilterError> {
+    let array = match fields.get(index) {
+        Some(field) => named_key_column(
+            field.data_type(),
+            rows.map(|row| &row.key.parts()[index]),
+            row_count,
+        )
+        .change_context(StateTableFilterError::Projection)?,
+        None if index == fields.len() => timestamp_column(rows.map(|row| row.seen_at)),
+        None => return Err(Report::new(StateTableFilterError::Projection)),
+    };
+    typed_array_from_arrow(array)
+}
+
+/// Column `index` of a materialized relay's `record` table over `rows`: the record's
+/// `payload_columns` fields, then the low and the high watermark of its ingestion.
+pub(in crate::runtime) fn materialized_record_column(
+    payload_columns: usize,
+    index: usize,
+    rows: &[&RuntimeRow],
+) -> error_stack::Result<TypedArray, StateTableFilterError> {
+    let watermarks = rows.iter().map(|row| row.metadata());
+    match index.checked_sub(payload_columns) {
+        None => project_runtime_rows_column(rows, index),
+        Some(0) => typed_array_from_arrow(timestamp_column(
+            watermarks.map(|metadata| metadata.ingested_at_low_watermark()),
+        )),
+        Some(1) => typed_array_from_arrow(timestamp_column(
+            watermarks.map(|metadata| metadata.ingested_at_high_watermark()),
+        )),
+        Some(_) => Err(Report::new(StateTableFilterError::Projection)),
     }
 }
 
@@ -722,7 +846,7 @@ fn map_compile_error(error: &CompileError) -> StateTableWhereError {
 mod tests {
     use arrow_array::{Int64Array, RecordBatch, StringArray};
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_execution::{Executor, MemoryClass};
+    use nervix_execution::Executor;
     use nervix_models::{
         BinaryOperator, FieldName, FieldReference, FieldScope, Literal, ParseAsType, SchemaField,
         Timestamp, UnaryOperator,
@@ -755,7 +879,7 @@ mod tests {
         }
     }
 
-    /// The rows of a chunk `filter` holds for, evaluated as a page evaluates them.
+    /// The rows of a chunk `filter` holds for.
     async fn matching_rows(
         filter: &CompiledStateTableFilter,
         partition: u32,
@@ -763,19 +887,12 @@ mod tests {
         rows: usize,
     ) -> Vec<usize> {
         let executor = Executor::default();
-        let chunk = filter
-            .chunk(partition, columns, rows)
-            .assured("the columns are those the condition reads");
-        let charge = executor
-            .reserve(MemoryClass::Bulk, chunk.bytes())
+        let now = Timestamp::from_unix_nanos(1);
+        let judged = filter
+            .judge_chunk(&executor, partition, columns, rows, now)
             .await
             .assured("the fixture's bulk class has room for a few rows");
-        chunk
-            .evaluate(&executor, charge, Timestamp::from_unix_nanos(1))
-            .await
-            .assured("the condition evaluates")
-            .iter()
-            .collect()
+        judged.matched().collect()
     }
 
     fn bare(name: &str) -> Expression {
@@ -1098,6 +1215,51 @@ mod tests {
             // r0: beta but value=10 (<20); r1: alpha; r2: beta & value=30; r3: beta & value=40.
             assert_eq!(matched, vec![2, 3]);
         });
+    }
+
+    /// The VM selects a row its predicate failed on, for a filter that hands the row to an error
+    /// arm. A state table has no such arm, so the row is told apart and never taken for a match.
+    #[nervix_primitives::test]
+    async fn a_row_the_condition_fails_on_or_is_null_for_is_no_match() {
+        let divisor = SchemaField {
+            optional: true,
+            ..field("divisor", ParseAsType::I64, false)
+        };
+        let filter = CompiledStateTableFilter::compile(
+            &bin(
+                BinaryOperator::GreaterThan,
+                bin(
+                    BinaryOperator::Divide,
+                    int(100),
+                    scoped(FieldScope::State, "divisor"),
+                ),
+                int(10),
+            ),
+            scopes(false, &[], &[divisor]),
+            None,
+        )
+        .assured("the condition compiles");
+        let executor = Executor::default();
+        let now = Timestamp::from_unix_nanos(100);
+        let chunk = ChunkColumns {
+            branch: Vec::new(),
+            state: vec![TypedArray::Int64(Int64Array::from(vec![
+                Some(5),
+                Some(0),
+                Some(50),
+                None,
+                Some(4),
+            ]))],
+            ordering_key: Vec::new(),
+        };
+
+        let judged = filter
+            .judge_chunk(&executor, 0, chunk, 5, now)
+            .await
+            .assured("the chunk is evaluated");
+        assert_eq!(judged.matched().collect::<Vec<_>>(), [0, 4]);
+        assert_eq!(judged.failed().collect::<Vec<_>>(), [1]);
+        assert_eq!(judged.into_matched(), RowSelection::Selected(vec![0, 4]));
     }
 
     /// A reorderer's `pending` table offers its rows' ordering key as a scope of its own: a

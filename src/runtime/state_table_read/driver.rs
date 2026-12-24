@@ -925,12 +925,15 @@ impl<S: StateTableSource> Examination<'_, S> {
             "Bounds the wait of a condition for the data path by the read's time limit",
             timeout_at(
                 self.waits_until(charging),
-                chunk.evaluate(self.executor, memory, condition.now)
+                chunk.judge(self.executor, memory, condition.now)
             ),
         )
         .await;
         match evaluated {
-            Ok(selection) => Ok(Some(selection.map_err(map_processor_filter_error)?)),
+            Ok(judged) => {
+                let judged = judged.map_err(map_processor_filter_error)?;
+                Ok(Some(judged.into_matched()))
+            }
             Err(_) => Ok(None),
         }
     }

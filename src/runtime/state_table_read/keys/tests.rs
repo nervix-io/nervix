@@ -31,6 +31,7 @@ use crate::runtime::{
     parametrizer_partition::{TestBranchPartition, tenant_order},
     partition_claims::KeyPartitionTarget,
     partition_holdings::{MisplacedKey, MisplacedKeys, UnitHoldingsPublication},
+    test_fixtures::holder_start,
 };
 
 /// What a page comes to, by the `tenant` of each branch.
@@ -519,6 +520,7 @@ async fn a_unit_tells_the_keys_it_claimed_from_those_it_held_before() {
         UnitHoldings {
             parametrizer: named("test_branch"),
             epoch: number,
+            start: holder_start(1),
             misplaced,
             claimed: 1,
             claiming: 0,

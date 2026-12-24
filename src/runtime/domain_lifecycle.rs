@@ -189,7 +189,55 @@ impl DomainClock {
     }
 }
 
+impl DomainClockLifecycle {
+    /// Whether the domain's work comes to rest on this node, so nothing new may begin that is not
+    /// part of that: the domain pauses, stops or is stopped, or its node saves what it holds to stop.
+    fn comes_to_rest(&self) -> bool {
+        let publication = self.inner.published.load();
+        if publication.node == NodeSave::Saving {
+            return true;
+        }
+        match publication.task_state.as_ref().map(|state| &state.status) {
+            Some(
+                nervix_models::DomainStatus::Paused
+                | nervix_models::DomainStatus::Stopping
+                | nervix_models::DomainStatus::Stopped,
+            ) => true,
+            Some(nervix_models::DomainStatus::Running) | None => false,
+        }
+    }
+}
+
 impl Runtime {
+    /// Whether the work of `domain` comes to rest on this node, as the newest revision it applied
+    /// and its own save say. A domain this node does not know has no work to bring to rest.
+    pub(in crate::runtime) fn domain_comes_to_rest(&self, domain: &DomainName) -> bool {
+        match self.domain_clock_lifecycle(domain) {
+            Ok(lifecycle) => lifecycle.comes_to_rest(),
+            Err(_) => false,
+        }
+    }
+
+    /// Resolves once `domain` takes new work on this node.
+    ///
+    /// The nodes hear of a pause or a stop, and of its end, through the revisions they apply. A node
+    /// that saves its state never leaves that, and ends its tasks instead.
+    pub(in crate::runtime) async fn until_domain_runs(&self, domain: &DomainName) {
+        let mut applied = self.inner.applied_runtime_revisions.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Marked seen before the read, so a revision applied after it wakes the wait.
+            applied.mark_unchanged();
+            if !self.domain_comes_to_rest(domain) {
+                return;
+            }
+            if applied.changed().await.is_err() {
+                // The runtime owns the sender for as long as it lives, and `self` keeps it alive.
+                return std::future::pending().await;
+            }
+        }
+    }
+
     pub(crate) fn domain_clock_lifecycle(
         &self,
         domain: &DomainName,
@@ -234,6 +282,7 @@ mod tests {
     use super::*;
     use crate::runtime::{
         domain, install_test_domain_status, named, paced_domain_state, test_domain_clock_authority,
+        unpaced_domain_state,
     };
 
     /// How a pause can end on a node: with the domain in another status, or without the domain.
@@ -241,6 +290,44 @@ mod tests {
     enum PauseEnd {
         Status(DomainStatus),
         DomainRemoved,
+    }
+
+    #[test]
+    fn a_domain_comes_to_rest_until_it_runs_and_on_a_node_that_saves_for_good() {
+        let runtime = Runtime::new();
+        let domain = domain("orders");
+        assert!(
+            !runtime.domain_comes_to_rest(&domain),
+            "a node has nothing to bring to rest in a domain it does not know"
+        );
+
+        for (status, comes_to_rest) in [
+            (DomainStatus::Running, false),
+            (DomainStatus::Paused, true),
+            (DomainStatus::Stopping, true),
+            (DomainStatus::Stopped, true),
+            (DomainStatus::Running, false),
+        ] {
+            let state = nervix_models::DomainState {
+                status: status.clone(),
+                ..unpaced_domain_state(domain.as_str())
+            };
+            runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
+            assert_eq!(
+                runtime.domain_comes_to_rest(&domain),
+                comes_to_rest,
+                "{status:?}"
+            );
+        }
+
+        runtime
+            .domain_clock_lifecycle(&domain)
+            .assured("the node runs the domain")
+            .mark_node_saving();
+        assert!(
+            runtime.domain_comes_to_rest(&domain),
+            "a node that saves its state to stop begins nothing more"
+        );
     }
 
     #[test]

@@ -354,6 +354,7 @@ impl TableNode {
             commands,
             reads: unit_reads,
             restore: restored,
+            change_turn: crate::runtime::state_change::ChangeTurn::default(),
             held_rows,
             task: nervix_primitives::task::spawn(std::future::pending()),
         };

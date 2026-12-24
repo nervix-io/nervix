@@ -201,6 +201,18 @@ impl BranchTableView {
         Some(branch.entry)
     }
 
+    /// `key` as the table lists it, which also knows what external partition an inherited key came
+    /// from.
+    pub(in crate::runtime) fn listed_key(&self, key: &BranchKey) -> Option<&BranchKey> {
+        let branch = self.branches.get(&self.order.sort_bytes(key)?)?;
+        Some(&branch.key)
+    }
+
+    /// The keys of the table's branches, in the order of the table.
+    pub(in crate::runtime) fn keys(&self) -> impl Iterator<Item = &BranchKey> {
+        self.branches.values().map(|branch| &branch.key)
+    }
+
     /// A change's key in this view's order, or nothing when it is no key of the parametrizer.
     fn decoded(&self, key: RemoteBranchKey) -> Option<OrderedBranchKey> {
         self.order

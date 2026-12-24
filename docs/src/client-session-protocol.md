@@ -710,7 +710,8 @@ timeout; such a session ends only with its transport.
 `CancelRequest` names the request identity it targets. The server answers with `CancelOutcome`:
 `Requested` when the target is in flight, or `NotInFlight` when it is not. The target still receives
 its own terminal reply: `RequestCancelled`, or its ordinary reply if it finished before the
-cancellation took hold. The two replies can arrive in either order.
+cancellation took hold or answers its cancellation itself, as a statement that changes state rows
+does. The two replies can arrive in either order.
 
 Whether a cancellation stops an effect depends on one atomic decision per request. A request admits
 itself immediately before its first effect, and a cancellation that arrives first decides the
@@ -720,6 +721,13 @@ request cancelled for good. `RequestCancelled` reports which came first:
 - **`AfterAdmission`.** The request was admitted. Cancelling ends only the wait for it. A command's
   effect continues and is recovered by its execution reference, exactly as after a lost reply; what
   an admitted cancellation leaves of the other ordered requests is described below.
+
+A `DELETE ... STATE` that began is never answered by `RequestCancelled`. Its cancellation calls the
+statement itself off: no further branch starts, a branch being changed finishes, and the reply is the
+statement's ordinary `CommandOutcome`, whose [report](#state-change-report) says what every partition
+had changed by then. One called off while its node still catches up with the cluster fails without a
+report, because it has changed nothing. A session that ends calls the statements it was still serving
+off in the same way, with nobody left to read their reply.
 
 A submitted batch cannot be cancelled: a `CancelRequest` naming it is refused with
 `InvalidRequest`, and the batch still receives its outcome, because a batch the ingestor may already
@@ -787,9 +795,9 @@ message for display, diagnostics with optional source spans, and, for a request 
 statements, the outcome of each statement in written order. It also carries the transaction this
 session is bound to while the command was served, the operation admission when the command accepted
 one operation into the transaction, the typed inspection, WASM state, or resource description a
-describing statement produced, the summary of a backup's archive or the report of a restore, and the
+describing statement produced, the summary of a backup's archive or the report of a restore, the
 [drop report or stop report](#drop-and-stop-reports) of a command that dropped entities or stopped a
-domain.
+domain, and the [state change report](#state-change-report) of a statement that changed state rows.
 
 Before interpreting any outcome, the client checks that its execution reference equals the
 request's. A matching transport request identity alone does not establish that the outcome belongs
@@ -944,8 +952,11 @@ ordinary request carries at most one persistent statement; several statements in
 form a transaction request.
 
 Reads record nothing. `SHOW`, `DESCRIBE`, `LOOKUP`, `DESCRIBE TRANSACTION`, and `SHOW TRANSACTIONS`
-accept any well-formed reference, and repeating one reads again. Uploads have an identity of their
-own and are covered in [Resource Uploads](#resource-uploads).
+accept any well-formed reference, and repeating one reads again. A `DELETE ... STATE` records nothing
+either: it is no part of any transaction, and nothing of it is kept once it is answered ([Changing
+State](./state-inspection.md#changing-state)). Repeating one runs it again, on the rows that match
+then, and the reply reports that run alone. Uploads have an identity of their own and are covered in
+[Resource Uploads](#resource-uploads).
 
 The record binds the reference to one semantic request: the authenticated owner, the request's
 domain, the expected transaction position, and a digest of what the request asks for. For an
@@ -976,7 +987,8 @@ the reply to a repetition are identical except for their origin. The record keep
 message, diagnostics, per-statement outcomes, transaction status, operation admission, the
 archive summary of a completed backup, the report of a restore, and the drop and stop reports. It
 does not keep the typed inspection, WASM state, or resource description that a describing statement
-returns, because those statements are reads and record nothing.
+returns, because those statements are reads and record nothing, nor the report of a
+`DELETE ... STATE`, which records nothing either.
 
 An execution whose attempt returns `OutcomeUnknown`, a leader redirect, or `TransactionDetached`
 stays applying. The finalization boundary returns that disposition unchanged and leaves recovery
@@ -1340,7 +1352,8 @@ answer: `SHOW CLUSTER STATUS`, `DESCRIBE CLUSTER`, `SHOW TRANSACTIONS`, `SHOW CR
 `LOOKUP`, and
 the `DESCRIBE` statements of domains, resources, endpoints, lookups, placements, UDFs, relocations,
 relays, ingestors, junctions, deduplicators, reingestors, correlators, reorderers, window
-processors, WASM processors, and emitters. Every other
+processors, WASM processors, and emitters. It also runs a `DELETE ... STATE`, which it plans against
+its own newest committed state and sends to the nodes that hold the rows. Every other
 statement needs the leader, and so do every transaction request, transaction attach and inspection,
 and uploads. A follower answers them with `LeaderRedirect` before anything is admitted, and the
 client reconnects to the leader and repeats the request. Because persistent commands and
@@ -3160,6 +3173,42 @@ union value, a cut of nothing, and a list that repeats an entry or leaves its de
 discards, and [Stopping A Domain](domains-and-time.md#stopping-a-domain) what a stop cuts. Counts use
 unsigned 64-bit integers, and large reports use the ordinary reply-transfer and `ReplyTooLarge`
 contracts.
+
+## State Change Report
+
+`CommandOutcome.state_change` carries a `StateChangeReport` when the command was a `DELETE ... STATE`
+that began, whatever its disposition: `CommandCompleted` when every partition was changed as the
+statement asks, and `RequestFailed` when the statement was cancelled or a branch could not be changed.
+What the report counts as changed stays changed in both cases. A statement refused before it changed
+anything carries none. Nor does one called off while its node still catches up with the cluster, which
+has changed nothing either, or any other command. [Changing
+State](./state-inspection.md#changing-state) owns what the statement does and what its counts mean.
+
+The report names the changed graph node in `entity`, the state table by the name its statements use in
+`state_table`, and the `operation`. `partitions` lists every unit of the graph node once, in ascending
+unit order: a `PlacementUnit`, which is unnumbered for a graph node that runs as one unit, the counts
+`branches_examined`, `branches_changed`, `rows_changed` and `rows_in_flight`, and exactly one
+`outcome`:
+
+| Outcome | Meaning |
+| --- | --- |
+| `PartitionChangeApplied` | Every branch of the partition was changed as the statement asks. |
+| `PartitionChangeCancelled` | The statement ended before it reached every branch. `cause` is `Requested` for a cancelled request or an ended session, `LimitPassed` for the statement's `CANCEL AFTER`, or `TargetChanged` for a committed change that redefined or removed the graph node or its partitions. |
+| `PartitionChangeFailed` | At least one branch could not be changed, and `failure` is the reason of the first such branch. The other branches were changed. With the reason `Refused` the partition's node refused the change, so the counts say how far it came and no branch is named for it. |
+
+`failed_branches` names the first hundred branches on which the change went wrong, in ascending order
+of their unit and then of their fingerprint, and `failed_branches_not_shown` counts the others. A
+branch key can be sensitive, so a branch is named by its 32-byte fingerprint only, which is absent on a
+graph node without branches. Its `failure` is `ConditionFailed` when the condition could not be
+evaluated on one of its rows, `RowsTooLarge` when a row needs more memory for the condition than the
+node can ever give one evaluation, or `Interrupted` when the branch's task ended before the change was
+done. A branch with either of the first two reasons kept all of its rows.
+
+The message is rendered from the same value, so a client reads the tables and shows the message. The
+receiver refuses a table the entity's kind does not have, a unit or a failed branch out of order or
+listed twice, a partition without its outcome, an undeclared value, more than a hundred named
+branches, and a count of branches not shown beside fewer than a hundred named ones. Counts use
+unsigned 64-bit integers.
 
 ## State Inspection Envelope
 

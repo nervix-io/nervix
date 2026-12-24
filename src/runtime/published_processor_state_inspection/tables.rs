@@ -219,23 +219,11 @@ impl KeyTable {
         self.walk_bytes = walk_bytes;
         Ok(true)
     }
-
-    /// The column of the key's field at `index`.
-    fn key_column<'a>(
-        field: &FieldRef,
-        index: usize,
-        rows: impl ExactSizeIterator<Item = &'a KeyRow> + Clone,
-    ) -> ReadResult<ArrayRef> {
-        let count = rows.len();
-        let parts = rows.map(move |row| &row.key.parts()[index]);
-        named_key_column(field.data_type(), parts, count)
-            .change_context(ProcessorStatePageError::Columns)
-    }
 }
 
 impl StateTableSource for KeyTable {
     type Branch = OpenKeys;
-    type Row = KeyRow;
+    type Row = PublishedDeduplicatorKey;
     type Position = SeenKeyPosition;
 
     async fn open(
@@ -262,7 +250,8 @@ impl StateTableSource for KeyTable {
         &'a self,
         branch: &'a Self::Branch,
         after: Option<SeenKeyPosition>,
-    ) -> impl Iterator<Item = ReadResult<RowStep<SeenKeyPosition, KeyRow>>> + Send + 'a {
+    ) -> impl Iterator<Item = ReadResult<RowStep<SeenKeyPosition, PublishedDeduplicatorKey>>> + Send + 'a
+    {
         branch.behind(after, self.expiry).map(|step| {
             let (position, published) = match step {
                 RowStep::Row { position, row } => (position, row),
@@ -271,7 +260,7 @@ impl StateTableSource for KeyTable {
             if published.key.parts().len() != self.fields.len() {
                 return Err(Report::new(ProcessorStatePageError::Columns));
             }
-            let row = KeyRow {
+            let row = PublishedDeduplicatorKey {
                 key: published.key.clone(),
                 seen_at: published.seen_at,
             };
@@ -279,13 +268,18 @@ impl StateTableSource for KeyTable {
         })
     }
 
-    fn bytes(&self, row: &KeyRow) -> ReadResult<u64> {
+    fn bytes(&self, row: &PublishedDeduplicatorKey) -> ReadResult<u64> {
         row.key
             .estimated_bytes(&self.masked_widths)
             .ok_or_else(|| Report::new(ProcessorStatePageError::Columns))
     }
 
-    fn charge(&self, row: &KeyRow, _bytes: u64, first: bool) -> ReadResult<RowCharge> {
+    fn charge(
+        &self,
+        row: &PublishedDeduplicatorKey,
+        _bytes: u64,
+        first: bool,
+    ) -> ReadResult<RowCharge> {
         let mut columns = page_memory::fixed_columns(page_memory::slots::<i64>(1)?, 1, first)?;
         for (field, part) in self.fields.iter().zip(row.key.parts()) {
             let part = page_memory::key_part(part, field.data_type(), first)?;
@@ -300,23 +294,27 @@ impl StateTableSource for KeyTable {
     fn state_column<'a>(
         &'a self,
         index: usize,
-        rows: impl ExactSizeIterator<Item = &'a KeyRow> + Clone,
+        rows: impl ExactSizeIterator<Item = &'a PublishedDeduplicatorKey> + Clone,
     ) -> ReadResult<TypedArray> {
-        let column = match self.fields.get(index) {
-            Some(field) => Self::key_column(field, index, rows)?,
-            None if index == self.fields.len() => timestamp_column(rows.map(|row| row.seen_at)),
-            None => return Err(Report::new(ProcessorStatePageError::Filter)),
-        };
-        typed_array_from_arrow(column).map_err(map_processor_filter_error)
+        let count = rows.len();
+        deduplicator_key_column(&self.fields, index, rows, count)
+            .map_err(map_processor_filter_error)
     }
 
-    fn columns(self, rows: Vec<KeyRow>, cancellation: &Cancellation) -> ReadResult<PageColumns> {
+    fn columns(
+        self,
+        rows: Vec<PublishedDeduplicatorKey>,
+        cancellation: &Cancellation,
+    ) -> ReadResult<PageColumns> {
         let mut columns = Vec::new();
         for (index, field) in self.fields.iter().enumerate() {
             cancellation
                 .check()
                 .change_context(ProcessorStatePageError::Admission)?;
-            columns.push(Self::key_column(field, index, rows.iter())?);
+            let parts = rows.iter().map(|row| &row.key.parts()[index]);
+            let column = named_key_column(field.data_type(), parts, rows.len())
+                .change_context(ProcessorStatePageError::Columns)?;
+            columns.push(column);
         }
         columns.push(timestamp_column(rows.iter().map(|row| row.seen_at)));
         Ok(columns.into())

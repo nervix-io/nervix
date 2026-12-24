@@ -36,7 +36,7 @@ use crate::{
             memory as page_memory, payload_columns, timestamp_column,
         },
         state_replication::routing::MaterializedRelayPublication,
-        state_table_filter::{project_runtime_rows_column, typed_array_from_arrow},
+        state_table_filter::materialized_record_column,
     },
     runtime_schema::RuntimeRow,
 };
@@ -231,13 +231,9 @@ impl StateTableSource for RelayRecords {
         index: usize,
         rows: impl ExactSizeIterator<Item = &'a RuntimeRow> + Clone,
     ) -> ReadResult<TypedArray> {
-        let column = match index.checked_sub(self.payload_columns) {
-            None => project_runtime_rows_column(&rows.collect::<Vec<_>>(), index),
-            Some(0) => typed_array_from_arrow(timestamp_column(rows.map(low_watermark))),
-            Some(1) => typed_array_from_arrow(timestamp_column(rows.map(high_watermark))),
-            Some(_) => return Err(Report::new(ProcessorStatePageError::Filter)),
-        };
-        column.map_err(map_processor_filter_error)
+        let rows = rows.collect::<Vec<_>>();
+        materialized_record_column(self.payload_columns, index, &rows)
+            .map_err(map_processor_filter_error)
     }
 
     fn columns(

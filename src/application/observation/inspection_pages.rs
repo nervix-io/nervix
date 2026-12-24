@@ -27,7 +27,7 @@ use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, DomainSchedule, Expression,
     FieldName, InspectionFormat, NodeSchedule, ParseAsType, SchemaField, StateInspectionCounts,
-    StateInspectionRejection, Unit,
+    StateInspectionRejection, Unit, processor_key_metadata_field,
 };
 
 use super::state_table_plan::{state_table_columns, unknown_column_detail};
@@ -458,7 +458,9 @@ pub(super) fn distinct_field(
 }
 
 /// Collects every UDF signature declared in `schedule` for compile-once `WHERE` validation.
-pub(super) fn domain_udf_signatures(schedule: &DomainSchedule) -> nervix_vm::UdfSignatures {
+pub(in crate::application) fn domain_udf_signatures(
+    schedule: &DomainSchedule,
+) -> nervix_vm::UdfSignatures {
     let mut programs = Vec::new();
     for (_, node) in schedule.nodes.iter() {
         if let nervix_models::Model::Udf(udf) = node.config.as_ref() {
@@ -470,7 +472,7 @@ pub(super) fn domain_udf_signatures(schedule: &DomainSchedule) -> nervix_vm::Udf
 
 /// Builds the exact column schema of a materialized relay's `record` table: payload fields
 /// followed by the disambiguated low and high ingestion watermarks.
-pub(super) fn materialized_record_fields(
+pub(in crate::application) fn materialized_record_fields(
     payload: &[SchemaField],
     cancellation: &nervix_execution::Cancellation,
 ) -> Result<Vec<SchemaField>, StateInspectionRejection> {
@@ -496,8 +498,20 @@ pub(super) fn materialized_record_fields(
     Ok(fields)
 }
 
+/// The columns of a deduplicator's `keys` table: the fields of its key followed by when the key was
+/// last seen, under a name no field of the key has.
+pub(in crate::application) fn deduplicator_key_columns(key: &[SchemaField]) -> Vec<SchemaField> {
+    let mut fields = key.to_vec();
+    fields.push(processor_key_metadata_field(
+        key,
+        nervix_backup::DEDUPLICATOR_SEEN_AT_COLUMN,
+        ParseAsType::Datetime,
+    ));
+    fields
+}
+
 /// Validates a state-table `WHERE` expression once before planning or contacting any owner.
-pub(super) fn validate_state_table_where(
+pub(in crate::application) fn validate_state_table_where(
     where_clause: &Expression,
     scopes: StateTableScopes<'_>,
     udf_signatures: nervix_vm::UdfSignatures,

@@ -1,4 +1,4 @@
-use super::*;
+use super::{state_change::ChangeTurn, *};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(super) enum ScheduledNodeHandoffError {
@@ -131,6 +131,8 @@ pub(super) struct ScheduledNodeTask {
     pub(super) reads: mpsc::Sender<ProcessorUnitRead>,
     /// Whether the unit runs every branch it restores. The channel closes as the task ends.
     pub(super) restore: watch::Receiver<UnitRestore>,
+    /// Where the statements that change the unit's state take turns.
+    pub(super) change_turn: ChangeTurn,
     /// Whether the key the unit's held rows were admitted under ends with the unit, which its
     /// branches read as they stop.
     pub(super) held_rows: watch::Sender<HeldRowOrdering>,

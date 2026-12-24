@@ -4381,6 +4381,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench state_replication --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench processor_branches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench branch_table --features benchmarks -- target/branch-table-smoke.json --smoke
+    cargo bench --profile dev --package nervix-server --bench state_units --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_sketches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_collection --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_row_admission --features benchmarks -- --test
@@ -4488,6 +4489,12 @@ bench-branch-table output="target/branch-table.json": build-web-console
 # Measure an exact preserved build when comparing the branch table before and after a source change.
 bench-branch-table-executable executable output:
     {{ quote(executable) }} {{ quote(output) }}
+
+# Measure what a whole unit whose state a statement can change spends on each batch while no
+# statement runs on it: a deduplicator and a materialized relay, at 1, 16 and 256 rows. Extra
+# arguments are forwarded to Criterion.
+bench-state-units *args: build-web-console
+    cargo bench --package nervix-server --bench state_units --features benchmarks -- {{ args }}
 
 # Build the SIMD kernel crate's optimized unit-test binary for the x86-64-v3 payload the Docker
 # image ships, in its own target directory, so the generated instructions of each dispatch level can

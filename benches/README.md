@@ -373,6 +373,17 @@ To compare two revisions, build both before timing, alternate their executables 
 processor with fast and slow cores otherwise measures the scheduler. Compare the fastest rounds,
 which other work on the host disturbs least. `bench-smoke` runs every operation once.
 
+### Units with state per batch
+
+`just bench-state-units` measures what a whole unit whose rows a `DELETE ... STATE` can remove
+spends on each batch while no statement runs on it, through its production tasks. A deduplicator
+runs with its supervisor and its branch task: every row brings a key it has not seen, which it
+remembers for ten milliseconds, and passes on. A materialized relay runs with its state task: every
+row replaces the one record it keeps. Both take 1, 16 and 256 rows per batch from the relay that
+feeds them, and a sample ends once the unit has finished its last batch. Compare two revisions as
+for the branch tasks above. `bench-smoke` runs each body once, and the benchmark checks after each
+case that the deduplicator passed every row on and that the relay keeps the newest one.
+
 ### Binding a branch to its model's session
 
 `just bench-inferencer inferencer_session_load` measures what a branch's first batch waits for

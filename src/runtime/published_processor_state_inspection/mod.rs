@@ -32,14 +32,16 @@ use super::{
     BranchKey, DomainName, NodeUnitRef, RelayProcessorOperationTemplate, Runtime, RuntimeStateKind,
     RuntimeStatePlacement, Timestamp, WindowAccumulatorPlan, WindowAggregateStorageKind,
     WindowArgumentColumns, checked_add_duration_to_timestamp,
-    deduplicator::PublishedKeys,
+    deduplicator::{PublishedDeduplicatorKey, PublishedKeys},
     processor_key_columns::{masked_key_bytes, named_key_column},
     processor_state_inspection::{
         ProcessorStatePageError, held_row_bytes, map_processor_filter_error, memory as page_memory,
         payload_columns, timestamp_column,
     },
     published_generation::Generation,
-    state_table_filter::{project_runtime_rows_column, typed_array_from_arrow},
+    state_table_filter::{
+        deduplicator_key_column, project_runtime_rows_column, typed_array_from_arrow,
+    },
     state_table_read::Charging,
     window_state::{
         AdmittedWindowSnapshot, WindowAccumulatorSnapshot, WindowOpeningNeed,
@@ -103,11 +105,6 @@ struct WindowBranch<'a> {
     snapshot: &'a WindowProcessorStateSnapshot,
     plan: &'a WindowAccumulatorPlan,
     width: Option<std::time::Duration>,
-}
-
-struct KeyRow {
-    key: Arc<super::DeduplicatorKey>,
-    seen_at: Timestamp,
 }
 
 #[derive(Clone, Copy)]

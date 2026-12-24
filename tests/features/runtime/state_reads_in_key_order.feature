@@ -589,6 +589,79 @@ Feature: State reads in key order
       | 1            |
       | 3            |
 
+  # A delete takes keys out of the middle of what a branch remembers. One of them is the key the
+  # token names, another one no reply has shown yet. The keys around them keep their places, so the
+  # next reply starts with the first key that was not shown. A forgotten key that comes again is a new
+  # key and stands behind all others.
+  Scenario Outline: A reply goes on behind a key that a DELETE took away in between on <cluster_size> nodes
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA event ( tenant STRING, txn_id I64 );
+      CREATE SCHEMA dedup_key ( txn_id I64 );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT ( tenant string, txn_id integer );
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 5m PARTITIONS 2 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY incoming SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE RELAY unique_events SCHEMA event PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge deleted-between-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT event_ingress ON edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR event_ingestor FROM event_ingress MODE ACK MAX 64 ACK TIMEOUT 60s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING event_codec
+        TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR seen_txns FROM incoming
+        DEDUPLICATE ON SCHEMA dedup_key INHERIT txn_id
+        MAX TIME 1h PARAMETRIZED BY by_tenant
+        TO unique_events INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    # Eta lies in partition 0 and gamma in 1. Each event waits for the one before it, so the keys of
+    # a branch are first seen one after another.
+    When these events are acknowledged within "60s" by node "node-1" host "deleted-between-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"eta","txn_id":1}
+      {"tenant":"gamma","txn_id":1}
+      {"tenant":"eta","txn_id":2}
+      {"tenant":"gamma","txn_id":2}
+      {"tenant":"eta","txn_id":3}
+      {"tenant":"gamma","txn_id":3}
+      {"tenant":"eta","txn_id":4}
+      """
+    Given client "reader" is connected to node "node-1"
+    Then within "30s" client "reader" sees deduplicator "seen_txns" hold 7 rows
+    When client "reader" saves a one row page of deduplicator "seen_txns" state
+    And client "reader" executes these Plexus commands
+      """
+      DELETE DEDUPLICATOR seen_txns STATE keys WHERE state.txn_id = 1 OR state.txn_id = 3;
+      """
+    Then the typed state change report is
+      """
+      delete keys of deduplicator seen_txns
+      partition 0: applied, examined 1, changed 1, rows 2, in flight 0
+      partition 1: applied, examined 1, changed 1, rows 2, in flight 0
+      """
+    When these events are acknowledged within "60s" by node "node-1" host "deleted-between-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"eta","txn_id":1}
+      """
+    Then within "30s" client "reader" sees deduplicator "seen_txns" hold 4 rows
+    When client "reader" reads everything behind the saved deduplicator "seen_txns" state page
+    Then the last command output is a state table with exactly these rows in this order
+      | partition | branch.tenant | state.txn_id |
+      | 0         | eta           | 2            |
+      | 0         | eta           | 4            |
+      | 0         | eta           | 1            |
+      | 1         | gamma         | 2            |
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
   @client_ingestor
   Scenario Outline: Branches stand in the order of their numbers and texts, a DECIMAL by its number, on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"

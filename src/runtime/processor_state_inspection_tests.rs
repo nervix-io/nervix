@@ -329,6 +329,7 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
         delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
         task: Mutex::new(None),
         continued_copy: None,
+        claimed: None,
     };
     (branch, received)
 }
@@ -384,6 +385,9 @@ impl HoldingUnit {
                     }
                     ProcessorUnitRead::FindStateBranch { key, response } => {
                         SelectedStateBranch::answer(response, &instances, key, pending);
+                    }
+                    ProcessorUnitRead::LocateBranches(_) => {
+                        panic!("no statement changes the state of this unit")
                     }
                 }
             }

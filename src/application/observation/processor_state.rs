@@ -23,14 +23,15 @@ use nervix_models::{
     CreateReorderer, CreateSchema, CreateWindowProcessor, DomainName, DomainSchedule, ModelKind,
     NodeRef, NodeSchedule, NodeUnitRef, ParseAsType, ProcessorStateSection,
     ResolvedParametrization, ScheduledDomain, SchemaField, StateInspectionCounts,
-    StateInspectionRejection, processor_key_metadata_field,
+    StateInspectionRejection,
 };
 
 use super::{
     describe_stream::{PendingPart, SummaryPart, UnitSummary},
     inspection_pages::{
-        InspectionGrowth, distinct_field, domain_udf_signatures, grow_inspection, inspection_owner,
-        inspection_refusal, owner_page_refusal, within_owner_page_shares,
+        InspectionGrowth, deduplicator_key_columns, distinct_field, domain_udf_signatures,
+        grow_inspection, inspection_owner, inspection_refusal, owner_page_refusal,
+        within_owner_page_shares,
     },
     state_counts::{CountLabels, CountedUnit},
 };
@@ -103,11 +104,7 @@ fn section_fields(
             cancellation
                 .check()
                 .map_err(|error| inspection_refusal(error, StateInspectionRejection::Deadline))?;
-            fields.push(processor_key_metadata_field(
-                &fields,
-                nervix_backup::DEDUPLICATOR_SEEN_AT_COLUMN,
-                ParseAsType::Datetime,
-            ));
+            fields = deduplicator_key_columns(&fields);
         }
         ProcessorStateSection::Rows => {
             if key_types.len() != layout.sensitive_keys.len() {
