@@ -573,6 +573,12 @@ source lifetime, committed control revision or captured row set refuses a resume
 bounds. A WASM processor state read returns the same envelope with typed guest-state facts per
 unit; see [WASM State And Recovery](./wasm-state.md#observability).
 
+`DELETE ... STATE` returns the typed `CommandOutcome.state_change` report: what the statement changed
+in each partition and the branches it could not change. A session that ends while the statement runs
+cancels it, as `CANCEL AFTER` and Ctrl-C do, and what it changed by then stays changed. See
+[Changing State](./state-inspection.md#changing-state) and [State Change
+Report](./client-session-protocol.md#state-change-report).
+
 ## Listener Lifetimes
 
 Sessions are carried by connections subject to the serving node's

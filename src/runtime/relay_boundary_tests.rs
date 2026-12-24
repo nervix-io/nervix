@@ -108,6 +108,7 @@ async fn relay_task_stops_classify_cancelled_joins_by_task_kind() {
         unit: Unit::SINGLE,
         task: aborted_task(),
         commands,
+        change_turn: crate::runtime::state_change::ChangeTurn::default(),
     };
     let state_error = state
         .stop(crate::runtime::TaskStopWait::Finish {
