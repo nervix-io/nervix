@@ -5690,7 +5690,7 @@ A family of names means each member runs independently through the recipe.
 | Commands that wait for other commands (`crates/interconnect/src/connection/stream_slots/branch_ownership_shuttle_checks.rs`) | Each check lets two nodes ask each other over the production stream slots until every slot they ask on is taken, while whoever has to answer needs a command of its own first. `shuttle_two_owners_publish_to_each_other_while_placements_hold_every_shared_stream` sends the owners' news to their followers, `shuttle_two_owners_claim_keys_from_each_other_while_placements_hold_every_shared_stream` has the two partitions take keys over from each other, each step of which is answered only after such news, and `shuttle_two_processors_claim_keys_from_each_other_while_they_report_activity` sends claims on processor state whose holders report activity first. Every request is answered in every schedule. With one group of slots for all of them, each check ends with every task waiting, which Shuttle reports as a deadlock. |
 | Followers of a parametrizer partition (`src/runtime/parametrizer_partition/followers.rs`, `follower_round_shuttle_tests.rs`) | `shuttle_late_news_of_rounds_cut_short_never_takes_back_later_news` cuts two rounds of a partition owner's news short once a change has left the owner's node or the pages of a complete table are on their way, and completes two more rounds while what is left of the first two arrives at any point. After each complete round the follower's view equals the owner's table, and nothing that arrives later changes it. |
 | Reads of a partition's published table (`src/runtime/parametrizer_partition/published_table_shuttle_tests.rs`) | `shuttle_a_read_in_pages_passes_a_lasting_branch_once_while_others_come_and_go` reads the table one branch per page, each page going on after the key where the one before it ended. One reader runs on the owner's node, which shows the owner's own table, and one on a follower. Meanwhile branches on both sides of a lasting one begin, are evicted and expire, and the follower misses one of these decisions and takes the complete table with the next. Every table a node shows is one the owner decided, a walk lists exactly the branches a lookup finds and in the order of their keys, no node goes back to an earlier table, and each reader passes the lasting branch exactly once. |
-| A page waiting for the branch tables it walks (`src/runtime/state_table_read/keys/shuttle_tests.rs`) | `shuttle_a_page_goes_on_once_its_node_shows_the_tables_it_walks` lets a page wait for the tables of two partitions its node has just installed. One of them gets its table. The other never does: the domain's next revision puts another partition in its place, which then gets one. In whatever order these arrive, the page goes on once its node shows both tables, and comes to the branches of both. |
+| A page waiting until its node runs the unit it reads and shows the branch tables it walks (`src/runtime/state_table_read/keys/shuttle_tests.rs`) | `shuttle_a_page_goes_on_once_its_node_shows_the_tables_it_walks` lets a page wait on a node that has its unit from before a move, and shows neither table of the two partitions the page walks. One partition gets its table. The other never does: the domain's next revision, which brings the unit as the move placed it, puts another partition in its place, which then gets one. In whatever order these arrive, the page goes on once its node runs the unit and shows both tables, and comes to the branches of both. |
 | Entry point branch retirement (`src/runtime/branch_runtime/retirement_shuttle_tests.rs`) | `shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no_batch` races a parametrizer partition's publication, which ends a key's branch lifetime and creates the key anew, against the production entry point supervisor, the dispatches it starts for the key's rows and the relay's reader. Whichever comes first, no row's acknowledgement fails, and every row reaches the relay once, in order: a dispatch that still delivers the old branch keeps its row and the rows queued behind it, and the supervisor ends the branch only once no dispatch holds it. |
 | Entity gate drain (`src/runtime/entity_gate/drain/shuttle_tests.rs`) | `shuttle_an_alteration_drains_a_row_its_branch_takes_in_after_a_flush` and `shuttle_a_planned_move_drains_a_row_its_branch_takes_in_after_a_flush` race the production drain with a supervisor that hands a counted row to its branch task, and with that task's registration for force flushes. Whatever flush the branch answers before it holds the row, another one follows and the drain ends. |
 | Interconnect slots and membership (`crates/interconnect/src/connection/stream_slots/shuttle_checks.rs`, `request/shuttle_checks.rs`) | `management_drain_stops_leasing_and_waits_for_every_leased_slot`, `commands_drain_stops_leasing_and_waits_for_every_leased_slot`, `replication_drain_stops_leasing_and_waits_for_every_leased_slot`, `bulk_drain_stops_leasing_and_waits_for_every_leased_slot`, and `relay_drain_stops_leasing_and_waits_for_every_leased_slot` keep partition and subquota reservations isolated, forbid leases after drain starts, and wait for every lease to return. `racing_registrations_lose_no_handler_and_publish_each_name_once` prevents a lost handler registration and duplicate name. `a_membership_change_between_a_callers_check_and_its_wait_is_never_lost` prevents a missed discovery wakeup. |
@@ -6125,13 +6125,21 @@ keeps no list of keys, takes no lock on the table, and adds no work to a record,
 acknowledgement. A branch may begin, change or end while a page runs. None of that waits for the
 page, and the page finds each branch as it is when its turn comes.
 
-A node that has just installed a partition, or follows a new owner of it, shows no table until the
-owner's has reached it. A page that walks such a partition waits for the table first
-(`Runtime::follow_branch_tables`), before it takes any memory and within the time it has to begin.
-It subscribes to the partition's announcements, and to those of the domain's installed revisions,
-before it looks at the table. A later revision can put another partition in the place of the one the
-page waits for, and the page then waits for the table of that one. It waits for no partition its
-node has not installed.
+A node learns of a committed state before it has installed what the state gives it. In between, a
+unit that has just moved to the node stands there as nothing, or as the node had it the last time it
+ran the unit. So a page compares the placement its node's committed state records for the unit with
+the one the node has installed, the move that brought the unit there included. Every move has an
+identity of its own, so a unit that left and came back is not taken for the one that was there
+before. The page waits until the two agree (`Runtime::follow_read_unit`), before it takes any memory
+and within the time it has to begin.
+
+The same wait covers the branch tables. A node that has just installed a partition, or follows a new
+owner of it, shows no table until the owner's has reached it. The page subscribes to the domain's
+installed revisions, and to the partition's announcements, before it looks at either. A later
+revision can put another partition in the place of the one the page waits for, and the page then
+waits for the table of that one. It waits for no partition its node has not installed, and for no
+installation that is known to have failed: a failure is announced as an installation is, and the
+page is refused. A later committed state that moves the unit on ends the wait as well.
 
 While keys move to other partitions, a branch can stand in the table of the unit that held its key,
 in the table of the unit that claimed it, or in both. The page then loads the tables of every unit
@@ -6144,7 +6152,7 @@ unit's published holdings tell which copies of its keys it answers for.
 
 | State | What a page reads |
 | --- | --- |
-| The records of a materialized relay | The state installed for the whole unit, which the page takes once as it begins, so a unit that moves away meanwhile hides none of its records. A graph no scheduler has placed keeps one state for each branch instead. Where no state is installed, as in a stopped domain, the page opens the copy this node stored last and walks its keys in key order. |
+| The records of a materialized relay | The state installed for the whole unit, which the page takes once as it begins, so a unit that moves away meanwhile hides none of its records. A graph no scheduler has placed keeps one state for each branch instead. A stopped domain runs no unit, so the page opens the copy this node stored last and walks its keys in key order. In a running domain that copy can be from before the unit left the node, so a page that finds no state installed is refused as `not_ready`. |
 | The keys of a deduplicator and the rows of a window processor | The immutable generation the branch published last, which the node's registry of published states finds by the branch's placement. The registry's guard ends before the generation is read. A deduplicator's branch keeps its keys in the order it admitted them, so the page brings them into the order of their names itself, a bounded number at a time. |
 | The state an inferencer carries | The generation the branch published last, which the installed replication routes find. A page keeps the generations its condition was asked about. Where no condition is asked about the records, it finds each branch's generation again as it copies it, one after another, so it holds one of them in memory beside its columns, and it leaves out a branch that has given up its state by then. The header table also reads the branch's replication progress, under that branch's own progress lock, which no wait crosses. |
 | The rows a reorderer or a correlator holds | What the branch task answers: the ready copy of what the branch held at the end of its last event ([Rows a branch task holds](#rows-a-branch-task-holds)). |
@@ -6176,10 +6184,10 @@ within what the node has free at that moment.
 
 A page looks for rows until its deadline. While it has examined nothing it may wait for memory
 longer, until the last instant at which its reader still has use for it. An owner that has not yet
-applied the committed state a page was planned by waits for that state first, before the page takes
-any memory ([When the schedule changes during a
-reply](./state-inspection.md#when-the-schedule-changes-during-a-reply)). Gathering the rows it found
-runs after the search, so a page that reached its deadline still answers with them. The search
+applied the committed state a page was planned by, or not yet installed the unit as that state
+places it, waits for that first, before the page takes any memory ([When the schedule changes during
+a reply](./state-inspection.md#when-the-schedule-changes-during-a-reply)). Gathering the rows it
+found runs after the search, so a page that reached its deadline still answers with them. The search
 yields at every cooperative unit.
 
 ### Rows a branch task holds
@@ -6245,13 +6253,15 @@ task's event count is a task-local integer incremented once per handled event.
 
 ### Counts of a unit
 
-A `DESCRIBE` counts everything each unit keeps, in no particular order, and copies no row. A relay's
-records are counted from the one publication of the unit's branches the count finds, each branch's
-record as it stands when its turn comes, or from the stored copy. The published kinds are counted
-from the newest generation of each branch; the list of these generations is complete before the
-first branch is counted, so a branch that begins or ends waits for the walk over the registry and
-never for a count. A reorderer's or a correlator's unit is counted branch after branch, and a branch
-that ends before its turn is left out.
+A `DESCRIBE` counts everything each unit keeps, in no particular order, and copies no row. Only a
+node that has installed the unit as its committed state places it counts it, and one that has not
+answers `not_ready` at once. A relay's records are counted from the one publication of the unit's
+branches the count finds, each branch's record as it stands when its turn comes, or, in a stopped
+domain, from the stored copy. The published kinds are counted from the newest generation of each
+branch; the list of these generations is complete before the first branch is counted, so a branch
+that begins or ends waits for the walk over the registry and never for a count. A reorderer's or a
+correlator's unit is counted branch after branch, and a branch that ends before its turn is left
+out.
 
 Only a relay whose partitions are moving needs more, because the holder and the claimant of a key
 can both keep its record for a moment. The reader of its description first collects the keys every

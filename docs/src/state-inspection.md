@@ -318,10 +318,16 @@ partitions, in the order of the keys alone. So it is while a parametrizer change
 two ways of placing its keys to the other. A read that began that way keeps this order after the
 change has ended.
 
+Such a system can also have sent one key to two of its partitions, so two former partitions hold a
+copy of it and no input has claimed either yet. The copy from the later partition epoch counts. Of
+two from the same epoch, the one that is where its external partition belongs under the new count
+does, and where both are, the one in the partition with the higher number. Where neither is, nothing
+says which copy is the branch. The read is then refused as `not_ready` until input claims the key or
+one of the copies expires.
+
 Each of the units asked about one stretch gets an equal part of the reply's bytes and time, so a
-reply holds fewer rows than usual while keys move. Two copies that count the same are a move seen
-half done. One of them is about to end, and the read is refused as `not_ready`. No list of keys
-crosses the network, and a read outside a transition asks one unit for each partition.
+reply holds fewer rows than usual while keys move. No list of keys crosses the network, and a read
+outside a transition asks one unit for each partition.
 
 ### When the schedule changes during a reply
 
@@ -332,10 +338,15 @@ partition 1. `node-1` names the committed state that says so. `node-3` waits unt
 that state too, plans the rest of the reply by it, and goes on from where it stands, on `node-2`.
 The reader notices nothing.
 
-The nodes of a cluster learn of a committed state one after another, so the owner can also be the
-one that is behind. It then waits until it has applied the state the read was planned by, within the
-time its page has to begin, and holds no memory meanwhile. It waits in the same way for the branch
-table of a partition it has only just begun to follow, as right after a domain starts.
+The nodes of a cluster learn of a committed state one after another, and put it in place one after
+another, so the owner can also be the one that is behind. Say `node-2` is asked for partition 1
+before it has taken the partition over. It then has nothing of the partition, or a copy from the
+last time it ran it, and answers from neither. It waits until it has applied the state the read was
+planned by and runs the partition as that state places it, within the time its page has to begin,
+and holds no memory meanwhile. It waits in the same way for the branch table of a partition it has
+only just begun to follow, as right after a domain starts. When a node could not put the new state
+in place, it runs nothing of the domain, and nothing says when it will. A page does not wait for
+that and is refused as `owner_unavailable`.
 
 A refusal is only explained this way by a committed state that is later than the plan. Without one
 it stands, so a unit whose owner is gone is reported at once. A new plan is always of a later state
@@ -350,11 +361,12 @@ continuation the client sent for it stays as good as it was.
 
 A stopped domain keeps its placement, but runs no unit and publishes no branch table. A materialized
 relay read of a stopped domain reads the stored copy of each unit's state without starting the
-domain, and puts its keys in order for one page at a time. The state of a processor is read only
-from its running units, so a read of a stopped one is refused as `owner_unavailable`, and its
-`DESCRIBE` reports every count of every unit as unavailable for the same reason. That includes a
-reorderer whose stop was enforced: the rows of its last snapshot show again once `START` runs its
-branches.
+domain, and puts its keys in order for one page at a time. Only a stopped domain is read that way:
+while the domain runs, a node's stored copy can be from before the unit moved away. The state of a
+processor is read only from its running units, so a read of a stopped one is refused as
+`owner_unavailable`, and its `DESCRIBE` reports every count of every unit as unavailable for the
+same reason. That includes a reorderer whose stop was enforced: the rows of its last snapshot show
+again once `START` runs its branches.
 
 ## The Envelope
 
@@ -475,8 +487,8 @@ complete chain where the refusal is constructed, and no refusal names a branch f
 | `invalid_selection` | The selector does not fit the entity's parametrization, or a branch key is incomplete or mistyped | Write a selector its key schema admits |
 | `invalid_limit` | `LIMIT` exceeds the serving node's row bound or the session's collection bound | Ask for fewer rows |
 | `stale_continuation` | The continuation does not open for this read (it was changed, shortened, sealed for another read or under a secret replaced since), or it belongs to [another state](#continuations). A change of the state it reads never refuses it | Start a new read |
-| `owner_unavailable` | A unit has no running owner, as a stopped domain's processor has none, the unit is stopping, liveness ended its owner before it answered, or the serving node still had no connection to it when the reply's time was up | Read again once the unit runs |
-| `not_ready` | The owner cannot answer yet: the unit still restores its branches, two copies of a moving branch count the same, the table changed its schema or partition count after the reply had read rows, a count or a WASM read met an owner that has applied another committed state than its own, a count's census of moving keys raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work; or the reply needs a continuation before the new cluster's leader committed its continuation secret | Read again. A unit whose restore failed for good answers this until it moves to another node or its node restarts |
+| `owner_unavailable` | A unit has no running owner, as a stopped domain's processor has none, its node could not put the domain's new state in place, the unit is stopping, liveness ended its owner before it answered, or the serving node still had no connection to it when the reply's time was up | Read again once the unit runs |
+| `not_ready` | The owner cannot answer yet: the unit still restores its branches, [two copies of a moving branch](#partition-transitions) count the same, the table changed its schema or partition count after the reply had read rows, a count or a WASM read met an owner that has applied another committed state than its own, a count met one that has yet to put that state in place, a count's census of moving keys raced a branch's installation or removal, the entity's schema or parametrization is not resolved, or the owner admits no more work; or the reply needs a continuation before the new cluster's leader committed its continuation secret | Read again. A unit whose restore failed for good answers this until it moves to another node or its node restarts |
 | `deadline` | The read could not be planned within `state-inspection-read-timeout`, or a WASM read reached that time. A table read whose time ends later replies with what it found, and a summary in `DESCRIBE`, which has no time limit, never reports it | Read again |
 | `reply_too_large` | A single row could never fit the memory class of its owner or of the reading node, the snapshot section bound or the reply; the continuation, or the message projecting the reply, exceeds the session's string bound; or the complete reply exceeds the session's reply bound | Ask for fewer rows; a single oversized row cannot be read |
 | `unknown_table` | The statement named a table that the inspected kind does not offer | Choose one of the offered table names listed in the refusal detail |
@@ -631,7 +643,8 @@ prefix a partitioned unit's lines with its partition, as in `partition 1 rows: 1
 materialized relay summary with the label of its placement line, as in `partition 1: rows: 1`.
 `DESCRIBE WASM PROCESSOR` reports the default generation, the latest reset and the counts of
 checkpoint stages and recoveries. These summaries read no row, tensor, key or guest value. The
-materialized relay summary uses the owner's stored state when the domain is stopped. While the
+materialized relay summary uses the owner's stored state when the domain is stopped. A unit that
+has just moved to another node reports `not_ready` until that node has taken it over. While the
 partition count changes, it first asks every owner which keys its unit holds, by their fingerprints,
 and then counts each branch in one unit only, by [the rule a read follows](#partition-transitions).
 
@@ -734,8 +747,8 @@ arrives. The web console displays those lines as they arrive too. See
 
 | Method | What it establishes |
 | --- | --- |
-| Cucumber | One- and three-node public scenarios, most of them with interleaved keys of two branches: `tests/features/runtime/state_reads_in_key_order.feature`, which reads the state of every kind to its end in small replies while records arrive and holds each table to its complete rows, checks the order, the branches a condition examines, what ends a continuation, a read that takes many time limits, and a reply that finds a partition moved to another node or a partition count change ended; `state_table_inspection.feature`, `materialized_state_inspection.feature`, `processor_state_inspection.feature`, `published_processor_state_inspection.feature`, `inferencer_state_inspection.feature`, `wasm_state_inspection.feature`, `partition_state_inspection.feature`, `native_binding_inspection.feature` and `state_inspection_continuations.feature`, which hands a continuation back through another node and after its issuer restarts, changes each of its characters, shortens it, uses it with another read and rotates the secret, and looks for every spelling of the secret, before and after a rotation, in command output, every node's metrics and a backup archive |
-| Shuttle | Continuations sealed while a rotation replaces the secret: each is sealed under one generation, at least its read's, opens under it and no other, and the seal never returns to an earlier secret, so the rotated key is derived once and counts every continuation sealed under it (`shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation`); the branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`); reads racing the end of a reorderer's key, before its handoff or before its rows arrive as during a domain pause's drain, while every held row leaves once in the order of the key that admitted it and a key that continues keeps them (`shuttle_a_branch_whose_key_ends_releases_every_held_row_once_in_the_order_that_admitted_it`); a partition's table read page by page on its owner's node and on a follower while branches begin, are evicted and expire, which passes a branch that lives throughout exactly once (`shuttle_a_read_in_pages_passes_a_lasting_branch_once_while_others_come_and_go`); a page that waits for the branch tables of the partitions it walks, whenever they reach its node and also when a later revision replaces one of those partitions (`shuttle_a_page_goes_on_once_its_node_shows_the_tables_it_walks`) |
+| Cucumber | One- and three-node public scenarios, most of them with interleaved keys of two branches: `tests/features/runtime/state_reads_in_key_order.feature`, which reads the state of every kind to its end in small replies while records arrive and holds each table to its complete rows, checks the order, the branches a condition examines, what ends a continuation, a read that takes many time limits, and a reply that finds a partition moved to another node, one its new node has yet to take over, or a partition count change ended; `state_table_inspection.feature`, `materialized_state_inspection.feature`, `processor_state_inspection.feature`, `published_processor_state_inspection.feature`, `inferencer_state_inspection.feature`, `wasm_state_inspection.feature`, `partition_state_inspection.feature`, `native_binding_inspection.feature` and `state_inspection_continuations.feature`, which hands a continuation back through another node and after its issuer restarts, changes each of its characters, shortens it, uses it with another read and rotates the secret, and looks for every spelling of the secret, before and after a rotation, in command output, every node's metrics and a backup archive |
+| Shuttle | Continuations sealed while a rotation replaces the secret: each is sealed under one generation, at least its read's, opens under it and no other, and the seal never returns to an earlier secret, so the rotated key is derived once and counts every continuation sealed under it (`shuttle_a_rotation_while_continuations_are_sealed_and_opened_seals_each_under_one_generation`); the branch task's answer to a read, whole batches in arrival order or a refusal after the end, also while a batch is under way, over the production owner and its driver of commands beside a batch (`shuttle_a_branch_inspection_answers_whole_batches_in_arrival_order_or_is_refused_after_the_end`); an answer while a batch waits for room only the answer releases, with a planned stop that waits for that batch and a drop that does not (`shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room`); reads racing the end of a reorderer's key, before its handoff or before its rows arrive as during a domain pause's drain, while every held row leaves once in the order of the key that admitted it and a key that continues keeps them (`shuttle_a_branch_whose_key_ends_releases_every_held_row_once_in_the_order_that_admitted_it`); a partition's table read page by page on its owner's node and on a follower while branches begin, are evicted and expire, which passes a branch that lives throughout exactly once (`shuttle_a_read_in_pages_passes_a_lasting_branch_once_while_others_come_and_go`); a page that waits until its node has taken over the unit it reads and shows the branch tables it walks, whenever each of them comes and also when a later revision replaces one of the partitions (`shuttle_a_page_goes_on_once_its_node_shows_the_tables_it_walks`) |
 | Turmoil | Materialized pages recovering after a partition and lost stream chunks (`materialized_inspection_pages_recover_after_partition_and_lost_stream_chunks`); between whole nodes, a relay read to its end in small replies while one of its partitions moves, when the reading node learns of the move later than the former owner and when it can no longer reach that former owner (`whole_nodes_read_a_partitioned_relay_to_its_end_while_a_partition_moves`) |
 | Bolero | The order of branch keys against a reference model, their positions and the ranges a condition seeks (`branch-key-order`, `branch-key-order-conformance`, `branch-key-position`, `branch-key-range`, `branch-table-order`, `branch-table-key-conformance`); pages that together hold every row of a unit once (`state-table-pages`), also while its keys move to the units of another partition count, whoever places them (`state-table-moving-keys`), and every key a deduplicator remembers, also when keys around them are forgotten between two pages (`deduplicator-key-order`); and lossless round trips of the envelope, the published processor sections, both cursor kinds, the page and count messages, the guest's state description on both sides, the host views and the Python enums, with malformed input refused by type (`client-state-inspection`, `client-published-processor-sections`, `state-inspection-cursor`, `wasm-state-inspection-cursor`, `state-inspection-sealed-continuation`, `state-inspection-sealed-continuation-malformed`, `interconnect-state-table-page`, `interconnect-state-table-page-malformed`, `interconnect-state-table-descriptor-room`, `interconnect-state-counts`, `interconnect-state-counts-malformed`, `interconnect-wasm-state-inspection`, `wasm-state-descriptions`, `wasm-host-state-descriptions`, `client-host-inspection-views`, `client-python-inspection-enums`) |
 | Chaos | Every `SHOW ... STATE` family read through the packaged CLI while the three-node `owner-crash` fault kills the state owner and it recovers ([State Inspection During Failover](./cluster-chaos.md#state-inspection-during-failover)) |

@@ -100,7 +100,9 @@ pub(super) struct CopyOrigin {
 pub(super) enum CopyRank {
     /// The copy is in a unit that had it before the count changed. One that an external system
     /// placed in a later epoch is newer, and of two from one epoch the one that is where it belongs
-    /// counts. Nothing else counts where the parametrizer now places the keys itself.
+    /// counts. Where both are, because the system sent the key to two of its partitions, the one in
+    /// the partition with the higher number does. Nothing else counts where the parametrizer now
+    /// places the keys itself.
     Waiting {
         epoch: Option<PartitionEpochNumber>,
         belongs: Option<Unit>,
@@ -767,6 +769,8 @@ mod tests {
         let second = first.next();
         assert!(waiting(0, second, 1) > waiting(1, first, 1));
         assert!(waiting(1, first, 1) > waiting(3, first, 1));
+        // An external system sent the key to two of its partitions, and both copies are in place.
+        assert!(waiting(3, first, 3) > waiting(1, first, 1));
         // Nothing says which of two copies counts that are equally old and both out of place.
         assert_eq!(waiting(0, first, 1), waiting(3, first, 1));
         let claimed =

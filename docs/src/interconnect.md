@@ -4071,16 +4071,18 @@ the table. The request names
 - how long the owner may look for rows, and how long it may wait to begin.
 
 The owner checks that it is the process the request names, and waits until it has applied the
-revision the read was planned by. It waits before it takes any memory, and within the time its page
-has to begin. Then it checks the table, the schema, the epoch and that it runs the unit. A later
-revision alone refuses nothing, since a read asks for the same state under any committed schedule
-that leaves these as they were. When one of them changed and the owner has applied a later revision
-than the read's, it answers `Superseded` with that revision. The reader waits until it has applied
-it too and [plans the read again](./state-inspection.md#when-the-schedule-changes-during-a-reply). A
-`Superseded` that names no later revision than the request's is malformed, because the reader would
-plan the same read again without end. Without a later revision the owner's refusal stands, as
-`owner_unavailable` or `not_ready`, and never as a stale continuation, because only the reader
-judges its token. An owner that finds everything as the read has it reads the page as [Data-Plane
+revision the read was planned by. If the state it has applied gives it the unit, with the schema and
+the epoch of the request, it also waits until it has installed the unit as that state places it. It
+waits before it takes any memory, and within the time its page has to begin. Then it checks the
+table, the schema, the epoch and that it runs the unit. A later revision alone refuses nothing,
+since a read asks for the same state under any committed schedule that leaves these as they were.
+When one of them changed and the owner has applied a later revision than the read's, it answers
+`Superseded` with that revision. The reader waits until it has applied it too and [plans the read
+again](./state-inspection.md#when-the-schedule-changes-during-a-reply). A `Superseded` that names no
+later revision than the request's is malformed, because the reader would plan the same read again
+without end. Without a later revision the owner's refusal stands, as `owner_unavailable` or
+`not_ready`, and never as a stale continuation, because only the reader judges its token. An owner
+that finds everything as the read has it reads the page as [Data-Plane
 Concurrency](data-plane-concurrency.md#state-table-reads) describes and encodes its stream, both as
 one attempt within allowances of the state-read, restore metadata and bulk classes. The bulk share
 starts from the room the class has free, up to the most the page can take. A charge the page cannot

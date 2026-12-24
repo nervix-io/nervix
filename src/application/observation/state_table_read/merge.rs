@@ -66,7 +66,9 @@ pub(super) struct MergedRound {
 /// Why the pages of a lane do not come together.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(super) enum MergeError {
-    /// Nothing says which of the copies the branch is. One of them is on its way out.
+    /// Nothing says which of the copies the branch is: an external system placed the key in two
+    /// partitions in one epoch, and neither copy is where it belongs now. Input that claims the key
+    /// decides it, and so does the end of one of the copies.
     #[error("two units hold equally recent copies of one branch")]
     Undecided,
     #[error("putting the pages of a lane together was cancelled")]
