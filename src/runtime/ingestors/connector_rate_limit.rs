@@ -29,7 +29,7 @@ impl RuntimeIngestorHost {
             .as_mut()
             .verified("only an ingestor with a RATE LIMIT allowance costs its payloads");
         allowance
-            .admit(cost, metadata)
+            .admit(cost, metadata, actual_utc_now)
             .change_context(IngestorIntakeError::RateLimit)
     }
 

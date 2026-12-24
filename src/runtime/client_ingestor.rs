@@ -1893,7 +1893,7 @@ impl ClientIntake {
                 return BatchAllowance::Refused(ClientSubmissionRefusal::Busy);
             }
         };
-        match allowance.admit(cost, &metadata) {
+        match allowance.admit(cost, &metadata, actual_utc_now) {
             Ok(AllowanceDecision::Admitted) => BatchAllowance::Admitted,
             Ok(AllowanceDecision::Rejected(rejection)) => BatchAllowance::Rejected(rejection),
             Err(error) => {

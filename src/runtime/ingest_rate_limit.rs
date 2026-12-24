@@ -27,7 +27,7 @@ use std::{
 
 use arrow_array::RecordBatchOptions;
 use error_stack::ResultExt as _;
-use nervix_connector::{IngestMetadataRow, IngestorReadBudget, physical_time::actual_utc_now};
+use nervix_connector::{IngestMetadataRow, IngestorReadBudget};
 use nervix_models::{DurationValue, IngestorPayloadField, RateLimitHandling};
 use nervix_primitives::time::uuid_v7;
 use nervix_rate_limit::{Admission, Charge, Clause, Limiter, Quota, UnitCapacity};
@@ -446,15 +446,18 @@ impl UnitAllowance {
     }
 
     /// Decides immediately whether a payload can be admitted through its measured `cost`.
+    /// The intake supplies the actual UTC observation only when the payload is refused.
     pub(super) fn admit(
         &mut self,
         cost: PayloadCost,
         metadata: &IngestMetadataRow<'_>,
+        observe_rejection: impl FnOnce() -> Timestamp,
     ) -> Result<AllowanceDecision, Report<AllowanceError>> {
         let charges = match cost {
             PayloadCost::Charges(charges) => charges,
             PayloadCost::Rejected { clause, cause } => {
-                let rejection = RateLimitRejection::new(clause, cause, metadata, actual_utc_now());
+                let rejection =
+                    RateLimitRejection::new(clause, cause, metadata, observe_rejection());
                 return Ok(AllowanceDecision::Rejected(rejection));
             }
         };
@@ -469,7 +472,7 @@ impl UnitAllowance {
                 let retry_after = until.checked_duration_since(now).verified(
                     "an exhausted allowance returns an instant after this admission attempt",
                 );
-                let rejection = Self::throttled(clause, retry_after, metadata, actual_utc_now());
+                let rejection = Self::throttled(clause, retry_after, metadata, observe_rejection());
                 Ok(AllowanceDecision::Rejected(rejection))
             }
             Admission::NeverAdmissible {
@@ -484,7 +487,8 @@ impl UnitAllowance {
                     cost: cost.get().into(),
                     burst,
                 };
-                let rejection = RateLimitRejection::new(clause, cause, metadata, actual_utc_now());
+                let rejection =
+                    RateLimitRejection::new(clause, cause, metadata, observe_rejection());
                 Ok(AllowanceDecision::Rejected(rejection))
             }
             // No clause of this allowance is keyed, so no key budget can run out.
