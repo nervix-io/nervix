@@ -13,11 +13,18 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::collections::BTreeSet;
+
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::DomainOffsetPosition;
 use nervix_execution::Cancellation;
-use nervix_interconnect::domain_sync::UnitCopyMarks;
-use nervix_models::{CheckpointLineage, CoordinationIdentity, ModelKind, SchemaFingerprint, Unit};
+use nervix_interconnect::{
+    RemoteOperationFailure, RemoteOperationSubject, StateSyncRequest, StateSyncResponse, Transport,
+    domain_sync::UnitCopyMarks,
+};
+use nervix_models::{
+    CheckpointLineage, CoordinationIdentity, ModelKind, NodeEndpoint, SchemaFingerprint, Unit,
+};
 use nervix_primitives::{
     sync::{
         Arc,
@@ -28,10 +35,11 @@ use nervix_primitives::{
 };
 
 use super::{
-    super::fixtures::{OWNER, REPLICA, SyncedServer, TOPIC, WAIT, unit},
+    super::fixtures::{CLUSTER, OWNER, REPLICA, SyncedServer, TOPIC, WAIT, unit},
     *,
 };
 use crate::{
+    application::test_fixtures::test_teardown_ceiling,
     runtime::{
         MaterializedGeneration, MaterializedGenerationRecord, ReplicatedKafkaOffsetState,
         ReplicatedMaterializedRelayState, RestoredMaterializedSnapshot, RuntimeState,
@@ -104,6 +112,26 @@ impl Drop for FollowedReadings {
 }
 
 impl SyncedServer {
+    /// Have the units' owner join the cluster, where it refuses every request for a state. No later
+    /// send of a request avoids a refusal, so the round that asked ends with it.
+    async fn joined_by_refusing_owner(&self) -> Transport {
+        let name = named::<ClusterNodeName>(OWNER);
+        let owner = self.authority.interconnect(CLUSTER, &name).await;
+        owner
+            .register_handler::<StateSyncRequest, _, _>(|_context, request| async move {
+                let subject = RemoteOperationSubject::state(&request.placement);
+                StateSyncResponse {
+                    result: Err(RemoteOperationFailure::not_ready(subject)),
+                }
+            })
+            .assured("the owner answers such a request in one way");
+        self.transport
+            .register_outbound_target(name.clone(), NodeEndpoint::from(owner.local_addr()));
+        self.transport
+            .replace_live_nodes(&BTreeSet::from([self.local.clone(), name]));
+        owner
+    }
+
     /// What a copy has to hold that has `changes` changes of the unit's present history.
     fn marks(&self, copied: CopiedInMemory, changes: u64) -> UnitCopyMarks {
         let unit = copied.unit();
@@ -342,10 +370,11 @@ async fn a_copy_is_followed_through_every_schedule_the_server_installs() {
 
 /// Nothing announces when a round that failed would succeed, so a replica repeats it for as long as
 /// a sync waits for the copy. The next offer of the owner can be an hour away, and the sync does not
-/// wait for it. Here every round fails, because the replica knows of no server but itself.
+/// wait for it. Here every round fails, because the owner refuses whatever it is asked.
 #[nervix_primitives::test]
 async fn a_round_that_failed_is_repeated_however_rarely_owners_offer_their_states() {
     let server = SyncedServer::start_with_hourly_offers(REPLICA).await;
+    let owner = server.joined_by_refusing_owner().await;
     server.install(&[REPLICA]).await;
     let copied = CopiedInMemory::Rows;
     let mut readings = server.follow(copied.unit(), server.marks(copied, 5), false);
@@ -361,6 +390,7 @@ async fn a_round_that_failed_is_repeated_however_rarely_owners_offer_their_state
             .assured("the test holds what reports the rounds");
     }
     assert!(readings.stays().await, "no round brought the copy");
+    owner.shutdown(test_teardown_ceiling()).await;
 }
 
 /// The states of a unit's branches count together, after a round of the task that copies them that

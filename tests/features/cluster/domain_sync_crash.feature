@@ -156,8 +156,9 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
     And within "60s" client "after-restart" sees relay "payments" hold <branches> materialized rows
     And within "60s" client "after-restart" sees deduplicator "reading_ledger" hold <ledger_readings> rows
     And within "60s" client "after-restart" sees window "reading_window" hold <window_readings> rows
-    # What came back also goes on from there: the repeated payment is known, and the new one adds to
-    # what the tenant had. A guest saves its state with every batch, so it goes on in every run.
+    # What came back also goes on from there: the repeated payment is known, and the new ones add to
+    # what each tenant had. The guest reports every second payment of a tenant, so it reports the one
+    # new payment of beta only where it still knows the three before it.
     When server process node "{{entry}}" eventually accepts http payload with host "sync-crash-{{test_id}}.example.com" path "/payments"
       """
       {"tenant":"alpha","payment_id":"paid-1","vector":[1.0,10.0]}
@@ -166,19 +167,23 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
       """
       {"tenant":"alpha","payment_id":"paid-4","vector":[4.0,40.0]}
       """
+    And http payload is posted to server process node "{{entry}}" with host "sync-crash-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"beta","payment_id":"paid-4","vector":[400.0,4000.0]}
+      """
     Then within "60s" client "after-restart" sees deduplicator "ledger" hold <payments> rows
-    And the last processor state counts <payments> rows in <tenants> branches
+    And the last processor state counts <payments> rows in 2 branches
     And within "60s" client "after-restart" sees window "payment_window" hold <payments> rows
-    And the last processor state counts <payments> rows in <tenants> branches
+    And the last processor state counts <payments> rows in 2 branches
     And within "60s" client "after-restart" sees reorderer "held_payments" hold <payments> rows
-    And the last processor state counts <payments> rows in <tenants> branches
+    And the last processor state counts <payments> rows in 2 branches
     And within "60s" client "after-restart" sees inferencer "running" section "state" rows matching
       """
       {"branch":{"tenant":"alpha"},"fields":{"total":<alpha_total>}}
-      <beta_state>
+      {"branch":{"tenant":"beta"},"fields":{"total":<beta_total>}}
       """
     And within "60s" client "after-restart" sees window "guest_window" hold <guest_reports> rows
-    And within "60s" client "after-restart" sees relay "payments" hold <tenants> materialized rows
+    And within "60s" client "after-restart" sees relay "payments" hold 2 materialized rows
     When these Plexus commands are executed on the server process cluster
       """
       DESCRIBE DEDUPLICATOR ledger;
@@ -191,11 +196,11 @@ Feature: SYNC DURABLE keeps what a domain remembers when every server crashes
       """
 
     Examples:
-      | cluster_size | statement             | kept | branches | ledger_readings                   | window_readings                   | payments | tenants | alpha_total  | beta_state                                                     | guest_reports | received | sent | vector_type   | score_type    | tensor_type       |
-      | 1            | SYNC DURABLE TO OWNER | 6    | 2        | at least "{{readings_in_ledger}}" | at least "{{readings_in_window}}" | 7        | 2       | [10.0,100.0] | {"branch":{"tenant":"beta"},"fields":{"total":[600.0,6000.0]}} | 3             | 8        | 7    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | SYNC DURABLE TO OWNER | 6    | 2        | at least "{{readings_in_ledger}}" | at least "{{readings_in_window}}" | 7        | 2       | [10.0,100.0] | {"branch":{"tenant":"beta"},"fields":{"total":[600.0,6000.0]}} | 3             | 8        | 7    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 1            | SHOW OPERATIONS       | 0    | 0        | 0                                 | 0                                 | 2        | 1       | [5.0,50.0]   |                                                                | 1             | 2        | 2    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | SHOW OPERATIONS       | 0    | 0        | 0                                 | 0                                 | 2        | 1       | [5.0,50.0]   |                                                                | 1             | 2        | 2    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | statement             | kept | branches | ledger_readings                   | window_readings                   | payments | alpha_total  | beta_total       | guest_reports | received | sent | vector_type   | score_type    | tensor_type       |
+      | 1            | SYNC DURABLE TO OWNER | 6    | 2        | at least "{{readings_in_ledger}}" | at least "{{readings_in_window}}" | 8        | [10.0,100.0] | [1000.0,10000.0] | 4             | 9        | 8    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | 3            | SYNC DURABLE TO OWNER | 6    | 2        | at least "{{readings_in_ledger}}" | at least "{{readings_in_window}}" | 8        | [10.0,100.0] | [1000.0,10000.0] | 4             | 9        | 8    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | 1            | SHOW OPERATIONS       | 0    | 0        | 0                                 | 0                                 | 3        | [5.0,50.0]   | [400.0,4000.0]   | 1             | 3        | 3    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | 3            | SHOW OPERATIONS       | 0    | 0        | 0                                 | 0                                 | 3        | [5.0,50.0]   | [400.0,4000.0]   | 1             | 3        | 3    | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
 
   # The domain keeps the offset it reads next in memory until it is saved, and the topic still holds
   # every order. So a domain that forgot its offset reads them all again, before the newest one.

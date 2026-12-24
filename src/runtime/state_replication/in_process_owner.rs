@@ -12,7 +12,7 @@
 use nervix_models::CheckpointRevision;
 use nervix_primitives::sync::{
     atomic::{AtomicBool, Ordering},
-    blocking::Mutex,
+    watch,
 };
 
 use super::*;
@@ -38,7 +38,8 @@ pub(in crate::runtime) struct InProcessOwner {
     /// The replica whose store the owner's checkpoints are received into.
     replica: Runtime,
     replica_node: ClusterNodeName,
-    requests: Mutex<Vec<OwnerRequest>>,
+    /// The requests answered since a test last took them, which a test can also wait for.
+    requests: watch::Sender<Vec<OwnerRequest>>,
     /// Whether every catalog read fails, as one does when the owner does not answer in time.
     listing_fails: AtomicBool,
 }
@@ -56,7 +57,7 @@ impl InProcessOwner {
             node,
             replica,
             replica_node,
-            requests: Mutex::new(Vec::new()),
+            requests: watch::Sender::new(Vec::new()),
             listing_fails: AtomicBool::new(false),
         }
     }
@@ -68,11 +69,16 @@ impl InProcessOwner {
 
     /// The requests answered since the last call, in order.
     pub(super) fn take_requests(&self) -> Vec<OwnerRequest> {
-        std::mem::take(&mut *self.requests.lock())
+        self.requests.send_replace(Vec::new())
+    }
+
+    /// The requests as they are answered, for a test that waits for one.
+    pub(super) fn watch_requests(&self) -> watch::Receiver<Vec<OwnerRequest>> {
+        self.requests.subscribe()
     }
 
     fn record(&self, request: OwnerRequest) {
-        self.requests.lock().push(request);
+        self.requests.send_modify(|requests| requests.push(request));
     }
 }
 
@@ -103,7 +109,7 @@ impl StateOwner for InProcessOwner {
             return Ok(None);
         };
         self.replica
-            .receive_in_process(&self.runtime, placement, source)
+            .receive_in_process(placement, source)
             .await
             .map(Some)
     }

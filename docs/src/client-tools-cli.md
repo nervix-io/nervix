@@ -381,8 +381,9 @@ independently of the prompt and are printed above it:
 
 A subscription delivery prints each row as one compact JSON object of its present fields, the
 form every client renders a row in: a `DATETIME` as RFC 3339 text, a `DURATION` as text in its
-literal form, such as `"wait":"1h 30m"`, a `DECIMAL` as text with every digit of its scale, such as
-`"price":"19.90"`, bytes as base64, and a sensitive field as `"<masked>"`.
+literal form, such as `"wait":"1h 30m"`, a `DECIMAL` as a number with every digit of its scale,
+such as `"price":19.90`, bytes as base64, and a sensitive field as `"<masked>"`. A decimal in
+the branch key prefix uses its exact text as a JSON string.
 
 A server notice prints as `[events] <kind> <level>: <message>`, labelled by the kind the server
 sent with it: `membership` when the connected node sees a node join, leave or restart as a new
@@ -526,7 +527,7 @@ processor state inspections are bounded and carry an opaque continuation. See
 counts, row limits and stale-token handling,
 [Inspect Held Rows](./processors.md#inspect-held-rows) for reorderer and correlator rows, and
 [Inspect Carried Inference State](./processors.md#inspect-carried-inference-state) for tensor sections, and
-[WASM State And Recovery](./wasm-state.md#observability) for WASM checkpoint facts;
+[WASM State And Recovery](./wasm-state.md#observability) for a WASM guest's revisions and resets;
 [State Inspection](./state-inspection.md) describes how every state read is answered. Standalone JSON
 mode accepts `DESCRIBE TRANSACTION`, `SHOW NODES`, `SHOW RELAY ... MATERIALIZED STATE`,
 `SHOW REORDERER ... STATE`, `SHOW CORRELATOR ... STATE`, `SHOW DEDUPLICATOR ... STATE`,

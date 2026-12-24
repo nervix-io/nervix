@@ -54,6 +54,8 @@ Usage:
   just chaos run surviving-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missing-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run wasm-replica-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run wasm-reset-owner-loss --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run held-rows --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run relocated-chain --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -172,7 +174,7 @@ credential-renewal  SIGHUP file reloads under load: unchanged files, interconnec
                     node keeps its files, then corrected; judged strictly: no restart, leadership or
                     ownership change, negative acknowledgement or error event (three-node)
 stateful  Interleaved branches through a deduplicator, a window, materialized relay state, a
-          checkpointed WASM processor and a stateful inferencer, held at an observed durability
+          counting WASM processor and a stateful inferencer, held at an observed durability
           milestone, then one fault
           faults: none (default), owner-crash, owner-pause, owner-partition, cluster-restart
           topologies: one-node (--nodes 1: none, cluster-restart), three-node (--nodes 3, default)
@@ -297,6 +299,15 @@ replaced-replica  The loss of an owner that had restarted before its replica was
                   judged by the exact results of a window that must go on from what the new
                   replica was given, beside a control domain installed after the restart
                   (three-node)
+wasm-replica-loss  SIGKILL of the only server that holds a copy of a WASM processor's state, while no
+                   other server can take its place, under bursts from an unacknowledged and an
+                   acknowledged Kafka source, judged strictly: every record once, no negative
+                   acknowledgement, no pause, and a guest count that rises by one with every record
+                   (three-node)
+wasm-reset-owner-loss  SIGKILL of the server that runs a WASM processor, ten seconds after an operator
+                       reset two of its branches and more records followed, judged strictly: every
+                       record once, no negative acknowledgement, and a guest count that goes on on
+                       the server with the copy from what it was, or from the reset (three-node)
 held-rows  A burst of notifications out of order from an acknowledged and an unacknowledged Kafka
            source, held by a reorderer whose server is killed before they are due, judged strictly:
            each delivered in its branch's order, twice only when the acknowledged source sent it
@@ -407,7 +418,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | replaced-state | surviving-copy | missing-copy | replaced-replica | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | crowded-relays | many-rows)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | replaced-state | surviving-copy | missing-copy | replaced-replica | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | wasm-replica-loss | wasm-reset-owner-loss | crowded-relays | many-rows)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica)

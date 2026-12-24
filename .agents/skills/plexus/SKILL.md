@@ -712,7 +712,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   as `FLUSH EACH 100ms` is not a `DURATION` value and reads more spellings.
 - Declare an exact amount such as a price or rate as `DECIMAL<p, s>`, with `p` total digits from 1
   to 76 and `s` fractional digits. Each pair is its own type. A client ingestor can supply it in an
-  Arrow decimal column, and AVRO and CBOR wire codecs carry it in their native decimal forms.
+  Arrow decimal column. Use JSON `number` for a decimal field and `array` for a list of decimals.
+  `JSON_VALUE` and `TRY_JSON_VALUE` can read a decimal from the original JSON digits. AVRO and CBOR
+  wire codecs carry decimals in their native forms.
   Use `PARSE::<DECIMAL<10, 2>>('19.99')` for an exact constant in a filter or an `IN` set.
   For ClickHouse, MongoDB and Iceberg `VALUES`, check the destination's precision and scale for
   each decimal field and each decimal list element.
@@ -1302,11 +1304,13 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   See the reset section in `Runtime Nodes` and `Command Completion` before suggesting it.
 - To inspect WASM guest-state progress, use
   `SHOW WASM PROCESSOR <processor> STATE [FOR ...] [LIMIT <n> [AFTER '<continuation>']] [FORMAT TEXT|JSONL];`.
-  Read each unit's reset phase, generation and readiness beside every selected branch's checkpoint
-  revision, stage and replica counts and the guest's description of that checkpoint, whose values
-  are always withheld; follow a returned continuation with `AFTER` to page the rest.
-  `DESCRIBE WASM PROCESSOR <processor>;` prints only the binding and per-unit summary counts. See
-  `Runtime Nodes` and `WASM Processor Guests` for the meaning of each stage.
+  Read each unit's reset phase, generation and readiness. For every selected branch, read the
+  revision of the guest's newest save in the owner's memory, the one on the owner's disk, the one
+  each replica holds, and the guest's description of its newest save, whose values are always
+  withheld; follow a returned continuation with `AFTER` to page the rest. Copies that trail the
+  published revision hold no message up. `DESCRIBE WASM PROCESSOR <processor>;` prints only the
+  binding and each unit's summary of those counts and revisions. See `Runtime Nodes` and
+  `WASM Processor Guests` for the meaning of each revision.
 - Write error arms as `ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]` after a route's
   `FLUSH`, or an emitter's, or once before a node's first `TO` for the node's own failures before
   any route (codec, `RATE LIMIT`, admission, `FILTER WHERE`, keys, `CORRELATE WHERE`, window

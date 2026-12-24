@@ -106,7 +106,10 @@ async fn a_unit_hands_the_list_it_restored_to_a_replica_that_lacks_it() {
         .capture_state_checkpoint(&list, None)
         .await
         .expect("the unit's node answers the replica");
-    let answered = answered.map(|list| list.lsm());
+    let answered = match answered {
+        Some(list) => Some(list.describe().await.lsm),
+        None => None,
+    };
     let offered = offered_branches(&fixture, &runtime, &domain);
     processor.stop().await;
 

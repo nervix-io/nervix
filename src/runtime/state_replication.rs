@@ -122,6 +122,7 @@ mod preparation;
 mod published_branch_state;
 mod replicated_states;
 
+use assignment_watch::AssignmentWatch;
 pub(in crate::runtime) use branch_offers::LifecycleAudience;
 pub(in crate::runtime) use checkpoint_announcement::CheckpointAnnouncementTasks;
 pub(in crate::runtime) use checkpoint_listing::OwnerCheckpointListing;
@@ -145,6 +146,8 @@ use replica_catch_up::{CatchUpRound, RemoteStateOwner, StateOwner};
 pub(in crate::runtime) use replica_readiness::ReplicaReadinessLedger;
 use routing::ReplicatedState;
 pub(crate) use routing::StateReplicationRequest;
+#[cfg(all(test, feature = "shuttle"))]
+pub(in crate::runtime) use tasks::FollowedEntity;
 pub(in crate::runtime) use tasks::{CheckpointWriter, StateSnapshotTasks};
 use unit_lineages::UnitHistory;
 pub(in crate::runtime) use unit_lineages::UnitLineages;
@@ -422,9 +425,7 @@ impl Runtime {
         lifecycle: &ReplicatedBranchLifecycle,
     ) -> RuntimeStateResult<()> {
         if !lifecycle.replicates_from(placement, owner.replica(), owner.node()) {
-            return Err(RuntimeStateOperationError::replication(
-                "runtime state replica assignment changed during synchronization",
-            ));
+            return Err(Report::new(RuntimeStateOperationError::Authority));
         }
         Ok(())
     }
@@ -488,7 +489,7 @@ impl Runtime {
             .map_err(|error| RuntimeStateOperationError::replication(error.to_string()))
     }
 
-    /// Install `snapshot`, the owner's checkpoint of the branch state `placement` places, as this
+    /// Install `received`, the owner's checkpoint of the branch state `placement` places, as this
     /// replica's copy, when it is newer than `held`, what this replica holds of the branch, and
     /// `lifecycle`, the branch lifecycle this replica keeps for the entity, names the branch.
     /// Returns what this replica holds of the branch afterwards.
@@ -680,10 +681,12 @@ impl Runtime {
     /// owner offering a newer checkpoint, or a sync that finds this node's copy behind, both
     /// through `replication`. Returns `false` once the task should stop.
     ///
-    /// Nothing else wakes the task. The owner offers each newer checkpoint until it is delivered,
-    /// and a replica that cannot take an offer tells the owner so and says when it can again, which
-    /// has the owner offer its newest checkpoint then. A task that waits here again has finished a
-    /// round, which it tells a sync through `copies`.
+    /// The owner offers each newer checkpoint until it is delivered, and a replica that cannot take
+    /// an offer tells the owner so and says when it can again, which has the owner offer its newest
+    /// checkpoint then. So nothing else has to wake a replica task, except after it took an offer
+    /// of a state its schedule does not name yet, as the task of a branch-keyed entity can.
+    ///
+    /// A task that waits here again has finished a round, which it tells a sync through `copies`.
     async fn wait_for_state_replica_sync_trigger(
         &self,
         shutdown_rx: &mut watch::Receiver<bool>,
@@ -1818,12 +1821,9 @@ impl Runtime {
         lifecycle.passive_checkpoint(placement).is_some()
     }
 
-    /// The copy a transfer left for `placement`, read whole from this node's store for the unit
-    /// starting here under one `restore_metadata` charge of its exact length, which the caller
-    /// holds while the unit decodes the copy. The charge waits for room while holding nothing of
-    /// the class, and covers exactly the copy read: when another copy replaced the one described
-    /// while the charge waited, the charge is given back and taken again for that copy. `None` when
-    /// no transfer left a copy: the unit then resumes from what the store holds, as a restart does.
+    /// The copy a transfer left for `placement`, as [`Self::read_selected_copy`] reads it for the
+    /// unit starting here. `None` when no transfer left a copy: the unit then resumes from what the
+    /// store holds, as a restart does.
     pub(in crate::runtime) async fn read_transferred_copy(
         &self,
         placement: &RuntimeStatePlacement,
@@ -1834,8 +1834,12 @@ impl Runtime {
         self.read_selected_copy(placement).await
     }
 
-    /// The copy of `placement` this node's store selects, whoever left it there, read as
-    /// [`Self::read_transferred_copy`] reads one. `None` when the store holds none.
+    /// The copy of `placement` this node's store selects, whoever left it there, read whole under
+    /// one `restore_metadata` charge of its exact length, which the caller holds while the unit
+    /// decodes the copy. The charge waits for room while holding nothing of the class, and covers
+    /// exactly the copy read: when another copy replaced the one described while the charge
+    /// waited, the charge is given back and taken again for that copy. `None` when the store
+    /// holds none.
     async fn read_selected_copy(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2025,8 +2029,8 @@ impl Runtime {
 
     /// What the live state `state` publishes for `placement` when its revision is after
     /// `after_lsm`, encoded from its current generation. Materialized state travels as a sealed
-    /// stream, guest saves and lifecycles are already held, and a reorderer's held rows are read
-    /// from the store, so none of them has one.
+    /// stream, a guest's save is copied as the bytes the guest returned, a lifecycle is already held,
+    /// and a reorderer's held rows are read from the store, so none of them has one.
     async fn live_state_snapshot(
         &self,
         placement: &RuntimeStatePlacement,
@@ -2821,6 +2825,7 @@ impl Runtime {
     }
 }
 
+mod assignment_watch;
 #[cfg(feature = "benchmarks")]
 pub mod benchmark;
 mod branch_offers;

@@ -555,16 +555,17 @@ lifetimes when a broker stops answering.
   the credit it holds. A batch that two kinds hold counts in both lines, and memory only other work
   keeps alive counts in none, so the lines need not add up to `nervix_held_memory_bytes`. No label
   names a branch.
-  The `state` holder covers stateful processors, materialized relay records, retained
-  publications and loaded lookup tables. It includes distinct Arrow backing allocations held by
-  state on this server and a lookup reader's long-line reservation while the reader holds it.
-  The `sessions` holder covers each loaded model session once, however many branches run it, its
-  retained working memory included; `runs` the working memory each model run is admitted with, while
-  it runs; and `guests` what every live WASM guest's linear memory and table are charged, scratch
-  guests included. The state tensors a session that keeps its working memory returns to a branch
-  live in its pool, so they count in the `state` line and in the total through the session.
-  [What A Model Session Holds](capacity-planning.md#what-a-model-session-holds) and [Guest Memory On
-  A Node](wasm-processor-guests.md#guest-memory-on-a-node) say how they are measured.
+  The `state` holder covers stateful processors, the saves of WASM guests, materialized relay
+  records, retained publications and loaded lookup tables. It includes distinct Arrow backing
+  allocations held by state on this server and a lookup reader's long-line reservation while the
+  reader holds it. The `sessions` holder covers each loaded model session once, however many
+  branches run it, its retained working memory included; `runs` the working memory each model run is
+  admitted with, while it runs; and `guests` what every live WASM guest's linear memory and table
+  are charged, scratch guests included. The state tensors a session that keeps its working memory
+  returns to a branch live in its pool, so they count in the `state` line and in the total through
+  the session. [What A Model Session Holds](capacity-planning.md#what-a-model-session-holds) and
+  [Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node) say how they are
+  measured.
 - `nervix_graph_node_private_state_bytes` and `nervix_graph_node_shared_state_input_bytes`:
   resident state of a graph node on this server, with `domain`, `kind` and `node` labels.
   Shared input includes the full capacity of each backing allocation once across the live
@@ -674,12 +675,12 @@ bytes, their key count and the allowance the node configured or derived from its
 `nervix_restore_keyspaces_disk_bytes` is the disk allocation of the shared checkpoint keyspaces, and
 `nervix_restore_staging_sweeps_total` counts those sweeps; these read zero until the node's first
 sweep completes. `nervix_restore_staging_reclaimed_bytes_total` counts every byte the maintenance
-reclaimed: what completed sweeps removed, the released chunk sets it reclaimed outside a sweep, and
-the chunk sets a newer checkpoint replaced, which its header switch removed. Archive retention
-publishes `nervix_restore_archive_bytes`, the staged bytes of the restore archives this node retains
-for a restore to read or resume, at its last pass. Backups have no metric family of their own: their
-transfers appear in the interconnection series and their conversions in the `bulk` and
-`restore_metadata` memory classes. [Backup And
+reclaimed: what completed sweeps removed, the released and purged chunk sets it reclaimed outside a
+sweep, and the chunk sets a newer checkpoint replaced, which its header switch removed. Archive
+retention publishes `nervix_restore_archive_bytes`, the staged bytes of the restore archives this
+node retains for a restore to read or resume, at its last pass. Backups have no metric family of
+their own: their transfers appear in the interconnection series and their conversions in the `bulk`
+and `restore_metadata` memory classes. [Backup And
 Restore](backup-and-restore.md#restore-checkpoint-storage-quota-and-metrics) defines each series.
 
 <a id="connector-interactions"></a>

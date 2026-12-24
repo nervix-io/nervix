@@ -4665,6 +4665,13 @@ impl Cluster {
         );
     }
 
+    pub(crate) fn fail_next_wasm_reset_readiness_publication(&self, domain: &str) {
+        self.fault_injection
+            .fail_next_wasm_reset_readiness_publication(
+                nervix_models::DomainName::parse(domain).expect("a scenario domain is valid"),
+            );
+    }
+
     pub(crate) fn fail_wasm_reset_publications(&self, domain: &str) {
         self.fault_injection.fail_wasm_reset_publications(
             nervix_models::DomainName::parse(domain).expect("a scenario domain is valid"),

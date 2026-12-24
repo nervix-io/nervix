@@ -15,9 +15,8 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use ahash::{HashSet, RandomState};
+use ahash::{HashMap, HashSet};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
-use indexmap::IndexMap;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_interconnect::{BranchCheckpointCursor, RuntimeState};
@@ -260,8 +259,8 @@ impl ReplicatedBranchLifecycle {
 pub(super) struct AnnouncedCheckpoints {
     /// The newest branch lifecycle revision the owner announced.
     pub(super) lifecycle: Option<CheckpointRevision>,
-    /// The newest checkpoint the owner announced for each branch, in the order in which it first
-    /// announced one of the branch. Unparametrized work is the absent key.
+    /// The newest checkpoint the owner announced for each branch. Unparametrized work is the absent
+    /// key.
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -269,7 +268,7 @@ pub(super) struct AnnouncedCheckpoints {
             reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
         )
     )]
-    pub(super) branches: IndexMap<Option<BranchKey>, AnnouncedCheckpoint, RandomState>,
+    pub(super) branches: HashMap<Option<BranchKey>, AnnouncedCheckpoint>,
     /// The newest offer of what changed among the entity's branches, when the owner made one.
     pub(super) changed: Option<ChangedBranches>,
     /// Whether a sync wants the newest of everything the owner holds of the entity. An offer names

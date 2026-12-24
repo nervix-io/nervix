@@ -59,7 +59,7 @@ use crate::{
             deduplicator, unique_users, user_schema,
         },
         spawn_processor_node_runtime_with_handoffs,
-        state_replication::InProcessOwner,
+        state_replication::{FollowedEntity, InProcessOwner},
         string_branch_key,
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -326,15 +326,14 @@ impl CheckedServer {
             let copies = copies.clone();
             let shutdown = self.shutdown().subscribe();
             async move {
+                let followed = FollowedEntity {
+                    branch_lru: list,
+                    lifecycle,
+                    branch_states: Some(RuntimeStateKind::Deduplicator),
+                    copies,
+                };
                 runtime
-                    .follow_branch_states(
-                        asked,
-                        list,
-                        lifecycle,
-                        Some(RuntimeStateKind::Deduplicator),
-                        copies,
-                        shutdown,
-                    )
+                    .follow_branch_states(&asked, &followed, shutdown)
                     .await;
             }
         });

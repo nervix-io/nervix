@@ -23,7 +23,7 @@ Feature: Forced recovery during destination startup
       """
       {"tenant":"beta","sequence":1}
       """
-    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have committed revision 1 with 1 confirmed replicas
+    Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on 1 replicas
     When runtime installation on node "{{promoted_replica}}" is paused
     And node "{{promoted_replica}}" resumes its runtime installation when forced recovery finds no schedule
     And the cluster is restarted

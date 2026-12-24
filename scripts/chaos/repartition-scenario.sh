@@ -460,9 +460,6 @@ repartition_milestone() {
     wait_for 'stateful outputs stable' 60 stateful_outputs_stable "${milestone_dir}/outputs.json" \
         || repartition_fail product 'stateful outputs kept changing after the source drained'
     local reader="${node_hosts[0]}"
-    wait_for 'WASM checkpoints committed and replica-confirmed' 60 \
-        stateful_checkpoints_committed "${reader}" "${milestone_dir}/wasm-checkpoints.json" \
-        || repartition_fail product 'the WASM processor did not report committed, replica-confirmed checkpoints at the milestone'
     wait_for "materialized profile version ${stateful_profile_milestone} for both branches" 60 \
         stateful_profiles_at "${stateful_profile_milestone}" "${reader}" "${milestone_dir}/profiles" \
         || repartition_fail product 'the materialized relay did not hold the milestone profile version'
@@ -474,6 +471,11 @@ repartition_milestone() {
     stateful_sync "${sync_level}" "${milestone_dir}/sync.txt" \
         || repartition_fail product "SYNC ${sync_level} did not reach its level at the milestone; see repartition/milestone/sync.txt"
     sync_answered_ms="$(epoch_ms)"
+    # The guest's own state page shows what the answer said of the guest. It counts a copy once the
+    # replica's report has reached the owner, which can be a moment after the answer.
+    wait_for "the newest guest saves on the owner's disk and every replica" 60 \
+        stateful_guest_saves_copied "${reader}" "${milestone_dir}/wasm-saves.json" \
+        || repartition_fail product "the WASM processor did not report its newest saves on the owner's disk and every replica at the milestone"
     stateful_outputs_stable "${milestone_dir}/outputs-after-sync.json" \
         && cmp -s "${milestone_dir}/outputs.json" "${milestone_dir}/outputs-after-sync.json" \
         || repartition_fail product 'stateful outputs changed while the milestone was saved'
@@ -484,17 +486,17 @@ repartition_milestone() {
         --arg sync_level "${sync_level}" \
         --argjson sync_ms "$((sync_answered_ms - sync_started_ms))" \
         --slurpfile outputs "${milestone_dir}/outputs-after-sync.json" \
-        --slurpfile checkpoints "${milestone_dir}/wasm-checkpoints.json" \
+        --slurpfile saves "${milestone_dir}/wasm-saves.json" \
         --slurpfile profiles "${milestone_dir}/profiles.json" \
         '{source_records: $records,
           committed: (if $partitioning == "inherited-group" then {chaos_stateful: $records} else null end),
           acknowledged: (if $partitioning == "inherited" then "the counted output held one row for each source record" else "committed by the consumer group" end),
           outputs: $outputs[0],
           sync: {level: $sync_level, answered_after_ms: $sync_ms},
-          wasm_checkpoints: $checkpoints[0].checkpoints,
+          wasm_saves: [$saves[0].units[].wasm | {checkpoints, branches: [.branches[].checkpoint]}],
           materialized_profiles: $profiles[0],
           evidence: ["milestone/state-acknowledged.txt", "milestone/outputs.json",
-                     "milestone/wasm-checkpoints.txt", "milestone/profiles.txt", "milestone/sync.txt",
+                     "milestone/profiles.txt", "milestone/sync.txt", "milestone/wasm-saves.txt",
                      "milestone/outputs-after-sync.json"]}' \
         >"${case_dir}/milestone.json"
 }

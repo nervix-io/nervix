@@ -304,7 +304,7 @@ async fn a_lower_numbered_save_of_another_route_leaves_replicas_the_newer_lifecy
         .await
         .assured("the reader's storage reads the lifecycle")
         .assured("a replica that holds nothing is sent the lifecycle");
-    assert_eq!(sent.lsm(), 5);
+    assert_eq!(sent.describe().await.lsm, 5);
 }
 
 /// A suspended reader that kept no lifecycle has no branches, and carries an empty lifecycle

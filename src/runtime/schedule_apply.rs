@@ -1647,9 +1647,9 @@ impl Runtime {
         let processor_plans = self
             .bind_installed_processor_plans(domain, &revision)
             .await?;
-        // A reset's new generation must be visible before its supervisor writes the generation's
-        // initial checkpoint. Publishing the identity first is safe because the selected inputs
-        // remain fenced until the same schedule reaches Ready.
+        // A reset's new generation must be visible before its supervisor saves the generation's
+        // first state. Publishing the identity first is safe because the selected inputs remain
+        // fenced until the same schedule reaches Ready.
         self.install_state_identities(&revision);
         let endpoints = self.current_domain_endpoints(domain, &revision).await;
         self.apply_dynamic_model_updates(domain, &revision, updates)

@@ -50,9 +50,9 @@ def unit_answer:
                  checkpoints: {total: .wasm.total, failed: .wasm.failed},
                  recoveries: {total: 0},
                  branches: [.wasm.checkpoints[] | {branch: [range(0; 32) | 9],
-                            checkpoint: {generation: 1, committed_revision: ., latest_revision: .,
-                                         stage: "replica_confirmed", required_replicas: 1,
-                                         confirmed_replicas: 1}}]}} end);
+                            checkpoint: {generation: 1, published_revision: ., persisted_revision: .,
+                                         replicas: [{node: "node-2", replicated_revision: .}],
+                                         latest_save_failed: false}}]}} end);
 def ordered: $spec.family == "reorderer";
 def table_answer:
     [$spec.units[] as $unit | ($unit.rows // [])[] | . + {partition: ($unit.unit | partition_num)}] as $rows

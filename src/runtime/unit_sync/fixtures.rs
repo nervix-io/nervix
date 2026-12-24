@@ -23,6 +23,7 @@ use fjall::Database;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::DomainOffsetPosition;
 use nervix_execution::Executor;
+use nervix_interconnect::Transport;
 use nervix_models::{
     CheckpointLineage, CheckpointRevision, ClusterNodeName, DataPlaneSettingOverrides,
     DataPlaneSettings, DomainName, Model, ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType,
@@ -35,7 +36,7 @@ use nervix_primitives::{
 use tempfile::TempDir;
 
 use crate::{
-    application::test_fixtures::test_interconnect,
+    application::test_fixtures::TestCertificateAuthority,
     runtime::{
         AckOutcome, AckSet, OwnerEntry, RelayRecordBatch, ReplicatedKafkaOffsetState,
         ReplicatedMaterializedRelayState, Runtime, RuntimeEnvironment, RuntimeSettings,
@@ -51,6 +52,9 @@ pub(super) const WAIT: Duration = Duration::from_secs(30);
 
 /// Longer than any test waits.
 const HOUR: Duration = Duration::from_secs(3_600);
+
+/// The cluster of every server a test starts.
+pub(super) const CLUSTER: &str = "test";
 
 /// The server that owns every unit of the graph.
 pub(super) const OWNER: &str = "node-1";
@@ -195,6 +199,10 @@ pub(super) struct SyncedServer {
     pub(super) directory: TempDir,
     /// The name under which the cluster knows the server.
     pub(super) local: ClusterNodeName,
+    /// The server's connections to the others of its cluster.
+    pub(super) transport: Transport,
+    /// Certifies the servers of the cluster.
+    pub(super) authority: TestCertificateAuthority,
 }
 
 impl SyncedServer {
@@ -239,10 +247,11 @@ impl SyncedServer {
             .assured("the runtime opens its state store");
         let local = named::<ClusterNodeName>(name);
         // Membership lists this server alone, so a round that asks a unit's owner for its state
-        // ends at once, and a task that stops does not wait for an answer nobody gives.
-        let interconnect = test_interconnect("test", &local).await;
-        interconnect.replace_live_nodes(&BTreeSet::from([local.clone()]));
-        attach_loopback_cluster_over(&runtime, &local, interconnect).await;
+        // waits for that server to come back, and ends at once when its task is told to stop.
+        let authority = TestCertificateAuthority::generate();
+        let transport = authority.interconnect(CLUSTER, &local).await;
+        transport.replace_live_nodes(&BTreeSet::from([local.clone()]));
+        attach_loopback_cluster_over(&runtime, &local, transport.clone()).await;
         let domain = crate::runtime::domain("default");
         runtime.sync_domains(&BTreeMap::from([(
             domain.clone(),
@@ -253,6 +262,8 @@ impl SyncedServer {
             domain,
             directory,
             local,
+            transport,
+            authority,
         }
     }
 

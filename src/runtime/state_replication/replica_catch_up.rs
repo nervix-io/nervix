@@ -15,8 +15,9 @@
     nervix_lint,
     nervix::context(
         recurring,
-        reason = "a replica task's catch-up round runs when the task starts, on every owner \
-                  announcement that wakes it and when a sync finds this node's copy behind"
+        reason = "a replica task's catch-up round runs when the task starts, on every offer of \
+                  the owner that wakes it, when a sync finds this node's copy behind, and on a \
+                  schedule one of its branches waits for"
     )
 )]
 
@@ -81,8 +82,9 @@ pub(in crate::runtime) trait StateOwner: Send + Sync {
     fn acknowledge(&self, placement: &RuntimeStatePlacement, revision: CheckpointRevision);
 }
 
-/// The owner of the state one replica task keeps, asked and told over the interconnect. The task
-/// holds it for as long as it runs.
+/// The owner of the state one replica task keeps, asked and told over the interconnect. A
+/// request runs until the owner answers, or until the task is told to stop while the owner is
+/// away. The task holds this for as long as it runs.
 pub(in crate::runtime) struct RemoteStateOwner {
     runtime: Runtime,
     node: ClusterNodeName,
@@ -93,6 +95,8 @@ pub(in crate::runtime) struct RemoteStateOwner {
     /// Ends the acknowledgements that wait for the owner's return once the replica task ended,
     /// whether it was told to stop or was cancelled.
     replica_ended: CancellationToken,
+    /// Turns true once the replica task is told to stop.
+    stop: watch::Receiver<bool>,
 }
 
 impl RemoteStateOwner {
@@ -103,12 +107,14 @@ impl RemoteStateOwner {
         node: ClusterNodeName,
         replica: ClusterNodeName,
         lifecycle: Arc<ReplicatedBranchLifecycle>,
+        stop: watch::Receiver<bool>,
     ) -> Self {
         Self {
             runtime,
             node,
             replica,
             lifecycle,
+            stop,
             replica_ended: CancellationToken::new(),
         }
     }
@@ -137,6 +143,7 @@ impl StateOwner for RemoteStateOwner {
         self.runtime
             .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                 &self.node,
+                &self.stop,
                 || {
                     self.runtime
                         .request_state_sync_with_deadline(&self.node, placement, after, None)
@@ -156,6 +163,7 @@ impl StateOwner for RemoteStateOwner {
         self.runtime
             .until_owner_answers::<nervix_interconnect::StateSyncRequest, _, _, _, _>(
                 &self.node,
+                &self.stop,
                 || {
                     self.runtime
                         .request_state_snapshot_with_deadline(&self.node, placement, after, None)
@@ -183,9 +191,13 @@ impl StateOwner for RemoteStateOwner {
             lifecycle: lifecycle.to_remote(),
             after,
         };
-        let response = dispatcher
-            .retry::<BranchCheckpointListingRequest>(&self.node)
-            .until_answered(|| dispatcher.request(&self.node, request.clone()))
+        let response = self
+            .runtime
+            .until_owner_answers::<BranchCheckpointListingRequest, _, _, _, _>(
+                &self.node,
+                &self.stop,
+                || dispatcher.request(&self.node, request.clone()),
+            )
             .await
             .change_context_lazy(request_failed)?;
         let listing = response.result.map_err(|failure| {
@@ -234,6 +246,8 @@ pub(in crate::runtime) enum CatchUpRound {
     /// The owner's offer of a checkpoint or of what changed among the entity's branches, or a sync
     /// that finds this node's copy behind.
     Offered,
+    /// The schedule this node installed while a branch waited for the one that names its state.
+    Scheduled,
 }
 
 /// One planned step of a round, and what happened to it.
@@ -248,9 +262,10 @@ impl Runtime {
     /// The task synchronizes the entity's branch lifecycle, which it keeps in `lifecycle`, and,
     /// when the entity keeps state per branch, reads what changed in the owner's catalog of the
     /// entity's branch checkpoints since its previous round. Only the branches that changed, that
-    /// the lifecycle names for the first time, that the owner announced, or whose earlier step
-    /// failed are looked at, so a round in which no branch changed sends two requests however
-    /// many branches the entity has, and reaches no shared map for any branch.
+    /// the lifecycle names for the first time, that the owner announced, whose earlier step
+    /// failed, or that wait for this node's next schedule are looked at, so a round in which no
+    /// branch changed sends two requests however many branches the entity has, and reaches no
+    /// shared map for any branch.
     pub(super) async fn catch_up_replica_branches(
         &self,
         owner: &impl StateOwner,
@@ -263,10 +278,10 @@ impl Runtime {
         let announced = lifecycle.take_announcements();
         // An owner's offer of what changed among the entity's branches names the lifecycle its
         // replicas are to hold and how far its catalog reached, so a round it alone starts asks only
-        // for what this replica lacks of either. The first round, a round an offered checkpoint
-        // starts and a round a sync wants ask for both.
+        // for what this replica lacks of either, unless a sync wants the newest of both. Every other
+        // round asks for both.
         let offered = match round {
-            CatchUpRound::First => None,
+            CatchUpRound::First | CatchUpRound::Scheduled => None,
             CatchUpRound::Offered if announced.lifecycle.is_some() || announced.newest_wanted => {
                 None
             }
@@ -457,7 +472,12 @@ impl Runtime {
             branch_key: step.branch.clone(),
         };
         if !lifecycle.placement_is_current(&placement) {
-            return StepOutcome::Stale;
+            debug!(
+                %placement,
+                revision = ?step.target,
+                "the owner has a checkpoint of a state this node's schedule does not name"
+            );
+            return StepOutcome::Unscheduled;
         }
         let held = match step.held {
             Some(held) => held,
@@ -510,6 +530,19 @@ impl Runtime {
             .await
         {
             Ok(installed) => StepOutcome::Settled(installed),
+            Err(error)
+                if matches!(
+                    error.current_context(),
+                    RuntimeStateOperationError::Authority
+                ) =>
+            {
+                debug!(
+                    %placement,
+                    error = %format_args!("{error:#}"),
+                    "this node installed another schedule while it fetched a checkpoint"
+                );
+                StepOutcome::Overtaken(held)
+            }
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to install replicated branch state checkpoint");
                 // A store that failed a write takes none after it, so this replica cannot take
