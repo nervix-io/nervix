@@ -29,11 +29,9 @@ use nervix_models::{ClusterNodeIdentity, ClusterNodeName};
 use nervix_primitives::sync::{Arc, CancellationToken, watch};
 
 use super::{
-    ApplicationProgressState, ApplicationRevisionParticipants, ApplicationRevisionPhase,
-    BarrierNode, CompletionExchanges, LeaderView,
+    ApplicationProgressState, CompletionExchanges, LeaderView,
     exchanges::{CompletionWire, ExchangeEnd},
-    model::{ModelAvailability, ModelLeadership, REVISION, identity, ready, tenure},
-    wait_for_application_revision,
+    model::{ModelAvailability, ModelLeadership, ModelNode, REVISION, identity, ready, tenure},
 };
 
 /// How long a test waits for an answer that must come.
@@ -46,12 +44,6 @@ async fn settle() {
     for _ in 0..SETTLING_YIELDS {
         nervix_primitives::task::yield_now().await;
     }
-}
-
-fn far_deadline() -> nervix_primitives::time::Instant {
-    nervix_primitives::time::Instant::now()
-        .checked_add(Duration::from_secs(3_600))
-        .assured("an hour from now is a representable instant")
 }
 
 #[nervix_primitives::test]
@@ -313,33 +305,6 @@ impl CompletionWire for ModelWire {
             exchange: OpenExchange::Record(node.clone()),
         };
         Ok(answering.record_differing_from(held.as_ref()).await)
-    }
-}
-
-/// A node whose barriers a test runs: what they read and the exchanges they share.
-struct ModelNode {
-    leadership: ModelLeadership,
-    availability: ModelAvailability,
-    exchanges: CompletionExchanges,
-    progress: ApplicationProgressState,
-}
-
-impl ModelNode {
-    async fn wait_for_ready_revision(&self) -> bool {
-        wait_for_application_revision(
-            BarrierNode {
-                leadership: &self.leadership,
-                availability: &self.availability,
-                exchanges: &self.exchanges,
-                progress: &self.progress,
-            },
-            REVISION,
-            ApplicationRevisionPhase::RuntimeReady,
-            ApplicationRevisionParticipants::EveryLiveNode,
-            far_deadline(),
-        )
-        .await
-        .is_ok()
     }
 }
 
