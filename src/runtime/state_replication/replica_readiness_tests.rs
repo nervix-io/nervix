@@ -195,11 +195,7 @@ impl StateOwner for DamagingOwner {
 impl ReplicaAndOwner {
     /// The replica hears from `source`, which owns the state `placement` names or did so once, of
     /// its first copy.
-    fn replica_hears_of_a_copy(
-        &self,
-        source: &ClusterNodeName,
-        placement: &RuntimeStatePlacement,
-    ) {
+    fn replica_hears_of_a_copy(&self, source: &ClusterNodeName, placement: &RuntimeStatePlacement) {
         self.runtime.handle_state_checkpoint_available(
             source,
             StateCheckpointAvailable {
@@ -214,8 +210,7 @@ impl ReplicaAndOwner {
     fn replica_installs_its_schedule(&self) {
         install_schedule(&self.runtime, &self.owner, &[&self.replica]);
         let _copy = held_position(&self.runtime, &self.owner, &self.replica, &self.replica);
-        self.runtime
-            .say_ready_if_declined(&self.owner, &position());
+        self.runtime.say_ready_if_declined(&self.owner, &position());
     }
 
     /// What the owner hears next of whether its replica takes the offers of some state.
@@ -304,11 +299,7 @@ async fn a_replica_whose_unit_was_put_back_tells_the_owner_it_refused_meanwhile(
     );
     // The owner has the unit all the time, so it names the unit's list of branches.
     let owner = Runtime::default();
-    owner.install_state_identity_for_unit(
-        &revision,
-        &partition.node,
-        nervix_models::Unit::SINGLE,
-    );
+    owner.install_state_identity_for_unit(&revision, &partition.node, nervix_models::Unit::SINGLE);
     let branches = owner
         .state_placement(
             &partition.domain,
@@ -722,6 +713,9 @@ async fn a_refusal_of_a_relays_former_copies_does_not_stop_the_offers_of_its_pre
         "the owner stops offering the present copies because the former ones were refused"
     );
     nodes.owner_hears_a_refusal(&present, run, 2);
-    assert_eq!(rows.replication().ready_replicas(&replicas), BTreeSet::new());
+    assert_eq!(
+        rows.replication().ready_replicas(&replicas),
+        BTreeSet::new()
+    );
     nodes.shut_down().await;
 }

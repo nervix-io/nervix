@@ -186,10 +186,8 @@ impl ReplicaReadinessLedger {
     /// left behind.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(
-            reason = "the decision looks at published assignments and routes, takes no lock and \
-                      never waits"
-        )
+        nervix::dispatch(reason = "the decision looks at published assignments and routes, \
+                                   takes no lock and never waits")
     )]
     fn note(
         &self,
@@ -342,10 +340,8 @@ impl ReplicaReadinessLedger {
     /// wakes the wait, and each further send follows a change of membership or a newer answer.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(
-            reason = "the caller supplies the send to the owner and the wait for its return; each \
-                      is analysed where it is written"
-        )
+        nervix::dispatch(reason = "the caller supplies the send to the owner and the wait for \
+                                   its return; each is analysed where it is written")
     )]
     async fn until_heard<Sent, Returned>(
         &self,
@@ -742,8 +738,10 @@ mod tests {
     #[test]
     fn refused_owners_are_told_in_the_order_they_were_refused() {
         let ledger = ReplicaReadinessLedger::default();
-        let refused = ["node-6", "node-2", "node-8", "node-1", "node-5", "node-3", "node-7", "node-4"]
-            .map(offers_of);
+        let refused = [
+            "node-6", "node-2", "node-8", "node-1", "node-5", "node-3", "node-7", "node-4",
+        ]
+        .map(offers_of);
         for offers in &refused {
             assert_eq!(
                 ledger.offer_let_go(offers, HISTORY, || false),

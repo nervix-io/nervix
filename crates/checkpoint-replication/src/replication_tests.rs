@@ -65,7 +65,10 @@ fn a_new_owner_history_discards_high_old_progress_and_late_acknowledgements() {
         .assured("the new owner can offer its lower number");
     drop(former_announcer);
     assert_eq!(announcer.lineage(), Some(current));
-    assert_eq!(announcer.next(|| nodes(&["node-2"])), offered(2, &["node-2"]));
+    assert_eq!(
+        announcer.next(|| nodes(&["node-2"])),
+        offered(2, &["node-2"])
+    );
     replication.record_in_line(&replica, CheckpointRevision::new(current, 2));
     assert_eq!(
         replication.with_progress(|progress| progress.held(&replica)),
@@ -108,7 +111,10 @@ fn one_announcer_offers_the_newest_revision_to_the_replicas_that_lack_it() {
         replication.offer(2).is_none(),
         "a second offer joins the running announcer"
     );
-    assert_eq!(announcer.next(|| replicas.clone()), offered(3, &["node-2", "node-3"]));
+    assert_eq!(
+        announcer.next(|| replicas.clone()),
+        offered(3, &["node-2", "node-3"])
+    );
 
     replication.record(&node("node-2"), 3);
     assert!(replication.offer(5).is_none());
@@ -130,7 +136,10 @@ fn a_revision_is_offered_to_each_replica_once() {
     let mut announcer = replication
         .offer(3)
         .assured("an idle replication starts an announcer");
-    assert_eq!(announcer.next(|| replicas.clone()), offered(3, &["node-2", "node-3"]));
+    assert_eq!(
+        announcer.next(|| replicas.clone()),
+        offered(3, &["node-2", "node-3"])
+    );
     assert_eq!(
         announcer.next(|| replicas.clone()),
         AnnouncerStep::Finished,
@@ -139,7 +148,10 @@ fn a_revision_is_offered_to_each_replica_once() {
     let mut next = replication
         .offer(4)
         .assured("an offer after the announcement ended starts another announcer");
-    assert_eq!(next.next(|| replicas.clone()), offered(4, &["node-2", "node-3"]));
+    assert_eq!(
+        next.next(|| replicas.clone()),
+        offered(4, &["node-2", "node-3"])
+    );
 }
 
 #[test]
@@ -380,7 +392,10 @@ fn a_cancelled_announcer_hands_its_announcement_back() {
     let mut successor = replication
         .offer(2)
         .assured("an announcement handed back starts another announcer");
-    assert_eq!(successor.next(|| nodes(&["node-2"])), offered(2, &["node-2"]));
+    assert_eq!(
+        successor.next(|| nodes(&["node-2"])),
+        offered(2, &["node-2"])
+    );
 }
 
 #[test]
@@ -866,10 +881,7 @@ impl ReplicationProperty {
                 "a replica takes offers as its newest switch said"
             );
             if let (Some(live), Some((said_in, _, false))) = (expected.live, expected.said) {
-                assert_eq!(
-                    said_in, live,
-                    "a refusal ends with the run that made it"
-                );
+                assert_eq!(said_in, live, "a refusal ends with the run that made it");
             }
         }
         let holding = self.holding_counts();

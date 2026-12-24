@@ -45,8 +45,7 @@ fn publish(publication: &SubscriptionInterestPublication, run: ClusterNodeIncarn
 
 /// Makes every offer of `announcer` to the replica, whose present run takes and confirms it.
 fn deliver(replication: &CheckpointReplication, mut announcer: Announcer) {
-    while let AnnouncerStep::Offer { revision, .. } =
-        announcer.next(|| BTreeSet::from([replica()]))
+    while let AnnouncerStep::Offer { revision, .. } = announcer.next(|| BTreeSet::from([replica()]))
     {
         replication.record(&replica(), revision);
     }

@@ -508,9 +508,9 @@ impl Runtime {
         };
         match readiness {
             nervix_interconnect::ReplicaReadiness::NotReady => {
-                state.replication().replica_not_ready(source, switch, || {
-                    dispatcher.live_node_incarnation(source)
-                });
+                state
+                    .replication()
+                    .replica_not_ready(source, switch, || dispatcher.live_node_incarnation(source));
                 false
             }
             nervix_interconnect::ReplicaReadiness::Ready => {

@@ -356,8 +356,9 @@ impl CheckpointReplication {
     )]
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(reason = "the caller supplies one synchronous read of its published \
-                                   member list")
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous read of its published member list"
+        )
     )]
     pub fn replica_not_ready(
         &self,
@@ -595,13 +596,11 @@ impl Announcer {
     )]
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(reason = "the caller supplies one synchronous read of its published \
-                                   assignment")
+        nervix::dispatch(
+            reason = "the caller supplies one synchronous read of its published assignment"
+        )
     )]
-    pub fn next(
-        &mut self,
-        replicas: impl FnOnce() -> BTreeSet<ClusterNodeName>,
-    ) -> AnnouncerStep {
+    pub fn next(&mut self, replicas: impl FnOnce() -> BTreeSet<ClusterNodeName>) -> AnnouncerStep {
         let mut state = self.shared.state();
         if state.lineage != self.lineage {
             self.finished = true;

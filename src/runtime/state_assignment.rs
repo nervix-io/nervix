@@ -59,7 +59,10 @@ impl ScheduledStateAssignment {
 
     /// The replicas this assignment gives its unit while it makes `local` the unit's owner, as
     /// [`Self::owned_replicas`] tells the owner of one of the unit's placements.
-    fn replicas_of_owned_unit(&self, local: &ClusterNodeName) -> Option<&BTreeSet<ClusterNodeName>> {
+    fn replicas_of_owned_unit(
+        &self,
+        local: &ClusterNodeName,
+    ) -> Option<&BTreeSet<ClusterNodeName>> {
         let owners = self.checkpoint_owners.as_ref()?;
         match owners.primary.as_ref() {
             Some(primary) if primary != local => return None,
