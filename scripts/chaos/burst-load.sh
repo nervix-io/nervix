@@ -12,16 +12,23 @@
 # A payload line of a burst fixture is one Kafka message: one record, or a JSON array of records
 # that the ingestor's codec unfolds. Every record carries an event_id that no other record of the
 # run carries, like every fixture the ledger verifiers judge.
+#
+# A burst can be placed as well: the producer chooses the partition of the topic for every record. A
+# line of its fixture is an object with that partition and the record, {"partition": 3, "record": {}}.
 
 # Produces every line of FIXTURE as one Kafka message to TOPIC, as burst NAME: at-once with one kcat
-# call, the default ARRIVAL, or one-by-one with a call for each line. The topic's end offset must advance by exactly the fixture's lines. Each burst appends its record
-# to traffic/NAME-bursts.ndjson, and the first burst of NAME declares the load in the manifest as a
-# load of shape burst. A producer that fails, or a topic that took another count, fails the burst.
+# call, the default ARRIVAL, one-by-one with a call for each line, or placed, each record in the
+# partition its line names, out of the PARTITIONS the topic has. The topic's end offset must advance by
+# exactly the fixture's lines. Each burst appends its record to traffic/NAME-bursts.ndjson, and the
+# first burst of NAME declares the load in the manifest as a load of shape burst. A producer that
+# fails, or a topic that took another count, fails the burst.
 burst_load_produce() {
     local name="$1"
     local topic="$2"
     local fixture="$3"
     local arrival="${4:-at-once}"
+    local end=(topic_end_offset "${topic}")
+    local input="${fixture}"
     local producer=(kcat -b broker:9092 -P -t "${topic}")
     if [[ "${arrival}" == one-by-one ]]; then
         # The loop runs in the container, so its expansions belong to that shell.
@@ -36,21 +43,37 @@ burst_load_produce() {
     if [[ -s "${bursts}" ]]; then
         burst=$(($(wc -l <"${bursts}") + 1))
     fi
+    if [[ "${arrival}" == placed ]]; then
+        end=(burst_load_placed_end "${topic}" "$5")
+        input="${artifact_dir}/traffic/${name}-burst-${burst}.tsv"
+        jq -r '"\(.partition)\t\(.record | tojson)"' "${fixture}" >"${input}" \
+            || { printf 'burst %s holds a line that places no record\n' "${name}" >&2; return 1; }
+        # A kcat call writes to one partition, so the records of each partition get a call of their own.
+        # shellcheck disable=SC2016
+        producer=(compose run --rm --no-deps -T --entrypoint /bin/sh kcat -c
+            'placed="$(mktemp -d)" || exit 1
+            while IFS="$(printf "\t")" read -r partition record; do
+                printf "%s\n" "${record}" >>"${placed}/${partition}" || exit 1
+            done
+            for partition in "${placed}"/*; do
+                kcat -b broker:9092 -P -t "$1" -p "${partition##*/}" <"${partition}" || exit 1
+            done' producer "${topic}")
+    fi
     local payloads records
     payloads="$(wc -l <"${fixture}")"
     records="$(jq -s 'map(if type == "array" then length else 1 end) | add // 0' "${fixture}")" \
         || { printf 'burst %s holds a payload that is not JSON\n' "${name}" >&2; return 1; }
     ((payloads > 0)) || { printf 'burst %s has no payload\n' "${name}" >&2; return 1; }
     local before after
-    before="$(topic_end_offset "${topic}")" || return 1
+    before="$("${end[@]}")" || return 1
     [[ "${before}" =~ ^[0-9]+$ ]] || { printf 'the end offset of %s could not be read before burst %s\n' "${topic}" "${name}" >&2; return 1; }
     local started_ms ended_ms producer_status=0
     started_ms="$(epoch_ms)"
-    "${producer[@]}" <"${fixture}" \
+    "${producer[@]}" <"${input}" \
         >"${artifact_dir}/traffic/${name}-burst-${burst}.stdout" \
         2>"${artifact_dir}/traffic/${name}-burst-${burst}.stderr" || producer_status=$?
     ended_ms="$(epoch_ms)"
-    after="$(topic_end_offset "${topic}")" || return 1
+    after="$("${end[@]}")" || return 1
     [[ "${after}" =~ ^[0-9]+$ ]] || { printf 'the end offset of %s could not be read after burst %s\n' "${topic}" "${name}" >&2; return 1; }
     jq -nc --arg name "${name}" --arg topic "${topic}" --argjson burst "${burst}" \
         --arg arrival "${arrival}" --argjson payloads "${payloads}" --argjson records "${records}" \
@@ -78,6 +101,37 @@ burst_load_produce() {
             "${burst}" "${name}" "${topic}" "$((after - before))" "${payloads}" >&2
         return 1
     fi
+}
+
+# The records TOPIC holds in its PARTITIONS partitions together. It fails while the broker lists another
+# number of them.
+burst_load_placed_end() {
+    local topic="$1"
+    local partitions="$2"
+    local listing
+    listing="$(broker_offset_query /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server broker:9092 \
+        --topic "${topic}" 2>/dev/null)" || return 1
+    awk -F: -v topic="${topic}" -v partitions="${partitions}" '
+        $1 == topic && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { seen++; sum += $3 }
+        END { if (seen != partitions) { exit 1 } print sum }
+    ' <<<"${listing}"
+}
+
+# Reads every record TOPIC holds in its PARTITIONS partitions into OUTPUT, a line for each with the
+# partition it lies in, as the fixture of a placed burst has them.
+burst_load_placed_read() {
+    local topic="$1"
+    local partitions="$2"
+    local output="$3"
+    local end
+    end="$(burst_load_placed_end "${topic}" "${partitions}")" || return 1
+    if ((end > 0)); then
+        kcat -q -b broker:9092 -C -t "${topic}" -o beginning -c "${end}" \
+            -f '{"partition":%p,"record":%s}\n' >"${output}" 2>"${output%.ndjson}.stderr" || return 1
+    else
+        : >"${output}"
+    fi
+    [[ "$(wc -l <"${output}")" -eq "${end}" ]]
 }
 
 # Reconstructs the accepted-input ledger of burst load NAME from its TOPIC: every payload the topic

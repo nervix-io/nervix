@@ -1,0 +1,11 @@
+# Added to the deployment of the grown-topic scenario. A partition offers the keys that lie outside it
+# to their new partition at every branch expiration scan, the first of them one scan after the topic
+# grew. The scenario is about keys that nobody has offered yet, so this overlay leaves it a minute.
+x-minute-scan: &minute-scan
+  environment:
+    NERVIX_RUNTIME_BRANCH_EXPIRATION_SCAN: 60s
+
+services:
+  nervix-1: *minute-scan
+  nervix-2: *minute-scan
+  nervix-3: *minute-scan

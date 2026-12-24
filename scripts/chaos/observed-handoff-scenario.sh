@@ -31,6 +31,8 @@
 source "${script_dir}/recovery-scenario.sh"
 # shellcheck source=node-faults.sh
 source "${script_dir}/node-faults.sh"
+# shellcheck source=burst-load.sh
+source "${script_dir}/burst-load.sh"
 
 observed_handoff_domain=chaos_observed
 observed_handoff_input_topic=chaos_observed_input
@@ -61,41 +63,17 @@ observed_handoff_link_name() {
     printf '%s-link-%s\n' "${run_id}" "$1"
 }
 
-# The records every partition of the input topic holds, summed.
-observed_handoff_input_end() {
-    local listing
-    listing="$(broker_offset_query /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server broker:9092 \
-        --topic "${observed_handoff_input_topic}" 2>/dev/null)" || return 1
-    awk -F: -v topic="${observed_handoff_input_topic}" -v partitions="${observed_handoff_partitions}" '
-        $1 == topic && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { seen++; sum += $3 }
-        END { if (seen != partitions) { exit 1 } print sum }
-    ' <<<"${listing}"
-}
-
-# Produces burst BURST: one record to every partition of the input topic, each with a kcat call of
-# its own inside one container, because kcat writes one named partition per call. The topic must end
-# exactly that many records further on.
+# Produces burst BURST: one record to every partition of the input topic.
 observed_handoff_produce() {
     local burst="$1"
     local fixture="${artifact_dir}/fixtures/observed-handoff-${burst}.ndjson"
     jq -nc --arg run_id "${run_id}" --argjson burst "${burst}" \
         --argjson partitions "${observed_handoff_partitions}" \
         -f "${script_dir}/fixtures/generate-observed-handoff.jq" >"${fixture}"
-    # The dollars belong to the shell inside the container.
-    # shellcheck disable=SC2016
-    jq -r '"\(.partition)\t\(.record | tojson)"' "${fixture}" \
-        | compose run --rm --no-deps -T --entrypoint sh kcat -c '
-            while IFS="$(printf "\t")" read -r partition record; do
-                printf "%s\n" "${record}" | kcat -b broker:9092 -P -t "$1" -p "${partition}" || exit 1
-            done' sh "${observed_handoff_input_topic}" \
-            >"${artifact_dir}/traffic/observed-handoff-burst-${burst}.log" 2>&1 \
-        || observed_handoff_fail controller "burst ${burst} was not produced; see traffic/observed-handoff-burst-${burst}.log"
+    burst_load_produce observed-handoff "${observed_handoff_input_topic}" "${fixture}" \
+        placed "${observed_handoff_partitions}" \
+        || observed_handoff_fail controller "burst ${burst} was not produced; see traffic/observed-handoff-bursts.ndjson"
     observed_handoff_produced=$((observed_handoff_produced + observed_handoff_partitions))
-    local end
-    end="$(observed_handoff_input_end)" \
-        || observed_handoff_fail observation "the end of ${observed_handoff_input_topic} could not be read after burst ${burst}"
-    ((end == observed_handoff_produced)) \
-        || observed_handoff_fail controller "${observed_handoff_input_topic} holds ${end} records after burst ${burst}, expected ${observed_handoff_produced}"
 }
 
 # True once the output holds at least as many records as the source.

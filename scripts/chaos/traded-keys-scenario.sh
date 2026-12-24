@@ -114,13 +114,7 @@ traded_keys_produce() {
 
 # The readings every partition of the output topic holds, summed.
 traded_keys_readings_end() {
-    local listing
-    listing="$(broker_offset_query /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server broker:9092 \
-        --topic "${traded_keys_readings_topic}" 2>/dev/null)" || return 1
-    awk -F: -v topic="${traded_keys_readings_topic}" -v partitions="${traded_keys_readings_partitions}" '
-        $1 == topic && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ { seen++; sum += $3 }
-        END { if (seen != partitions) { exit 1 } print sum }
-    ' <<<"${listing}"
+    burst_load_placed_end "${traded_keys_readings_topic}" "${traded_keys_readings_partitions}"
 }
 
 # True once the output holds every reading produced so far and every pair they complete. Appends each
@@ -243,16 +237,8 @@ traded_keys_change() {
 # readings alone into CASE_DIR/delivered.ndjson.
 traded_keys_read_readings() {
     local case_dir="$1"
-    local end
-    end="$(traded_keys_readings_end)" || return 1
-    if ((end > 0)); then
-        kcat -q -b broker:9092 -C -t "${traded_keys_readings_topic}" -o beginning -c "${end}" \
-            -f '{"partition":%p,"record":%s}\n' \
-            >"${case_dir}/placed.ndjson" 2>"${case_dir}/placed.stderr" || return 1
-    else
-        : >"${case_dir}/placed.ndjson"
-    fi
-    [[ "$(wc -l <"${case_dir}/placed.ndjson")" -eq "${end}" ]] || return 1
+    burst_load_placed_read "${traded_keys_readings_topic}" "${traded_keys_readings_partitions}" \
+        "${case_dir}/placed.ndjson" || return 1
     jq -c '.record' "${case_dir}/placed.ndjson" >"${case_dir}/delivered.ndjson"
 }
 

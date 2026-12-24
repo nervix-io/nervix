@@ -262,6 +262,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/observed-handoff.plexus`, `fixtures/generate-observed-handoff.jq` | The [observed-handoff](#observed-handoff) domain's graph and its burst records: a Kafka reader with one instance for each of its topic's 32 partitions, and one record for every partition in each burst |
 | `fixtures/paused-subscriber.plexus`, `fixtures/generate-paused-subscriber.jq` | The [paused-subscriber](#paused-subscriber) domain's graph, a Kafka reader, the relay a client follows and an emitter of the same records, and its numbered records |
 | `fixtures/traded-keys.plexus`, `fixtures/generate-traded-keys.jq` | The graph and the burst readings of [traded-keys](#traded-keys) and [new-keys](#new-keys): a window over two readings of each customer under a parametrizer of four partitions, an emitter that delivers each reading to the topic partition numbered like the parametrizer partition its key lies in, and 192 customers for each source whose keys take every way between four and six partitions and lie evenly in twelve, a quarter of them early and the others late |
+| `fixtures/grown-topic.plexus`, `fixtures/generate-grown-topic.jq` | The [grown-topic](#grown-topic) domain's graph and its orders: a parametrizer whose partitions follow a Kafka topic, a junction where a short order waits and a long one passes, a deduplicator that remembers every order of each customer, and five rounds of orders from 64 customers, each with the partition of the topic it is written to |
 | `fixtures/backup-moving-keys.plexus`, `fixtures/generate-backup-moving-keys.jq` | The [backup-moving-keys](#backup-moving-keys) domain's graph and its orders: a materialized relay that remembers the first order of each of 1,536 customers and a deduplicator that remembers every order of the 256 watched ones, under a parametrizer of four partitions, and three rounds of orders, of which the second repeats the first orders of the watched customers |
 | `fixtures/state-defaults.plexus`, `state-defaults-expected.jq` | The [state-defaults](#state-defaults) domain's graph, whose two junctions take the defaults of a materialized state no record reaches, and the two results each accepted reading must make |
 | `fixtures/slow-replica.plexus`, `slow-replica-expected.jq` | The [slow-replica](#slow-replica) domain's graph with the rules that place it and its one replica, and the result each accepted record must make. The records are those of `fixtures/generate-stateful.jq` |
@@ -524,7 +525,7 @@ take. Besides the scenarios the table names for it, [held-rows](#held-rows) take
 | `--max-backlog N`, `--min-throughput-pct N` | `degraded-links` | 1 to 1,000, default 200; 1 to 100, default 50 |
 | `--max-recovery-backlog N`, `--max-memory-bytes N`, `--max-pending N` | `degraded-links`, `mixed-instability` | 0 to `--max-backlog`, default 20; at least 1 MiB, default 1 GiB; at least 1, default 128 |
 | `--seed N`, `--duration D`, `--policy POLICY`, `--coverage LIST`, `--plan FILE` | `mixed-instability` | See [Mixed Instability](#mixed-instability) |
-| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `moved-branch`, `replaced-owner`, `replaced-state`, `relocated-chain`, `observed-handoff`, `traded-keys`, `new-keys`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `crowded-relays` and `many-rows` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
+| `--expect-failure SYMPTOM[,SYMPTOM...]` | A scenario whose verdict names symptoms: `graceful-stop`, `stopped-intake`, `stopped-poll`, `alteration-handover`, `acknowledgements`, `key-failures`, `credential-renewal`, `correlator-comparison`, `inferencer-errors`, `window-result`, `window-terminal`, `returning-branch`, `moved-branch`, `replaced-owner`, `replaced-state`, `relocated-chain`, `observed-handoff`, `traded-keys`, `new-keys`, `grown-topic`, `backup-moving-keys`, `paused-endpoint`, `stopped-requests`, `stopped-confirmations`, `iceberg-commit-drop`, `paused-subscriber`, `state-defaults`, `slow-replica`, `kept-connections`, `crowded-relays` and `many-rows` | Repeatable. Records a run of an image that still has the defect as its expected failure; see [Expected Failures](#expected-failures) |
 
 `hostname-handover` takes `--expect-failure` as well; [its section](#hostname-handover) shows the
 command.
@@ -575,6 +576,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-observed-handoff` | The option rules of [observed-handoff](#observed-handoff), its record generator, the transaction it makes, the changes that count as exercised, and its verdict on an exact ledger, a stalled reader whose change was reported as failed, a record delivered twice, a committed change reported as failed although its records arrived, and a change refused before its commit |
 | `just test-chaos-traded-keys` | The option rules of [traded-keys](#traded-keys), its record generator and the keys two partitions trade, the pairs it expects from accepted readings, when a described change counts as ended, the placement the run relies on, and its verdict on exact ledgers, partitions that wait for each other, a change that never ends, a reading delivered twice, a reading that left its former partition, and a window that lost its row |
 | `just test-chaos-new-keys` | The option rules of [new-keys](#new-keys), the partitions its late customers lie in, how it reads from the cluster status which partitions a drain moved, the order of its steps and where they end, and its verdict on new customers who wait for good |
+| `just test-chaos-grown-topic` | The option rules of [grown-topic](#grown-topic), its deployment overlay, its record generator, how a [placed burst](#burst-loads) reaches the partitions its lines name, when a description of the parametrizer shows that it follows the topic, that the first orders wait and that the change ended, and its verdict on an exact ledger, customers who were forgotten one way round or both, an order delivered twice, an order that left another partition, orders that never arrive and a change that never ends |
 | `just test-chaos-iceberg-commit-drop` | The option rules of [iceberg-commit-drop](#iceberg-commit-drop), its record generator, where it places the emitter, its summaries of the endpoint's answers and of the drop's answer, when a run caught the commit, and its verdict on posts that were all answered 200 and on refused, unanswered, unrecorded and unexpected posts, missing and repeated records, a refused drop and a drop that discarded records. Also its catalog client against a stub catalog, and the argument rules of the storage stall, without Docker |
 | `just test-chaos-backup-moving-keys` | The option rules of [backup-moving-keys](#backup-moving-keys), its record generator, the orders it expects from the domain and from a copy that reads the last two rounds itself, the placement and the archive the run relies on, when the change counts as ended, and its verdict on exact ledgers and on a copy that forgot a customer's order, its row, or both |
 | `just test-chaos-paused-subscriber` | The option rules of [paused-subscriber](#paused-subscriber), its record generator, its client against a stand-in CLI, how the client's transcript splits into rows and gaps, the freezes that count as exercised, and its verdict on exact ledgers, rows the client never received, a row delivered twice, records the graph itself lost and a subscription that ended |
@@ -698,8 +700,8 @@ stop](#graceful-stop) touches only its own domain, so its baseline path keeps th
 ledger, and it judges its own sources, whose loads are [bursts](#burst-loads), with the [strict
 verdict](#the-strict-verdict). A [stopped intake](#stopped-intake), a [stopped
 poll](#stopped-poll), an [observed handoff](#observed-handoff), [traded keys](#traded-keys), [new
-keys](#new-keys), a [backup of moving keys](#backup-moving-keys), the [crowded
-relays](#crowded-relays) and the [many rows](#many-rows) do the same. New keys drains a node, which
+keys](#new-keys), a [grown topic](#grown-topic), a [backup of moving keys](#backup-moving-keys), the
+[crowded relays](#crowded-relays) and the [many rows](#many-rows) do the same. New keys drains a node, which
 moves the baseline's graph nodes too, and a planned move repeats no record.
 
 When a fault scenario's output stays short of the accepted input past its bound, the runner still
@@ -1175,6 +1177,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `observed-handoff` | 3 | None; 25 ms on every link between two nodes while one transaction moves a Kafka reader's 32 instances and makes the leader observe their topic again, three times | 1 s, and a burst of one record per partition before and after every change | 180, 1,200 s |
 | `traded-keys` | 1 or 3 | None; a declared parametrizer goes from four to six partitions and back, so that two pairs of partitions take keys over from each other | 1 s, and bursts of one reading for each of 384 customers from an acknowledged and an unacknowledged source before and after each change | 180, 1,200 s |
 | `new-keys` | 3 | None; a declared parametrizer goes from four to twelve partitions, and once the change ended `DRAIN NODE` empties the node with most of the first four | 1 s, and bursts from the same two sources: readings of 96 customers before the change, after it and after the drain, and then of 288 customers no partition knows | 180, 1,200 s |
+| `grown-topic` | 1 or 3 | None; a Kafka topic goes from four to eight partitions, and an inherited parametrizer follows it while the orders of every customer arrive from two partitions | 1 s, and five bursts of an order for each of 64 customers, one before the topic grew and four after it | 180, 1,200 s |
 | `backup-moving-keys` | 3 | None; 180 ms on the link from node 1 to node 3 while a declared parametrizer goes from four to six partitions and a quiesced backup is made, which is then restored as a running copy | 20 s, and two bursts of an order for each of 1,536 customers around one that repeats the first order of 256 of them | 180, 1,800 s |
 | `paused-endpoint` | 1 or 3 | None; thirty statements, one at a time, that each pause the domain of an HTTP endpoint and rebuild it | 1 s, and HTTP posts at about 200 a second, each sent once | 180, 1,200 s |
 | `stopped-requests` | 1 or 3 | None; twelve `STOP`s of the domain of an HTTP endpoint, each while every node decodes a request whose sender waits for its outcome, with a `START` after each but the last | 1 s, and one HTTP request after another from each of three senders | 1,000, 1,200 s |
@@ -4831,6 +4834,74 @@ drain, and the same ledgers and counter evidence as a traded-keys run. `just tes
 checks the option rules, the partitions the late customers lie in, how the drain is read, the order
 of the steps and the verdict without Docker.
 
+### Grown Topic
+
+```bash
+just chaos run grown-topic --image nervix:al2023
+just chaos run grown-topic --image nervix:al2023 --nodes 1
+just chaos run grown-topic --image <image of the base revision> \
+    --expect-failure forgotten-orders,unexpected-records
+```
+
+This is the chaos reproduction of [Branch Ownership
+24](https://app.clickup.com/t/1k5v1m79ah9): customers whom Nervix forgot after a Kafka topic got more
+partitions. Their older orders were still on the way from the former partition while newer ones
+already came from the new one, and whichever partition lost a customer threw away what the other one
+had yet to collect.
+
+**The graph.** `fixtures/grown-topic.plexus` runs in its own domain, `chaos_grown`. A Kafka source
+whose offsets belong to the domain runs an instance for each partition of its topic, and feeds a
+parametrizer with `PARTITIONS INHERITED`. A deduplicator remembers every order of a customer for an
+hour and drops one that comes again. An emitter with an instance per partition delivers with
+`PARTITION FROM BRANCH` to a topic of eight partitions, so a delivered order shows which partition
+its customer lay in.
+
+In front of the deduplicator, a junction collects each customer's orders with a long `FLUSH EACH` and
+a small `MAX BATCH SIZE`. A short order therefore waits there, and a long one fills the batch and
+leaves at once. That is how an order overtakes one that Nervix read before it.
+
+**The customers.** There are 64, sixteen in each of the four partitions the topic starts with. When
+the topic has eight, a customer of partition `p` belongs to partition `p + 4`. Half of the customers
+of every partition send their newer order first, and the other half their older one.
+
+**The sequence.** Each round has one order from every customer.
+
+1. Round 0 is the first order of every customer, in the former partitions.
+2. The topic gets eight partitions. The run waits until `DESCRIBE PARAMETRIZER` shows them.
+3. Round 1 is a short order. A customer who sends the newer one first writes it to the new partition,
+   which takes the customer over. The others write theirs to the former partition, which keeps them.
+   The run waits until all of these orders lie in the junction. The deduplicator must not have handed
+   anything over by then.
+4. Round 2 is a long order in the customer's other partition, which begins the customer there anew. It
+   passes the waiting one and is delivered.
+5. Round 3 is the first order once more, in the partition of round 1. Round 4 is a new order behind
+   it. Round 1 leaves the junction with them.
+
+The orders of a step must arrive within 90 seconds. The change of the partition count must end within
+four minutes after that.
+
+**What closes the window.** Once per branch expiration scan, a partition offers the customers it holds
+for another partition to that one. What it remembers of them moves then, whether their orders came or
+not. `compose.grown-topic.yaml` sets the scan to a minute, and round 2 must arrive before the first
+one. A run that took longer, or whose deduplicator handed something over before round 2, proves
+nothing and fails as an observation failure.
+
+**The verdict** (`verify-grown-topic.jq`) is strict:
+
+| Symptom | When |
+| --- | --- |
+| `forgotten-orders` | An order of round 3 passed the deduplicator. The verdict counts these customers by the order that came first, `newer` or `older` |
+| `records-stalled` | The orders of a step did not arrive within their bound |
+| `change-not-ended` | The parametrizer still had previous partitions at the end |
+| `misplaced-records` | An order left another partition than the one it was read from |
+| `missing-records`, `duplicate-records`, `changed-records`, `unexpected-records`, `negative-acknowledgements`, `emitter-failures` | The [strict verdict](#the-strict-verdict) over the orders of the rounds 0, 1, 2 and 4. An order of round 3 is unexpected |
+
+`grown-topic/` holds the record of each step in `steps.ndjson`, what the parametrizer reported before
+round 2 in `waiting.txt` and at the end in `ended.txt`, how long the window took in `window.json`, the
+accepted and delivered orders with their partitions, and the counter evidence. `just
+test-chaos-grown-topic` checks the option rules, the record generator, the placed bursts, the
+descriptions and the verdict without Docker.
+
 ### Backup Moving Keys
 
 ```bash
@@ -5804,7 +5875,8 @@ Docker CLI's Compose plugin to render the overlay.
 call, so the payloads wait in the broker together and the ingestor reads them at once. A burst can
 also arrive one payload after another, with a kcat call for each, when a scenario needs a steady
 flow of small batches. A line is one record, or a JSON array of records that the ingestor's codec
-unfolds. The topic's end offset must advance by exactly the fixture's lines, and a producer that
+unfolds. In a placed burst the producer chooses the partition of the topic for every record: a line
+holds that partition and the record, and each partition gets its records in the fixture's order. The topic's end offset must advance by exactly the fixture's lines, and a producer that
 failed fails the burst. Each burst appends its record to `traffic/<load>-bursts.ndjson`: how its
 payloads arrived, the payloads and records it held, the end offsets before and after it, the
 producer's exit status and its times. The load's first burst
@@ -5818,7 +5890,8 @@ of it any more.
 
 A burst source's accepted-input ledger is rebuilt from its topic, never from the producer's report:
 every payload the topic holds through its end offset, kept in `traffic/<load>-payloads.ndjson`, and
-unfolded into one record per line.
+unfolded into one record per line. `burst_load_placed_read` reads a topic of several partitions, an
+input or an output, with the partition of every record.
 
 ### Sources Without Acknowledgements
 
@@ -6104,7 +6177,7 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-state/`, `observed-handoff/`, `traded-keys/`, `new-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `crowded-relays/`, `many-rows/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-state/`, `observed-handoff/`, `traded-keys/`, `new-keys/`, `grown-topic/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `crowded-relays/`, `many-rows/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `hostname-handover/` | A [hostname-handover](#hostname-handover) run's plan, routes, posts, answers, installed revisions and verdict |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
@@ -6330,7 +6403,7 @@ shards:
 | 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7; `stopped-intake-1` 10; `moved-branch` 15 |
 | 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10; `kept-connections-3` 15 |
-| 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12; `kept-connections-1` 12 |
+| 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `grown-topic` 12; `paused-endpoint-1` 12; `kept-connections-1` 12 |
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20 |
 | 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each; `paused-subscriber` 12; `state-defaults` 8; `stopped-poll-1` 10 |
 | 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12; `stopped-poll-3` 12; `stopped-confirmations` 12 |
@@ -6430,6 +6503,10 @@ A few soak entries need explanation:
   verifier self-check, which a suite runs once for every entry. In a traded-keys run two and a half
   of them went to waits for readings and an end that never come there. The first runs on the CI
   worker against the image of the fix measure them again.
+- **`grown-topic`.** The chaos reproduction of [Branch Ownership
+  24](https://app.clickup.com/t/1k5v1m79ah9), so customers who are forgotten while a Kafka topic grows
+  cannot return unnoticed. It joins shard 4, the lightest, with 12 minutes. The first runs on the CI
+  worker against the image of the fix measure it.
 - **`backup-moving-keys`.** The chaos reproduction of [Branch Ownership
   20](https://app.clickup.com/t/1k5v1m7974u), so a backup that misses keys on their way between two
   nodes cannot return unnoticed. It joins shard 16, the lightest, with 12 minutes. On a

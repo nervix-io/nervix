@@ -2461,11 +2461,29 @@ impl Runtime {
         unit: Unit,
         owner: ClusterNodeName,
     ) -> TestBranchPartition {
+        self.install_test_owned_branch_partition_of_epoch(
+            domain,
+            parametrizer,
+            unit,
+            PartitionEpochNumber::FIRST,
+            owner,
+        )
+    }
+
+    /// The same for the partition `unit` of the count that `epoch` began.
+    pub(super) fn install_test_owned_branch_partition_of_epoch(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        epoch: PartitionEpochNumber,
+        owner: ClusterNodeName,
+    ) -> TestBranchPartition {
         let subject = BranchPartitionSubject {
             domain: domain.clone(),
             parametrizer: parametrizer.clone(),
             unit,
-            epoch: PartitionEpochNumber::FIRST,
+            epoch,
         };
         let registry = ParametrizerPartition::new(
             subject.clone(),

@@ -1019,6 +1019,99 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
     }
 }
 
+/// The external partition a key left can still hold older records of it. When the key's former
+/// partition placed one of them first, the key stays there, and the new partition begins it as
+/// another branch. The new partition's unit may ask for the key before the older record has reached
+/// this unit. It gets nothing, because the branch that runs here goes on for that record. It still
+/// gets every branch its partition took over, and one whose place no record has shown yet.
+#[nervix_primitives::test]
+async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
+    let before = PartitionEpochNumber::FIRST;
+    let epoch = before.next();
+    let unit = Unit::partition(1);
+    let key = |name: &str| inherited_tenant_key(name, 1, epoch);
+    let mut instances = ProcessorBranches::new();
+    let mut kept_branch = None;
+    for name in ["kept", "given_away", "renewed", "unplaced"] {
+        let branch = held_branch();
+        drop(instances.insert_restored(
+            Some(key(name)),
+            just_now(),
+            1,
+            ProcessorBranchSlot::Live(branch.task),
+        ));
+        if name == "kept" {
+            kept_branch = Some(branch.told_to_stop);
+        }
+    }
+    let holder = Holder::of(unit, ResolvedParametrizerPartitions::Inherited, &instances);
+    let partition = holder
+        .context
+        .runtime_handle
+        .install_test_branch_partition_of_epoch(
+            &holder.context.domain,
+            &named("by_tenant"),
+            unit,
+            epoch,
+            named("node-1"),
+        );
+    partition.replace(
+        1,
+        [
+            (key("kept"), 1),
+            (key("given_away"), 1),
+            (key("renewed"), 2),
+            (inherited_tenant_key("unplaced", 1, before), 1),
+        ],
+    );
+    partition.publish(2, [(key("given_away"), 1, BranchDecisionKind::Drain)]);
+
+    let kept = Some(key("kept"));
+    for step in [
+        PartitionClaimStep::Release,
+        PartitionClaimStep::ReleaseAtRest,
+    ] {
+        let (request, mut answer) = holder.request(&kept, step);
+        let started = holder.take(&mut instances, &mut UnitSteps::new(), false, request);
+        assert!(
+            matches!(started, HolderStepStart::Answered),
+            "the branch goes on here, so nothing stops it"
+        );
+        let answer = answer
+            .try_recv()
+            .assured("an answered step has sent its answer");
+        assert!(
+            matches!(answer, Ok(PartitionClaimOutcome::NotHeld)),
+            "the claimant's key is another branch, found {answer:?}"
+        );
+    }
+    let slot = instances.get(&kept).assured("the key stays in the unit");
+    assert!(slot.live().is_some(), "the branch goes on running");
+    assert!(
+        kept_branch
+            .assured("the test holds the kept branch")
+            .try_recv()
+            .is_err(),
+        "nobody tells the branch to stop"
+    );
+
+    for (name, why) in [
+        ("given_away", "its partition gave this branch away"),
+        (
+            "renewed",
+            "its partition names a later branch, so this one belongs elsewhere",
+        ),
+        ("unplaced", "no record has shown yet where the key belongs"),
+    ] {
+        let (request, _answer) = holder.request(&Some(key(name)), PartitionClaimStep::Release);
+        let started = holder.take(&mut instances, &mut UnitSteps::new(), false, request);
+        assert!(
+            matches!(started, HolderStepStart::Started),
+            "the claimant gets the branch: {why}"
+        );
+    }
+}
+
 #[cfg(feature = "shuttle")]
 mod shuttle_checks {
     use super::*;
