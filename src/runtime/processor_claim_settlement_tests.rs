@@ -2102,3 +2102,10 @@ async fn a_dropped_unit_releases_the_input_of_a_claim_that_waits_for_its_lifecyc
 )]
 #[path = "processor_key_offer_tests.rs"]
 mod key_offers;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_claim_reset_tests.rs"]
+mod claim_resets;

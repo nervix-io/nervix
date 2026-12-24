@@ -407,7 +407,7 @@ async fn then_server_process_cluster_describe_parametrizer_contains(
     parametrizer: String,
     #[step] step: &Step,
 ) {
-    let lines = expected_describe_lines(world, step);
+    let lines = listed_lines(world, step);
     wait_for_describe_parametrizer(
         world,
         &duration,
@@ -503,6 +503,75 @@ async fn then_a_takeover_is_held_back(world: &mut ScenarioWorld, kind: String, n
 fn when_takeovers_go_on(world: &mut ScenarioWorld, kind: String, name: String) {
     let entity = claiming_entity(world, &kind, &name);
     world.fault_injection.release_partition_takeovers(&entity);
+}
+
+/// How a step names the kind of a processor whose units take moved keys over with their state.
+#[derive(Debug, Clone, Copy, cucumber::Parameter, strum::EnumString)]
+#[param(name = "moving_processor", regex = "window processor|WASM processor")]
+enum MovingProcessorKind {
+    #[strum(serialize = "window processor")]
+    Window,
+    #[strum(serialize = "WASM processor")]
+    Wasm,
+}
+
+impl MovingProcessorKind {
+    /// The processor of the scenario's domain named `name`.
+    fn processor(self, world: &ScenarioWorld, name: &str) -> nervix_models::DomainNodeRef {
+        match self {
+            Self::Window => window_processor_ref(world, name),
+            Self::Wasm => wasm_processor_ref(world, name),
+        }
+    }
+}
+
+/// The processor's next claim of a moved key stops once the key's holder released it and before
+/// the claiming unit installs its state, wherever that unit runs.
+#[when(expr = "the next partition install of {moving_processor} {string} is held")]
+fn when_partition_install_is_held(
+    world: &mut ScenarioWorld,
+    kind: MovingProcessorKind,
+    name: String,
+) {
+    let processor = kind.processor(world, &name);
+    world
+        .fault_injection
+        .pause_processor_partition_install(processor);
+}
+
+#[then(
+    expr = "within {string} the partition install of {moving_processor} {string} reaches its hold"
+)]
+async fn then_partition_install_reaches_its_hold(
+    world: &mut ScenarioWorld,
+    duration: String,
+    kind: MovingProcessorKind,
+    name: String,
+) {
+    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    let processor = kind.processor(world, &name);
+    nervix_primitives::time::timeout(
+        duration,
+        world
+            .fault_injection
+            .wait_for_processor_partition_install(&processor),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the partition install of {processor:?} did not reach its hold within {duration:?}")
+    });
+}
+
+#[when(expr = "the held partition install of {moving_processor} {string} is released")]
+fn when_held_partition_install_is_released(
+    world: &mut ScenarioWorld,
+    kind: MovingProcessorKind,
+    name: String,
+) {
+    let processor = kind.processor(world, &name);
+    world
+        .fault_injection
+        .release_processor_partition_install(&processor);
 }
 
 /// The partitions `SHOW CLUSTER STATUS` schedules for one processor or relay: while a

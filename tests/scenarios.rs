@@ -27136,52 +27136,6 @@ async fn then_restoring_window_processor_receives_drained_input(
     });
 }
 
-/// The window processor's next claim of a moved key stops once the key's holder released it and
-/// before the claiming unit installs its state, wherever that unit runs.
-#[when(expr = "the next partition install of window processor {string} is held")]
-async fn when_window_processor_partition_install_is_held(
-    world: &mut ScenarioWorld,
-    processor: String,
-) {
-    let processor = window_processor_ref(world, &processor);
-    world
-        .fault_injection
-        .pause_processor_partition_install(processor);
-}
-
-#[then(
-    expr = "within {string} the partition install of window processor {string} reaches its hold"
-)]
-async fn then_window_processor_partition_install_reaches_its_hold(
-    world: &mut ScenarioWorld,
-    duration: String,
-    processor: String,
-) {
-    let duration = parse_duration_text(&duration).expect("step duration must be a valid duration");
-    let processor = window_processor_ref(world, &processor);
-    nervix_primitives::time::timeout(
-        duration,
-        world
-            .fault_injection
-            .wait_for_processor_partition_install(&processor),
-    )
-    .await
-    .unwrap_or_else(|_| {
-        panic!("the partition install of {processor:?} did not reach its hold within {duration:?}")
-    });
-}
-
-#[when(expr = "the held partition install of window processor {string} is released")]
-async fn when_held_window_processor_partition_install_is_released(
-    world: &mut ScenarioWorld,
-    processor: String,
-) {
-    let processor = window_processor_ref(world, &processor);
-    world
-        .fault_injection
-        .release_processor_partition_install(&processor);
-}
-
 /// Hold every byte of `class` memory on every node but `room`, so a charge that needs more room
 /// than that waits until the scenario releases the hold.
 fn hold_memory_on_every_node(
