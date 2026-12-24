@@ -34,7 +34,7 @@ mod refusal;
 mod reply;
 mod time;
 
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_client_wire::{
     StateInspection, StateInspectionRefusal, StateInspectionResult, StateTablePage,
 };
