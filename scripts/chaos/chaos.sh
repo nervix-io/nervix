@@ -29,6 +29,7 @@ Usage:
   just chaos run stateful --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N] [--inspect-state]
   just chaos run database-failure --image IMAGE [--fault node-volume|consensus-volume] [--outage-seconds N]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run node-file-failure --image IMAGE [--records N]
   just chaos run endpoints --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run binding-endpoints --image IMAGE --binding-image IMAGE [--nodes 1|3] [--fault FAULT]
   just chaos run lifetimes --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
@@ -41,6 +42,8 @@ Usage:
   just chaos run key-failures --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run correlator-comparison --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run inferencer-errors --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run state-defaults --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run slow-replica --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-result --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run window-terminal --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -175,6 +178,10 @@ database-failure  While the stateful graph advances on node-3, node-3's node dat
                   its exit and fatal report, the processor verdicts and its recovery (three-node)
                   faults: node-volume (default), consensus-volume (the consensus database's
                   volume instead, under committed control-plane changes)
+node-file-failure  A full volume interrupts a resource upload, a replica fetch and a restore
+                   archive upload, one at a time. After each failed write, the node must exit
+                   with status 1, its peers must keep serving, and it must recover when the
+                   volume has room again (three-node).
 repartition  The stateful graph's partition count changes while every moving key still lies in its
              previous partition, then the node holding those keys or the node claiming them is
              killed and restarted before the change retires; judged by the processor verdicts, a
@@ -245,6 +252,15 @@ window-result  A failed window calculation beside a good result, with exact outp
                and source replay checks for acknowledged and unacknowledged Kafka input (three-node)
 inferencer-errors  Good and invalid model inputs from two Kafka sources on three nodes.
                    Both score destinations and the inferencer's own error ledger are exact.
+state-defaults  Readings from an acknowledged and an unacknowledged Kafka source that take the
+                defaults two junctions declare for a materialized state: numbers that fill U8 and F32
+                fields, and unreadable text that leaves a null, judged strictly: both results of
+                every reading delivered exactly once with the default's values, no negative
+                acknowledgement and no error event (three-node)
+slow-replica  Rows a WASM guest holds without a decision while the checkpoint of its callback waits
+              for a replica whose database is frozen, for three times the ACK TIMEOUT of the Kafka
+              source on the same node, judged strictly: every row delivered exactly once with its
+              place in its branch, and no negative acknowledgement (three-node)
 window-terminal  Burst loads from an acknowledged and an unacknowledged Kafka source into an
                  attached window through RELOCATE, DRAIN NODE, a graceful restart, a quiesced
                  backup and restore, and failing results, judged by an exact result ledger
@@ -357,13 +373,16 @@ case "${command_name}" in
             backup)
                 exec "${script_dir}/run-backup.sh" "$@"
                 ;;
-            kept-connections)
+            kept-connections | node-file-failure)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | observed-handoff | relocated-chain | relay-holds | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | crowded-relays)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | observed-handoff | relocated-chain | relay-holds | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | crowded-relays)
+                exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
+                ;;
+            slow-replica)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             hostname-handover)

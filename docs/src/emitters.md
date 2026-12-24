@@ -1756,12 +1756,16 @@ Emitter expressions use the same typed surface as other runtime nodes:
 - arithmetic: `+`, `-`, `*`, `/`, `%`
 - comparisons and boolean logic: `=`, `!=`, `>`, `<`, `>=`, `<=`, `AND`, `OR`, `NOT`
 - `CAST` converts a typed value and `PARSE` reads a value from text. Their `TRY_` forms yield
-  a typed null on conversion failure. Write the result type in a `::<TYPE>` argument in
-  `VALUES` and envelope expressions.
+  a typed null on conversion failure.
 - JSON extraction: `JSON_VALUE::<TYPE>(doc, '$.path')`, `TRY_JSON_VALUE::<TYPE>(doc, '$.path')`,
-  and `JSON_EXISTS(doc, '$.path')`. As for a conversion, write the result type in a `::<TYPE>`
-  argument in `VALUES` and envelope expressions.
+  and `JSON_EXISTS(doc, '$.path')`
 - built-ins: string, null-handling, numeric, regex, and contextual functions such as `lower`, `coalesce`, `abs`, `regexp_substr`, `now`, and `uuid_v4`
+
+Nothing [supplies the result type](filter-map-functions.md#where-the-type-comes-from) of a
+conversion or a JSON read in `VALUES` and envelope expressions, so write it after the name, as in
+`PARSE::<I64>(input.amount_text)`. A number on its own takes the type its envelope property
+declares, as in `'priority' = 5`. In `VALUES` it is an `I64` or an `F64`; write `CAST::<I32>(5)`
+for another type.
 
 See [Expression Functions](filter-map-functions.md) for the full function reference.
 
@@ -1770,7 +1774,8 @@ That expression surface applies to the full Nervix internal schema type set:
 - `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - `F32`, `F64`
 - `BOOL`, `STRING`, `DATETIME`, `DURATION`, `BYTES`
-- `DECIMAL<p, s>`, which expressions compare but no codec encodes yet
+- `DECIMAL<p, s>`, which expressions compare and AVRO and CBOR wire codecs encode in their native
+  decimal forms. See [Decimal Wire Fields](schemas-and-codecs.md#decimal-wire-fields).
 
 Nested conditions and chained calls such as `contains(lower(trim(input.raw)), 'warn')` are supported
 before encoding.
@@ -2541,7 +2546,7 @@ CREATE RABBITMQ QUEUE EMITTER notifications FROM events
   MANDATORY
   TIMESTAMP input.occurred_at
   PROPERTIES { 'content_type' = 'application/json', 'message_id' = input.id,
-               'priority' = CAST::<U8>(5) }
+               'priority' = 5 }
   INHERIT ALL
   FLUSH IMMEDIATE;
 ```

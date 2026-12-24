@@ -30,7 +30,9 @@ use nervix_primitives::{sync::blocking, task::TaskTrackerToken};
 use super::{
     relay_binding::UnitBranches,
     relay_channel::RelayDispatchPermit,
-    relay_readers::{KeptReaders, ReaderEnd, ReaderInbox, RelayRuntimeFanIn, UnreadBatch},
+    relay_readers::{
+        KeptReaders, ReaderEnd, ReaderInbox, RelayRuntimeFanIn, UnreadBatch, UnreadThen,
+    },
     *,
 };
 use crate::runtime_drain_count::DrainCount;
@@ -561,6 +563,13 @@ impl LocalReaders {
     pub(super) fn keep(&self, kept: &mut KeptReaders) {
         for reader in self.load().readers.values() {
             kept.keep(&reader.inbox);
+        }
+    }
+
+    /// Adds what each reader listed here has not taken now to `unread`.
+    pub(super) fn unread_now(&self, unread: &mut Vec<UnreadThen>) {
+        for reader in self.load().readers.values() {
+            unread.push(UnreadThen::of(&reader.inbox));
         }
     }
 

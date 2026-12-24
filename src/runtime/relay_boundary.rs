@@ -30,7 +30,7 @@ use super::{
     relay_binding::BranchesOwner,
     relay_held_messages::RelayHeldMessages,
     relay_part::{PartUse, RelayEnd, RelayPart},
-    relay_readers::{KeptReaders, ReaderEnd, RelayRuntimeFanIn, UnreadBatch},
+    relay_readers::{KeptReaders, ReaderEnd, RelayRuntimeFanIn, UnreadBatch, UnreadThen},
     relay_sending::Sending,
     relay_unit::{LocalReaders, OwnedUnitMetrics, RelayGates, RelayHold, RelayUnit, RouteChange},
     *,
@@ -692,6 +692,44 @@ impl RelayBoundaryFanout {
 
     pub(super) fn outstanding_work_len(&self) -> usize {
         self.0.shared.outstanding_len()
+    }
+
+    /// Resolves once the relay handed on every batch it had taken in as this wait began, and its
+    /// runtime readers here took theirs, although the relay keeps taking more in.
+    ///
+    /// A batch can stand here for its readers alone for as long as a slow reader needs. Those that
+    /// the relay handed to its readers while this wait stood for the older ones count as well: they
+    /// are known only by then, and nothing that comes later adds to them. A session's subscription
+    /// holds this wait up no more than it holds up a drain.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a coordinator's question about what the relay holds registers with its \
+                      transit and with its unread batches"
+        )
+    )]
+    pub(super) async fn finishes_what_it_holds(&self) {
+        let shared = &self.0.shared;
+        shared.transit().hands_on_what_it_holds().await;
+        let taken = shared.unread().observe();
+        let mut unread = Vec::new();
+        shared.readers().unread_now(&mut unread);
+        for unit in self.units() {
+            unit.readers().unread_now(&mut unread);
+        }
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Registered before the readers are looked at, so a batch taken after that ends this
+            // wait.
+            let progressed = taken.signal().notified();
+            taken.synchronize();
+            unread.retain(|unread| !unread.is_over());
+            if unread.is_empty() {
+                return;
+            }
+            progressed.await;
+        }
     }
 
     /// Closes this node's gates before the whole relay, or before `unit` alone, for what `hold`

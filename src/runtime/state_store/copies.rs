@@ -123,7 +123,10 @@ impl ReplacedChunkBytes {
     }
 }
 
-/// One hold on a chunk set, released when the last clone of its copy is dropped.
+/// One hold on a chunk set, released when the last clone of its copy is dropped. A write of its
+/// chunks keeps a clone until it landed: a caller that leaves takes back only a write that waits
+/// for a storage thread, and one that already runs would otherwise land after the set was
+/// reclaimed.
 #[derive(Debug)]
 struct CopyHold {
     holds: Arc<CopyHolds>,
@@ -397,7 +400,7 @@ impl RuntimeStateStore {
             pending: Vec::new(),
             written: 0,
             hasher: Box::new(blake3::Hasher::new()),
-            _charge: charge,
+            charge,
         })
     }
 
@@ -566,6 +569,36 @@ impl RuntimeStateStore {
         }
         Ok(selected)
     }
+
+    /// Store `snapshot`, a received copy of `placement` that fits one chunk, whole as the
+    /// placement's checkpoint as `when` says, and return once that is on stable storage. `charge`
+    /// covers the copy until it is written. Returns whether it was stored.
+    async fn store_whole_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        snapshot: PersistedRuntimeStateEntry,
+        charge: Reservation,
+        when: CopySelection,
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        let writer = self.latest_snapshot_writer();
+        let placement = placement.clone();
+        let stored = self
+            .executor
+            .run_blocking(charge, move |_charge, _cancellation| match when {
+                CopySelection::Newer => writer
+                    .install_replica_if_newer(&placement, snapshot)
+                    .map(|installed| installed.is_some()),
+                CopySelection::Replace => writer
+                    .replace_latest_snapshot(&placement, &snapshot)
+                    .map(|()| true),
+            })
+            .await
+            .change_context(RuntimePersistenceError::StorageExecution)??;
+        if stored {
+            self.synchronize().await?;
+        }
+        Ok(stored)
+    }
 }
 
 /// A copy being received, at most one chunk of which is in memory at a time.
@@ -580,7 +613,7 @@ pub(in crate::runtime) struct CopyReceiver {
     /// Non-security BLAKE3: checks the received bytes against the copy's description.
     hasher: Box<blake3::Hasher>,
     /// Covers `pending`.
-    _charge: Reservation,
+    charge: Reservation,
 }
 
 impl CopyReceiver {
@@ -637,6 +670,7 @@ impl CopyReceiver {
         let chunk = std::mem::take(&mut self.pending);
         let length = u64::try_from(chunk.len()).verified("one chunk fits u64");
         let chunks = self.store.checkpoint_chunks.clone();
+        let held = self.held.clone();
         let prefix = self.prefix.clone();
         let offset = self.written;
         let executor = self.store.executor.clone();
@@ -645,6 +679,7 @@ impl CopyReceiver {
             .run_blocking(
                 executor.charge_nothing(MemoryClass::Bulk),
                 move |_charge, _cancellation| {
+                    let _held = held;
                     write_chunk(&failures, &chunks, &prefix, offset, &chunk).map(|()| chunk)
                 },
             )
@@ -690,7 +725,7 @@ impl CopyReceiver {
             held: self.held,
             prefix: self.prefix,
             whole,
-            _charge: self._charge,
+            charge: self.charge,
         })
     }
 }
@@ -707,6 +742,10 @@ pub(in crate::runtime) enum CopyReceiveError {
 }
 
 /// A received copy whose length and digest match its description, still held.
+///
+/// It keeps the charge of its receive until its last bytes are written. Whatever it becomes waits
+/// for memory of the same class to synchronize the store, and a copy that waited while it still held
+/// some could stand in line behind a request that waits for exactly that.
 pub(in crate::runtime) struct ReceivedCopy {
     store: Arc<RuntimeStateStore>,
     placement: RuntimeStatePlacement,
@@ -714,7 +753,8 @@ pub(in crate::runtime) struct ReceivedCopy {
     prefix: Vec<u8>,
     /// The whole copy, when it fits one chunk and was never written.
     whole: Option<Vec<u8>>,
-    _charge: Reservation,
+    /// Covers `whole`.
+    charge: Reservation,
 }
 
 impl std::fmt::Debug for ReceivedCopy {
@@ -741,25 +781,7 @@ impl ReceivedCopy {
     ) -> error_stack::Result<Option<nervix_models::CheckpointRevision>, RuntimePersistenceError>
     {
         let revision = self.held.metadata.revision();
-        let installed = match self.whole {
-            Some(payload) => self
-                .store
-                .persist_replica_snapshot_if_newer(
-                    &self.placement,
-                    PersistedRuntimeStateEntry {
-                        lineage: revision.lineage,
-                        lsm: revision.lsm,
-                        payload,
-                    },
-                )
-                .await?
-                .is_some(),
-            None => {
-                self.store
-                    .select_held_copy(&self.placement, &self.held, CopySelection::Newer)
-                    .await?
-            }
-        };
+        let installed = self.install(CopySelection::Newer).await?;
         Ok(installed.then_some(revision))
     }
 
@@ -769,25 +791,40 @@ impl ReceivedCopy {
     pub(in crate::runtime) async fn install_replacing(
         self,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let revision = self.held.metadata.revision();
-        match self.whole {
+        self.install(CopySelection::Replace).await.map(|_| ())
+    }
+
+    /// Select the copy as its placement's checkpoint as `when` says, and return once that is on
+    /// stable storage. Returns whether it was selected.
+    async fn install(
+        self,
+        when: CopySelection,
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        let Self {
+            store,
+            placement,
+            held,
+            prefix: _,
+            whole,
+            charge,
+        } = self;
+        match whole {
             Some(payload) => {
-                self.store
-                    .install_moved_snapshot(
-                        &self.placement,
-                        PersistedRuntimeStateEntry {
-                            lineage: revision.lineage,
-                            lsm: revision.lsm,
-                            payload,
-                        },
-                    )
+                let revision = held.metadata.revision();
+                let snapshot = PersistedRuntimeStateEntry {
+                    lineage: revision.lineage,
+                    lsm: revision.lsm,
+                    payload,
+                };
+                store
+                    .store_whole_copy(&placement, snapshot, charge, when)
                     .await
             }
-            None => self
-                .store
-                .select_held_copy(&self.placement, &self.held, CopySelection::Replace)
-                .await
-                .map(|_| ()),
+            None => {
+                // Every byte of the copy is written.
+                drop(charge);
+                store.select_held_copy(&placement, &held, when).await
+            }
         }
     }
 
@@ -796,23 +833,33 @@ impl ReceivedCopy {
     pub(in crate::runtime) async fn into_held(
         self,
     ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
-        if let Some(payload) = self.whole {
-            let chunks = self.store.checkpoint_chunks.clone();
-            let prefix = self.prefix.clone();
-            let failures = self.store.failures.clone();
-            self.store
-                .executor
-                .run_blocking(
-                    self.store.executor.charge_nothing(MemoryClass::Bulk),
-                    move |_charge, _cancellation| {
+        let Self {
+            store,
+            placement: _,
+            held,
+            prefix,
+            whole,
+            charge,
+        } = self;
+        match whole {
+            Some(payload) => {
+                let chunks = store.checkpoint_chunks.clone();
+                let failures = store.failures.clone();
+                let written = held.clone();
+                store
+                    .executor
+                    .run_blocking(charge, move |_charge, _cancellation| {
+                        let _written = written;
                         write_chunks(&failures, &chunks, &prefix, &payload)
-                    },
-                )
-                .await
-                .change_context(RuntimePersistenceError::StorageExecution)??;
+                    })
+                    .await
+                    .change_context(RuntimePersistenceError::StorageExecution)??;
+            }
+            // Every byte of the copy is written.
+            None => drop(charge),
         }
-        self.store.synchronize().await?;
-        Ok(self.held)
+        store.synchronize().await?;
+        Ok(held)
     }
 }
 
@@ -1024,6 +1071,163 @@ mod tests {
                 .map(|snapshot| snapshot.lsm),
             Some(1)
         );
+    }
+
+    /// A receive that ends while a storage thread writes one of its chunks leaves that write
+    /// running. The copy stays held until the chunk landed, so what reclaims the released copy
+    /// finds it. Each receive ends a little later after its write began than the one before.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn a_receive_that_ends_in_a_write_leaves_no_chunk_behind() {
+        // The one storage thread runs its jobs one after another, so a job that ran shows that the
+        // write before it has ended.
+        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .assured("the test runtime opens");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().assured("the test directory opens");
+            let store = store(directory.path());
+            let placement = placement();
+            let bytes = payload(1, 1);
+            let mut released = store.staging_signals().subscribe();
+            let mut ended_in_a_write = 0_u32;
+            for step in 0..100 {
+                let mut receiver =
+                    RuntimeStateStore::receive_copy(&store, &placement, metadata(step, &bytes))
+                        .await
+                        .assured("the receive begins");
+                let written_for = std::time::Duration::from_micros(2 * step);
+                {
+                    let chunk = &bytes[..RESTORE_STATE_CHUNK_BYTES];
+                    let mut write = std::pin::pin!(receiver.write(chunk));
+                    match futures_util::poll!(write.as_mut()) {
+                        std::task::Poll::Pending => {
+                            ended_in_a_write += 1;
+                            let began = nervix_primitives::time::Instant::now();
+                            while began.elapsed() < written_for {
+                                std::hint::spin_loop();
+                            }
+                        }
+                        // The storage thread was done before this looked, so this receive ends
+                        // behind its write.
+                        std::task::Poll::Ready(written) => {
+                            written.assured("the chunk is written");
+                        }
+                    }
+                }
+                drop(receiver);
+                released
+                    .changed()
+                    .await
+                    .assured("the store keeps its signals");
+                let ended = store.staging_signals().take().released;
+                store
+                    .reclaim_released_copies(&ended, || Ok(()))
+                    .assured("the released copy is reclaimed");
+                store
+                    .executor
+                    .run_blocking(
+                        store.executor.charge_nothing(MemoryClass::Bulk),
+                        |_charge, _cancellation| (),
+                    )
+                    .await
+                    .assured("the storage thread runs the next job");
+                assert_eq!(
+                    chunk_keys(&store),
+                    0,
+                    "a chunk landed after its copy was reclaimed, in a receive that ended \
+                     {written_for:?} after its write began"
+                );
+            }
+            assert!(
+                ended_in_a_write > 0,
+                "every write ended before its receive did"
+            );
+        });
+    }
+
+    /// What becomes of a received copy.
+    #[derive(Debug, Clone, Copy)]
+    enum CopyEnd {
+        Held,
+        InstalledIfNewer,
+        InstalledReplacing,
+    }
+
+    impl CopyEnd {
+        async fn of(self, received: ReceivedCopy) {
+            match self {
+                Self::Held => {
+                    let held = received.into_held().await.assured("the copy is held");
+                    drop(held);
+                }
+                Self::InstalledIfNewer => {
+                    let installed = received
+                        .install_if_newer()
+                        .await
+                        .assured("the copy installs");
+                    assert!(installed.is_some(), "the placement held no checkpoint");
+                }
+                Self::InstalledReplacing => received
+                    .install_replacing()
+                    .await
+                    .assured("the copy installs"),
+            }
+        }
+    }
+
+    /// A copy synchronizes the store as it ends, which takes memory of the class its receive was
+    /// charged to, behind every request that already waits for the class. One for the whole class
+    /// is served only once the copy gave its own charge back, so a copy that kept it would wait for
+    /// ever. The paused clock reaches the limit as soon as nothing can go on.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_received_copy_ends_behind_a_request_for_all_the_memory_it_holds_some_of() {
+        for end in [
+            CopyEnd::Held,
+            CopyEnd::InstalledIfNewer,
+            CopyEnd::InstalledReplacing,
+        ] {
+            for (stored, bytes) in [("whole", payload(0, 513)), ("in pieces", payload(2, 513))] {
+                let directory = tempfile::tempdir().assured("the test directory opens");
+                let store = store(directory.path());
+                let placement = placement();
+                let mut receiver =
+                    RuntimeStateStore::receive_copy(&store, &placement, metadata(4, &bytes))
+                        .await
+                        .assured("the receive begins");
+                receiver.write(&bytes).await.assured("every byte arrives");
+                let received = receiver
+                    .finish()
+                    .await
+                    .assured("the complete copy verifies");
+                let executor = store.executor.clone();
+                let request = nervix_primitives::task::spawn(async move {
+                    let all = executor.snapshot().bulk_memory.capacity_bytes;
+                    drop(
+                        executor
+                            .reserve(MemoryClass::Bulk, all)
+                            .await
+                            .assured("the class can hold all of itself"),
+                    );
+                });
+                nervix_primitives::task::yield_now().await;
+                assert!(!request.is_finished(), "the copy holds some of the class");
+
+                let ended = nervix_primitives::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    end.of(received),
+                )
+                .await;
+
+                assert!(
+                    ended.is_ok(),
+                    "a copy stored {stored} waits for ever before it is {end:?}"
+                );
+                request.await.assured("the request is served");
+            }
+        }
     }
 
     /// Selecting a newer checkpoint in pieces removes the chunks of the one it replaces, unless a

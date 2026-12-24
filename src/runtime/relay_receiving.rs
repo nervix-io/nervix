@@ -602,8 +602,9 @@ impl Runtime {
             };
             // The row is finished for a stop only once the node that forwarded it took its outcome,
             // so its root stays counted here until the watch that sends the outcome ends.
-            let (record_acks, completion) =
-                AckSet::confirmed_roots(vec![target.services.domain_ack_tracker.clone()]);
+            let (record_acks, completion) = AckSet::confirmed_roots(RootCounts::Domain(
+                target.services.domain_ack_tracker.clone(),
+            ));
             watches.push(RemoteAckWatch::new(
                 completion,
                 registration,

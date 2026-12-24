@@ -148,6 +148,7 @@ arrow-select = { workspace = true }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 base64-simd = { workspace = true }
+bigdecimal = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 chitchat = { workspace = true }

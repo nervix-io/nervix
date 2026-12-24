@@ -120,8 +120,8 @@ enum SubmissionState {
         session: String,
         request: RequestId,
     },
-    /// A raw batch whose credit the server did not grant. It was never sent, and is answered as
-    /// the Rust client answers such a batch.
+    /// A raw batch whose credit the server did not grant. It was never sent, and its outcome is
+    /// that refusal: no client holds the batch of a raw session for the next producer.
     CreditRefused(Answered),
 }
 

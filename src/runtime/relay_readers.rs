@@ -31,7 +31,7 @@
 )]
 
 use nervix_primitives::sync::blocking::OnceLock;
-use nervix_relay_channel::{Inbox, Next, Place};
+use nervix_relay_channel::{HandedOver, Inbox, Next, Place};
 
 use super::*;
 use crate::runtime_drain_count::DrainCount;
@@ -345,6 +345,29 @@ impl ReaderInbox {
 
     pub(super) fn backlog(&self) -> &ReaderBacklog {
         &self.backlog
+    }
+}
+
+/// What one runtime reader had not taken at one moment. The reader stays free to take it, and its
+/// registration to end.
+#[derive(Debug)]
+pub(super) struct UnreadThen {
+    reader: Arc<ReaderInbox>,
+    end: HandedOver,
+}
+
+impl UnreadThen {
+    pub(super) fn of(reader: &Arc<ReaderInbox>) -> Self {
+        Self {
+            reader: reader.clone(),
+            end: reader.unread.handed_over(),
+        }
+    }
+
+    /// Whether none of it waits for the reader any more: the reader took it, or the end of its
+    /// registration gave it up.
+    pub(super) fn is_over(&self) -> bool {
+        self.reader.unread.is_read_through(self.end)
     }
 }
 

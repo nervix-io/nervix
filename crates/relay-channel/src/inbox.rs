@@ -36,6 +36,10 @@ pub struct Inbox<T>(Mutex<Unread<T>>);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Ticket(u64);
 
+/// Names the end of what was handed over to one reader up to some moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HandedOver(u64);
+
 /// What a reader that does not wait found.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Next<T> {
@@ -192,6 +196,22 @@ impl<T> Inbox<T> {
         self.len() == 0
     }
 
+    /// The end of what was handed over so far.
+    pub fn handed_over(&self) -> HandedOver {
+        HandedOver(self.0.lock().next_number)
+    }
+
+    /// Whether nothing of what was handed over up to `end` is unread any more, however much was
+    /// handed over since.
+    pub fn is_read_through(&self, end: HandedOver) -> bool {
+        let unread = self.0.lock();
+        let oldest = unread.slots.iter().find(|slot| slot.item.is_some());
+        match oldest {
+            Some(slot) => slot.number >= end.0,
+            None => true,
+        }
+    }
+
     /// Ends the hand-over. The reader still takes what is unread, and sees the end after it.
     pub fn end(&self) {
         let reader = {
@@ -293,6 +313,26 @@ mod tests {
         assert_eq!(inbox.try_next(), Next::Item(2));
         assert_eq!(inbox.try_next(), Next::Item(5));
         assert_eq!(inbox.try_next(), Next::Empty);
+    }
+
+    #[test]
+    fn what_was_handed_over_is_read_whatever_comes_after_it() {
+        let inbox = Inbox::new();
+        assert!(inbox.is_read_through(inbox.handed_over()));
+        assert!(inbox.push(0).is_ok());
+        let Ok(withdrawn) = inbox.push(1) else {
+            panic!("the open inbox takes every item");
+        };
+        let end = inbox.handed_over();
+        assert!(inbox.push(2).is_ok());
+        assert!(!inbox.is_read_through(end));
+        assert_eq!(inbox.try_next(), Next::Item(0));
+        assert!(!inbox.is_read_through(end), "the second item is unread");
+        assert_eq!(inbox.withdraw(withdrawn), Some(1));
+        assert!(inbox.is_read_through(end));
+        assert!(!inbox.is_read_through(inbox.handed_over()));
+        assert_eq!(inbox.end_and_take_unread(), [2]);
+        assert!(inbox.is_read_through(inbox.handed_over()));
     }
 
     #[test]
