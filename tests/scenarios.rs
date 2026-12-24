@@ -16415,6 +16415,19 @@ async fn when_gossip_state_is_left_free(world: &mut ScenarioWorld, node_id: Stri
     world.fault_injection.leave_gossip_state_free(&node_id);
 }
 
+#[when(expr = "gossip exchanges from node {string} to node {string} are blocked")]
+async fn when_gossip_exchanges_between_nodes_are_blocked(
+    world: &mut ScenarioWorld,
+    sending_node_id: String,
+    receiving_node_id: String,
+) {
+    let sending_node_id = expand_placeholders(world, &sending_node_id);
+    let receiving_node_id = expand_placeholders(world, &receiving_node_id);
+    world
+        .cluster()
+        .block_gossip_between(&sending_node_id, &receiving_node_id);
+}
+
 #[when(expr = "gossip exchanges involving node {string} are restored")]
 async fn when_gossip_exchanges_are_restored(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);

@@ -6147,10 +6147,15 @@ test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
 # Run the moved-branch option checks, its record generator, its placement, its expected results, the
-# readings it names as lost, the moves it waits for, the branches it names as having come back and
-# its strict verdict without the other external harness checks.
+# readings it names as lost, the moves it waits for, the branches it names as having come back, the
+# losses it counts and its strict verdict without the other external harness checks.
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
+
+# Run the controls of a run's own name server, its overlay, its answers, the questions read in its
+# log and the start in which the last node comes late, without the other external harness checks.
+test-chaos-name-server:
+    exec bash scripts/chaos/tests/name-server-self-test.sh
 
 # Run the wasm-replica-loss option checks, its record generator, what it reads from a placement and
 # from its bursts, and its strict verdict without the other external harness checks.

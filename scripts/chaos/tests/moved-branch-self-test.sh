@@ -3,9 +3,10 @@ set -euo pipefail
 
 # Self-test of the moved-branch scenario: its option checks, its record generator, the moves it waits
 # for before the crash and after it, the node it puts the former partitions on and the placement it
-# requires, when a crash still comes in time, the results it expects from the accepted records, the
-# readings it names as lost, the partitions it names as having brought a branch back, and its strict
-# verdict over synthetic ledgers. Every check runs without Docker or a product image.
+# requires, when a crash still comes in time, the losses it reads from the nodes' counters, the
+# results it expects from the accepted records, the readings it names as lost, the partitions it
+# names as having brought a branch back, and its strict verdict over synthetic ledgers. Every check
+# runs without Docker or a product image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -83,6 +84,8 @@ jq -n '
     # The rules read one answer, which the test writes in place of the CLI's.
     script_dir="${chaos_dir}"
     artifact_dir="${tmp_dir}"
+    # Read by the failure lines of the sourced functions.
+    # shellcheck disable=SC2034
     scenario=moved-branch
     # shellcheck source=../moved-branch-scenario.sh
     source "${chaos_dir}/moved-branch-scenario.sh"
@@ -237,6 +240,36 @@ jq -n '
         return 1
     }
     finished && fail 'a refused description passes for a finished change'
+
+    # The nodes' counters of the losses their judges recorded, by node, in place of the scrapes.
+    node_hosts=(nervix-1 nervix-2 nervix-3)
+    declare -A loss_counts=()
+    capture_all_metrics() {
+        mkdir -p "$1"
+        local node
+        for node in 1 2 3; do
+            {
+                printf 'nervix_control_plane_node_loss_proposals_total{outcome="applied",ruling="withdraw"} 4\n'
+                printf 'nervix_control_plane_node_loss_proposals_total{outcome="refused",ruling="record"} 5\n'
+                [[ -z "${loss_counts[${node}]}" ]] \
+                    || printf 'nervix_control_plane_node_loss_proposals_total{outcome="applied",ruling="record"} %s\n' \
+                        "${loss_counts[${node}]}"
+            } >"$1/metrics-nervix-${node}.txt"
+        done
+    }
+    losses() {
+        mkdir -p "${tmp_dir}/losses"
+        moved_branch_read_losses "${tmp_dir}/losses" 2>"${tmp_dir}/losses.stderr" \
+            && jq -r '.recorded' "${tmp_dir}/losses/losses.json"
+    }
+    loss_counts=([1]=0 [2]=0 [3]=0)
+    [[ "$(losses)" == 0 ]] || fail 'withdrawn verdicts or refused proposals count as recorded losses'
+    loss_counts=([1]=1 [2]=0 [3]=2)
+    [[ "$(losses)" == 3 ]] || fail 'the losses the nodes recorded are not added up'
+    loss_counts=([1]=0 [2]='' [3]=0)
+    losses && fail 'a node that reports no loss counter passes for one that recorded none'
+    grep -Fq 'nervix-2 does not report how many runs it recorded lost' "${tmp_dir}/losses.stderr" \
+        || fail 'the node that reports no loss counter is not named'
     exit 0
 ) || exit 1
 
@@ -277,11 +310,13 @@ holdings() {
 holdings >"${tmp_dir}/kept.ndjson"
 
 # The verdict over the OBSERVED results, after a change that FINISHED or not, with the partitions'
-# HOLDINGS, by default those of a run without a defect.
+# HOLDINGS, by default those of a run without a defect, and with a node recorded lost LOSSES times,
+# never unless named.
 verdict() {
     local observed="$1"
     local finished="$2"
     local held="${3:-${tmp_dir}/kept.ndjson}"
+    local losses="${4:-0}"
     local status=0
     "${chaos_dir}/verify-ledger.sh" "${tmp_dir}/expected.ndjson" "${observed}" "${tmp_dir}/ledger.json" \
         >"${tmp_dir}/ledger.txt" 2>&1 || status=$?
@@ -289,8 +324,10 @@ verdict() {
     jq -nc --slurpfile accepted "${tmp_dir}/accepted.ndjson" --slurpfile totals "${observed}" \
         -f "${chaos_dir}/window-readings-lost.jq" >"${tmp_dir}/lost.json"
     jq -n --argjson finished "${finished}" '{finished: $finished}' >"${tmp_dir}/change.json"
+    jq -n --argjson recorded "${losses}" '{recorded: $recorded}' >"${tmp_dir}/losses.json"
     jq -n --slurpfile totals "${tmp_dir}/ledger.json" --slurpfile lost "${tmp_dir}/lost.json" \
         --slurpfile holdings "${held}" --slurpfile change "${tmp_dir}/change.json" \
+        --slurpfile losses "${tmp_dir}/losses.json" \
         -f "${chaos_dir}/verify-moved-branch.jq"
 }
 
@@ -329,6 +366,10 @@ verdict "${tmp_dir}/expected.ndjson" false \
     | jq -e '.verdict == "fail" and .symptoms == [{name: "change-unfinished"}]' >/dev/null \
     || fail 'a partition change that never finished is not a change-unfinished symptom'
 
+verdict "${tmp_dir}/expected.ndjson" true '' 1 \
+    | jq -e '.verdict == "fail" and .symptoms == [{name: "node-recorded-lost", recorded: 1}]' >/dev/null \
+    || fail 'a node that was given up is not a node-recorded-lost symptom'
+
 # Former partitions that brought branches back: two of the window's until the run ended, and one of
 # the relay's only until its new partition asked again.
 holdings '(.[2:][].units[] | select(.name == "moved_window" and .unit == 3)).held = 2
@@ -366,13 +407,15 @@ done
     recovery_finding() {
         printf '%s\n' "$2"
     }
-    verdict "${tmp_dir}/claimed-again.ndjson" false "${tmp_dir}/returned.ndjson" >"${tmp_dir}/verdict.json"
+    verdict "${tmp_dir}/claimed-again.ndjson" false "${tmp_dir}/returned.ndjson" 1 \
+        >"${tmp_dir}/verdict.json"
     branch_saves_report "${tmp_dir}" >"${tmp_dir}/findings.txt"
     diff - "${tmp_dir}/findings.txt" <<'EOF' || fail 'the findings do not name what each symptom was seen in'
 window-results; see moved-branch/verdict.json
 readings-lost run-moved-beta-2 run-moved-gamma-2 run-moved-delta-2; see moved-branch/verdict.json
 branches-returned relay moved_input partition 0: held=0 before the crash, held=1 after it; window_processor moved_window partition 3: held=0 before the crash, held=2 after it; see moved-branch/verdict.json
 change-unfinished; see moved-branch/verdict.json
+node-recorded-lost; see moved-branch/verdict.json
 EOF
 ) || exit 1
 

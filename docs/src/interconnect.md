@@ -212,7 +212,9 @@ operation budget and ordered address-attempt policy are owned by `nervix-dns` an
 outbound connector transports; an attempt's lookup may take the whole of its deadline, and
 interconnect retains its socket and peer failure classification.
 The first address that accepts carries the TLS handshake, HTTP/2 and the connection hello, inside
-the same deadline; a failure there fails the attempt. The advertised host stays the TLS server
+the same deadline; a failure there fails the attempt. After a failed attempt the slot can also dial
+the address its peer announced, as [When A Peer's Name Does Not Lead To
+It](#when-a-peers-name-does-not-lead-to-it) describes. The advertised host stays the TLS server
 name, which the peer's certificate must name, and the authority of every request on the connection;
 a literal IPv6 host is written in brackets there. A bootstrap exchange is the one exception: it
 dials the exact seed address it was given, and the node it authenticates is dialled there until
@@ -231,8 +233,64 @@ backoff, the attempt is counted with reason `resolution` in
 `nervix_interconnect_connection_failures_total`, and the failure is logged at `debug` as
 `interconnect pool connection failed` with the peer's node, endpoint, pool class and slot. Only
 outbound pool connections are counted; the startup lookups and the bootstrap exchange are not. A
-peer whose name does not resolve stays a health target, and its probes fail as they would for a peer
-that cannot be reached.
+peer whose name does not resolve stays a health target. Unless it is reached at the address it
+announced, its probes fail as they would for a peer that cannot be reached.
+
+### When A Peer's Name Does Not Lead To It
+
+A peer can run while its name leads somewhere else. A node that asked for the name just before the
+peer's container existed was told that there is no such name, and a node that knew the peer before
+it moved was given the address the peer has left, where nobody or another server may answer now.
+The resolver keeps such an answer for its TTL, and a name server on the way can keep it too. So a
+pool slot has a second way to its peer: the address the peer announced.
+
+A node names its gossip identity address, the first address its own advertised endpoint resolved to
+as it started, in every gossip exchange it opens. The node that receives the exchange has
+authenticated its sender, and notes the address for the sender's endpoint. It also notes the address
+gossip lists for the peer's newest live run. In a large cluster it can take a restarted peer longer
+to open an exchange with a given node than it takes the other members to pass on where the peer runs
+now. They can pass on an earlier run too, so a node tells the runs apart:
+
+- What the peer says itself always counts.
+- An address gossip lists counts for a later run than the one gossip listed before.
+- An address the peer said itself stands until gossip lists a run there. After that it gives way to
+  a later run, and to no other.
+
+The name has the first dial of every connection, and is dialled exactly as if there were no second
+way: with the same questions to the name servers, setup deadline, retry back-off and failure
+reasons. Once an attempt by name has failed without trying the announced address, the slot dials
+that address beside the name, for as long as membership holds the peer live:
+
+- A dial to the announced address is a connection attempt of its own, with a whole connection setup
+  deadline and without a lookup. It checks the peer's certificate, node identity and hello against
+  the same endpoint as a dial by name. An address that belongs to another server by now costs
+  failed dials, and that server is never taken for the peer.
+- The first dial that sets a connection up ends the other. When that was the one to the announced
+  address, the slot logs it at `info`, with the peer's node, endpoint and address, the pool class and
+  the slot: `reached a peer at the address announced for it, because its advertised name did not lead
+  to it`.
+- Failed dials to the announced address pause on a retry back-off of their own. When another address
+  is announced meanwhile, it is dialled at once, in place of the earlier one, and its pauses start
+  from the first delay.
+- Failed dials of both ways are counted in `nervix_interconnect_connection_failures_total` and
+  logged at `debug`, each with its own reason, so a name that does not resolve goes on being counted
+  with reason `resolution`.
+
+A committed member that is not live is dialled by its name alone. It keeps its target for as long
+as it is a member, and its last address may belong to somebody else by then. So a node that was cut
+off from all the others for so long that neither side holds the other live comes back by name only:
+while no name leads from one side to the other, they stay apart.
+
+A node holds what a peer announced in memory only, with the peer's registration. New credentials
+keep it, and so does every health round that goes on dialling the peer. A peer registered at another
+endpoint starts without one. A node that is no member yet keeps its registration only once gossip
+lists its endpoint: until then every health round drops it, and the node's next exchange registers
+it anew.
+
+A name server that never answers takes an attempt's whole setup deadline, five seconds by default,
+so only then does the announced address have its first dial. A node whose own hosts file sends its
+advertised name to a loopback address, as some distributions do with `127.0.1.1`, announces an
+address no other node can use, and is reached by its name alone.
 
 ## Peer Identity And Authentication
 
@@ -3699,10 +3757,12 @@ already took from it would be cancelled, and its sender, told nothing, would wai
 outcome until its admission bound. Any other member discovery gives no target, a member not probed
 yet included, has one for the probe alone, so a member that answers again is found whether or not
 discovery finds it first. That target stays as it is, with its connections, through every health round, so a probe
-never waits for a connection that is being replaced under it. While it is not connected it is
+never waits for a connection that is being replaced under it. While it is not connected its name is
 dialled on the retry back-off, and as soon as the least spacing between two dials allows when the
-node's own gossip reaches this one or when it becomes live again. A probe is the one exchange besides discovery's own that does not require its
-target to be live, because its answer is what tells.
+node's own gossip reaches this one or when it becomes live again. The address it announced is
+dialled only [once it is live](#when-a-peers-name-does-not-lead-to-it). A probe is the one exchange
+besides discovery's own that does not require its target to be live, because its answer is what
+tells.
 
 Each health round probes every peer together, with one probe for each peer: a peer's management
 connection reserves liveness streams of its own, so a probe never waits behind another peer's. A
@@ -3730,7 +3790,8 @@ Health observations distinguish:
 
 - **Healthy:** the current target returned the expected application identity within the deadline.
 - **Failure:** the current target returned an error or did not answer within the deadline,
-  including a target whose advertised host does not resolve.
+  including a target whose advertised host does not resolve and that is not reached at the address it
+  announced either.
 - **Capacity exhausted:** the probe could not obtain its reserved local capacity.
 
 A missing, stale, or capacity-exhausted observation produces unknown availability. It does not mark
@@ -3969,11 +4030,13 @@ target was kept through its silence is heard from, and when such a member stops 
 [Application Health And Availability](#application-health-and-availability) describes, but never
 sooner than the first pause after the slot's previous dial. That first pause stays the least spacing
 between two dials of one slot, so a peer that flaps, refuses dials or keeps gossiping while it
-refuses them is dialled no more often. A peer removal, incarnation change,
+refuses them is dialled no more often. A slot that also dials [the address its peer
+announced](#when-a-peers-name-does-not-lead-to-it) spaces the dials to it the same way, on a retry
+back-off of their own. A peer removal, incarnation change,
 or advertised endpoint change retires the old target and cancels work tied to its slots. New
-operations use only the new target generation. A new DNS answer for the same advertised endpoint is
-not a target change: it leaves established connections in place and is used by the next connection
-attempt.
+operations use only the new target generation. A new DNS answer for the same advertised endpoint, or
+another address announced for it, is not a target change: it leaves established connections in place
+and is used by the next connection attempt.
 
 Each established HTTP/2 connection sends a protocol ping every half of the committed
 `NODE_UNAVAILABILITY_TIMEOUT`, five seconds at the default ten, and waits at most a quarter of it
