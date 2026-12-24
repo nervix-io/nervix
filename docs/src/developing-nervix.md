@@ -339,7 +339,7 @@ The `just deps` stack includes Quickwit and Jaeger for local trace storage and v
 The observability listener exposes health and graph metrics:
 
 - `/livez` reports process liveness
-- `/readyz` reports readiness once a leader is known
+- `/readyz` reports readiness once a leader is known and the node has loaded the committed graphs
 - `/metrics` reports raw Prometheus text metrics for graph nodes and relays
 
 `DESCRIBE` commands include the same graph-node and relay metric labels, plus local derived values such as counter rates and histogram percentiles. See [Metrics And Observability](metrics-and-observability.md) for the metric families, labels, and rate semantics.

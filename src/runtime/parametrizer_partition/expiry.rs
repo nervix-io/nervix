@@ -117,6 +117,8 @@ enum BranchWorkError {
         node: ClusterNodeName,
         failure: RemoteOperationFailure,
     },
+    #[error("node '{node}' runs no graph yet, and is to bring back the rows it held")]
+    WithoutGraphs { node: ClusterNodeName },
     #[error("node '{node}' returned an unexpected answer")]
     UnexpectedAnswer { node: ClusterNodeName },
     #[error("this node does not follow the owner's table yet")]
@@ -143,6 +145,7 @@ impl BranchWorkError {
             } if *subject == subject_failure(asked) => Some(node),
             Self::Refused { .. }
             | Self::Unanswered { .. }
+            | Self::WithoutGraphs { .. }
             | Self::UnexpectedAnswer { .. }
             | Self::NoTable
             | Self::RowsAwaited { .. }
@@ -179,6 +182,38 @@ impl BranchExpiry {
             self.heard = nodes.clone();
         }
         asks_again
+    }
+}
+
+impl NodeRun {
+    /// What the node has in motion of the `branches` it was asked about, as its `answer` tells it.
+    ///
+    /// A node that runs no graph has taken nothing of any branch since it started, and hears which
+    /// ones drain with the table it gets before it runs its first graphs. So it counts as one that
+    /// is done with all of them, unless one of its units is to bring back the rows it held.
+    fn work_told(
+        &self,
+        branches: usize,
+        answer: BranchOwnershipResponse,
+    ) -> Result<Vec<NodeWork>, BranchWorkError> {
+        let node = self.node.clone();
+        match answer.result {
+            Ok(BranchOwnershipAnswer::Work { reports }) if reports.len() == branches => {
+                Ok(reports.into_iter().map(work_of).collect())
+            }
+            Ok(_) => Err(BranchWorkError::UnexpectedAnswer { node }),
+            Err(BranchExchangeRefusal::RunsNoGraph) if self.row_holders.is_empty() => {
+                let done = NodeWork {
+                    draining: true,
+                    ..NodeWork::UNKNOWN
+                };
+                Ok(vec![done; branches])
+            }
+            Err(BranchExchangeRefusal::RunsNoGraph) => Err(BranchWorkError::WithoutGraphs { node }),
+            Err(BranchExchangeRefusal::Operation(failure)) => {
+                Err(BranchWorkError::Refused { node, failure })
+            }
+        }
     }
 }
 
@@ -968,30 +1003,19 @@ async fn ask_node(
     asked: &NodeRun,
     references: &[BranchReference],
 ) -> error_stack::Result<Vec<NodeWork>, BranchWorkError> {
-    let NodeRun {
-        node, row_holders, ..
-    } = asked;
+    let node = &asked.node;
     let question = BranchOwnershipRequest::ReadWork {
         subject: subject.clone(),
-        row_holders: row_holders.clone(),
+        row_holders: asked.row_holders.clone(),
         branches: references.to_vec(),
     };
     let answer = dispatcher
         .request(node, question)
         .await
         .change_context_lazy(|| BranchWorkError::Unanswered { node: node.clone() })?;
-    match answer.result {
-        Ok(BranchOwnershipAnswer::Work { reports }) if reports.len() == references.len() => {
-            Ok(reports.into_iter().map(work_of).collect())
-        }
-        Ok(_) => Err(Report::new(BranchWorkError::UnexpectedAnswer {
-            node: node.clone(),
-        })),
-        Err(failure) => Err(Report::new(BranchWorkError::Refused {
-            node: node.clone(),
-            failure,
-        })),
-    }
+    asked
+        .work_told(references.len(), answer)
+        .map_err(Report::new)
 }
 
 /// Send `report` to `owner` until it answers, whatever the answer is: an owner that refuses it was

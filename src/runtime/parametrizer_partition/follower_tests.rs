@@ -236,8 +236,9 @@ impl OwnerAndFollower {
                     let peer = context.peer_node_id().clone();
                     async move {
                         news.arrive().await;
+                        let answer = runtime.answer_branch_publication(&peer, request).await;
                         BranchPublicationResponse {
-                            result: runtime.answer_branch_publication(&peer, request).await,
+                            result: answer.map_err(BranchExchangeRefusal::Operation),
                         }
                     }
                 }
@@ -250,7 +251,12 @@ impl OwnerAndFollower {
                 move |context, request| {
                     let runtime = runtime.clone();
                     let peer = context.peer_node_id().clone();
-                    async move { runtime.answer_branch_table_page(&peer, request) }
+                    async move {
+                        let answer = runtime.answer_branch_table_page(&peer, &request);
+                        BranchOwnershipResponse {
+                            result: answer.map_err(BranchExchangeRefusal::Operation),
+                        }
+                    }
                 }
             })
             .assured("the fixture registers each handler once");

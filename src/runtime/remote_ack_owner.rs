@@ -934,7 +934,7 @@ impl RemoteDispatchRegistry {
         drop(self.take(id));
     }
 
-    /// Ends the forwarded share of a record whose delivery never reached its receiver, without
+    /// Ends the forwarded share of a record no receiver admitted, or can still admit, without
     /// deciding the record: the record's own share stays with the delivery that carries it next,
     /// and that delivery's outcome decides it.
     pub(super) fn release_ack(&self, id: u64) {

@@ -358,7 +358,8 @@ How a try failed decides what starts the next one:
 | The try after that rehearsal failed too | A change |
 
 A publication depends on the partitions of the topics, the domain's schedule and what its graph
-nodes execute, the cluster parameters, the nodes and their runs, and the leadership.
+nodes execute, the cluster parameters, the nodes and their runs, which of those [run no
+graph](./control-plane.md#a-node-that-runs-no-graph), and the leadership.
 
 A _rehearsal_ goes through what the failed try waited for while every reader keeps running:
 

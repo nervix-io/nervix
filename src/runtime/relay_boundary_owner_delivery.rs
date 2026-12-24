@@ -8,8 +8,8 @@
 //!   here. One owner delivery of such a batch to an owner on another node, from its dispatch gates
 //!   through the storage of its acknowledgement records to its admission, and how it ends:
 //!   admitted, failed, or carried on to the unit's owner on its current route, after a route
-//!   change replaced the one it was sent on or the owner that route names returned to the cluster
-//!   it had left.
+//!   change replaced the one it was sent on before the owner there admitted it, or the owner that
+//!   route names returned to the cluster it had left.
 //! - **Depends on.** The relay boundary's channels, routes and dispatch gates, the remote
 //!   dispatcher, the interconnect's report of whether a send reached its receiver and of whether
 //!   membership lists that receiver, and whether this node's intake closed because it stops.
@@ -44,9 +44,9 @@ pub(in crate::runtime) enum OwnerDelivery {
     Admitted,
     /// The rows no owner admitted, whose acknowledgements the delivery failed, with the cause.
     Failed(Box<RelayRejection>),
-    /// The unit's route changed before the delivery reached the owner it had named, or that owner
-    /// left the cluster before the delivery reached it and has returned since, so no owner
-    /// admitted these rows. Their acknowledgements are untouched, and they go to the unit's owner
+    /// The unit's route changed before the owner the delivery had named admitted these rows, or
+    /// that owner left the cluster before the delivery reached it and has returned since, so no
+    /// owner admitted them. Their acknowledgements are untouched, and they go to the unit's owner
     /// on its current route.
     Rerouted(Box<RelayRecordBatch>),
 }
@@ -298,7 +298,11 @@ impl RelayBoundaryServices {
         let Some(permits) = permits else {
             return reject_owner_delivery(batch, RelayRefusal::ProducerLifetimeEnded);
         };
-        let Some(owner_node) = self.owner_of(unit) else {
+        let Some(RelayUnitOwner {
+            node: owner_node,
+            installed_by,
+        }) = self.owner_of(unit)
+        else {
             return reject_owner_delivery(batch, RelayRefusal::OwnerUnavailable);
         };
         let Some(dispatcher) = &self.remote_dispatcher else {
@@ -390,7 +394,9 @@ impl RelayBoundaryServices {
                     ack_timing: remote_acks.timing(),
                     decoded_bytes: encoded.decoded_bytes,
                     delivery,
-                    route: RelayPayloadRoute::Ingress,
+                    // The owner can still be installing the change this route came from. The
+                    // revision tells it to hold the rows until it has, rather than to refuse them.
+                    route: RelayPayloadRoute::Ingress { installed_by },
                     domain: domain.clone(),
                     relay: relay.clone(),
                     unit,
@@ -457,14 +463,16 @@ impl RelayBoundaryServices {
                 }
             }
         }
-        if let RemoteDispatchError::Unreached { .. } = error.current_context()
+        if error.current_context().leaves_rows_unadmitted()
             && (channel.slot.cancellation().is_cancelled() || owner_returned)
             && !channel.producer_ended()
             && branch.is_live()
         {
-            // A route change retired the channel, or the owner the delivery had named returned to
-            // the cluster it had left, while nothing of the delivery reached that owner. The rows
-            // no owner admitted go to the unit's owner on its current route instead.
+            // A route change retired the channel before the owner the delivery had named admitted
+            // these rows: nothing of them reached that owner, or it gave them back unadmitted, as
+            // a node that runs no graph does with all it holds. Or that owner returned to the
+            // cluster it had left before the delivery reached it. The rows go to the unit's owner
+            // on its current route instead.
             debug!(
                 domain = domain.as_str(),
                 relay = relay.as_str(),
@@ -472,7 +480,7 @@ impl RelayBoundaryServices {
                 named_owner = %owner_node,
                 owner_returned,
                 rows = remaining,
-                "relay batch that reached no owner goes to its unit's owner on the current route"
+                "relay batch no owner admitted goes to its unit's owner on the current route"
             );
             remote_acks.release_unadmitted();
             return OwnerDelivery::Rerouted(unadmitted);

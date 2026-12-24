@@ -110,8 +110,9 @@ impl Runtime {
         }
     }
 
-    /// Send the owner's whole table to every follower within reach that missed a decision or began
-    /// to follow. Returns whether each of them has the table now.
+    /// Send the owner's whole table to every follower within reach that missed a decision, began to
+    /// follow or ran no graph when it was told last. Returns whether each of them that runs graphs
+    /// has the table now.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -124,14 +125,14 @@ impl Runtime {
         service: &Arc<ParametrizerPartitionService>,
         owner: &mut ParametrizerPartition,
     ) -> bool {
-        if service.table_is_current(owner, self) {
+        if !service.owes_news(owner, self) {
             return true;
         }
         let former = self.former_views(service);
         let published = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
-            "a follower that missed a branch-table revision, or was out of reach for it, gets the \
-             complete table on the next maintenance tick",
+            "a follower that missed a branch-table revision, was out of reach for it or ran no \
+             graph when it was told last gets the complete table on the next maintenance tick",
             service.publish_table(owner, None, &former, self),
         )
         .await;

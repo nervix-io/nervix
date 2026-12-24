@@ -588,8 +588,7 @@ async fn an_owner_answers_with_the_branches_of_its_table_alone() {
         offset: 0,
     };
     let answer = runtime
-        .answer_branch_table_page(&node("node-2"), request)
-        .result
+        .answer_branch_table_page(&node("node-2"), &request)
         .expect("the owner answers with its table");
     let BranchOwnershipAnswer::Table { total, entries, .. } = answer else {
         panic!("a question for the table is answered with it, found {answer:?}");

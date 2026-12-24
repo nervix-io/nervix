@@ -1186,7 +1186,7 @@ impl JoinedRelayOwner {
                 channel_incarnation: [5; 16],
                 sequence: 0,
             },
-            route: RelayPayloadRoute::Ingress,
+            route: RelayPayloadRoute::Ingress { installed_by: None },
             domain: self.domain.clone(),
             relay: self.relay.clone(),
             unit: Unit::SINGLE,
@@ -1203,6 +1203,107 @@ impl JoinedRelayOwner {
         }
     }
 
+    /// A delivery of one row that names this node as the relay's owner, by the route revision
+    /// `installed_by` installed at its sender.
+    async fn ingress_following(&self, installed_by: Option<u64>) -> RelayPayload {
+        let mut delivery = self.delivery(&u32_branch_key("user_id", 42)).await;
+        delivery.route = RelayPayloadRoute::Ingress { installed_by };
+        delivery
+    }
+
+    /// Publishes, as discovery does, a membership that lists `live` alone.
+    fn publish_membership(&self, live: &[&str]) {
+        let live = live
+            .iter()
+            .map(|name| named::<ClusterNodeName>(name))
+            .collect::<std::collections::BTreeSet<_>>();
+        self.runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .expect("the fixture has a transport")
+            .interconnect
+            .replace_live_nodes(&live);
+    }
+
+    /// Asserts that an ingress delivery whose sender followed the route revision `followed`
+    /// installed waits here, for the reason `held` gives, and reaches the relay's owner exactly
+    /// once after this node started that owner and installed `route`, which names this node.
+    async fn assert_holds_ingress_until_installed(
+        self,
+        followed: Option<u64>,
+        held: &str,
+        route: RelayOwnerRoutes,
+    ) {
+        let delivery = self.ingress_following(followed).await;
+        let mut fanned_out = self.services.subscription_receiver();
+        let handling = self
+            .runtime
+            .handle_remote_stream_payload_with_owner_ingress(delivery, true);
+        let mut handling = std::pin::pin!(handling);
+        assert!(
+            timeout(Duration::from_millis(200), handling.as_mut())
+                .await
+                .is_err(),
+            "{held}"
+        );
+        assert!(matches!(fanned_out.try_recv(), RelayTryRecv::Empty));
+
+        let owner_task = self
+            .runtime
+            .spawn_relay_owner_task(
+                &self.domain,
+                &self.relay,
+                Unit::SINGLE,
+                self.services.clone(),
+                None,
+            )
+            .expect("a whole relay schedules its single unit");
+        self.services.replace_owner_routes(route);
+
+        timeout(Duration::from_secs(10), handling)
+            .await
+            .expect("ingress wakes after owner installation")
+            .expect("the new owner admits the delivery");
+        let delivered = timeout(Duration::from_secs(10), fanned_out.recv())
+            .await
+            .expect("the installed owner forwards the delivery")
+            .expect("the subscription stays open");
+        assert_eq!(delivered.key, u32_branch_key("user_id", 42));
+        assert_eq!(delivered.batch.batch().num_rows(), 1);
+        assert!(matches!(fanned_out.try_recv(), RelayTryRecv::Empty));
+        owner_task
+            .stop(crate::runtime::TaskStopWait::Finish {
+                report_after: Duration::from_secs(1),
+            })
+            .await
+            .expect("the owner drains its admitted delivery");
+        self.runtime.shutdown().await;
+    }
+
+    /// Asserts that this node refuses an ingress delivery whose sender followed the route revision
+    /// `followed` installed, long before the delivery's admission bound passes.
+    async fn assert_refuses_ingress(&self, followed: Option<u64>) {
+        let delivery = self.ingress_following(followed).await;
+        let refusal = timeout(
+            Duration::from_secs(30),
+            self.runtime
+                .handle_remote_stream_payload_with_owner_ingress(delivery, true),
+        )
+        .await
+        .unwrap_or_else(|elapsed| {
+            panic!("a delivery that followed revision {followed:?} is refused: {elapsed}")
+        })
+        .expect_err("another node owns the relay");
+        assert!(
+            matches!(
+                refusal.current_context(),
+                RuntimeError::RelayNotInstantiated { .. }
+            ),
+            "{refusal:#}"
+        );
+    }
+
     fn relay_memory(&self) -> nervix_execution::MemoryBudgetSnapshot {
         self.runtime
             .executor()
@@ -1215,66 +1316,73 @@ impl JoinedRelayOwner {
 #[nervix_primitives::test]
 async fn a_remote_ingress_waits_for_its_failover_owner_to_install() {
     let owner = JoinedRelayOwner::start().await;
-    let local = named::<ClusterNodeName>("node-1");
-    let former = named::<ClusterNodeName>("node-2");
     owner
         .services
-        .replace_owner_routes(RelayOwnerRoutes::single(former));
+        .replace_owner_routes(RelayOwnerRoutes::single(named("node-2")));
+    owner.publish_membership(&["node-1"]);
+
     owner
-        .runtime
-        .inner
-        .remote_dispatcher
-        .load_full()
-        .expect("the fixture has a transport")
-        .interconnect
-        .replace_live_nodes(&[local.clone()].into_iter().collect());
-
-    let key = u32_branch_key("user_id", 42);
-    let delivery = owner.delivery(&key).await;
-    let mut fanned_out = owner.services.subscription_receiver();
-    let handling = owner
-        .runtime
-        .handle_remote_stream_payload_with_owner_ingress(delivery, true);
-    let mut handling = std::pin::pin!(handling);
-    assert!(
-        timeout(Duration::from_millis(200), handling.as_mut())
-            .await
-            .is_err(),
-        "ingress stays pending while the former owner has left and the new owner is installing"
-    );
-    assert!(matches!(fanned_out.try_recv(), RelayTryRecv::Empty));
-
-    let owner_task = owner
-        .runtime
-        .spawn_relay_owner_task(
-            &owner.domain,
-            &owner.relay,
-            Unit::SINGLE,
-            owner.services.clone(),
+        .assert_holds_ingress_until_installed(
             None,
+            "ingress stays pending while the former owner has left and the new owner is installing",
+            RelayOwnerRoutes::single(named("node-1")),
         )
-        .expect("a whole relay schedules its single unit");
+        .await;
+}
+
+/// Every node installs a change on its own, and the owner a change replaces can still be live, as
+/// one that runs no graph is. The forwarder can then follow the route that names this node while
+/// this node still names that owner. The delivery says which revision installed its route, and
+/// this node has not reached that one, so the delivery waits for this node to install it, then
+/// reaches the owner here once.
+#[nervix_primitives::test]
+async fn a_remote_ingress_waits_for_the_change_its_route_came_from() {
+    let owner = JoinedRelayOwner::start().await;
     owner
         .services
-        .replace_owner_routes(RelayOwnerRoutes::single(local));
+        .replace_owner_routes(RelayOwnerRoutes::single(named("node-2")).at_revision(Some(1)));
+    owner.publish_membership(&["node-1", "node-2"]);
 
-    timeout(Duration::from_secs(10), handling)
-        .await
-        .expect("ingress wakes after owner installation")
-        .expect("the new owner admits the delivery");
-    let delivered = timeout(Duration::from_secs(10), fanned_out.recv())
-        .await
-        .expect("the installed owner forwards the delivery")
-        .expect("the subscription stays open");
-    assert_eq!(delivered.key, key);
-    assert_eq!(delivered.batch.batch().num_rows(), 1);
-    assert!(matches!(fanned_out.try_recv(), RelayTryRecv::Empty));
-    owner_task
-        .stop(crate::runtime::TaskStopWait::Finish {
-            report_after: Duration::from_secs(1),
-        })
-        .await
-        .expect("the owner drains its admitted delivery");
+    owner
+        .assert_holds_ingress_until_installed(
+            Some(2),
+            "ingress stays pending while this node still names the live owner the change replaces",
+            RelayOwnerRoutes::single(named("node-1")).at_revision(Some(2)),
+        )
+        .await;
+}
+
+/// The forwarder is the node behind once this node has reached the revision the delivery's route
+/// came from and names another owner. This node then refuses the delivery at once: holding it
+/// would keep the forwarder from installing the change that ends it.
+#[nervix_primitives::test]
+async fn a_remote_ingress_that_followed_a_replaced_route_is_refused_at_once() {
+    let owner = JoinedRelayOwner::start().await;
+    owner
+        .services
+        .replace_owner_routes(RelayOwnerRoutes::single(named("node-2")).at_revision(Some(2)));
+    owner.publish_membership(&["node-1", "node-2"]);
+
+    for followed in [None, Some(1), Some(2)] {
+        owner.assert_refuses_ingress(followed).await;
+    }
+    owner.runtime.shutdown().await;
+}
+
+/// A node that reaches two revisions in one step installs no route for them when the later one
+/// undoes what the earlier one did to the relay. What the node has applied then shows that a
+/// forwarder on the earlier one's route is the node behind, so the delivery is refused rather than
+/// held until its admission bound passes.
+#[nervix_primitives::test]
+async fn a_remote_ingress_that_followed_a_change_since_undone_is_refused() {
+    let owner = JoinedRelayOwner::start().await;
+    owner
+        .services
+        .replace_owner_routes(RelayOwnerRoutes::single(named("node-2")).at_revision(Some(1)));
+    owner.publish_membership(&["node-1", "node-2"]);
+    owner.runtime.record_applied_runtime_revision(3, []);
+
+    owner.assert_refuses_ingress(Some(2)).await;
     owner.runtime.shutdown().await;
 }
 

@@ -570,6 +570,8 @@ pub(super) struct SilentOwner {
     asked: watch::Receiver<bool>,
     /// The whole table, as every question for it is answered.
     table: watch::Sender<Option<BranchOwnershipAnswer>>,
+    /// Whether the owner's node lost its graphs, so that it answers after all: with nothing.
+    without_graphs: watch::Sender<bool>,
 }
 
 impl SilentOwner {
@@ -581,11 +583,21 @@ impl SilentOwner {
         let transport = authority.interconnect("test", &node).await;
         let (asking, asked) = watch::channel(false);
         let asking_for_table = asking.clone();
+        let (without_graphs, runs_no_graph) = watch::channel(false);
         transport
             .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
                 move |_context, _request| {
                     asking.send_replace(true);
-                    std::future::pending()
+                    let mut runs_no_graph = runs_no_graph.clone();
+                    async move {
+                        runs_no_graph
+                            .wait_for(|runs_no_graph| *runs_no_graph)
+                            .await
+                            .assured("the owner lives as long as the test asks it");
+                        nervix_interconnect::BranchOwnershipResponse {
+                            result: Err(nervix_interconnect::BranchExchangeRefusal::RunsNoGraph),
+                        }
+                    }
                 },
             )
             .expect("the owner registers its handler for decisions once");
@@ -618,6 +630,7 @@ impl SilentOwner {
             _transport: transport,
             asked,
             table,
+            without_graphs,
         }
     }
 
@@ -642,6 +655,12 @@ impl SilentOwner {
             total,
             entries,
         }));
+    }
+
+    /// From now on the owner's node runs no graph, as one that restarted and could not build the
+    /// committed ones, and says so to everybody who asks or has asked.
+    pub(super) fn lose_graphs(&self) {
+        self.without_graphs.send_replace(true);
     }
 
     /// Waits until this owner was asked about a branch.

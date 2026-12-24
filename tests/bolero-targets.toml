@@ -807,10 +807,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/parametrizer_partition/__fuzz__/runtime__parametrizer_partition__followers__tests__bolero_rounds_leave_every_current_follower_with_the_owners_table/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "partition-follower-rounds"
-invariant = "Whatever of a parametrizer partition owner's news is lost, unanswered or cut short, and whichever node goes out of reach or restarts, every table a follower holds is one its owner had, and a follower the owner counts as current holds exactly the owner's table unless its node restarted since. A round that succeeds leaves every follower within reach current, one follower that does not answer keeps no news from the others, a follower that lacks only the change never gets the complete table, and once nothing goes wrong any more the next change leaves every follower with the owner's table."
+invariant = "Whatever of a parametrizer partition owner's news is lost, unanswered or cut short, and whichever node goes out of reach, restarts, runs no graph or reads the table by itself, every table a follower holds is one its owner had, and a follower the owner counts as current holds exactly the owner's table unless its node restarted since. A round without troubles succeeds although a follower's node runs no graph, a round that succeeds leaves nobody within reach to wait for, one follower that does not answer keeps no news from the others, a follower that lacks only the change or runs no graph never gets the complete table beside that change, and once nothing goes wrong any more the next change leaves every follower with the owner's table, or the owner's own look once a node runs its first graphs."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-server"
@@ -1977,10 +1977,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/branch_ownership__properties__bolero_branch_ownership_messages_round_trip/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "branch-ownership-wire"
-invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, follower progress, a table publication with the revision it follows and a replacement, the revision a follower holds or none, a page query on a reserved Commands stream, and a refusal."
+invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, follower progress, a table publication with the revision it follows and a replacement, the revision a follower holds or none, a page query on a reserved Commands stream, and the refusal of an operation or of a node that runs no graph."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -2112,10 +2112,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/request/__fuzz__/request__progress_properties__bolero_application_progress_messages_round_trip/corpus"
-domain_version = 32
+domain_version = 33
 features = []
 id = "application-progress-wire"
-invariant = "Every current application progress query with the record its asker holds and its answer, progress report with its addressed leader and term, report receipt, and completion-peers query with the term it addresses and the view its follower holds and its answer with its held progress, every record with its HTTPS listener installation, survives the production typed-request payload encoder and decoder."
+invariant = "Every current application progress query with the record its asker holds and its answer, progress report with its addressed leader and term, report receipt, and completion-peers query with the term it addresses and the view its follower holds and its answer with its held progress, every record with its HTTPS listener installation and its refusal of the committed graphs, survives the production typed-request payload encoder and decoder."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-interconnect"
@@ -2757,10 +2757,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 58
+domain_version = 59
 features = []
 id = "client-replies"
-invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop and state change reports of every kind, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, a producer's credit granted or not granted with its typed refusal included."
+invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop and state change reports of every kind, the loaded and refused graphs of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, a producer's credit granted or not granted with its typed refusal included."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-client-wire"
@@ -2787,7 +2787,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__streams__bolero_stream_frames_keep_values_and_chunk_ownership/corpus"
-domain_version = 37
+domain_version = 38
 features = []
 id = "client-streams"
 invariant = "Every upload, restore and backup stream root preserves complete typed values and retained chunk ownership."
@@ -4122,10 +4122,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/wire__properties__bolero_relay_messages_reach_the_receiver_whole/corpus"
-domain_version = 46
+domain_version = 47
 features = []
 id = "relay-wire-messages"
-invariant = "Every relay grant request with its captured coherent acknowledgement timing group, delivery position, original message position for routed batches, body length, branch key fields to the bit, row watermarks, registrations and admission, the payload the receiver rebuilds from it, and every grant reply, its typed refusals included, admission exchange, acknowledgement resolution, connection hello with its pool slot, binding sequence and prerequisite record, and accepted or refused connection answer round trip through the bounded codec, and nothing stays charged."
+invariant = "Every relay grant request with its captured coherent acknowledgement timing group, delivery position, original message position for routed batches, installing revision of an ingress batch's route or its absence, body length, branch key fields to the bit, row watermarks, registrations and admission, the payload the receiver rebuilds from it, and every grant reply, its typed refusals included, admission exchange, acknowledgement resolution, connection hello with its pool slot, binding sequence and prerequisite record, and accepted or refused connection answer round trip through the bounded codec, and nothing stays charged."
 manifest = "Cargo.toml"
 max_input_bytes = 2048
 package = "nervix-interconnect"
@@ -4167,7 +4167,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/wire__properties__bolero_damaged_relay_messages_fail_typed_or_decode_to_a_message/corpus"
-domain_version = 46
+domain_version = 47
 features = []
 id = "relay-wire-messages-malformed"
 invariant = "Truncated, bit-flipped or overwritten encodings of every relay message, and arbitrary bytes, fail with the codec's typed decode failure within the depth bound, or decode to a message that encodes and decodes back to itself, and either way leave no charge and no allocation of the decoder behind."
@@ -7657,6 +7657,21 @@ package = "nervix-client-wire"
 random_iterations = 256
 source = "crates/client-wire/src/command_reports/tests.rs"
 test = "command_reports::tests::bolero_command_reports_keep_every_entity_kind_count_node_and_request"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/client-wire/src/cluster_status/__fuzz__/cluster_status__tests__bolero_a_cluster_status_keeps_every_revision_domain_and_reason/corpus"
+domain_version = 1
+features = []
+id = "client-wire-cluster-status"
+invariant = "A typed command outcome preserves the node a cluster status describes, its loaded revision with every bit or its absence, and a refusal's revision, domain and reason text or its absence, beside each other or alone."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-client-wire"
+random_iterations = 256
+source = "crates/client-wire/src/cluster_status/tests.rs"
+test = "cluster_status::tests::bolero_a_cluster_status_keeps_every_revision_domain_and_reason"
 test_target = "lib"
 
 [[target]]

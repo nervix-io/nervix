@@ -210,12 +210,20 @@ impl OwnerQuestion<'_> {
             None => true,
             // A change of a running domain refuses nothing it accepted while the cluster is
             // healthy, so a live owner is asked again however the question failed. An owner whose
-            // node has left the cluster answers no later question, and the schedule that names its
-            // successor waits for this very change.
-            Some(RouteStop::Finish) => !matches!(
-                RetryEnd::after(error),
-                Some(RetryEnd::MemberLeft | RetryEnd::TransportStopped)
-            ),
+            // node has left the cluster, or runs no graph because it could not build the committed
+            // ones, answers no later question, and the schedule that names its successor waits for
+            // this very change.
+            Some(RouteStop::Finish) => {
+                let owner_runs_graphs = !matches!(
+                    error.current_context(),
+                    BranchOwnershipError::OwnerRunsNoGraph
+                );
+                owner_runs_graphs
+                    && !matches!(
+                        RetryEnd::after(error),
+                        Some(RetryEnd::MemberLeft | RetryEnd::TransportStopped)
+                    )
+            }
             // The owner may already run the domain's next plan, or have stopped serving this one,
             // and refuse every later question the same way.
             Some(RouteStop::FinishWithDomain | RouteStop::Now) => false,

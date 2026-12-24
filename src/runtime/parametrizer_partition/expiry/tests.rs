@@ -694,3 +694,33 @@ fn only_a_node_that_lost_the_partitions_table_gets_it_again() {
     ));
     assert_eq!(lacks_rows.follower_without_table(&subject()), None);
 }
+
+/// A node that runs no graph is alive, and would hold up every branch's end if the owner waited for
+/// its word. It has nothing of any branch, unless a reorderer there is to bring back its rows.
+#[test]
+fn a_node_that_runs_no_graph_is_done_with_every_branch_unless_it_held_rows() {
+    let node = named::<ClusterNodeName>("node-3");
+    let told = |row_holders: Vec<NodeUnitRef>| {
+        let asked = NodeRun {
+            node: node.clone(),
+            incarnation: ClusterNodeIncarnation::new(1),
+            row_holders,
+        };
+        let runs_no_graph = BranchOwnershipResponse {
+            result: Err(BranchExchangeRefusal::RunsNoGraph),
+        };
+        asked.work_told(2, runs_no_graph)
+    };
+
+    let work = told(Vec::new()).expect("the owner goes on without the node");
+    assert_eq!(work, [FINISHED; 2]);
+
+    let keeps_rows = told(vec![reorderer("ordered", Unit::SINGLE)])
+        .expect_err("nobody can tell what the reorderer comes back with");
+    assert!(matches!(keeps_rows, BranchWorkError::WithoutGraphs { .. }));
+    assert_eq!(
+        keeps_rows.follower_without_table(&subject()),
+        None,
+        "the table would not bring the rows back"
+    );
+}

@@ -473,7 +473,7 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
     let absent = domain("absent");
     let stream = match runtime
         .handle_remote_stream_payload_with_owner_ingress(
-            payload(RelayPayloadRoute::Ingress, &absent),
+            payload(RelayPayloadRoute::Ingress { installed_by: None }, &absent),
             true,
         )
         .await
