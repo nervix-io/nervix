@@ -234,7 +234,9 @@ enum ListedCopies {
         partitioning: RelayPartitioning,
         unit: Unit,
     },
-    /// The keys the unit has held since before the epoch, and no input of it has claimed.
+    /// The keys the unit has held since before the epoch, and no input of it has claimed. One that
+    /// it gave away stays among them until its node has stored that. The branch is gone by then, so
+    /// a page finds no copy of it here.
     AwaitingClaim(StdArc<UnitHoldings>),
     /// The keys input of the epoch has claimed in the unit.
     Claimed(StdArc<UnitHoldings>),
