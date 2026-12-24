@@ -38884,6 +38884,35 @@ async fn when_http_payload_is_posted_to_node(
         .expect("failed to post http payload");
 }
 
+/// Posts each line of the step's text as one payload to `node_id`, the next one once the endpoint has
+/// answered the last.
+#[when(
+    expr = "http payloads are posted in order to node {string} with host {string} path {string}"
+)]
+async fn when_http_payloads_are_posted_in_order_to_node(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let payloads = expand_placeholders(world, docstring(step));
+    append_cucumber_log_line(&format!(
+        "http publish in order: node={node_id} host={host} path={path} payloads={payloads:?}"
+    ));
+    for payload in payloads.lines().map(str::trim) {
+        nervix_primitives::task::consume_budget().await;
+        world
+            .cluster()
+            .publish_http(&node_id, &host, &path, payload)
+            .await
+            .expect("failed to post http payload");
+    }
+}
+
 /// How long a post the endpoint answered as temporarily unavailable waits before it asks again.
 const UNAVAILABLE_HTTP_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 

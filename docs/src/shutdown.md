@@ -2104,9 +2104,15 @@ different binding
 cannot reopen its tensors. Its frame records the snapshot revision, tensor shapes, exact float
 bits and branch incarnation. A checkpoint written under a replaced fingerprint is never restored
 as the new layout, served, replicated, handed over, or selected by a forced recovery. Applying the
-committed schedule of a running domain removes it. Until the node has applied a schedule that names
-an entity,
-it has no fingerprint for that entity's schema-bound state and does not place that state at all.
+committed schedule of a running domain removes it, and with it everything the node holds in memory
+under that fingerprint: the unit's list of branches, its states and their replication. A later
+change can bring the fingerprint back, as dropping a field that an earlier change added does. The
+unit then begins with nothing under it, on its owner and on every replica that applied both changes,
+and its copies reach the replicas like those of any other unit. While a domain is stopped nothing is
+removed, so a change that is taken back before the next `START` keeps the state the stop saved.
+What a node holds in memory for a unit that leaves the schedule ends with the unit, whether the
+domain runs or is stopped. Until the node has applied a schedule that names an entity, it has no
+fingerprint for that entity's schema-bound state and does not place that state at all.
 
 Within one placement, each checkpoint also records an owner history from the committed Raft log
 and a local revision within that history. The former changes when the owner changes, the unit is
