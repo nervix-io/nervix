@@ -598,9 +598,11 @@ Control-plane configuration:
 - `nervix_control_plane_maintenance_passes_total{loop="..."}` counts the passes each of the scraped
   node's control-plane maintenance loops ran since it started. Its fixed `loop` values are `leader`
   (leadership, resumption, recovery and expiry), `membership`,
-  `archive_retention` and `restore_staging`. A loop runs a pass only when an event changed what
-  it would do or something it keeps became due. Once an idle node has settled, the counts stay
-  steady.
+  `archive_retention`, `restore_staging` and `runtime_installation` (each attempt to install the
+  committed runtime state). A loop runs a pass only when an event changed what it would do or
+  something it keeps became due. Once an idle node has settled, the counts stay steady. While one
+  node cannot apply a revision, its `runtime_installation` count grows with every retry, and the
+  counts of the nodes that wait for it stay steady.
 - `nervix_control_plane_node_loss_proposals_total{ruling="...",outcome="..."}` counts the changes
   to the recorded node loss verdicts that the scraped node's loss judge proposed while it led, since
   it started. `ruling` is `record` (a member's recorded run is lost) or `withdraw` (that verdict),

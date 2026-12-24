@@ -109,6 +109,28 @@ impl WriteLeaseSignal {
         }
     }
 
+    /// Whether a write that was refused for its lease under `refused` may succeed now, in the same
+    /// tenure.
+    pub(super) fn clears_refusal_under(self, refused: Self) -> bool {
+        let Self::Leading {
+            confirmation: Some(current),
+            ..
+        } = self
+        else {
+            return false;
+        };
+        match refused {
+            Self::Leading {
+                confirmation: Some(preceding),
+                ..
+            } => current.advances(preceding),
+            Self::Leading {
+                confirmation: None, ..
+            }
+            | Self::NotLeading => true,
+        }
+    }
+
     /// A full Raft report also carries log, snapshot and heartbeat counters. Their changes do
     /// not wake a write waiter.
     pub(super) fn publish(self, published: &mut Self, wake: &watch::Sender<()>) {
