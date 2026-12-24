@@ -258,6 +258,16 @@ schema's exact field names, beside the row's own `state.<column>` columns even w
 coincide, and `WHERE` reads them the same way. Read the CLI chapter for one-shot JSON output;
 programs consume `CommandOutcome.state` directly.
 
+To remove wrong rows from a running graph, use `DELETE DEDUPLICATOR <name> STATE keys [WHERE
+<condition>] [CANCEL AFTER <duration>];` or `DELETE RELAY <name> MATERIALIZED STATE record ...;`. Run
+the `SHOW` with the same condition first, because without `WHERE` every row of every branch goes. No
+other state table accepts a change. Send the statement outside a transaction. Read [Processors →
+Delete Remembered Keys](../../../docs/src/processors.md#delete-remembered-keys), [Relay → Delete
+Materialized Records](../../../docs/src/relay.md#delete-materialized-records) and [State Inspection →
+Changing State](../../../docs/src/state-inspection.md#changing-state) for partial results, lost
+owners, alterations during the statement and what consumers do without a record. Programs read
+`CommandOutcome.state_change`, which is present on a failed command too.
+
 For Model, domain, logical resource and user metadata, read [Entity Labels](../../../docs/src/entity-labels.md)
 for supported targets, limits, staged resource and Model reads, and administrative admission.
 One `SET LABELS` sets keys and removes them with `'key' DROP` entries in a single atomic edit;
@@ -474,8 +484,8 @@ statement must select that same domain. Transactions and commit progress are rep
 resumable, but their content is deliberately limited to that domain's model mutations, domain
 configuration/lifecycle, `CREATE RESOURCE`, and `RESET WASM PROCESSOR ... STATE`. Keep
 `CREATE DOMAIN`, `CREATE USER`, other read-only statements, subscriptions, `USE`,
-`ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, resource uploads, backups, restores, and node
-administration outside the transaction. Plan restore capacity for independently admitted archive
+`ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, resource uploads, backups, restores,
+and node administration outside the transaction. Plan restore capacity for independently admitted archive
 metadata and streamed checkpoint I/O, following the backup guidance in `references/configuring-nervix.md`.
 Size node memory for every execution pool, including active snapshots and optional retained materialized-source reads;
 the default startup requirement is 2,787 MiB, including both database caches but not their memtables, which need
@@ -705,8 +715,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
 - Declare an exact amount such as a price or rate as `DECIMAL<p, s>`, with `p` total digits from 1
   to 76 and `s` fractional digits. Each pair is its own type. A client ingestor can supply it in an
   Arrow decimal column, and AVRO and CBOR wire codecs carry it in their native decimal forms.
-  Read [Decimals](../../../docs/src/schemas-and-codecs.md#decimals) for comparisons and the
-  boundaries that refuse the type.
+  Use `PARSE::<DECIMAL<10, 2>>('19.99')` for an exact constant in a filter or an `IN` set.
+  For ClickHouse, MongoDB and Iceberg `VALUES`, check the destination's precision and scale for
+  each decimal field and each decimal list element.
+  [Decimal comparisons and supported boundaries](../../../docs/src/schemas-and-codecs.md#decimals) ·
+  [Decimal column rules](../../../docs/src/emitters.md#decimal-columns)
 - For every expression, read `Expression Functions`: `Where Expressions Run` for the functions each
   context allows, `Function Properties` and `Errors` for optional results, sensitivity, and where a
   failure goes, then the section of each operator and function the expression uses. Check that:
@@ -729,9 +742,11 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     JSON document. Their `TRY_` forms yield null on failure. Leave out `::<TYPE>` on them, and on
     `SUM`, `AVG`, `sum`, and `mean`, only where the call is the full value or a conditional result
     of a declared assignment, and write it everywhere else (`SUM::<I64>(input.small) > 1000`);
-  - a conversion succeeds only when nothing is lost, so choose the whole number with `floor`,
-    `ceil`, `trunc` or `round` before casting a fraction to an integer, and trim text before
-    `PARSE`. Read [Conversions](../../../docs/src/filter-map-functions.md#conversions) for every
+  - choose the whole number with `floor`, `ceil`, `trunc` or `round` before casting a float with a
+    fraction to an integer, and trim text before `PARSE`. Casts from floats to decimals round to
+    the field's scale, with halves away from zero. Decimal `PARSE` and decimal-to-decimal casts
+    require an exact fit.
+    Read [Conversions](../../../docs/src/filter-map-functions.md#conversions) for every
     pair, what fails and what an error shows, [JSON
     Documents](../../../docs/src/filter-map-functions.md#json-documents) for the reads and [Result
     Types Of Totals](../../../docs/src/filter-map-functions.md#result-types-of-totals) for the types

@@ -940,6 +940,13 @@
           "run": ["crowded-relays"]
         },
         {
+          "id": "many-rows",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Node Memory 38",
+          "run": ["many-rows"]
+        },
+        {
           "id": "inferencer-errors",
           "shard": 18,
           "budget_minutes": 8,
@@ -972,6 +979,20 @@
           "budget_minutes": 15,
           "note": "the chaos reproduction of the claims that asked a holder to forget a branch before the new partition's saved list named it",
           "run": ["moved-branch", "--nodes", "3"]
+        },
+        {
+          "id": "moved-branch-holder-crash",
+          "shard": 4,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the partitions that confirmed a forget before they saved it; budget estimated before the first CI measurement",
+          "run": ["moved-branch", "--nodes", "3", "--fault", "holder-crash"]
+        },
+        {
+          "id": "replaced-state",
+          "shard": 13,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a replica that got no more copies once a graph node's state was replaced: by a schema change taken back, a new deduplication key, another model version or a guest state reset",
+          "run": ["replaced-state"]
         },
         {
           "id": "held-rows",

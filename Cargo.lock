@@ -3234,7 +3234,7 @@ dependencies = [
 [[package]]
 name = "curl-sys"
 version = "0.4.91+curl-8.22.0"
-source = "git+https://github.com/nervix-io/curl-rust.git?rev=d4680bb841c388f15aeeca44279673f4ccb2b8b6#d4680bb841c388f15aeeca44279673f4ccb2b8b6"
+source = "git+https://github.com/nervix-io/curl-rust.git?rev=690a4e49cc2f2a4b4aa662455afe945d846e42c9#690a4e49cc2f2a4b4aa662455afe945d846e42c9"
 dependencies = [
  "cc",
  "libc",
@@ -7406,6 +7406,7 @@ dependencies = [
  "shuttle",
  "thiserror 2.0.21",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -7515,7 +7516,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "nkeys 0.4.5 (registry+https://github.com/rust-lang/crates.io-index)",
- "nkeys 0.4.5 (git+https://github.com/nervix-io/nkeys.git?rev=248dc49a1a8d4ebc47504358cc011f5c26583dfe)",
+ "nkeys 0.4.5 (git+https://github.com/nervix-io/nkeys.git?rev=5383bd2c596a4de806c11138a18ff72d34a24995)",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
@@ -8066,6 +8067,7 @@ dependencies = [
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
+ "nervix-relay-slicing",
  "percent-encoding",
  "rcgen 0.13.2",
  "rkyv",
@@ -8372,6 +8374,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-relay-slicing"
+version = "0.1.0-dev"
+dependencies = [
+ "bolero",
+ "meticulous",
+ "nervix-models",
+]
+
+[[package]]
 name = "nervix-revision-installation"
 version = "0.1.0-dev"
 
@@ -8618,6 +8629,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-rate-limit",
  "nervix-recovery",
+ "nervix-relay-slicing",
  "nervix-revision-installation",
  "nervix-roto",
  "nervix-simd-kernels",
@@ -8983,7 +8995,7 @@ dependencies = [
 [[package]]
 name = "nkeys"
 version = "0.4.5"
-source = "git+https://github.com/nervix-io/nkeys.git?rev=248dc49a1a8d4ebc47504358cc011f5c26583dfe#248dc49a1a8d4ebc47504358cc011f5c26583dfe"
+source = "git+https://github.com/nervix-io/nkeys.git?rev=5383bd2c596a4de806c11138a18ff72d34a24995#5383bd2c596a4de806c11138a18ff72d34a24995"
 dependencies = [
  "data-encoding",
  "log",
@@ -9507,7 +9519,7 @@ dependencies = [
 [[package]]
 name = "openraft"
 version = "0.10.0-alpha.33"
-source = "git+https://github.com/nervix-io/openraft.git?rev=1fa0ac5345475d6f00d219ad55bea39b7f40a87d#1fa0ac5345475d6f00d219ad55bea39b7f40a87d"
+source = "git+https://github.com/nervix-io/openraft.git?rev=de36a3fbdaa8025efa9c3690e9cf0036aaa1dd37#de36a3fbdaa8025efa9c3690e9cf0036aaa1dd37"
 dependencies = [
  "anyerror",
  "backoff-series",
@@ -10996,7 +11008,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#1141471d7bdd0dfe1e4b18aa97698e2280f7b73e"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#49232ecf5df276167327042e1be08dcba55ee40d"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -11013,7 +11025,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#1141471d7bdd0dfe1e4b18aa97698e2280f7b73e"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#49232ecf5df276167327042e1be08dcba55ee40d"
 dependencies = [
  "aws-lc-fips-sys",
  "aws-lc-sys",

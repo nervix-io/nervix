@@ -34,9 +34,11 @@ use nervix_interconnect::{PartitionClaimOutcome, RemoteOperationFailure};
 use nervix_primitives::task::{AbortOnDropHandle, Cancelled};
 
 use super::{
+    partition_holdings::HolderReply,
     processor_branch_task::*,
     processor_partition_moves::ReleasedProcessorBranch,
     processor_wasm_state_reset::{ConfirmedReset, PreparedReset},
+    stored_revision::StoredRevision,
     *,
 };
 
@@ -111,14 +113,14 @@ pub(super) struct Released {
     pub(super) branch: ChangingBranch,
     /// The domain time the release was asked at, from which a released slot's expiry counts.
     pub(super) asked_at: Timestamp,
-    pub(super) response: oneshot::Sender<Result<PartitionClaimOutcome, RemoteOperationFailure>>,
+    pub(super) response: HolderReply<PartitionClaimOutcome>,
     pub(super) outcome: Result<ReleasedProcessorBranch, RemoteOperationFailure>,
 }
 
 /// A claimant's forget of one key whose branch ran here again.
 pub(super) struct Forgotten {
     pub(super) branch: ChangingBranch,
-    pub(super) response: oneshot::Sender<Result<PartitionClaimOutcome, RemoteOperationFailure>>,
+    pub(super) response: HolderReply<StoredRevision>,
 }
 
 /// The stops of an expiry scan or of an eviction to the branch limit.
@@ -686,4 +688,4 @@ mod tests;
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 #[path = "deduplicator_branch_removal_tests.rs"]
-mod deduplicator_branch_removal_tests;
+pub(in crate::runtime) mod deduplicator_branch_removal_tests;

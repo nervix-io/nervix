@@ -1,7 +1,7 @@
 //! Layer: test harness.
 //! Owns: owner regressions for the round in which a replica task catches the branch states of an
 //! entity up: the requests a round sends its owner, the branches it fetches, and the branches it
-//! looks at again.
+//! looks at again; and for when a replica drops its copy of a branch its owner forgot.
 //! May depend on: runtime internals and an owner runtime the replica reaches in the same process.
 //! Must not know: the interconnect, production control-plane orchestration or edge protocols.
 
@@ -23,6 +23,11 @@ use nervix_primitives::sync::{
 };
 
 use super::*;
+use crate::runtime::{
+    branch_lifecycle_state::LifecycleReach,
+    branch_lru_state::decode_branch_lru_snapshot,
+    claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
+};
 
 const DEDUPLICATOR: &str = "dedup_orders";
 
@@ -136,6 +141,9 @@ impl StateOwner for InProcessOwner {
         }
         Ok(self.runtime.branch_checkpoint_listing(lifecycle, after))
     }
+
+    /// No interconnect joins the two runtimes, so nothing carries an acknowledgement.
+    fn acknowledge(&self, _placement: &RuntimeStatePlacement, _revision: CheckpointRevision) {}
 }
 
 #[nervix_primitives::test]
@@ -281,8 +289,38 @@ impl CaughtUpReplica {
         std::mem::take(&mut *self.owner.requests.lock())
     }
 
-    /// Leave with the replica's lifecycle the owner's offer of the entity's changes as the owner
-    /// holds them now: its newest lifecycle and how far its catalog reached.
+    /// Where the owner and the replica keep the state of branch `index`.
+    fn branch_placement(&self, index: usize) -> RuntimeStatePlacement {
+        self.owner
+            .runtime
+            .state_placement(
+                &domain("default"),
+                RuntimeStateKind::Deduplicator,
+                ModelKind::Deduplicator,
+                named::<ModelName>(DEDUPLICATOR),
+                self.branches[index].clone(),
+            )
+            .expect("the published identity places the branch state")
+    }
+
+    /// Asks the owner for a lifecycle later than the replica's and installs the one it gets, as an
+    /// assigned replica does in a round.
+    async fn take_owners_lifecycle(&self) {
+        let held = self.lifecycle.latest().map(|held| held.revision());
+        let answer = self
+            .owner
+            .lifecycle_after(&self.branch_lru, held)
+            .await
+            .expect("the owner answers the replica");
+        if let Some((lifecycle, _charge)) = answer {
+            self.replica
+                .install_replica_branch_lru_snapshot(&self.branch_lru, &self.lifecycle, lifecycle)
+                .expect("the owner's lifecycle installs");
+        }
+    }
+
+    /// Leave with the replica's lifecycle the owner's offer of the entity's changes as they are
+    /// now: the lifecycle the owner tells its replicas of and how far its catalog reached.
     fn offer_owner_changes(&self) {
         let owner = self
             .owner
@@ -290,7 +328,7 @@ impl CaughtUpReplica {
             .branch_lifecycle(&self.branch_lru)
             .expect("the owner keeps the entity's lifecycle");
         self.lifecycle.announce_branches_changed(
-            owner.latest().map(|held| held.revision()),
+            owner.offered().map(|offered| offered.revision()),
             owner.catalog().cursor(),
         );
     }
@@ -486,5 +524,245 @@ async fn an_announced_branch_is_fetched_while_the_catalog_cannot_be_read() {
         replica.round().await,
         fetches_announced_branch,
         "an announcement this node could not acknowledge yet is kept for the next round"
+    );
+}
+
+/// A replica drops its copy of a branch with the first lifecycle that no longer names it. A unit
+/// that gave the branch's key away stores such a lifecycle before it confirms the forget, and the
+/// replica's copy can be the only one left beside the key's new owner then. So the replica keeps it
+/// until the unit's next regular save, whose lifecycle its owner tells it of.
+#[nervix_primitives::test]
+async fn a_replica_keeps_its_copy_of_a_forgotten_branch_until_the_owners_next_regular_save() {
+    let replica = CaughtUpReplica::new(2);
+    let [kept, forgotten] = [0, 1].map(|index| replica.branch_placement(index));
+    let without_forgotten = branch_lifecycle_snapshot(LIFECYCLE + 1, &replica.branches[..1]);
+
+    let mut save = ClaimedLifecycleSave::default();
+    save.start(
+        &replica.owner.runtime,
+        replica.branch_lru.clone(),
+        without_forgotten.lsm,
+        decode_branch_lru_snapshot(&without_forgotten.payload).expect("the lifecycle decodes"),
+        LifecycleReach::Node,
+    );
+    let saved = save.until_ended().await;
+    assert!(
+        matches!(saved, Some(LifecycleSaveEnd::Stored { .. })),
+        "the owner stores the lifecycle its forget waits for, found {saved:?}"
+    );
+    replica.take_owners_lifecycle().await;
+    assert!(
+        replica.lifecycle.passive_checkpoint(&forgotten).is_some(),
+        "the replica dropped a copy that may be the only one left beside the key's new owner"
+    );
+
+    replica
+        .owner
+        .runtime
+        .persist_branch_lru_snapshot(replica.branch_lru.clone(), without_forgotten)
+        .expect("the owner's regular save stores its lifecycle");
+    replica.take_owners_lifecycle().await;
+    assert_eq!(replica.lifecycle.passive_checkpoint(&forgotten), None);
+    assert!(replica.lifecycle.passive_checkpoint(&kept).is_some());
+}
+
+/// A runtime with a state store in `directory`, as each node of a cluster has.
+fn node_with_store(directory: &tempfile::TempDir) -> Runtime {
+    let database = fjall::Database::builder(directory.path())
+        .open()
+        .expect("the state database opens");
+    Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
+        .expect("the runtime opens its state store")
+}
+
+/// Publishes on `runtime` what a schedule says of the deduplicator while it reads `schema`: node-1
+/// runs it, and node-2 keeps its copies.
+fn schedule_deduplicator(runtime: &Runtime, schema: SchemaFingerprint) {
+    let owner = named::<ClusterNodeName>("node-1");
+    runtime.publish_state_assignment(
+        DomainNodeRef::node_in(
+            domain("default"),
+            ModelKind::Deduplicator,
+            named::<ModelName>(DEDUPLICATOR),
+        ),
+        ScheduledStateAssignment {
+            checkpoint_lineage: CheckpointLineage::new(0),
+            identity: ScheduledStateIdentity {
+                inferencer_model: None,
+                schema_fingerprint: schema,
+                wasm_state_generations: None,
+            },
+            checkpoint_owners: Some(CheckpointOwners {
+                primary: Some(owner.clone()),
+                executors: BTreeSet::from([owner]),
+                replicas: BTreeSet::from([named("node-2")]),
+            }),
+        },
+    );
+}
+
+fn deduplicator_placement(
+    runtime: &Runtime,
+    state: RuntimeStateKind,
+    tenant: Option<&str>,
+) -> RuntimeStatePlacement {
+    let mut branch = None;
+    if let Some(tenant) = tenant {
+        branch = string_branch_key("tenant", tenant);
+    }
+    runtime
+        .state_placement(
+            &domain("default"),
+            state,
+            ModelKind::Deduplicator,
+            named::<ModelName>(DEDUPLICATOR),
+            branch,
+        )
+        .expect("the published schedule names the deduplicator's state")
+}
+
+/// The owner of a deduplicator that began under the schedule in force: its list of branches is at
+/// revision `list` and names `tenants`, and the state of each of them is at revision `copies`.
+fn owner_since_schedule(
+    runtime: Runtime,
+    replica: &Runtime,
+    list: u64,
+    copies: u64,
+    tenants: &[&str],
+) -> InProcessOwner {
+    let branches = tenants
+        .iter()
+        .map(|tenant| string_branch_key("tenant", tenant))
+        .collect::<Vec<_>>();
+    runtime
+        .persist_branch_lru_snapshot(
+            deduplicator_placement(&runtime, RuntimeStateKind::BranchLru, None),
+            branch_lifecycle_snapshot(list, &branches),
+        )
+        .expect("the owner saves its list of branches");
+    for tenant in tenants {
+        let state = runtime
+            .replicated_deduplicator_state(deduplicator_placement(
+                &runtime,
+                RuntimeStateKind::Deduplicator,
+                Some(tenant),
+            ))
+            .expect("the branch state starts");
+        let mut keyspace = ReplicatedDeduplicatorState::keyspace(&state, 1);
+        for revision in 1..=copies {
+            assert!(
+                keyspace.reserve_new_key(
+                    DeduplicatorKey::new(vec![ReorderKeyPart::Utf8(format!("txn-{revision}"))]),
+                    Timestamp::from_unix_nanos(1),
+                    Duration::from_secs(600),
+                ),
+                "a key the branch never saw is new"
+            );
+            keyspace.publish();
+        }
+        assert_eq!(state.generations.load().revision, copies);
+    }
+    InProcessOwner {
+        runtime,
+        replica: replica.clone(),
+        node: named("node-1"),
+        requests: Mutex::new(Vec::new()),
+        listing_fails: AtomicBool::new(false),
+    }
+}
+
+/// Runs the first round of the replica task that `replica` starts for the deduplicator under the
+/// schedule in force.
+async fn start_replica_task(replica: &Runtime, owner: &InProcessOwner) {
+    let list = deduplicator_placement(replica, RuntimeStateKind::BranchLru, None);
+    let lifecycle = replica.replicated_branch_lifecycle(&list);
+    replica
+        .restore_replica_branch_lifecycle(&list, &lifecycle)
+        .expect("the replica reads the list its storage keeps");
+    replica
+        .catch_up_replica_branches(
+            owner,
+            &list,
+            &lifecycle,
+            &mut ReplicaBranchCheckpoints::default(),
+            Some(RuntimeStateKind::Deduplicator),
+            CatchUpRound::First,
+        )
+        .await;
+}
+
+/// What a replica holds of the deduplicator, as the node that takes over from its owner finds it.
+#[derive(Debug, PartialEq, Eq)]
+struct HeldCopies {
+    /// The revision of the list of branches that the owner's announcements reach.
+    list: Option<CheckpointRevision>,
+    /// The stored copy of each tenant's state.
+    tenants: Vec<Held>,
+}
+
+fn held_copies(replica: &Runtime, tenants: &[&str]) -> HeldCopies {
+    let list = deduplicator_placement(replica, RuntimeStateKind::BranchLru, None);
+    HeldCopies {
+        list: replica
+            .branch_lifecycle(&list)
+            .and_then(|lifecycle| lifecycle.latest())
+            .map(|held| held.revision()),
+        tenants: tenants
+            .iter()
+            .map(|tenant| {
+                replica
+                    .stored_replica_checkpoint(&deduplicator_placement(
+                        replica,
+                        RuntimeStateKind::Deduplicator,
+                        Some(tenant),
+                    ))
+                    .expect("the replica reads the copy its storage keeps")
+            })
+            .collect(),
+    }
+}
+
+/// An operator adds a field to the schema a deduplicator reads and removes it again. The owner
+/// starts from nothing after either change, in the same owner history, so what it offers next has
+/// lower revisions than the copies the replica held before. The replica keeps nothing of that time,
+/// so it takes the owner's list and copies like those of any other graph node.
+#[nervix_primitives::test]
+async fn a_replica_takes_the_copies_of_a_deduplicator_whose_first_schema_returned() {
+    let first = SchemaFingerprint::from_digest([7; 32]);
+    let altered = SchemaFingerprint::from_digest([9; 32]);
+    let tenants = ["acme", "globex"];
+    let directories = [(); 3].map(|()| tempfile::tempdir().expect("a state directory opens"));
+    let [replica, owner_before, owner_after] = directories.each_ref().map(node_with_store);
+    attach_loopback_cluster(&replica, &named("node-2")).await;
+    for runtime in [&replica, &owner_before, &owner_after] {
+        schedule_deduplicator(runtime, first);
+    }
+    let owner = owner_since_schedule(owner_before, &replica, 7, 3, &tenants);
+    start_replica_task(&replica, &owner).await;
+    assert_eq!(
+        held_copies(&replica, &tenants),
+        HeldCopies {
+            list: Some(rev(7)),
+            tenants: vec![Held::Revision(rev(3)); 2],
+        }
+    );
+
+    for schema in [altered, first] {
+        schedule_deduplicator(&replica, schema);
+        replica
+            .purge_stale_runtime_state(&domain("default"))
+            .expect("the replica removes the state of the replaced schema");
+    }
+    // Only the replica lived through the change here, so nothing but what it kept can stand in the
+    // way of the owner's copies.
+    let owner = owner_since_schedule(owner_after, &replica, 1, 1, &tenants);
+    start_replica_task(&replica, &owner).await;
+    assert_eq!(
+        held_copies(&replica, &tenants),
+        HeldCopies {
+            list: Some(rev(1)),
+            tenants: vec![Held::Revision(rev(1)); 2],
+        },
+        "the replica holds what the owner saved since the change was taken back"
     );
 }

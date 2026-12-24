@@ -5,7 +5,7 @@
 //! - **Depends on.** The application module under test and the session test fixtures.
 //! - **Must not know.** Production ownership beyond the parent module under test.
 
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 
 use session_service::{current_word_prefix, word_start};
 use test_fixtures::{test_addr, test_args, try_test_args};

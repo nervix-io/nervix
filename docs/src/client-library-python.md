@@ -114,7 +114,8 @@ A call that ends before you learn the outcome, because its token was cancelled, 
 or its session was lost, raises an exception that carries the command's `execution_reference`. The
 command may already have run. Execute the same `Execution` again: the session sends it under the same
 identity, so the cluster runs it once and answers its one outcome. Preparing the statement again
-would make a second command.
+would make a second command. A `DELETE ... STATE` keeps no outcome, and executing it again deletes
+again: see [Read What A State Change Did](#read-what-a-state-change-did).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_execute.py:recover_cancelled}}
@@ -165,6 +166,18 @@ each live node's held memory and committed records.
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:node_inspection}}
 ```
 
+### Read The Cluster Status
+
+`outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `None`
+otherwise. It describes the `node` that answered. `loaded_revision` is `None` while that node has
+loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs` while a
+newer revision does not build on the node, with its `revision`, the `domain` and the `reason`.
+`json` is one lossless document of the same facts. The status outlives the outcome.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:cluster_status}}
+```
+
 ### Read Drop And Stop Reports
 
 `outcome.drop_report` holds a `DropReport` after a `DROP`, or the `COMMIT` of a transaction, that
@@ -187,6 +200,29 @@ Reports](client-session-protocol.md#drop-and-stop-reports)).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:stop_report}}
+```
+
+### Read What A State Change Did
+
+`outcome.state_change` holds a `StateChangeReport` after a `DELETE ... STATE <table>` that began,
+also when it was cancelled or failed on part of the table, and is `None` otherwise. The disposition is
+`COMPLETED` only when every partition was changed as asked; otherwise it is `FAILED`, and what the
+report counts as changed stays changed. Each `PartitionStateChange` has its `partition`, or `None`
+for a graph node that runs as one unit, how many branches the statement examined and changed, how
+many rows it changed, how many it left alone because a message that brought them is still in flight,
+and its `outcome` with the `cancellation` or the `failure` behind it. `failed_branches` names at most a
+hundred branches by fingerprint, each with its `StateChangeFailure`, and `failed_branches_not_shown`
+counts the others ([Changing State](state-inspection.md#changing-state)). The report outlives the
+outcome.
+
+A token or a deadline ends only your wait. The statement goes on, and the session's next command
+waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed. The cluster
+keeps no outcome of it: executing the same `Execution` again deletes the rows that match then, and a
+`SHOW` with the same condition lists what is left. A statement that meets a stopped domain or a
+partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where that must end.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:state_change}}
 ```
 
 ### Inspect Materialized State
@@ -637,6 +673,9 @@ the class or the kind, never on the message, which is the whole chain of the fai
 | `ConsumerInterruptedError` | `INTERRUPTED` | The consumer's session was lost: output may have been missed, and the consumer is restored. Keep reading. |
 | `ReopenRequiredError` | `REOPEN_REQUIRED` | The endpoint changed and has to be opened again; `reopen` says why. |
 | `FatalError` | `FATAL` | A defect in the Nervix client, never an outcome of the call. The session is poisoned: every call on it, and on what was opened on it, raises `FatalError`. Release what you hold, and stop the program (N-6). |
+
+A `DELETE ... STATE` is the exception to executing again: it [keeps no
+outcome](#read-what-a-state-change-did) to learn.
 
 `execution_reference` names the command an uncertain, cancelled or timed-out call concerns, and is
 `None` otherwise; `open_refusal` is the `OpenRefusal` of a refused open, and `None` otherwise.

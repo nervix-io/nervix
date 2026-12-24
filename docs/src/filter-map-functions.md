@@ -222,6 +222,9 @@ the failed operation, and the message then takes its context's error handling:
   never holds it.
 - A failure in a session subscription's `WHERE` skips the record, and the session is told how many
   records the filter skipped.
+- A failure in the `WHERE` of `SHOW ... STATE` leaves the row out of the page. In the `WHERE` of
+  `DELETE ... STATE` it keeps every row of the row's branch: other branches go on, and the reply
+  names the branch by its fingerprint.
 - Inferencer `INPUTS` mappings fail before a route is selected and are offered to no error arm.
   Keep expressions that can fail out of them, or guard them with a conditional, a tolerant conversion, or
   `TRY_JSON_VALUE`.
@@ -503,9 +506,10 @@ duration orders before a longer one. An ordering comparison with a null operand 
 
 Decimals are the one exception to the exact-type rule of comparisons: `=`, `!=`, `<`, `<=`, `>`,
 `>=` and `IS [NOT] DISTINCT FROM` compare two decimals of any digits by their numbers, exactly, so
-`19.9` of a `DECIMAL<10, 1>` equals `19.90` of a `DECIMAL<40, 4>`. A decimal and a number of
-another kind, a float or an integer, are refused with `binary operator '…' requires matching
-operand types`. See [Decimals](schemas-and-codecs.md#decimals).
+`19.9` of a `DECIMAL<10, 1>` equals `19.90` of a `DECIMAL<40, 4>`. Both operands must be
+decimals. When the comparison contains a written integer or float, the diagnostic suggests
+reading its original digits with `PARSE::<DECIMAL<p, s>>('…')`.
+See [Decimals](schemas-and-codecs.md#decimals).
 
 - `BYTES` values compare octet by octet. `STRING` values compare by Unicode code point,
   which is also the order of their UTF-8 bytes. String comparison is case-sensitive.
@@ -545,8 +549,8 @@ with `=` and combine the comparisons with `OR`.
 The operand may be a bare `NULL` or have any numeric type, `BOOL`, `STRING`, `DATETIME`,
 `DURATION`, or `DECIMAL`. The operand and every element with a declared type must share that exact
 type, which each number literal in the set takes, as in `input.priority IN (1, 2, NULL)`. A decimal
-operand takes decimal elements of any digits instead, each compared by its number. No literal
-writes a decimal, so a decimal set holds only `NULL` until a constant decimal can be written.
+operand takes decimal elements of any digits, each compared by its number. For example,
+`input.price IN (PARSE::<DECIMAL<10, 2>>('19.99'), NULL)` matches 19.99 or a null price.
 
 Membership always returns a required `BOOL`. A value is in the set if it equals any element.
 For example, `NULL IN (1, NULL)` is true and `NULL IN (1)` is false. `NOT IN` reverses that answer.
@@ -782,18 +786,18 @@ a conditional arm runs for the messages that select that arm.
 
 ### Scalar Values
 
-Nervix decides how a value converts, and it is strict: a value converts only when nothing is lost.
-Any other value fails the message, or gives NULL under a `TRY_` form. Floats are the one place a
-close value is accepted, because a float is approximate by nature: a number converted to `F32` or
-`F64` becomes the closest value that type holds, as in PostgreSQL. Casting a value to its own type
-returns it unchanged.
+Conversions are exact, with two rules for approximate float values. A number converted to `F32`
+or `F64` becomes the closest value the type holds. A float cast to `DECIMAL` rounds to the number
+of fractional digits the decimal holds. A refused value fails the message or gives `NULL` under a
+`TRY_` form. Casting a value to its own type returns it unchanged.
 
 **Converting a value with `CAST`**
 
 | To | Converts | Fails |
 | --- | --- | --- |
-| An integer type | An integer in range; a float that is a whole number in range; `BOOL` as `0` or `1`; a `DATETIME` as its count of nanoseconds since `1970-01-01T00:00:00Z`, in range | Anything else: a fraction, NaN, an infinity, a value out of range |
+| An integer type | An integer in range, a whole float or decimal in range, `BOOL` as `0` or `1`, or a `DATETIME` as its count of nanoseconds since `1970-01-01T00:00:00Z` in range | A fraction, NaN, an infinity, or a value out of range |
 | `F32`, `F64` | Any number, as the closest value of the type, large integers included; NaN and the infinities unchanged; `BOOL`; a `DATETIME` as its count of nanoseconds | A finite number too large for the type, and a nonzero number so small that the closest value is zero |
+| `DECIMAL<p, s>` | An integer or a decimal that fits exactly, or a finite float rounded to the target scale | A decimal with excess nonzero fractional digits, a result outside the target precision, NaN or an infinity |
 | `BOOL` | `0` and `1` | Every other number, NaN included |
 | `DATETIME` | A whole number of nanoseconds in range | A fraction, NaN, an infinity, a count out of range |
 | `STRING` | Every accepted value, written as below | Nothing |
@@ -803,12 +807,18 @@ first to choose the whole number. The integer `16777217` as `F32` is `16777216`,
 The `F64` value `1e300` fails as `F32`, and so does `1e-300`, whose closest `F32` would be zero.
 `CAST::<DATETIME>(1.5)` fails, because a `DATETIME` counts whole nanoseconds.
 
+To cast a float to `DECIMAL`, Nervix rounds the float's shortest text that reads back as the same
+float. An exact half rounds away from zero. `CAST::<DECIMAL<10, 2>>(1.005)` gives `1.01` and
+`CAST::<DECIMAL<10, 2>>(-2.345)` gives `-2.35`. Whole floats keep all the digits in their shortest
+text, including values such as `9007199254740991.0`.
+
 **Reading text with `PARSE`.** Surrounding spaces are never ignored, for any type.
 
 | To | Reads | Fails as unreadable | Fails as not fitting |
 | --- | --- | --- | --- |
 | An integer type | An optional `+` or `-` and decimal digits; `-0` is `0`, also for an unsigned type | Anything else, `2.0`, `1e3` and `1_000` included | A number outside the type's range |
 | `F32`, `F64` | A decimal number with an optional sign, fraction and exponent, as the closest value; `NaN`, `inf` and `infinity` in any letter case with an optional sign | Anything else, `1,5` and `0x10` included | A number too large for the type, or nonzero and read as zero, such as `1e400` and `1e-400` |
+| `DECIMAL<p, s>` | An optional `+` or `-`, decimal digits and an optional point followed by digits. `19`, `+19.9` and `19.990` read as `19.00`, `19.90` and `19.99` at scale two | Exponents, missing digits on either side of the point, spaces, separators, NaN and infinities | A number outside the target precision or with excess nonzero fractional digits |
 | `BOOL` | `true` and `false`, in any letter case | Anything else, `t`, `yes` and `1` included | — |
 | `DATETIME` | An RFC 3339 date and time with a UTC offset, with `T` or a space between them, such as `2024-02-29T12:00:00Z` or `2024-02-29 13:00:00+01:00` | Anything else. Read other forms with [`parse_datetime`](#reading-text) | An instant outside the `DATETIME` range |
 
@@ -816,6 +826,7 @@ Casting a number, `BOOL`, or `DATETIME` to `STRING` writes it as follows, and `P
 these texts back as exactly the same value.
 
 - Integers use decimal digits and Boolean values use `true` or `false`.
+- A decimal uses every digit of its declared scale, as in `19.90` or `0.00`.
 - A float uses decimal without an exponent, with the fewest digits that read back as the same
   value. `1.0` is written `1`, `1e21` as `1` and 21 zeros, NaN as `NaN`, the infinities as
   `inf` and `-inf`, and negative zero as `-0`.
@@ -833,6 +844,7 @@ fraction where a whole number is needed are told apart:
 | Text that does not read as the type | `PARSE text '4x2' is not an integer`, `PARSE text '1,5' is not a number`, `PARSE text 'yes' is not true or false`, `PARSE text 'yesterday' is not an RFC 3339 date and time` |
 | A number the type cannot hold | `PARSE number 300 does not fit U8`, `PARSE number 1e400 does not fit F64`, `CAST number NaN does not fit I32`, `CAST number 5 does not fit BOOL` |
 | A fraction where a whole number is needed | `CAST number 2.9 is not a whole number for I32`, `CAST number 1.5 is not a whole number for DATETIME` |
+| A fractional digit the decimal target cannot hold exactly | `PARSE number 19.999 would lose a fractional digit for DECIMAL<10, 2>` |
 | An instant the type cannot hold | `PARSE instant 2262-04-12T00:00:00Z does not fit DATETIME`, `CAST instant 2024-02-29T12:00:00+00:00 does not fit I32` |
 
 The error shows the value only when the operand is not sensitive. Nervix knows that when it
@@ -849,6 +861,10 @@ A constant element of an `IN` set converts by the same rules when Nervix validat
 and one that can never convert refuses the statement, such as
 `IN set element 2 cannot be evaluated: CAST number 300 does not fit U8`. A `TRY_` form there gives
 a null element instead.
+
+Write an exact decimal constant as `PARSE::<DECIMAL<10, 2>>('19.99')`. Plexus prepares constant
+decimal text with its program, including in filters, assignments, conditional arms and defaults.
+Invalid constant text fails at creation under `PARSE` and gives a typed null under `TRY_PARSE`.
 
 ### Lists
 
@@ -896,7 +912,7 @@ Nervix refuses a conversion that can never succeed when it validates the stateme
 | `PARSE` of a value that is not a `STRING` | `PARSE requires a STRING operand, found Int64. To convert a typed value, use CAST` |
 | `BYTES` to another type, or another type to `BYTES` | `BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions` |
 | `DURATION` to another type, or another type to `DURATION` | `a DURATION converts to no other type, and no other type converts to a DURATION` |
-| `DECIMAL` to another type or to other digits, or another type to `DECIMAL` | `a DECIMAL converts to no other type and to no DECIMAL of other digits, and no other type converts to a DECIMAL` |
+| `DECIMAL` to or from `BOOL` or `DATETIME` | `DECIMAL cannot convert directly to or from BOOL or DATETIME` |
 | `PARSE` with a `STRING` result | `PARSE cannot return STRING` |
 | `CAST` of a `STRING` to another type | `to read a Int64 value from STRING, use PARSE` |
 | `BOOL` to `DATETIME`, or `DATETIME` to `BOOL` | `BOOL and DATETIME cannot be converted directly` |

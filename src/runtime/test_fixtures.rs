@@ -12,7 +12,10 @@
 //! test needs before it can exercise anything. A fixture used by one module belongs in
 //! that module's own test module instead.
 
-use std::{collections::BTreeMap, num::NonZeroUsize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    num::NonZeroUsize,
+};
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
@@ -56,6 +59,14 @@ use crate::{
     },
 };
 
+/// The start number `sequence` of a unit's part in a partition transition, under one owner run.
+pub(super) fn holder_start(sequence: u64) -> nervix_models::HolderStart {
+    nervix_models::HolderStart {
+        lineage: nervix_models::CheckpointLineage::new(1),
+        sequence,
+    }
+}
+
 /// A processor unit's scheduled handle around `commands` and `task` whose reads nothing takes, for
 /// a test of the unit's lifecycle commands alone.
 pub(super) fn scheduled_unit_without_reads(
@@ -68,6 +79,7 @@ pub(super) fn scheduled_unit_without_reads(
     ScheduledNodeTask {
         commands,
         reads,
+        change_turn: crate::runtime::state_change::ChangeTurn::default(),
         held_rows,
         task,
     }
@@ -535,6 +547,47 @@ pub(super) async fn attach_loopback_cluster_over(
     incarnation
 }
 
+/// What a materialized relay offers its replicas, read in the place of the announcer that would send
+/// it to them. While this holds the relay's announcement, an offer joins it instead of starting an
+/// announcer, so a test sees each offer as soon as it is made.
+pub(super) struct RelayOffers {
+    read: MaterializedRelayStateRead,
+    announcer: Announcer,
+    replicas: BTreeSet<ClusterNodeName>,
+}
+
+impl RelayOffers {
+    /// Reads the offers made from here on of the state `read` reads.
+    pub(super) fn of(read: &MaterializedRelayStateRead) -> Self {
+        let mut offers = Self {
+            read: read.clone(),
+            announcer: Self::announcer(read),
+            replicas: BTreeSet::from([named("node-2")]),
+        };
+        // What came before, the revision this reader itself began with included, is not reported.
+        offers.newest();
+        offers
+    }
+
+    /// Takes the relay's announcement, for revision 0, which no replica lacks.
+    fn announcer(read: &MaterializedRelayStateRead) -> Announcer {
+        read.replication()
+            .offer(0)
+            .assured("no other announcer of the relay runs beside this reader")
+    }
+
+    /// The newest revision offered since this was last asked, or `None` when nothing newer was.
+    pub(super) fn newest(&mut self) -> Option<u64> {
+        let mut newest = None;
+        while let AnnouncerStep::Offer { revision, .. } = self.announcer.next(&self.replicas) {
+            newest = Some(revision);
+        }
+        // An announcement ends once nobody is left to offer it to.
+        self.announcer = Self::announcer(&self.read);
+        newest
+    }
+}
+
 /// The owner of a partition on another node, which takes every question about its branches and
 /// answers none, as an owner does that is itself held up while its connection stays alive.
 pub(super) struct SilentOwner {
@@ -544,6 +597,8 @@ pub(super) struct SilentOwner {
     /// Kept so that the owner's listener stays up for as long as the test runs.
     _transport: Transport,
     asked: watch::Receiver<bool>,
+    /// Whether the owner's node lost its graphs, so that it answers after all: with nothing.
+    without_graphs: watch::Sender<bool>,
 }
 
 impl SilentOwner {
@@ -554,11 +609,21 @@ impl SilentOwner {
         let node = named::<ClusterNodeName>("node-2");
         let transport = authority.interconnect("test", &node).await;
         let (asking, asked) = watch::channel(false);
+        let (without_graphs, runs_no_graph) = watch::channel(false);
         transport
             .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
                 move |_context, _request| {
                     asking.send_replace(true);
-                    std::future::pending()
+                    let mut runs_no_graph = runs_no_graph.clone();
+                    async move {
+                        runs_no_graph
+                            .wait_for(|runs_no_graph| *runs_no_graph)
+                            .await
+                            .assured("the owner lives as long as the test asks it");
+                        nervix_interconnect::BranchOwnershipResponse {
+                            result: Err(nervix_interconnect::BranchExchangeRefusal::RunsNoGraph),
+                        }
+                    }
                 },
             )
             .expect("the owner registers its handler once");
@@ -570,7 +635,14 @@ impl SilentOwner {
             local,
             _transport: transport,
             asked,
+            without_graphs,
         }
+    }
+
+    /// From now on the owner's node runs no graph, as one that restarted and could not build the
+    /// committed ones, and says so to everybody who asks or has asked.
+    pub(super) fn lose_graphs(&self) {
+        self.without_graphs.send_replace(true);
     }
 
     /// Waits until this owner was asked about a branch.
@@ -658,6 +730,45 @@ pub(super) fn install_unpaced_test_domain(runtime: &super::Runtime, domain: &Dom
         domain.clone(),
         StdArc::new(ArcSwap::from_pointee(DomainRoutingSnapshot::default())),
     );
+}
+
+/// Applies the committed `revision`, in which `domain` has `status`, as the node does when a change,
+/// a backup or an operator brings the domain to rest or has it go on.
+#[cfg(feature = "shuttle")]
+pub(super) fn apply_test_domain_status(
+    runtime: &super::Runtime,
+    domain: &DomainName,
+    status: DomainStatus,
+    revision: u64,
+) {
+    install_test_domain_status(runtime, domain, status);
+    runtime.record_applied_runtime_revision(revision, []);
+}
+
+/// The freeze the holder of a planned move puts on a unit that holds no work, while it captures the
+/// unit's state for the next owner.
+pub(super) struct TestUnitFreeze {
+    state: Arc<OwnershipHandoffFreezeState>,
+    holder: nervix_models::CoordinationIdentity,
+}
+
+impl TestUnitFreeze {
+    pub(super) fn of(runtime: &super::Runtime, unit: DomainNodeUnitRef) -> Self {
+        let state = runtime
+            .inner
+            .frozen_ownership_handoff_entities
+            .entry(unit)
+            .or_default()
+            .clone();
+        let holder = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
+        state.insert(holder.clone());
+        Self { state, holder }
+    }
+
+    /// Lifts the freeze, as the end of the move does whether it completed or was called off.
+    pub(super) fn lift(self) {
+        self.state.remove(&self.holder);
+    }
 }
 
 /// End `domain` as the stop that ended as `ending` does, while this node still owes the report of
@@ -1742,6 +1853,46 @@ pub(super) fn install_test_domain_revision(
             tasks: Vec::new(),
         },
     );
+}
+
+/// A planned move that has frozen the unit it moves, as a move does before it captures the unit's
+/// state for the next owner.
+pub(super) struct FreezingMove {
+    coordination: CoordinationIdentity,
+    freeze: Arc<OwnershipHandoffFreezeState>,
+}
+
+impl FreezingMove {
+    /// Freezes `unit` on `runtime`'s node once the unit has no work left. A unit that still has
+    /// some stays as it is, and its move would look again once that work ended.
+    pub(super) fn begin(runtime: &Runtime, unit: &DomainNodeUnitRef) -> Option<Self> {
+        let coordination = CoordinationIdentity::new(named("coordinator"), 1, 1);
+        let member = NodeUnitRef::new(unit.entity.node.clone(), unit.unit);
+        let drained = runtime.freeze_drained_ownership_handoff(
+            &coordination,
+            &unit.entity.domain,
+            &[],
+            &EntityGateTargets::Units(vec![member]),
+        );
+        if !drained.is_drained() {
+            return None;
+        }
+        let freeze = runtime
+            .inner
+            .frozen_ownership_handoff_entities
+            .get(unit)
+            .assured("a drained unit was frozen just above")
+            .clone();
+        Some(Self {
+            coordination,
+            freeze,
+        })
+    }
+
+    /// Gives the move up, so the unit goes on where it is.
+    pub(super) fn give_up(self) {
+        self.freeze.remove(&self.coordination);
+    }
 }
 
 /// Schedules the parametrizer `by_tenant` in `domain`, through which a node finds the partition

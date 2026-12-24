@@ -1,6 +1,7 @@
 //! Layer: data plane.
 //! Owns: one catch-up round of the replica task that keeps a branch-keyed entity current, and the
-//! owner those rounds ask for the entity's lifecycle, catalog and checkpoints.
+//! owner those rounds ask for the entity's lifecycle, catalog and checkpoints and tell which copies
+//! this replica holds.
 //! May depend on: the branch lifecycle a replica keeps, the replica's record of the entity's branch
 //! checkpoints, replica installation and the interconnect dispatcher.
 //! Must not know: how an owner answers a request or keeps its catalog, what a checkpoint holds,
@@ -26,7 +27,8 @@ use nervix_recovery::Reported as _;
 use super::*;
 use crate::runtime::branch_lifecycle_state::NamedBranches;
 
-/// The owner of the runtime state a replica keeps, as the replica task asks it for checkpoints.
+/// The owner of the runtime state a replica keeps, as the replica task asks it for checkpoints and
+/// tells it which ones this replica holds.
 ///
 /// A replica task asks the owner over the interconnect. A benchmark reaches an owner runtime in the
 /// same process through the same calls, so what it measures is the replica's side of the exchange.
@@ -70,17 +72,43 @@ pub(in crate::runtime) trait StateOwner: Send + Sync {
         lifecycle: &RuntimeStatePlacement,
         after: Option<BranchCheckpointCursor>,
     ) -> impl Future<Output = error_stack::Result<OwnerCheckpointListing, StateReplicationError>> + Send;
+
+    /// Tell the owner that this replica holds revision `revision` of `placement`. The replica goes
+    /// on at once, whether or not the owner took that yet.
+    fn acknowledge(&self, placement: &RuntimeStatePlacement, revision: CheckpointRevision);
 }
 
-/// The owner of a replicated state, asked over the interconnect with a deadline for each answer.
+/// The owner of the state one replica task keeps, asked and told over the interconnect. The task
+/// holds it for as long as it runs.
 pub(in crate::runtime) struct RemoteStateOwner {
     runtime: Runtime,
     node: ClusterNodeName,
+    /// What this replica holds of the entity, read once more when the owner missed an
+    /// acknowledgement.
+    lifecycle: Arc<ReplicatedBranchLifecycle>,
+    /// Ends the acknowledgements that wait for the owner's return once the replica task ended,
+    /// whether it was told to stop or was cancelled.
+    replica_ended: CancellationToken,
 }
 
 impl RemoteStateOwner {
-    pub(in crate::runtime) fn new(runtime: Runtime, node: ClusterNodeName) -> Self {
-        Self { runtime, node }
+    pub(in crate::runtime) fn new(
+        runtime: Runtime,
+        node: ClusterNodeName,
+        lifecycle: Arc<ReplicatedBranchLifecycle>,
+    ) -> Self {
+        Self {
+            runtime,
+            node,
+            lifecycle,
+            replica_ended: CancellationToken::new(),
+        }
+    }
+}
+
+impl Drop for RemoteStateOwner {
+    fn drop(&mut self) {
+        self.replica_ended.cancel();
     }
 }
 
@@ -162,6 +190,28 @@ impl StateOwner for RemoteStateOwner {
             }
         })
     }
+
+    fn acknowledge(&self, placement: &RuntimeStatePlacement, revision: CheckpointRevision) {
+        let runtime = self.runtime.clone();
+        let owner = self.node.clone();
+        let placement = placement.clone();
+        let lifecycle = self.lifecycle.clone();
+        let replica_ended = self.replica_ended.clone();
+        drop(nervix_primitives::task::spawn(async move {
+            // The lifecycle knows no revision of a copy this replica only found in its store, nor of
+            // a branch that ended meanwhile. The revision acknowledged first stands for those.
+            let held = || Some(lifecycle.held_revision(&placement).unwrap_or(revision));
+            runtime
+                .acknowledge_replica_copy(
+                    &owner,
+                    &placement,
+                    revision,
+                    held,
+                    replica_ended.cancelled(),
+                )
+                .await;
+        }));
+    }
 }
 
 /// What starts a catch-up round of a replica task.
@@ -198,10 +248,10 @@ impl Runtime {
         round: CatchUpRound,
     ) {
         let announced = lifecycle.take_announcements();
-        // An owner's offer of what changed among the entity's branches names its newest lifecycle
-        // and how far its catalog reached, so a round it alone starts asks only for what this
-        // replica lacks of either. The first round and a round an offered checkpoint starts ask for
-        // both.
+        // An owner's offer of what changed among the entity's branches names the lifecycle its
+        // replicas are to hold and how far its catalog reached, so a round it alone starts asks only
+        // for what this replica lacks of either. The first round and a round an offered checkpoint
+        // starts ask for both.
         let offered = match round {
             CatchUpRound::First => None,
             CatchUpRound::Offered if announced.lifecycle.is_some() => None,
@@ -299,10 +349,10 @@ impl Runtime {
             if held.revision() < announced {
                 return;
             }
-            // The owner waits for this node to acknowledge the revision it announced, and this
-            // node's earlier acknowledgement of it may have been lost.
+            // The owner does not know yet that this node holds the revision it announced: an
+            // earlier acknowledgement can have ended with the replica task that was to repeat it.
             if let Err(error) = self
-                .acknowledge_durable_state_replica(owner.node(), branch_lru, held.revision())
+                .acknowledge_durable_state_replica(owner, branch_lru, held.revision())
                 .await
             {
                 warn!(error = %format_args!("{error:#}"), "failed to acknowledge replicated branch lifecycle checkpoint");
@@ -310,7 +360,7 @@ impl Runtime {
             return;
         };
         if let Err(error) = self
-            .install_replica_branch_lifecycle(owner.node(), branch_lru, snapshot, lifecycle)
+            .install_replica_branch_lifecycle(owner, branch_lru, snapshot, lifecycle)
             .await
         {
             warn!(error = %format_args!("{error:#}"), "failed to install replicated branch lifecycle checkpoint");
@@ -416,7 +466,7 @@ impl Runtime {
             if step.acknowledge
                 && let Held::Revision(revision) = held
                 && let Err(error) = self
-                    .acknowledge_durable_state_replica(owner.node(), &placement, revision)
+                    .acknowledge_durable_state_replica(owner, &placement, revision)
                     .await
             {
                 warn!(error = %format_args!("{error:#}"), "failed to acknowledge replicated branch state checkpoint");
@@ -441,7 +491,7 @@ impl Runtime {
             }
         };
         match self
-            .install_replica_branch_checkpoint(owner.node(), &placement, received, lifecycle, held)
+            .install_replica_branch_checkpoint(owner, &placement, received, lifecycle, held)
             .await
         {
             Ok(installed) => StepOutcome::Settled(installed),

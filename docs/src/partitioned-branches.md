@@ -358,7 +358,8 @@ How a try failed decides what starts the next one:
 | The try after that rehearsal failed too | A change |
 
 A publication depends on the partitions of the topics, the domain's schedule and what its graph
-nodes execute, the cluster parameters, the nodes and their runs, and the leadership.
+nodes execute, the cluster parameters, the nodes and their runs, which of those [run no
+graph](./control-plane.md#a-node-that-runs-no-graph), and the leadership.
 
 A _rehearsal_ goes through what the failed try waited for while every reader keeps running:
 
@@ -377,6 +378,13 @@ slow from 10:00 to 11:00. The try at 10:00 runs out of its 30 seconds, and the r
 twelve partitions. Until 11:00 every rehearsal takes longer than 30 seconds, and no reader is
 paused. Once the disk is fast again, a rehearsal fits, and the next try publishes the sixteen
 partitions.
+
+On the leader, `DESCRIBE PARAMETRIZER` shows the committed layout. With `PARTITIONS INHERITED`
+in this example, it reports `partitions: 12` and `external partitions: 12` with the same
+`partition epoch` while publication waits. After the leader commits the new layout, both counts
+show `16` and the epoch advances. With `PARTITIONS n INHERITED`, `partitions` stays at the declared
+group count. Check `external partitions` and `partition epoch` to confirm that the new layout was
+committed.
 
 At most two tries therefore pause the readers for the same inputs, however long the failure lasts.
 Only another commit in the domain that overtakes a try can add one. A try ends with the leadership
@@ -568,18 +576,23 @@ Keys then move one at a time, when they are needed:
   a **transition**. A unit the previous count scheduled and the new one does not stays scheduled as
   a **holding unit**, which takes no input.
 - Every unit that keeps state per key publishes its **key catalog**: the keys it holds that the
-  current count places in another unit, the keys it claimed in the epoch, the claims it has in
-  flight and the keys whose input waits in it. Claimants read catalogs page by page;
-  `DESCRIBE PARAMETRIZER` and the leader read only their counts.
-- A **claim** moves one key's state from the unit that holds it to the unit the current count
-  places it in, the first time that unit receives one of the key's records. The record waits, and
-  so do the key's later records, while the holder drains the key's pending work, checkpoints its
-  state and releases it. The claimant installs the state and saves its own list of branches with the
-  key in it. Then it runs the waiting records in arrival order and tells the holder to forget the
-  key. Until that save the holder's copy is the one a crash goes back to, and after it the
-  claimant's is, so a server of either side that crashes and starts again loses nothing. Release and
-  forget can be repeated. A forget that comes late leaves a key that an older record has brought back
-  to its former unit since.
+  current count places in another unit, a key it gave away included until it has saved that, the
+  keys it claimed in the epoch, the claims it has in flight and the keys whose input waits in it.
+  Claimants read catalogs page by page; `DESCRIBE PARAMETRIZER` and the leader read only their
+  counts.
+- A **claim** moves one key's state from the unit that holds it to the unit the current count places
+  it in, the first time that unit receives one of the key's records. The record waits, and so do the
+  key's later records, while the holder drains the key's pending work, checkpoints its state and
+  releases it. The claimant installs the state and saves its own list of branches with the key in
+  it. Then it runs the waiting records in arrival order and tells the holder to forget the key.
+  Until that save the holder's copy is the one a crash goes back to, and after it the claimant's is,
+  so a server of either side that crashes and starts again loses nothing. The holder confirms that
+  it forgot the key only once it has saved that as well, so its server never comes back with an
+  outdated copy that nobody asks for any more. The copies other nodes keep for the holder go with
+  its next regular save, as when any other branch ends, and not with the save the confirmation waits
+  for. A holder that is itself being moved to another node forgets no key until that move is over.
+  Release and forget can be repeated. A forget that comes late leaves a key that an older record
+  has brought back to its former unit since.
 - A backup that pauses the domain can be made at any moment of the change and does not wait for it.
   From the moment a node copies its state for the backup until the domain runs again, the node begins
   to take over only keys that a record needs, and leaves every key it takes over in its former unit
@@ -622,6 +635,9 @@ gives the protocol and its bounds.
   Records of different partitions have no order between them.
 - **Planned moves.** A drain, a colocation consolidation, `RELOCATE`, a count change and a topology
   change drain admitted work before an owner changes, and lose nothing.
+- **Restarts while keys move.** A server that crashes and starts again on its node brings back every
+  key its partitions have taken over, and none whose deletion they have confirmed. So the change
+  still finishes once the remaining keys have moved.
 - **Owner loss.** Failover moves only the lost node's units, each with its hard group. Every other
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
   processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's

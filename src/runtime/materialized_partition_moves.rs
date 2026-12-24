@@ -3,13 +3,14 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** A holder's release and forget of one key's row; a claimant unit's catalog reads,
-//!   parked batches and row claims; the tasks that read catalogs, claim and forget rows; when a
-//!   claimed row's holder may forget it; the form a released row travels in; and the unit's
-//!   published holdings.
-//! - **Depends on.** The unit's replicated materialized state and branch registry, the Arrow body
-//!   codec, the interconnect claim exchange, the unit's partition transition and whether this
-//!   node's capture holds the domain.
+//! - **Owns.** A holder's release of one key's row and its forget of several; a claimant unit's
+//!   catalog reads, parked batches and row claims; the tasks that read catalogs, claim and forget
+//!   rows; when a claimed row's holder may forget it, and when a forget is confirmed; the form a
+//!   released row travels in; and the unit's published holdings.
+//! - **Depends on.** The unit's replicated materialized state with the revisions this node has
+//!   stored of it and offered its replicas, the wait for a stored one, the offer of one to the
+//!   replicas, the unit's branch registry, the Arrow body codec, the interconnect claim exchange,
+//!   the unit's partition transition and whether this node's capture holds the domain.
 //! - **Must not know.** Plexus text, transaction planning, consensus, or when a transition retires.
 
 #![cfg_attr(
@@ -28,94 +29,100 @@
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
+use nervix_branches::ClaimOrigin;
 use nervix_execution::MemoryClass;
 use nervix_interconnect::{
-    PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, ReleasedKey, ReleasedRow,
+    PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, ReleasedKey, ReleasedRow,
     RemoteOperationFailure, RemoteOperationSubject,
 };
 use nervix_models::{
-    DomainName, DomainNodeRef, DomainNodeUnitRef, NodeRef, PartitionEpochNumber, Unit,
+    DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, NodeRef, PartitionEpochNumber, Unit,
 };
-use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, StdArc, mpsc, oneshot, watch};
+use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, StdArc, mpsc, watch};
 use nervix_recovery::NoReceiver as _;
 use tracing::error;
 
 use super::{
     BranchKey, BranchScope, DomainClockLifecycle, MaterializedRelayStateOriginator,
-    MaterializedRelayStateRead, NodeQuiesceWorkGuard, RelayInteractionCommand, RelayRecordBatch,
-    Runtime,
-    materialized_state::PublishedMaterializedRow,
+    MaterializedRelayStateRead, NodeQuiesceWorkGuard, OwnershipHandoffFreezeWatch,
+    RelayInteractionCommand, RelayRecordBatch, Runtime,
+    materialized_state::{PublishedMaterializedRow, RecordMove, SaveProgress},
     partition_claims::{
-        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, PartitionClaimError,
-        PartitionClaimant, ReadCatalog, UnitPartitionTransition,
+        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetPage, ForgetPages,
+        PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
-    partition_holdings::HoldingsTracker,
+    partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker, ask_holder},
+    state_change::records::RecordsChange,
+    stored_revision::{StoredRevision, StoredRevisions},
 };
 use crate::runtime_schema::{RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow};
 
-/// What a materialized relay unit's state task is asked while its parametrizer moves keys.
+/// What a materialized relay unit's state task is asked while its parametrizer moves keys, and by a
+/// statement that changes the records it keeps.
 pub(super) enum RelayStateCommand {
-    /// A claimant asks this unit, which may hold a key's row outside its partition, to release or
-    /// forget it.
+    /// A claimant asks this unit, which may hold rows outside their partition, to release one of
+    /// them or to forget some.
     PartitionKey(RowHolderRequest),
     /// A claim task this unit started reports its progress.
     PartitionClaim(RowClaimProgress),
     /// The partition transition of the relay's parametrizer retired: every row lies in its
     /// partition, so the unit stops claiming rows and applies the batches it parked.
     TransitionRetired,
+    /// A statement changes the records the unit keeps.
+    ChangeRecords(RecordsChange),
 }
 
 impl RelayInteractionCommand for RelayStateCommand {}
 
-/// A command for the unit that holds one key's row.
+/// A command for the unit that holds the rows a claimant took over or takes over.
 pub(super) struct RowHolderRequest {
     /// The epoch the claimant claims in; a holder in another epoch is not ready for it.
-    epoch: PartitionEpochNumber,
-    key: Option<BranchKey>,
-    step: RowHolderStep,
+    pub(super) epoch: PartitionEpochNumber,
+    pub(super) step: RowHolderStep,
 }
 
-type HolderReply<T> = oneshot::Sender<Result<T, RemoteOperationFailure>>;
-
-enum RowHolderStep {
-    CaptureRelease(HolderReply<Option<RowRelease>>),
-    ConfirmRelease {
-        capture: RowRelease,
-        response: HolderReply<ReleaseConfirmation>,
+/// What a holder is asked to do with rows it holds, and where it answers.
+pub(super) enum RowHolderStep {
+    /// Hand out the key's row as it is now, for the claimant's request to encode.
+    CaptureRelease {
+        key: Option<BranchKey>,
+        reply: HolderReply<Option<RowRelease>>,
     },
-    Forget(HolderReply<()>),
+    /// Check that the captured row is still the key's newest.
+    ConfirmRelease {
+        key: Option<BranchKey>,
+        capture: RowRelease,
+        reply: HolderReply<ReleaseConfirmation>,
+    },
+    /// Delete the rows of `keys`. The holder answers with the wait for a stored revision of its
+    /// state without them, and whoever asked confirms the forget only once that wait ended.
+    Forget {
+        keys: Vec<PartitionCatalogKey>,
+        reply: HolderReply<StoredRevision>,
+    },
 }
 
 impl RowHolderRequest {
+    /// Refuses the step, whichever it is.
     pub(super) fn reject(self, failure: RemoteOperationFailure) {
         match self.step {
-            RowHolderStep::CaptureRelease(response) => {
-                response
-                    .send(Err(failure))
-                    .means_peer_left("partition claimant");
-            }
-            RowHolderStep::ConfirmRelease { response, .. } => {
-                response
-                    .send(Err(failure))
-                    .means_peer_left("partition claimant");
-            }
-            RowHolderStep::Forget(response) => {
-                response
-                    .send(Err(failure))
-                    .means_peer_left("partition claimant");
-            }
+            RowHolderStep::CaptureRelease { reply, .. } => reply.answer(Err(failure)),
+            RowHolderStep::ConfirmRelease { reply, .. } => reply.answer(Err(failure)),
+            RowHolderStep::Forget { reply, .. } => reply.answer(Err(failure)),
         }
     }
 }
 
 /// A published row captured for one release request, with the transition's lifetime.
-struct RowRelease {
+pub(super) struct RowRelease {
     row: PublishedMaterializedRow,
     lifetime: CancellationToken,
 }
 
-enum ReleaseConfirmation {
-    Released,
+pub(super) enum ReleaseConfirmation {
+    /// The captured row is the key's current one, and the named start of the unit's part in the
+    /// transition gave it away.
+    Released(HolderStart),
     NotHeld,
     Replaced(RowRelease),
 }
@@ -132,14 +139,31 @@ pub(super) enum RowClaimProgress {
     Claimed {
         key: BranchKey,
         holder: Unit,
-        result: error_stack::Result<Option<RuntimeRow>, PartitionClaimError>,
+        result: error_stack::Result<Option<TakenRow>, PartitionClaimError>,
     },
-    /// The holder of `key` forgot its row, or why it did not.
+    /// The holder of `page` confirmed that it forgot the rows of the page's keys, or why it did
+    /// not.
     Forgotten {
-        key: BranchKey,
-        holder: Unit,
+        page: ForgetPage,
         result: error_stack::Result<(), PartitionClaimError>,
     },
+}
+
+impl RowClaimProgress {
+    /// Whether this report brings a claimed row into its unit, after which the row's holder is told
+    /// to forget it.
+    pub(super) fn installs_claimed_row(&self) -> bool {
+        match self {
+            Self::Claimed {
+                result: Ok(Some(_)),
+                ..
+            } => true,
+            Self::Claimed { .. }
+            | Self::Located { .. }
+            | Self::CatalogRead(_)
+            | Self::Forgotten { .. } => false,
+        }
+    }
 }
 
 /// A batch that waits for its key's row to be claimed, with the quiesce work it holds, so a drain
@@ -157,24 +181,36 @@ pub(super) enum RowAdmission {
     Parked,
 }
 
+/// A row its holder released, taken as a row of the relay's schema.
+pub(super) struct TakenRow {
+    pub(super) row: RuntimeRow,
+    /// The start of the holder's part in the transition that released the row.
+    pub(super) start: HolderStart,
+}
+
 /// A row claimed from its holder, to install before anything else of its key.
 pub(super) struct ClaimedRow {
     pub(super) key: BranchKey,
-    pub(super) holder: Unit,
+    pub(super) origin: ClaimOrigin,
     pub(super) row: RuntimeRow,
 }
 
-/// What one claim task's progress settled: the row to install first, when one was claimed, and the
-/// batches it released, in arrival order.
+/// What one claim task's progress settled: the row to install first, when one was claimed, the
+/// keys whose rows a holder no longer keeps, and the batches it released, in arrival order.
 #[derive(Default)]
 pub(super) struct SettledRows {
     pub(super) claimed: Option<ClaimedRow>,
+    pub(super) forgotten: Option<ForgetPage>,
     pub(super) batches: Vec<ParkedRowBatch>,
 }
 
-/// A claimed row whose holder keeps it until the revision of this unit's state that holds it is
-/// persisted here, so neither side's failure loses the row.
-struct UnpersistedClaim {
+/// A claimed row whose holder keeps it until this unit's replicas are offered a revision of its
+/// state that holds the row, which this node has stored by then, so neither side's failure loses
+/// the row.
+///
+/// That revision can be stored earlier, in a save that a forget of other rows asked for and the
+/// replicas are not told of. The row does not count as safe here on the strength of that.
+struct UnofferedClaim {
     key: BranchKey,
     holder: Unit,
     revision: u64,
@@ -188,9 +224,9 @@ pub(super) struct MovingRelayUnit {
     /// The relay's schema, which every row claimed into the unit must have.
     pub(super) schema: StdArc<arrow_schema::Schema>,
     pub(super) transition: UnitPartitionTransition,
-    /// Announces every raise of the revision of the unit's rows persisted here. A node without a
-    /// state store persists none.
-    pub(super) persisted: Option<watch::Receiver<u64>>,
+    /// Announces every raise of what this node stored of the unit's rows and offered their
+    /// replicas. A node without a state store saves none.
+    pub(super) saves: Option<watch::Receiver<SaveProgress>>,
 }
 
 /// A materialized relay unit's moves while its parametrizer is in a partition transition.
@@ -218,10 +254,16 @@ pub(super) struct MaterializedPartitionMoves {
     /// How many claims may be in flight at once.
     claims_bound: usize,
     holdings: HoldingsTracker,
-    unpersisted: Vec<UnpersistedClaim>,
-    /// Announces every raise of the revision of this unit's rows persisted here. A node without a
-    /// state store persists none, so a claimed row waits for none there.
-    persisted: Option<watch::Receiver<u64>>,
+    /// Refuses the forgets that come while a planned move has the unit frozen.
+    forgets: ForgetAdmission,
+    /// The rows claimed into this unit, in the order they were installed, while its replicas were
+    /// not offered them.
+    unoffered: Vec<UnofferedClaim>,
+    /// The stored revisions the forgets of rows this unit gave away wait for.
+    stored: StoredRevisions,
+    /// Announces every raise of what this node stored of the unit's rows and offered their replicas.
+    /// A node without a state store saves none, so nothing waits for a save there.
+    saves: Option<watch::Receiver<SaveProgress>>,
     /// The domain's lifecycle on this node. A domain this node does not have is held by no capture.
     clock: Option<DomainClockLifecycle>,
     /// Whether the unit left a claim to start or a row to have forgotten since it last went on,
@@ -229,7 +271,9 @@ pub(super) struct MaterializedPartitionMoves {
     held_back: bool,
     /// The state task's own command channel, which claim tasks report their progress through.
     commands: mpsc::Sender<RelayStateCommand>,
-    /// Requests borrow this lifetime so their encoders stop with the holding unit's moves.
+    /// Requests borrow this lifetime so their encoders stop with the holding unit's moves, and so
+    /// do a claimed row that waits for the end of the unit's ownership freeze and a forget that
+    /// waits for its domain to run.
     releases: CancellationToken,
     _releases_end: DropGuard,
 }
@@ -254,12 +298,13 @@ impl MaterializedPartitionMoves {
             entity,
             schema,
             transition,
-            persisted,
+            saves,
         } = moving;
         let unit = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(domain.clone(), entity.kind, entity.identifier.clone()),
             transition.unit,
         );
+        let forgets = ForgetAdmission::of(runtime, unit.clone());
         let holdings =
             HoldingsTracker::begin(runtime, unit, &transition, held.into_iter().cloned());
         let claims_catalog = transition.is_current_unit() && !transition.needs_key_lookup();
@@ -277,8 +322,10 @@ impl MaterializedPartitionMoves {
             queued: std::collections::VecDeque::new(),
             claims_bound: capacity.max(1),
             holdings,
-            unpersisted: Vec::new(),
-            persisted,
+            forgets,
+            unoffered: Vec::new(),
+            stored: StoredRevisions::new(),
+            saves,
             clock,
             held_back: false,
             commands,
@@ -326,9 +373,57 @@ impl MaterializedPartitionMoves {
         self.claimant.is_full()
     }
 
+    /// Which start of the unit's part in the transition these moves are.
+    pub(super) fn start(&self) -> HolderStart {
+        self.holdings.start()
+    }
+
+    /// Whether the unit is finding or claiming `key`, so where the key's row is settles soon.
+    pub(super) fn is_moving(&self, key: &BranchKey) -> bool {
+        self.claimant.is_moving(key)
+    }
+
+    /// Whether the row this unit has for `key` is its own, whatever other units have for the key.
+    pub(super) fn owns(&self, key: &Option<BranchKey>) -> bool {
+        self.holdings.owns(&self.transition, key)
+    }
+
+    /// Whether the row this unit keeps for `key` in `state` is another unit's by now: this unit
+    /// released it and keeps it only until that unit stored its own. A unit that was confirmed as
+    /// the key's own since then keeps the row for itself.
+    pub(super) fn gave_away(
+        &self,
+        state: &MaterializedRelayStateOriginator,
+        key: &Option<BranchKey>,
+    ) -> bool {
+        state.record_move(key) == Some(RecordMove::Released)
+            && self.holdings.needs_confirmation(key)
+    }
+
     fn publish(&self) {
         self.holdings
             .publish(self.claimant.claiming(), self.claimant.waiting());
+    }
+
+    /// Asks for the row of `key`, of which another unit may keep a copy, without a batch of the
+    /// key: a statement changes the row where the current count places it, and only once no other
+    /// copy can be read. The key then moves until its row is installed here or known to be held
+    /// nowhere else.
+    pub(super) fn demand(&mut self, runtime: &Runtime, key: &BranchKey) {
+        if let Some(start) = self.claimant.demand(key.clone()) {
+            self.pursue(runtime, key.clone(), start);
+            self.publish();
+        }
+    }
+
+    /// Starts the work that settles where the row of `key` lies.
+    fn pursue(&self, runtime: &Runtime, key: BranchKey, start: ClaimStart) {
+        match start {
+            ClaimStart::Nothing => {}
+            ClaimStart::Locate => self.spawn_locate(runtime, key),
+            ClaimStart::CatalogRead => self.spawn_catalog_read(runtime),
+            ClaimStart::Claim { holder } => self.spawn_claim(runtime, key, holder),
+        }
     }
 
     fn subject(&self, holder: Unit) -> PartitionClaimSubject {
@@ -372,18 +467,7 @@ impl MaterializedPartitionMoves {
         let first_wait = !self.claimant.is_parked(&concrete);
         match self.claimant.admit(concrete.clone(), batch) {
             ClaimAdmission::Begin(batch) => return RowAdmission::Apply(batch),
-            ClaimAdmission::Parked {
-                start: ClaimStart::Nothing,
-            } => {}
-            ClaimAdmission::Parked {
-                start: ClaimStart::Locate,
-            } => self.spawn_locate(runtime, concrete),
-            ClaimAdmission::Parked {
-                start: ClaimStart::CatalogRead,
-            } => self.spawn_catalog_read(runtime),
-            ClaimAdmission::Parked {
-                start: ClaimStart::Claim { holder },
-            } => self.spawn_claim(runtime, concrete, holder),
+            ClaimAdmission::Parked { start } => self.pursue(runtime, concrete, start),
         }
         if first_wait {
             self.publish();
@@ -469,60 +553,106 @@ impl MaterializedPartitionMoves {
         });
     }
 
-    fn spawn_forget(&self, runtime: &Runtime, key: BranchKey, holder: Unit) {
+    fn spawn_forget(&self, runtime: &Runtime, page: ForgetPage) {
         let runtime = runtime.clone();
-        let subject = self.subject(holder);
+        let subject = self.subject(page.holder);
         let commands = self.commands.clone();
         let ended = self.releases.clone();
         nervix_primitives::task::spawn(async move {
-            let Some(result) = runtime
-                .until_partition_step(&subject.domain, &subject.entity, &ended, || {
-                    runtime.request_partition_step(&subject, &key, PartitionClaimStep::Forget)
-                })
-                .await
-            else {
+            let Some(result) = runtime.forget_claimed_keys(&subject, &page, &ended).await else {
                 return;
             };
-            let result = result.map(|_| ());
             commands
                 .send(RelayStateCommand::PartitionClaim(
-                    RowClaimProgress::Forgotten {
-                        key,
-                        holder,
-                        result,
-                    },
+                    RowClaimProgress::Forgotten { page, result },
                 ))
                 .await
                 .means_shutdown("materialized relay unit awaiting a row forget");
         });
     }
 
-    /// Resolves when [`Self::go_on`] can do more than when the unit last looked: once this node's
-    /// capture no longer holds the unit back, or, while a claimed row waits for its revision to be
-    /// persisted here, on every raise of the persisted revision.
-    pub(super) async fn can_go_on(&mut self) {
-        if self.held_back
-            && let Some(clock) = &self.clock
-        {
-            clock.capture_hold_ended().await;
-            return;
-        }
-        match &mut self.persisted {
-            Some(persisted) if !self.unpersisted.is_empty() => {
-                persisted
-                    .changed()
+    /// Keeps `progress`, which brings a claimed row, until the unit that `freeze` watches is no
+    /// longer frozen, and then reports it to the unit again.
+    ///
+    /// A planned move captures the rows of a frozen unit for its next owner. A row installed after
+    /// that would stay behind with this owner, and its holder would be told to forget it. Until then
+    /// the holder keeps the row, and when these moves end first, as they do once the move is
+    /// complete, the next owner claims it anew.
+    pub(super) fn install_once_thawed(
+        &self,
+        freeze: OwnershipHandoffFreezeWatch,
+        progress: RowClaimProgress,
+    ) {
+        let commands = self.commands.clone();
+        let wait = self
+            .releases
+            .child_token()
+            .run_until_cancelled_owned(async move {
+                freeze.thawed().await;
+                commands
+                    .send(RelayStateCommand::PartitionClaim(progress))
                     .await
-                    .assured("the unit's state holds the sender of its persisted revisions");
-            }
-            _ => std::future::pending().await,
+                    .means_shutdown("materialized unit whose freeze ended before a row's install");
+            });
+        nervix_primitives::task::spawn(wait);
+    }
+
+    /// Publishes the unit's holdings again once it takes the forgets that a planned move, since
+    /// given up, had it refuse: that publication is what their claimants wait for.
+    pub(super) fn observe_freeze(&mut self, frozen: bool) {
+        if self.forgets.reopened(frozen) {
+            self.publish();
         }
     }
 
-    /// Goes on with what the unit's claims left undone while they waited: has the holders of
-    /// claimed rows forget them, and starts queued claims.
-    pub(super) fn go_on(&mut self, runtime: &Runtime, state: &MaterializedRelayStateRead) {
+    /// Resolves when [`Self::go_on`] can do more than when the unit last looked: once this node's
+    /// capture no longer holds the unit back, and on every raise of what this node saved of the
+    /// unit's rows while something waits for that. A claimed row does, before its holder is asked
+    /// to forget it, and a forget, before it is confirmed.
+    ///
+    /// A capture holds back only what this unit asks of others. The forgets that others asked it
+    /// for are confirmed meanwhile.
+    pub(super) async fn can_go_on(&mut self) {
+        let awaits_save =
+            self.stored.is_awaited() || (!self.held_back && !self.unoffered.is_empty());
+        let hold = match &self.clock {
+            Some(clock) if self.held_back => Some(clock),
+            Some(_) | None => None,
+        };
+        let saves = match &mut self.saves {
+            Some(saves) if awaits_save => Some(saves),
+            Some(_) | None => None,
+        };
+        let hold_ended = async {
+            match hold {
+                Some(clock) => clock.capture_hold_ended().await,
+                None => std::future::pending().await,
+            }
+        };
+        let saved = async {
+            match saves {
+                Some(saves) => saves
+                    .changed()
+                    .await
+                    .assured("the unit's state holds the sender of its saves"),
+                None => std::future::pending().await,
+            }
+        };
+        nervix_primitives::select! {
+            // Either leads to the same pass over all the unit left undone, so a fixed order skips
+            // nothing. A depth-first model check requires one.
+            biased;
+            () = hold_ended => {}
+            () = saved => {}
+        }
+    }
+
+    /// Goes on with what the unit left undone while it waited: has the holders of claimed rows
+    /// forget them, confirms the forgets of rows this node has stored as gone, and starts queued
+    /// claims.
+    pub(super) async fn go_on(&mut self, runtime: &Runtime, state: &MaterializedRelayStateRead) {
         self.held_back = false;
-        self.forget_persisted(runtime, state);
+        self.saved(runtime, state).await;
         let claiming = self.claimant.claiming();
         self.claim_queued(runtime);
         if self.claimant.claiming() != claiming {
@@ -530,35 +660,68 @@ impl MaterializedPartitionMoves {
         }
     }
 
-    /// Asks the holder of every claimed row whose revision is persisted here to forget it, unless
-    /// this node's capture holds the unit back. A node without a state store persists nothing, so
-    /// its claims are forgotten at once.
-    fn forget_persisted(&mut self, runtime: &Runtime, state: &MaterializedRelayStateRead) {
-        if self.unpersisted.is_empty() || self.is_held_back() {
+    /// Takes note of how far this node has saved `state`. The holder of every claimed row the
+    /// replicas were offered is asked to forget the row, unless this node's capture holds the unit
+    /// back, and every forget of rows this node has stored as gone is confirmed. The rows this unit
+    /// forgot leave its published holdings together, once the newest of them is stored as gone.
+    ///
+    /// A node without a state store saves nothing. No row outlives its process there, so nothing
+    /// waits.
+    async fn saved(&mut self, runtime: &Runtime, state: &MaterializedRelayStateRead) {
+        let saves = match &mut self.saves {
+            Some(saves) => {
+                // Marked as seen before the revisions are read, so a raise after this read wakes
+                // the unit.
+                saves.borrow_and_update();
+                true
+            }
+            None => false,
+        };
+        let offered = if saves {
+            state.offered_lsm()
+        } else {
+            Some(state.current_lsm())
+        };
+        if let Some(offered) = offered {
+            self.forget_offered(runtime, offered).await;
+        }
+        let stored = if saves {
+            state.persisted_lsm()
+        } else {
+            Some(state.current_lsm())
+        };
+        if let Some(stored) = stored {
+            if self.holdings.observe_stored(stored) {
+                self.publish();
+            }
+            self.stored.observe(stored);
+        }
+    }
+
+    /// Asks the holder of every claimed row that the revision `offered` holds to forget it, unless
+    /// this node's capture holds the unit back.
+    async fn forget_offered(&mut self, runtime: &Runtime, offered: u64) {
+        if self.unoffered.is_empty() || self.is_held_back() {
             return;
         }
-        let claimed = std::mem::take(&mut self.unpersisted);
-        let Some(persisted) = &mut self.persisted else {
-            for claim in claimed {
-                self.spawn_forget(runtime, claim.key, claim.holder);
-            }
-            return;
-        };
-        // Marked as seen before the revision is read, so a raise after this read wakes the unit.
-        persisted.borrow_and_update();
-        let persisted = state.persisted_lsm();
-        for claim in claimed {
-            if claim.revision <= persisted {
-                self.spawn_forget(runtime, claim.key, claim.holder);
-            } else {
-                self.unpersisted.push(claim);
-            }
+        // The state's revision never goes back, so the rows installed first are offered first.
+        let covered = self
+            .unoffered
+            .partition_point(|claim| claim.revision <= offered);
+        let mut pages = ForgetPages::new(runtime.executor());
+        for claim in self.unoffered.drain(..covered) {
+            nervix_primitives::task::consume_budget().await;
+            pages.add(&claim.key, claim.holder);
+        }
+        for page in pages.into_pages() {
+            self.spawn_forget(runtime, page);
         }
     }
 
     /// Records that the row claimed for `key` from `holder` is installed here at `revision`; its
-    /// holder forgets it once that revision is persisted and nothing holds the unit back.
-    pub(super) fn installed(
+    /// holder forgets it once the unit's replicas were offered that revision and nothing holds the
+    /// unit back.
+    pub(super) async fn installed(
         &mut self,
         runtime: &Runtime,
         state: &MaterializedRelayStateRead,
@@ -567,12 +730,35 @@ impl MaterializedPartitionMoves {
     ) {
         self.holdings.claimed_one();
         self.publish();
-        self.unpersisted.push(UnpersistedClaim {
+        self.offer_restored(runtime, state, revision);
+        self.unoffered.push(UnofferedClaim {
             key: claimed.key,
-            holder: claimed.holder,
+            holder: claimed.origin.holder,
             revision,
         });
-        self.forget_persisted(runtime, state);
+        self.saved(runtime, state).await;
+    }
+
+    /// Offers this unit's replicas the state it was restored from, when that already holds a row
+    /// claimed at `revision`.
+    ///
+    /// A unit that restarts claims every row again whose holder has not forgotten it, and one it
+    /// had stored changes nothing now. The save that stored it may have been one that a forget
+    /// asked for, which the crash kept from the replicas. They are offered it before the row's
+    /// holder is asked to forget it, at once, because the state's next regular save can be long in
+    /// coming. A replica that was offered the revision, or reported that it holds it, hears nothing.
+    ///
+    /// Only a unit the previous count scheduled is asked to forget rows. The replicas of any other
+    /// were offered all that it stored.
+    fn offer_restored(&self, runtime: &Runtime, state: &MaterializedRelayStateRead, revision: u64) {
+        if runtime.inner.state_store.is_none() || !self.transition.is_previous_unit() {
+            return;
+        }
+        if let Some(offered) = state.offered_lsm()
+            && revision <= offered
+        {
+            runtime.announce_checkpoint(state.placement(), state.replication(), offered);
+        }
     }
 
     /// Applies one claim task's progress, returning what it settled for the state task to apply.
@@ -645,8 +831,12 @@ impl MaterializedPartitionMoves {
                 settled.batches.extend(self.claimant.claim_settled(&key));
                 self.claim_queued(runtime);
                 self.publish();
-                if let Some(row) = row {
-                    settled.claimed = Some(ClaimedRow { key, holder, row });
+                if let Some(TakenRow { row, start }) = row {
+                    settled.claimed = Some(ClaimedRow {
+                        key,
+                        origin: ClaimOrigin { holder, start },
+                        row,
+                    });
                 }
             }
             RowClaimProgress::Claimed {
@@ -663,19 +853,22 @@ impl MaterializedPartitionMoves {
                     "row claim failed for good; the key's batches stay parked"
                 );
             }
-            RowClaimProgress::Forgotten { result: Ok(()), .. } => {}
             RowClaimProgress::Forgotten {
-                key,
-                holder,
+                page,
+                result: Ok(()),
+            } => {
+                settled.forgotten = Some(page);
+            }
+            RowClaimProgress::Forgotten {
+                page,
                 result: Err(error),
             } => {
                 error!(
                     domain = self.domain.as_str(),
                     relay = self.entity.identifier.as_str(),
-                    branch = %BranchScope::from(&Some(key)),
-                    holder = ?holder,
+                    page = %page,
                     error = %format_args!("{error:#}"),
-                    "row forget failed for good; the holder keeps its copy of the row"
+                    "row forget failed for good; the holder keeps its copies of the rows"
                 );
             }
         }
@@ -683,59 +876,118 @@ impl MaterializedPartitionMoves {
     }
 
     /// Takes a holder step in the same order as the unit's other requests and row updates. The
-    /// requester encodes the capture between the two release steps.
-    pub(super) fn answer_holder(
+    /// requester encodes the capture between the two release steps, and waits for a forget to be
+    /// stored, so neither holds up the unit's other work.
+    pub(super) async fn answer_holder(
         &mut self,
         runtime: &Runtime,
         state: &mut MaterializedRelayStateOriginator,
         request: RowHolderRequest,
     ) {
-        let subject = || RemoteOperationSubject::Entity {
-            domain: self.domain.clone(),
-            entity: self.entity.clone(),
-        };
         if request.epoch != self.transition.epoch {
-            request.reject(RemoteOperationFailure::not_ready(subject()));
-            return;
-        }
-        if !self.transition.misplaces(&request.key) {
-            // The current count places the key in this unit, so no claimant can own its row.
-            request.reject(RemoteOperationFailure::failed(
-                subject(),
-                "the key belongs to this unit under the current partition count",
-            ));
+            request.reject(RemoteOperationFailure::not_ready(self.operation()));
             return;
         }
         match request.step {
-            RowHolderStep::CaptureRelease(response) => {
-                let capture = self.capture_release(state.read(), &request.key);
-                response
-                    .send(Ok(capture))
-                    .means_peer_left("partition claimant");
+            RowHolderStep::CaptureRelease { key, reply } => {
+                let capture = self
+                    .require_moving(&key)
+                    .map(|()| self.capture_release(state.read(), &key));
+                reply.answer(capture);
             }
-            RowHolderStep::ConfirmRelease { capture, response } => {
-                let outcome = self.confirm_release(state.read(), &request.key, capture);
-                response
-                    .send(Ok(outcome))
-                    .means_peer_left("partition claimant");
+            RowHolderStep::ConfirmRelease {
+                key,
+                capture,
+                reply,
+            } => {
+                let confirmation = self
+                    .require_moving(&key)
+                    .map(|()| self.confirm_release(state.read(), &key, capture));
+                if let Ok(ReleaseConfirmation::Released(_)) = &confirmation {
+                    state.note_move(&key, RecordMove::Released);
+                }
+                reply.answer(confirmation);
             }
-            RowHolderStep::Forget(response) if self.took_back(runtime, &request.key) => {
-                response.send(Ok(())).means_peer_left("partition claimant");
-            }
-            RowHolderStep::Forget(response) => {
-                let outcome = match runtime.delete_materialized_stream_key(state, &request.key) {
-                    Ok(()) => {
-                        self.retain_held(state.read());
-                        Ok(())
-                    }
-                    Err(error) => Err(RemoteOperationFailure::failed(
-                        subject(),
-                        format!("{error:#}"),
-                    )),
-                };
-                response.send(outcome).means_peer_left("partition claimant");
+            RowHolderStep::Forget { keys, reply } => {
+                reply.answer(self.forget_rows(runtime, state, keys).await);
             }
         }
+    }
+
+    /// The relay, as a refusal of a claim names it.
+    fn operation(&self) -> RemoteOperationSubject {
+        RemoteOperationSubject::Entity {
+            domain: self.domain.clone(),
+            entity: self.entity.clone(),
+        }
+    }
+
+    /// Refuses a step for a key the current count places in this unit, whose row no claimant can
+    /// own.
+    fn require_moving(&self, key: &Option<BranchKey>) -> Result<(), RemoteOperationFailure> {
+        if self.transition.misplaces(key) {
+            return Ok(());
+        }
+        Err(RemoteOperationFailure::failed(
+            self.operation(),
+            "the key belongs to this unit under the current partition count",
+        ))
+    }
+
+    /// Deletes the rows of `keys` and answers with the wait for a stored revision of the unit's
+    /// state without them, which this node then saves at once. The unit's replicas hear of that
+    /// with the next regular save.
+    ///
+    /// The wait counts from the revision the state is at now, also when every row had left it
+    /// before or came back since: until that is stored too, a crash could bring back a row that was
+    /// taken over. The same goes for the rows deleted before a key that ends the whole request.
+    ///
+    /// A unit that a planned move has frozen deletes nothing and is not ready, because its next
+    /// owner starts from the rows the move captured.
+    async fn forget_rows(
+        &mut self,
+        runtime: &Runtime,
+        state: &mut MaterializedRelayStateOriginator,
+        keys: Vec<PartitionCatalogKey>,
+    ) -> Result<StoredRevision, RemoteOperationFailure> {
+        let Some(work) = self.forgets.begin() else {
+            return Err(RemoteOperationFailure::not_ready(self.operation()));
+        };
+        let deleted = self.delete_rows(runtime, state, keys).await;
+        drop(work);
+        let revision = state.read().current_lsm();
+        self.holdings
+            .leave_once_stored(revision, |key| state.read().holds_row(&Some(key.clone())));
+        let stored = self.stored.wait_for(revision);
+        state.request_save(revision);
+        self.saved(runtime, state.read()).await;
+        deleted.map(|()| stored)
+    }
+
+    /// Deletes the row of every key of `keys` that was not taken back since, up to the first key no
+    /// claimant may name.
+    async fn delete_rows(
+        &self,
+        runtime: &Runtime,
+        state: &mut MaterializedRelayStateOriginator,
+        keys: Vec<PartitionCatalogKey>,
+    ) -> Result<(), RemoteOperationFailure> {
+        for named in keys {
+            nervix_primitives::task::consume_budget().await;
+            let key = BranchKey::from_remote_key(named.key).map_err(|error| {
+                RemoteOperationFailure::failed(self.operation(), format!("{error:#}"))
+            })?;
+            self.require_moving(&key)?;
+            if self.took_back(runtime, &key) {
+                continue;
+            }
+            runtime
+                .delete_materialized_stream_key(state, &key)
+                .map_err(|error| {
+                    RemoteOperationFailure::failed(self.operation(), format!("{error:#}"))
+                })?;
+        }
+        Ok(())
     }
 
     /// Whether the row of `key` here is another one than a claimant took over, so the claimant's
@@ -775,11 +1027,12 @@ impl MaterializedPartitionMoves {
                 lifetime: capture.lifetime,
             });
         }
-        ReleaseConfirmation::Released
+        ReleaseConfirmation::Released(self.start())
     }
 
-    /// Drops from the published holdings every key this unit no longer holds a row for, because it
-    /// forgot it or the parametrizer partition removed its branch.
+    /// Drops from the published holdings every key this unit no longer holds a row for because the
+    /// parametrizer partition removed its branch. While a row the unit forgot is not stored as gone,
+    /// they all stay published until it is.
     pub(super) fn retain_held(&mut self, state: &MaterializedRelayStateRead) {
         if self
             .holdings
@@ -812,83 +1065,39 @@ pub(super) enum ReleasedRowError {
 }
 
 impl Runtime {
-    /// The announcements of every raise of the revision of `state` persisted here. A node without a
-    /// state store persists none.
-    pub(super) fn persisted_row_revisions(
+    /// The announcements of every raise of what this node stored of `state` and offered its
+    /// replicas. A node without a state store saves nothing.
+    pub(super) fn relay_saves(
         &self,
         state: &MaterializedRelayStateRead,
-    ) -> Option<watch::Receiver<u64>> {
+    ) -> Option<watch::Receiver<SaveProgress>> {
         if !self.has_state_store() {
             return None;
         }
-        Some(state.persisted_revisions())
+        Some(state.save_progress())
     }
 
-    /// Serves one claim request. The holder orders its state changes, and this request does its
+    /// Asks the unit behind `commands` to release the row of `key`, and answers with the row as it
+    /// travels. The holder orders the release with its state changes, and this request does the
     /// encoding beside the state task's other work.
-    pub(super) async fn answer_materialized_holder_step(
-        &self,
-        commands: &mpsc::Sender<RelayStateCommand>,
-        subject: &PartitionClaimSubject,
-        key: Option<BranchKey>,
-        step: PartitionClaimStep,
-    ) -> Result<PartitionClaimOutcome, RemoteOperationFailure> {
-        match step {
-            PartitionClaimStep::Release => {
-                self.release_materialized_row(commands, subject, &key).await
-            }
-            PartitionClaimStep::Forget => {
-                Self::ask_materialized_holder(commands, subject, &key, RowHolderStep::Forget)
-                    .await?;
-                Ok(PartitionClaimOutcome::Forgotten)
-            }
-        }
-    }
-
-    async fn ask_materialized_holder<T>(
-        commands: &mpsc::Sender<RelayStateCommand>,
-        subject: &PartitionClaimSubject,
-        key: &Option<BranchKey>,
-        step: impl FnOnce(HolderReply<T>) -> RowHolderStep,
-    ) -> Result<T, RemoteOperationFailure> {
-        let operation = || RemoteOperationSubject::Entity {
-            domain: subject.domain.clone(),
-            entity: subject.entity.clone(),
-        };
-        let (response, answer) = oneshot::channel();
-        let request = RowHolderRequest {
-            epoch: subject.epoch,
-            key: key.clone(),
-            step: step(response),
-        };
-        if commands
-            .send(RelayStateCommand::PartitionKey(request))
-            .await
-            .is_err()
-        {
-            return Err(RemoteOperationFailure::not_ready(operation()));
-        }
-        match answer.await {
-            Ok(answer) => answer,
-            Err(_) => Err(RemoteOperationFailure::not_ready(operation())),
-        }
-    }
-
-    async fn release_materialized_row(
+    pub(super) async fn release_materialized_row(
         &self,
         commands: &mpsc::Sender<RelayStateCommand>,
         subject: &PartitionClaimSubject,
         key: &Option<BranchKey>,
     ) -> Result<PartitionClaimOutcome, RemoteOperationFailure> {
-        let Some(mut capture) =
-            Self::ask_materialized_holder(commands, subject, key, RowHolderStep::CaptureRelease)
-                .await?
-        else {
+        let captured = ask_holder(commands, subject, |reply| {
+            RelayStateCommand::PartitionKey(RowHolderRequest {
+                epoch: subject.epoch,
+                step: RowHolderStep::CaptureRelease {
+                    key: key.clone(),
+                    reply,
+                },
+            })
+        })
+        .await?;
+        let Some(mut capture) = captured else {
             return Ok(PartitionClaimOutcome::NotHeld);
-        };
-        let operation = || RemoteOperationSubject::Entity {
-            domain: subject.domain.clone(),
-            entity: subject.entity.clone(),
         };
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -904,18 +1113,28 @@ impl Runtime {
                 })
                 .await;
             let Some(encoding) = encoding else {
-                return Err(RemoteOperationFailure::not_ready(operation()));
+                return Err(RemoteOperationFailure::not_ready(subject.operation()));
             };
             let row = encoding.map_err(|error| {
-                RemoteOperationFailure::failed(operation(), format!("{error:#}"))
+                RemoteOperationFailure::failed(subject.operation(), format!("{error:#}"))
             })?;
-            let confirmation = Self::ask_materialized_holder(commands, subject, key, |response| {
-                RowHolderStep::ConfirmRelease { capture, response }
+            let confirmation = ask_holder(commands, subject, |reply| {
+                RelayStateCommand::PartitionKey(RowHolderRequest {
+                    epoch: subject.epoch,
+                    step: RowHolderStep::ConfirmRelease {
+                        key: key.clone(),
+                        capture,
+                        reply,
+                    },
+                })
             })
             .await?;
             match confirmation {
-                ReleaseConfirmation::Released => {
-                    return Ok(PartitionClaimOutcome::Released(ReleasedKey::Row(row)));
+                ReleaseConfirmation::Released(start) => {
+                    return Ok(PartitionClaimOutcome::Released {
+                        key: ReleasedKey::Row(row),
+                        start,
+                    });
                 }
                 ReleaseConfirmation::NotHeld => return Ok(PartitionClaimOutcome::NotHeld),
                 ReleaseConfirmation::Replaced(current) => capture = current,
@@ -972,20 +1191,22 @@ impl Runtime {
         subject: &PartitionClaimSubject,
         schema: StdArc<arrow_schema::Schema>,
         key: &BranchKey,
-    ) -> error_stack::Result<Option<RuntimeRow>, PartitionClaimError> {
+    ) -> error_stack::Result<Option<TakenRow>, PartitionClaimError> {
         #[cfg(feature = "testing")]
         self.inner
             .fault_injection
             .hold_partition_takeover_if_armed(&subject.domain, &subject.entity)
             .await;
-        let outcome = self
-            .request_partition_step(subject, key, PartitionClaimStep::Release)
-            .await?;
-        let released = match outcome {
+        let (released, start) = match self.request_partition_release(subject, key).await? {
             PartitionClaimOutcome::NotHeld => return Ok(None),
-            PartitionClaimOutcome::Released(ReleasedKey::Row(released)) => released,
-            PartitionClaimOutcome::Released(ReleasedKey::Branch(_))
-            | PartitionClaimOutcome::Forgotten => {
+            PartitionClaimOutcome::Released {
+                key: ReleasedKey::Row(released),
+                start,
+            } => (released, start),
+            PartitionClaimOutcome::Released {
+                key: ReleasedKey::Branch(_),
+                ..
+            } => {
                 return Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                     entity: subject.entity.clone(),
                     unit: subject.holder,
@@ -1003,7 +1224,7 @@ impl Runtime {
             .change_context_lazy(|| PartitionClaimError::ReleasedRow {
                 branch: BranchScope::from(&branch),
             })?;
-        Ok(Some(row))
+        Ok(Some(TakenRow { row, start }))
     }
 }
 
@@ -1015,6 +1236,7 @@ impl Runtime {
 mod tests {
     use futures_util::FutureExt as _;
     use meticulous::OptionExt as _;
+    use nervix_branches::{KeyHold, StateOrigin};
     use nervix_interconnect::RuntimeState;
     #[cfg(feature = "shuttle")]
     use nervix_models::CheckpointRevision;
@@ -1028,8 +1250,13 @@ mod tests {
         runtime::{
             RelayPartitioning,
             materialized_state::MaterializedRelayStatePersistence,
+            state_change::{
+                lookup::{StateKeeper as _, UnitRecords},
+                records::RecordEnd,
+            },
             test_fixtures::{
-                install_test_domain_status, install_unpaced_test_domain, string_branch_key,
+                holder_start, install_test_domain_status, install_unpaced_test_domain,
+                string_branch_key,
             },
         },
         runtime_schema::{RuntimeValue, test_runtime_row},
@@ -1143,18 +1370,27 @@ mod tests {
                 .assured("the test relay's assignment stays authoritative");
         }
 
+        /// Stores the unit's rows as they are now and tells its replicas of that, as the
+        /// checkpoint writer does.
+        fn save(&self) {
+            let state = self.state.read();
+            self.persistence
+                .record_persisted(state.current_revision(), state.rows_lineage());
+            self.persistence.record_offered();
+        }
+
         fn begin_moves(
             &self,
-            unit: Unit,
-            persisted: Option<watch::Receiver<u64>>,
+            transition: UnitPartitionTransition,
+            saves: Option<watch::Receiver<SaveProgress>>,
             commands: mpsc::Sender<RelayStateCommand>,
         ) -> MaterializedPartitionMoves {
             let moving = MovingRelayUnit {
                 domain: payments(),
                 entity: entity(),
                 schema: self.state.read().schema().clone(),
-                transition: transition_of(unit),
-                persisted,
+                transition,
+                saves,
             };
             self.state.read().with_held_keys(|held| {
                 MaterializedPartitionMoves::begin(&self.runtime, moving, held, commands, 4)
@@ -1171,11 +1407,14 @@ mod tests {
 
     impl Holder {
         async fn new() -> Self {
-            let unit = transition().unit;
+            Self::in_transition(transition()).await
+        }
+
+        async fn in_transition(transition: UnitPartitionTransition) -> Self {
             let released = row("ready", 7);
-            let holder = UnitWithBeta::new(unit, released.clone()).await;
+            let holder = UnitWithBeta::new(transition.unit, released.clone()).await;
             let (commands, _command_rx) = mpsc::channel(1);
-            let moves = holder.begin_moves(unit, None, commands);
+            let moves = holder.begin_moves(transition, None, commands);
             Self {
                 runtime: holder.runtime,
                 state: holder.state,
@@ -1184,34 +1423,112 @@ mod tests {
             }
         }
 
-        async fn step(
-            &mut self,
-            epoch: PartitionEpochNumber,
-            key: Option<BranchKey>,
-            step: PartitionClaimStep,
-        ) -> Result<PartitionClaimOutcome, RemoteOperationFailure> {
-            let (commands, mut pending) = mpsc::channel(1);
-            let subject = PartitionClaimSubject {
+        /// What unit 5 asks this holder for in `epoch`.
+        fn subject(&self, epoch: PartitionEpochNumber) -> PartitionClaimSubject {
+            PartitionClaimSubject {
                 domain: self.moves.domain.clone(),
                 entity: entity(),
                 holder: transition().unit,
                 claimant: Unit::partition(5),
                 epoch,
-            };
-            let runtime = &self.runtime;
-            let answer = runtime.answer_materialized_holder_step(&commands, &subject, key, step);
+            }
+        }
+
+        /// Runs `request` while the holder takes the steps it sends over `pending`.
+        async fn serve<T>(
+            &mut self,
+            mut pending: mpsc::Receiver<RelayStateCommand>,
+            request: impl Future<Output = T>,
+        ) -> T {
             let serve = async {
                 while let Some(command) = pending.recv().await {
                     nervix_primitives::task::consume_budget().await;
                     let RelayStateCommand::PartitionKey(request) = command else {
                         panic!("the test request sends holder steps");
                     };
-                    self.moves.answer_holder(runtime, &mut self.state, request);
+                    self.moves
+                        .answer_holder(&self.runtime, &mut self.state, request)
+                        .await;
                 }
             };
             nervix_primitives::select! {
-                answer = answer => answer,
+                answer = request => answer,
                 () = serve => panic!("the holder's command channel stays open until its answer"),
+            }
+        }
+
+        /// Asks the holder to release `key`, in `epoch`.
+        async fn release(
+            &mut self,
+            epoch: PartitionEpochNumber,
+            key: &Option<BranchKey>,
+        ) -> Result<PartitionClaimOutcome, RemoteOperationFailure> {
+            let (commands, pending) = mpsc::channel(1);
+            let subject = self.subject(epoch);
+            let runtime = self.runtime.clone();
+            self.serve(
+                pending,
+                runtime.release_materialized_row(&commands, &subject, key),
+            )
+            .await
+        }
+
+        /// Asks the holder to forget `keys`, in `epoch`, and returns the wait it answers with.
+        async fn forget(
+            &mut self,
+            epoch: PartitionEpochNumber,
+            keys: &[&Option<BranchKey>],
+        ) -> Result<StoredRevision, RemoteOperationFailure> {
+            let (commands, pending) = mpsc::channel(1);
+            let subject = self.subject(epoch);
+            let mut named = Vec::new();
+            for key in keys {
+                let key = key.as_ref().assured("every key a test moves has fields");
+                named.push(PartitionCatalogKey::from(key));
+            }
+            self.serve(
+                pending,
+                ask_holder(&commands, &subject, |reply| {
+                    RelayStateCommand::PartitionKey(RowHolderRequest {
+                        epoch,
+                        step: RowHolderStep::Forget { keys: named, reply },
+                    })
+                }),
+            )
+            .await
+        }
+
+        /// Has a statement drop the record the unit keeps for `key`.
+        async fn drop_record(&mut self, key: &Option<BranchKey>) -> RecordEnd {
+            let selected = self
+                .state
+                .read()
+                .published_record(key)
+                .assured("the unit keeps a record for the key");
+            let ends = self
+                .runtime
+                .drop_materialized_records(&mut self.state, Some(&self.moves), &[selected])
+                .await
+                .assured("the test relay's assignment stays authoritative");
+            self.moves.retain_held(self.state.read());
+            let [end] = ends[..] else {
+                panic!("one record was selected: {ends:?}");
+            };
+            end
+        }
+
+        /// Where the record of `key` came from, as the unit tells a statement, while it has one
+        /// and nothing moves it.
+        fn origin_of(&mut self, key: &Option<BranchKey>) -> Option<StateOrigin> {
+            let records = UnitRecords {
+                runtime: &self.runtime,
+                unit: transition().unit,
+                state: &self.state,
+                moves: Some(&mut self.moves),
+            };
+            match records.hold(key) {
+                KeyHold::Held { origin, .. } => Some(origin),
+                KeyHold::Moving | KeyHold::GivenAway | KeyHold::NotHeld => None,
             }
         }
 
@@ -1248,9 +1565,9 @@ mod tests {
         async fn new() -> Self {
             let claimant = Unit::partition(5);
             let unit = UnitWithBeta::new(claimant, row("ready", 7)).await;
-            let persisted = unit.state.read().persisted_revisions();
+            let saves = unit.state.read().save_progress();
             let (commands, reports) = mpsc::channel(1);
-            let moves = unit.begin_moves(claimant, Some(persisted), commands);
+            let moves = unit.begin_moves(transition_of(claimant), Some(saves), commands);
             Self {
                 unit,
                 moves,
@@ -1282,47 +1599,63 @@ mod tests {
         }
 
         /// Tells the moves that beta's row is installed, as the state task does.
-        fn install(&mut self) {
+        async fn install(&mut self) {
             let state = self.unit.state.read();
             let key = string_branch_key("tenant", "beta").assured("beta is one tenant's key");
             let claimed = ClaimedRow {
                 key,
-                holder: transition().unit,
+                origin: ClaimOrigin {
+                    holder: transition().unit,
+                    start: holder_start(1),
+                },
                 row: row("ready", 7),
             };
             self.moves
-                .installed(&self.unit.runtime, state, claimed, state.current_lsm());
+                .installed(&self.unit.runtime, state, claimed, state.current_lsm())
+                .await;
         }
 
-        fn go_on(&mut self) {
-            self.moves.go_on(&self.unit.runtime, self.unit.state.read());
+        async fn go_on(&mut self) {
+            self.moves
+                .go_on(&self.unit.runtime, self.unit.state.read())
+                .await;
         }
 
         /// Whether unit 1 still has to forget beta's row.
         fn owes_a_forget(&self) -> bool {
-            !self.moves.unpersisted.is_empty()
+            !self.moves.unoffered.is_empty()
         }
     }
 
-    /// A node can store a claimed row while its unit is busy with something else, such as the
-    /// batches the claim released. The unit still learns of it when it waits again, and has the
-    /// row's holder forget the row.
+    /// A node can store a claimed row and tell the unit's replicas of it while the unit is busy
+    /// with something else, such as the batches the claim released. The unit still learns of it
+    /// when it waits again, and has the row's holder forget the row. A save that the replicas were
+    /// not told of leaves the row with its holder.
     #[nervix_primitives::test]
     async fn a_unit_goes_on_with_a_row_its_node_stored_while_the_unit_was_busy() {
         let mut claimant = Claimant::new().await;
-        claimant.install();
+        claimant.install().await;
         assert!(claimant.owes_a_forget(), "no store has saved the row yet");
         assert!(claimant.moves.can_go_on().now_or_never().is_none());
 
-        let stored = claimant.unit.state.read().current_revision();
-        claimant.unit.persistence.record_persisted(stored);
+        let state = claimant.unit.state.read();
+        claimant
+            .unit
+            .persistence
+            .record_persisted(state.current_revision(), state.rows_lineage());
+        claimant.go_on().await;
+        assert!(
+            claimant.owes_a_forget(),
+            "the unit's replicas have not heard of the row"
+        );
 
+        claimant.unit.persistence.record_offered();
         claimant
             .moves
             .can_go_on()
             .now_or_never()
-            .assured("the unit learns that the row is stored");
-        claimant.go_on();
+            .assured("the unit learns that its replicas were told of the row");
+        claimant.go_on().await;
         assert!(!claimant.owes_a_forget());
         claimant.end().await;
     }
@@ -1344,22 +1677,74 @@ mod tests {
         assert!(claimant.moves.can_go_on().now_or_never().is_none());
 
         claimant.install_status(DomainStatus::Running);
-        claimant.install();
+        claimant.install().await;
 
         claimant
             .moves
             .can_go_on()
             .now_or_never()
             .assured("the unit hears that the pause ended");
-        claimant.go_on();
+        claimant.go_on().await;
         assert_eq!(claimant.moves.claimant.claiming(), 1);
         claimant.end().await;
     }
 
-    /// The node stores the unit's rows revision by revision, at any moment while the unit installs
-    /// the claimed row at the last one and waits for it. Each store wakes the unit, so the next one
-    /// can fall between any two of its steps. In every order the unit goes on and has the row's
-    /// holder forget the row.
+    /// A copy of the node holds back what the unit asks of others, never what it owes them. A
+    /// forget that another unit asked it for is confirmed during the copy, as soon as the node has
+    /// stored that the row is gone. The unit has no row forgotten itself before the domain runs
+    /// again.
+    #[nervix_primitives::test]
+    async fn a_forget_is_confirmed_while_a_copy_of_the_node_holds_the_unit_back() {
+        let mut claimant = Claimant::new().await;
+        claimant.install().await;
+        claimant.install_status(DomainStatus::Paused);
+        claimant
+            .unit
+            .runtime
+            .hold_domain_for_capture(&payments())
+            .assured("this node has the domain");
+        claimant.unit.save();
+        claimant.go_on().await;
+        assert!(
+            claimant.owes_a_forget(),
+            "a claimed row stays with its holder during the copy"
+        );
+
+        claimant.unit.write(row("ready", 8)).await;
+        let forgotten = claimant
+            .moves
+            .stored
+            .wait_for(claimant.unit.state.read().current_lsm());
+        assert!(claimant.moves.can_go_on().now_or_never().is_none());
+        claimant.unit.save();
+        claimant
+            .moves
+            .can_go_on()
+            .now_or_never()
+            .assured("the unit hears of the save during the copy");
+        claimant.go_on().await;
+        assert_eq!(
+            forgotten.reached().now_or_never(),
+            Some(true),
+            "the forget waits for nothing more once the node stored that the row is gone"
+        );
+        assert!(claimant.owes_a_forget());
+
+        claimant.install_status(DomainStatus::Running);
+        claimant
+            .moves
+            .can_go_on()
+            .now_or_never()
+            .assured("the unit hears that the pause ended");
+        claimant.go_on().await;
+        assert!(!claimant.owes_a_forget());
+        claimant.end().await;
+    }
+
+    /// The node stores the unit's rows revision by revision and tells the replicas of each, at any
+    /// moment while the unit installs the claimed row at the last one and waits for it. Each step
+    /// wakes the unit, so the next one can fall between any two of its own. In every order the unit
+    /// goes on and has the row's holder forget the row.
     #[cfg(feature = "shuttle")]
     #[test]
     fn shuttle_a_claimed_row_is_forgotten_whenever_its_node_stores_it() {
@@ -1370,18 +1755,20 @@ mod tests {
                     claimant.unit.write(row("ready", watermark)).await;
                 }
                 let claimed = claimant.unit.state.read().current_revision();
+                let rows = claimant.unit.state.read().rows_lineage();
                 let persistence = claimant.unit.persistence.clone();
                 let storing = nervix_primitives::task::spawn(async move {
                     for lsm in 1..=claimed.lsm {
                         let stored = CheckpointRevision::new(claimed.lineage, lsm);
-                        persistence.record_persisted(stored);
+                        persistence.record_persisted(stored, rows);
+                        persistence.record_offered();
                     }
                 });
-                claimant.install();
+                claimant.install().await;
                 while claimant.owes_a_forget() {
                     nervix_primitives::task::consume_budget().await;
                     claimant.moves.can_go_on().await;
-                    claimant.go_on();
+                    claimant.go_on().await;
                 }
                 storing
                     .await
@@ -1404,19 +1791,36 @@ mod tests {
         );
         let epoch = transition().epoch;
         let released = holder
-            .step(epoch, beta.clone(), PartitionClaimStep::Release)
+            .release(epoch, &beta)
             .await
             .assured("the holder releases the row it holds");
-        let PartitionClaimOutcome::Released(ReleasedKey::Row(released)) = released else {
+        let PartitionClaimOutcome::Released {
+            key: ReleasedKey::Row(released),
+            start,
+        } = released
+        else {
             panic!("the holder released something other than the key's row");
         };
+        assert_eq!(
+            start,
+            holder.moves.start(),
+            "a release names the start of the holder's part that made it"
+        );
+        assert_eq!(
+            holder.state.record_move(&beta),
+            Some(RecordMove::Released),
+            "the holder knows that its copy is no longer the branch's record"
+        );
         let again = holder
-            .step(epoch, beta.clone(), PartitionClaimStep::Release)
+            .release(epoch, &beta)
             .await
             .assured("a release asked again is answered again");
         assert_eq!(
             again,
-            PartitionClaimOutcome::Released(ReleasedKey::Row(released.clone())),
+            PartitionClaimOutcome::Released {
+                key: ReleasedKey::Row(released.clone()),
+                start,
+            },
             "a release is idempotent until the claimant forgets the row"
         );
         assert_eq!(
@@ -1441,10 +1845,13 @@ mod tests {
         );
 
         let forgotten = holder
-            .step(epoch, beta.clone(), PartitionClaimStep::Forget)
+            .forget(epoch, &[&beta])
             .await
             .assured("the holder forgets the row its claimant installed");
-        assert_eq!(forgotten, PartitionClaimOutcome::Forgotten);
+        assert!(
+            forgotten.reached().await,
+            "no row outlives the process of a node without a state store, so nothing waits there"
+        );
         assert!(holder.state.read().record(&beta).is_none());
         assert!(!holder.state.read().holds_row(&beta));
         assert_eq!(
@@ -1453,7 +1860,7 @@ mod tests {
             "a forgotten key leaves the holder's holdings"
         );
         let after = holder
-            .step(epoch, beta, PartitionClaimStep::Release)
+            .release(epoch, &beta)
             .await
             .assured("a forgotten key is answered");
         assert_eq!(after, PartitionClaimOutcome::NotHeld);
@@ -1465,22 +1872,132 @@ mod tests {
         let beta = string_branch_key("tenant", "beta");
         let next = transition().epoch.next();
         assert!(
-            holder
-                .step(next, beta.clone(), PartitionClaimStep::Forget)
-                .await
-                .is_err(),
+            holder.forget(next, &[&beta]).await.is_err(),
             "a holder in another epoch is not ready for the step"
         );
         // Eight partitions place `gamma` in partition 1, this holder's own unit.
         let gamma = string_branch_key("tenant", "gamma");
         assert!(
-            holder
-                .step(transition().epoch, gamma, PartitionClaimStep::Forget)
-                .await
-                .is_err(),
+            holder.forget(transition().epoch, &[&gamma]).await.is_err(),
             "no claimant may forget a key of the holder's own unit"
         );
         assert!(holder.state.read().record(&beta).is_some());
+    }
+
+    /// Only a record tells a unit that a key which inherits its partition belongs there. A row the
+    /// unit brought along is one it may hold for another unit until then, and its own from then on,
+    /// whatever other units have for the key. Where the count places the keys, one unit at most
+    /// holds a row for another, so nothing tells the two apart.
+    #[nervix_primitives::test]
+    async fn a_row_is_the_units_own_once_a_record_of_its_inherited_key_arrived() {
+        let beta = string_branch_key("tenant", "beta");
+        let inherited = |count| {
+            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(count))
+        };
+        let inheriting = UnitPartitionTransition {
+            current: inherited(nonzero_ext::nonzero!(8u16)),
+            previous: inherited(nonzero_ext::nonzero!(4u16)),
+            ..transition()
+        };
+        for (transition, once_located) in [
+            (inheriting, StateOrigin::Own),
+            (transition(), StateOrigin::Unknown),
+        ] {
+            let mut unit = Holder::in_transition(transition).await;
+            assert_eq!(unit.origin_of(&beta), Some(StateOrigin::Unknown));
+
+            let located = RowClaimProgress::Located {
+                key: beta.clone().assured("the test key is one branch's"),
+                result: Ok(None),
+            };
+            unit.moves.progress(&unit.runtime, located);
+            assert_eq!(unit.origin_of(&beta), Some(once_located));
+        }
+    }
+
+    /// A statement drops the rows a unit still has. The one it gave away is the claimant's to
+    /// change from then on, and stays readable until the claimant stored its own.
+    #[nervix_primitives::test]
+    async fn a_row_is_dropped_where_it_is_held_and_left_alone_once_it_was_given_away() {
+        let beta = string_branch_key("tenant", "beta");
+        let epoch = transition().epoch;
+
+        let mut holder = Holder::new().await;
+        assert!(!holder.moves.gave_away(&holder.state, &beta));
+        assert_eq!(holder.drop_record(&beta).await, RecordEnd::Dropped);
+        let released = holder
+            .release(epoch, &beta)
+            .await
+            .assured("the holder answers for a row it lost");
+        assert_eq!(
+            released,
+            PartitionClaimOutcome::NotHeld,
+            "a dropped row does not reach the unit that claims the key"
+        );
+
+        let mut holder = Holder::new().await;
+        holder
+            .release(epoch, &beta)
+            .await
+            .assured("the holder releases the row it holds");
+        assert!(holder.moves.gave_away(&holder.state, &beta));
+        assert_eq!(holder.drop_record(&beta).await, RecordEnd::GivenAway);
+        assert!(holder.state.read().holds_row(&beta));
+        holder
+            .forget(epoch, &[&beta])
+            .await
+            .assured("the holder forgets the row its claimant installed");
+        assert!(!holder.moves.gave_away(&holder.state, &beta));
+    }
+
+    /// A branch can lose its row, or take in a newer one, after a statement judged the row. The
+    /// statement drops the page's rows all the same, tells which one was gone already, and leaves
+    /// the newer row where it is.
+    #[nervix_primitives::test]
+    async fn a_page_drops_exactly_the_rows_it_judged_and_tells_which_was_gone() {
+        async fn keep(holder: &mut Holder, key: &Option<BranchKey>, value: &str, at: i64) {
+            holder
+                .runtime
+                .apply_materialized_stream_records(&mut holder.state, key, [row(value, at)])
+                .await
+                .assured("the holder can update a row of its unit");
+        }
+
+        let mut holder = Holder::new().await;
+        let [gone, held, renewed] =
+            ["gamma", "beta", "eta"].map(|tenant| string_branch_key("tenant", tenant));
+        keep(&mut holder, &gone, "judged", 7).await;
+        keep(&mut holder, &renewed, "judged", 7).await;
+        let judged = [&gone, &held, &renewed].map(|key| {
+            holder
+                .state
+                .read()
+                .published_record(key)
+                .assured("the unit keeps a row for each of the page's keys")
+        });
+        holder
+            .state
+            .remove_key(&gone)
+            .assured("the test relay's assignment stays authoritative");
+        keep(&mut holder, &renewed, "newer", 8).await;
+
+        let ends = holder
+            .runtime
+            .drop_materialized_records(&mut holder.state, Some(&holder.moves), &judged)
+            .await
+            .assured("the test relay's assignment stays authoritative");
+
+        assert_eq!(
+            ends,
+            [RecordEnd::Absent, RecordEnd::Dropped, RecordEnd::Dropped]
+        );
+        let records = holder.state.read();
+        assert!(!records.holds_row(&gone));
+        assert!(!records.holds_row(&held));
+        let stays = records
+            .published_record(&renewed)
+            .assured("a row that arrived after the judged one stays");
+        assert!(!stays.same_record(&judged[2]));
     }
 
     #[nervix_primitives::test]

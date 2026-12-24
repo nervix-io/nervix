@@ -5,6 +5,8 @@
 //! row in sixteen holding a value that does not convert, so the cost of a failing row and of its
 //! reason is measured beside the common case.
 
+use nervix_models::{DecimalType, ParseAsType};
+
 use super::*;
 
 /// One row in this many holds a value that does not convert in a case with failing rows.
@@ -251,6 +253,57 @@ pub(super) fn conversion_benches(c: &mut Criterion) {
                                 runtime
                                     .execute(black_box(program), black_box(input))
                                     .assured("the validated benchmark fixture executes"),
+                            )
+                        });
+                    },
+                );
+            }
+        }
+    }
+    group.finish();
+    decimal_conversion_benches(c);
+}
+
+fn decimal_conversion_benches(c: &mut Criterion) {
+    let runtime = benchmark_runtime();
+    let schema = StdArc::new(Schema::new(vec![
+        Field::new("text", DataType::Utf8, false),
+        Field::new("real", DataType::Float64, false),
+    ]));
+    let mut group = c.benchmark_group("vm_decimal_conversions");
+    for (precision, name) in [(10, "128"), (40, "256")] {
+        let decimal = DecimalType::new(precision, 2).assured("the benchmark digits fit");
+        let data_type = ParseAsType::Decimal(decimal).arrow_data_type();
+        let cases = [
+            ("parse", "PARSE", "input.text"),
+            ("cast", "CAST", "input.real"),
+            ("constant", "PARSE", "'19.99'"),
+        ];
+        for (operation, function, operand) in cases {
+            let source = format!("SET out = {function}::<{decimal}>({operand})");
+            let program =
+                compile_numeric_program(&source, schema.clone(), &[("out", data_type.clone())]);
+            for rows in [64, 8_192] {
+                let texts = StringArray::from_iter_values((0..rows).map(|row| format!("{row}.25")));
+                let values = Float64Array::from_iter_values((0..rows).map(|row| {
+                    let whole: f64 = row.approx_into();
+                    whole + 0.125
+                }));
+                let batch = TypedBatch::try_new(schema.clone(), vec![texts.into(), values.into()])
+                    .assured("the decimal conversion inputs match the declared fields");
+                runtime
+                    .execute(&program, &batch)
+                    .assured("the decimal fixture executes");
+                group.throughput(Throughput::Elements(rows.arch_into()));
+                group.bench_with_input(
+                    BenchmarkId::new(format!("{operation}_{name}"), rows),
+                    &batch,
+                    |bencher, input| {
+                        bencher.iter(|| {
+                            black_box(
+                                runtime
+                                    .execute(black_box(&program), black_box(input))
+                                    .assured("the validated decimal fixture executes"),
                             )
                         });
                     },

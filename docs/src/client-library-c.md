@@ -86,8 +86,10 @@ C++ transfers the returned handle into its typed owner; the aliases are shown in
 
 Prepare a durable logical command once. If a wait ends as cancelled, expired or uncertain, retain
 that `nx_execution` and execute it again to learn the command's outcome (B-1). A new execution is a
-new logical command. Inspect `nx_outcome_disposition` as well as the call's error: a successful call
-can return a failed command with diagnostics. Execution references are borrowed UTF-8 bytes.
+new logical command. A `DELETE ... STATE` keeps no outcome, and executing it again deletes again:
+see [Read What A State Change Did](#read-what-a-state-change-did). Inspect `nx_outcome_disposition`
+as well as the call's error: a successful call can return a failed command with diagnostics.
+Execution references are borrowed UTF-8 bytes.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:execute}}
@@ -134,6 +136,19 @@ handle with a typed deleter.
 {{#include ../../tests/client_conformance/c/suite/contract.h:node_inspection}}
 ```
 
+### Read The Cluster Status
+
+`nx_outcome_cluster_status` retains an `nx_cluster_status` after `SHOW CLUSTER STATUS`; every other
+outcome fails with `NX_ERROR_INVALID_ARGUMENT`. It describes the node that answered.
+`nx_cluster_status_loaded_revision` returns false while that node has loaded no committed graph
+since it started and runs none. `nx_cluster_status_refused_graphs` returns true while a newer
+revision does not build on it, and gives that revision, the domain and the reason. Names and JSON
+borrow the status, which outlives the outcome and is released with `nx_cluster_status_free`.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:cluster_status}}
+```
+
 ### Read Drop And Stop Reports
 
 `nx_outcome_drop_report` retains an `nx_drop_report` after a `DROP`, or the `COMMIT` of a transaction,
@@ -159,6 +174,33 @@ C++ can own both handles with a typed deleter.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:stop_report}}
+```
+
+### Read What A State Change Did
+
+`nx_outcome_state_change` retains an `nx_state_change_report` after a `DELETE ... STATE <table>` that
+began, also when it was cancelled or failed on part of the table; every other outcome fails with
+`NX_ERROR_INVALID_ARGUMENT`. The disposition is `NX_DISPOSITION_COMPLETED` only when every partition
+was changed as asked; otherwise it is `NX_DISPOSITION_FAILED`, and what the report counts as changed
+stays changed. `nx_state_change_report_partition` reads one partition's number, which is absent for a
+graph node that runs as one unit, how many branches the statement examined and changed, how many rows
+it changed, and how many it left alone because a message that brought them is still in flight.
+`nx_state_change_report_partition_outcome` reads how that partition ended, with the
+`nx_state_change_cancellation` or the `nx_state_change_failure` behind it. The failed branch accessors
+name at most a hundred branches by fingerprint, each with its failure, and
+`nx_state_change_report_failed_branches_not_shown` counts the others ([Changing
+State](state-inspection.md#changing-state)). Every out-parameter of the indexed accessors may be null,
+and an index outside its list returns false. Texts and fingerprints borrow the report, which outlives
+the outcome and is released with `nx_state_change_report_free`. C++ can own it with a typed deleter.
+
+An `nx_cancel` ends only your wait. The statement goes on, and the session's next command waits
+behind it, until it is done, its `CANCEL AFTER` passes or the session is released. The cluster keeps
+no outcome of it: executing the same `nx_execution` again deletes the rows that match then, and a
+`SHOW` with the same condition lists what is left. A statement that meets a stopped domain or a
+partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where that must end.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:state_change}}
 ```
 
 ### Read Materialized State

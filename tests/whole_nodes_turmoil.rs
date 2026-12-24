@@ -13,12 +13,18 @@ mod hostname_handover;
 mod node_detection;
 #[path = "common/presented_certificate.rs"]
 mod presented_certificate;
+#[path = "whole_nodes_turmoil/replanned_commit.rs"]
+mod replanned_commit;
 #[path = "whole_nodes_turmoil/required_wait.rs"]
 mod required_wait;
+#[path = "whole_nodes_turmoil/returned_owner.rs"]
+mod returned_owner;
 #[path = "../crates/interconnect/tests/simulation/runner.rs"]
 mod runner;
 #[path = "../crates/interconnect/tests/simulation/scenario.rs"]
 mod scenario;
+#[path = "whole_nodes_turmoil/state_change.rs"]
+mod state_change;
 
 use std::{
     cell::Cell,
@@ -34,8 +40,8 @@ use arrow_array::{Int64Array, RecordBatch, StringArray};
 use hostname_handover::HandoverFault;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_client_core::{
-    Client, CommandOutcome, ConnectOptions, DomainClockEvent, EmitterConsumer, Producer,
-    ProducerOutcome, SubmissionId,
+    Client, ClientError, CommandDisposition, CommandOutcome, ConnectOptions, DomainClockEvent,
+    EmitterConsumer, Producer, ProducerOutcome, SubmissionId,
 };
 use nervix_client_wire::{
     CellView, Leadership, StateInspectionResult, StateTableColumnScope, StateTablePage,
@@ -44,8 +50,8 @@ use nervix_dns::{DnsResolver, DnsSettings};
 use nervix_interconnect::{TransportEntropy, domain_stop::StopDrainStep};
 use nervix_model_harness::turmoil;
 use nervix_models::{
-    AdmissionVerdict, ClientConsumerLimits, ClientProducerLimits, ClusterNodeName, DomainName,
-    NodeEndpoint, ParseAsType, SchemaField,
+    AdmissionVerdict, ClientConsumerLimits, ClientProducerLimits, ClientProducerRefusal,
+    ClusterNodeName, DomainName, NodeEndpoint, ParseAsType, SchemaField,
 };
 use nervix_primitives::{
     net::TcpStream,
@@ -70,6 +76,7 @@ use runner::{
 };
 use rustls::pki_types::PrivatePkcs8KeyDer;
 use scenario::{Scenario, ScenarioRun};
+use state_change::StateChangeFault;
 use ubyte::ByteUnit;
 
 const WORKSPACE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
@@ -484,6 +491,23 @@ fn whole_nodes_deliver_a_checkpoint_offer_across_a_broken_link() {
 }
 
 #[test]
+fn whole_nodes_confirm_a_copy_again_once_its_owner_is_back() {
+    Scenario {
+        name: "a replica acknowledges its copy again once the owner it lost is back",
+        fault_plan: "hold a replica's acknowledgement of a WASM branch's checkpoint, break its \
+                     link to the owner and block gossip about the owner until each drops the \
+                     other, let the acknowledgement end undelivered, then mend the link and \
+                     require the owner to count the copy without a newer checkpoint",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ReturnedOwner)
+    });
+}
+
+#[test]
 fn whole_nodes_keep_restarted_owner_checkpoints_across_a_partition_and_failover() {
     Scenario {
         name: "a replica follows the current history after its owner restarts behind a broken link",
@@ -591,6 +615,22 @@ fn whole_nodes_commit_statements_when_a_moved_emitter_cannot_answer_its_relay() 
         Fixture::new()
             .assured("the simulation provisions node directories and certificates")
             .run(run, Check::OneWayLoss(OneWayLossTarget::Emitter))
+    });
+}
+
+#[test]
+fn whole_nodes_commit_a_transaction_again_after_a_failover_changed_its_plan() {
+    Scenario {
+        name: "a client commits a transaction again after a failover changed its plan",
+        fault_plan: "cut the deduplicator's owner off, hold the leader's new schedule back until \
+                     a transaction's statement is accepted, then let the leader publish it before \
+                     the commit",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ReplannedCommit)
     });
 }
 
@@ -738,6 +778,54 @@ fn whole_nodes_read_filtered_state_table_from_remote_owner() {
     });
 }
 
+#[test]
+fn whole_nodes_delete_each_state_row_once_while_its_owner_is_cut_off_restarts_or_gives_it_away() {
+    for (fault, plan) in [
+        (
+            StateChangeFault::LostLink,
+            "break the link between the node a client asked and the units' owner while both units \
+             wait to be changed, let them be changed, and repair the link",
+        ),
+        (
+            StateChangeFault::OwnerRestart,
+            "crash the units' owner while both units wait to be changed, and start it again with \
+             its own files",
+        ),
+        (
+            StateChangeFault::Move,
+            "break the link between the node a client asked and the units' owner, change one \
+             unit, move both to the third node, and repair the link",
+        ),
+    ] {
+        Scenario {
+            name: plan,
+            fault_plan: plan,
+            seeds: &[41],
+        }
+        .check(configuration, |run| {
+            Fixture::new()
+                .assured("the simulation provisions node directories and certificates")
+                .run(run, Check::StateChange(fault))
+        });
+    }
+}
+
+#[test]
+fn whole_nodes_end_a_called_off_delete_while_the_rows_owner_cannot_be_reached() {
+    Scenario {
+        name: "a statement that is called off ends although the units' owner cannot answer",
+        fault_plan: "break the link between the node a client asked and the units' owner, change \
+                     one unit, call the statement off, repair the link once the statement ended, \
+                     and send the same statement again",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::CalledOffStateChange)
+    });
+}
+
 fn configuration(seed: u64) -> SimulationConfig {
     SimulationConfig {
         seed,
@@ -779,11 +867,14 @@ enum Check {
     BackupOwnerDeparture,
     Barrier(BarrierFault),
     ReplicaFreshness,
+    ReturnedOwner,
     RestartedOwnerHistory,
     FormerOwnerHistory,
     BranchFollowing,
     CredentialReload,
     FilteredStateTable,
+    StateChange(StateChangeFault),
+    CalledOffStateChange,
     Retirement(RetirementFault),
     UnreplicatedState,
     RemoteWait(RemoteWaitFault),
@@ -791,6 +882,7 @@ enum Check {
     ClockAttachment(AttachmentFault),
     Registry(RegistryFault),
     Handover(HandoverFault),
+    ReplannedCommit,
 }
 
 /// How a follower that crashed catches up again while a read through it waits.
@@ -1082,6 +1174,7 @@ impl Fixture {
             | Check::BackupOwnerDeparture
             | Check::Placement
             | Check::ReplicaFreshness
+            | Check::ReturnedOwner
             | Check::RestartedOwnerHistory
             | Check::FormerOwnerHistory
             | Check::OneWayLoss(_)
@@ -1089,13 +1182,16 @@ impl Fixture {
             | Check::BranchFollowing
             | Check::CredentialReload
             | Check::FilteredStateTable
+            | Check::StateChange(_)
+            | Check::CalledOffStateChange
             | Check::Retirement(_)
             | Check::UnreplicatedState
             | Check::RemoteWait(_)
             | Check::Listener(_)
             | Check::ClockAttachment(_)
             | Check::Registry(_)
-            | Check::Handover(_) => run.simulate_with_control(setup, move |simulation| {
+            | Check::Handover(_)
+            | Check::ReplannedCommit => run.simulate_with_control(setup, move |simulation| {
                 if let Ok(FaultRequest { fault, applied }) = requested.try_recv() {
                     fault.apply(simulation, &controls);
                     applied
@@ -1182,6 +1278,20 @@ impl Fixture {
             settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
                 Some(Duration::from_secs(1)),
                 None,
+            )
+            .map_err(|report| io::Error::other(report.into_error()))?;
+        }
+        if check == Check::ReturnedOwner {
+            // The owner waits for exactly one copy, the one whose acknowledgement the plan loses.
+            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            // The engine interrupts a guest's call after a stretch of real time. That never passes
+            // within the scenario, so a call yields at the same points in both runs of the seed.
+            settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
+                nervix_models::DataPlaneSettingOverrides {
+                    wasm_epoch_tick_interval: Some(Duration::from_secs(3600)),
+                    ..Default::default()
+                },
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
         }
@@ -1318,6 +1428,16 @@ async fn exercise(
         Check::ReplicaFreshness => {
             return replica_freshness_plan(trace, [&first, &second, &third], faults, leader).await;
         }
+        Check::ReturnedOwner => {
+            return returned_owner::returned_owner_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
+        }
         Check::RestartedOwnerHistory => {
             return restarted_owner_history_plan(
                 trace,
@@ -1357,6 +1477,27 @@ async fn exercise(
         Check::FilteredStateTable => {
             return filtered_state_table_plan(trace, [&first, &second, &third], &faults, &leader)
                 .await;
+        }
+        Check::StateChange(fault) => {
+            return state_change::state_change_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+                fault,
+            )
+            .await;
+        }
+        Check::CalledOffStateChange => {
+            return state_change::called_off_state_change_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
         }
         Check::Retirement(fault) => {
             return retirement_fault_plan(trace, faults, pauses, leader, fault).await;
@@ -1404,6 +1545,16 @@ async fn exercise(
         Check::Handover(fault) => {
             return hostname_handover::hostname_handover_plan(trace, faults, pauses, leader, fault)
                 .await;
+        }
+        Check::ReplannedCommit => {
+            return replanned_commit::replanned_commit_plan(
+                trace,
+                [&first, &second, &third],
+                faults,
+                pauses,
+                leader,
+            )
+            .await;
         }
         Check::ClockAttachment(fault) => {
             return clock_attachment_plan(
@@ -4318,7 +4469,7 @@ async fn restarted_owner_history_plan(
         ),
     );
 
-    publish(&observer, EVENT_KEY + 3).await?;
+    publish_after_repair(&observer, EVENT_KEY + 3).await?;
     wait_for_checkpoint_keys_containing(&observer, &[EVENT_KEY, EVENT_KEY + 3]).await?;
     sleep(Duration::from_secs(15)).await;
     let (published_owner, published_keys) =
@@ -5562,7 +5713,44 @@ fn host_name(node: &ClusterNodeName) -> io::Result<&'static str> {
 
 async fn publish(client: &Client, key: i64) -> io::Result<()> {
     let producer = open_event_producer(client).await?;
-    let outcome = send_event(&producer, key).await?;
+    publish_through(&producer, key).await
+}
+
+/// Publishes `key` soon after the repair of a partition, through a node that may still hold a
+/// producer link the partition broke.
+///
+/// The simulated network does not repeat a lost segment, so a link that lost one stays silent. The
+/// node ends that link at its silence limit, refuses an open that waited on it, attaches nothing,
+/// and says that opening again may succeed. This client opens again, as the contract allows. Any
+/// other refusal fails the run.
+async fn publish_after_repair(client: &Client, key: i64) -> io::Result<()> {
+    let producer = timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let report = match try_open_event_producer(client).await {
+                Ok(producer) => return Ok(producer),
+                Err(report) => report,
+            };
+            let ClientError::ProducerRefused {
+                refusal: ClientProducerRefusal::EndpointUnavailable,
+                ..
+            } = report.current_context()
+            else {
+                return Err(io::Error::other(report.into_error()));
+            };
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("the ingestor's node never answered an open after the repair")
+    })??;
+    publish_through(&producer, key).await
+}
+
+/// Sends one event with `key` through `producer` and requires that it completes.
+async fn publish_through(producer: &Producer, key: i64) -> io::Result<()> {
+    let outcome = send_event(producer, key).await?;
     if outcome != ProducerOutcome::Completed {
         return Err(io::Error::other(format!(
             "the producer did not confirm the batch: {outcome:?}"
@@ -5573,6 +5761,13 @@ async fn publish(client: &Client, key: i64) -> io::Result<()> {
 
 /// A producer of the graph's `ingest` ingestor through `client`'s session.
 async fn open_event_producer(client: &Client) -> io::Result<Producer> {
+    try_open_event_producer(client)
+        .await
+        .map_err(|report| io::Error::other(report.into_error()))
+}
+
+/// One open of a producer of the graph's `ingest` ingestor through `client`'s session.
+async fn try_open_event_producer(client: &Client) -> error_stack::Result<Producer, ClientError> {
     let limits = ClientProducerLimits {
         batches: NonZeroU32::MIN,
         bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),
@@ -5588,10 +5783,7 @@ async fn open_event_producer(client: &Client) -> io::Result<Producer> {
     let name = "ingest"
         .parse()
         .assured("the fixture ingestor name is valid");
-    client
-        .open_ingestor(domain(), name, fields, limits)
-        .await
-        .map_err(|report| io::Error::other(report.into_error()))
+    client.open_ingestor(domain(), name, fields, limits).await
 }
 
 /// Sends one event with `key` through `producer` and returns what became of it.
@@ -5845,4 +6037,34 @@ async fn command(client: &Client, query: &str) -> io::Result<CommandOutcome> {
         )));
     }
     Ok(outcome)
+}
+
+/// Commits the transaction that is open on `client`, for a plan that commits after a loss, a
+/// restart or a change of leader.
+///
+/// The leader reacts to these in its own time, so it can publish another schedule of the domain
+/// between the last statement and the commit. The server then refuses the commit, applies nothing
+/// and keeps the transaction open. The client inspects the plan that stands now and commits again,
+/// as the contract asks of every client. Every other refusal fails the run.
+async fn commit(client: &Client) -> io::Result<()> {
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let outcome = client
+                .execute("COMMIT;")
+                .await
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            if outcome.succeeded() {
+                return Ok(());
+            }
+            let CommandDisposition::PreviewStale { .. } = outcome.disposition else {
+                return Err(io::Error::other(format!("'COMMIT;': {}", outcome.message)));
+            };
+            command(client, "DESCRIBE TRANSACTION;").await?;
+        }
+    })
+    .await
+    .map_err(|_| {
+        io::Error::other("every preview of the transaction went stale before its commit")
+    })?
 }

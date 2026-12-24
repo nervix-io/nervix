@@ -275,6 +275,7 @@ mod kafka_metadata;
 mod kafka_producers;
 mod licensing;
 mod listener_bounds;
+mod loaded_graphs;
 mod lost_in_flight;
 mod materialized_row_boundaries;
 mod materialized_state_inspection;
@@ -335,9 +336,11 @@ mod session_settings;
 mod session_tls;
 mod standalone_transaction;
 mod start_placement;
+mod state_changes;
 mod storage_keys;
 mod storage_keys_metadata;
 mod store_encodings;
+mod stored_models;
 mod subscription_restoration;
 mod unit_stops;
 mod waiting_operations;
@@ -878,6 +881,10 @@ struct ScenarioWorld {
     background_plexus: Option<AbortOnDropHandle<Result<String, String>>>,
     /// A DESCRIBE a client runs in the background, with the parts it streamed so far.
     background_describe: Option<describe_summary::BackgroundDescribe>,
+    /// A change of state rows a client runs in the background, which a step can interrupt.
+    background_state_change: Option<state_changes::BackgroundStateChange>,
+    /// Events tenants post beside the statements of the scenario, and then what arrived of them.
+    posted_events: Option<state_changes::PostedEvents>,
     /// Background Plexus executions a scenario names, so that several statements can wait at
     /// once, such as a STOP and a change that both wait for one node.
     named_background_plexus: BTreeMap<String, AbortOnDropHandle<Result<String, String>>>,
@@ -19408,6 +19415,106 @@ async fn when_remote_acknowledgements_are_released(
         &hop.registrar,
         hop.before,
     );
+}
+
+/// The way back from a replica to the owner of the state it copied, as a step's text names the two
+/// nodes. Over it the replica acknowledges the copies it holds.
+struct ReplicaAcknowledgementLink {
+    replica: nervix_models::ClusterNodeName,
+    owner: nervix_models::ClusterNodeName,
+}
+
+impl ReplicaAcknowledgementLink {
+    fn named(world: &ScenarioWorld, replica: &str, owner: &str) -> Self {
+        Self {
+            replica: crate::common::cluster::node_name(&expand_placeholders(world, replica)),
+            owner: crate::common::cluster::node_name(&expand_placeholders(world, owner)),
+        }
+    }
+}
+
+/// From now on, `replica` holds back every acknowledgement that tells `owner` which copy of its
+/// state it holds, until a later step releases them.
+#[when(
+    expr = "every replica acknowledgement node {string} returns to node {string} is held before \
+            it is sent"
+)]
+async fn when_replica_acknowledgements_are_held(
+    world: &mut ScenarioWorld,
+    replica: String,
+    owner: String,
+) {
+    let link = ReplicaAcknowledgementLink::named(world, &replica, &owner);
+    world
+        .fault_injection
+        .hold_replica_acknowledgements(link.replica, link.owner);
+}
+
+#[then(
+    expr = "a replica acknowledgement node {string} returns to node {string} waits before it is \
+            sent"
+)]
+async fn then_replica_acknowledgement_is_held(
+    world: &mut ScenarioWorld,
+    replica: String,
+    owner: String,
+) {
+    let link = ReplicaAcknowledgementLink::named(world, &replica, &owner);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_held_replica_acknowledgement(&link.replica, &link.owner),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "no replica acknowledgement from node '{}' to node '{}' waited before it was sent: \
+             {error}",
+            link.replica.as_str(),
+            link.owner.as_str()
+        )
+    });
+}
+
+#[when(
+    expr = "every replica acknowledgement node {string} returns to node {string} is released to \
+            be sent"
+)]
+async fn when_replica_acknowledgements_are_released(
+    world: &mut ScenarioWorld,
+    replica: String,
+    owner: String,
+) {
+    let link = ReplicaAcknowledgementLink::named(world, &replica, &owner);
+    world
+        .fault_injection
+        .release_replica_acknowledgements(&link.replica, &link.owner);
+}
+
+#[then(
+    expr = "a replica acknowledgement node {string} returned to node {string} ended undelivered"
+)]
+async fn then_replica_acknowledgement_ended_undelivered(
+    world: &mut ScenarioWorld,
+    replica: String,
+    owner: String,
+) {
+    let link = ReplicaAcknowledgementLink::named(world, &replica, &owner);
+    nervix_primitives::time::timeout(
+        Duration::from_secs(60),
+        world
+            .fault_injection
+            .wait_for_undelivered_replica_acknowledgement(&link.replica, &link.owner),
+    )
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "no replica acknowledgement from node '{}' to node '{}' ended undelivered: {error}",
+            link.replica.as_str(),
+            link.owner.as_str()
+        )
+    });
 }
 
 /// Opens a gap for `missing` in the live view `observer`'s acknowledgement watchers read, holds it
@@ -38877,6 +38984,35 @@ async fn when_http_payload_is_posted_to_node(
         .expect("failed to post http payload");
 }
 
+/// Posts each line of the step's text as one payload to `node_id`, the next one once the endpoint has
+/// answered the last.
+#[when(
+    expr = "http payloads are posted in order to node {string} with host {string} path {string}"
+)]
+async fn when_http_payloads_are_posted_in_order_to_node(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    host: String,
+    path: String,
+    #[step] step: &Step,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    let host = expand_placeholders(world, &host);
+    let path = expand_placeholders(world, &path);
+    let payloads = expand_placeholders(world, docstring(step));
+    append_cucumber_log_line(&format!(
+        "http publish in order: node={node_id} host={host} path={path} payloads={payloads:?}"
+    ));
+    for payload in payloads.lines().map(str::trim) {
+        nervix_primitives::task::consume_budget().await;
+        world
+            .cluster()
+            .publish_http(&node_id, &host, &path, payload)
+            .await
+            .expect("failed to post http payload");
+    }
+}
+
 /// How long a post the endpoint answered as temporarily unavailable waits before it asks again.
 const UNAVAILABLE_HTTP_RETRY_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -43973,6 +44109,13 @@ impl IcebergTableFixture {
                 false,
             )));
         }
+        if column_type.starts_with("DECIMAL<") {
+            let fields = client_producers::expected_fields(&format!("value {column_type}"));
+            return nervix_models::SchemaField::arrow_schema(&fields)
+                .field(0)
+                .data_type()
+                .clone();
+        }
         match column_type {
             "STRING" => ArrowDataType::Utf8,
             "I32" => ArrowDataType::Int32,
@@ -44101,6 +44244,10 @@ fn iceberg_array_value(
         )),
         ArrowDataType::Timestamp(ArrowTimeUnit::Microsecond, _) => Ok(serde_json::Value::from(
             iceberg_array::<TimestampMicrosecondArray>(array, field_name)?.value(row_index),
+        )),
+        ArrowDataType::Decimal128(_, _) => Ok(serde_json::Value::from(
+            iceberg_array::<arrow_array::Decimal128Array>(array, field_name)?
+                .value_as_string(row_index),
         )),
         ArrowDataType::List(_) => iceberg_list_values(
             iceberg_array::<ListArray>(array, field_name)?.value(row_index),
@@ -45958,6 +46105,7 @@ async fn run_scenarios(run: ScenarioRun) -> SuiteOutcome {
                 world.fault_injection.release_all_wasm_checkpoint_pauses();
                 world.fault_injection.release_all_ingestor_intake_pauses();
                 world.fault_injection.release_all_iceberg_staging_removals();
+                world.fault_injection.release_all_replica_acknowledgements();
                 // A step that failed while any semaphore was held full leaves no node's work parked
                 // behind its shutdown.
                 world.fault_injection.release_all_execution();

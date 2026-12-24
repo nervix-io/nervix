@@ -4,11 +4,11 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The subject of a claim between two units of one entity, the claim exchange (a
-//!   release followed by a forget) with its typed outcomes, the catalog shard a claimant reads from
-//!   each unit of its entity, the two requests that carry a claim on streams of its own, the
-//!   holdings a node reports for a parametrizer's transition, and the drain question through which
-//!   the leader waits for a node's units to settle.
+//! - **Owns.** The subject of a claim between two units of one entity, the claim exchange (the
+//!   release of one key, followed by a forget that can name several) with its typed outcomes, the
+//!   catalog shard a claimant reads from each unit of its entity, the two requests that carry a
+//!   claim on streams of its own, the holdings a node reports for a parametrizer's transition, and
+//!   the drain question through which the leader waits for a node's units to settle.
 //! - **Depends on.** The vocabulary a unit, a key and an epoch name, the runtime state envelopes,
 //!   the coordination identity a drain question carries, and the typed request contract.
 //! - **Must not know.** How a runtime parks input, stops a branch, stores the state it moves or
@@ -26,13 +26,15 @@ use std::collections::BTreeSet;
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    BranchKeyFingerprint, CoordinationIdentity, DomainName, NodeRef, NodeUnitRef, ParametrizerName,
-    PartitionEpochNumber, RemoteRuntimeRecordMetadata, Timestamp, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, CoordinationIdentity, DomainName, HolderStart, NodeRef, NodeUnitRef,
+    ParametrizerName, PartitionEpochNumber, RemoteRuntimeRecordMetadata, Timestamp, Unit,
+    UnitPartitionCounts,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{
-    InterconnectRequest, PoolClass, RemoteOperationFailure, RequestAnswer, RequestSubquota,
+    InterconnectRequest, PoolClass, RemoteOperationFailure, RemoteOperationSubject, RequestAnswer,
+    RequestSubquota,
     runtime_state::{StatePlacementEnvelope, StateSnapshotEnvelope},
 };
 
@@ -50,12 +52,14 @@ pub struct PartitionClaimSubject {
     pub claimant: Unit,
 }
 
-/// One step of a claim. A holder keeps the key's state after releasing it, until the claimant
-/// installed it and asks the holder to forget it, so neither side's failure loses the state.
-#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub enum PartitionClaimStep {
-    Release,
-    Forget,
+impl PartitionClaimSubject {
+    /// The entity the key moves within, as a refusal of the claim names it.
+    pub fn operation(&self) -> RemoteOperationSubject {
+        RemoteOperationSubject::Entity {
+            domain: self.domain.clone(),
+            entity: self.entity.clone(),
+        }
+    }
 }
 
 /// One checkpoint of a released key's state, as its holder persisted it. Its bytes travel through
@@ -92,16 +96,21 @@ pub enum ReleasedKey {
     Row(ReleasedRow),
 }
 
+/// What a holding unit answers a release with.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum PartitionClaimOutcome {
     /// The holding unit holds no state for the key: it expired there or never reached it.
     NotHeld,
-    Released(ReleasedKey),
-    Forgotten,
+    Released {
+        key: ReleasedKey,
+        /// The start under which the holding unit released the key. A unit that starts anew before
+        /// it was asked to forget the key holds it unreleased again.
+        start: HolderStart,
+    },
 }
 
-/// One key of a catalog page: its fingerprint, which orders the shard, and its fields, which name
-/// the key in a claim.
+/// One key of a catalog page or of a forget: its fingerprint, which orders a catalog shard, and its
+/// fields, which name the key in a claim.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct PartitionCatalogKey {
     pub fingerprint: BranchKeyFingerprint,
@@ -136,11 +145,19 @@ pub enum PartitionTransitionRequest {
         subject: PartitionClaimSubject,
         fingerprint: BranchKeyFingerprint,
     },
-    /// Release or forget one key at its holding unit.
-    Claim {
+    /// Release one key at its holding unit. The holder keeps the key's state until it is asked to
+    /// forget it, so neither side's failure loses the state.
+    Release {
         subject: PartitionClaimSubject,
         key: nervix_models::RemoteBranchKey,
-        step: PartitionClaimStep,
+    },
+    /// Forget keys at their holding unit, once the claimant has stored what it installed of each.
+    /// The holder confirms all of them at once, and only when its own node has stored that it
+    /// gave them away, so no restart of it brings back a key whose forget it confirmed. One save
+    /// there can serve every key of a request, which is why a request can name several.
+    Forget {
+        subject: PartitionClaimSubject,
+        keys: Vec<PartitionCatalogKey>,
     },
     /// The keys one holding unit holds that land in the claimant's unit, after the cursor a
     /// previous page returned.
@@ -163,8 +180,8 @@ pub struct BranchClaimRequest(pub PartitionTransitionRequest);
 
 /// Asks one unit of a processor or a materialized relay for another. A processor answers once the
 /// key's branch has finished the work it holds, which may be reporting its activity to a
-/// partition's owner. So these claims have Commands streams of their own, and leave the reports
-/// and whatever those wait for theirs.
+/// partition's owner, and both kinds of unit confirm a forget only after a save. So these claims
+/// have Commands streams of their own, and leave the reports and whatever those wait for theirs.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct StateClaimRequest(pub PartitionTransitionRequest);
 
@@ -172,6 +189,8 @@ pub struct StateClaimRequest(pub PartitionTransitionRequest);
 pub enum PartitionTransitionAnswer {
     Located(Option<PartitionKeyLocation>),
     Claim(PartitionClaimOutcome),
+    /// The holding unit gave up every key the forget named, and its node has stored that.
+    Forgotten,
     CatalogShard(PartitionCatalogShard),
 }
 
@@ -340,12 +359,13 @@ mod properties {
     use meticulous::ResultExt as _;
     use nervix_execution::Executor;
     use nervix_models::{
-        ModelKind, ModelName, RemoteRuntimeField, RemoteRuntimeValue, SchemaFingerprint,
+        CheckpointLineage, ModelKind, ModelName, RemoteRuntimeField, RemoteRuntimeValue,
+        SchemaFingerprint,
     };
 
     use super::*;
     use crate::{
-        RemoteOperationSubject, RkyvMessage, RuntimeState,
+        RkyvMessage, RuntimeState,
         runtime_state::{StatePlacementEnvelope, StateSnapshotEnvelope},
     };
 
@@ -368,6 +388,8 @@ mod properties {
         keys: u8,
         row: Vec<u8>,
         last_page: bool,
+        lineage: u64,
+        sequence: u64,
     }
 
     impl ClaimWireCase {
@@ -410,15 +432,13 @@ mod properties {
                     subject: self.subject(),
                     fingerprint,
                 },
-                PartitionTransitionRequest::Claim {
+                PartitionTransitionRequest::Release {
                     subject: self.subject(),
                     key: self.key(),
-                    step: PartitionClaimStep::Release,
                 },
-                PartitionTransitionRequest::Claim {
+                PartitionTransitionRequest::Forget {
                     subject: self.subject(),
-                    key: self.key(),
-                    step: PartitionClaimStep::Forget,
+                    keys: self.named_keys(),
                 },
                 PartitionTransitionRequest::CatalogShard {
                     subject: self.subject(),
@@ -429,6 +449,20 @@ mod properties {
                     after: Some(fingerprint),
                 },
             ]
+        }
+
+        /// Up to three named keys, as a catalog page and a forget carry them.
+        fn named_keys(&self) -> Vec<PartitionCatalogKey> {
+            let mut keys = Vec::new();
+            for index in 0..self.keys % 4 {
+                let mut fingerprint = self.fingerprint;
+                fingerprint[0] = index;
+                keys.push(PartitionCatalogKey {
+                    fingerprint: BranchKeyFingerprint::new(fingerprint),
+                    key: self.key(),
+                });
+            }
+            keys
         }
 
         fn holdings_request(&self) -> PartitionHoldingsRequest {
@@ -472,25 +506,20 @@ mod properties {
                     branch_key: self.key(),
                 },
                 snapshot: StateSnapshotEnvelope {
-                    lineage: nervix_models::CheckpointLineage::new(0),
+                    lineage: CheckpointLineage::new(0),
                     lsm: self.lsm,
                     length: self.length,
                     digest: self.fingerprint,
                 },
             };
-            let mut keys = Vec::new();
-            for index in 0..self.keys % 4 {
-                let mut fingerprint = self.fingerprint;
-                fingerprint[0] = index;
-                keys.push(PartitionCatalogKey {
-                    fingerprint: BranchKeyFingerprint::new(fingerprint),
-                    key: self.key(),
-                });
-            }
             let next = if self.last_page {
                 None
             } else {
                 Some(BranchKeyFingerprint::new(self.fingerprint))
+            };
+            let start = HolderStart {
+                lineage: CheckpointLineage::new(self.lineage),
+                sequence: self.sequence,
             };
             vec![
                 Ok(PartitionTransitionAnswer::Located(None)),
@@ -502,24 +531,31 @@ mod properties {
                 Ok(PartitionTransitionAnswer::Claim(
                     PartitionClaimOutcome::NotHeld,
                 )),
+                Ok(PartitionTransitionAnswer::Forgotten),
                 Ok(PartitionTransitionAnswer::Claim(
-                    PartitionClaimOutcome::Forgotten,
+                    PartitionClaimOutcome::Released {
+                        key: ReleasedKey::Row(ReleasedRow {
+                            batch: self.row.clone(),
+                            metadata,
+                        }),
+                        start,
+                    },
                 )),
                 Ok(PartitionTransitionAnswer::Claim(
-                    PartitionClaimOutcome::Released(ReleasedKey::Row(ReleasedRow {
-                        batch: self.row.clone(),
-                        metadata,
-                    })),
-                )),
-                Ok(PartitionTransitionAnswer::Claim(
-                    PartitionClaimOutcome::Released(ReleasedKey::Branch(ReleasedBranch {
-                        incarnation: self.incarnation,
-                        last_activity: Timestamp::from_unix_nanos(self.watermark),
-                        checkpoints: vec![checkpoint],
-                    })),
+                    PartitionClaimOutcome::Released {
+                        key: ReleasedKey::Branch(ReleasedBranch {
+                            incarnation: self.incarnation,
+                            last_activity: Timestamp::from_unix_nanos(self.watermark),
+                            checkpoints: vec![checkpoint],
+                        }),
+                        start,
+                    },
                 )),
                 Ok(PartitionTransitionAnswer::CatalogShard(
-                    PartitionCatalogShard { keys, next },
+                    PartitionCatalogShard {
+                        keys: self.named_keys(),
+                        next,
+                    },
                 )),
                 Err(RemoteOperationFailure::not_ready(
                     RemoteOperationSubject::Entity {
@@ -589,10 +625,10 @@ mod properties {
     }
 
     /// Every request and answer of the claim exchange keeps its complete value through the
-    /// production wire codec of its class: every lookup, claim step and catalog cursor under
-    /// either kind of claim, every location, claim outcome and catalog page, including a refusal,
-    /// the holdings question with its answer, and the held question about holding units' holdings
-    /// with its answer.
+    /// production wire codec of its class: every lookup, release, forget and catalog cursor under
+    /// either kind of claim, every location, claim outcome with the start that released a key,
+    /// confirmed forget and catalog page, including a refusal, the holdings question with its
+    /// answer, and the held question about holding units' holdings with its answer.
     #[test]
     fn bolero_partition_transition_messages_round_trip() {
         let runtime = nervix_primitives::runtime::Builder::new_current_thread()

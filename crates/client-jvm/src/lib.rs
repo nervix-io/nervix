@@ -75,6 +75,7 @@ macro_rules! cancel {
 
 mod batches;
 mod clocks;
+mod cluster_status;
 mod command_reports;
 mod completion;
 mod endpoints;
@@ -84,6 +85,7 @@ mod inspection;
 mod node_inspection;
 mod notices;
 mod sessions;
+mod state_change;
 
 use jni::sys::jlong;
 

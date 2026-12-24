@@ -30,8 +30,8 @@ use nervix_primitives::{
 
 use super::{
     Client, ClusterNodeName, ConfiguredFaultInjection, DnsResolver, DnsSettings, DomainName, Fault,
-    FaultRequest, NODES, POLL, READY, SemanticTrace, command, host_name, mpsc, ready, request,
-    wait_for_node_recorded_lost,
+    FaultRequest, NODES, POLL, READY, SemanticTrace, command, commit, host_name, mpsc, ready,
+    request, wait_for_node_recorded_lost,
 };
 
 /// The port on which every simulated node takes endpoint requests.
@@ -150,8 +150,9 @@ async fn change(session: &Client, domain: &str, statements: &str) -> io::Result<
         .await;
     command(session, "BEGIN;").await?;
     command(session, statements).await?;
-    command(session, "COMMIT;").await?;
-    Ok(())
+    commit(session)
+        .await
+        .map_err(|error| io::Error::other(format!("the change of '{domain}': {error}")))
 }
 
 /// Which owner's answers the client found so far.

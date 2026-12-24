@@ -70,7 +70,7 @@ pub(crate) use scheduler::uniform_records;
 mod unit_placement;
 pub(crate) use scheduler::{DomainSchedulingInputs, assign_server_listener_nodes};
 #[cfg(test)]
-mod test_fixtures;
+pub(crate) mod test_fixtures;
 mod transaction;
 mod validation;
 mod view;
@@ -99,12 +99,10 @@ pub(crate) use entrypoint_plan::{
 /// `pub(in crate::registry)` or narrower, so the control plane reaches the registry only through
 /// the names below.
 pub(crate) use error::RegistryError;
-#[cfg(test)]
-pub(crate) use execution_revision::ExecutionRevisionError;
 pub(crate) use execution_revision::{
     CommittedRevision, DynamicExecutionUpdate, EntitySwapExecution, ExecutionDelta, ExecutionNode,
-    ExecutionRevision, ExecutionUnit, InstalledSchedule, PlannedClusterRevision,
-    PlannedDomainChange, inferencer_model_fingerprint,
+    ExecutionRevision, ExecutionRevisionError, ExecutionUnit, InstalledSchedule,
+    PlannedClusterRevision, PlannedDomainChange, inferencer_model_fingerprint,
 };
 pub(crate) use graph::{ActiveGraph, EdgeKind};
 pub(crate) use hostname_transfer::{
@@ -133,8 +131,7 @@ pub(crate) use node_rules::{
     NodeRuleJudgement, NodeRuleMemberPlan, NodeRulePlan, NodeRuleUnitCounts, ScheduleActivity,
     StandingNodeRules, UnitRuleState,
 };
-pub(in crate::registry) use ownership_fingerprint::OwnedModels;
-pub(crate) use ownership_fingerprint::OwnershipFingerprints;
+pub(crate) use ownership_fingerprint::{OwnedModels, OwnershipFingerprints};
 pub(crate) use partition_topology::{
     KafkaPartitionSourcePlan, PartitionSourcePlan, PartitionSourceSpec, PulsarPartitionSourcePlan,
     decide as decide_partition_topology, source_specs as partition_source_specs,
@@ -176,5 +173,5 @@ pub(crate) use transaction::{
     TransactionPlanningError, TransactionPlanningSnapshot, TransactionScheduleDecision,
 };
 pub(crate) use view::{
-    Registry, RegistryRevision, RegistryView, ViewPublication, WindowConfiguration,
+    RefusedDomain, Registry, RegistryRevision, RegistryView, ViewPublication, WindowConfiguration,
 };

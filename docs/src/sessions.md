@@ -142,9 +142,10 @@ written as in an expression, `WHERE (window = 5m)`; a quoted string or a number 
 
 A `DECIMAL` field travels in a `DecimalCell` as its unscaled integer, 16 bytes up to 38 digits and 32
 above, and its field's type names the precision and scale it is read under. Text views, the CLI and
-the web console write it in its canonical form, every digit of its scale, such as `"19.90"`. No
-literal writes a decimal, so a subscription's `WHERE` compares a decimal field only with another
-decimal; `DESCRIBE RELAY … WHERE (price = '19.9')` names one branch of a decimal key from its text.
+the web console write it in its canonical form, every digit of its scale, such as `"19.90"`. In a
+subscription predicate, `price = PARSE::<DECIMAL<10, 2>>('19.9')` compares the field with the exact
+decimal 19.90. To name one branch of a decimal key, use the key's text in
+`DESCRIBE RELAY … WHERE (price = '19.9')`.
 
 Persistent administrative commands carry a stable execution reference. The cluster binds that
 reference to the authenticated owner, selected domain, and semantic command, continues admitted
@@ -572,6 +573,12 @@ source lifetime, committed control revision or captured row set refuses a resume
 [the protocol](./client-session-protocol.md#state-inspection-envelope) for wire ownership and reply
 bounds. A WASM processor state read returns the same envelope with typed guest-state facts per
 unit; see [WASM State And Recovery](./wasm-state.md#observability).
+
+`DELETE ... STATE` returns the typed `CommandOutcome.state_change` report: what the statement changed
+in each partition and the branches it could not change. A session that ends while the statement runs
+cancels it, as `CANCEL AFTER` and Ctrl-C do, and what it changed by then stays changed. See
+[Changing State](./state-inspection.md#changing-state) and [State Change
+Report](./client-session-protocol.md#state-change-report).
 
 ## Listener Lifetimes
 

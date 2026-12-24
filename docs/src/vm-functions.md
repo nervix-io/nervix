@@ -1079,9 +1079,10 @@ type reads and writes, the range each type holds, and the reason a value does no
 column, a list element, a constant element of an `IN` set, and a float literal that takes `F32`
 from its place all follow it, so one value gets one answer anywhere in an expression.
 
-A value converts only when nothing is lost. Only a conversion into a float accepts a close value.
-It gives the closest value the type holds, and fails for a finite number too large for the type
-and for a nonzero number that would become zero.
+Conversions preserve values exactly except for conversions into floats and casts from floats to
+decimals. A conversion into a float gives the closest value the type holds. It fails for a finite
+number too large for that type or a nonzero number that would become zero. A cast from a float to
+a decimal rounds the float's shortest round-tripping text, with halves away from zero.
 
 - **Which types convert.** `CastTarget::between` in `cast.rs` answers it for one pair of types and
   one operation. Validation, compilation and constant set elements all ask it, so a pair that
@@ -1735,12 +1736,12 @@ UDFs did for `DURATION` and do for `DECIMAL`.
    every rule that asks `DataType::is_numeric` decides decimals explicitly before it.
 
    Decide `CAST` and `PARSE` for the type in the same change, by the [rules every conversion
-   follows](#conversions-and-result-types). Converting to nothing but itself is an answer, as it is
-   for `BYTES`, `DURATION` and `DECIMAL`. Leaving the question open is not.
+   follows](#conversions-and-result-types). An identity cast alone is an answer, as it is for
+   `BYTES` and `DURATION`.
    - Which types it converts to and from, and what each refused pair says. `CastTarget::between`
      answers for scalars and list elements alike, and the `CastRefusal` names what to write instead.
-   - Which values convert exactly, and what fails. Only a conversion into a float may give a close
-     value.
+   - Which values convert exactly, and what fails. Conversions into floats and casts from floats
+     to decimals use the rounding rules in the conversion owner.
    - Which text `CAST::<STRING>` writes and `PARSE` reads. `PARSE` must read every written text
      back as the same value.
    - What each failure's reason says, how it writes a value the operand discloses, and what it says

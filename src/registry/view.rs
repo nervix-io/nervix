@@ -151,6 +151,18 @@ pub(crate) struct ViewStage {
     reused: usize,
 }
 
+/// A domain of a committed revision whose Models do not build into a graph on this node.
+///
+/// The revision was committed, so the Models passed validation before it, on this version or on
+/// another one. The build reads only the revision's Models and cluster parameters, so building the
+/// same revision again refuses it again.
+#[derive(Debug)]
+pub(crate) struct RefusedDomain {
+    pub(crate) domain: DomainName,
+    /// The validation failure, which names the entities it is about.
+    pub(crate) cause: Report<RegistryError>,
+}
+
 /// A finished stage: the view and what building it took.
 pub(crate) struct StagedView {
     pub(crate) view: RegistryView,
@@ -428,15 +440,10 @@ impl ViewStage {
     ///
     /// The revision was committed, so the Models of every domain passed validation before it.
     /// A domain that fails here is a committed revision this node cannot use, which is reported
-    /// with the domain and the revision, never a local cache that is merely incomplete.
-    pub(crate) fn build_next(&mut self) -> Result<bool, Report<RegistryError>> {
+    /// with the domain, never a local cache that is merely incomplete.
+    pub(crate) fn build_next(&mut self) -> Result<bool, RefusedDomain> {
         let Some((domain, models)) = self.pending.next() else {
             return Ok(false);
-        };
-        let revision = self.revision.runtime;
-        let committed_domain = || RegistryError::CommittedDomain {
-            domain: domain.clone(),
-            revision,
         };
         let (reusable, parameters_changed) = match &self.base {
             Some(base) => {
@@ -450,9 +457,11 @@ impl ViewStage {
         };
         let state = match reusable {
             Some(state) => {
-                if parameters_changed {
-                    super::validate_model_parameters(&domain, models.models(), &self.parameters)
-                        .change_context_lazy(committed_domain)?;
+                if parameters_changed
+                    && let Err(cause) =
+                        super::validate_model_parameters(&domain, models.models(), &self.parameters)
+                {
+                    return Err(RefusedDomain { domain, cause });
                 }
                 self.reused = self
                     .reused
@@ -460,17 +469,27 @@ impl ViewStage {
                     .assured("one stage counts at most one reuse per committed domain");
                 state
             }
-            None => {
-                super::validate_model_parameters(&domain, models.models(), &self.parameters)
-                    .change_context_lazy(committed_domain)?;
-                let state =
-                    DomainState::build(&domain, &models).change_context_lazy(committed_domain)?;
-                self.rebuilt.push(domain.clone());
-                Arc::new(state)
-            }
+            None => match Self::build_domain(&domain, &models, &self.parameters) {
+                Ok(state) => {
+                    self.rebuilt.push(domain.clone());
+                    Arc::new(state)
+                }
+                Err(cause) => return Err(RefusedDomain { domain, cause }),
+            },
         };
         self.built.insert(domain, state);
         Ok(true)
+    }
+
+    /// Validates the committed `models` of `domain` against the revision's cluster parameters and
+    /// builds their graph.
+    fn build_domain(
+        domain: &DomainName,
+        models: &ModelIndex,
+        parameters: &ClusterParameterValues,
+    ) -> Result<DomainState, Report<RegistryError>> {
+        super::validate_model_parameters(domain, models.models(), parameters)?;
+        DomainState::build(domain, models)
     }
 
     /// The finished view, once [`Self::build_next`] built every domain.
