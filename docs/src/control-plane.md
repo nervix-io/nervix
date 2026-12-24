@@ -1532,6 +1532,13 @@ A hold ends in one of two ways:
   that lost its leadership and one that stopped, also one whose node restarted quickly enough to
   resume leading its own term.
 
+A moved parametrizer partition reads no relay that the hold could fence, and any node can ask its
+owner about a branch. The owner keeps its side of the hold itself: it decides about no branch from
+its capture to the end of the hold ([Moving a parametrizer
+partition](data-plane-concurrency.md#moving-a-parametrizer-partition)). A node that waits for that
+end need not take part in the move, so each node counts the holds it releases and tells whoever asks
+([Following Handoff Releases](interconnect.md#following-handoff-releases)).
+
 A participant ends a hold that is settled at a revision only once it has applied that revision and
 runs every held unit where the committed schedule places it. Until then its source stays frozen and
 its producers stay fenced, whoever ended the hold and however slowly the participant applies the

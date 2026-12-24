@@ -16,9 +16,10 @@
     )
 )]
 
+use nervix_interconnect::HandoffRelease;
 use nervix_primitives::sync::blocking::Mutex;
 
-use super::*;
+use super::{handoff_releases::HandoffReleases, *};
 use crate::runtime_drain_count::DrainCount;
 
 mod drain;
@@ -1166,53 +1167,99 @@ impl Drop for EntityGateHold {
 /// that lands between a read and a registration wakes nothing: the waiter did not exist yet. A task
 /// that missed one keeps a stale freeze, and a stale freeze disables exactly the arms that would
 /// wake it again, so its force-flush obligation can outlive the handoff that raised it.
-/// Coordination owners mutate only on handoff engagement and release. Tasks retain this slot.
+/// Coordination owners mutate only on handoff engagement, copy and release. Tasks retain this slot.
 #[derive(Debug)]
 pub(in crate::runtime) struct OwnershipHandoffFreezeState {
-    published: ArcSwap<BTreeSet<CoordinationIdentity>>,
+    /// The moves that freeze the unit, each with how far it has come with it.
+    published: ArcSwap<BTreeMap<CoordinationIdentity, FrozenUnit>>,
     changed: Notify,
+}
+
+/// How far a move has come with a unit it froze.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FrozenUnit {
+    /// The unit starts no work of its own, and its state can be copied.
+    Drained,
+    /// The unit's state was copied for its next owner. An owner that answers other nodes, as a
+    /// parametrizer partition's does, rests from here on: a move holds back no relay for it.
+    Copied,
 }
 
 impl Default for OwnershipHandoffFreezeState {
     fn default() -> Self {
         Self {
-            published: ArcSwap::from_pointee(BTreeSet::new()),
+            published: ArcSwap::from_pointee(BTreeMap::new()),
             changed: Notify::new(),
         }
     }
 }
 
 impl OwnershipHandoffFreezeState {
+    /// The freeze of `unit` on this node. It stays the same for as long as this node knows the
+    /// unit's domain, whatever moves the unit and whatever runs it.
+    pub(in crate::runtime) fn of_unit(runtime: &Runtime, unit: DomainNodeUnitRef) -> Arc<Self> {
+        runtime
+            .inner
+            .frozen_ownership_handoff_entities
+            .entry(unit)
+            .or_default()
+            .clone()
+    }
+
     pub(in crate::runtime) fn insert(&self, coordination: CoordinationIdentity) {
-        if self.published.load().contains(&coordination) {
+        if self.published.load().contains_key(&coordination) {
             return;
         }
         let preceding = self.published.rcu(|current| {
-            if current.contains(&coordination) {
+            if current.contains_key(&coordination) {
                 return current.clone();
             }
-            let mut owners = (**current).clone();
-            owners.insert(coordination.clone());
-            StdArc::new(owners)
+            let mut moves = (**current).clone();
+            moves.insert(coordination.clone(), FrozenUnit::Drained);
+            StdArc::new(moves)
         });
-        if !preceding.contains(&coordination) {
+        if !preceding.contains_key(&coordination) {
             self.changed.notify_waiters();
         }
     }
 
+    /// Records that the move `coordination` copied the unit's state for its next owner. Answers
+    /// whether the move still freezes the unit: one that ended has nothing to copy it for.
+    #[must_use]
+    pub(in crate::runtime) fn mark_copied(&self, coordination: &CoordinationIdentity) -> bool {
+        let preceding = self
+            .published
+            .rcu(|current| match current.get(coordination) {
+                Some(FrozenUnit::Drained) => {
+                    let mut moves = (**current).clone();
+                    moves.insert(coordination.clone(), FrozenUnit::Copied);
+                    StdArc::new(moves)
+                }
+                Some(FrozenUnit::Copied) | None => current.clone(),
+            });
+        match preceding.get(coordination) {
+            Some(FrozenUnit::Drained) => {
+                self.changed.notify_waiters();
+                true
+            }
+            Some(FrozenUnit::Copied) => true,
+            None => false,
+        }
+    }
+
     pub(in crate::runtime) fn remove(&self, coordination: &CoordinationIdentity) {
-        if !self.published.load().contains(coordination) {
+        if !self.published.load().contains_key(coordination) {
             return;
         }
         let preceding = self.published.rcu(|current| {
-            if !current.contains(coordination) {
+            if !current.contains_key(coordination) {
                 return current.clone();
             }
-            let mut owners = (**current).clone();
-            owners.remove(coordination);
-            StdArc::new(owners)
+            let mut moves = (**current).clone();
+            moves.remove(coordination);
+            StdArc::new(moves)
         });
-        if preceding.contains(coordination) {
+        if preceding.contains_key(coordination) {
             self.changed.notify_waiters();
         }
     }
@@ -1222,7 +1269,15 @@ impl OwnershipHandoffFreezeState {
     }
 
     pub(in crate::runtime) fn contains(&self, coordination: &CoordinationIdentity) -> bool {
-        self.published.load().contains(coordination)
+        self.published.load().contains_key(coordination)
+    }
+
+    /// Whether a move copied the unit's state for its next owner and has not ended.
+    pub(in crate::runtime) fn is_copied(&self) -> bool {
+        self.published
+            .load()
+            .values()
+            .any(|unit| *unit == FrozenUnit::Copied)
     }
 }
 
@@ -1258,13 +1313,7 @@ impl OwnershipHandoffFreezeWatch {
         )
     )]
     pub(in crate::runtime) fn for_unit(runtime: &Runtime, unit: DomainNodeUnitRef) -> Self {
-        let state = runtime
-            .inner
-            .frozen_ownership_handoff_entities
-            .entry(unit)
-            .or_default()
-            .clone();
-        Self::over(state)
+        Self::over(OwnershipHandoffFreezeState::of_unit(runtime, unit))
     }
 
     fn over(state: Arc<OwnershipHandoffFreezeState>) -> Self {
@@ -1800,6 +1849,7 @@ impl Runtime {
             operation.end_lease();
             Self::release_entity_alter_hold(
                 &self.inner.frozen_ownership_handoff_entities,
+                &self.inner.handoff_releases,
                 domain,
                 hold,
             )
@@ -1818,6 +1868,7 @@ impl Runtime {
         let entity_gate_holds = self.inner.entity_gate_holds.clone();
         let frozen_ownership_handoff_entities =
             self.inner.frozen_ownership_handoff_entities.clone();
+        let handoff_releases = self.inner.handoff_releases.clone();
         let expiring_operation = operation.clone();
         // The hold ends once it is released, at the deadline it reaches before its coordinator took
         // it up, or with this runtime when the node stops first.
@@ -1843,6 +1894,7 @@ impl Runtime {
             Self::release_entity_gate_operation_from_state(
                 &entity_gate_holds,
                 &frozen_ownership_handoff_entities,
+                &handoff_releases,
                 &coordination,
                 &expiring_operation,
             )
@@ -2254,11 +2306,13 @@ impl Runtime {
         let entity_gate_holds = self.inner.entity_gate_holds.clone();
         let frozen_ownership_handoff_entities =
             self.inner.frozen_ownership_handoff_entities.clone();
+        let handoff_releases = self.inner.handoff_releases.clone();
         let coordination = coordination.clone();
         let release = self.inner.entity_gate_tasks.spawn(async move {
             Self::release_entity_gate_operation_from_state(
                 &entity_gate_holds,
                 &frozen_ownership_handoff_entities,
+                &handoff_releases,
                 &coordination,
                 &operation,
             )
@@ -2277,6 +2331,7 @@ impl Runtime {
             Arc<OwnershipHandoffFreezeState>,
             RandomState,
         >,
+        handoff_releases: &HandoffReleases,
         coordination: &CoordinationIdentity,
         expected_operation: &Arc<EntityGateOperation>,
     ) {
@@ -2296,10 +2351,41 @@ impl Runtime {
         };
         Self::release_entity_alter_hold(
             frozen_ownership_handoff_entities,
+            handoff_releases,
             &operation.scope().domain,
             hold,
         )
         .await;
+    }
+
+    /// Ends the freeze that the move `coordination` put on the units of `domain` that `targets`
+    /// names, then wakes whoever waits for one of them, here or on another node.
+    ///
+    /// The freeze is lifted before the wakes, because a waiter that rereads a freeze this release
+    /// has not lifted yet parks again on a change that has already happened.
+    pub(in crate::runtime) fn lift_ownership_freeze(
+        frozen_ownership_handoff_entities: &DashMap<
+            DomainNodeUnitRef,
+            Arc<OwnershipHandoffFreezeState>,
+            RandomState,
+        >,
+        handoff_releases: &HandoffReleases,
+        domain: &DomainName,
+        targets: &EntityGateTargets,
+        coordination: &CoordinationIdentity,
+    ) {
+        for entry in frozen_ownership_handoff_entities.iter() {
+            if entry.key().entity.domain == *domain
+                && targets.contains(&NodeUnitRef::new(
+                    entry.key().entity.node.clone(),
+                    entry.key().unit,
+                ))
+            {
+                // Each retained entity slot publishes and wakes its own observers.
+                entry.value().remove(coordination);
+            }
+        }
+        handoff_releases.announce(HandoffRelease::HoldEnded);
     }
 
     async fn release_entity_alter_hold(
@@ -2308,23 +2394,18 @@ impl Runtime {
             Arc<OwnershipHandoffFreezeState>,
             RandomState,
         >,
+        handoff_releases: &HandoffReleases,
         domain: &DomainName,
         hold: EntityAlterHold,
     ) {
         if hold.purpose == EntityGatePurpose::OwnershipHandoff {
-            // The freeze is lifted before the wake, because a waiter that rereads a freeze this
-            // release has not lifted yet parks again on a change that has already happened.
-            for entry in frozen_ownership_handoff_entities.iter() {
-                if entry.key().entity.domain == *domain
-                    && hold.targets.contains(&NodeUnitRef::new(
-                        entry.key().entity.node.clone(),
-                        entry.key().unit,
-                    ))
-                {
-                    entry.value().remove(&hold.coordination);
-                }
-            }
-            // Each retained entity slot publishes and wakes its own observers.
+            Self::lift_ownership_freeze(
+                frozen_ownership_handoff_entities,
+                handoff_releases,
+                domain,
+                &hold.targets,
+                &hold.coordination,
+            );
         }
         for quiesced in &hold.quiesced_ingestors {
             nervix_primitives::task::consume_budget().await;

@@ -324,10 +324,13 @@ owns compilation lifetime, selected-row execution, and VM failure behavior.
 
 Application serializes local installations. It plans each domain's change against the committed
 schedule that domain's execution runs, then passes the typed cluster revision, domain lifecycle
-state, and clock authorities to the runtime. The runtime applies the revision one domain after
-another and records it as applied only after its schedule application succeeds for every domain. A
-revision that hands a hostname from one domain to another takes a second pass before it counts as
-applied ([Hostnames That Pass Between Domains](#hostnames-that-pass-between-domains)).
+state, and clock authorities to the runtime. The runtime first installs the next owner of every
+parametrizer partition the revision moves, in all domains whose execution goes on ([Moving a
+parametrizer partition](data-plane-concurrency.md#moving-a-parametrizer-partition)). It then applies
+the revision one domain after another and records it as applied only after its schedule application
+succeeds for every domain. A revision that hands a hostname from one domain to another takes a
+second pass before it counts as applied ([Hostnames That Pass Between
+Domains](#hostnames-that-pass-between-domains)).
 An unsuccessful attempt leaves that revision unapplied, including after a local WASM reset
 operation, while a domain the attempt had already brought to the revision runs it. After every
 attempt, successful or not, application reads the source digest of each domain execution the
@@ -353,7 +356,9 @@ the background supervisor, a command, and a handler answering another node's req
 goes away stops waiting and cuts nothing short. That includes a handler the interconnect server
 drops when its requester's deadline passes and the requester resets the request, and a task an
 enforced stop ends at once. The next installation waits for the turn, so installations stay in
-order. Before it stops the runtime, terminal teardown takes the turn and keeps it, so the runtime
+order. A node that stops takes the turn and keeps it: its save does once everything the node runs
+rests ([Saving What The Node Holds](shutdown.md#saving-what-the-node-holds)), and terminal teardown
+does before it stops the runtime when no save ran. So the runtime
 never stops in the middle of an installation and none begins afterwards, even for a caller that
 checked the shutdown just before drain support ended. A stopped domain's teardown, once an
 installation began it, therefore always ends the domain's tasks, writes its final snapshot and

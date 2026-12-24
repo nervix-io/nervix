@@ -324,6 +324,7 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
         template: &template,
         domain_clock: &domain_clock,
         course: &course_that_runs_on(),
+        told_to_end: &CancellationToken::new(),
         stop: &stop,
     };
     let input = batch_for(&runtime, &domain, &beta);
@@ -430,6 +431,7 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
         template: &template,
         domain_clock: &domain_clock,
         course: &course,
+        told_to_end: &CancellationToken::new(),
         stop: &stop,
     };
 
@@ -449,7 +451,9 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
         matches!(held, HeldInput::Replacing(_)),
         "no step is changing the branch yet"
     );
-    let input = held.stop_replaced(&context, &template, &mut instances, &mut steps);
+    let input = held
+        .park(&context, &template, &mut instances, &mut steps)
+        .input;
     assert!(
         steps.branch_step_runs(),
         "the unit stops the branch beside its other work"
@@ -474,7 +478,9 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
         matches!(held, HeldInput::Changing(_)),
         "the step is changing the branch"
     );
-    let input = held.stop_replaced(&context, &template, &mut instances, &mut steps);
+    let input = held
+        .park(&context, &template, &mut instances, &mut steps)
+        .input;
 
     may_end.send(()).assured("the branch waits to end");
     let Some(StepDone::Stopped(stopped)) = timeout(WAIT, steps.next_done())
@@ -1368,6 +1374,7 @@ mod shuttle_checks {
                     template: &template,
                     domain_clock: &domain_clock,
                     course: &course_that_runs_on(),
+                    told_to_end: &CancellationToken::new(),
                     stop: &stop,
                 };
                 let input = batch_for(&runtime, &domain, &beta);
@@ -1503,6 +1510,7 @@ mod shuttle_checks {
                 template: &template,
                 domain_clock: &domain_clock,
                 course: &course_that_runs_on(),
+                told_to_end: &CancellationToken::new(),
                 stop: &stop,
             },
             &mut instances,

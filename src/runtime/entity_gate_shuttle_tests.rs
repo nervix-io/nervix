@@ -44,6 +44,7 @@ use super::{
 };
 use crate::runtime::{
     DomainRoutingSnapshot,
+    handoff_releases::HandoffReleases,
     test_fixtures::{
         install_test_domain_execution, quiesce_test_batch, test_event_relays, test_junction,
     },
@@ -915,6 +916,7 @@ fn releasing_an_ownership_handoff_wakes_every_frozen_waiter(deadline: Instant) {
         let release = nervix_primitives::task::spawn(async move {
             Runtime::release_entity_alter_hold(
                 &releasing_entities,
+                &HandoffReleases::default(),
                 &releasing_domain,
                 EntityAlterHold {
                     coordination: coordination(),
@@ -987,6 +989,7 @@ fn observing_an_ownership_handoff_freeze_never_misses_its_release() {
         let release = nervix_primitives::task::spawn(async move {
             Runtime::release_entity_alter_hold(
                 &releasing_entities,
+                &HandoffReleases::default(),
                 &domain,
                 EntityAlterHold {
                     coordination: coordination(),

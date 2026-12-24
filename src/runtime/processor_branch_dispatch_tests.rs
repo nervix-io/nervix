@@ -56,6 +56,7 @@ async fn report_of_dispatched_input(
             template: &template,
             domain_clock,
             course: &course_that_runs_on(),
+            told_to_end: &CancellationToken::new(),
             stop: &stop,
         },
         instances,

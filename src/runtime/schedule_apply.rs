@@ -81,14 +81,14 @@ struct SchedulePass<'a> {
 
 /// What a domain's execution runs under, beside its revision.
 #[derive(PartialEq, Eq)]
-struct StandingExecution {
+pub(in crate::runtime) struct StandingExecution {
     /// Whether the node keeps the domain stopped.
-    passive_only: bool,
+    pub(in crate::runtime) passive_only: bool,
     start_version: u64,
 }
 
 impl StandingExecution {
-    fn of(execution: &DomainExecution) -> Self {
+    pub(in crate::runtime) fn of(execution: &DomainExecution) -> Self {
         Self {
             passive_only: execution.passive_only,
             start_version: execution.start_version,
@@ -96,7 +96,7 @@ impl StandingExecution {
     }
 
     /// What the committed `state` of a domain has its execution run under.
-    fn committed(state: &RuntimeDomainState) -> Self {
+    pub(in crate::runtime) fn committed(state: &RuntimeDomainState) -> Self {
         Self {
             passive_only: matches!(state.status, nervix_models::DomainStatus::Stopped),
             start_version: state.start_version,
@@ -229,15 +229,19 @@ impl Runtime {
         // An MQTT instance this application starts reads what it owes its broker session from
         // the same committed state.
         self.sync_mqtt_session_retirements(facts.mqtt_session_retirements);
-        // A failed application records nothing, so the same revision is applied again rather than
-        // being suppressed as one this node already holds.
-        Box::pin(self.apply_cluster_schedule_locked(
+        let applied = Box::pin(self.apply_cluster_schedule_locked(
             local_node_id,
             revision_plan,
             false,
             Some(revision),
         ))
-        .await?;
+        .await;
+        if let Err(error) = applied {
+            // The pass ends unfinished here, so the revision is applied again rather than being
+            // suppressed as one this node already holds.
+            self.record_failed_runtime_application();
+            return Err(error);
+        }
         if revision_plan.transfers.hostnames.is_empty() {
             pass.complete();
         } else {
@@ -302,13 +306,18 @@ impl Runtime {
         }
     }
 
-    /// Brings one domain after another to `revision_plan`, up to the first that fails.
+    /// Installs the next service of every partition that `revision_plan` moves, and then brings one
+    /// domain after another to the plan, up to the first that fails.
     async fn apply_domain_changes(
         &self,
         pass: SchedulePass<'_>,
         revision_plan: &PlannedClusterRevision,
     ) -> error_stack::Result<(), RuntimeError> {
         self.let_resumed_units_run_on(pass, revision_plan);
+        // Input waits for the partitions the plan moves, and whatever else the plan changes, in
+        // whichever domain, can wait for that input or fail. So their next services come first.
+        let mut partition_failures =
+            Box::pin(self.install_partitions_moved_by(revision_plan, pass.local_node_id)).await;
         let mut standing = BTreeMap::new();
         for execution in self.inner.executions.iter() {
             standing.insert(execution.key().clone(), StandingExecution::of(&execution));
@@ -330,7 +339,13 @@ impl Runtime {
         }
         for (domain, change) in &revision_plan.domains {
             nervix_primitives::task::consume_budget().await;
-            Box::pin(self.apply_domain_change(pass, change, standing.get(domain))).await?;
+            Box::pin(self.apply_domain_change(
+                pass,
+                change,
+                standing.get(domain),
+                partition_failures.remove(domain),
+            ))
+            .await?;
         }
         Ok(())
     }
@@ -369,12 +384,14 @@ impl Runtime {
     }
 
     /// One domain's turn in `pass`: brings its execution to the revision of `change`. `standing` is
-    /// the execution the domain had when the pass began.
+    /// the execution the domain had when the pass began. `partition_failure` says why the pass could
+    /// not install a partition that the change moves. The turn fails with it.
     async fn apply_domain_change(
         &self,
         pass: SchedulePass<'_>,
         change: &PlannedDomainChange,
         standing: Option<&StandingExecution>,
+        partition_failure: Option<Report<RuntimeError>>,
     ) -> error_stack::Result<(), RuntimeError> {
         let revision = &change.revision;
         let domain = &revision.domain;
@@ -411,8 +428,12 @@ impl Runtime {
         if let nervix_models::DomainStatus::Stopping = domain_status {
             self.engage_domain_stop_intake(domain);
         }
-        // The entities the change drops are destroyed before anything else of it runs on this
-        // node, whatever else it does, and nothing waits for what they hold.
+        // A domain takes nothing of its change while it lacks a service the change moves.
+        if let Some(failure) = partition_failure {
+            return Err(failure);
+        }
+        // The entities the change drops are destroyed before the rest of it runs on this node,
+        // whatever that does, and nothing waits for what they hold.
         if !already_applied {
             Box::pin(self.destroy_dropped_entities(domain, revision, pass.revision)).await?;
         }
@@ -681,13 +702,12 @@ impl Runtime {
             };
             // A relay is rebound unit by unit: the units this node owned, the owner each unit had,
             // and the units it owns now decide which owner and state tasks stop and start.
-            let mut ingestor_layout_replaced = false;
             let mut changed_units = desired_node.units.keys().copied().collect::<BTreeSet<_>>();
             let (previous_local_units, previous_unit_owners) = if let Some(execution) =
                 self.inner.executions.get(domain)
                 && let Some(existing) = Self::scheduled_node(&execution.revision, entity)
             {
-                ingestor_layout_replaced = entity.kind == ModelKind::Ingestor
+                let ingestor_layout_replaced = entity.kind == ModelKind::Ingestor
                     && existing.units.keys().ne(desired_node.units.keys());
                 if ingestor_layout_replaced {
                     // Retire the previous placement tasks even for units removed by a shrink.
@@ -721,9 +741,11 @@ impl Runtime {
                 for unit in previous_local_units.difference(&desired_local_units) {
                     let key = DomainNodeUnitRef::new(entity.in_domain(domain), *unit);
                     // A unit whose rows reach a relay the swap holds stopped before the swap held
-                    // any relay, recorded in the journal then.
+                    // any relay, recorded in the journal then, and one whose layout is replaced
+                    // stopped with it. A stopping node's save stops the node's units as well, and
+                    // lets the node go on installing if it then finds work in motion again.
                     let stops_here = !journal.stopped_before_holds(&key)
-                        && (!ingestor_layout_replaced || self.inner.ingestors.contains_key(&key));
+                        && self.inner.ingestors.contains_key(&key);
                     if stops_here {
                         self.stop_ingestor_unit(
                             domain,
@@ -1220,6 +1242,9 @@ impl Runtime {
             .get(domain)
             .map(|execution| execution.revision.clone());
         let mut journal = EntitySwapJournal::new(installed.clone());
+        if let Some(installed) = installed.as_deref() {
+            journal.leave_moved_partitions(self.partitions_owned_otherwise_than_in(installed));
+        }
         // Every part the swap stops delivers what it holds before it ends, so the swap stops them
         // upstream first: the sources before any hold, then each reingestor once its input relays
         // are held, so no stopping part delivers into a relay the swap already holds.

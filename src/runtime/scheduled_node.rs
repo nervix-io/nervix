@@ -138,6 +138,8 @@ pub(super) struct ScheduledNodeTask {
     pub(super) change_turn: ChangeTurn,
     /// What becomes of the unit, for its branches to read.
     pub(super) course: watch::Sender<UnitCourse>,
+    /// Cancelled once a handover or the drop of the processor tells the unit to end.
+    pub(super) told_to_end: CancellationToken,
     pub(super) task: JoinHandle<()>,
 }
 
@@ -146,6 +148,14 @@ impl ScheduledNodeTask {
     /// or their node reads the work they hold, only afterwards.
     pub(super) fn put_on_course(&self, course: UnitCourse) {
         course.publish(&self.course);
+    }
+
+    /// Tells the unit that it ends, beside the command that ends it: the command reaches the unit
+    /// only after the input it holds, and that input may wait for the move of its partition, whose
+    /// next owner this node can install only once the unit has ended. A stop needs no such signal,
+    /// because the domain's shutdown reaches the wait of that input itself.
+    fn tell_to_end(&self) {
+        self.told_to_end.cancel();
     }
 
     /// The course the unit is on.
@@ -169,6 +179,7 @@ impl ScheduledNodeTask {
         mut self,
     ) -> error_stack::Result<entity_drop::DiscardedWorkCounts, ScheduledNodeHandoffError> {
         self.put_on_course(UnitCourse::Dropped);
+        self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
             .commands
@@ -199,6 +210,7 @@ impl ScheduledNodeTask {
     pub(super) async fn handoff(
         mut self,
     ) -> error_stack::Result<Vec<ProcessorBranchHandoff>, ScheduledNodeHandoffError> {
+        self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
             .commands
@@ -302,6 +314,7 @@ mod tests {
             reads,
             change_turn: ChangeTurn::default(),
             course,
+            told_to_end: CancellationToken::new(),
             task,
         };
         let released = unit

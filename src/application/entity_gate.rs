@@ -62,8 +62,10 @@ use crate::{
 };
 
 mod drain_exchange;
+mod hold_endings;
 mod record_delivery;
 pub(super) use drain_exchange::{AskAgain, AskedPeer, DrainAskError, DrainPeers, UnansweredDrain};
+pub(super) use hold_endings::HoldEndings;
 use record_delivery::WaitingParticipants;
 
 #[derive(Debug, Clone, Copy, strum::Display)]
@@ -978,11 +980,22 @@ impl SessionServiceImpl {
             })
     }
 
+    /// Waits for what this node still did with other nodes after its service work had ended: the
+    /// drains it asked its peers about, the ends of holds, and the runs of state changes that other
+    /// nodes asked it for. Drain support has ended, so each ends at its next await.
+    pub(in crate::application) async fn finish_drain_support(&self) {
+        self.inner.drain_peers.finish().await;
+        self.inner.hold_endings.finish().await;
+        self.inner.state_change_runs.finish().await;
+    }
+
     fn schedule_cluster_entity_gate_release(&self, release: PendingClusterEntityGateRelease) {
         let service = self.clone();
-        self.inner.service_tasks.spawn(async move {
-            service.retry_cluster_entity_gate_release(release).await;
-        });
+        self.inner
+            .hold_endings
+            .spawn(&self.inner.drain_support_shutdown, async move {
+                service.retry_cluster_entity_gate_release(release).await;
+            });
     }
 
     async fn retry_cluster_entity_gate_release(
@@ -2128,6 +2141,78 @@ mod tests {
         service.inner.drain_support_shutdown.cancel();
         service.inner.service_tasks.stop();
         service.inner.service_tasks.wait_stopped().await;
+        service.inner.hold_endings.finish().await;
+        std::fs::remove_dir_all(path).assured("the test database is removed after cleanup");
+    }
+
+    /// The leader stops while it coordinates a change, which ends the change and drops its gate.
+    /// Records the hold keeps back wait on every node that holds it, and the leader's own save can
+    /// wait for some of them, so the hold ends although the node runs no service work any more.
+    #[nervix_primitives::test]
+    async fn a_gate_dropped_once_service_work_has_ended_still_releases_its_hold() {
+        use meticulous::ResultExt as _;
+
+        use super::super::test_fixtures::named;
+
+        let TestService {
+            service,
+            registry: _registry,
+            path,
+        } = build_test_service(false).await;
+        let domain: DomainName = named("default");
+        let ingestor = nervix_models::NodeRef::new(
+            ModelKind::Ingestor,
+            named::<nervix_models::ModelName>("orders_in"),
+        );
+        let coordination = service
+            .inner
+            .interconnect
+            .next_coordination_identity()
+            .assured("the test interconnect has coordination capacity");
+        service
+            .inner
+            .runtime
+            .engage_entity_gate_operation(
+                &coordination,
+                &domain,
+                &[],
+                &EntityGateTargets::Entities(vec![ingestor]),
+                EntityGatePurpose::ModelAlteration,
+                EntityGateLease {
+                    deadline: nervix_primitives::time::Instant::now() + Duration::from_secs(30),
+                    reason: "a change whose coordinator stops",
+                },
+            )
+            .await
+            .assured("this node holds the change it coordinates");
+        let mut gate = ClusterEntityGate::new(
+            &service,
+            coordination.clone(),
+            &domain,
+            EntityGatePurpose::ModelAlteration,
+            RecordCarriers::default(),
+        );
+        gate.record_attempt(service.inner.consensus.local_node_id().clone());
+
+        service.inner.service_tasks.stop();
+        service.inner.service_tasks.wait_stopped().await;
+        drop(gate);
+
+        nervix_primitives::time::timeout(Duration::from_secs(10), async {
+            while service
+                .inner
+                .runtime
+                .entity_gate_operation_is_held(&coordination)
+            {
+                nervix_primitives::task::consume_budget().await;
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .assured("a stopping coordinator still releases the hold of the change it gave up");
+
+        service.inner.drain_support_shutdown.cancel();
+        service.inner.hold_endings.finish().await;
         std::fs::remove_dir_all(path).assured("the test database is removed after cleanup");
     }
 

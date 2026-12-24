@@ -191,11 +191,13 @@ impl SessionServiceImpl {
         {
             if runtime.begin_ownership_hold_end(coordination) {
                 let service = self.clone();
-                self.inner.service_tasks.spawn(async move {
-                    service
-                        .end_ownership_hold_once_settled(hold, settled_at)
-                        .await;
-                });
+                self.inner
+                    .hold_endings
+                    .spawn(&self.inner.drain_support_shutdown, async move {
+                        service
+                            .end_ownership_hold_once_settled(hold, settled_at)
+                            .await;
+                    });
             }
             return Ok(());
         }
@@ -274,8 +276,9 @@ impl SessionServiceImpl {
         running == committed
     }
 
-    /// Waits until `hold` may end, and ends it. The node's stop ends the wait, and every hold with
-    /// it.
+    /// Waits until `hold` may end, and ends it. A stopping node goes on waiting while it saves and
+    /// moves its work, which the hold can keep in motion; terminal teardown ends the wait, and every
+    /// hold with it.
     async fn end_ownership_hold_once_settled(&self, hold: OwnershipHold, settled_at: u64) {
         let mut applied = self.inner.consensus.subscribe_applied();
         let mut progress = self.inner.application_progress.observer();
