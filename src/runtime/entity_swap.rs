@@ -195,6 +195,79 @@ impl Runtime {
         Ok(())
     }
 
+    /// Replaces the task that copies the branches of a unit to this node, for every unit of
+    /// `entities` whose identity `revision` replaced in place and whose copy this node keeps.
+    ///
+    /// A deduplicator's key, a reorderer's order and a stateful inferencer's model are part of the
+    /// identity their state is kept under, and no other step of the swap reaches a node that only
+    /// keeps the copy. A new key or order also gives the unit a new list of branches, which a task
+    /// that follows the previous list never asks for. A new model leaves the list as it is.
+    ///
+    /// The new task reads the owner's whole catalog again and begins with the list this node has
+    /// stored under the unit's identity. The one it may hold in memory comes from a task that the
+    /// same swap started for a unit it also reassigned, and names copies the swap deleted since
+    /// with the state of the previous key.
+    pub(super) async fn restart_replaced_branch_copies(
+        &self,
+        domain: &DomainName,
+        entities: &[NodeRef],
+        installed: Option<&ExecutionRevision>,
+        revision: &ExecutionRevision,
+    ) {
+        let Some(installed) = installed else {
+            return;
+        };
+        for entity in entities {
+            nervix_primitives::task::consume_budget().await;
+            let (Some(previous), Some(node)) =
+                (installed.nodes.get(entity), revision.nodes.get(entity))
+            else {
+                continue;
+            };
+            if previous.schema_fingerprint == node.schema_fingerprint
+                && previous.inferencer_model == node.inferencer_model
+            {
+                continue;
+            }
+            for unit in node.units.keys() {
+                nervix_primitives::task::consume_budget().await;
+                let owner = NodeUnitRef::new(entity.clone(), *unit);
+                let (copying, shutdown) = {
+                    let Some(mut execution) = self.inner.executions.get_mut(domain) else {
+                        return;
+                    };
+                    let copying = match execution.placement_tasks.get_mut(&owner) {
+                        Some(tasks) => tasks.branch_copies.take(),
+                        None => None,
+                    };
+                    (copying, execution.shutdown.clone())
+                };
+                let Some(copying) = copying else {
+                    continue;
+                };
+                copying.abort();
+                copying.join_after_shutdown("replica branch copies").await;
+                let restarted = self
+                    .restart_branch_state_replica_poll_task(&shutdown, domain, node, *unit)
+                    .assured(
+                        "the swap published the unit's identity, and the task this replaces was \
+                         placed in the unit's committed history",
+                    );
+                let Some(mut execution) = self.inner.executions.get_mut(domain) else {
+                    if let Some(restarted) = restarted {
+                        restarted.abort();
+                    }
+                    return;
+                };
+                execution
+                    .placement_tasks
+                    .entry(owner)
+                    .or_default()
+                    .branch_copies = restarted;
+            }
+        }
+    }
+
     /// Replaces the relay `entity`'s materialized state runtime on this node: its state tasks and
     /// placement follow whether `revision` materializes the relay.
     pub(super) async fn swap_relay_entity(

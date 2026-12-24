@@ -2388,6 +2388,20 @@ may finish on that exact state. On a replica, announcements of a lifecycle or on
 use the published entity lifecycle, which the entity's replica task retains. An announcement of an
 entity a node holds no state for wakes nothing and creates no state.
 
+The states and the lifecycle a node holds end with the identity they were kept under, together with
+their routes, on an owner and on a replica alike. An application of a running domain's schedule ends
+those of every identity it replaced as its last step, and a unit that leaves the schedule takes its
+own with it. So a unit whose earlier identity returns registers a lifecycle, states and routes anew,
+and its replicas are offered them; an entry that outlived its route would be found again and offered
+to nobody. A swap withdraws the units its revision no longer names only once nothing of it can fail:
+until then a restore finds their states, lifecycles and routes where they were.
+
+A deduplicator's key, a reorderer's order and a stateful inferencer's model belong to the identity
+too, and a swap replaces them in place. A node that only keeps the copy of such a unit then starts
+the unit's replica task again. A new key or order gives the unit another lifecycle, which a task that
+follows the previous one never asks for. A new model leaves the lifecycle as it is. The new task
+reads the owner's whole catalog, so it finds the state such a model starts as well.
+
 A replica installs the checkpoint of a parametrized branch only while the branch lifecycle it holds
 names the branch. Unparametrized work has no branch key, and no partition decides that it exists, so
 a replica installs its checkpoint before it holds any lifecycle. A forced recovery, though,
