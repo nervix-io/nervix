@@ -13,10 +13,7 @@
     )
 )]
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    num::NonZeroUsize,
-};
+use std::{collections::BTreeSet, num::NonZeroUsize};
 
 mod follow;
 #[cfg(test)]
@@ -198,6 +195,14 @@ impl BranchTableView {
         self.branches
             .iter()
             .filter_map(|(key, entry)| Some((key.key(), entry.decision?)))
+    }
+
+    /// The key of a branch the owner holds as this view lists it, which also knows what external
+    /// partition an inherited key came from.
+    pub(super) fn listed_key(&self, key: &BranchKey) -> Option<&BranchKey> {
+        let (listed, entry) = self.branches.get_key_value(&ViewKey(key.clone()))?;
+        entry.decision?;
+        Some(listed.key())
     }
 
     /// The branch's parts on this node, also while a removed branch's parts are still stopping.

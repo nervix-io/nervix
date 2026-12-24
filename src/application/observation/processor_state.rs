@@ -42,10 +42,9 @@ use nervix_primitives::time::timeout;
 use super::{
     describe_stream::{PendingPart, SummaryPart, UnitSummary},
     inspection_pages::{
-        InspectionGrowth, ReadAttempt, ReadMemory, deduplicator_key_columns, distinct_field,
-        domain_udf_signatures, grow_inspection, inspection_owner, inspection_refusal,
-        owner_page_refusal, rendered_inspection, resume_position, validate_state_table_where,
-        within_owner_page_shares, within_read_memory,
+        InspectionGrowth, deduplicator_key_columns, distinct_field, domain_udf_signatures,
+        grow_inspection, inspection_owner, inspection_refusal, owner_page_refusal,
+        rendered_inspection, resume_position, validate_state_table_where, within_owner_page_shares,
     },
     state_table_plan::{
         DirectStateTableLookup, partition_number_of_unit, plan_direct_lookup, state_table_columns,

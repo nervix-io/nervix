@@ -222,6 +222,7 @@ fn release_acme(unit: &mut SteppedUnit) -> Option<BranchKey> {
             last_activity: long_ago(),
             incarnation: 1,
             checkpoints: Vec::new(),
+            start: holder_start(4),
         }),
     );
     acme

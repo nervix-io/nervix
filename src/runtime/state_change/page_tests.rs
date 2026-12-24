@@ -402,6 +402,7 @@ fn holdings(keys: impl IntoIterator<Item = BranchKey>) -> UnitHoldings {
                 let misplaced = MisplacedKey {
                     key: key.clone(),
                     target: KeyPartitionTarget::Known(Unit::partition(1)),
+                    released: false,
                 };
                 (key.fingerprint(), misplaced)
             })
@@ -409,6 +410,8 @@ fn holdings(keys: impl IntoIterator<Item = BranchKey>) -> UnitHoldings {
         claimed: 0,
         claiming: 0,
         waiting: 0,
+        released: 0,
+        moves: 0,
         revision: 0,
     }
 }

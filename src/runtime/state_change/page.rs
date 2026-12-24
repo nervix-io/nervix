@@ -247,7 +247,7 @@ impl UnitTables<'_> {
     /// inherited key came from.
     fn listed(&self, branch: &BranchKey) -> Option<BranchKey> {
         for table in &self.tables {
-            if let Some((key, _)) = table.branches.get_key_value(branch) {
+            if let Some(key) = table.listed_key(branch) {
                 return Some(key.clone());
             }
         }
@@ -288,9 +288,9 @@ impl ChangePage {
     /// The first branches of `range` that `tables` list for the unit, up to a page, or `named`
     /// alone when the change can select no other branch.
     ///
-    /// A table has no order of its own, so each page looks at every entry and keeps the nearest
-    /// ones. A page therefore needs memory for its own branches only, and any node that holds the
-    /// tables can go on from the fingerprint a page ended at.
+    /// Each page looks at every branch of the tables and keeps the nearest ones, whatever order a
+    /// table lists its branches in. A page therefore needs memory for its own branches only, and any
+    /// node that holds the tables can go on from the fingerprint a page ended at.
     pub(super) async fn of_tables(
         tables: &UnitTables<'_>,
         range: KeyRange,
@@ -305,7 +305,7 @@ impl ChangePage {
         let mut units = CooperativeUnits::new();
         let mut last = true;
         for table in &tables.tables {
-            for key in table.branches.keys() {
+            for (key, _) in table.decided() {
                 units.item().await;
                 let fingerprint = key.fingerprint();
                 if !range.contains(fingerprint) || !tables.places(key) {

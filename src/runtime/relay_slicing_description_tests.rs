@@ -32,8 +32,8 @@ use nervix_interconnect::{
     RelayMessagePosition, RelayPayloadRoute, TransportOptions,
 };
 use nervix_models::{
-    BranchKey, ClusterNodeIdentity, ClusterNodeIncarnation, NodeEndpoint, ParseAsType,
-    RemoteAckOutcome, RemoteAckRegistration,
+    ClusterNodeIdentity, ClusterNodeIncarnation, NodeEndpoint, ParseAsType, RemoteAckOutcome,
+    RemoteAckRegistration,
 };
 use nervix_primitives::{
     net::{TcpListener, TcpStream},
@@ -46,6 +46,7 @@ use ubyte::ByteUnit;
 use super::*;
 use crate::{
     runtime::{
+        BranchKey,
         record_metadata::RecordMetadataColumns,
         relay_batch::RelayRecordBatch,
         relay_boundary::RelayOutboundSlot,
