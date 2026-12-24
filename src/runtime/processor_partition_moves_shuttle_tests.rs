@@ -449,7 +449,10 @@ fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
                     unit.install(ClaimProgress::Claimed {
                         key,
                         result: Ok(ClaimedKey::Installed {
-                            holder: HOLDER,
+                            origin: ClaimOrigin {
+                                holder: HOLDER,
+                                start: holder_start(1),
+                            },
                             incarnation: 1,
                             last_activity: Timestamp::from_unix_nanos(1_000),
                         }),
