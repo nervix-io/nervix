@@ -89,12 +89,6 @@ pub(super) struct BranchTableEntry {
     pending_forget: Option<Unit>,
 }
 
-/// A key that a partition's table names, and the unit it belongs to.
-pub(super) struct KeyInUse {
-    pub(super) unit: Unit,
-    pub(super) key: BranchKey,
-}
-
 /// The owner's immutable publication. Only the owner constructs its next value.
 #[derive(Clone, Default)]
 pub(super) struct BranchTable {
@@ -1283,58 +1277,6 @@ impl Runtime {
             epoch: transition.epoch,
         };
         self.viewed_branch_incarnation(&subject, key)
-    }
-
-    /// The partition of the current count whose table names `key`, with the key as that table keeps
-    /// it, for a unit that holds the key's state outside its partition.
-    ///
-    /// Under an inherited count the key keeps the origin it was last seen with, and only an origin
-    /// of the current epoch says where it belongs now. A table this node does not know, and a
-    /// branch that drains, name nothing.
-    pub(super) fn partition_using_key(
-        &self,
-        domain: &DomainName,
-        transition: &UnitPartitionTransition,
-        key: &BranchKey,
-    ) -> Option<KeyInUse> {
-        let inherited = transition.current.is_inherited();
-        let units = if inherited {
-            transition.current.units()
-        } else {
-            vec![transition.current.unit_of(&Some(key.clone())).ok()?]
-        };
-        for unit in units {
-            let subject = BranchPartitionSubject {
-                domain: domain.clone(),
-                parametrizer: transition.parametrizer.clone(),
-                unit,
-                epoch: transition.epoch,
-            };
-            let Ok(service) = self.branch_partition_service(&subject) else {
-                continue;
-            };
-            let view = service.view.load();
-            if view.owner.as_ref() != Some(&service.scheduled_owner) {
-                continue;
-            }
-            let Some((stored, entry)) = view.branches.get_key_value(key) else {
-                continue;
-            };
-            if entry.draining {
-                continue;
-            }
-            let current = match stored.inherited_origin() {
-                Some(origin) => origin.epoch == transition.epoch,
-                None => !inherited,
-            };
-            if current {
-                return Some(KeyInUse {
-                    unit,
-                    key: stored.clone(),
-                });
-            }
-        }
-        None
     }
 
     /// The lifetime of `key`'s branch as this node's own table names it, for a task that is ending
