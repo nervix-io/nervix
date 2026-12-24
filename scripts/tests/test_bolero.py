@@ -546,6 +546,8 @@ class InventoryTests(unittest.TestCase):
             "vm-list-conversion-lengths",
             "vm-conversion-integers",
             "vm-conversion-floats",
+            "vm-conversion-decimal",
+            "vm-conversion-malformed-decimal-text",
             "vm-conversion-integer-text",
             "vm-conversion-float-text",
             "vm-conversion-boolean-instant-text",
