@@ -2837,9 +2837,9 @@ hold that outlasts the five-minute bound fails the delivery and loses its rows. 
 consumer-group member whose loop is held longer than its `max.poll.interval.ms` leaves its group,
 as under any other backpressure that holds its loop. librdkafka's default for that interval is five
 minutes, the same as the bound, so a consumer that keeps the default leaves its group only when a
-hold comes close to the bound. In an acknowledged mode the held rows' shares stay pending without
-keepalives, so a hold longer than the ingestor's `ACK TIMEOUT` rejects their positions and the ingestor
-delivers them again, possibly after the held delivery was admitted.
+hold comes close to the bound. In an acknowledged mode the sending node reports the held rows alive
+for as long as their delivery waits, so a hold does not use up the ingestor's `ACK TIMEOUT`. Only a
+hold that outlasts the five-minute bound fails the rows, and the ingestor delivers them again.
 
 ### Read budgets and rate-limit holds
 

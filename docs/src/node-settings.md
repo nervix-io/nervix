@@ -1485,7 +1485,11 @@ and the refusal names both values. A derived management pool never falls below t
 `--execution-relay-encoded-bytes` and `--execution-relay-decoded-bytes` default to one sixth of the
 relay pool, capped at 32 MiB each; `--execution-relay-scratch-bytes` defaults to one twelfth,
 capped at 16 MiB. All are positive. Validation requires two complete operations to fit relay,
-active read and cache pools independently. `--execution-resident-replication-batches` defaults
+active read and cache pools independently. The encoded limit applies to a batch's body and, apart
+from it, to the request that describes the batch's rows to its receiver; a batch with more rows than
+one request describes travels in parts
+([Remote Relay Delivery](interconnect.md#remote-relay-delivery)).
+`--execution-resident-replication-batches` defaults
 to at most four, retaining command-budget room for an answer. `--execution-bulk-chunk-bytes`
 defaults to one 512th of bulk memory, capped at 64 KiB. The resolved chunk sizes the staged
 snapshot encoder's output buffer. Stored branch captures and native restore conversions include
