@@ -1977,10 +1977,10 @@ test_target = "test:representations"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/partition_transition__properties__bolero_partition_transition_messages_round_trip/corpus"
-domain_version = 7
+domain_version = 8
 features = []
 id = "partition-transition-wire"
-invariant = "Every current partition claim request and answer retains its complete value through its declared class's production wire codec, sent to a partition's owner and to the holder of a processor's or a relay's state alike: a release, a forget of several keys and its confirmation, catalog pages with and without a cursor, holdings, released rows and branches with their checkpoints and the start of the holding unit that released them, catalog keys with their fields, holdings with each unit's held, claiming, waiting and claimed counts, a refusal, and the held question about holding units with what it knows of each and its answer, empty or naming a changed unit."
+invariant = "Every current partition claim request and answer retains its complete value through its declared class's production wire codec, sent to a partition's owner and to the holder of a processor's or a relay's state alike: a release, a forget of several keys and its confirmation, catalog pages with and without a cursor, holdings, released rows and branches with their checkpoints and the start of the holding unit that released them, catalog keys with their fields, holdings with each unit's held, claiming, waiting and claimed counts, a refusal, a refusal whose holding unit is moving to another node, and the held question about holding units with what it knows of each and its answer, empty or naming a changed unit."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -1992,10 +1992,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/branch_ownership__properties__bolero_branch_ownership_messages_round_trip/corpus"
-domain_version = 4
+domain_version = 5
 features = []
 id = "branch-ownership-wire"
-invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, follower progress, a table publication with the revision it follows and a replacement, the revision a follower holds or none, a page query on a reserved Commands stream, and the refusal of an operation or of a node that runs no graph."
+invariant = "Every branch ownership request and answer retains its complete value through the production wire codec: both place modes, withdrawal, every activity source and decision kind, follower progress, a table publication with the revision it follows and a replacement, the revision a follower holds or none, a page query on a reserved Commands stream, the refusal of an operation, one whose partition is moving to another node, and the refusal of a node that runs no graph."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-interconnect"
@@ -2182,6 +2182,21 @@ package = "nervix-interconnect"
 random_iterations = 128
 source = "crates/interconnect/src/held_memory.rs"
 test = "held_memory::tests::bolero_held_memory_messages_round_trip"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/interconnect/src/__fuzz__/handoff_releases__tests__bolero_handoff_releases_messages_round_trip/corpus"
+domain_version = 1
+features = []
+id = "handoff-releases-wire"
+invariant = "A node's question how often a node released the hold of a planned move or changed its partition services, with the count it holds or without one, and the answer of the node it asks, the count or that the node cannot be followed, each count with the run that counted, survive the production typed-request payload encoder and decoder unchanged."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-interconnect"
+random_iterations = 128
+source = "crates/interconnect/src/handoff_releases.rs"
+test = "handoff_releases::tests::bolero_handoff_releases_messages_round_trip"
 test_target = "lib"
 
 [[target]]
@@ -2727,10 +2742,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__entity_gate__tests__bolero_freeze_sequences_publish_exact_coordination_owners/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "entity-freeze-transitions"
-invariant = "Every engagement and release publishes exactly its active coordination owners and every retained watch sees that publication."
+invariant = "Every engagement, copy and release publishes exactly the moves that freeze a unit and which of them copied its state, a copy is recorded only for a move that still freezes the unit, and every retained watch sees that publication."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-server"

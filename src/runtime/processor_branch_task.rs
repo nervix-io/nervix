@@ -32,6 +32,7 @@ use super::{
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     entity_drop,
     materialized_wait::MaterializedStateWait,
+    parametrizer_partition::PartitionMoveWait,
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart, OfferedKey,
@@ -48,7 +49,7 @@ use super::{
     },
     relay_interaction::{
         RELAY_INTERACTION_COMMAND_CAPACITY, RelayCommandDrain, RelayInteractionFailure,
-        RelayInteractionWork,
+        RelayInteractionWork, wait_for_shutdown,
     },
     state_change::{
         ChangeTurn,
@@ -325,6 +326,9 @@ pub(super) struct ProcessorNodeChannels {
     /// A sender into `commands` the supervisor hands its claim tasks, present while its
     /// parametrizer's keys move between units.
     pub(super) claim_reports: Option<mpsc::Sender<ProcessorNodeCommand>>,
+    /// Cancelled once a handover or the drop of the processor tells the unit to end, ahead of the
+    /// command that ends it.
+    pub(super) told_to_end: CancellationToken,
 }
 
 /// Whether the key that admitted the rows a reorderer holds outlives the unit that holds them.
@@ -433,10 +437,12 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
     } else {
         None
     };
+    let told_to_end = CancellationToken::new();
     let channels = ProcessorNodeChannels {
         commands: command_rx,
         reads: read_rx,
         claim_reports,
+        told_to_end: told_to_end.clone(),
     };
     let metrics = if template.owner.node.kind == ModelKind::Inferencer {
         Some(context.runtime_handle.inferencer_state_metrics(
@@ -468,6 +474,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
         reads,
         change_turn,
         held_rows,
+        told_to_end,
         task,
     }
 }
@@ -538,6 +545,9 @@ enum UnitEvent {
     Progressed,
     /// The parametrizer partition published a new branch lifetime table.
     BranchTable,
+    /// The waiting input asks its partition's owner again: the move that kept the owner from
+    /// recording it may have ended, or the unit was told to end or to stop.
+    AskAgain,
     /// The save of the unit's lifecycle that its installed claims wait for ended, or the runtime
     /// ended its task as it shut down.
     LifecycleSaved(Option<LifecycleSaveEnd>),
@@ -675,6 +685,32 @@ async fn until_restore_progresses(attempt: &mut Option<ProcessorBranchRestoreAtt
     }
 }
 
+/// When the waiting input asks its partition's owner again: the move that kept the owner from
+/// recording it ended, or the unit was told to end or to stop. Pending while the input waits for no
+/// move.
+async fn until_input_asks_again(
+    resting: &mut Option<PartitionMoveWait>,
+    told_to_end: &CancellationToken,
+    stop: &watch::Receiver<bool>,
+) {
+    match resting {
+        Some(partition_move) => {
+            let mut stop = stop.clone();
+            nervix_primitives::select! {
+                biased;
+                () = told_to_end.cancelled() => {}
+                () = wait_for_shutdown(&mut stop) => {}
+                () = nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "input waits here only when it meets a partition that is moving to another node",
+                    partition_move.ended()
+                ) => {}
+            }
+        }
+        None => std::future::pending().await,
+    }
+}
+
 /// The end of the build a key's first batch waits for; pending while no build waits.
 async fn until_built(pending: &mut Option<PendingBranchBuild>) -> Option<NewBranchBuild> {
     match pending {
@@ -698,6 +734,8 @@ pub(super) struct ProcessorNodeDispatchContext<'a> {
     /// The unit's publication of whether the key its held rows were admitted under ended, which
     /// every branch the unit builds for a key's first batch follows, as its restored branches do.
     pub(super) held_rows: &'a watch::Receiver<HeldRowOrdering>,
+    /// Cancelled once a handover or the drop of the processor tells the unit to end.
+    pub(super) told_to_end: &'a CancellationToken,
     /// The domain's shutdown, which is what tells the unit to stop.
     pub(super) stop: &'a watch::Receiver<bool>,
 }
@@ -761,6 +799,19 @@ pub(super) enum DispatchedInput {
     Building(PendingBranchBuild),
     /// A step of the unit is changing the batch's branch, so the batch waits for the step.
     Changing(ProcessorBranchInput),
+    /// A planned move takes the partition of the batch's key to another node, and its owner records
+    /// nothing until the move ends, so the batch waits for that.
+    Resting {
+        input: ProcessorBranchInput,
+        partition_move: PartitionMoveWait,
+    },
+}
+
+/// A batch the unit could not dispatch yet.
+pub(super) struct HeldInput {
+    pub(super) input: ProcessorBranchInput,
+    /// The move the batch waits for. Without one it waits for a step of the unit.
+    pub(super) partition_move: Option<PartitionMoveWait>,
 }
 
 /// The first batch of a key the unit had not seen, waiting for the build of its branch.
@@ -785,14 +836,15 @@ type NewBranchBuild = error_stack::Result<PreparedProcessorBranch, ProcessorBran
 
 /// Dispatch one batch to its branch, building the branch when its key has none and waiting for
 /// that build however long it waits for capacity, as input that other input follows in order does.
-/// Returns the batch when a step of the unit is changing its branch, so that it waits for the step.
+/// Returns the batch when a step of the unit is changing its branch or the partition of its key
+/// moves, so that it waits for that.
 pub(super) async fn dispatch_processor_node_input(
     context: ProcessorNodeDispatchContext<'_>,
     instances: &mut ProcessorBranches,
     relay: RelayName,
     batch: RelayRecordBatch,
     dequeued_work: NodeQuiesceWorkGuard,
-) -> Option<ProcessorBranchInput> {
+) -> Option<HeldInput> {
     let dispatched = dispatch_processor_node_input_beside_builds(
         &context,
         instances,
@@ -812,7 +864,17 @@ pub(super) async fn dispatch_processor_node_input(
             .await;
             None
         }
-        DispatchedInput::Changing(input) => Some(input),
+        DispatchedInput::Changing(input) => Some(HeldInput {
+            input,
+            partition_move: None,
+        }),
+        DispatchedInput::Resting {
+            input,
+            partition_move,
+        } => Some(HeldInput {
+            input,
+            partition_move: Some(partition_move),
+        }),
     }
 }
 
@@ -820,8 +882,7 @@ pub(super) async fn dispatch_processor_node_input(
 /// when the branch no longer runs.
 ///
 /// The unit asks its partition's owner nothing here, unlike for the input it dispatches while it
-/// runs: a domain's teardown takes the execution, which names the owner, out of the node before the
-/// units end, so a unit that waited for the owner's answer would never end.
+/// runs: its end waits for no owner that rests for a move, was replaced or has left.
 pub(super) async fn deliver_processor_node_input_at_unit_end(
     context: ProcessorNodeDispatchContext<'_>,
     instances: &mut ProcessorBranches,
@@ -884,6 +945,16 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
                         &error,
                     );
                     return DispatchedInput::Done;
+                }
+                BatchBranch::Resting(partition_move) => {
+                    return DispatchedInput::Resting {
+                        input: ProcessorBranchInput {
+                            relay,
+                            batch,
+                            work: dequeued_work,
+                        },
+                        partition_move,
+                    };
                 }
                 BatchBranch::UnnamedAtStop(error) => {
                     tracing::debug!(
