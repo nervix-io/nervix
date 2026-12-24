@@ -5,7 +5,8 @@
 # both hostnames under traffic.
 #
 # Four domains install fixtures/hostname-handover.plexus, each with its own hostnames, own path, node
-# and output topic:
+# and output topic. A hostname belongs to one domain, so a taker installs its graph only once its
+# giver released the hostname:
 #
 #   chaos-shop.example    passes from chaos_handover_orders to chaos_handover_billing, whose name
 #                         sorts first
@@ -20,13 +21,13 @@
 # endpoint-client.py posts records to every route of the held node, each record once and never again,
 # three workers to a route. Peer-side rules then isolate the held node: it keeps its clients and the
 # broker, and every packet between it and the other nodes is dropped. Once the leader counts it as
-# lost, each giver drops its ingestors, endpoints and VHOST in one transaction. A second client then
-# asks every route of the two connected nodes, one worker to a route, and after a pause each taker is
-# started, so the connected nodes install the release and the claim one after the other under
-# traffic. That client asks nothing before the release, because the givers' relays run on the held
-# node and a request another node took for them would wait for it. The held node learns of the release
-# and the claim when the isolation heals, and the run counts only when its log shows that it installed
-# them at once.
+# lost, each giver drops its ingestors, endpoints and VHOST in one transaction, which finishes without
+# the held node. A second client then asks every route of the two connected nodes, one worker to a
+# route, and after a pause each taker installs its graph and is started, so the connected nodes
+# install the release and the claim one after the other under traffic. That client asks nothing
+# before the release, because the givers' relays run on the held node and a request another node took
+# for them would wait for it. The held node learns of the release and the claim when the isolation
+# heals, and the run counts only when its log shows that it installed them at once.
 #
 # The verdict (verify-hostname-handover.jq) is strict. One instant has to explain every answer the
 # held node gave for a hostname: the giver's whole set before it, the taker's whole set after it, and
@@ -115,13 +116,20 @@ hostname_handover_graph() {
     printf '%s\n' "${graph//node-3/${node}}"
 }
 
-# Creates DOMAIN and installs its graph.
-hostname_handover_install() {
+# Creates DOMAIN and writes its graph to the run's fixtures.
+hostname_handover_create() {
     local case_dir="$1"
     local domain="$2"
     cli_command "CREATE UNPACED DOMAIN ${domain};" >"${case_dir}/create-${domain}.txt" 2>&1 \
         || hostname_handover_fail product "the domain ${domain} could not be created; see hostname-handover/create-${domain}.txt"
     hostname_handover_graph "${@:2}" >"${artifact_dir}/fixtures/${domain}.plexus"
+}
+
+# Creates DOMAIN and installs its graph.
+hostname_handover_install() {
+    local case_dir="$1"
+    local domain="$2"
+    hostname_handover_create "$@"
     run_cli "${domain}" "$(<"${artifact_dir}/fixtures/${domain}.plexus")" >"${case_dir}/configure-${domain}.txt" 2>&1 \
         || hostname_handover_fail product "the graph of ${domain} could not be installed; see hostname-handover/configure-${domain}.txt"
 }
@@ -294,8 +302,12 @@ COMMIT;'
     hostname_handover_start_client connected
     sleep "${hostname_handover_gap_seconds}"
     phase 'hostname handover: the takers claim both hostnames'
+    local taker
     for name in "${hostname_handover_names[@]}"; do
-        hostname_handover_statement "${case_dir}" claim "${name}" "${hostname_handover_takers[${name}]}" 'START;'
+        taker="${hostname_handover_takers[${name}]}"
+        hostname_handover_statement "${case_dir}" declare "${name}" "${taker}" \
+            "$(<"${artifact_dir}/fixtures/${taker}.plexus")"
+        hostname_handover_statement "${case_dir}" claim "${name}" "${taker}" 'START;'
     done
     wait_for 'the connected nodes serve both takers' "${hostname_handover_catch_up_bound}" \
         hostname_handover_taken_over connected || true
@@ -477,7 +489,7 @@ run_hostname_handover() {
     for name in "${hostname_handover_names[@]}"; do
         hostname_handover_install "${case_dir}" "${hostname_handover_givers[${name}]}" "${name}" \
             "${hostname_handover_given_path}" "${hostname_handover_held}"
-        hostname_handover_install "${case_dir}" "${hostname_handover_takers[${name}]}" "${name}" \
+        hostname_handover_create "${case_dir}" "${hostname_handover_takers[${name}]}" "${name}" \
             "${hostname_handover_claimed_path}" "${hostname_handover_leader}"
         run_cli "${hostname_handover_givers[${name}]}" 'START;' >"${case_dir}/start-${name}.txt" 2>&1 \
             || hostname_handover_fail product "START of ${hostname_handover_givers[${name}]} was not acknowledged; see hostname-handover/start-${name}.txt"
