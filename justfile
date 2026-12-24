@@ -4781,7 +4781,7 @@ clippy_language_packages_1 := ["nervix-plexus", "nervix-plexus-format", "nervix-
 
 clippy_language_packages_2 := ["nervix-benchmark", "nervix-cli", "nervix-client-ffi", "nervix-client-host", "nervix-client-jvm", "nervix-client-python", "nervix-client-ruby"]
 
-clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-decimal", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery", "nervix-revision-installation"]
+clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-decimal", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery", "nervix-relay-slicing", "nervix-revision-installation"]
 
 clippy_foundation_packages_2 := [
     "nervix-arbitrary",
@@ -6259,6 +6259,11 @@ test-chaos-kept-connections:
 # the small server and its verdict without the other external harness checks.
 test-chaos-crowded-relays:
     exec bash scripts/chaos/tests/crowded-relays-self-test.sh
+
+# Run the many-rows option checks, its record generator, its graph and placement, its check that a
+# batch was too long to describe at once and its verdict without the other external harness checks.
+test-chaos-many-rows:
+    exec bash scripts/chaos/tests/many-rows-self-test.sh
 
 # Run the hostname-handover option checks, its record generator, its client's routes mode and its
 # verdict without the other external harness checks.

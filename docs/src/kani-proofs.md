@@ -107,6 +107,7 @@ The registered families cover the decisions listed below.
 | Branch lifetimes of published state | `nervix-branches` | `branch-lifetime-own`, `branch-lifetime-order`, `branch-lifetime-creation` | Full width: every pair of `Option<u64>` incarnations, the branch's and the published state's | [The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) |
 | Keys that move during a state change | `nervix-branches` | `moved-key-claimed`, `moved-key-own`, `moved-key-unknown-origin`, `moved-key-without-state` | Bounded sequences of up to three visits of one key, with every `u32` partition number and every pair of `u64` numbers that orders a unit's starts | [State changes](./data-plane-concurrency.md#state-changes) |
 | Order of installed revisions | `nervix-revision-installation` | `revision-installation-admission`, `revision-installation-switch` | Bounded sequences of up to four passes over full-width `u64` revisions, each completing its revision, leaving hostnames of it waiting or failing, and every asked `u64` revision | [Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains) |
+| Parts of a relay batch | `nervix-relay-slicing` | `relay-part-fit`, `relay-part-cut`, `relay-part-admission`, `relay-part-bounds` | Full width: one step from every position in a batch of every `usize` length that has rows left, with every `u64` size and every pair of receive bounds | [Remote Relay Delivery](./interconnect.md#remote-relay-delivery) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
 one-byte error keeps a batch waiting when it fits or admits one that does not. Its packed budget
@@ -157,7 +158,13 @@ with its previous owner for good, or hands it over although a later pass changed
 prepared from. Requests are then admitted by a domain that no longer has the hostname, or by one
 that cannot process them. A revision whose latest pass failed, taken for a finished one, leaves a
 dropped ingestor running. The proofs record what each pass did apart from the production state and
-hold every answer to that record.
+hold every answer to that record. The slice cursor decides which rows of a relay batch travel next
+when the batch goes to another node in parts. One row too many or too few at the edge of a part
+loses a row or delivers it twice, and a part taken for a fitting one, or a single row cut to none,
+keeps the batch from ever arriving. Each proof takes one step from every position in a batch of
+every length. A new batch with rows is such a position, and every step leaves another one or the end
+of the batch, so the claims hold after any number of steps, and the admitted parts cover every row
+once and in order.
 
 ### Where Another Method Owns The Claim
 
@@ -317,6 +324,7 @@ ClickUp task. The mutation is never committed. The families were qualified this 
 | Branch lifetimes of published state | The arm that makes state naming no lifetime unparametrized work's own removed; a later lifetime required to be more than one ahead; a created branch leaving a later lifetime's state; a removed branch leaving its own state; each alone | Unparametrized work withdrawing its own state; the next lifetime's state withdrawn instead of left, at incarnations 15852670688344145918 and one above; a created branch leaving incarnation 14411518807585587193's state; a removed branch leaving its own |
 | Keys that move during a state change | The comparison of a unit's starts made exclusive; the comparison of the units dropped; a state changed while its old unit's copy can still be read; a unit's own visit that settled the key ignored; a unit's own visit taken for another unit's; a state of a unit's own left alone because another unit had settled the key; each alone | A state changed twice after the very start that settled it, number 18446744073709551615, gave it away; a state taken over from the only unit passed over because partition 4294967295 had settled the key; a state removed while the copy in partition 4294967294 could still be read; a state changed again by the unit that had settled it; partition 1073741823 asking for a key that no other unit gave away; the own state of partition 4294967294 passed over because partition 4294967293 had settled the key |
 | Order of installed revisions | A completed revision admitted again; a revision whose hostnames wait refused; a new pass leaving earlier hostnames ready to switch; prepared hostnames switched for a newer revision; a revision whose last pass failed taken for one the node runs; each alone | Revision 18446744073709551612 admitted after it completed; revision 18446744073709551614 refused while its hostnames wait; hostnames of an earlier pass switched after a later pass failed; hostnames that revision 12435081943021009337 prepared switched for revision 12435081943022271707; revision 4611686069949270071 taken for one the node runs after its only pass failed |
+| Parts of a relay batch | A size equal to its bound refused; a body judged by the bound on the decoded size; a single row cut; a cut that drops one row instead of half of them; a next part as long as the admitted one although fewer rows are left; a next part that starts one row too far; the bounds of a later refusal replacing the earlier ones; each alone | A body of exactly its bound of 9223372036854775808 bytes refused; a body within its own bound refused because the decoded size had a bound of 1 byte; a part without rows; two of three rows kept; a part of 9771011857794982044 rows selected with 557242388561528765 left; a row that no part carries; a body of 9223372036854775807 bytes taken for fitting after a refusal that named 4611686018427387904 |
 
 The runner itself is qualified the same way: an impossible witness, a harness missing from the
 inventory and an unwinding bound too small for the registered depth each fail the run. The proofs

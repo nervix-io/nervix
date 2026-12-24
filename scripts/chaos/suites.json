@@ -940,6 +940,13 @@
           "run": ["crowded-relays"]
         },
         {
+          "id": "many-rows",
+          "shard": 9,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of Node Memory 38",
+          "run": ["many-rows"]
+        },
+        {
           "id": "inferencer-errors",
           "shard": 18,
           "budget_minutes": 8,
@@ -989,7 +996,7 @@
         },
         {
           "id": "wasm-reset-owner-loss",
-          "shard": 9,
+          "shard": 2,
           "budget_minutes": 15,
           "note": "the chaos reproduction of a replica that took copies of a reset state for ones it already held",
           "run": ["wasm-reset-owner-loss"]

@@ -660,7 +660,9 @@ so a node whose fingerprint differs is refused at join as a wire-contract mismat
 another shape fails as a malformed handshake before its record can be judged. There is no version
 negotiation or alternate decoding path. A wire-contract change therefore requires a coordinated
 cluster stop and start with all nodes on the same version. The contract includes that every request
-and answer body declares its length, which its receiver charges before reading any of it.
+and answer body declares its length, which its receiver charges before reading any of it, and that a
+relay grant request declared longer than its receiver reads is answered with the typed refusal
+`RelayGrantRefusal::RowDescriptions`.
 The contract includes `InstallClusterIdentity` and the complete validated identity record in Raft
 commands and snapshots. Its private key travels only over the authenticated interconnect. Public
 identity observation and backup source metadata use their separate public projections.
@@ -828,6 +830,7 @@ The primary payload limits are:
 | Command | 1 MiB | fixed |
 | Replication batch | 2 MiB | fixed |
 | Encoded relay batch | 32 MiB | `--execution-relay-encoded-bytes`, one sixth of the relay pool at most 32 MiB; a receiver announces `--interconnect-relay-batch-bytes`, which defaults to it |
+| Relay grant request, which describes every row of its batch | 32 MiB | `--execution-relay-encoded-bytes` of the sender and of the receiver; a batch with more rows than either describes at once travels in parts, as [Remote Relay Delivery](#remote-relay-delivery) describes |
 | Decoded relay batch | 32 MiB | `--execution-relay-decoded-bytes`, one sixth of the relay pool at most 32 MiB; a receiver announces `--interconnect-relay-decoded-bytes`, which defaults to it |
 | Relay decode scratch space | 16 MiB | `--execution-relay-scratch-bytes`, one twelfth of the relay pool at most 16 MiB |
 | Bulk transfer chunk | 64 KiB | `--execution-bulk-chunk-bytes`, one 512th of the bulk pool at most 64 KiB; a receiver announces `--interconnect-bulk-chunk-bytes`, which defaults to it |
@@ -1118,7 +1121,9 @@ The reasons, protocol by protocol:
   with the capacity refusal `RelayGrantRefusal::Memory`, which the delivery is held back on and asks
   again with, so the exchange never outlasts the stall bound its sender gives it. A budget closed
   because the node stops is refused with it too, and a delivery the whole relay budget could never
-  hold is asked for in parts, as [Held Deliveries](#held-deliveries) describes. A grant the receiver
+  hold is asked for in parts, as [Held Deliveries](#held-deliveries) describes. A request that
+  describes more rows than the receiver reads about at once waits for nothing: its declared length
+  says so, and the refusal answers it before any of it is read. A grant the receiver
   issued already holds its relay memory, so losing its answer would leave the grant held until the
   sender reconciles the indeterminate attempt.
 - **Ack resolution.** An ack carries the outcome of a delivery its sender already resolved, which
@@ -1536,9 +1541,10 @@ acknowledgements remain specific to each destination channel.
 
 Each admitted relay batch occupies a range of message positions under its originating relay
 instance's ID. Runtime fan-out sends the ID and first position to each destination. When a delivery
-splits to fit a peer's receive bounds, each piece keeps its position in that range. The receiver uses
-the number of rows to recover the piece's span. The DROP report collects these spans and counts their
-union, so different copies and different splits of a message contribute once.
+splits, to fit a peer's receive bounds or because its rows take too much to describe at once, each
+piece keeps its position in that range. The receiver uses the number of rows to recover the piece's
+span. The DROP report collects these spans and counts their union, so different copies and different
+splits of a message contribute once.
 
 A destination receives one consumer delivery for a relay batch even when it runs both consumers of
 that batch's partition and consumers shared by all partitions. Its local fan-out selects both from
@@ -1555,7 +1561,21 @@ prevent bootstrap transport; the receiver still enforces its actual local limits
 Before creating an attempt, a receiver answers a new grant with `Resize` and typed bounds when the
 batch exceeds the receiver's own limits, which it then names, or when its whole relay budget could
 never hold the delivery, for which it names half of what the batch decodes into. Existing attempts
-and terminal positions are resolved first. A definitive refusal advances
+and terminal positions are resolved first.
+
+A batch can also have too many rows for one delivery while its body is small. The grant request
+describes every row: its two ingestion watermarks and its acknowledgement registration, at least 48
+bytes a row whether or not the row carries an acknowledgement, and more when the registering node's
+name is longer than eight characters. Sender and receiver each limit one request to their own
+`--execution-relay-encoded-bytes`. A sender whose request outgrows that limit stops before it asks
+the receiver for anything. A receiver whose limit the request's declared length exceeds answers
+`RowDescriptions` before it reads any of the request, and its sender hears that answer while it is
+still sending. Neither names a number of rows, so the sender halves the part and asks for that. The
+delivery then goes on in parts exactly as it does under receive bounds, and both limits can shape one
+delivery. A single row whose request alone outgrows a limit, as a row under a very long branch key
+does on a node with a very small one, fails with `RowAboveDescriptionLimit`, which names the node.
+
+A definitive refusal of a batch's size, for its bounds or for its descriptions, advances
 no sequence: the sender can re-encode a smaller contiguous row prefix at that unused position.
 Each admitted prefix advances the channel once and transfers only its own row registrations to
 the admission owner. Later refusals shrink only the remaining suffix; they never resend an admitted
@@ -1567,9 +1587,11 @@ Ordinary unchanged-bound fanout
 keeps its one shared encoded allocation. A destination that asks for the batch in parts gives that
 allocation back before its first part waits for relay memory of its own, because deliveries that
 kept whole bodies through such waits could keep the memory from one another for good. The fan-out's
-next destination encodes the batch again. If an earlier attempt had an uncertain outcome, the sender
-uses its existing cancellation/reconciliation path instead of treating a later refusal as proof
-that the delivery was unused. These cursors, attempts and acknowledgement prefixes remain in memory.
+next destination encodes the batch again. If an earlier attempt that reached the receiver had an
+uncertain outcome, the sender uses its existing cancellation/reconciliation path instead of treating
+a later refusal as proof that the delivery was unused. An attempt that failed before it asked the
+receiver for anything leaves nothing uncertain. These cursors, attempts and acknowledgement prefixes
+remain in memory.
 
 A delivery proceeds as follows:
 
@@ -1579,8 +1601,10 @@ A delivery proceeds as follows:
    [Held Deliveries](#held-deliveries) describes.
 2. The sender leases a relay-body stream before requesting receiver capacity. This prevents a
    saturated body pool from holding a remote reservation that it cannot use.
-3. The sender requests a grant over the management connection's reserved admission streams. The request identifies
-   the delivery process, channel, sequence, encoded and logical decoded lengths, branch, relay, and acknowledgement shape.
+3. The sender requests a grant over the management connection's reserved admission streams. The
+   request identifies the delivery process, channel, sequence, encoded and logical decoded lengths,
+   branch and relay, and describes every row by its ingestion watermarks and its acknowledgement. A
+   batch with too many rows to describe at once goes on in parts.
 4. The receiver verifies the sender process epoch and delivery order. Before issuing a grant, it
    reserves the encoded body, maximum decoded batch and scratch memory and the acknowledgement
    watches of the rows the batch registers, all as one charge, an incoming queue item, and
@@ -1966,7 +1990,8 @@ and ACK operations use retained owners rather than a node-wide shared-map guard.
 A delivery is held back rather than failed while relay memory on either end has no room for it at
 the moment, because that lack of room ends as the node's other relay work resolves.
 
-A receive-bound refusal creates no receiver attempt. The sender can slice the body again at the
+A refusal of a batch's size, by receive bounds or by a request that describes too many rows, creates
+no receiver attempt and holds nothing back. The sender can slice the body again at the
 same unused channel position. If one row cannot fit, the current delivery's unadmitted suffix
 fails; an admitted prefix retains its acknowledgement owners. A later fitting delivery can reuse
 the unused position. Producer submissions are not route-buffer boundaries: rows from separate
@@ -1988,16 +2013,17 @@ unadmitted batch. A node whose application no longer takes what its transport re
 stopping node's does not once its relay intake ended, refuses every new grant the same way: it could
 only take the body and refuse it. Its peers hold their batches back meanwhile, and the run that
 replaces the stopping one takes them when the node returns before membership removes it. The grant
-request is itself charged to the relay budget while the receiver reads and decodes it, and it takes
-only room the budget has free: a request the budget has no room left to read or decode is drained
-unkept and refused for memory like any other, so a full budget is answered at once instead of
-holding the request, and its admission stream, until room returns. Every other refusal is permanent
+request is itself charged to the relay budget while the receiver reads and decodes it. A request the
+budget has no room for yet waits for that room like the grant it asks for, for as long as its sender
+lets the receiver hold the grant, and is then refused for memory. Every other refusal is permanent
 for the grant that asked: its sender epoch, body length or admission registration is wrong, its
 content conflicts with what its delivery identity was first granted with, its channel was never
-opened, its sequence is out of order, or its admission registration is already active. The refusal
+opened, its sequence is out of order, its admission registration is already active, or it describes
+more rows than the receiver reads about at once. The refusal
 crosses the wire as a typed `RelayGrantRefusal`, never as an HTTP status or text, and the sender
-decides from its class alone. A permanent refusal fails that grant at once; only a definitely
-unadmitted `channel_unopened` continuation can open a fresh channel as described above.
+decides from its class alone. A permanent refusal fails that grant at once. Two of them leave the
+batch deliverable all the same: a definitely unadmitted `channel_unopened` continuation can open a
+fresh channel as described above, and a batch refused as `row_descriptions` goes on in parts.
 
 A capacity refusal holds every delivery back, a routed, owner-ingress or subscription fan-out one
 alike, and so does a send that fails in transport while its receiver stays live: neither has a
@@ -2046,6 +2072,14 @@ ingestor in `MODE NO ACK` loses its rows and an acknowledged ingestor delivers t
 [Ingestor loops while a delivery is held](./connector-contract.md#ingestor-loops-while-a-delivery-is-held)
 describes what a held delivery means for the ingestor that produced it.
 
+The parts of a batch share that one bound, because they go one after another within the batch's
+delivery. A receiver grants a part only while it has room for the watches of its rows, and the
+watches of earlier rows return their room as those rows are reported. A node with little relay
+memory therefore takes a batch of very many rows about as fast as it reports them, and the bound has
+to leave time for that. When it passes before the last part is admitted, the parts admitted until
+then stay delivered and only the other rows fail. An ingestor that then reads its whole batch again
+repeats the delivered rows too.
+
 A receiver keeps a granted delivery's reservation until the runtime has taken the batch in, and a
 relay owner's runtime takes a batch in only once its buffer has room. Two relay owners that fan out
 to each other's consumers could therefore pin each other's relay memory: each owner's buffer waits
@@ -2070,7 +2104,8 @@ buffer.
 
 `nervix_interconnect_relay_grant_refusals_total` counts the refusals a node answered and the ones it
 received, by direction and reason; a rising count of capacity refusals received means held
-deliveries are waiting for the receiver's room.
+deliveries are waiting for the receiver's room. Its reasons `receive_bounds` and `row_descriptions`
+count the refusals after which a sender goes on with smaller parts.
 
 ### Ordering, Retry, And Reconciliation
 

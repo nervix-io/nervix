@@ -60,8 +60,8 @@ const INITIAL_MESSAGE_CHARGE: u64 = 4 * 1024;
     )
 )]
 pub const WIRE_CONTRACT: WireContractFingerprint = WireContractFingerprint::from_digest([
-    0xe3, 0x83, 0x38, 0x5d, 0x64, 0xf3, 0x05, 0xc2, 0xce, 0xe9, 0x8e, 0x90, 0x34, 0x49, 0xd7, 0xa0,
-    0x7c, 0x9e, 0x62, 0x19, 0x83, 0x3d, 0xbd, 0xdc, 0xdd, 0x90, 0x3f, 0xe0, 0xf2, 0xd2, 0xe7, 0x34,
+    0x90, 0x73, 0x7a, 0x49, 0x11, 0x4d, 0x46, 0x0d, 0xa7, 0xa4, 0x7f, 0x3b, 0x01, 0x8e, 0x4c, 0xa3,
+    0xee, 0x47, 0x15, 0x71, 0xc7, 0x05, 0x98, 0xe8, 0x8b, 0xa7, 0x0e, 0xad, 0xd8, 0xce, 0xd5, 0xcf,
 ]);
 
 /// The first message of every connection: who dials, for which pool, and everything the dialing
@@ -262,7 +262,9 @@ where
     T: for<'a, 'b> Serialize<MessageSerializer<'a, 'b>>,
 {
     /// One attempt at serializing the value under `charge`. An output that outgrows the charge
-    /// while its class has no room for more hands the encoding back with the charge it needs.
+    /// while its class has no room for more hands the encoding back with the charge it needs. One
+    /// that outgrows `limit` fails with the [`nervix_execution::BufferLimitExceeded`] beneath its
+    /// encoding failure.
     fn encode(
         self,
         charge: Reservation,
@@ -281,17 +283,21 @@ where
         let Err(error) = written else {
             return Attempt::Finished(Ok(buffer));
         };
-        let Some(needed) = buffer.shortfall() else {
-            return Attempt::Finished(Err(TransportError::with_cause(
-                Report::new(error),
-                TransportError::Encode,
-            )));
-        };
-        drop(buffer);
-        Attempt::Short {
-            input: self,
-            needed,
+        if let Some(needed) = buffer.shortfall() {
+            drop(buffer);
+            return Attempt::Short {
+                input: self,
+                needed,
+            };
         }
+        // The serializer's own error does not carry why its writer refused a write.
+        let failure = match buffer.limit_exceeded() {
+            Some(exceeded) => {
+                TransportError::with_cause(Report::new(exceeded), TransportError::Encode)
+            }
+            None => TransportError::with_cause(Report::new(error), TransportError::Encode),
+        };
+        Attempt::Finished(Err(failure))
     }
 }
 
