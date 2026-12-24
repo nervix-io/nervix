@@ -233,9 +233,9 @@ impl CheckpointReplication {
     /// if its first local revision is smaller. An earlier one changes nothing: the installation of
     /// a history and the publication of a state that carries one can reach this in either order.
     ///
-    /// What each replica said about taking offers goes on into the later history, because it is
-    /// about the replica. Without it, a switch the replica overtook before the change and that
-    /// arrives after it would count again.
+    /// What each replica said about taking offers goes on into the later history. An older switch
+    /// can still arrive, and only the newest one on record tells it from a newer one. A replica
+    /// that takes offers in the later history, and refused those of the one before, says so itself.
     pub fn set_lineage(&self, lineage: CheckpointLineage) {
         let mut state = self.shared.state();
         if let Some(current) = state.lineage

@@ -88,9 +88,10 @@ impl OwnerOffers {
 enum Answer {
     /// The replica let an offer go, and says so until it takes the owner's offers again.
     NotReady,
-    /// A copy arrived damaged, or the replica's store failed to take one, so the replica takes no
+    /// A copy arrived damaged, or the replica's store did not take one, so the replica takes no
     /// more offers for as long as it runs. That holds for the owner's `history` and the ones before
-    /// it: an owner that starts anew begins a later one, and knows nothing of this answer.
+    /// it. An owner makes every offer anew in a later one, so the replica takes offers again once
+    /// its own schedule names a later one.
     NotReadyInThisRun { history: CheckpointLineage },
     /// The replica takes the owner's offers again.
     Ready,
@@ -146,15 +147,15 @@ enum Telling {
 ///
 /// An owner offers nothing to a replica that is not ready. So a note goes only once its owner heard
 /// that the replica takes its offers again, never because the schedule changed or because the
-/// owner is away. Offers the replica takes never reach the ledger.
+/// owner is away. An offer the replica takes reaches the ledger only when its copy cannot be kept.
 #[derive(Default)]
 #[cfg_attr(
     nervix_lint,
     nervix::context(
         bounded,
-        reason = "a replica notes what it answered an owner whose offer it let go, and drops the \
-                  note once the owner heard that it takes its offers again; offers it takes never \
-                  reach the ledger",
+        reason = "a replica notes what it answered an owner whose offer it let go or whose copy \
+                  it could not keep, and drops the note once the owner heard that it takes its \
+                  offers again; no other offer reaches the ledger",
         key = "one replicated state of one unit, and one node that offered copies of it in this \
                run while this replica could not take them",
         bound = "one shard operation per offer let go, look at what is noted or answer heard; no \
@@ -186,8 +187,9 @@ impl ReplicaReadinessLedger {
     /// left behind.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(reason = "the decision looks at published assignments and routes, \
-                                   takes no lock and never waits")
+        nervix::dispatch(reason = "the decision looks at published assignments and routes and \
+                                   at the owner's history, which is one short read of a shard, \
+                                   and never waits")
     )]
     fn note(
         &self,
@@ -234,10 +236,8 @@ impl ReplicaReadinessLedger {
     /// heard an earlier "ready", so it is told so under a new number each time.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(
-            reason = "the caller supplies the look at its published assignment and route, which \
-                      takes no lock and never waits"
-        )
+        nervix::dispatch(reason = "the caller supplies one synchronous look at its published \
+                                   assignment, route and owner history")
     )]
     fn offer_let_go(
         &self,
@@ -262,37 +262,71 @@ impl ReplicaReadinessLedger {
     }
 
     /// Refuse every further offer in the owner's `history` for as long as this node runs.
-    fn refuse_for_good(&self, offers: &OwnerOffers, history: CheckpointLineage) -> Telling {
+    /// `owner_history` reads which history this node's schedule names for the owner.
+    ///
+    /// Once that is a later one, nothing is noted. The owner makes every offer anew in it, and
+    /// nobody would look at a refusal of the history before it any more.
+    ///
+    /// Each refusal is told under a new number. Another copy that could not be kept shows that the
+    /// owner may have gone on offering, and then it did not count the refusal before. The replica
+    /// task refuses once in a round, however many copies of the round it could not keep.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies one synchronous read of the owner's \
+                                   history, which its schedule names")
+    )]
+    fn refuse_for_good(
+        &self,
+        offers: &OwnerOffers,
+        history: CheckpointLineage,
+        owner_history: impl FnOnce() -> CheckpointLineage,
+    ) -> Telling {
         self.note(offers, |noted| {
-            if noted.is_some_and(|answer| answer.refuses_for_good(history)) {
+            if owner_history() > history {
                 return None;
             }
+            let history = match noted {
+                Some(Answer::NotReadyInThisRun { history: refused }) => refused.max(history),
+                Some(Answer::NotReady | Answer::Ready) | None => history,
+            };
             Some(Answer::NotReadyInThisRun { history })
         })
     }
 
-    /// Take back that this replica is not ready for `offers`, when `takes_offers` finds that it
-    /// takes them now. An owner that was told nothing of the kind has every replica ready already.
+    /// Take back that this replica refuses `offers`, when `takes_offers_in` finds that it takes
+    /// them now. It gives the history of the owner in which this node takes them, and a replica
+    /// that refused every offer of that history for good goes on refusing. An owner that was told
+    /// nothing of the kind has every replica ready already.
     #[cfg_attr(
         nervix_lint,
-        nervix::dispatch(
-            reason = "the caller supplies the look at its published assignment and route, which \
-                      takes no lock and never waits"
-        )
+        nervix::dispatch(reason = "the caller supplies one synchronous look at its published \
+                                   assignment, route and owner history")
     )]
-    fn take_back(&self, offers: &OwnerOffers, takes_offers: impl FnOnce() -> bool) -> Telling {
+    fn take_back(
+        &self,
+        offers: &OwnerOffers,
+        takes_offers_in: impl FnOnce() -> Option<CheckpointLineage>,
+    ) -> Telling {
         self.note(offers, |noted| {
-            (noted == Some(Answer::NotReady) && takes_offers()).then_some(Answer::Ready)
+            let refusal = noted?;
+            if refusal == Answer::Ready {
+                return None;
+            }
+            let history = takes_offers_in()?;
+            if refusal.refuses_for_good(history) {
+                return None;
+            }
+            Some(Answer::Ready)
         })
     }
 
-    /// The offers this replica is not ready for, and may take again once something changed, in the
-    /// order in which it refused them. The map keeps them in an order every process draws anew.
-    fn not_ready(&self) -> impl Iterator<Item = OwnerOffers> {
+    /// The offers this replica refuses, in the order in which it refused them. The map keeps them
+    /// in an order every process draws anew.
+    fn refused(&self) -> impl Iterator<Item = OwnerOffers> {
         let mut refused = BTreeMap::new();
         for noted in &self.notes {
             let said = noted.value().said;
-            if said.answer == Answer::NotReady {
+            if said.answer != Answer::Ready {
                 refused.insert(said.number, noted.key().clone());
             }
         }
@@ -436,7 +470,7 @@ impl Runtime {
             .inner
             .replica_readiness
             .offer_let_go(&offers, history, || {
-                !declines_every_offer && self.takes_answered_offers(&offers)
+                !declines_every_offer && self.takes_answered_offers(&offers).is_some()
             });
         self.tell_owner(telling, offers);
         if declines_every_offer {
@@ -445,7 +479,9 @@ impl Runtime {
     }
 
     /// Tell `owner` that this node takes no more offers of `placement` in the owner's `history`
-    /// for as long as it runs, because a copy arrived damaged or its store failed to take one.
+    /// for as long as it runs, because a copy arrived damaged or its store did not take one.
+    /// Once this node's schedule names a later history of the owner, nothing is refused: the owner
+    /// offers everything it holds anew in it.
     pub(super) fn refuse_offers_for_good(
         &self,
         owner: &ClusterNodeName,
@@ -456,7 +492,9 @@ impl Runtime {
         let telling = self
             .inner
             .replica_readiness
-            .refuse_for_good(&offers, history);
+            .refuse_for_good(&offers, history, || {
+                self.owner_lineage_of_unit(&offers.scope.unit)
+            });
         self.tell_owner(telling, offers);
     }
 
@@ -472,10 +510,10 @@ impl Runtime {
     }
 
     /// Tell every owner this node said it was not ready to that it is ready again, when it takes
-    /// that owner's offers now: once the installed schedule changed, or a scenario stops having it
-    /// decline.
+    /// that owner's offers now: once the installed schedule changed or names a later history of an
+    /// owner, or a scenario stops having it decline.
     pub(in crate::runtime) fn say_ready_where_declined(&self) {
-        for offers in self.inner.replica_readiness.not_ready() {
+        for offers in self.inner.replica_readiness.refused() {
             self.take_back_where_ready(offers);
         }
     }
@@ -492,13 +530,21 @@ impl Runtime {
         self.tell_owner(telling, offers);
     }
 
-    /// Whether this node takes `offers` as its published assignment and routes say now: its
-    /// schedule has it replicate the state from that owner, and it keeps a copy to take them into.
-    /// It reads publications only, so it can run while a note is held.
-    fn takes_answered_offers(&self, offers: &OwnerOffers) -> bool {
+    /// The owner's history in which this node takes `offers` now, or nothing while it takes none.
+    /// It takes them when its schedule has it replicate the state from that owner, and it keeps a
+    /// copy to take them into.
+    ///
+    /// It reads publications and one shard of the histories, and never waits, so it can run while a
+    /// note is held. A schedule's histories are stored before its assignments are published, so
+    /// whoever finds the assignment finds the history that goes with it, or a later one.
+    fn takes_answered_offers(&self, offers: &OwnerOffers) -> Option<CheckpointLineage> {
         let answered = offers.scope.placement();
-        self.state_replica_assignment_is_current(&answered, &offers.owner)
-            && self.keeps_replica_copy(&answered)
+        if !self.state_replica_assignment_is_current(&answered, &offers.owner)
+            || !self.keeps_replica_copy(&answered)
+        {
+            return None;
+        }
+        Some(self.owner_lineage_of_unit(&offers.scope.unit))
     }
 
     /// Whether this node keeps a copy of the state `placement` places to take offers into. A
@@ -674,16 +720,22 @@ mod tests {
         );
         assert_eq!(ledger.newest(&offers), Some(refused));
 
-        assert_eq!(ledger.take_back(&offers, || false), Telling::Settled);
-        assert_eq!(ledger.take_back(&offers, || true), Telling::Start);
+        assert_eq!(ledger.take_back(&offers, || None), Telling::Settled);
+        assert_eq!(ledger.take_back(&offers, || Some(HISTORY)), Telling::Start);
         let ready = ledger.newest(&offers).assured("the answer is noted");
         assert_eq!(ready.answer, Answer::Ready);
         assert!(ready.number > refused.number);
-        assert_eq!(ledger.take_back(&offers, || true), Telling::Settled);
+        assert_eq!(
+            ledger.take_back(&offers, || Some(HISTORY)),
+            Telling::Settled
+        );
         assert!(ledger.heard(&offers, ready.number));
 
         assert_eq!(ledger.newest(&offers), None);
-        assert_eq!(ledger.take_back(&offers, || true), Telling::Settled);
+        assert_eq!(
+            ledger.take_back(&offers, || Some(HISTORY)),
+            Telling::Settled
+        );
     }
 
     /// An offer the replica lets go although it takes the owner's offers by now is answered with
@@ -725,11 +777,14 @@ mod tests {
             ledger.offer_let_go(&former, HISTORY, || false),
             Telling::Start
         );
-        assert_eq!(ledger.not_ready().count(), 2);
-        assert_eq!(ledger.take_back(&current, || true), Telling::Settled);
+        assert_eq!(ledger.refused().count(), 2);
+        assert_eq!(
+            ledger.take_back(&current, || Some(HISTORY)),
+            Telling::Settled
+        );
         let ready = ledger.newest(&current).assured("the answer is noted");
         assert_eq!(ready.answer, Answer::Ready);
-        assert!(ledger.not_ready().eq([former]));
+        assert!(ledger.refused().eq([former]));
     }
 
     /// A replica that can take the offers of several owners again tells them in the order in which
@@ -749,44 +804,112 @@ mod tests {
             );
         }
 
-        assert!(ledger.not_ready().eq(refused));
+        assert!(ledger.refused().eq(refused));
     }
 
-    /// A replica that refused an owner's offers for the rest of its run never takes that back, and
-    /// tells the owner once. An owner that starts anew begins a later history and knows nothing of
-    /// it, so what the replica does with that history's offers is answered anew.
+    /// A replica that refused an owner's offers for the rest of its run goes on refusing those of
+    /// that history, whatever its schedule says of the offers. It takes offers again once its
+    /// schedule names a later history, in which the owner makes every offer anew.
     #[test]
     fn a_refusal_for_good_holds_for_the_owners_history() {
         let ledger = ReplicaReadinessLedger::default();
         let offers = offers_of("node-1");
 
-        assert_eq!(ledger.refuse_for_good(&offers, HISTORY), Telling::Start);
+        assert_eq!(
+            ledger.refuse_for_good(&offers, HISTORY, || HISTORY),
+            Telling::Start
+        );
         let refused = ledger.newest(&offers).assured("the answer is noted");
         assert_eq!(
             refused.answer.as_remote(),
             nervix_interconnect::ReplicaReadiness::NotReady
         );
         assert!(ledger.heard(&offers, refused.number));
-        assert_eq!(ledger.refuse_for_good(&offers, HISTORY), Telling::Settled);
         assert_eq!(
             ledger.offer_let_go(&offers, HISTORY, || true),
             Telling::Settled
         );
-        assert_eq!(ledger.take_back(&offers, || true), Telling::Settled);
-        assert_eq!(ledger.not_ready().count(), 0);
+        assert_eq!(
+            ledger.take_back(&offers, || Some(HISTORY)),
+            Telling::Settled
+        );
+        assert_eq!(ledger.take_back(&offers, || None), Telling::Settled);
         assert_eq!(ledger.newest(&offers), Some(refused));
+        assert!(ledger.refused().eq([offers.clone()]));
 
         assert_eq!(
-            ledger.refuse_for_good(&offers, LATER_HISTORY),
+            ledger.take_back(&offers, || Some(LATER_HISTORY)),
             Telling::Start
         );
-        let refused_again = ledger.newest(&offers).assured("the answer is noted");
-        assert!(refused_again.number > refused.number);
+        let ready = ledger.newest(&offers).assured("the answer is noted");
+        assert_eq!(ready.answer, Answer::Ready);
+        assert!(ready.number > refused.number);
+        assert_eq!(ledger.refused().count(), 0);
+    }
+
+    /// The owner went on into a later history before the replica's schedule named it, and a copy
+    /// the owner offered in it arrives damaged. The refusal is about the later history, so the
+    /// schedule that names it does not end the refusal, and neither does a copy of the history
+    /// before it that arrives damaged as well.
+    #[test]
+    fn a_refusal_in_a_history_the_schedule_does_not_name_yet_outlasts_its_installation() {
+        let ledger = ReplicaReadinessLedger::default();
+        let offers = offers_of("node-1");
+
         assert_eq!(
-            ledger.offer_let_go(&offers, HISTORY, || true),
+            ledger.refuse_for_good(&offers, LATER_HISTORY, || HISTORY),
+            Telling::Start
+        );
+        assert_eq!(
+            ledger.refuse_for_good(&offers, HISTORY, || HISTORY),
+            Telling::Settled,
+            "the task that is telling the owner tells it the newer answer too"
+        );
+        let refused = ledger.newest(&offers).assured("the answer is noted");
+
+        assert_eq!(
+            ledger.take_back(&offers, || Some(LATER_HISTORY)),
             Telling::Settled
         );
-        assert_eq!(ledger.newest(&offers), Some(refused_again));
+        assert_eq!(ledger.newest(&offers), Some(refused));
+    }
+
+    /// The replica's schedule names a later history of the owner already, and a copy the owner
+    /// offered in the one before arrives damaged. The replica refuses nothing: the owner makes every
+    /// offer anew once it goes on into the later history, and nobody would take the refusal back.
+    #[test]
+    fn a_copy_of_a_history_that_is_over_refuses_nothing() {
+        let ledger = ReplicaReadinessLedger::default();
+        let offers = offers_of("node-1");
+
+        assert_eq!(
+            ledger.refuse_for_good(&offers, HISTORY, || LATER_HISTORY),
+            Telling::Settled
+        );
+        assert_eq!(ledger.newest(&offers), None);
+    }
+
+    /// Another damaged copy shows that the owner went on offering after the replica refused every
+    /// copy for good. So the replica tells it once more, under a new number.
+    #[test]
+    fn an_owner_that_goes_on_offering_is_told_of_a_refusal_for_good_again() {
+        let ledger = ReplicaReadinessLedger::default();
+        let offers = offers_of("node-1");
+
+        assert_eq!(
+            ledger.refuse_for_good(&offers, HISTORY, || HISTORY),
+            Telling::Start
+        );
+        let first = ledger.newest(&offers).assured("the answer is noted");
+        assert!(ledger.heard(&offers, first.number));
+
+        assert_eq!(
+            ledger.refuse_for_good(&offers, HISTORY, || HISTORY),
+            Telling::Start
+        );
+        let second = ledger.newest(&offers).assured("the answer is noted");
+        assert_eq!(second.answer, first.answer);
+        assert!(second.number > first.number);
     }
 
     /// An answer that nothing could send leaves its note, and the next answer is told again.
@@ -800,6 +923,6 @@ mod tests {
             Telling::Start
         );
         ledger.stopped_telling(&offers);
-        assert_eq!(ledger.take_back(&offers, || true), Telling::Start);
+        assert_eq!(ledger.take_back(&offers, || Some(HISTORY)), Telling::Start);
     }
 }

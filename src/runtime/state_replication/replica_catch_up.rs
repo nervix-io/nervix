@@ -312,6 +312,9 @@ impl Runtime {
         };
         let mut steps = checkpoints.plan(named).into_iter();
         let mut running = FuturesUnordered::new();
+        // The newest history of the owner in which this round refused its later offers. One refusal
+        // covers every branch, however many copies of the round this node could not keep.
+        let mut refused = None;
         loop {
             nervix_primitives::task::consume_budget().await;
             while running.len() < self.inner.data_plane.catch_up_concurrency().arch_into() {
@@ -328,6 +331,13 @@ impl Runtime {
             let Some(settled) = running.next().await else {
                 return;
             };
+            let history = settled.step.target.lineage;
+            if let StepOutcome::NotKept(_) = settled.outcome
+                && refused < Some(history)
+            {
+                self.refuse_offers_for_good(owner.node(), branch_lru, history);
+                refused = Some(history);
+            }
             checkpoints.settle(settled.step, settled.outcome);
         }
     }
@@ -500,10 +510,8 @@ impl Runtime {
             Ok(None) => return StepOutcome::Settled(held),
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to sync replicated branch state");
-                // A copy that arrived damaged, or that this node's store failed to take, is never
-                // fetched again: the replica stops taking the entity's offers.
                 if StateReplicationError::declines_later_offers(&error) {
-                    self.refuse_offers_for_good(owner.node(), branch_lru, step.target.lineage);
+                    return StepOutcome::NotKept(held);
                 }
                 return StepOutcome::Failed(Some(held));
             }
@@ -528,14 +536,11 @@ impl Runtime {
             }
             Err(error) => {
                 warn!(error = %format_args!("{error:#}"), "failed to install replicated branch state checkpoint");
-                // A store that failed a write takes none after it, so this replica cannot take
-                // the owner's offers of the entity any more.
-                if matches!(
-                    error.current_context(),
-                    RuntimeStateOperationError::Persistence
-                ) {
-                    self.refuse_offers_for_good(owner.node(), branch_lru, step.target.lineage);
-                } else if self
+                // This node's store did not take the copy.
+                if let RuntimeStateOperationError::Persistence = error.current_context() {
+                    return StepOutcome::NotKept(held);
+                }
+                if self
                     .inner
                     .fault_injection
                     .state_replica_installation_fails()

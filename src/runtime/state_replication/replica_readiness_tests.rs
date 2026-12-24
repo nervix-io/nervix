@@ -28,8 +28,9 @@ use crate::{
         kafka_offset_state::KafkaOffsetStateOriginator,
         state_checkpoint_transfer::CheckpointTransferError,
         test_fixtures::{
-            ReplicaAndOwner, domain, loopback_member, named, scheduled_model,
-            tenant_parametrizer_schedule, test_execution_revision,
+            ReplicaAndOwner, branch_lifecycle_snapshot, domain, loopback_member, named,
+            scheduled_model, string_branch_key, tenant_parametrizer_schedule,
+            test_execution_revision,
         },
     },
 };
@@ -213,6 +214,80 @@ impl ReplicaAndOwner {
         self.runtime.say_ready_if_declined(&self.owner, &position());
     }
 
+    /// The replica fetches the copies of three branches of a deduplicator, which all arrive
+    /// damaged, and tells the owner once that it takes no more of them. The placement is that of
+    /// the deduplicator's list of branches, for which the replica answers.
+    async fn replica_receives_damaged_copies(&mut self) -> RuntimeStatePlacement {
+        let schema = SchemaFingerprint::from_digest([7; 32]);
+        let branches = placement(
+            RuntimeState::BranchLru { schema },
+            ModelKind::Deduplicator,
+            "dedup_orders",
+        );
+        publish_assignment(
+            &self.runtime,
+            &branches,
+            identity_of(schema),
+            &self.owner,
+            &self.replica,
+        );
+        let lifecycle = self.runtime.replicated_branch_lifecycle(&branches);
+        let tenants = ["acme", "beta", "gamma"].map(|tenant| string_branch_key("tenant", tenant));
+        self.runtime
+            .install_replica_branch_lru_snapshot(
+                &branches,
+                &lifecycle,
+                branch_lifecycle_snapshot(1, &tenants),
+            )
+            .assured("the list of the deduplicator's branches installs");
+        for tenant in tenants {
+            lifecycle.announce_branch(
+                tenant,
+                AnnouncedCheckpoint {
+                    state: RuntimeState::Deduplicator { schema },
+                    revision: rev(1),
+                },
+            );
+        }
+        self.runtime
+            .catch_up_replica_branches(
+                &DamagingOwner(self.owner.clone()),
+                &branches,
+                &lifecycle,
+                &mut ReplicaBranchCheckpoints::default(),
+                Some(RuntimeStateKind::Deduplicator),
+                CatchUpRound::Offered,
+            )
+            .await;
+        let refused = self
+            .next_answer()
+            .await
+            .expect("a replica that received a damaged copy refuses the next ones");
+        assert_eq!(refused.placement, branches.to_remote());
+        assert_eq!(refused.readiness, ReplicaReadiness::NotReady);
+        assert_eq!(
+            refused.counter, 1,
+            "one refusal covers every copy of a round"
+        );
+        branches
+    }
+
+    /// The replica installs a schedule in which nothing changed for it but the history of the owner
+    /// of `placement`'s unit, which is `history` now.
+    fn replica_installs_a_later_history(
+        &self,
+        placement: &RuntimeStatePlacement,
+        history: CheckpointLineage,
+    ) {
+        let runs_nothing_here = PlannedClusterRevision::of(&ClusterSchedule::default())
+            .assured("an empty schedule has a complete revision plan");
+        self.runtime.install_checkpoint_lineages(
+            &BTreeMap::from([(placement.unit_ref(), history)]),
+            &runs_nothing_here,
+            &self.replica,
+        );
+    }
+
     /// What the owner hears next of whether its replica takes the offers of some state.
     async fn next_answer(&mut self) -> Option<StateReplicaReadiness> {
         let heard = self.owner_hears(PATIENCE).await?;
@@ -335,44 +410,7 @@ async fn a_replica_whose_unit_was_put_back_tells_the_owner_it_refused_meanwhile(
 #[nervix_primitives::test]
 async fn a_replica_that_received_a_damaged_copy_refuses_offers_for_the_rest_of_its_run() {
     let mut nodes = ReplicaAndOwner::connected().await;
-    let schema = SchemaFingerprint::from_digest([7; 32]);
-    let branches = placement(
-        RuntimeState::BranchLru { schema },
-        ModelKind::Deduplicator,
-        "dedup_orders",
-    );
-    publish_assignment(
-        &nodes.runtime,
-        &branches,
-        identity_of(schema),
-        &nodes.owner,
-        &nodes.replica,
-    );
-    let lifecycle = nodes.runtime.replicated_branch_lifecycle(&branches);
-    lifecycle.announce_branch(
-        None,
-        AnnouncedCheckpoint {
-            state: RuntimeState::Deduplicator { schema },
-            revision: rev(1),
-        },
-    );
-    nodes
-        .runtime
-        .catch_up_replica_branches(
-            &DamagingOwner(nodes.owner.clone()),
-            &branches,
-            &lifecycle,
-            &mut ReplicaBranchCheckpoints::default(),
-            Some(RuntimeStateKind::Deduplicator),
-            CatchUpRound::Offered,
-        )
-        .await;
-    let refused = nodes
-        .next_answer()
-        .await
-        .expect("a replica that received a damaged copy refuses the next ones");
-    assert_eq!(refused.placement, branches.to_remote());
-    assert_eq!(refused.readiness, ReplicaReadiness::NotReady);
+    let branches = nodes.replica_receives_damaged_copies().await;
 
     nodes.runtime.say_ready_where_declined();
     nodes.runtime.say_ready_if_declined(&nodes.owner, &branches);
@@ -388,6 +426,25 @@ async fn a_replica_that_received_a_damaged_copy_refuses_offers_for_the_rest_of_i
         position().to_remote(),
         "the replica takes back that it refuses the copies of which one arrived damaged"
     );
+    nodes.shut_down().await;
+}
+
+/// Copies arrive damaged, so their replica refuses every later one. Then the owner goes on into a
+/// later history without a new run, as it does when its node applies only the last of several
+/// schedules that took the graph node away and gave it back. The owner keeps on record what its
+/// replica said, and it makes every offer anew. For the replica nothing but that history changes,
+/// so it tells the owner that it takes offers again.
+#[nervix_primitives::test]
+async fn a_replica_that_received_a_damaged_copy_takes_those_of_its_owners_later_history() {
+    let mut nodes = ReplicaAndOwner::connected().await;
+    let branches = nodes.replica_receives_damaged_copies().await;
+
+    nodes.replica_installs_a_later_history(&branches, CheckpointLineage::new(1));
+    let next = nodes.next_answer().await.expect(
+        "the owner is in a later history and still takes its replica for one that is not ready",
+    );
+    assert_eq!(next.placement, branches.to_remote());
+    assert_eq!(next.readiness, ReplicaReadiness::Ready);
     nodes.shut_down().await;
 }
 

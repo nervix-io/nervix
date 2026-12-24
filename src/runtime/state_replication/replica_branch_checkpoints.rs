@@ -141,6 +141,10 @@ pub(super) enum StepOutcome {
     /// The step failed before it completed. The branch is looked at again in the next round, with
     /// what this node was found to hold, when the step got that far.
     Failed(Option<Held>),
+    /// The copy the step fetched cannot be kept: it arrived damaged, or this node's store did not
+    /// take it. The branch is looked at again like one whose step failed, and the replica refuses
+    /// the owner's later offers of the entity. This node was found to hold this before.
+    NotKept(Held),
 }
 
 impl Held {
@@ -354,6 +358,7 @@ impl ReplicaBranchCheckpoints {
                 (Some(held), true)
             }
             StepOutcome::Failed(held) => (held, true),
+            StepOutcome::NotKept(held) => (Some(held), true),
         };
         if let Some(held) = held {
             let state = step.state;

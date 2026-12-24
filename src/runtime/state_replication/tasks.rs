@@ -1316,6 +1316,10 @@ impl Runtime {
             self.announce_state_assignments();
         }
         self.continue_held_lifecycles(&continuing_lineages);
+        // An owner that goes on into a later history keeps on record that this node refused its
+        // offers for good in the one before. Where the placement stayed put, nothing but this has
+        // this node look at that refusal again.
+        self.say_ready_where_declined();
     }
 
     /// The announcements of every change of a state assignment this node published.
@@ -1685,6 +1689,17 @@ impl Runtime {
     ) -> CheckpointLineage {
         self.checkpoint_lineage_for_unit(unit, UnitHistory::LocalRun, CheckpointLineage::new(0))
             .current()
+    }
+
+    /// The history of the committed owner of `unit`, as the schedule this node read last names it.
+    /// A unit without a committed owner is in the first history.
+    pub(super) fn owner_lineage_of_unit(&self, unit: &DomainNodeUnitRef) -> CheckpointLineage {
+        self.checkpoint_lineage_for_unit(
+            unit,
+            UnitHistory::CommittedOwner,
+            CheckpointLineage::new(0),
+        )
+        .current()
     }
 
     /// The placement of runtime state of `state` for `branch_key` in `unit`, in the identity the

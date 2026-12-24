@@ -208,26 +208,31 @@ fn unparametrized_work_is_caught_up_whatever_the_lifecycle_names() {
     );
 }
 
+/// A step can fail on the way, or its copy cannot be kept. The branch is looked at again either way.
 #[test]
 fn a_failed_step_is_planned_again_with_what_was_learned() {
-    let catalog = BranchCheckpointCatalog::with_epoch(1);
-    let acme = tenant("acme");
-    let _entry = catalog.register(acme.clone(), state(), 4);
-    let lifecycle = named(std::slice::from_ref(&acme));
-    let mut replica = ReplicaBranchCheckpoints::default();
-    read_catalog(&mut replica, &catalog);
-    replica.follow_lifecycle(None, &lifecycle);
+    let held = Held::Revision(rev(2));
+    for outcome in [StepOutcome::Failed(Some(held)), StepOutcome::NotKept(held)] {
+        let catalog = BranchCheckpointCatalog::with_epoch(1);
+        let acme = tenant("acme");
+        let _entry = catalog.register(acme.clone(), state(), 4);
+        let lifecycle = named(std::slice::from_ref(&acme));
+        let mut replica = ReplicaBranchCheckpoints::default();
+        read_catalog(&mut replica, &catalog);
+        replica.follow_lifecycle(None, &lifecycle);
 
-    let planned = replica.plan(&lifecycle);
-    assert_eq!(planned, vec![step(&acme, None, 4)]);
-    for failed in planned {
-        replica.settle(failed, StepOutcome::Failed(Some(Held::Revision(rev(2)))));
+        let planned = replica.plan(&lifecycle);
+        assert_eq!(planned, vec![step(&acme, None, 4)]);
+        for failed in planned {
+            replica.settle(failed, outcome);
+        }
+
+        assert_eq!(
+            replica.plan(&lifecycle),
+            vec![step(&acme, Some(held), 4)],
+            "{outcome:?}"
+        );
     }
-
-    assert_eq!(
-        replica.plan(&lifecycle),
-        vec![step(&acme, Some(Held::Revision(rev(2))), 4)]
-    );
 }
 
 /// Each node installs a schedule on its own, so a replica can read of the state of a reset before
