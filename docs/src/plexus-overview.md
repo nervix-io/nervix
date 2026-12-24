@@ -429,7 +429,10 @@ is refused at once and the transaction keeps what it holds, so run them after `C
 A `STOP` or a `SYNC` waits with no time limit and is ended by its id from any session:
 `CANCEL '<id>';` calls it off, and `ENFORCE '<id>';` forces a `STOP` through. `SHOW OPERATIONS;`
 lists every operation that waits, with its id and what it waits for. See [Ending A Waiting
-Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand).
+Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand). A `DELETE ... STATE` can
+wait too, but it has no id: it ends with Ctrl-C in the command line client, with the session that
+sent it, or after the `CANCEL AFTER <duration>` it was written with ([Ending A Change
+Early](state-inspection.md#ending-a-change-early)).
 `SHOW TRANSACTIONS;` and `DESCRIBE TRANSACTION` run separately beside an attached
 transaction without entering its queue or changing its binding. Use `SHOW TRANSACTIONS;`
 to inspect live transactions and retained outcomes. See
@@ -1133,6 +1136,22 @@ domain, outside domain transactions; continuations issued before it are refused 
 
 A relocation `<selection>` is a kind-qualified list, `<kind> <name>[, ...]`, or a directed corridor,
 `FROM <kind> <name>[, ...] TO <kind> <name>[, ...]`.
+
+State statements, which change rows a running graph keeps:
+
+```plexus,ignore
+DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];
+DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];
+```
+
+The condition is that of `<state table clauses>`, so a `SHOW` with the same condition lists beforehand
+the rows that will go, and without `WHERE` every row of every branch goes. The graph keeps running,
+and the reply reports each partition by itself. `CANCEL AFTER <duration>` ends the statement early and
+leaves the work it did in place. The statement runs on any node and outside a transaction, and any
+other state table refuses it. See [Delete Remembered
+Keys](processors.md#delete-remembered-keys), [Delete Materialized
+Records](relay.md#delete-materialized-records) and [Changing
+State](state-inspection.md#changing-state).
 
 For a wire schema, `<kind>` is the exact multi-word kind: `WIRE JSON SCHEMA`, `WIRE CBOR SCHEMA`,
 or `WIRE AVRO SCHEMA`. The same exact kind is required by `DROP`.

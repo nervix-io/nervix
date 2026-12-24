@@ -49,6 +49,7 @@ Usage:
   just chaos run returning-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run moved-branch --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run replaced-owner --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run replaced-state --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run surviving-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run reset-guest-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run missing-copy --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -58,6 +59,7 @@ Usage:
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run backup-moving-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-endpoint --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-confirmations --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -277,6 +279,10 @@ moved-branch  Window branches that a partition count change moves to new partiti
 replaced-owner  A window whose node is paused until another one replaces it, which returns as the
                 replica of its successor and takes over again once that one is lost, judged by an
                 exact result ledger (three-node)
+replaced-state  A window whose readings get a field and lose it again while the domain runs, a
+                deduplicator that gets another key, an inferencer bound to another version of its
+                model and a guest whose state is reset, whose node is killed after that, so their
+                copies go on, judged by exact result ledgers (three-node)
 surviving-copy  The loss of an owner whose two replicas saved its state at different versions,
                 after the owner and one replica restarted, judged by the complete rows of a
                 materialized relay and an exact delivery ledger, each beside a control domain
@@ -309,6 +315,10 @@ traded-keys  Changes of a partition count in which two partitions take keys over
 new-keys  New customers after a change of a partition count ended and DRAIN NODE moved the partitions
           that would have held them before, with the graph, sources and strict verdict of traded-keys
           (three-node)
+backup-moving-keys  A backup with a pause while the partitions of a changed count take customers over
+                    from each other, one node long before the others, and a copy restored from it,
+                    judged strictly: the copy still knows every customer, both domains deliver every
+                    order exactly once, and the change ends (three-node)
 paused-endpoint  Posts to an HTTP endpoint that keeps its records during a pause, each sent once,
                  while statements pause and rebuild its domain thirty times, judged strictly: every
                  post answered, none with 404 or 503, and every record answered 202 delivered
@@ -394,7 +404,7 @@ case "${command_name}" in
             stale-follower | former-owner-restart | cluster-restart)
                 exec "${script_dir}/run-recovery.sh" --scenario "${scenario}" "$@"
                 ;;
-            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | surviving-copy | reset-guest-copy | missing-copy | replaced-replica | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | crowded-relays)
+            stateful | repartition | database-failure | endpoints | binding-endpoints | lifetimes | domain-time | mixed-instability | backup-cycles | backup-fault | restore-fresh-cluster | restore-fault | restore-volume | graceful-stop | stopped-intake | stopped-poll | alteration-handover | key-failures | correlator-comparison | window-result | window-terminal | returning-branch | moved-branch | replaced-owner | replaced-state | surviving-copy | reset-guest-copy | missing-copy | replaced-replica | observed-handoff | relocated-chain | traded-keys | new-keys | paused-endpoint | stopped-requests | stopped-confirmations | iceberg-commit-drop | paused-subscriber | acknowledgements | inferencer-errors | state-defaults | crowded-relays)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             slow-replica)
@@ -404,7 +414,7 @@ case "${command_name}" in
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
-                | held-rows)
+                | held-rows | backup-moving-keys)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)

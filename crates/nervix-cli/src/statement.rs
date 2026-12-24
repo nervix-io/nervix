@@ -27,10 +27,12 @@ use error_stack::Report as StackReport;
 use nervix_client_core::{
     Client, ClientError as CoreClientError, CommandDisposition, CommandExecutionReference,
     CommandOutcome, Diagnostic, ExecutionHandle, LeaderRedirect, ResourceUploadIdentity, Restore,
-    SourceSpan, StatementDisposition, StatementOutcome, wire::CancellationStage,
+    SourceSpan, StatementDisposition, StatementOutcome, TransactionStatus, wire::CancellationStage,
 };
-use nervix_models::UploadResource;
-use nervix_plexus::client_statement::parse_upload_resource_query;
+use nervix_models::{Statement, UploadResource};
+use nervix_plexus::client_statement::{
+    ClientStatement, parse_client_statements, parse_upload_resource_query,
+};
 use nervix_primitives::sync::{
     Arc, CancellationToken,
     atomic::{AtomicBool, AtomicU64, Ordering},
@@ -62,6 +64,34 @@ enum StatementSource {
 pub(super) struct Repetition {
     pub(super) reference: Option<CommandExecutionReference>,
     pub(super) upload_identity: Option<ResourceUploadIdentity>,
+}
+
+/// Whether the server can still tell how a statement ended once its answer did not arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutcomeRecord {
+    /// The server keeps the outcome under the statement's execution reference.
+    Kept,
+    /// The server keeps nothing of a `DELETE ... STATE` it ran, so running it again is another
+    /// deletion.
+    NotKept,
+}
+
+impl OutcomeRecord {
+    /// The record of `query` as sent while the session is bound to `transaction`, if to any. An
+    /// active transaction refuses a `DELETE ... STATE`, and the server records that refusal like
+    /// the outcome of every other statement of the transaction.
+    fn of(query: &str, transaction: Option<&TransactionStatus>) -> Self {
+        if transaction.is_some_and(|transaction| transaction.lifecycle().is_active()) {
+            return Self::Kept;
+        }
+        let Ok(statements) = parse_client_statements(query) else {
+            return Self::Kept;
+        };
+        match statements.as_slice() {
+            [ClientStatement::Server(Statement::DeleteState(_))] => Self::NotKept,
+            _ => Self::Kept,
+        }
+    }
 }
 
 /// A statement whose outcome did not arrive when the REPL last ran it, kept so that running it
@@ -115,15 +145,16 @@ impl StatementRunner {
             described.discarded("describing an archive already printed why it failed");
             return Ok(end);
         }
+        let record = OutcomeRecord::of(&query, client.transaction_status().await.as_ref());
         let execution = self.execution_for(client, &query).await;
         let end = if let Some(restore) = restore::restore_statement(&query) {
             self.run_restore(client, &execution, &restore).await?
         } else if let Ok(upload) = parse_upload_resource_query(&query) {
             self.run_upload(client, &execution, upload).await?
         } else {
-            self.run_command(client, &execution, &query).await?
+            self.run_command(client, &execution, &query, record).await?
         };
-        if let RunEnd::Uncertain = end {
+        if let (RunEnd::Uncertain, OutcomeRecord::Kept) = (end, record) {
             self.uncertain = Some(UncertainStatement {
                 text: query.trim().to_string(),
                 execution,
@@ -174,6 +205,7 @@ impl StatementRunner {
         client: &Client,
         execution: &ExecutionHandle,
         query: &str,
+        record: OutcomeRecord,
     ) -> Result<RunEnd, StackReport<ClientError>> {
         let cancellation = CancellationToken::new();
         let wait = OperationWait::default();
@@ -212,6 +244,7 @@ impl StatementRunner {
                         interrupt?;
                         emit_terminal_line("interrupted: stopped waiting for the server's answer");
                         emit_terminal_line(self.command_recovery(
+                            record,
                             "the command may have been admitted",
                             execution.reference(),
                         ));
@@ -222,16 +255,22 @@ impl StatementRunner {
         };
         let outcome = match result {
             Ok(outcome) => outcome,
-            Err(report) => return self.command_failed(report),
+            Err(report) => return self.command_failed(record, report),
         };
         if streamed.load(Ordering::Acquire) && outcome.succeeded() {
             return Ok(RunEnd::of_command(&outcome.disposition));
         }
-        Ok(self.print_command_outcome(&outcome, query))
+        Ok(self.print_command_outcome(&outcome, query, record))
     }
 
-    /// Prints a command's outcome and returns the worst ending of its statements.
-    fn print_command_outcome(&self, outcome: &CommandOutcome, query: &str) -> RunEnd {
+    /// Prints a command's outcome, of which the server keeps `record`, and returns the worst ending
+    /// of its statements.
+    fn print_command_outcome(
+        &self,
+        outcome: &CommandOutcome,
+        query: &str,
+        record: OutcomeRecord,
+    ) -> RunEnd {
         let mut end = RunEnd::of_command(&outcome.disposition);
         if outcome.statements.is_empty() {
             print_outcome(&PrintedOutcome::of_command(outcome), query);
@@ -245,7 +284,11 @@ impl StatementRunner {
         if let (CommandDisposition::OutcomeUnknown(_), Some(reference)) =
             (&outcome.disposition, &outcome.execution_reference)
         {
-            emit_terminal_line(self.command_recovery("the command was admitted", reference));
+            emit_terminal_line(self.command_recovery(
+                record,
+                "the command was admitted",
+                reference,
+            ));
         }
         end
     }
@@ -254,6 +297,7 @@ impl StatementRunner {
     /// admitted it, not known yet, or failed.
     fn command_failed(
         &self,
+        record: OutcomeRecord,
         report: StackReport<CoreClientError>,
     ) -> Result<RunEnd, StackReport<ClientError>> {
         match report.current_context() {
@@ -268,9 +312,11 @@ impl StatementRunner {
             }
             CoreClientError::UncertainCommand { reference } => {
                 emit_terminal_line(format!("error: {report:#}"));
-                emit_terminal_line(
-                    self.command_recovery("the command may have been admitted", reference),
-                );
+                emit_terminal_line(self.command_recovery(
+                    record,
+                    "the command may have been admitted",
+                    reference,
+                ));
                 Ok(RunEnd::Uncertain)
             }
             CoreClientError::BackupDownload { reference } => {
@@ -342,7 +388,7 @@ impl StatementRunner {
         };
         let outcome = match result {
             Ok(outcome) => outcome,
-            Err(report) => return self.command_failed(report),
+            Err(report) => return self.command_failed(OutcomeRecord::Kept, report),
         };
         if outcome.succeeded() {
             emit_terminal_line(format!(
@@ -384,19 +430,35 @@ impl StatementRunner {
                 "interrupted: stopped streaming the restore archive, which the server may have \
                  received whole",
             );
-            emit_terminal_line(
-                self.command_recovery("the restore may have been admitted", execution.reference()),
-            );
+            emit_terminal_line(self.command_recovery(
+                OutcomeRecord::Kept,
+                "the restore may have been admitted",
+                execution.reference(),
+            ));
             return Ok(RunEnd::Uncertain);
         };
         match result {
             Ok(outcome) => Ok(restore::print_restore_outcome(&outcome)),
-            Err(report) => self.command_failed(report),
+            Err(report) => self.command_failed(OutcomeRecord::Kept, report),
         }
     }
 
-    /// How the operator recovers the outcome of a command that `admission` describes.
-    fn command_recovery(&self, admission: &str, reference: &CommandExecutionReference) -> String {
+    /// How the operator recovers the outcome of a command that `admission` describes, or finds out
+    /// what it did where no `record` of it is kept.
+    fn command_recovery(
+        &self,
+        record: OutcomeRecord,
+        admission: &str,
+        reference: &CommandExecutionReference,
+    ) -> String {
+        if let OutcomeRecord::NotKept = record {
+            return format!(
+                "outcome: not known; {admission}. The server keeps no outcome of a DELETE ... \
+                 STATE, so execution reference {reference} recovers none. A SHOW with the same \
+                 condition lists the rows that are left, and running the statement again deletes \
+                 them."
+            );
+        }
         match self.source {
             StatementSource::Prompt => format!(
                 "outcome: not known yet; {admission}. Run the same statement again to recover its \
@@ -533,6 +595,8 @@ struct PrintedOutcome<'a> {
     disposition: CommandDisposition,
     message: &'a str,
     diagnostics: &'a [Diagnostic],
+    /// Whether the message itself tells how each part of the statement ended.
+    tells_each_part: bool,
 }
 
 impl<'a> PrintedOutcome<'a> {
@@ -541,6 +605,7 @@ impl<'a> PrintedOutcome<'a> {
             disposition: outcome.disposition.clone(),
             message: &outcome.message,
             diagnostics: &outcome.diagnostics,
+            tells_each_part: outcome.state_change.is_some(),
         }
     }
 
@@ -558,7 +623,14 @@ impl<'a> PrintedOutcome<'a> {
             disposition,
             message: &outcome.message,
             diagnostics: &outcome.diagnostics,
+            tells_each_part: false,
         }
+    }
+
+    /// Whether an outcome that did not complete leaves its reader without a cause: it carries no
+    /// diagnostics, and its message does not tell how each part of the statement ended.
+    fn is_unexplained(&self) -> bool {
+        self.diagnostics.is_empty() && !self.tells_each_part
     }
 
     /// The lines printed for the outcome ahead of its diagnostics.
@@ -620,11 +692,10 @@ fn print_outcome(outcome: &PrintedOutcome<'_>, query_source: &str) {
         | CommandDisposition::ExecutionReferenceConflict(_)
         | CommandDisposition::ExecutionReferenceExpired
         | CommandDisposition::PreviewStale { .. } => {
-            if outcome.diagnostics.is_empty() {
+            if outcome.is_unexplained() {
                 emit_terminal_line("- no diagnostics provided");
-            } else {
-                print_diagnostics("remote", query_source, outcome.diagnostics);
             }
+            print_diagnostics("remote", query_source, outcome.diagnostics);
         }
     }
 }
@@ -709,7 +780,13 @@ fn diagnostic_range(source: &str, span: Option<SourceSpan>) -> Option<Range<usiz
 )]
 mod tests {
     use meticulous::ResultExt as _;
-    use nervix_models::ClusterNodeName;
+    use nervix_client_core::{TransactionLifecycle, TransactionPosition};
+    use nervix_models::{
+        ClusterNodeName, DomainName, FailedBranchChanges, ModelKind, ModelName, NodeRef,
+        PartitionChangeOutcome, PartitionStateChange, ProcessorStateSection,
+        StateChangeCancellation, StateChangeCounts, StateChangeOperation, StateChangeReport,
+        StateTable, Unit,
+    };
 
     use super::*;
 
@@ -793,6 +870,7 @@ mod tests {
             disposition,
             message,
             diagnostics: &[],
+            tells_each_part: false,
         }
         .summary()
     }
@@ -897,7 +975,10 @@ mod tests {
         let prompt = StatementRunner::at_prompt();
         let arguments = StatementRunner::for_arguments(Repetition::default());
 
-        let not_admitted = arguments.command_failed(cancelled(CancellationStage::BeforeAdmission));
+        let not_admitted = arguments.command_failed(
+            OutcomeRecord::Kept,
+            cancelled(CancellationStage::BeforeAdmission),
+        );
         assert_eq!(not_admitted.ok(), Some(RunEnd::Cancelled));
 
         let admitted = cancelled(CancellationStage::AfterAdmission).change_context(
@@ -906,12 +987,15 @@ mod tests {
             },
         );
         assert_eq!(
-            arguments.command_failed(admitted).ok(),
+            arguments.command_failed(OutcomeRecord::Kept, admitted).ok(),
             Some(RunEnd::Uncertain)
         );
 
         let stopped = StackReport::new(CoreClientError::CallCancelled);
-        assert_eq!(prompt.command_failed(stopped).ok(), Some(RunEnd::Uncertain));
+        assert_eq!(
+            prompt.command_failed(OutcomeRecord::Kept, stopped).ok(),
+            Some(RunEnd::Uncertain)
+        );
 
         let undelivered = StackReport::new(CoreClientError::RetryDeadline).change_context(
             CoreClientError::BackupDownload {
@@ -919,14 +1003,17 @@ mod tests {
             },
         );
         assert_eq!(
-            prompt.command_failed(undelivered).ok(),
+            prompt.command_failed(OutcomeRecord::Kept, undelivered).ok(),
             Some(RunEnd::Uncertain)
         );
 
         let refused = StackReport::new(CoreClientError::RetryDeadline);
-        assert_eq!(prompt.command_failed(refused).ok(), Some(RunEnd::Failed));
+        assert_eq!(
+            prompt.command_failed(OutcomeRecord::Kept, refused).ok(),
+            Some(RunEnd::Failed)
+        );
         let refused = StackReport::new(CoreClientError::RetryDeadline);
-        let Err(report) = arguments.command_failed(refused) else {
+        let Err(report) = arguments.command_failed(OutcomeRecord::Kept, refused) else {
             panic!("a failed request ends a run of arguments with its whole report");
         };
         assert!(matches!(report.current_context(), ClientError::Request));
@@ -938,14 +1025,18 @@ mod tests {
         let arguments = StatementRunner::for_arguments(Repetition::default());
         let reference = reference();
         assert_eq!(
-            arguments.command_recovery("the command may have been admitted", &reference),
+            arguments.command_recovery(
+                OutcomeRecord::Kept,
+                "the command may have been admitted",
+                &reference
+            ),
             format!(
                 "outcome: not known yet; the command may have been admitted. Run it again with \
                  --execution-reference {REFERENCE} to recover its outcome."
             )
         );
         assert_eq!(
-            prompt.command_recovery("the command was admitted", &reference),
+            prompt.command_recovery(OutcomeRecord::Kept, "the command was admitted", &reference),
             format!(
                 "outcome: not known yet; the command was admitted. Run the same statement again \
                  to recover its outcome under execution reference {REFERENCE}."
@@ -969,26 +1060,109 @@ mod tests {
     }
 
     #[test]
-    fn a_command_of_several_statements_ends_as_its_worst_statement() {
-        let statement = |disposition| StatementOutcome {
-            disposition,
-            message: String::new(),
-            diagnostics: Vec::new(),
+    fn a_state_deletion_whose_answer_was_lost_is_told_to_look_and_not_to_recover() {
+        let deletion =
+            "DELETE RELAY profiles MATERIALIZED STATE record WHERE branch.tenant = 'acme';";
+        let bound_to = |lifecycle| {
+            TransactionStatus::new(
+                "tx-1".to_string(),
+                DomainName::parse("default").assured("the test domain name is valid"),
+                lifecycle,
+                TransactionPosition::new(0),
+                0,
+            )
+            .assured("a transaction without statements is consistent")
         };
-        let outcome = CommandOutcome {
+        let ended = bound_to(TransactionLifecycle::Committed);
+        for unrecorded in [deletion, "DELETE DEDUPLICATOR seen_txns STATE keys;"] {
+            for transaction in [None, Some(&ended)] {
+                assert_eq!(
+                    OutcomeRecord::of(unrecorded, transaction),
+                    OutcomeRecord::NotKept,
+                    "{unrecorded} in {transaction:?}"
+                );
+            }
+            // An open transaction refuses the statement, and the refusal can be recovered.
+            for lifecycle in [TransactionLifecycle::Open, TransactionLifecycle::Committing] {
+                let transaction = bound_to(lifecycle);
+                assert_eq!(
+                    OutcomeRecord::of(unrecorded, Some(&transaction)),
+                    OutcomeRecord::Kept,
+                    "{unrecorded} in {transaction:?}"
+                );
+            }
+        }
+        for recorded in [
+            "CREATE RESOURCE orders_model;",
+            "SHOW DEDUPLICATOR seen_txns STATE keys;",
+            "BEGIN; DELETE DEDUPLICATOR seen_txns STATE keys; COMMIT;",
+            "no statement",
+        ] {
+            assert_eq!(
+                OutcomeRecord::of(recorded, None),
+                OutcomeRecord::Kept,
+                "{recorded}"
+            );
+        }
+        for runner in [
+            StatementRunner::at_prompt(),
+            StatementRunner::for_arguments(Repetition::default()),
+        ] {
+            assert_eq!(
+                runner.command_recovery(
+                    OutcomeRecord::of(deletion, None),
+                    "the command may have been admitted",
+                    &reference(),
+                ),
+                format!(
+                    "outcome: not known; the command may have been admitted. The server keeps no \
+                     outcome of a DELETE ... STATE, so execution reference {REFERENCE} recovers \
+                     none. A SHOW with the same condition lists the rows that are left, and \
+                     running the statement again deletes them."
+                )
+            );
+        }
+    }
+
+    /// A deletion that `CANCEL AFTER` ended once partition 0 was done and before partition 1 began.
+    fn half_done_deletion() -> StateChangeReport {
+        let name = ModelName::parse("seen_txns").assured("the test entity name is valid");
+        StateChangeReport {
+            target: NodeRef::new(ModelKind::Deduplicator, name),
+            table: StateTable::Section(ProcessorStateSection::Keys),
+            operation: StateChangeOperation::Delete,
+            partitions: vec![
+                PartitionStateChange {
+                    unit: Unit::partition(0),
+                    counts: StateChangeCounts {
+                        branches_examined: 2,
+                        branches_changed: 1,
+                        rows_changed: 4,
+                        rows_in_flight: 0,
+                    },
+                    outcome: PartitionChangeOutcome::Applied,
+                },
+                PartitionStateChange {
+                    unit: Unit::partition(1),
+                    counts: StateChangeCounts::default(),
+                    outcome: PartitionChangeOutcome::Cancelled(
+                        StateChangeCancellation::LimitPassed,
+                    ),
+                },
+            ],
+            failed_branches: FailedBranchChanges::default(),
+        }
+    }
+
+    /// The outcome of a command that carries nothing beside its disposition and text.
+    fn plain_outcome(disposition: CommandDisposition, message: &str) -> CommandOutcome {
+        CommandOutcome {
             execution_reference: Some(reference()),
             origin: None,
-            disposition: CommandDisposition::Completed {
-                already_existed: false,
-            },
-            message: String::new(),
+            disposition,
+            message: message.to_string(),
             diagnostics: Vec::new(),
-            statements: vec![
-                statement(StatementDisposition::Completed {
-                    already_existed: false,
-                }),
-                statement(StatementDisposition::Failed),
-            ],
+            statements: Vec::new(),
             transaction: None,
             transaction_admission: None,
             inspection: None,
@@ -1002,12 +1176,76 @@ mod tests {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
             sync_report: None,
+        }
+    }
+
+    #[test]
+    fn a_command_of_several_statements_ends_as_its_worst_statement() {
+        let statement = |disposition| StatementOutcome {
+            disposition,
+            message: String::new(),
+            diagnostics: Vec::new(),
         };
+        let completed = CommandDisposition::Completed {
+            already_existed: false,
+        };
+        let mut outcome = plain_outcome(completed, "");
+        outcome.statements = vec![
+            statement(StatementDisposition::Completed {
+                already_existed: false,
+            }),
+            statement(StatementDisposition::Failed),
+        ];
         let runner = StatementRunner::for_arguments(Repetition::default());
         assert_eq!(
-            runner.print_command_outcome(&outcome, "CREATE DOMAIN a; CREATE DOMAIN b;"),
+            runner.print_command_outcome(
+                &outcome,
+                "CREATE DOMAIN a; CREATE DOMAIN b;",
+                OutcomeRecord::Kept,
+            ),
             RunEnd::Failed
         );
+    }
+
+    #[test]
+    fn a_state_change_that_stopped_part_way_fails_the_run_and_shows_every_partition() {
+        let query = "DELETE DEDUPLICATOR seen_txns STATE keys CANCEL AFTER 10s;";
+        let runner = StatementRunner::for_arguments(Repetition::default());
+
+        let applied = "deleted 4 rows of table 'keys' of deduplicator 'seen_txns' in 1 of 2 \
+                       examined branches\npartition 0: deleted 4 rows in 1 of 2 examined branches";
+        let completed = CommandDisposition::Completed {
+            already_existed: false,
+        };
+        let mut outcome = plain_outcome(completed, applied);
+        let mut report = half_done_deletion();
+        report.partitions.truncate(1);
+        outcome.state_change = Some(Box::new(report));
+        assert_eq!(PrintedOutcome::of_command(&outcome).summary(), [applied]);
+        assert_eq!(
+            runner.print_command_outcome(&outcome, query, OutcomeRecord::NotKept),
+            RunEnd::Completed
+        );
+
+        let cancelled = "cancelled in 1 of 2 partitions: the statement's CANCEL AFTER passed; \
+                         deleted 4 rows of table 'keys' of deduplicator 'seen_txns' in 1 of 2 \
+                         examined branches\npartition 0: deleted 4 rows in 1 of 2 examined \
+                         branches\npartition 1: deleted 0 rows in 0 of 0 examined branches; \
+                         cancelled: the statement's CANCEL AFTER passed";
+        let mut outcome = plain_outcome(CommandDisposition::Failed, cancelled);
+        outcome.state_change = Some(Box::new(half_done_deletion()));
+        let printed = PrintedOutcome::of_command(&outcome);
+        assert_eq!(printed.summary(), [format!("error: {cancelled}")]);
+        // The message told how each partition ended, so no line says that a cause is missing.
+        assert!(!printed.is_unexplained());
+        assert_eq!(
+            runner.print_command_outcome(&outcome, query, OutcomeRecord::NotKept),
+            RunEnd::Failed
+        );
+
+        let refused = plain_outcome(CommandDisposition::Failed, "the statement was refused");
+        assert!(PrintedOutcome::of_command(&refused).is_unexplained());
     }
 }

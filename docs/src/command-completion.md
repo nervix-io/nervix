@@ -210,6 +210,10 @@ waits for the selected guest-state generation to be durable and its replacement 
 Retrying an admitted reference resumes or reads the original outcome; an expired reference cannot
 start another destructive reset. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
 
+`DELETE ... STATE` is no part of a transaction and records no outcome. A client that lost the reply
+and sends the statement again runs it again, on the rows that match then. See [Ending A Change
+Early](./state-inspection.md#ending-a-change-early).
+
 ## Application progress
 
 Each node owns one record bound to its full process incarnation. Its four phases record the newest
@@ -370,6 +374,21 @@ sequenceDiagram
 The barrier targets the command's authoritative revision and required effect. Later changes in an
 unrelated domain do not move that target. Local observations never repair state as a side effect;
 recovery and application owners perform repair before declaring readiness.
+
+### Waiting for another node's part
+
+Every node also applies each committed revision in the background, and that application waits at the
+same two barriers. Suppose one of three nodes cannot swap a processor. The other two have prepared
+the revision, and their preparation barrier ends with the first node's failure. They did their part,
+so starting over would change nothing.
+
+Such a node waits instead, with no deadline and no retry timer. It follows the same records through
+every failure they report, and goes on with the revision once all live nodes prepared it, or made it
+ready if this node already did. It waits the same way after a barrier that ended at its deadline. An
+election or a change of the live nodes makes the wait look again, and ends it only when nothing is
+left to wait for. A newer commit ends the wait too, because the node then applies the newer
+revision. The node that failed keeps retrying on its own reconciliation cadence, so the change
+completes on every node as soon as one of its attempts succeeds.
 
 ## Transactions
 

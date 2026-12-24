@@ -705,6 +705,7 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::Backup(_) => "BACKUP",
         Statement::Restore(_) => "RESTORE",
         Statement::ResetWasmState(_) => "RESET WASM PROCESSOR STATE",
+        Statement::DeleteState(_) => "DELETE STATE",
         Statement::DropNode(_) => "DROP NODE",
         Statement::CordonNode(_) => "CORDON",
         Statement::UncordonNode(_) => "UNCORDON",

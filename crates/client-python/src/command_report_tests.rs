@@ -41,6 +41,7 @@ fn outcome(
         restore: None,
         drop_report: Some(Box::new(drop_report)),
         stop_report: Some(Box::new(stop_report)),
+        state_change: None,
         sync_report: Some(Box::new(sync_report)),
     })
 }

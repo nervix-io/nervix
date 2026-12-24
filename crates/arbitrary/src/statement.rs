@@ -13,7 +13,7 @@ use nervix_models::{
     AlterSchemaOperation, AlterTransportIngestorOperation, AlterWireSchema,
     AlterWireSchemaOperation, Backup, BackupCapture, BackupResources, BackupScope, BinaryOperator,
     BuiltinFunctionName, ClientIngestorEntity, CordonNode, CreateDomain, CreateResource,
-    CreateStatement, CreateUser, DescribeClient, DescribeCluster, DescribeCorrelator,
+    CreateStatement, CreateUser, DeleteState, DescribeClient, DescribeCluster, DescribeCorrelator,
     DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint, DescribeIngestor,
     DescribeJunction, DescribeLicense, DescribeLookup, DescribeParametrizer, DescribePlacement,
     DescribeReingestor, DescribeRelay, DescribeReorderer, DescribeResource, DescribeTransaction,
@@ -35,7 +35,7 @@ use nervix_models::{
     StateBranchField, StateBranchSelection, StateInspectedProcessor, Statement, StopDomain,
     SubscriptionBinding, SubscriptionLiteral, SyslogIngestorEntity, TransactionInspectionRequest,
     TransactionInspectionTarget, TransactionOperationNumber, UncordonNode, UploadResource,
-    WasmStateInspectionFormat, WebsocketsIngestorEntity, ZeroMqIngestorEntity,
+    WaitLimit, WasmStateInspectionFormat, WebsocketsIngestorEntity, ZeroMqIngestorEntity,
 };
 use strum::IntoEnumIterator as _;
 
@@ -192,6 +192,7 @@ pub enum StatementVariant {
     ShowOperations,
     AlterClient,
     RotateContinuationSecret,
+    DeleteState,
     SyncDomain,
 }
 
@@ -271,6 +272,7 @@ impl StatementVariant {
             Statement::ShowRelayMaterializedState(_) => Self::ShowRelayMaterializedState,
             Statement::ShowProcessorState(_) => Self::ShowProcessorState,
             Statement::ShowWasmProcessorState(_) => Self::ShowWasmProcessorState,
+            Statement::DeleteState(_) => Self::DeleteState,
             Statement::ShowClusterStatus(_) => Self::ShowClusterStatus,
             Statement::ShowNodes(_) => Self::ShowNodes,
             Statement::ShowTransactions(_) => Self::ShowTransactions,
@@ -893,13 +895,7 @@ impl Arbitrary<'_> {
                 })
             }
             StatementVariant::ShowProcessorState => {
-                let processor = match self.entropy.byte() % 5 {
-                    0 => StateInspectedProcessor::Reorderer(self.name()),
-                    1 => StateInspectedProcessor::Correlator(self.name()),
-                    2 => StateInspectedProcessor::Deduplicator(self.name()),
-                    3 => StateInspectedProcessor::WindowProcessor(self.name()),
-                    _ => StateInspectedProcessor::Inferencer(self.name()),
-                };
+                let processor = self.state_inspected_processor();
                 let (table, where_clause, page, format) =
                     self.state_table_clauses(processor.model_kind());
                 Statement::ShowProcessorState(ShowProcessorState {
@@ -921,6 +917,16 @@ impl Arbitrary<'_> {
                         InspectionFormat::Text => WasmStateInspectionFormat::Text,
                         InspectionFormat::Json => WasmStateInspectionFormat::Jsonl,
                     },
+                })
+            }
+            StatementVariant::DeleteState => {
+                let target = self.state_table_target();
+                let table = self.state_table_name(target.model_kind());
+                Statement::DeleteState(DeleteState {
+                    target,
+                    table,
+                    where_clause: self.entropy.flag().then(|| self.state_table_condition()),
+                    cancel_after: self.wait_limit().map(WaitLimit::after),
                 })
             }
             StatementVariant::ShowClusterStatus => Statement::ShowClusterStatus(ShowClusterStatus),
@@ -1043,6 +1049,36 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// A stateful processor of any kind whose state tables a statement names.
+    pub(crate) fn state_inspected_processor(&mut self) -> StateInspectedProcessor {
+        match self.entropy.byte() % 5 {
+            0 => StateInspectedProcessor::Reorderer(self.name()),
+            1 => StateInspectedProcessor::Correlator(self.name()),
+            2 => StateInspectedProcessor::Deduplicator(self.name()),
+            3 => StateInspectedProcessor::WindowProcessor(self.name()),
+            _ => StateInspectedProcessor::Inferencer(self.name()),
+        }
+    }
+
+    /// A state table name no clause keyword spells: one a graph node of `kind` offers, or any other.
+    fn state_table_name(&mut self, kind: ModelKind) -> FieldName {
+        let offered = kind.state_tables().collect::<Vec<_>>();
+        if !offered.is_empty() && self.entropy.flag() {
+            let pick = usize::from(self.entropy.byte()) % offered.len();
+            return FieldName::parse(offered[pick].name())
+                .assured("offered state table names are valid");
+        }
+        let candidate: FieldName = self.name();
+        if ["for", "where", "limit", "after", "format", "cancel"]
+            .iter()
+            .any(|reserved| candidate.as_str().eq_ignore_ascii_case(reserved))
+        {
+            FieldName::parse("custom_table").assured("fixed fallback table name")
+        } else {
+            candidate
+        }
+    }
+
     /// A non-reserved state table name and clauses for `SHOW ... STATE <table> [WHERE ...]`.
     fn state_table_clauses(
         &mut self,
@@ -1053,21 +1089,7 @@ impl Arbitrary<'_> {
         Option<nervix_models::StateInspectionPageRequest>,
         InspectionFormat,
     ) {
-        let offered = nervix_models::fixed_state_tables(kind);
-        let table = if !offered.is_empty() && self.entropy.flag() {
-            let pick = usize::from(self.entropy.byte()) % offered.len();
-            FieldName::parse(offered[pick]).assured("offered state table names are valid")
-        } else {
-            let candidate: FieldName = self.name();
-            if ["for", "where", "limit", "after", "format"]
-                .iter()
-                .any(|reserved| candidate.as_str().eq_ignore_ascii_case(reserved))
-            {
-                FieldName::parse("custom_table").assured("fixed fallback table name")
-            } else {
-                candidate
-            }
-        };
+        let table = self.state_table_name(kind);
         let where_clause = self.entropy.flag().then(|| self.state_table_condition());
         let page = if self.entropy.flag() {
             Some(nervix_models::StateInspectionPageRequest {

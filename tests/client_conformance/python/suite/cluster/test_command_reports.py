@@ -1,6 +1,6 @@
-"""The typed reports of a DROP, a STOP and a SYNC: what a dropped entity discarded, how a stop ended
-and what it cut, and how far each partition of a domain came. Each test creates the graph it drops,
-stops or saves."""
+"""The typed reports of a DROP, a STOP, a DELETE of state rows and a SYNC: what a dropped entity
+discarded, how a stop ended and what it cut, what each partition changed, and how far each partition
+of a domain came. Each test creates its own graph."""
 
 from __future__ import annotations
 
@@ -115,6 +115,101 @@ def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut(
         assert isinstance(report, nx.StopReport)
         assert report.ending == nx.StopEnding.ENFORCED_BY_OPERATOR
         assert report.enforcing_request == enforced.execution_reference
+
+
+def readings_seen_by_a_deduplicator(session: nx.Session, domain: str, unique: str) -> str:
+    """A deduplicator that has let one reading of each of four sensors through and remembers it in the
+    sensor's own branch. The first sensor's reading is zero. Returns the deduplicator's name."""
+
+    deduplicator = f"seen_{unique}"
+    for statement in (
+        f"CREATE SCHEMA signal_{unique} ( sensor U32, reading I64 );",
+        f"CREATE SCHEMA sensor_{unique} ( sensor U32 );",
+        f"CREATE SCHEMA reading_key_{unique} ( reading I64 );",
+        f"""CREATE PARAMETRIZER by_sensor_{unique} SCHEMA sensor_{unique}
+            TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;""",
+        f"CREATE RELAY signals_{unique} SCHEMA signal_{unique} PARAMETRIZED BY by_sensor_{unique};",
+        f"CREATE RELAY fresh_{unique} SCHEMA signal_{unique} PARAMETRIZED BY by_sensor_{unique};",
+        f"""CREATE CLIENT PRODUCER INGESTOR signals_in_{unique}
+            FROM SCHEMA signal_{unique}
+              MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+            ON QUIESCE SUSPEND
+            TIMESTAMP NOW TO signals_{unique} INHERIT ALL
+            PARAMETRIZED BY by_sensor_{unique} SET sensor = message.sensor FLUSH IMMEDIATE;""",
+        f"""CREATE DEDUPLICATOR {deduplicator} FROM signals_{unique}
+            DEDUPLICATE ON SCHEMA reading_key_{unique} INHERIT reading MAX TIME 1h
+            PARAMETRIZED BY by_sensor_{unique} TO fresh_{unique} INHERIT ALL FLUSH IMMEDIATE;""",
+    ):
+        completed(session, statement)
+    fields = nx.Fields()
+    fields.add("sensor", nx.FieldType.U32)
+    fields.add("reading", nx.FieldType.I64)
+    with session.open_ingestor(
+        domain, f"signals_in_{unique}", fields, batches=1, bytes=1 << 20, cancel=deadline()
+    ) as producer:
+        builder = nx.BatchBuilder(producer.schema, 4)
+        builder.fixed(0, 0, struct.pack("=4I", 1, 2, 3, 4))
+        builder.fixed(1, 0, struct.pack("=4q", 0, 4, 5, 8))
+        submission = producer.submit(builder.finish(), cancel=deadline())
+        outcome = producer.rejoin(submission, cancel=deadline())
+        assert outcome.result == nx.SubmissionResult.COMPLETED
+    return deduplicator
+
+
+def test_a_state_change_report_says_what_each_partition_changed(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    deduplicator = readings_seen_by_a_deduplicator(session, cluster.domain, unique)
+    # ANCHOR: state_change
+    # One sensor's reading is zero, so the condition cannot be evaluated in that sensor's branch,
+    # which keeps its key. The other three sensors' keys go.
+    outcome = execute(
+        session, f"DELETE DEDUPLICATOR {deduplicator} STATE keys WHERE 100 / state.reading > 10;"
+    )
+    assert outcome.disposition == nx.Disposition.FAILED
+    report = outcome.state_change
+    assert isinstance(report, nx.StateChangeReport)
+    assert (report.entity_kind, report.entity) == ("DEDUPLICATOR", deduplicator)
+    assert (report.table, report.operation) == ("keys", nx.StateChangeOperation.DELETE)
+    (failed,) = report.failed_branches
+    assert isinstance(failed, nx.FailedBranchChange)
+    assert failed.failure == nx.StateChangeFailure.CONDITION_FAILED
+    # A branch key can be sensitive, so its fingerprint names the branch.
+    assert failed.branch is not None and len(failed.branch) == 32
+    assert report.failed_branches_not_shown == 0
+    for change in report.partitions:
+        assert isinstance(change, nx.PartitionStateChange)
+        if change.partition == failed.partition:
+            assert change.outcome == nx.PartitionChangeOutcome.FAILED
+            assert change.failure == nx.StateChangeFailure.CONDITION_FAILED
+        else:
+            assert change.outcome == nx.PartitionChangeOutcome.APPLIED
+            assert change.failure is None
+    assert sum(change.rows_changed for change in report.partitions) == 3
+    # ANCHOR_END: state_change
+    assert [change.partition for change in report.partitions] == [0, 1]
+    assert sum(change.branches_examined for change in report.partitions) == 4
+    assert sum(change.branches_changed for change in report.partitions) == 3
+    assert all(change.rows_in_flight == 0 for change in report.partitions)
+    assert all(change.cancellation is None for change in report.partitions)
+    assert outcome.drop_report is None
+
+    cancelled = execute(
+        session, f"DELETE DEDUPLICATOR {deduplicator} STATE keys CANCEL AFTER 0s;"
+    )
+    assert cancelled.disposition == nx.Disposition.FAILED
+    assert cancelled.state_change is not None
+    assert cancelled.state_change.failed_branches == []
+    for change in cancelled.state_change.partitions:
+        assert change.outcome == nx.PartitionChangeOutcome.CANCELLED
+        assert change.cancellation == nx.StateChangeCancellation.LIMIT_PASSED
+        assert (change.branches_examined, change.rows_changed) == (0, 0)
+
+    applied = completed(session, f"DELETE DEDUPLICATOR {deduplicator} STATE keys;").state_change
+    assert applied is not None
+    assert {change.outcome for change in applied.partitions} == {nx.PartitionChangeOutcome.APPLIED}
+    assert sum(change.rows_changed for change in applied.partitions) == 1
+    assert execute(session, "SHOW NODES;").state_change is None
 
 
 def test_a_sync_report_says_how_far_each_partition_came(

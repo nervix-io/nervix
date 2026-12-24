@@ -45,6 +45,7 @@ mod outcome;
 mod producer;
 mod schema;
 mod session;
+mod state_change;
 mod submission;
 mod suggestions;
 
@@ -160,7 +161,10 @@ pub use inspection::{
 };
 pub use nervix_client_host::{
     DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection, Inspection,
-    InspectionUnitKind, OwnershipStateComponent, PartitionSyncOutcome, StopCutKind, StopCutReason,
-    StopEnding, StopReport, SyncEnding, SyncFailure, SyncLevel, SyncReport, SyncWaitKind,
+    InspectionUnitKind, OwnershipStateComponent, PartitionChangeOutcome, PartitionSyncOutcome,
+    StateChangeCancellation, StateChangeFailure, StateChangeOperation, StateChangeReport,
+    StopCutKind, StopCutReason, StopEnding, StopReport, SyncEnding, SyncFailure, SyncLevel,
+    SyncReport, SyncWaitKind,
 };
 pub use node_inspection::*;
+pub use state_change::*;

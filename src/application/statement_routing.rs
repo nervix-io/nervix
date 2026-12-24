@@ -51,10 +51,14 @@ pub(in crate::application) fn requires_request_domain(statement: &Statement) -> 
     )
 }
 
+/// Whether a statement is refused before it is dispatched when its domain does not exist. A
+/// statement that changes state rows checks its domain itself, once its own wait for this node to
+/// catch up is over.
 pub(in crate::application) fn requires_existing_domain(statement: &Statement) -> bool {
     match statement {
         Statement::MutateEntityLabels(edit) => return edit.entity.requires_selected_domain(),
         Statement::ShowLabels(show) => return show.entity.requires_selected_domain(),
+        Statement::DeleteState(_) => return false,
         _ => {}
     }
     !matches!(
@@ -123,12 +127,14 @@ pub(in crate::application) fn requires_leader(statement: &Statement) -> bool {
             | Statement::ShowRelayMaterializedState(_)
             | Statement::ShowProcessorState(_)
             | Statement::ShowWasmProcessorState(_)
+            | Statement::DeleteState(_)
     )
 }
 
 /// Whether a statement this node answers itself reads graph definitions or domains, and so waits
 /// until this node has caught up with a majority and published the registry view of that revision.
-/// The cluster diagnostics describe this node's own recovery, and answer at once.
+/// The cluster diagnostics describe this node's own recovery, and answer at once. A statement that
+/// changes state rows waits by itself, because calling it off and its own limit end that wait too.
 pub(in crate::application) fn waits_for_admitted_view(statement: &Statement) -> bool {
     !requires_leader(statement)
         && !matches!(
@@ -138,6 +144,7 @@ pub(in crate::application) fn waits_for_admitted_view(statement: &Statement) -> 
                 | Statement::DescribeCluster(_)
                 | Statement::DescribeLicense(_)
                 | Statement::ShowTransactions(_)
+                | Statement::DeleteState(_)
         )
 }
 
@@ -181,9 +188,10 @@ mod tests {
 
     use meticulous::ResultExt as _;
     use nervix_models::{
-        AlterCluster, ClientName, ClusterParameterChange, ClusterParameterUpdates, DescribeClient,
-        DescribeCluster, EntityLabelTarget, InspectionFormat, ModelKind, ModelName, NodeRef,
-        ShowLabels, SyncDomain, SyncLevel, SyncTarget,
+        AlterCluster, ClientName, ClusterParameterChange, ClusterParameterUpdates, DeleteState,
+        DescribeClient, DescribeCluster, EntityLabelTarget, FieldName, InspectionFormat, ModelKind,
+        ModelName, NodeRef, RelayName, ShowLabels, StateTableTarget, SyncDomain, SyncLevel,
+        SyncTarget,
     };
 
     use super::*;
@@ -224,6 +232,25 @@ mod tests {
         assert!(requires_existing_domain(&statement));
         assert!(!requires_leader(&statement));
         assert!(!is_persistent_statement(&statement));
+    }
+
+    #[test]
+    fn a_change_of_state_rows_runs_on_any_node_and_leaves_nothing_to_replay() {
+        let statement = Statement::DeleteState(DeleteState {
+            target: StateTableTarget::MaterializedRelay(
+                RelayName::parse("profiles").assured("profiles is a valid relay name"),
+            ),
+            table: FieldName::parse("record").assured("record is a valid table name"),
+            where_clause: None,
+            cancel_after: None,
+        });
+        assert!(requires_request_domain(&statement));
+        assert!(!requires_leader(&statement));
+        assert!(!is_persistent_statement(&statement));
+        // It can be called off while it waits for this node to catch up, so it waits and checks
+        // its domain itself.
+        assert!(!waits_for_admitted_view(&statement));
+        assert!(!requires_existing_domain(&statement));
     }
 
     #[test]

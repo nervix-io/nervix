@@ -58,6 +58,7 @@ fn outcome(
         restore: None,
         drop_report: drop_report.map(Box::new),
         stop_report: stop_report.map(Box::new),
+        state_change: None,
         sync_report: sync_report.map(Box::new),
     })
 }

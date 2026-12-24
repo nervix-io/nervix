@@ -287,6 +287,7 @@ impl Serving {
                 | DrainWatch::DropReport(_)
                 | DrainWatch::PartitionTransition(_)
                 | DrainWatch::RecordDelivery(_)
+                | DrainWatch::StateChange(_)
                 | DrainWatch::PublicationRehearsal(_)
                 | DrainWatch::UnitSync(_)
                 | DrainWatch::UnitCopy(_) => {

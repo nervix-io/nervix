@@ -34,6 +34,7 @@ use nervix_interconnect::{
     domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
     domain_sync::{UnitCopyRequest, UnitCopyStatus, UnitSyncRequest, UnitSyncStatus},
     entity_drop::{DropReportAnswer, DropReportRequest},
+    state_change::{StateChangeRunAnswer, StateChangeRunRequest},
 };
 use nervix_primitives::{
     sync::{Arc, CancellationToken, Notify, blocking::Mutex, watch},
@@ -208,6 +209,27 @@ impl AskedDrain for StopReportRequest {
     }
 }
 
+impl AskedDrain for StateChangeRunRequest {
+    type Status = StateChangeRunAnswer;
+
+    const KIND: &'static str = "state change run";
+
+    fn domain(&self) -> &DomainName {
+        &self.domain
+    }
+
+    fn into_watch(self) -> DrainWatch {
+        DrainWatch::StateChange(self)
+    }
+
+    fn status_of(status: DrainStatus) -> Option<Self::Status> {
+        match status {
+            DrainStatus::StateChange(answer) => Some(answer),
+            _ => None,
+        }
+    }
+}
+
 impl AskedDrain for UnitSyncRequest {
     type Status = UnitSyncStatus;
 
@@ -362,8 +384,9 @@ impl Drop for RegisteredQuestion {
 
 /// When a coordinator asks a node again after the node's question ended without an answer.
 /// Nothing is asked again on a timer. An operation with a ceiling ends a wait for an event that
-/// never comes by it. The rehearsal of a failed topology publication has none, and ends once an
-/// input of that publication changes. A `SYNC` has none either, and waits until it is cancelled.
+/// never comes by it, and a statement that changes state ends one when it is cancelled. The
+/// rehearsal of a failed topology publication has none, and ends once an input of that publication
+/// changes. A `SYNC` has none either, and waits until it is cancelled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::application) enum AskAgain {
     /// At once.
@@ -999,6 +1022,9 @@ impl SessionServiceImpl {
             DrainWatch::RecordDelivery(request) => {
                 match self.answer_record_delivery(request).await? {}
             }
+            DrainWatch::StateChange(request) => Ok(DrainStatus::StateChange(
+                self.answer_state_change_run(request).await,
+            )),
             DrainWatch::PublicationRehearsal(request) => {
                 self.answer_publication_rehearsal(request).await?;
                 Ok(DrainStatus::PublicationRehearsal)
@@ -1039,7 +1065,6 @@ impl SessionServiceImpl {
 
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
     use nervix_interconnect::{
         DomainDrainStatusEnvelope, DrainStatus, EntityDrainRequest, EntityDrainStatusEnvelope,
         PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PausedDomainDrainRequest,
@@ -1048,15 +1073,16 @@ mod tests {
         domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
         domain_sync::{UnitCopyRequest, UnitCopyStatus, UnitSyncRequest, UnitSyncStatus},
         entity_drop::{DropReportAnswer, DropReportRequest},
+        state_change::{StateChangeRunAnswer, StateChangeRunRequest},
     };
     use nervix_models::{ModelKind, ModelName, NodeRef, Unit, UnitPartitionCounts};
 
-    use super::AskedDrain;
+    use super::*;
 
     /// Which questions take `status` as theirs, in the order entity gate, paused domain, backup
-    /// cut, drop report, stop drain, stop report, partition transition, publication rehearsal, unit
-    /// sync and unit copy.
-    fn takers(status: &DrainStatus) -> [bool; 10] {
+    /// cut, drop report, stop drain, stop report, partition transition, state change run,
+    /// publication rehearsal, unit sync and unit copy.
+    fn takers(status: &DrainStatus) -> [bool; 11] {
         [
             EntityDrainRequest::status_of(status.clone()).is_some(),
             PausedDomainDrainRequest::status_of(status.clone()).is_some(),
@@ -1065,6 +1091,7 @@ mod tests {
             StopDrainRequest::status_of(status.clone()).is_some(),
             StopReportRequest::status_of(status.clone()).is_some(),
             PartitionTransitionDrainRequest::status_of(status.clone()).is_some(),
+            StateChangeRunRequest::status_of(status.clone()).is_some(),
             PublicationRehearsalRequest::status_of(status.clone()).is_some(),
             UnitSyncRequest::status_of(status.clone()).is_some(),
             UnitCopyRequest::status_of(status.clone()).is_some(),
@@ -1122,6 +1149,7 @@ mod tests {
                 },
             }],
         };
+        let changed = StateChangeRunAnswer::Unknown;
 
         let synced = UnitSyncStatus::Reached { confirmed: 2 };
         let copied = UnitCopyStatus::Held;
@@ -1134,6 +1162,7 @@ mod tests {
             DrainStatus::StopDrain(stopping.clone()),
             DrainStatus::StopReport(stopped.clone()),
             DrainStatus::PartitionTransition(settled.clone()),
+            DrainStatus::StateChange(changed.clone()),
             DrainStatus::PublicationRehearsal,
             DrainStatus::UnitSync(synced.clone()),
             DrainStatus::UnitCopy(copied),
@@ -1141,7 +1170,7 @@ mod tests {
         .iter()
         .enumerate()
         {
-            let mut only_its_own = [false; 10];
+            let mut only_its_own = [false; 11];
             only_its_own[position] = true;
             assert_eq!(takers(status), only_its_own, "{status:?}");
         }
@@ -1175,6 +1204,10 @@ mod tests {
                 settled.clone()
             )),
             Some(settled)
+        );
+        assert_eq!(
+            StateChangeRunRequest::status_of(DrainStatus::StateChange(changed.clone())),
+            Some(changed)
         );
         assert_eq!(
             UnitSyncRequest::status_of(DrainStatus::UnitSync(synced.clone())),

@@ -833,6 +833,8 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
   if (dropped !== null) lines.push(...dropReportLines(dropped));
   const stopped = outcome.stopReport();
   if (stopped !== null) lines.push(...stopReportLines(stopped));
+  const changed = outcome.stateChange();
+  if (changed !== null) lines.push(...stateChangeLines(changed));
   const synced = outcome.syncReport();
   if (synced !== null) lines.push(...syncReportLines(synced));
   const state = outcome.state();
@@ -951,6 +953,47 @@ function stopReportLines(report: wire.StopReport): string[] {
       );
     }
   }
+  return lines;
+}
+
+/** Renders how a statement's change of one partition ended. */
+function partitionChangeText(change: wire.PartitionStateChange): string {
+  switch (change.outcomeType()) {
+    case wire.PartitionChangeOutcome.PartitionChangeApplied:
+      return 'applied';
+    case wire.PartitionChangeOutcome.PartitionChangeCancelled: {
+      const cancelled = member(change.outcome(new wire.PartitionChangeCancelled()) as wire.PartitionChangeCancelled | null);
+      return `cancelled cause=${wire.StateChangeCancellation[member(cancelled.cause())]}`;
+    }
+    case wire.PartitionChangeOutcome.PartitionChangeFailed: {
+      const failed = member(change.outcome(new wire.PartitionChangeFailed()) as wire.PartitionChangeFailed | null);
+      return `failed failure=${wire.StateChangeFailure[member(failed.failure())]}`;
+    }
+    default:
+      throw new Error(`undeclared partition change outcome ${change.outcomeType()}`);
+  }
+}
+
+/** Renders what a statement changed in a state table, by unit, and the branches it failed on. */
+function stateChangeLines(report: wire.StateChangeReport): string[] {
+  const lines = [
+    `STATE_CHANGE entity=${entityText(member(report.entity()))} table=${report.stateTable()} operation=${wire.StateChangeOperation[member(report.operation())]}`,
+  ];
+  for (let index = 0; index < report.partitionsLength(); index += 1) {
+    const change = member(report.partitions(index));
+    lines.push(
+      `STATE_CHANGE_UNIT placement=${statePlacement(change)} branches_examined=${change.branchesExamined()} branches_changed=${change.branchesChanged()} rows_changed=${change.rowsChanged()} rows_in_flight=${change.rowsInFlight()} outcome=${partitionChangeText(change)}`,
+    );
+  }
+  for (let index = 0; index < report.failedBranchesLength(); index += 1) {
+    const failed = member(report.failedBranches(index));
+    const fingerprint = failed.branch();
+    const branch = fingerprint === null ? 'unparametrized' : branchFingerprint(fingerprint);
+    lines.push(
+      `STATE_CHANGE_FAILED placement=${statePlacement(failed)} branch=${branch} failure=${wire.StateChangeFailure[member(failed.failure())]}`,
+    );
+  }
+  lines.push(`STATE_CHANGE_NOT_SHOWN branches=${report.failedBranchesNotShown()}`);
   return lines;
 }
 
@@ -1860,9 +1903,9 @@ run.then(
 const optionalNumber = (value: bigint | number | null): string => (value === null ? 'none' : `${value}`);
 
 /** A branch fingerprint, which must be exactly 32 bytes. */
-function wasmFingerprint(fingerprint: wire.Fingerprint | null): string {
+function branchFingerprint(fingerprint: wire.Fingerprint | null): string {
   const bytes = member(member(fingerprint).bytesArray());
-  if (bytes.length !== 32) throw new Error('a WASM branch is not a 32-byte fingerprint');
+  if (bytes.length !== 32) throw new Error('a branch is not a 32-byte fingerprint');
   return hex(bytes);
 }
 
@@ -1872,6 +1915,8 @@ function statePlacement(
     | wire.WasmStateBranchRecord
     | wire.DescribeUnitRecord
     | wire.DescribeParametrizerUnit
+    | wire.PartitionStateChange
+    | wire.FailedBranchChange
     | wire.PartitionSync,
 ): string {
   let placement = 'single';
@@ -2068,7 +2113,7 @@ function wasmUnitLines(state: wire.WasmUnitStateFacts): string[] {
       case wire.WasmStateScope.WasmUnparametrizedScope: scope = 'unparametrized'; break;
       case wire.WasmStateScope.WasmBranchScope: {
         const value = member(reset.scope(new wire.WasmBranchScope()) as wire.WasmBranchScope | null);
-        scope = `branch:${wasmFingerprint(value.branch())}`; break;
+        scope = `branch:${branchFingerprint(value.branch())}`; break;
       }
       case wire.WasmStateScope.WasmAllBranchesScope: scope = 'all_branches'; break;
       default: throw new Error('unknown WASM reset scope');
@@ -2081,7 +2126,7 @@ function wasmUnitLines(state: wire.WasmUnitStateFacts): string[] {
 function wasmBranchLines(entry: wire.WasmBranchStateFacts): string[] {
   const lines: string[] = [];
   const fingerprint = entry.branch();
-  const branch = fingerprint === null ? 'unparametrized' : wasmFingerprint(fingerprint);
+  const branch = fingerprint === null ? 'unparametrized' : branchFingerprint(fingerprint);
   const checkpoint = entry.checkpoint();
   if (checkpoint !== null) {
     lines.push(`STATE_WASM_CHECKPOINT branch=${branch} generation=${checkpoint.generation()} committed=${optionalNumber(checkpoint.committedRevision())} latest=${optionalNumber(checkpoint.latestRevision())} stage=${wire.WasmCheckpointStage[member(checkpoint.stage())]} required=${optionalNumber(checkpoint.requiredReplicas())} confirmed=${optionalNumber(checkpoint.confirmedReplicas())}`);

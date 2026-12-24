@@ -2140,6 +2140,110 @@ table StopReport {
   nodes: [NodeStopReport] (required);
 }
 
+// ---------------------------------------------------------------------------------------------
+// State change report
+// ---------------------------------------------------------------------------------------------
+
+/// What a statement does with the rows it selects in a state table.
+enum StateChangeOperation : ubyte {
+  /// DELETE: the rows go.
+  Delete
+}
+
+/// Why a statement did not finish its change of a partition.
+enum StateChangeCancellation : ubyte {
+  /// The client cancelled the statement, or its session ended.
+  Requested,
+  /// The statement's CANCEL AFTER passed.
+  LimitPassed,
+  /// A change of the domain redefined or removed the graph node, or gave its parametrizer other
+  /// partitions.
+  TargetChanged
+}
+
+/// Why a branch, or a partition as a whole, could not be changed.
+enum StateChangeFailure : ubyte {
+  /// The condition could not be evaluated on a row of the branch, so none of its rows changed.
+  ConditionFailed,
+  /// A row of the branch needs more memory for the condition than the node can ever give one
+  /// evaluation, so none of the branch's rows changed.
+  RowsTooLarge,
+  /// The branch's task ended before the change was done, so whether its rows changed is not
+  /// known.
+  Interrupted,
+  /// The node that runs the partition refused the change.
+  Refused
+}
+
+/// Every branch of the partition was changed as the statement asks.
+table PartitionChangeApplied {}
+
+/// The statement ended before it reached every branch. The branches it changed stay changed.
+table PartitionChangeCancelled {
+  /// Required.
+  cause: StateChangeCancellation = null;
+}
+
+/// At least one branch could not be changed, and the statement reached all the others. With the
+/// reason Refused the partition's node refused the change instead, and the branches it had not
+/// reached stay as they were.
+table PartitionChangeFailed {
+  /// Required. The first such branch's reason, or Refused.
+  failure: StateChangeFailure = null;
+}
+
+/// How a statement's change of one partition ended.
+union PartitionChangeOutcome {
+  PartitionChangeApplied,
+  PartitionChangeCancelled,
+  PartitionChangeFailed
+}
+
+/// What a statement changed in one execution unit of the graph node.
+table PartitionStateChange {
+  unit: PlacementUnit (required);
+  /// Branches the statement reached, whether or not it selected a row of theirs. An
+  /// unparametrized graph node counts as one.
+  branches_examined: ulong;
+  /// Branches of which at least one row changed.
+  branches_changed: ulong;
+  rows_changed: ulong;
+  /// Selected rows the statement left alone because a message that brought them is still in
+  /// flight.
+  rows_in_flight: ulong;
+  outcome: PartitionChangeOutcome (required);
+}
+
+/// A branch on which a change went wrong. A branch key can be sensitive, so its fingerprint names
+/// the branch.
+table FailedBranchChange {
+  /// The unit that ran the branch when the change went wrong.
+  unit: PlacementUnit (required);
+  /// Absent for the one execution of an unparametrized graph node.
+  branch: Fingerprint;
+  /// Required.
+  failure: StateChangeFailure = null;
+}
+
+/// What a statement that changes a state table did, whether or not it finished.
+table StateChangeReport {
+  /// The graph node whose state the statement changed.
+  entity: NodeRef (required);
+  /// The state table of that kind of graph node, by the name its statements use. A field called
+  /// `table` would take the name of a method the Go generator gives every table.
+  state_table: string (required);
+  /// Required.
+  operation: StateChangeOperation = null;
+  /// One entry for each execution unit that holds state of the graph node, in strictly ascending
+  /// unit order: by the unit's kind, then by its number.
+  partitions: [PartitionStateChange] (required);
+  /// The first branches on which the change went wrong, at most 100, in strictly ascending order of
+  /// their unit and then of their fingerprint, an absent one first.
+  failed_branches: [FailedBranchChange] (required);
+  /// How many more branches the change went wrong on. Zero unless failed_branches names 100.
+  failed_branches_not_shown: ulong;
+}
+
 /// A state a graph node keeps. The server that runs the graph node saves it and its replicas copy
 /// it, unless the state has no saved form.
 enum OwnershipStateComponent : ubyte {
@@ -2409,6 +2513,9 @@ table CommandOutcome {
   drop_report: DropReport;
   /// Present when the command was a STOP whose stop ended. The message renders it too.
   stop_report: StopReport;
+  /// Present when the command changed the rows of a state table, also when it was cancelled or
+  /// failed on some of them. The message renders it too.
+  state_change: StateChangeReport;
   /// Present when the command was a SYNC that began, whether it reached its level, was called off or
   /// failed. The message renders it too.
   sync_report: SyncReport;

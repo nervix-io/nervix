@@ -160,7 +160,7 @@ impl SyncRun<'_> {
     ) -> SyncEnding {
         let service = self.service;
         let sync = self.sync;
-        let interrupted = admission.interrupted();
+        let interrupted = admission.called_off();
         let called_off = sync.called_off();
         let limit = async {
             let Some(after) = sync.cancel_after else {

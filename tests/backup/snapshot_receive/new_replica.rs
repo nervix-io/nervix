@@ -54,7 +54,7 @@ async fn replica_holds_both_branches(
 #[then(expr = "replica {string} eventually holds every row relay {string} has now")]
 async fn replica_holds_the_relays_rows(world: &mut ScenarioWorld, replica: String, relay: String) {
     let replica = expand_placeholders(world, &replica);
-    let file = domain_backup(world, &replica).await;
+    let file = domain_backup(world, &replica, LifecycleCapture::Paused).await;
     let domain = archived_domain(world, file).await;
     let start_version = domain.record.start_version;
     let mut rows = None;

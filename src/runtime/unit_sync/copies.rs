@@ -107,6 +107,16 @@ impl UnitCopies {
         });
     }
 
+    /// Forget what the task that copied the unit's branches held, because another task takes its
+    /// place under the identity a change gave the unit. The sync that follows the unit looks again
+    /// once that task has finished a round.
+    pub(in crate::runtime) fn forget_branches(&self) {
+        self.rounds.send_if_modified(|recorded| {
+            *recorded = None;
+            false
+        });
+    }
+
     /// Have the sync that follows the unit, if one does, look at what the unit's tasks hold now.
     pub(in crate::runtime) fn finish_round(&self) {
         if self.is_followed() {

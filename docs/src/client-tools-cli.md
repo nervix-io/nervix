@@ -212,6 +212,10 @@ it and reports what the server decided:
   `--command` exits with status `3`. Only a `SYNC` does not run on: it ends, the CLI prints its
   outcome, and `--command` exits with status `1`.
 - When the command finished before the cancellation took hold, the CLI prints its outcome as usual.
+- A `DELETE ... STATE` that began ends instead, and answers with its outcome: the CLI prints how many
+  rows each partition had changed by then, and `--command` exits with status `1`.
+  [Changing State](./state-inspection.md#changing-state) describes what such a statement leaves
+  changed.
 
 A second Ctrl-C stops waiting for the server's answer, which leaves the outcome not known. `UPLOAD
 RESOURCE` and `RESTORE` stream their archive on a call of their own, which a cancellation cannot
@@ -258,9 +262,11 @@ The REPL keeps only the last statement whose outcome was not known, and repeats 
 statement with the same text runs in the same domain; once that statement's outcome is known, the
 next run of it is a new command. A reference identifies one command: sending it with other text is
 refused as an execution reference conflict, and a reference past the server's retry validity is
-refused as expired, after which its outcome can no longer be recovered. An upload is recovered by
-its upload identity instead, as [Session And Transaction Statements](#session-and-transaction-statements)
-describes.
+refused as expired, after which its outcome can no longer be recovered. A `DELETE ... STATE` has no
+outcome to recover, because the server records nothing about it: sent again, it runs again, on the
+rows that match then. The CLI says so when its answer is lost, and the REPL runs a repeated one as a
+new statement. An upload is recovered by its upload identity instead, as [Session And Transaction
+Statements](#session-and-transaction-statements) describes.
 
 ## The Interactive REPL
 

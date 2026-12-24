@@ -27,7 +27,7 @@ use super::*;
 use crate::{
     DrainExchange, DrainProgress, DrainQuestion, DrainStatus, DrainUpdate, DrainWatch,
     InterconnectDuplexRequest, PoolClass, RemoteOperationFailure, RemoteOperationSubject,
-    backup::capture_properties::{assert_round_trip, malformed::WireDamage, property_runtime},
+    backup::capture_properties::{assert_round_trip, malformed::Damage, property_runtime},
 };
 
 const CLASS: PoolClass = <DrainExchange as InterconnectDuplexRequest>::CLASS;
@@ -291,7 +291,7 @@ fn bolero_unit_sync_messages_round_trip() {
 #[derive(Debug, bolero::TypeGenerator)]
 struct DamagedSyncCase {
     sync: SyncWireCase,
-    damage: WireDamage,
+    damage: Damage,
 }
 
 #[test]

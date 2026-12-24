@@ -57,12 +57,17 @@ branch_saves_cli() {
     run_cli "${branch_saves_domain}" "$1"
 }
 
-# Creates the domain, installs the scenario's graph in it and starts it.
+# Creates the domain, installs the scenario's graph in it and starts it. PREPARE, when named, gives
+# the new domain what the graph needs to find there.
 branch_saves_install() {
     local case_dir="$1"
+    local prepare="${2:-}"
     branch_saves_phase 'install the graph'
     failure_category=product
     cli_command "CREATE UNPACED DOMAIN ${branch_saves_domain};" >"${case_dir}/create-domain.txt" 2>&1
+    if [[ -n "${prepare}" ]]; then
+        "${prepare}"
+    fi
     cp "${script_dir}/fixtures/${branch_saves_scenario}.plexus" \
         "${artifact_dir}/fixtures/${branch_saves_scenario}.plexus"
     branch_saves_cli "$(<"${artifact_dir}/fixtures/${branch_saves_scenario}.plexus")" \
@@ -155,6 +160,46 @@ branch_saves_set_interval() {
     branch_saves_hold
 }
 
+# A node named node-N runs in the Compose service nervix-N.
+branch_saves_host() {
+    printf 'nervix-%s\n' "${1#node-}"
+}
+
+# Prints the nodes whose metrics, as capture_all_metrics recorded them into DIR, count a live branch
+# of the parametrizer: only the owner of its partition does.
+branch_saves_partition_nodes() {
+    local dir="$1"
+    local node branches
+    for node in "${node_names[@]}"; do
+        branches="$(metric_value "${dir}/metrics-$(branch_saves_host "${node}").txt" nervix_branches \
+            "domain=\"${branch_saves_domain}\"" "parametrizer=\"${branch_saves_parametrizer}\"")" || return 1
+        if [[ -n "${branches}" && "${branches}" != 0 ]]; then
+            printf '%s\n' "${node}"
+        fi
+    done
+}
+
+# True once exactly one node owns the partition, by every node's metrics recorded into DIR now. A
+# branch must be live.
+branch_saves_partition_owned() {
+    local dir="$1"
+    capture_all_metrics "${dir}" || return 1
+    local owners
+    owners="$(branch_saves_partition_nodes "${dir}")" || return 1
+    [[ -n "${owners}" && "${owners}" != *$'\n'* ]]
+}
+
+# Moves the graph nodes NODES names onto NODE. CASE_DIR keeps the answer as STEP.
+branch_saves_relocate() {
+    local case_dir="$1"
+    local step="$2"
+    local node="$3"
+    local nodes="$4"
+    branch_saves_cli "RELOCATE ${nodes} ONTO NODE ${node} IGNORE PREFERENCES;" \
+        >"${case_dir}/${step}.txt" 2>&1 \
+        || recovery_fail product "the RELOCATE of ${nodes} was refused; see ${branch_saves_scenario}/${step}.txt"
+}
+
 # Keeps what the window holds for each branch, and the branches the parametrizer lists, as LABEL.
 # The observation is evidence for the verdict's reader and never judged: a refused read is kept too.
 branch_saves_observe() {
@@ -175,6 +220,24 @@ branch_saves_crash() {
     node_fault_check_events "${case_dir}/crash"
 }
 
+# Reads every result TOPIC holds into FILE, in the order they came.
+branch_saves_read_topic() {
+    local topic="$1"
+    local file="$2"
+    local end
+    end="$(topic_end_offset "${topic}")" \
+        || recovery_fail observation "the end of ${topic} could not be read"
+    if ((end > 0)); then
+        kcat -q -b broker:9092 -C -t "${topic}" -p 0 -o beginning -c "${end}" \
+            >"${file}" 2>"${file%.ndjson}.stderr" \
+            || recovery_fail observation "the results of ${topic} could not be read"
+    else
+        : >"${file}"
+    fi
+    [[ "$(wc -l <"${file}")" -eq "${end}" ]] \
+        || recovery_fail observation "${topic} did not give its ${end} results"
+}
+
 # Reads the accepted records into CASE_DIR/accepted.ndjson and every result the window's topic holds
 # into CASE_DIR/totals.ndjson, derives the results the accepted records call for with the jq program
 # EXPECTED, and compares the two into CASE_DIR/totals.json.
@@ -184,22 +247,35 @@ branch_saves_read_ledgers() {
     burst_load_accepted "${branch_saves_scenario}" "${branch_saves_input_topic}" "${case_dir}/accepted.ndjson" \
         || recovery_fail observation 'the accepted-input ledger could not be read'
     jq -sc -f "${expected}" "${case_dir}/accepted.ndjson" >"${case_dir}/expected-totals.ndjson"
-    local end
-    end="$(topic_end_offset "${branch_saves_output_topic}")" \
-        || recovery_fail observation 'the result boundary could not be read'
-    if ((end > 0)); then
-        kcat -q -b broker:9092 -C -t "${branch_saves_output_topic}" -p 0 -o beginning -c "${end}" \
-            >"${case_dir}/totals.ndjson" 2>"${case_dir}/totals.stderr" \
-            || recovery_fail observation 'the result ledger could not be read'
-    else
-        : >"${case_dir}/totals.ndjson"
-    fi
-    [[ "$(wc -l <"${case_dir}/totals.ndjson")" -eq "${end}" ]] \
-        || recovery_fail observation "the result ledger does not hold its ${end} results"
+    branch_saves_read_topic "${branch_saves_output_topic}" "${case_dir}/totals.ndjson"
     local status=0
     "${script_dir}/verify-ledger.sh" "${case_dir}/expected-totals.ndjson" "${case_dir}/totals.ndjson" \
         "${case_dir}/totals.json" >"${case_dir}/totals.txt" 2>&1 || status=$?
     ((status <= 1)) || recovery_fail observation 'the result ledger could not be verified'
+}
+
+# Reads the ledgers of a window that takes three readings at a time, as branch_saves_read_ledgers
+# does, and the readings the window passed over into CASE_DIR/lost.json.
+branch_saves_read_readings() {
+    local case_dir="$1"
+    branch_saves_read_ledgers "${case_dir}" "${script_dir}/window-readings-expected.jq"
+    jq -nc --slurpfile accepted "${case_dir}/accepted.ndjson" --slurpfile totals "${case_dir}/totals.ndjson" \
+        -f "${script_dir}/window-readings-lost.jq" >"${case_dir}/lost.json" \
+        || recovery_fail observation 'the readings the window passed over could not be read'
+}
+
+# Judges a window that takes three readings at a time by its results alone, into
+# CASE_DIR/verdict.json: the results are exactly what the accepted readings call for. Records each
+# symptom as a finding.
+branch_saves_judge_readings() {
+    local case_dir="$1"
+    branch_saves_read_readings "${case_dir}"
+    jq -n -L "${script_dir}" --arg scenario "${branch_saves_scenario}" \
+        --slurpfile totals "${case_dir}/totals.json" --slurpfile lost "${case_dir}/lost.json" \
+        -f "${script_dir}/verify-window-readings.jq" \
+        >"${case_dir}/verdict.json" \
+        || recovery_fail observation "could not judge the ${branch_saves_scenario} evidence"
+    branch_saves_report "${case_dir}"
 }
 
 # Records the symptoms of CASE_DIR/verdict.json as the run's, each one as a finding.
@@ -209,6 +285,6 @@ branch_saves_report() {
     local symptom
     while IFS= read -r symptom; do
         recovery_finding "${case_dir}" "${symptom}; see ${branch_saves_scenario}/verdict.json"
-    done < <(jq -r '.symptoms[] | [.name, .event_id // empty, .readings[]?] | join(" ")' \
+    done < <(jq -r '.symptoms[] | [.name, .event_id // empty, .readings[]?, .branches[]?.branch] | join(" ")' \
         "${case_dir}/verdict.json")
 }

@@ -67,7 +67,7 @@ use super::{
     restore::ServerRestoreArchives,
     runtime_admission::RuntimeAdmission,
     service_tasks::ServiceTasks,
-    session::admission::{CancelledBeforeAdmission, RequestAdmission},
+    session::admission::{CallingOff, CancelledBeforeAdmission, RequestAdmission},
     statement_grammar::with_statement_grammar,
     subscription::{
         PendingSessionCommand, SessionCommandOperation, SessionSubscriptions, SessionView,
@@ -225,6 +225,8 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) subscription_sampler: SubscriptionSampler,
     pub(in crate::application) interconnect: Transport,
     pub(in crate::application) drain_peers: super::entity_gate::DrainPeers,
+    /// The runs of state changes other nodes asked this node for.
+    pub(in crate::application) state_change_runs: super::state_change::StateChangeRuns,
     /// The exchanges this node keeps open with other nodes for its revision barriers, shared by
     /// every barrier of the node. Also held by the task that keeps them open.
     pub(in crate::application) completion_exchanges: super::completion::CompletionExchanges,
@@ -1731,6 +1733,15 @@ impl SessionServiceImpl {
                 )
             )
         });
+        // A change of state rows may wait for a unit without an owner, and its answer says how far
+        // it came, so a cancellation calls it off and leaves the answer to it.
+        let answers_its_cancellation = matches!(
+            client_statements.as_slice(),
+            [parsed] if matches!(
+                parsed.statement,
+                ClientStatement::Server(Statement::DeleteState(_))
+            )
+        );
         // A request that only inspects a transaction reads it rather than changing it, so it
         // takes none of the durable admission, replay and queue-position fencing a transaction
         // request needs, even while the session has one attached.
@@ -1989,12 +2000,15 @@ impl SessionServiceImpl {
                 let result = if let Some(sync) = sync {
                     Box::pin(self.execute_sync(sync, admission)).await?
                 } else {
-                    if !describes_summaries_only {
+                    if answers_its_cancellation {
+                        admission.admit_answering()?;
+                    } else if !describes_summaries_only {
                         admission.admit()?;
                     }
                     Box::pin(self.process_session_command_operations(
                         operations,
                         subscriptions,
+                        CallingOff::WithRequest(admission),
                         output,
                     ))
                     .await

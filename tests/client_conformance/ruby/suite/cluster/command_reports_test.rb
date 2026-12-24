@@ -1,9 +1,9 @@
 # frozen_string_literal: true
 
 module RubySuite
-  # The typed reports of a DROP, a STOP and a SYNC: what a dropped entity discarded, how a stop ended
-  # and what it cut, and how far each partition of a domain came. Each test creates the graph it
-  # drops, stops or saves.
+  # The typed reports of a DROP, a STOP, a DELETE of state rows and a SYNC: what a dropped entity
+  # discarded, how a stop ended and what it cut, what each partition changed, and how far each
+  # partition of a domain came. Each test creates its own graph.
   class CommandReportsTest < ClusterTest
     def test_a_drop_report_says_what_the_dropped_entity_discarded
       rows_held_by_a_reorderer(session, cluster.domain) do |reorderer, ordered|
@@ -69,6 +69,67 @@ module RubySuite
       end
     end
 
+    def test_a_state_change_report_says_what_each_partition_changed
+      deduplicator = readings_seen_by_a_deduplicator
+      # ANCHOR: state_change
+      # One sensor's reading is zero, so the condition cannot be evaluated in that sensor's branch,
+      # which keeps its key. The other three sensors' keys go.
+      outcome = execute("DELETE DEDUPLICATOR #{deduplicator} STATE keys WHERE 100 / state.reading > 10;")
+      assert_instance_of NX::Outcome, outcome
+      assert_equal NX::Disposition::FAILED, outcome.disposition
+      report = outcome.state_change
+      assert_instance_of NX::StateChangeReport, report
+      assert_equal ['DEDUPLICATOR', deduplicator], [report.entity_kind, report.entity]
+      assert_equal ['keys', NX::StateChangeOperation::DELETE], [report.table, report.operation]
+      assert_equal 1, report.failed_branches.length
+      failed = report.failed_branches.fetch(0)
+      assert_instance_of NX::FailedBranchChange, failed
+      assert_equal NX::StateChangeFailure::CONDITION_FAILED, failed.failure
+      # A branch key can be sensitive, so its fingerprint names the branch.
+      assert_equal 32, failed.branch.bytesize
+      assert_equal 0, report.failed_branches_not_shown
+      deleted = 0
+      report.partitions.each do |change|
+        assert_instance_of NX::PartitionStateChange, change
+        if change.partition == failed.partition
+          assert_equal NX::PartitionChangeOutcome::FAILED, change.outcome
+          assert_equal NX::StateChangeFailure::CONDITION_FAILED, change.failure
+        else
+          assert_equal NX::PartitionChangeOutcome::APPLIED, change.outcome
+          assert_nil change.failure
+        end
+        deleted += change.rows_changed
+      end
+      assert_equal 3, deleted
+      # ANCHOR_END: state_change
+      assert_equal [0, 1], report.partitions.map(&:partition)
+      examined = 0
+      changed = 0
+      report.partitions.each do |change|
+        assert_instance_of NX::PartitionStateChange, change
+        examined += change.branches_examined
+        changed += change.branches_changed
+        assert_equal 0, change.rows_in_flight
+        assert_nil change.cancellation
+      end
+      assert_equal [4, 3], [examined, changed]
+      assert_nil outcome.drop_report
+
+      cancelled = execute("DELETE DEDUPLICATOR #{deduplicator} STATE keys CANCEL AFTER 0s;")
+      assert_equal NX::Disposition::FAILED, cancelled.disposition
+      assert_empty cancelled.state_change.failed_branches
+      cancelled.state_change.partitions.each do |change|
+        assert_equal NX::PartitionChangeOutcome::CANCELLED, change.outcome
+        assert_equal NX::StateChangeCancellation::LIMIT_PASSED, change.cancellation
+        assert_equal [0, 0], [change.branches_examined, change.rows_changed]
+      end
+
+      applied = completed("DELETE DEDUPLICATOR #{deduplicator} STATE keys;").state_change
+      assert_equal [NX::PartitionChangeOutcome::APPLIED], applied.partitions.map(&:outcome).uniq
+      assert_equal 1, applied.partitions.sum(&:rows_changed)
+      assert_nil execute('SHOW NODES;').state_change
+    end
+
     def test_a_sync_report_says_how_far_each_partition_came
       domain = "#{cluster.domain}_#{unique('sync')}"
       emitter = unique('receipts')
@@ -128,6 +189,46 @@ module RubySuite
     end
 
     private
+
+    # A deduplicator that has let one reading of each of four sensors through and remembers it in the
+    # sensor's own branch. The first sensor's reading is zero. Returns the deduplicator's name.
+    def readings_seen_by_a_deduplicator
+      deduplicator = unique('seen')
+      [
+        "CREATE SCHEMA signal_#{deduplicator} ( sensor U32, reading I64 );",
+        "CREATE SCHEMA sensor_#{deduplicator} ( sensor U32 );",
+        "CREATE SCHEMA reading_key_#{deduplicator} ( reading I64 );",
+        "CREATE PARAMETRIZER by_sensor_#{deduplicator} SCHEMA sensor_#{deduplicator} " \
+        'TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;',
+        "CREATE RELAY signals_#{deduplicator} SCHEMA signal_#{deduplicator} " \
+        "PARAMETRIZED BY by_sensor_#{deduplicator};",
+        "CREATE RELAY fresh_#{deduplicator} SCHEMA signal_#{deduplicator} " \
+        "PARAMETRIZED BY by_sensor_#{deduplicator};",
+        "CREATE CLIENT PRODUCER INGESTOR signals_in_#{deduplicator} FROM SCHEMA signal_#{deduplicator} " \
+        'MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s ON QUIESCE SUSPEND ' \
+        "TIMESTAMP NOW TO signals_#{deduplicator} INHERIT ALL " \
+        "PARAMETRIZED BY by_sensor_#{deduplicator} SET sensor = message.sensor FLUSH IMMEDIATE;",
+        "CREATE DEDUPLICATOR #{deduplicator} FROM signals_#{deduplicator} " \
+        "DEDUPLICATE ON SCHEMA reading_key_#{deduplicator} INHERIT reading MAX TIME 1h " \
+        "PARAMETRIZED BY by_sensor_#{deduplicator} TO fresh_#{deduplicator} INHERIT ALL FLUSH IMMEDIATE;"
+      ].each { |statement| completed(statement) }
+      fields = NX::Fields.new
+      fields.add('sensor', NX::FieldType::U32)
+      fields.add('reading', NX::FieldType::I64)
+      writing = session.open_ingestor(cluster.domain, "signals_in_#{deduplicator}", fields,
+                                      batches: 1, bytes: 1 << 20, cancel: RubySuite.deadline)
+      begin
+        builder = NX::BatchBuilder.new(writing.schema, 4)
+        builder.fixed(0, 0, [1, 2, 3, 4].pack('L4'))
+        builder.fixed(1, 0, [0, 4, 5, 8].pack('q4'))
+        submission = writing.submit(builder.finish, cancel: RubySuite.deadline)
+        outcome = writing.rejoin(submission, cancel: RubySuite.deadline)
+        assert_equal NX::SubmissionResult::COMPLETED, outcome.result
+      ensure
+        writing.close(cancel: RubySuite.deadline)
+      end
+      deduplicator
+    end
 
     # Asks for more replicas than the cluster has servers, which only the statement's own limit ends.
     # A partition that was still saving then waited for that, so the caller asks again.

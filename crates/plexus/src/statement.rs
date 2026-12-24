@@ -169,6 +169,7 @@ pub fn statement_parser<'src>()
             .map(Statement::ShowProcessorState),
         crate::show_processor_state::show_wasm_processor_state_parser()
             .map(Statement::ShowWasmProcessorState),
+        crate::delete_state::delete_state_parser().map(Statement::DeleteState),
         crate::udf::describe_udf_parser().map(Statement::DescribeUdf),
         crate::udf::show_udfs_parser().map(Statement::ShowUdfs),
         crate::ingestor::show_ingestors_parser().map(Statement::ShowIngestors),
@@ -275,7 +276,11 @@ pub(crate) fn completion_probe(tokens: &[Token], source: &str) -> bool {
             ..
         ]
     );
-    if !selected && !crate::show_nodes::has_head(tokens) && !may_continue_error_arms(tokens) {
+    if !selected
+        && !crate::show_nodes::has_head(tokens)
+        && !crate::delete_state::names_its_table(tokens)
+        && !may_continue_error_arms(tokens)
+    {
         return false;
     }
     let mut depth = 0usize;

@@ -176,6 +176,7 @@ fn wire_outcome(
         restore: None,
         drop_report: None,
         stop_report: None,
+        state_change: None,
         sync_report: None,
     }
 }

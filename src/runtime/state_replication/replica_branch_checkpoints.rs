@@ -34,8 +34,7 @@ use super::super::{
 pub(super) struct ReplicaBranchCheckpoints {
     /// Where the task stands in the owner's catalog, absent before it read the catalog.
     cursor: Option<BranchCheckpointCursor>,
-    /// Every branch the owner's catalog lists, as far as the task read it, and every other branch
-    /// the task knows this node to hold something of.
+    /// The owner's catalog as the pages the task read describe it.
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -43,7 +42,18 @@ pub(super) struct ReplicaBranchCheckpoints {
             reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
         )
     )]
-    known: HashMap<Option<BranchKey>, KnownBranch>,
+    owner: HashMap<Option<BranchKey>, OwnerCheckpoint>,
+    /// What this node holds of the state each branch had when the task last looked at it. A branch
+    /// the task has not looked at since it started is absent: its step reads what this node holds
+    /// first.
+    #[cfg_attr(
+        nervix_lint,
+        expect(
+            nervix::branch_inversion,
+            reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
+        )
+    )]
+    held: HashMap<Option<BranchKey>, HeldCheckpoint>,
     /// The branches to look at in the next round, and why.
     #[cfg_attr(
         nervix_lint,
@@ -55,33 +65,28 @@ pub(super) struct ReplicaBranchCheckpoints {
     pending: HashMap<Option<BranchKey>, PendingBranch>,
 }
 
-/// What the task knows of one branch.
-///
-/// Revisions order the checkpoints of one state only. A reset starts a guest over in a state of its
-/// own, whose saves are numbered from the start again, so what this node holds of the state before
-/// says nothing about them: both facts belong to the one state the record names.
-#[derive(Debug, Clone, Copy)]
-struct KnownBranch {
-    state: RuntimeState,
-    /// The newest revision of the state the owner catalogued, absent while the catalog does not
-    /// list the branch.
-    catalogued: Option<CheckpointRevision>,
-    /// What this node holds of the state, absent until the task looked at it: a step reads this
-    /// node's own copy first.
-    held: Option<Held>,
-}
-
-/// One checkpoint of a branch that the owner has.
+/// The newest checkpoint the owner catalogued for one branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OwnerCheckpoint {
     state: RuntimeState,
     revision: CheckpointRevision,
 }
 
-/// What this node holds of one branch.
+/// What this node holds of one state of a branch.
+///
+/// Revisions order the checkpoints of one state only. A new state of the same branch, such as the
+/// guest state a reset starts, numbers its revisions from the beginning, so what this node holds of
+/// the state before it says nothing about the new one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldCheckpoint {
+    state: RuntimeState,
+    held: Held,
+}
+
+/// How much of one state of a branch this node holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Held {
-    /// This node holds no checkpoint of the branch.
+    /// This node holds no checkpoint of the state.
     Nothing,
     /// This node holds the checkpoint at this revision.
     Revision(CheckpointRevision),
@@ -101,8 +106,8 @@ pub(super) struct BranchStep {
     pub(super) branch: Option<BranchKey>,
     /// The state the newest known checkpoint of the branch belongs to.
     pub(super) state: RuntimeState,
-    /// What this node holds of the branch, when the task already knows. An unknown branch is read
-    /// from this node's own copy first.
+    /// What this node holds of that state, when the task already knows. What it does not know is
+    /// read from this node's own copy first.
     pub(super) held: Option<Held>,
     /// The newest revision the owner catalogued or announced for the branch.
     pub(super) target: CheckpointRevision,
@@ -114,7 +119,7 @@ pub(super) struct BranchStep {
 /// What happened to one step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StepOutcome {
-    /// The step completed, and this node holds this of the branch afterwards.
+    /// The step completed, and this node holds this of the state it names afterwards.
     Settled(Held),
     /// The state the step names is not the one this node's schedule names for the branch, such as
     /// guest state of a replaced generation. The step is dropped: a checkpoint of the state the
@@ -143,22 +148,6 @@ impl Held {
     }
 }
 
-impl KnownBranch {
-    /// The newest checkpoint the owner catalogued for the branch.
-    fn newest(self) -> Option<OwnerCheckpoint> {
-        let revision = self.catalogued?;
-        Some(OwnerCheckpoint {
-            state: self.state,
-            revision,
-        })
-    }
-
-    /// Whether the record says anything about the branch.
-    fn says_something(self) -> bool {
-        self.catalogued.is_some() || self.held.is_some()
-    }
-}
-
 impl ReplicaBranchCheckpoints {
     /// Where the task stands in the owner's catalog.
     pub(super) fn cursor(&self) -> Option<BranchCheckpointCursor> {
@@ -169,15 +158,7 @@ impl ReplicaBranchCheckpoints {
     /// of the entity any more.
     pub(super) fn forget_owner(&mut self) {
         self.cursor = None;
-        self.forget_catalog();
-    }
-
-    /// Forget every branch the owner catalogued, and keep what this node holds of them.
-    fn forget_catalog(&mut self) {
-        self.known.retain(|_, known| {
-            known.catalogued = None;
-            known.says_something()
-        });
+        self.owner.clear();
     }
 
     /// Apply one page of the owner's catalog, and look at every branch it revised. Returns whether
@@ -185,7 +166,7 @@ impl ReplicaBranchCheckpoints {
     pub(super) fn apply(&mut self, listing: CheckpointListing) -> bool {
         let page = match listing {
             CheckpointListing::Restarted(page) => {
-                self.forget_catalog();
+                self.owner.clear();
                 page
             }
             CheckpointListing::Continued(page) => page,
@@ -197,13 +178,7 @@ impl ReplicaBranchCheckpoints {
             more,
         } = page;
         for branch in removed {
-            let Some(known) = self.known.get_mut(&branch) else {
-                continue;
-            };
-            known.catalogued = None;
-            if !known.says_something() {
-                self.known.remove(&branch);
-            }
+            self.owner.remove(&branch);
         }
         for CatalogedCheckpoint {
             branch,
@@ -212,19 +187,13 @@ impl ReplicaBranchCheckpoints {
             lsm,
         } in revised
         {
-            let revision = CheckpointRevision::new(lineage, lsm);
-            match self.known.get_mut(&branch) {
-                Some(known) if known.state == state => known.catalogued = Some(revision),
-                // The task has not looked at what this node holds of this state yet.
-                _ => {
-                    let started = KnownBranch {
-                        state,
-                        catalogued: Some(revision),
-                        held: None,
-                    };
-                    self.known.insert(branch.clone(), started);
-                }
-            }
+            self.owner.insert(
+                branch.clone(),
+                OwnerCheckpoint {
+                    state,
+                    revision: CheckpointRevision::new(lineage, lsm),
+                },
+            );
             self.waiting(branch);
         }
         self.cursor = Some(cursor);
@@ -261,42 +230,47 @@ impl ReplicaBranchCheckpoints {
         previous: Option<&NamedBranches>,
         current: &NamedBranches,
     ) {
-        for (branch, known) in &mut self.known {
-            if !Self::may_install(current, branch.as_ref()) {
-                known.held = None;
-                continue;
-            }
+        self.held
+            .retain(|branch, _| Self::may_install(current, branch.as_ref()));
+        #[cfg_attr(
+            nervix_lint,
+            expect(
+                nervix::branch_inversion,
+                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
+            )
+        )]
+        let mut newly_named = Vec::new();
+        for branch in self.owner.keys() {
             let named_before = match previous {
                 Some(previous) => Self::may_install(previous, branch.as_ref()),
                 None => false,
             };
-            if known.catalogued.is_some() && !named_before && !self.pending.contains_key(branch) {
-                self.pending
-                    .insert(branch.clone(), PendingBranch::default());
+            if !named_before && Self::may_install(current, branch.as_ref()) {
+                newly_named.push(branch.clone());
             }
         }
-        self.known.retain(|_, known| known.says_something());
+        for branch in newly_named {
+            self.waiting(branch);
+        }
     }
 
     /// The steps of the next round: one for every waiting branch this node may install a
     /// checkpoint of while `named` is the lifecycle it holds, and that it may not hold at its newest
     /// known revision yet, or whose announcement it has to acknowledge. A waiting branch
     /// the lifecycle does not name is dropped: a checkpoint of it would be refused, and the
-    /// lifecycle that names it brings it back.
+    /// lifecycle that names it brings it back. A step for a state this node has recorded nothing of
+    /// reads its own copy first, whatever it holds of the branch's state before that one.
     pub(super) fn plan(&mut self, named: &NamedBranches) -> Vec<BranchStep> {
         let mut steps = Vec::new();
         for (branch, pending) in self.pending.drain() {
             if !Self::may_install(named, branch.as_ref()) {
                 continue;
             }
-            let known = self.known.get(&branch).copied();
-            let catalogued = match known {
-                Some(known) => known.newest(),
-                None => None,
-            };
-            // An announcement of another state, such as guest state of a generation the catalog has
-            // since replaced, never hides the catalogued checkpoint: the catalog lists a checkpoint
-            // once, while the owner repeats an announcement until it is acknowledged.
+            let catalogued = self.owner.get(&branch).copied();
+            // Revisions order the checkpoints of one state only. An announcement of another state,
+            // such as guest state of a generation the catalog has since replaced, never hides the
+            // catalogued checkpoint: the catalog lists a checkpoint once, while the owner repeats
+            // an announcement until it is acknowledged.
             let newest = match (catalogued, pending.announced) {
                 (Some(catalogued), Some(announced))
                     if announced.state == catalogued.state
@@ -308,9 +282,9 @@ impl ReplicaBranchCheckpoints {
                 (None, Some(announced)) => announced,
                 (None, None) => continue,
             };
-            let held = match known {
-                Some(known) if known.state == newest.state => known.held,
-                _ => None,
+            let held = match self.held.get(&branch) {
+                Some(known) if known.state == newest.state => Some(known.held),
+                Some(_) | None => None,
             };
             let acknowledge = pending.announced.is_some();
             if let Some(held) = held
@@ -338,7 +312,9 @@ impl ReplicaBranchCheckpoints {
             StepOutcome::Failed(held) => (held, true),
         };
         if let Some(held) = held {
-            self.record_held(&step, held);
+            let state = step.state;
+            self.held
+                .insert(step.branch.clone(), HeldCheckpoint { state, held });
         }
         if !failed {
             return;
@@ -351,23 +327,6 @@ impl ReplicaBranchCheckpoints {
         let pending = self.waiting(step.branch);
         if acknowledge && pending.announced.is_none() {
             pending.announced = Some(announced);
-        }
-    }
-
-    /// Record that this node holds `held` of the state `step` names.
-    fn record_held(&mut self, step: &BranchStep, held: Held) {
-        match self.known.get_mut(&step.branch) {
-            Some(known) if known.state == step.state => known.held = Some(held),
-            // The record keeps to the state the owner's catalog lists.
-            Some(known) if known.catalogued.is_some() => {}
-            _ => {
-                let unlisted = KnownBranch {
-                    state: step.state,
-                    catalogued: None,
-                    held: Some(held),
-                };
-                self.known.insert(step.branch.clone(), unlisted);
-            }
         }
     }
 
@@ -402,16 +361,14 @@ impl ReplicaBranchCheckpoints {
     async fn look_again_at_lacking(&mut self, named: &NamedBranches) -> usize {
         let mut lacking = 0_usize;
         let mut visited = nervix_execution::CooperativeUnits::new();
-        for (branch, known) in &self.known {
+        for (branch, catalogued) in &self.owner {
             visited.item().await;
-            let Some(catalogued) = known.catalogued else {
-                continue;
-            };
             if !Self::may_install(named, branch.as_ref()) {
                 continue;
             }
-            if let Some(held) = known.held
-                && held.covers(catalogued)
+            if let Some(known) = self.held.get(branch)
+                && known.state == catalogued.state
+                && known.held.covers(catalogued.revision)
             {
                 continue;
             }

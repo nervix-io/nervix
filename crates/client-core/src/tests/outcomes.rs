@@ -17,11 +17,14 @@ use nervix_client_wire::{
     NodeEndpoints, NoticeKind, NoticeLevel, OutcomeOrigin, ServerNotice, SourceSpan,
 };
 use nervix_models::{
-    ClusterNodeName, DomainStopReport, DropReport, MessageErrorClass, ModelKind, ModelName,
-    NodeRef, NodeStopReport, NodeUnitRef, OwnershipStateComponent, PartitionSync,
-    PartitionSyncOutcome, ReportedError, ResourceDescription, ResourceName, StopEnding, StopReport,
-    StopRequestId, SyncCancellation, SyncEnding, SyncLevel, SyncReplicas, SyncReport, SyncWait,
-    SyncedPartition, TransactionLifecycle, TransactionPosition, TransactionStatus, Unit,
+    ClusterNodeName, DomainStopReport, DropReport, FailedBranchChanges, MessageErrorClass,
+    ModelKind, ModelName, NodeRef, NodeStopReport, NodeUnitRef, OwnershipStateComponent,
+    PartitionChangeOutcome, PartitionStateChange, PartitionSync, PartitionSyncOutcome,
+    ProcessorStateSection, ReportedError, ResourceDescription, ResourceName,
+    StateChangeCancellation, StateChangeCounts, StateChangeOperation, StateChangeReport,
+    StateTable, StopEnding, StopReport, StopRequestId, SyncCancellation, SyncEnding, SyncLevel,
+    SyncReplicas, SyncReport, SyncWait, SyncedPartition, TransactionLifecycle, TransactionPosition,
+    TransactionStatus, Unit,
 };
 use url::Url;
 
@@ -196,6 +199,40 @@ fn a_failed_outcome_still_carries_how_far_its_sync_came() {
 
     assert!(!cancelled.succeeded());
     assert_eq!(cancelled.sync_report.as_deref(), Some(&sync_report));
+}
+
+#[test]
+fn a_cancelled_state_change_keeps_what_it_changed_beside_its_failure() {
+    let report = StateChangeReport {
+        target: NodeRef::new(
+            ModelKind::Deduplicator,
+            ModelName::parse("seen_txns").assured("the test entity name is valid"),
+        ),
+        table: StateTable::Section(ProcessorStateSection::Keys),
+        operation: StateChangeOperation::Delete,
+        partitions: vec![
+            PartitionStateChange {
+                unit: Unit::partition(0),
+                counts: StateChangeCounts::of_branch(4, 0),
+                outcome: PartitionChangeOutcome::Applied,
+            },
+            PartitionStateChange {
+                unit: Unit::partition(1),
+                counts: StateChangeCounts::default(),
+                outcome: PartitionChangeOutcome::Cancelled(StateChangeCancellation::LimitPassed),
+            },
+        ],
+        failed_branches: FailedBranchChanges::default(),
+    };
+    let mut cancelled = wire_outcome("command-6", CommandDisposition::Failed, "cancelled");
+    cancelled.state_change = Some(Box::new(report.clone()));
+
+    let cancelled = CommandOutcome::from(cancelled);
+
+    assert!(!cancelled.succeeded());
+    assert_eq!(cancelled.state_change.as_deref(), Some(&report));
+    let plain = CommandOutcome::from(wire_outcome("command-7", completed(), "done"));
+    assert_eq!(plain.state_change, None);
 }
 
 #[test]

@@ -1126,44 +1126,26 @@ impl Statement {
             Self::ShowEmitters(_) => Ok("SHOW EMITTERS;".to_string()),
             Self::ShowPlacements(_) => Ok("SHOW PLACEMENTS;".to_string()),
             Self::ShowRelayMaterializedState(show) => state_table_text(
-                format!("SHOW RELAY {} MATERIALIZED STATE", show.relay.as_str()),
+                format!("SHOW {}", materialized_state_head(&show.relay)),
                 &show.table,
                 show.where_clause.as_ref(),
                 show.page.as_ref(),
                 show.format.as_ref(),
             ),
-            Self::ShowProcessorState(show) => {
-                let head = match &show.processor {
-                    crate::StateInspectedProcessor::Inferencer(name) => {
-                        format!("SHOW INFERENCER {} STATE", name.as_str())
-                    }
-                    crate::StateInspectedProcessor::Reorderer(name) => {
-                        format!("SHOW REORDERER {} STATE", name.as_str())
-                    }
-                    crate::StateInspectedProcessor::Correlator(name) => {
-                        format!("SHOW CORRELATOR {} STATE", name.as_str())
-                    }
-                    crate::StateInspectedProcessor::Deduplicator(name) => {
-                        format!("SHOW DEDUPLICATOR {} STATE", name.as_str())
-                    }
-                    crate::StateInspectedProcessor::WindowProcessor(name) => {
-                        format!("SHOW WINDOW PROCESSOR {} STATE", name.as_str())
-                    }
-                };
-                state_table_text(
-                    head,
-                    &show.table,
-                    show.where_clause.as_ref(),
-                    show.page.as_ref(),
-                    show.format.as_ref(),
-                )
-            }
+            Self::ShowProcessorState(show) => state_table_text(
+                format!("SHOW {}", processor_state_head(&show.processor)),
+                &show.table,
+                show.where_clause.as_ref(),
+                show.page.as_ref(),
+                show.format.as_ref(),
+            ),
             Self::ShowWasmProcessorState(show) => state_inspection_text(
                 format!("SHOW WASM PROCESSOR {} STATE", show.processor.as_str()),
                 show.selection.as_ref(),
                 show.page.as_ref(),
                 show.format.as_ref(),
             ),
+            Self::DeleteState(delete) => delete.to_canonical_plexus(),
             Self::ShowClusterStatus(_) => Ok("SHOW CLUSTER STATUS;".to_string()),
             Self::ShowNodes(show) => {
                 let mut text = "SHOW NODES".to_string();
@@ -1195,6 +1177,49 @@ impl Statement {
             Self::ShowTransactions(_) => Ok("SHOW TRANSACTIONS;".to_string()),
             Self::DescribeTransaction(describe) => Ok(describe.to_canonical_plexus()),
         }
+    }
+}
+
+/// A materialized relay as a statement names it to read or change its state table.
+fn materialized_state_head(relay: &crate::RelayName) -> String {
+    format!("RELAY {} MATERIALIZED STATE", relay.as_str())
+}
+
+/// A stateful processor as a statement names it to read or change one of its state tables.
+fn processor_state_head(processor: &crate::StateInspectedProcessor) -> String {
+    let node = processor.node_ref();
+    format!(
+        "{} {} STATE",
+        node.kind.keyword_phrase(),
+        node.identifier.as_str()
+    )
+}
+
+impl crate::DeleteState {
+    /// Renders the statement with the clauses it needs, omitting the default of deleting every row
+    /// and of waiting without a limit.
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        let head = match &self.target {
+            crate::StateTableTarget::MaterializedRelay(relay) => materialized_state_head(relay),
+            crate::StateTableTarget::Processor(processor) => processor_state_head(processor),
+        };
+        let mut text = format!(
+            "{} {head} {}",
+            crate::StateChangeOperation::Delete.keyword(),
+            self.table.as_str()
+        );
+        if let Some(condition) = &self.where_clause {
+            text.push_str(" WHERE ");
+            text.push_str(&expression_to_plexus(condition)?);
+        }
+        if let Some(after) = self.cancel_after {
+            text.push_str(&format!(
+                " CANCEL AFTER {}",
+                duration_literal(after.as_nanos())
+            ));
+        }
+        text.push(';');
+        Ok(text)
     }
 }
 

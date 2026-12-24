@@ -23,6 +23,7 @@ use ahash::RandomState;
 use error_stack::{Report, ResultExt as _};
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::OptionExt as _;
+use nervix_branches::ClaimOrigin;
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_execution::{Executor, MemoryClass, Reservation};
 use nervix_models::ClusterNodeName;
@@ -83,6 +84,24 @@ struct MaterializedBranchRecord {
     record: StdArc<ResidentMaterializedRow>,
     /// Also retained by readers and the membership publication after this owner's borrow ends.
     published: Arc<ArcSwapOption<ResidentMaterializedRow>>,
+    /// What a partition transition did with the record since this owner began, for the few records
+    /// one moved. It ends with the record or with its owner.
+    moved: Option<Box<RecordMove>>,
+}
+
+/// What a partition transition did with one record that its unit still keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RecordMove {
+    /// The unit released the record to the unit that claims its key, whose copy is the branch's
+    /// record from then on. This copy stays until that unit has stored its own.
+    Released,
+    /// The unit claimed the record from another one.
+    Claimed {
+        origin: ClaimOrigin,
+        /// Whether the holder forgot its copy. Until then a reader that finds no record here still
+        /// finds that one.
+        forgotten: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -120,6 +139,7 @@ impl MaterializedBranchRecord {
         Self {
             published: Arc::new(ArcSwapOption::from(Some(record.clone()))),
             record,
+            moved: None,
         }
     }
 
@@ -216,7 +236,12 @@ impl PublishedMaterializedRow {
     }
 
     pub(super) fn same_publication(&self, other: &Self) -> bool {
-        StdArc::ptr_eq(&self.row, &other.row) && BranchKey::same_origin(&self.branch, &other.branch)
+        self.same_record(other) && BranchKey::same_origin(&self.branch, &other.branch)
+    }
+
+    /// Whether both are the one record a branch took in, under whichever origin its key was read.
+    pub(super) fn same_record(&self, other: &Self) -> bool {
+        StdArc::ptr_eq(&self.row, &other.row)
     }
 }
 
@@ -467,6 +492,7 @@ impl ReplicatedMaterializedRelayState {
                         MaterializedBranchRecord {
                             record,
                             published: published.clone(),
+                            moved: None,
                         },
                     );
                 }
@@ -1177,6 +1203,30 @@ impl MaterializedRelayStateOriginator {
         }
         Ok(removed)
     }
+
+    /// What a partition transition did with the record this unit keeps for `key`.
+    pub(super) fn record_move(&self, key: &Option<BranchKey>) -> Option<RecordMove> {
+        self.branches.get(key)?.moved.as_deref().copied()
+    }
+
+    /// Notes what a partition transition did with the record this unit keeps for `key`. A branch
+    /// without a record has nothing to note.
+    pub(super) fn note_move(&mut self, key: &Option<BranchKey>, moved: RecordMove) {
+        if let Some(branch) = self.branches.get_mut(key) {
+            branch.moved = Some(Box::new(moved));
+        }
+    }
+
+    /// Notes that `holder` forgot its copy of the record this unit claimed for `key` from it.
+    pub(super) fn note_forgotten(&mut self, key: &Option<BranchKey>, holder: nervix_models::Unit) {
+        if let Some(branch) = self.branches.get_mut(key)
+            && let Some(moved) = branch.moved.as_deref_mut()
+            && let RecordMove::Claimed { origin, forgotten } = moved
+            && origin.holder == holder
+        {
+            *forgotten = true;
+        }
+    }
 }
 
 impl ReplicatedMaterializedRelayState {
@@ -1799,6 +1849,77 @@ mod tests {
                 ))
                 .is_err()
         );
+    }
+
+    /// A record a partition transition moved here is known by the unit it came from until that unit
+    /// forgets its own copy, whatever arrives for the branch meanwhile.
+    #[test]
+    fn a_claimed_record_remembers_its_origin_until_exactly_that_holder_forgets_it() {
+        let row = timestamped_row(1);
+        let state = Arc::new(ReplicatedMaterializedRelayState::new(
+            1,
+            test_placement("claimed"),
+            row.arrow_schema(),
+        ));
+        let mut originator = ReplicatedMaterializedRelayState::bind(
+            &state,
+            StateReplicationRoles::owned_by(None),
+            None,
+            2,
+        )
+        .originator
+        .assured("an unplaced test relay holds its authoritative assignment");
+        let beta = super::super::string_branch_key("tenant", "beta");
+        let origin = ClaimOrigin {
+            holder: nervix_models::Unit::partition(1),
+            start: super::super::holder_start(3),
+        };
+        let claimed = |forgotten| Some(RecordMove::Claimed { origin, forgotten });
+
+        // Without a record there is nothing to note.
+        originator.note_move(&beta, RecordMove::Released);
+        originator.note_forgotten(&beta, origin.holder);
+        assert_eq!(originator.record_move(&beta), None);
+
+        originator
+            .update_last_by_timestamp(&beta, row)
+            .assured("the assignment remains authoritative")
+            .assured("the claimed record is the first one here");
+        assert_eq!(originator.record_move(&beta), None);
+        originator.note_move(
+            &beta,
+            RecordMove::Claimed {
+                origin,
+                forgotten: false,
+            },
+        );
+        originator
+            .update_last_by_timestamp(&beta, timestamped_row(2))
+            .assured("the assignment remains authoritative")
+            .assured("a newer record replaces the claimed one");
+        originator.note_forgotten(&beta, nervix_models::Unit::partition(2));
+        assert_eq!(
+            originator.record_move(&beta),
+            claimed(false),
+            "another unit's copy says nothing about the one this record came from"
+        );
+        originator.note_forgotten(&beta, origin.holder);
+        assert_eq!(originator.record_move(&beta), claimed(true));
+
+        // The note ends with the record, and a unit's own record has none.
+        originator
+            .remove_key(&beta)
+            .assured("the assignment remains authoritative")
+            .assured("the branch has a record");
+        assert_eq!(originator.record_move(&beta), None);
+        originator
+            .update_last_by_timestamp(&beta, timestamped_row(3))
+            .assured("the assignment remains authoritative")
+            .assured("the branch has no record before");
+        assert_eq!(originator.record_move(&beta), None);
+        originator.note_move(&beta, RecordMove::Released);
+        originator.note_forgotten(&beta, origin.holder);
+        assert_eq!(originator.record_move(&beta), Some(RecordMove::Released));
     }
 
     /// A snapshot of a later owner run may number its branches with a generation this node has

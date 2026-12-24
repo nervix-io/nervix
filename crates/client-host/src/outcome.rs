@@ -146,6 +146,16 @@ impl Outcome {
             .map(crate::StopReport::new)
     }
 
+    /// What the command changed in a state table, retained independently of this outcome. Present
+    /// also when the statement was cancelled or failed on part of the table. `None` for every
+    /// other command.
+    pub fn state_change(&self) -> Option<crate::StateChangeReport> {
+        self.outcome
+            .state_change
+            .as_deref()
+            .map(crate::StateChangeReport::new)
+    }
+
     /// How the `SYNC` the command ran ended and how far each partition came, retained independently
     /// of this outcome. Present whether it completed, was cancelled or failed, and `None` for every
     /// other command.

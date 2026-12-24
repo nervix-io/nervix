@@ -239,6 +239,9 @@ impl WireValues<'_> {
             command.stop_report = Some(Box::new(self.arbitrary.stop_report()));
         }
         if self.arbitrary.entropy().flag() {
+            command.state_change = Some(Box::new(self.arbitrary.state_change_report()));
+        }
+        if self.arbitrary.entropy().flag() {
             command.sync_report = Some(Box::new(self.arbitrary.sync_report()));
         }
     }

@@ -96,7 +96,8 @@ including the disposition, message, diagnostics and execution reference. A serve
 
 An exception does not roll back an admitted command. Keep its `Execution` and execute that same
 object again to recover the outcome under the same identity. Preparing again would create another
-command.
+command. A `DELETE ... STATE` keeps no outcome, and executing it again deletes again: see [Read What
+A State Change Did](#read-what-a-state-change-did).
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/commands_test.rb:recover}}
@@ -163,6 +164,30 @@ Reports](client-session-protocol.md#drop-and-stop-reports)).
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:stop_report}}
+```
+
+### Read What A State Change Did
+
+`outcome.state_change` holds a `StateChangeReport` after a `DELETE ... STATE <table>` that began,
+also when it was cancelled or failed on part of the table, and is `nil` otherwise. The disposition is
+`COMPLETED` only when every partition was changed as asked; otherwise it is `FAILED`, and what the
+report counts as changed stays changed. Each `PartitionStateChange` has its `partition`, or `nil` for
+a graph node that runs as one unit, how many branches the statement examined and changed, how many
+rows it changed, how many it left alone because a message that brought them is still in flight, and
+its `outcome` with the `cancellation` or the `failure` behind it. `failed_branches` names at most a
+hundred branches by fingerprint, each with a `StateChangeFailure` constant, and
+`failed_branches_not_shown` counts the others ([Changing State](state-inspection.md#changing-state)).
+The report outlives the outcome.
+
+A token, a deadline or a Ruby interrupt ends only your wait. The statement goes on, and the session's
+next command waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed.
+The cluster keeps no outcome of it: executing the same `Execution` again deletes the rows that match
+then, and a `SHOW` with the same condition lists what is left. A statement that meets a stopped
+domain or a partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where
+that must end.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:state_change}}
 ```
 
 ### Read Sync Reports

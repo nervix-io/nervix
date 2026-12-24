@@ -82,6 +82,7 @@ mod simulation_runner;
 #[cfg(all(test, feature = "turmoil"))]
 #[path = "../tests/simulation/utc.rs"]
 mod simulation_utc;
+pub mod state_change;
 mod wasm_state;
 mod wire;
 
@@ -1053,6 +1054,8 @@ pub enum DrainWatch {
     PartitionTransition(partition_transition::PartitionTransitionDrainRequest),
     /// Stands, with no reading: the node keeps delivering the rows of the graph nodes it names.
     RecordDelivery(RecordDeliveryRequest),
+    /// Settles once a run of a statement's state change ended on the node, with what it changed.
+    StateChange(state_change::StateChangeRunRequest),
     /// Settles once the node carried out one step of the rehearsal of a failed partition topology
     /// publication, while its ingestors kept running.
     PublicationRehearsal(publication_rehearsal::PublicationRehearsalRequest),
@@ -1064,10 +1067,12 @@ pub enum DrainWatch {
 }
 
 impl DrainWatch {
-    /// The identity of the hold the question asks about, when it names one beside its own.
+    /// The identity of the hold or the run the question asks about, when it names one beside its
+    /// own.
     pub fn gate(&self) -> Option<&CoordinationIdentity> {
         match self {
             Self::Entity(request) => Some(&request.gate),
+            Self::StateChange(request) => Some(&request.run),
             Self::PausedDomain(_)
             | Self::BackupCut(_)
             | Self::DropReport(_)
@@ -1091,6 +1096,7 @@ impl DrainWatch {
             Self::StopReport(request) => &request.coordination,
             Self::PartitionTransition(request) => &request.coordination,
             Self::RecordDelivery(request) => &request.coordination,
+            Self::StateChange(request) => &request.coordination,
             Self::PublicationRehearsal(request) => &request.coordination,
             Self::UnitSync(request) => &request.coordination,
             Self::UnitCopy(request) => &request.coordination,
@@ -1107,6 +1113,7 @@ impl DrainWatch {
             Self::StopReport(request) => &request.domain,
             Self::PartitionTransition(request) => &request.domain,
             Self::RecordDelivery(request) => &request.domain,
+            Self::StateChange(request) => &request.domain,
             Self::PublicationRehearsal(request) => &request.domain,
             Self::UnitSync(request) => &request.domain,
             Self::UnitCopy(request) => &request.domain,
@@ -1131,6 +1138,7 @@ pub enum DrainStatus {
     StopDrain(domain_stop::StopDrainStatus),
     StopReport(domain_stop::StopReportAnswer),
     PartitionTransition(partition_transition::PartitionTransitionDrainStatus),
+    StateChange(state_change::StateChangeRunAnswer),
     /// The node carried out the step it was asked for.
     PublicationRehearsal,
     UnitSync(domain_sync::UnitSyncStatus),

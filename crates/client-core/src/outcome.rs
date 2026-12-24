@@ -19,8 +19,9 @@ use nervix_client_wire::{
 };
 use nervix_models::{
     BackupArchiveSummary, CommandExecutionReference, DropReport, ResourceDescription,
-    ResourceUploadIdentity, RestoreReport, StopReport, SyncReport, TransactionInspection,
-    TransactionOperationAdmission, TransactionPreviewIdentity, TransactionStatus,
+    ResourceUploadIdentity, RestoreReport, StateChangeReport, StopReport, SyncReport,
+    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
+    TransactionStatus,
 };
 use url::Url;
 
@@ -70,6 +71,10 @@ pub struct CommandOutcome {
     pub drop_report: Option<Box<DropReport>>,
     /// How the stop a `STOP` requested ended and what its teardown cut.
     pub stop_report: Option<Box<StopReport>>,
+    /// What a statement that changes a state table, such as `DELETE … STATE`, changed in each
+    /// partition. Present also when the statement was cancelled or failed on part of the table, so
+    /// the caller learns what stays changed.
+    pub state_change: Option<Box<StateChangeReport>>,
     /// How far each partition a `SYNC` covered came, and which state has no saved form. Present
     /// whether the statement completed, was cancelled or failed.
     pub sync_report: Option<Box<SyncReport>>,
@@ -130,6 +135,7 @@ impl CommandOutcome {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
             sync_report: None,
         }
     }
@@ -275,6 +281,7 @@ impl From<wire::CommandOutcome> for CommandOutcome {
             restore: outcome.restore,
             drop_report: outcome.drop_report,
             stop_report: outcome.stop_report,
+            state_change: outcome.state_change,
             sync_report: outcome.sync_report,
         }
     }

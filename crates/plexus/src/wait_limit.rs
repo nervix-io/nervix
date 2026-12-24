@@ -3,7 +3,8 @@
 //! Layer: language.
 //!
 //! - **Owns.** Parsing `ENFORCE AFTER <duration>` and `CANCEL AFTER <duration>`, the one clause
-//!   every statement that can wait shares, and the words completion offers for it.
+//!   every statement that can wait shares, `CANCEL AFTER <duration>` alone for a statement whose
+//!   work is never forced, and the words completion offers for the clause.
 //! - **Depends on.** Shared Plexus tokens, the shared duration literal and the duration reader.
 //! - **Must not know.** What an operation waits for, how it is enforced or called off, or any
 //!   clock.
@@ -33,7 +34,8 @@ pub(crate) fn wait_limit_clause<'src>()
     choice((enforce, cancel))
 }
 
-/// `CANCEL AFTER <duration>` alone, for a statement with nothing to force through.
+/// `CANCEL AFTER <duration>`: the whole clause of a statement that can wait but whose work is never
+/// forced.
 pub(crate) fn cancel_after_clause<'src>()
 -> impl Parser<'src, &'src [Token], Duration, extra::Err<ParseError<'src>>> + Clone {
     kw_phrase2(Identifier::Cancel, Identifier::After).ignore_then(wait_limit_duration())

@@ -9,7 +9,7 @@ use error_stack::{Report, ResultExt as _};
 use nervix_branches::{BranchLifetime, StateOpening, StateRemoval};
 use nervix_models::DiscardedWorkKind;
 
-use super::*;
+use super::{state_change::branch::BranchStateChange, *};
 use crate::runtime::window_state::WindowSnapshotError;
 
 #[cfg_attr(
@@ -2577,6 +2577,26 @@ impl RelayProcessorNode {
             }
             RelayProcessorOperationNode::Junction { .. }
             | RelayProcessorOperationNode::Correlator { .. } => Ok(()),
+        }
+    }
+
+    /// Applies a statement's change to the state this node keeps for its branch, between two of the
+    /// branch's batches. `now` is the branch's time.
+    ///
+    /// A statement is refused before it reaches a branch whose state accepts no change, so a node
+    /// that keeps no such state lets go of the change, which tells the statement that it changed
+    /// nothing.
+    pub(super) async fn change_state(&mut self, now: Timestamp, change: BranchStateChange) {
+        match &mut self.operation {
+            RelayProcessorOperationNode::Deduplicator {
+                keyspace, max_time, ..
+            } => change.apply_to_keys(keyspace, now, *max_time).await,
+            RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::WindowProcessor { .. }
+            | RelayProcessorOperationNode::Reorderer { .. }
+            | RelayProcessorOperationNode::Correlator { .. }
+            | RelayProcessorOperationNode::Inferencer { .. }
+            | RelayProcessorOperationNode::WasmProcessor { .. } => drop(change),
         }
     }
 

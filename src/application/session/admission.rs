@@ -2,8 +2,9 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** The single decision between admitting a request and cancelling it, whether a
-//!   cancellation still ends an admitted request, and the wake-up a cancellation delivers.
+//! - **Owns.** The single decision between admitting a request and cancelling it, the wake-up
+//!   a cancellation that wins that decision delivers, and calling off a request that was admitted
+//!   to answer its own cancellation.
 //! - **Depends on.** Tokio's notification primitive.
 //! - **Must not know.** What a request does once admitted, or how its replies travel.
 
@@ -22,12 +23,12 @@ use nervix_primitives::sync::{
 pub(in crate::application) enum CancelledStage {
     /// The request had not been admitted, and never will be. It has no effects.
     BeforeAdmission,
-    /// The request was admitted as one that a cancellation interrupts. It ends early by itself and
-    /// answers what came of it.
-    Interrupted,
     /// The request was already admitted. Its effects may still complete and are recovered by its
     /// identity; cancelling stops only the wait for them.
     AfterAdmission,
+    /// The request was already admitted, and answers its own cancellation: it begins no further
+    /// effect and replies with what it did.
+    CalledOff,
 }
 
 /// A request was cancelled before it was admitted, so it must not begin any effect.
@@ -40,13 +41,14 @@ pub(in crate::application) struct CancelledBeforeAdmission;
 /// cancellation calls [`RequestAdmission::cancel`]. Whichever arrives first decides the stage for
 /// good, so a request is never admitted after a cancellation reported it unadmitted.
 ///
-/// Most requests run to their end once admitted, because their effects are recovered by their
-/// identity. One that keeps nothing to recover calls [`RequestAdmission::admit_interruptible`]
-/// instead: a later cancellation then ends its wait, and the request still answers for itself.
+/// A request whose effects come one after another, and whose reply says how far it came, calls
+/// [`RequestAdmission::admit_answering`] instead. A cancellation that comes after it does not end
+/// the wait for the request's reply: it resolves [`RequestAdmission::called_off`], and the request
+/// ends itself.
 ///
-/// The decision is packed into one atomic byte, which this type alone reads and writes. From
-/// `PENDING` it becomes `ADMITTED`, `CANCELLED` or `INTERRUPTIBLE`, and only the last one changes
-/// once more, to `INTERRUPTED`.
+/// The decision is packed into one atomic byte, which this type alone reads and writes: `PENDING`
+/// until either transition, then `ADMITTED` or `CANCELLED` forever, or `ANSWERING`, which only
+/// `CALLED_OFF` follows.
 #[derive(Debug, Default)]
 pub(in crate::application) struct RequestAdmission {
     state: AtomicU8,
@@ -84,67 +86,66 @@ const CANCELLED: u8 = 2;
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the packed admission byte records an admission that a cancellation can still \
-                  interrupt as a value distinct from one that runs to its end"
+        reason = "the packed admission byte records the admission of a request that answers its \
+                  own cancellation as a value distinct from every other stage"
     )
 )]
-const INTERRUPTIBLE: u8 = 3;
+const ANSWERING: u8 = 3;
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the packed admission byte records an interrupted request as a value distinct \
-                  from one that was never admitted"
+        reason = "the packed admission byte records that a request which answers its own \
+                  cancellation was called off as a value distinct from every other stage"
     )
 )]
-const INTERRUPTED: u8 = 4;
+const CALLED_OFF: u8 = 4;
 
 impl RequestAdmission {
     /// Admits the request unless a cancellation already decided otherwise.
     pub(in crate::application) fn admit(&self) -> Result<(), CancelledBeforeAdmission> {
-        self.admit_as(ADMITTED)
-    }
-
-    /// Admits the request as one that a later cancellation interrupts, unless a cancellation already
-    /// decided otherwise.
-    pub(in crate::application) fn admit_interruptible(
-        &self,
-    ) -> Result<(), CancelledBeforeAdmission> {
-        self.admit_as(INTERRUPTIBLE)
-    }
-
-    fn admit_as(&self, admitted: u8) -> Result<(), CancelledBeforeAdmission> {
         match self
             .state
-            .compare_exchange(PENDING, admitted, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(PENDING, ADMITTED, Ordering::AcqRel, Ordering::Acquire)
         {
-            Err(CANCELLED) => Err(CancelledBeforeAdmission),
-            Ok(_) | Err(_) => Ok(()),
+            Ok(_) => Ok(()),
+            Err(ADMITTED) => Ok(()),
+            Err(_) => Err(CancelledBeforeAdmission),
+        }
+    }
+
+    /// Admits the request as [`Self::admit`] does. A cancellation that comes later calls it off
+    /// and leaves the reply to the request, which waits on [`Self::called_off`].
+    pub(in crate::application) fn admit_answering(&self) -> Result<(), CancelledBeforeAdmission> {
+        match self
+            .state
+            .compare_exchange(PENDING, ANSWERING, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => Ok(()),
+            Err(ANSWERING | CALLED_OFF) => Ok(()),
+            Err(_) => Err(CancelledBeforeAdmission),
         }
     }
 
     /// Cancels the request, reporting where the cancellation found it.
     pub(in crate::application) fn cancel(&self) -> CancelledStage {
-        let from_pending =
-            self.state
-                .compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
-        let state = match from_pending {
+        match self
+            .state
+            .compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) => {
                 self.cancelled.notify_waiters();
-                return CancelledStage::BeforeAdmission;
+                CancelledStage::BeforeAdmission
             }
-            Err(state) => state,
-        };
-        match state {
-            CANCELLED => CancelledStage::BeforeAdmission,
-            INTERRUPTIBLE | INTERRUPTED => {
-                // Only a cancellation changes an interruptible request, and storing the same value
-                // again changes nothing.
-                self.state.store(INTERRUPTED, Ordering::Release);
+            Err(CANCELLED) => CancelledStage::BeforeAdmission,
+            Err(ANSWERING | CALLED_OFF) => {
+                // Nothing but this follows `ANSWERING`, so whichever cancellation stores it, the
+                // request is called off.
+                self.state.store(CALLED_OFF, Ordering::Release);
                 self.cancelled.notify_waiters();
-                CancelledStage::Interrupted
+                CancelledStage::CalledOff
             }
-            _ => CancelledStage::AfterAdmission,
+            Err(_) => CancelledStage::AfterAdmission,
         }
     }
 
@@ -155,25 +156,45 @@ impl RequestAdmission {
 
     /// Resolves once a cancellation wins the decision. It never resolves for an admitted request.
     pub(in crate::application) async fn cancelled_before_admission(&self) {
-        self.became(CANCELLED).await;
+        self.reaches(CANCELLED).await;
     }
 
-    /// Resolves once a cancellation interrupts the request, which was admitted as interruptible.
-    pub(in crate::application) async fn interrupted(&self) {
-        self.became(INTERRUPTED).await;
+    /// Resolves once a cancellation called off a request that [`Self::admit_answering`] admitted.
+    /// It never resolves for a request admitted otherwise.
+    pub(in crate::application) async fn called_off(&self) {
+        self.reaches(CALLED_OFF).await;
     }
 
-    /// Waits for one of the two states a cancellation leaves, which are final.
-    async fn became(&self, cancelled: u8) {
+    /// Resolves once the request reaches `state`, which a cancellation stores and nothing follows.
+    async fn reaches(&self, state: u8) {
         loop {
             nervix_primitives::task::consume_budget().await;
             let notified = self.cancelled.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.state.load(Ordering::Acquire) == cancelled {
+            if self.state.load(Ordering::Acquire) == state {
                 return;
             }
             notified.await;
+        }
+    }
+}
+
+/// What tells a running statement that whoever sent it wants it to go no further.
+#[derive(Clone, Copy)]
+pub(in crate::application) enum CallingOff<'a> {
+    /// Cancelling the statement's request, or the end of its session, calls the statement off.
+    WithRequest(&'a RequestAdmission),
+    /// Nothing does: the statement runs to its end.
+    Never,
+}
+
+impl CallingOff<'_> {
+    /// Resolves once the statement is called off.
+    pub(in crate::application) async fn called_off(self) {
+        match self {
+            Self::WithRequest(admission) => admission.called_off().await,
+            Self::Never => std::future::pending().await,
         }
     }
 }
@@ -199,22 +220,29 @@ mod tests {
         assert_eq!(cancelled.admit(), Err(CancelledBeforeAdmission));
         assert_eq!(cancelled.cancel(), CancelledStage::BeforeAdmission);
         assert!(cancelled.is_cancelled());
-        assert_eq!(
-            cancelled.admit_interruptible(),
-            Err(CancelledBeforeAdmission)
-        );
+
+        let unanswered = RequestAdmission::default();
+        assert_eq!(unanswered.cancel(), CancelledStage::BeforeAdmission);
+        assert_eq!(unanswered.admit_answering(), Err(CancelledBeforeAdmission));
     }
 
-    #[test]
-    fn a_cancellation_interrupts_a_request_that_was_admitted_as_interruptible() {
-        let admission = RequestAdmission::default();
-        assert_eq!(admission.admit_interruptible(), Ok(()));
-        assert_eq!(admission.cancel(), CancelledStage::Interrupted);
-        assert_eq!(admission.cancel(), CancelledStage::Interrupted);
-        assert!(
-            !admission.is_cancelled(),
-            "the request was admitted, so it still answers for itself"
-        );
+    #[nervix_primitives::test]
+    async fn a_request_that_answers_its_cancellation_is_called_off_and_never_reported_cancelled() {
+        let admission = nervix_primitives::sync::Arc::new(RequestAdmission::default());
+        assert_eq!(admission.admit_answering(), Ok(()));
+        let waiter = admission.clone();
+        let waiting = nervix_primitives::task::spawn(async move { waiter.called_off().await });
+        nervix_primitives::task::yield_now().await;
+
+        assert_eq!(admission.cancel(), CancelledStage::CalledOff);
+        nervix_primitives::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .assured("calling the request off wakes the waiter within the deadline")
+            .assured("the waiter does not panic");
+
+        assert_eq!(admission.cancel(), CancelledStage::CalledOff);
+        assert_eq!(admission.admit_answering(), Ok(()));
+        assert!(!admission.is_cancelled());
     }
 
     #[nervix_primitives::test]
@@ -231,23 +259,5 @@ mod tests {
             .await
             .assured("a cancellation wakes the waiter within the deadline")
             .assured("the waiter does not panic");
-    }
-
-    #[nervix_primitives::test]
-    async fn an_interruption_wakes_the_request_and_not_the_wait_for_its_admission() {
-        let admission = nervix_primitives::sync::Arc::new(RequestAdmission::default());
-        assert_eq!(admission.admit_interruptible(), Ok(()));
-        let waiter = admission.clone();
-        let interrupted = nervix_primitives::task::spawn(async move { waiter.interrupted().await });
-        nervix_primitives::task::yield_now().await;
-        assert!(!interrupted.is_finished());
-        assert_eq!(admission.cancel(), CancelledStage::Interrupted);
-        nervix_primitives::time::timeout(Duration::from_secs(5), interrupted)
-            .await
-            .assured("an interruption wakes the request within the deadline")
-            .assured("the request does not panic");
-        let unadmitted = admission.cancelled_before_admission();
-        tokio::pin!(unadmitted);
-        assert!(futures_util::poll!(unadmitted).is_pending());
     }
 }

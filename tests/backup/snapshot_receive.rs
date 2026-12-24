@@ -18,6 +18,9 @@ use crate::common::cluster::ArchivedBranchList;
 
 mod new_replica;
 
+/// Bounds the wait for a list of branches that its owner publishes every snapshot interval.
+const PUBLISHED_LIFECYCLE_WAIT: Duration = Duration::from_secs(90);
+
 #[then(
     expr = "in a multi-node cluster backup {string} inferencer {string} is installed on its \
             scheduled owner and replicas"
@@ -208,6 +211,48 @@ async fn window_replica_checkpoints(
 }
 
 #[given(
+    expr = "deduplicator {string} has complete checkpoints for both branches on replica {string} \
+            of owner {string}"
+)]
+async fn deduplicator_replica_checkpoints(
+    world: &mut ScenarioWorld,
+    entity: String,
+    replica: String,
+    owner: String,
+) {
+    branch_replica_checkpoints(
+        world,
+        ModelKind::Deduplicator,
+        entity,
+        replica,
+        owner,
+        SurvivingBranchList::Current,
+    )
+    .await;
+}
+
+#[given(
+    expr = "reorderer {string} has complete checkpoints for both branches on replica {string} of \
+            owner {string}"
+)]
+async fn reorderer_replica_checkpoints(
+    world: &mut ScenarioWorld,
+    entity: String,
+    replica: String,
+    owner: String,
+) {
+    branch_replica_checkpoints(
+        world,
+        ModelKind::Reorderer,
+        entity,
+        replica,
+        owner,
+        SurvivingBranchList::Current,
+    )
+    .await;
+}
+
+#[given(
     expr = "window processor {string} has complete checkpoints for both branches on replica \
             {string} of owner {string}, beside an older list of branches"
 )]
@@ -239,7 +284,7 @@ async fn branch_list_held_by_another_node(
     parametrizer: String,
 ) {
     let owner = expand_placeholders(world, &owner);
-    let lifecycles = archived_lifecycles(world, &owner).await;
+    let lifecycles = archived_lifecycles(world, &owner, LifecycleCapture::Paused).await;
     let list = lifecycles
         .iter()
         .find(|lifecycle| {
@@ -262,15 +307,32 @@ fn replicas_keep_their_branch_lists(world: &mut ScenarioWorld) {
     world.fault_injection.keep_replicated_branch_lists();
 }
 
+/// How a step's backup captures the branch lifecycles it reads.
+#[derive(Debug, Clone, Copy)]
+enum LifecycleCapture {
+    /// The domain pauses, and every owner saves its current lifecycles for the backup.
+    Paused,
+    /// The domain runs on, and the backup holds the lifecycle each processor published last.
+    Running,
+}
+
 /// The branch lifecycles a backup taken through `node` captures of the scenario's domain: one for
 /// each processor's unit, and the list of branches of each parametrizer partition.
-async fn archived_lifecycles(world: &mut ScenarioWorld, node: &str) -> Vec<BranchLifecycleRecord> {
-    let file = domain_backup(world, node).await;
+async fn archived_lifecycles(
+    world: &mut ScenarioWorld,
+    node: &str,
+    capture: LifecycleCapture,
+) -> Vec<BranchLifecycleRecord> {
+    let file = domain_backup(world, node, capture).await;
     lifecycles_of(archived_domain(world, file).await)
 }
 
 /// The archive of a backup of the scenario's domain, which the public client takes through `node`.
-async fn domain_backup(world: &mut ScenarioWorld, node: &str) -> PathBuf {
+async fn domain_backup(
+    world: &mut ScenarioWorld,
+    node: &str,
+    capture: LifecycleCapture,
+) -> PathBuf {
     let file = archive_path(
         world,
         &format!(
@@ -278,7 +340,15 @@ async fn domain_backup(world: &mut ScenarioWorld, node: &str) -> PathBuf {
             crate::common::raw_session::fresh_execution_reference()
         ),
     );
-    let command = format!("BACKUP DOMAIN {} TO '{}';", world.domain, file.display());
+    let pause = match capture {
+        LifecycleCapture::Paused => "",
+        LifecycleCapture::Running => " WITHOUT PAUSE",
+    };
+    let command = format!(
+        "BACKUP DOMAIN {} TO '{}'{pause};",
+        world.domain,
+        file.display()
+    );
     world
         .cluster()
         .run_command(node, &world.domain, &command)
@@ -308,6 +378,35 @@ fn lifecycles_of(domain: DescribedDomain) -> Vec<BranchLifecycleRecord> {
         }
     }
     lifecycles
+}
+
+/// The lifecycles of the domain once the one a running reorderer published last names both branches
+/// of the fixture. A backup that pauses the domain waits until the reorderer has released every row
+/// it holds, so this one lets the domain run on.
+async fn lifecycles_beside_held_rows(
+    world: &mut ScenarioWorld,
+    owner: &str,
+    reorderer: &str,
+) -> Vec<BranchLifecycleRecord> {
+    let deadline = Instant::now() + PUBLISHED_LIFECYCLE_WAIT;
+    loop {
+        nervix_primitives::task::consume_budget().await;
+        let lifecycles = archived_lifecycles(world, owner, LifecycleCapture::Running).await;
+        let named = lifecycles.iter().any(|lifecycle| {
+            lifecycle.owner_kind == ModelKind::Reorderer
+                && lifecycle.entity.as_str() == reorderer
+                && lifecycle.branches.len() == 2
+        });
+        if named {
+            return lifecycles;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "reorderer '{reorderer}' published no list of both its branches within \
+             {PUBLISHED_LIFECYCLE_WAIT:?}"
+        );
+        nervix_primitives::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 /// Where the nodes that keep `lifecycle` keep it.
@@ -345,6 +444,7 @@ fn branch_state_kind(owner_kind: ModelKind) -> RuntimeStateKind {
     match owner_kind {
         ModelKind::Deduplicator => RuntimeStateKind::Deduplicator,
         ModelKind::Inferencer => RuntimeStateKind::Inferencer,
+        ModelKind::Reorderer => RuntimeStateKind::Reorderer,
         ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
         _ => unreachable!("the step names one supported branch checkpoint owner"),
     }
@@ -396,7 +496,10 @@ async fn branch_replica_checkpoints(
 ) {
     let replica = expand_placeholders(world, &replica);
     let owner = expand_placeholders(world, &owner);
-    let lifecycles = archived_lifecycles(world, &owner).await;
+    let lifecycles = match owner_kind {
+        ModelKind::Reorderer => lifecycles_beside_held_rows(world, &owner, &entity).await,
+        _ => archived_lifecycles(world, &owner, LifecycleCapture::Paused).await,
+    };
     let ArchivedBranches { lifecycle, list } =
         ArchivedBranches::of(&lifecycles, owner_kind, &entity);
     let cluster = world.cluster();

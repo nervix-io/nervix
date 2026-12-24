@@ -4375,6 +4375,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
     cargo bench --profile dev --package nervix-server --bench state_replication --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench processor_branches --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench state_units --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_sketches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_collection --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_row_admission --features benchmarks -- --test
@@ -4472,6 +4473,12 @@ bench-relay-interaction *args: build-web-console
 # match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
+
+# Measure what a whole unit whose state a statement can change spends on each batch while no
+# statement runs on it: a deduplicator and a materialized relay, at 1, 16 and 256 rows. Extra
+# arguments are forwarded to Criterion.
+bench-state-units *args: build-web-console
+    cargo bench --package nervix-server --bench state_units --features benchmarks -- {{ args }}
 
 # Build the SIMD kernel crate's optimized unit-test binary for the x86-64-v3 payload the Docker
 # image ships, in its own target directory, so the generated instructions of each dispatch level can
@@ -6136,6 +6143,12 @@ test-chaos-moved-branch:
 test-chaos-replaced-owner:
     exec bash scripts/chaos/tests/replaced-owner-self-test.sh
 
+# Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
+# statements that place its graph and replace every state, its expected results and its strict verdict
+# without the other external harness checks.
+test-chaos-replaced-state:
+    exec bash scripts/chaos/tests/replaced-state-self-test.sh
+
 # Run the surviving-copy option checks, its record generator, its evidence predicates and its strict
 # verdict without the other external harness checks.
 test-chaos-surviving-copy:
@@ -6195,6 +6208,12 @@ test-chaos-traded-keys:
 # the steps it records and its strict verdict without the other external harness checks.
 test-chaos-new-keys:
     exec bash scripts/chaos/tests/new-keys-self-test.sh
+
+# Run the backup-moving-keys option checks, its record generator and expected orders, the placement
+# it relies on, the end of the change it reads and its strict verdict without the other external
+# harness checks.
+test-chaos-backup-moving-keys:
+    exec bash scripts/chaos/tests/backup-moving-keys-self-test.sh
 
 # Run the paused-endpoint option checks, its record generator, its client's posts mode and its verdict
 # without the other external harness checks.

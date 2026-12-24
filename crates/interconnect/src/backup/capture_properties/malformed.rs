@@ -15,20 +15,19 @@ use super::*;
 #[derive(Debug, bolero::TypeGenerator)]
 struct MalformedCase {
     capture: CaptureWireCase,
-    damage: WireDamage,
+    damage: Damage,
 }
 
-/// The damage a case does to every encoded message it checks: the message truncated, with one bit
-/// flipped, with one byte replaced, and replaced whole by arbitrary bytes.
+/// What a property does to the bytes of a current message before it hands them to the decoder.
 #[derive(Debug, bolero::TypeGenerator)]
-pub(crate) struct WireDamage {
+pub(crate) struct Damage {
     position: u16,
     byte: u8,
     arbitrary: [u8; 64],
     arbitrary_length: u8,
 }
 
-impl WireDamage {
+impl Damage {
     fn damaged(&self, encoded: &[u8]) -> [Vec<u8>; 4] {
         assert!(
             !encoded.is_empty(),
@@ -45,9 +44,8 @@ impl WireDamage {
         [truncated, flipped, replaced, arbitrary]
     }
 
-    /// Damages `message` in every way of this case and asserts that each damaged message is
-    /// refused with a typed decode failure, or decodes to a value that encodes and decodes
-    /// unchanged, and that every charge is returned.
+    /// Damages the bytes of `message` in every way: each is refused as a typed decode failure, or
+    /// decodes to a value whose own bytes decode to the same value.
     pub(crate) async fn check<M>(&self, executor: &Executor, class: PoolClass, message: M)
     where
         M: RkyvMessage + Clone + Debug + PartialEq,

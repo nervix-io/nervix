@@ -29,8 +29,8 @@ use nervix_consensus::{
 };
 use nervix_models::{
     BackupArchiveSummary, ClusterNodeName, DomainNodeRef, DropReport, NodeServiceUrl,
-    ResourceDescription, RestoreReport, StateInspectionRejection, StopReport, SyncReport,
-    TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
+    ResourceDescription, RestoreReport, StateChangeReport, StateInspectionRejection, StopReport,
+    SyncReport, TransactionInspection, TransactionOperationAdmission, TransactionPreviewIdentity,
     TransactionStatus,
 };
 
@@ -316,6 +316,9 @@ pub(in crate::application) struct CommandResult {
     pub(in crate::application) drop_report: Option<Box<DropReport>>,
     /// How the stop the command requested ended and what it cut.
     pub(in crate::application) stop_report: Option<Box<StopReport>>,
+    /// What a change of a state table's rows did in each partition. A change that was cancelled
+    /// or failed in some partitions reports what the others did as well.
+    pub(in crate::application) state_change: Option<Box<StateChangeReport>>,
     /// How the `SYNC` the command ran ended and how far each partition came, whatever the
     /// disposition. It travels with the reply only: no durable record keeps it.
     pub(in crate::application) sync_report: Option<Box<SyncReport>>,
@@ -340,6 +343,7 @@ impl CommandResult {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
             sync_report: None,
         }
     }

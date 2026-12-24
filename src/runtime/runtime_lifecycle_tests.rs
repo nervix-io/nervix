@@ -1231,6 +1231,7 @@ fn relay_state_task_applying_as_it_stops(
         task,
         unit,
         commands,
+        change_turn: crate::runtime::state_change::ChangeTurn::default(),
     }
 }
 

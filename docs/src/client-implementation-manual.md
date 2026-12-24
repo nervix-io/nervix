@@ -279,15 +279,18 @@ archive; see [Restore Streams](#restore-streams).
   `Requested`, the target's own terminal reply as well, in either order. That reply is
   `RequestCancelled` or the target's ordinary reply. `BeforeAdmission` means the target has no
   effect. `AfterAdmission` means its effect continues and is recovered by its execution reference,
-  except that a domain clock attach answered so attaches nothing (K-1). A `SYNC` that was admitted
-  is answered by its own `CommandOutcome`: the cancellation ended it, and the outcome's
-  [sync report](#reading-sync-reports) says how far it came. A client MUST present that as the
-  statement's outcome, not as an uncertain one. A client MUST NOT present a cancellation as undoing
-  anything.
+  except that a domain clock attach answered so attaches nothing (K-1). Two statements that were
+  admitted answer their cancellation themselves, with their ordinary `CommandOutcome`. A
+  `DELETE ... STATE` says in `CommandOutcome.state_change` what it changed before it ended, and a
+  `SYNC` says in its [sync report](#reading-sync-reports) how far it came. A client MUST present
+  such a reply as the statement's outcome, not as an uncertain one. A client MUST NOT present a
+  cancellation as undoing anything.
 - **C-10.** A client that stops waiting without sending `CancelRequest` MUST treat the request
   exactly as a cancellation after admission: the effect may happen, and a command's outcome is
   recovered by its execution reference. The server records nothing of a `SYNC`, so sending one again
-  runs it anew.
+  runs it anew. A `DELETE ... STATE` whose client only stopped waiting goes on until it is done, its
+  `CANCEL AFTER` passes or its session ends, and nothing records its outcome: a client MUST NOT send
+  it again to learn what it did, because that deletes again.
 - **C-11.** A reply that names a request still waiting for its reply MUST be of a kind that answers
   that request: its own outcome, `RequestRejected`, or `RequestCancelled` for any request but
   `CancelRequest`, `ProducerCreditRequest` and `SubmitBatchRequest`, as
@@ -1101,7 +1104,11 @@ examples, including explicit C cleanup and C++ custom-deleter ownership:
   DETACH DOMAIN CLOCK are session-local requests without durable outcome identity. Repeating a
   CREATE, DELETE or ATTACH MAY be refused after the first took effect; a repeated DELETE fails when
   the subscription is already absent. The host MUST inspect its current session state or events
-  rather than interpret the repeat as outcome recovery.
+  rather than interpret the repeat as outcome recovery. `DELETE ... STATE` has no durable outcome
+  either: executing its `nx_execution` again deletes the rows that match then. After one of these
+  failures the host reads what is left with a `SHOW` of the same condition. A token and a deadline
+  end only the host's wait, so the host SHOULD give the statement a `CANCEL AFTER` where it must not
+  outlast that wait.
 - **B-2.** A host MUST release every object it receives exactly once, with that object's release
   function, and MUST NOT use a borrowed pointer after the object it was read from is released.
 - **B-3.** A host MUST hold a reference to an event, taken with `nx_event_retain`, for as long as it
@@ -1500,6 +1507,7 @@ each suite holds only the fatal kind and its exception class.
 | W-5: uncertainty across restore attempts | The scripted real-gRPC owner cases in `restore_codec/restore_uncertainty.rs` cover later archive-open/read failures, stream and request refusals and expired references after transport loss or `OutcomeUnknown`, with definitive and recovered-outcome controls. `A later archive failure keeps the <client> restore uncertain on <cluster_size> nodes` in `client_restore_uncertainty.feature` checks the native client, C ABI classification and CLI status 3 after a real completed restore loses its answer and its archive, then recovers that execution. |
 | Errors of runtime notices | The corpus frames `server_notice_runtime.nxsm` and `server_notice_runtime_destination_limit.nxsm`, whose class, node kind and node name the Rust, Go, Node.js and Bun readers print; `a_runtime_notice_keeps_the_class_and_node_of_every_error_it_reports` in `nervix-client-wire`; every host suite's cluster tests of a junction's `evaluation` error and of a record too large for an emitter's destination, `destination_limit`, through `client_suites.feature` on one and three nodes |
 | Reading cluster nodes: held memory | The corpus frame `server_command_nodes.nxsm`, whose held-memory lines, one for each kind of holder, the same four readers print by holder name with their bytes; `the_projection_names_every_holder_of_held_memory_with_its_bytes` in `nervix-client-wire`; every host suite's cluster test that a node holding a materialized relay's row reports a nonzero `State` line, equal to the `state` figure in the text of the same reply |
+| [Reading a state change report](#reading-a-state-change-report) | The corpus frames `server_command_state_change.nxsm`, `server_command_state_change_applied.nxsm`, `server_command_state_change_full_list.nxsm` and `server_command_state_change_unparametrized.nxsm`, whose partitions, counts, causes and failed branches the Rust, Go, Node.js and Bun readers print; `bolero_state_change_reports_keep_every_partition_count_and_failed_branch` in `nervix-client-wire` and the refusals of its malformed forms; `bolero_state_change_views_preserve_complete_reports` in `nervix-client-host`; every host suite's cluster test of a change in which one branch failed, one that `CANCEL AFTER 0s` cancelled and one that applied, on one and three nodes; `A delete that is called off half way reports what it finished and leaves exactly the rest across <cluster_size> nodes` in `state_table_changes.feature`, whose CLI run exits with status 1 and prints both partitions, and `The web console shows what a delete did in each partition across <cluster_size> nodes` there; `a_state_change_that_stopped_part_way_fails_the_run_and_shows_every_partition` in the CLI and `a_state_change_that_stopped_part_way_shows_every_partition` in the web console, which render an outcome with such a report and claim no missing cause; `a_state_deletion_whose_answer_was_lost_is_told_to_look_and_not_to_recover` in the CLI |
 
 The [client representation properties](https://github.com/nervix-io/nervix/blob/main/tests/client-representation-coverage.md)
 add complete generated-value evidence for F-1 to F-7, R-1 to R-5 and B-1 to B-7. They preserve
@@ -1721,6 +1729,26 @@ motion whose counts overlap, so a client MUST NOT add the counts of different ki
 A retry under the same execution reference returns the report of the recorded outcome. The native
 bindings expose both as views that outlive the outcome, with the same enumeration values in every
 host.
+
+## Reading A State Change Report
+
+Clients MUST preserve the typed `CommandOutcome.state_change` independently of the command's display
+message and of its disposition, and MUST NOT parse the message to reconstruct it. [State Change
+Report](client-session-protocol.md#state-change-report) owns its form. A command that ended `Failed`
+with a report changed what the report counts, and a client MUST NOT tell its users that such a
+command changed nothing. A `DELETE ... STATE` that ended `Failed` without a report changed nothing: it
+was refused, or called off while its node still caught up with the cluster.
+
+Keep every partition with its placement, its four full-width counts and its outcome with the
+cancellation cause or the failure reason. A graph node that runs as one unit has one entry without a
+partition number, which is not partition zero. Keep every named failed branch with its complete
+fingerprint, or its absence on a graph node without branches, and its reason, and keep the count of
+the failed branches the report does not name: together they are how many branches failed. Rows in
+flight are rows the statement left alone, so a client MUST NOT count them as changed.
+
+The server records nothing about a statement that changes state rows. A client that repeats one,
+under the same execution reference or another, runs it again on the rows that match then, and its
+report counts that run alone.
 
 ## Reading Sync Reports
 

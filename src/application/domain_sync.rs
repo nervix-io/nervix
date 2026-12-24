@@ -74,7 +74,7 @@ impl SessionServiceImpl {
             Ok(basis) => basis,
             Err(refusal) => return Ok(*refusal),
         };
-        admission.admit_interruptible()?;
+        admission.admit_answering()?;
         let running = RunningSync::new(
             command.reference.clone(),
             domain.clone(),

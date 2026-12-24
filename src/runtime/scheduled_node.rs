@@ -1,4 +1,4 @@
-use super::*;
+use super::{state_change::ChangeTurn, *};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(super) enum ScheduledNodeHandoffError {
@@ -103,6 +103,11 @@ pub(super) struct PlacementTasks {
     /// The tasks that replicate the node's state or poll its owner for it. A domain's stop waits
     /// for each of them to end, or ends them at once when it is enforced.
     pub(super) replication: Vec<JoinHandle<()>>,
+    /// The task that keeps this node's copies of the unit's list of branches and of its branches'
+    /// states current, where the node only keeps those copies. It follows the identity the unit had
+    /// when it started, so a swap that gives the unit another one in place replaces it. A domain's
+    /// stop ends it as it ends `replication`.
+    pub(super) branch_copies: Option<JoinHandle<()>>,
     /// The writers of the checkpoints of the node's state. The runtime owns them, so a domain's
     /// stop tells each to make its last write once every task that changes that state has ended,
     /// and waits for it with no limit of its own.
@@ -117,10 +122,11 @@ impl PlacementTasks {
     pub(super) async fn abort(self) {
         let Self {
             replication,
+            branch_copies,
             checkpoints,
             copies: _,
         } = self;
-        for task in replication {
+        for task in replication.into_iter().chain(branch_copies) {
             nervix_primitives::task::consume_budget().await;
             task.abort();
             task.join_after_shutdown("placement").await;
@@ -136,6 +142,8 @@ pub(super) struct ScheduledNodeTask {
     pub(super) commands: mpsc::Sender<ProcessorNodeCommand>,
     /// The unit's reads, answered beside its lifecycle commands and its data work.
     pub(super) reads: mpsc::Sender<ProcessorUnitRead>,
+    /// Where the statements that change the unit's state take turns.
+    pub(super) change_turn: ChangeTurn,
     /// Whether the key the unit's held rows were admitted under ends with the unit, which its
     /// branches read as they stop.
     pub(super) held_rows: watch::Sender<HeldRowOrdering>,
