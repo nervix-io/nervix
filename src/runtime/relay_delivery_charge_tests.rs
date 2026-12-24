@@ -314,6 +314,8 @@ async fn a_delivery_takes_its_body_records_and_question_in_one_charge_while_it_h
             "a prepared delivery that ends unsent fails each row it stored"
         );
     }
+    // The second batch keeps its body for a next destination until it is dropped.
+    drop(second_body);
     drop(others);
     assert_eq!(fixture.reserved(), 0);
     fixture.shutdown().await;
@@ -525,14 +527,11 @@ async fn a_held_back_delivery_asks_again_once_its_receiver_has_room_while_anothe
     // The receiver has all its room again.
     drop(busy);
     let arrived = timeout(HANG_GUARD, async {
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            nervix_primitives::select! {
-                biased;
-                part = received.recv() => return part.is_some(),
-                _ = sending_whole.as_mut() => panic!("the delivery ends only once it arrived"),
-                _ = next.as_mut() => panic!("the next delivery finds no room meanwhile"),
-            }
+        nervix_primitives::select! {
+            biased;
+            part = received.recv() => part.is_some(),
+            _ = sending_whole.as_mut() => panic!("the delivery ends only once it arrived"),
+            _ = next.as_mut() => panic!("the next delivery finds no room meanwhile"),
         }
     })
     .await

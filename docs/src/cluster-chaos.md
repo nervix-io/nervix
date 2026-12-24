@@ -336,12 +336,12 @@ A run needs a Linux Docker host with the following.
   `baseline`, `backup`, `backup-cycles`, `restore-fresh-cluster`, `restore-volume`,
   `stopped-intake`, `stopped-poll`, `alteration-handover`, `key-failures`,
   `correlator-comparison`, `window-result`, `paused-endpoint`, `stopped-requests`,
-  `crowded-relays`, `many-rows`, `crowded-sender`, `parameter-live`, `acknowledgements`, `inferencer-errors`,
+  `crowded-relays`, `many-rows`, `parameter-live`, `acknowledgements`, `inferencer-errors`,
   `state-defaults`, `slow-replica` and `credential-renewal` mounts it into Pumba's container, after
   checking Pumba's version and its access with a dry run.
 - **Network fault support.** The partition, degraded-link, former-owner, backup-fault,
-  restore-fault, graceful-stop, relocated-chain, stopped-confirmations, observed-handoff and
-  hostname-handover scenarios, the `owner-partition` and `voter-partition` faults and mixed
+  restore-fault, graceful-stop, relocated-chain, stopped-confirmations, observed-handoff,
+  hostname-handover and crowded-sender scenarios, the `owner-partition` and `voter-partition` faults and mixed
   instability need a kernel that offers the `prio`, `sfq` and `netem` queueing disciplines and
   `iptables` inside container network namespaces. Each run proves this on the worker before it
   starts; see [Network Preflight](#network-preflight).
@@ -584,7 +584,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-kept-connections` | The option rules of [kept-connections](#kept-connections), its record generator, its statements and alterations, its client against a stub endpoint that refuses an upgrade, answers a frame as failed, reads two frames before it answers the first, sends a ping, refuses a post or leaves it without an answer, and closes connections in every way the client tells apart, what it reads from the client's ledger and the node logs, how it limits the pause of its alterations, when a run exercised what it is for, and its verdict on connections that lasted, closed connections, a refused upgrade and post, untrue answers and refusals, frames the endpoint called off, a frame that failed, one without an answer, a lost, repeated and overtaking record, and a refused statement and alteration |
 | `just test-chaos-crowded-relays` | The option rules of [crowded-relays](#crowded-relays), its record generator, its graph and where each part runs, its readings of the small server, when the output has settled, and its verdict on an exact delivery, on lost records with failed acknowledgements and on a record delivered twice |
 | `just test-chaos-many-rows` | The option rules of [many-rows](#many-rows), that its baseline load outlasts the wait for the output, its record generator and that a burst is too long to describe but not too large to send, its graph and where each part runs, what it reads about the batches each source handed on, when the output has settled, and its verdict on an exact delivery, on two lost bursts with failed acknowledgements and on a part delivered twice |
-| `just test-chaos-crowded-sender` | The option rules of [crowded-sender](#crowded-sender), its record generator and the size of its messages and batches, its graph and where each part runs, its readings of the two small servers, when the output has settled, and its verdict on an exact delivery, on lost records with failed acknowledgements and on a record delivered twice |
+| `just test-chaos-crowded-sender` | The option rules of [crowded-sender](#crowded-sender), its record generator and the size of its messages and batches, its graph and where each part runs, its readings of the two small servers, that its slowed link crowds the receiver within the delivery bound, when the output has settled, and its verdict on an exact delivery, on lost records with failed acknowledgements and on a record delivered twice |
 | `just test-chaos-hostname-handover` | The option rules of [hostname-handover](#hostname-handover), the graphs, plan, routes and records it derives, its client's routes mode against a stub endpoint, the revisions it reads from node logs, the runs that count as exercised, and its verdict on one clean switch, posts under way at the switch, a path of either owner outside its time, a gap, a release a connected node did not install, a record another domain took, a record lost, repeated or delivered although it was refused, an unanswered post and a refused statement |
 | `just verify-chaos-clock ARGS` | The clock verifier over retained observer transcripts |
 | `just coverage-chaos-*` | The same controls under kcov, keeping their shell coverage under `target/chaos-*-coverage/` |
@@ -1188,7 +1188,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `kept-connections` | 1 or 3 | None; on three nodes up to 200 alterations that replace the ingestors of three WebSocket endpoints and an HTTP endpoint and outlast their pause, then thirty statements, one at a time, that pause and rebuild the domain or drop one of the ingestors that answer | 1 s, and up to 80 WebSocket frames and 20 posts a second through each node, each sent once | 1,000, 1,800 s |
 | `crowded-relays` | 3 | None; a server with 1 GiB of memory owns sixteen relays, and two sources on the other nodes send to all of them at once, while it has room for three deliveries at a time | 1 s, and one burst load of an acknowledged and an unacknowledged source | 180, 1,200 s |
 | `many-rows` | 3 | None; a server with 1 GiB of memory hands on a batch of 260,000 small records and takes another one, both longer to describe than it can write or read at once | 1 s, and one burst load of an unacknowledged and an acknowledged source | 1,000, 1,200 s |
-| `crowded-sender` | 3 | None; a server with 1 GiB of memory sends a large batch to each of sixteen relays on another server with 1 GiB at once, more than both servers' memory for deliveries holds, while the receiver's emitter keeps its rows for up to five seconds | 1 s, and one burst load of an acknowledged and an unacknowledged source | 600, 1,200 s |
+| `crowded-sender` | 3 | A link held to 32 Mbit/s, over which a server with 1 GiB of memory sends a large batch to each of sixteen relays on another server with 1 GiB at once, more than both servers' memory for deliveries holds | 1 s, and one burst load of an acknowledged and an unacknowledged source | 600, 1,200 s |
 | `hostname-handover` | 3 | A follower isolated from the other nodes while two hostnames pass from one domain to another, one release and one claim each, and healed once both claims are answered | 1 s, and HTTP posts at up to 240 a second to the isolated node and 160 a second to the other two, each sent once | 1,000, 1,800 s |
 
 A fixture runs out when the load has produced its last record, so its size bounds how long faults
@@ -5683,16 +5683,25 @@ few more KiB of the same memory, behind a batch that waited for more than was fr
 free, so the server never asked again, and every delivery it held failed once its time was over.
 
 **The two small servers.** `compose.crowded-sender.yaml` gives node-2 and node-3 1 GiB of memory
-each. Each keeps a sixteenth of that, 64 MiB, for relay deliveries. Node-2, the sender, keeps the
-encoded body of every delivery it has on its way until the receiver takes it, so it holds six of the
-scenario's batches of about 9.2 MiB at a time. Node-3, the receiver, reserves about 25 MiB of its
-own for each of them before their rows are sent, for the rows and the most that decoding them may
-take, and keeps what the rows decode into while its emitter holds them. The emitter writes what it
-holds every five seconds, so node-3 takes five batches and then has no room until the emitter
-writes. A delivery that waits for room longer than its sender waits between two asks at most, 2.5
-seconds, is turned away and held back. The run reads both 64 MiB from the nodes' metrics, and more
-than that fails it as an injection failure, as does a burst that node-2's memory for deliveries
-could hold at once.
+each. Each keeps a sixteenth of that, 64 MiB, for relay deliveries. Node-2, the sender, takes one
+charge for each delivery it has on its way, for its encoded body of about 9.6 MB, the records of its
+rows and its question to the receiver, and keeps it until the receiver takes the delivery, so it has
+about six of the scenario's batches on their way at a time. Node-3, the receiver, charges each
+delivery its body, the largest batch it decodes and the room to decode it, about 26 MB, from its
+grant until the delivery's rows are in, so it has room for two at a time. A delivery that waits for
+room longer than its sender waits between two asks at most, 2.5 seconds, is turned away and held
+back. The run reads both 64 MiB from the nodes' metrics, and more than that fails it as an injection
+failure, as does a burst that node-2's memory for deliveries could hold at once.
+
+**The slowed link.** Over a link at full speed a delivery's rows are in within milliseconds of its
+grant, so node-3 never keeps a delivery waiting for 2.5 seconds. While the burst crosses it, the run
+holds the link from node-2 to node-3 to 32 Mbit/s with a Pumba netem rate on node-2's interface,
+toward node-3's address alone. Two batches on their way at once then take about 4.8 seconds to
+arrive, so node-3 turns every other delivery away, and the whole burst crosses in about 40 seconds.
+The run requires the installed netem to show that rate before `START`, and node-2's interface back
+in its default state once it heals the link. A rate at which two batches arrive within 2.5 seconds,
+or at which the burst would need more than a third of a delivery's bound, fails the run as an
+injection failure.
 
 **The graph.** `fixtures/crowded-sender.plexus` runs in its own domain, `chaos_sender`. Node-3 owns
 its sixteen unparametrized relays and the emitter that reads them all, which writes what it holds
@@ -5706,16 +5715,17 @@ places every part with `RELOCATE` before `START`, and reads its owner from `DESC
 
 1. The baseline relay and emitter move to node-1, where the baseline ingestor runs, so that node-2
    and node-3 carry nothing but this scenario. `REMOTE_RELAY_TOTAL_TIMEOUT`, the longest a delivery
-   may stay undecided, is lowered from five minutes to 60 seconds. The burst needs about a third of
-   that, and a sender that stops asking loses records while the run still watches.
+   may stay undecided, is lowered from five minutes to two minutes. The burst needs about a third of
+   that to cross the slowed link, and a sender that stops asking loses records while the run still
+   watches.
 2. While the domain is stopped, each source gets a [burst](#burst-loads) of 4,800 records, 600 of
-   16,000 characters for each of its relays, in Kafka messages of 40 records. `START` follows, and
-   ten seconds later node-2 has sixteen batches to deliver at once, 155 MB: more than its 64 MiB and
-   node-3's together hold.
+   16,000 characters for each of its relays, in Kafka messages of 40 records. The link from node-2
+   to node-3 is slowed. `START` follows, and ten seconds later node-2 has sixteen batches to deliver
+   at once, 155 MB: more than its 64 MiB and node-3's together hold.
 3. Within 180 seconds the output must hold all 9,600 records and stand still for three observations
    about five seconds apart. Each observation also keeps what both servers report: the memory their
    deliveries hold, how often node-3 turned a delivery away for want of room, and how often node-2
-   was turned away.
+   was turned away. The link then heals.
 
 **The verdict.** The [strict verdict](#the-strict-verdict) covers both sources and their
 [negative-outcome counters](#negative-acknowledgements): every record arrives exactly once, and no
@@ -5735,10 +5745,12 @@ delivery that holds its batch always asks again.
 
 **Evidence.** `crowded-sender/` keeps every owner in `placement.json`, the observations in
 `settle.ndjson`, every node's metrics before and after the burst, the negative-outcome counters and
-`delivery.json`. `results/crowded-sender-progress.json` summarizes them. `just
-test-chaos-crowded-sender` checks the option rules, the record generator and the size of its
-messages and batches, the graph and its placement, the readings of the two small servers, when the
-output has settled and the verdict, without Docker.
+`delivery.json`. `crowded-sender/link/` keeps node-2's interface state before, under and after the
+slowed link, the injector's dry run, arguments and log, and node-3's address.
+`results/crowded-sender-progress.json` summarizes them. `just test-chaos-crowded-sender` checks the
+option rules, the record generator and the size of its messages and batches, the graph and its
+placement, the readings of the two small servers, that the slowed link crowds the receiver within
+the delivery bound, when the output has settled and the verdict, without Docker.
 
 ### Keeping Two Saves Apart
 

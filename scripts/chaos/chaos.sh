@@ -336,9 +336,10 @@ many-rows  A small server hands on a batch of 260,000 small records and takes an
            Kafka source, judged strictly: every record exactly once and no negative acknowledgement
            (three-node)
 crowded-sender  A small server sends a large batch to each of sixteen relays on another small server
-                at once, from an acknowledged and an unacknowledged Kafka source, more than its memory
-                for deliveries holds while the receiver takes two at a time, judged strictly: every
-                record exactly once and no negative acknowledgement (three-node)
+                at once over a link held to 32 Mbit/s, from an acknowledged and an unacknowledged Kafka
+                source, more than its memory for deliveries holds while the receiver takes two at a
+                time, judged strictly: every record exactly once and no negative acknowledgement
+                (three-node)
 hostname-handover  Two hostnames pass to another domain while one node is cut off, which then
                    catches up on the release and the claim at once with every path under traffic,
                    judged strictly: the whole set of the former owner up to one instant and the

@@ -5,13 +5,18 @@
 # path keeps its own traffic and exact ledger in its domain.
 #
 # Node-2 is the small sender and node-3 the small receiver: compose.crowded-sender.yaml gives each of
-# them 1 GiB of memory, of which each keeps a sixteenth, 64 MiB, for relay deliveries. A sender keeps
-# the encoded body of every delivery it has on its way until the receiver takes it, so node-2 can hold
-# six of the scenario's batches of about 9.2 MiB at a time. A receiver reserves about 25 MiB for each
-# of them before its rows are sent, and keeps what their rows decode into while its emitter holds
-# them, which it does for up to five seconds before it writes them. So node-3 takes five, then has no
-# room until its emitter writes, and turns away every delivery that waits for it longer than a
-# sender's longest wait between two asks, 2.5 seconds.
+# them 1 GiB of memory, of which each keeps a sixteenth, 64 MiB, for relay deliveries. A sender takes
+# one charge for each delivery it has on its way, its encoded body of about 9.6 MB, the records of its
+# rows and its question to the receiver, and keeps it until the receiver takes the delivery, so node-2
+# can have about six of the scenario's batches on their way at a time. A receiver charges a delivery
+# its body, the largest batch it decodes and the room to decode it, about 26 MB, from its grant until
+# the delivery's rows are in. So node-3 has room for two deliveries at a time, and turns a waiting one
+# away once it has waited as long as its sender waits at most between two asks, 2.5 seconds.
+#
+# Over a link at full speed a delivery's rows are in within milliseconds of its grant, so node-3 never
+# keeps a delivery waiting that long. The scenario therefore holds the link from node-2 to node-3 to 32
+# Mbit/s while the burst crosses it. Two batches on their way at once then take about 4.8 seconds to
+# arrive, and every other delivery node-2 has ready is turned away and asks again.
 #
 # The domain chaos_sender installs fixtures/crowded-sender.plexus. Node-3 owns its sixteen relays and
 # the emitter that reads them all. Node-2 runs both sources: an acknowledged Kafka source writes to
@@ -22,9 +27,9 @@
 #
 # Being held back costs time only. Once node-3 has room again, node-2 asks again, the deliveries take
 # turns, and every record arrives exactly once. REMOTE_RELAY_TOTAL_TIMEOUT, the longest a delivery may
-# stay undecided, is lowered from its five minutes to 60 seconds, about three times what the burst
-# needs, so a sender that stops asking loses the records of the source without acknowledgements while
-# the run still watches.
+# stay undecided, is lowered from its five minutes to two minutes, about three times what the burst
+# needs to cross the slowed link, so a sender that stops asking loses the records of the source
+# without acknowledgements while the run still watches.
 #
 # The baseline relay and emitter run on node-1 with the baseline ingestor, so node-2 and node-3 carry
 # nothing but this scenario and a node-2 that stops sending leaves the baseline path alone.
@@ -40,6 +45,8 @@
 source "${script_dir}/recovery-scenario.sh"
 # shellcheck source=burst-load.sh
 source "${script_dir}/burst-load.sh"
+# shellcheck source=node-faults.sh
+source "${script_dir}/node-faults.sh"
 
 crowded_sender_domain=chaos_sender
 crowded_sender_output_topic=chaos_sender_output
@@ -64,10 +71,21 @@ crowded_sender_baseline_node='node-1'
 # What each small server may keep at most for relay deliveries. More would hold more of the burst at
 # once, and the run would not exercise what it is for.
 crowded_sender_most_memory=$((64 * 1024 * 1024))
-crowded_sender_delivery_timeout='60s'
-# The longest both bursts may take to arrive. A healthy pair of servers delivers them in about half a
-# minute: the routes' ten seconds, then four waves of the receiver's emitter, five seconds apart.
+# The rate the link from the sender to the receiver is held to while the burst crosses it, in megabits
+# a second.
+crowded_sender_link_mbit=32
+# The longest a sender waits between two asks of a delivery the receiver turned away: twenty-five of
+# the default REMOTE_ACK_ALIVE_INTERVAL of 100 milliseconds (interconnect.md, Held Deliveries). A
+# receiver holds a waiting grant this long before it turns it away.
+crowded_sender_longest_ask_wait_ms=2500
+crowded_sender_delivery_timeout_seconds=120
+# The longest both bursts may take to arrive. A healthy pair of servers delivers them in about a
+# minute: the routes' ten seconds, then about 40 seconds for the burst to cross the slowed link, and
+# the receiver's emitter writes every five seconds.
 crowded_sender_settle_bound=180
+# The longest the slowed link may stay slowed if the scenario never heals it itself: the settle bound
+# and two minutes for the phases around it.
+crowded_sender_link_lifetime=$((crowded_sender_settle_bound + 120))
 
 crowded_sender_fail() {
     recovery_fail "$@"
@@ -181,6 +199,47 @@ crowded_sender_oversubscribed() {
 # the sender's readings BEFORE and AFTER the burst.
 crowded_sender_crowd_held() {
     jq -ne --argjson before "$1" --argjson after "$2" '$after.held - $before.held >= 1' >/dev/null
+}
+
+# The milliseconds the slowed link takes to carry BYTES.
+crowded_sender_link_ms() {
+    printf '%d\n' $(($1 * 8 / (crowded_sender_link_mbit * 1000)))
+}
+
+# True when the slowed link crowds the receiver without failing a delivery: two of the burst's batches
+# on their way at once take longer to arrive than a sender waits between two asks, so the receiver
+# turns the other deliveries away, and the whole burst crosses in a third of a delivery's bound.
+crowded_sender_link_paces_the_crowd() {
+    local batch_bytes=$(($(crowded_sender_relay_records) * crowded_sender_content_bytes))
+    (($(crowded_sender_link_ms $((2 * batch_bytes))) > crowded_sender_longest_ask_wait_ms)) \
+        && ((3 * $(crowded_sender_link_ms "$(crowded_sender_burst_bytes)") <= crowded_sender_delivery_timeout_seconds * 1000))
+}
+
+# What tc shows for the netem stage that holds the link to its rate.
+crowded_sender_link_effect() {
+    printf 'rate %dMbit\n' "${crowded_sender_link_mbit}"
+}
+
+# Holds the link from the sender to the receiver to its rate until crowded_sender_heal_link, after
+# the injector's dry run selected the sender alone and the installed netem showed that rate. Keeps its
+# evidence under CASE_DIR/link.
+crowded_sender_slow_link() {
+    local link_dir="$1/link"
+    mkdir -p "${link_dir}"
+    local receiver_id receiver_address
+    receiver_id="$(owned_service_container "${crowded_sender_receiver_host}")" \
+        || crowded_sender_fail injection "the run has no ${crowded_sender_receiver_host} container"
+    receiver_address="$(container_address "${receiver_id}")"
+    [[ "${receiver_address}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || crowded_sender_fail injection "${crowded_sender_receiver_host} has no address on the run network"
+    printf '%s\n' "${receiver_address}" >"${link_dir}/receiver-address.txt"
+    node_fault_netem_start "${link_dir}" "${run_id}-slow-link" "${crowded_sender_sender_host}" node \
+        "${receiver_address}" "${crowded_sender_link_lifetime}" "$(crowded_sender_link_effect)" \
+        rate --rate "${crowded_sender_link_mbit}mbit"
+}
+
+crowded_sender_heal_link() {
+    node_fault_netem_heal "$1/link" "${run_id}-slow-link" "${crowded_sender_sender_host}"
 }
 
 # Writes the burst of SOURCE into the run's fixtures.
@@ -303,7 +362,7 @@ run_crowded_sender() {
         describe_owner_ready 'DESCRIBE EMITTER chaos_emitter;' \
         "${crowded_sender_baseline_node}" "${case_dir}/describe-baseline-emitter.txt" \
         || crowded_sender_fail product 'the baseline emitter did not move; see crowded-sender/describe-baseline-emitter.txt'
-    cli_command "ALTER CLUSTER SET REMOTE_RELAY_TOTAL_TIMEOUT = ${crowded_sender_delivery_timeout};" \
+    cli_command "ALTER CLUSTER SET REMOTE_RELAY_TOTAL_TIMEOUT = ${crowded_sender_delivery_timeout_seconds}s;" \
         >"${case_dir}/delivery-timeout.txt" 2>&1 \
         || crowded_sender_fail product 'the delivery timeout could not be set; see crowded-sender/delivery-timeout.txt'
 
@@ -328,6 +387,8 @@ run_crowded_sender() {
         || crowded_sender_fail injection "node-3 must keep at most ${crowded_sender_most_memory} bytes for relay deliveries, but reports ${receiver}"
     crowded_sender_oversubscribed "${before}" \
         || crowded_sender_fail injection "the burst of $(crowded_sender_burst_bytes) bytes must need more than node-2 keeps for relay deliveries, ${before}"
+    crowded_sender_link_paces_the_crowd \
+        || crowded_sender_fail injection "a link at ${crowded_sender_link_mbit} Mbit/s does not keep two batches on their way longer than ${crowded_sender_longest_ask_wait_ms} ms with the burst across in a third of ${crowded_sender_delivery_timeout_seconds} s"
     failure_category=controller
     local source
     for source in "${crowded_sender_sources[@]}"; do
@@ -336,6 +397,9 @@ run_crowded_sender() {
             "${artifact_dir}/fixtures/crowded-sender-${source}.ndjson" \
             || crowded_sender_fail controller "the ${source} burst was not produced at once"
     done
+
+    phase 'crowded sender: slow the link from node-2 to node-3'
+    crowded_sender_slow_link "${case_dir}"
 
     phase 'crowded sender: START with both bursts waiting'
     failure_category=product
@@ -350,6 +414,9 @@ run_crowded_sender() {
         crowded_sender_settled "${case_dir}"; then
         crowded_sender_settled_within_bound=true
     fi
+
+    phase 'crowded sender: heal the link from node-2 to node-3'
+    crowded_sender_heal_link "${case_dir}"
     failure_category=controller
     crowded_sender_counters "${case_dir}" after
     local after
@@ -363,12 +430,15 @@ run_crowded_sender() {
         --argjson burst_bytes "$(crowded_sender_burst_bytes)" \
         --argjson before "${before}" --argjson after "${after}" --argjson receiver "${receiver}" \
         --argjson settled "${crowded_sender_settled_within_bound}" \
+        --argjson link_mbit "${crowded_sender_link_mbit}" \
         --slurpfile settle "${case_dir}/settle.ndjson" --slurpfile delivery "${case_dir}/delivery.json" \
         '{domain: $domain, relays: $relays, records: $records, burst_bytes: $burst_bytes,
+          link: {from: "node-2", to: "node-3", mbit: $link_mbit},
           sender: {before: $before, after: $after}, receiver: {before: $receiver}, settled: $settled,
           observations: [$settle[] | {after_ms: (.at_ms - $started), output_end, sender, receiver}],
           verdict: $delivery[0].verdict, symptoms: $delivery[0].symptoms,
           evidence: {delivery: "crowded-sender/delivery.json", settle: "crowded-sender/settle.ndjson",
-                     placement: "crowded-sender/placement.json", symptoms: "results/symptoms.json"}}' \
+                     placement: "crowded-sender/placement.json", link: "crowded-sender/link",
+                     symptoms: "results/symptoms.json"}}' \
         >"${artifact_dir}/results/crowded-sender-progress.json"
 }

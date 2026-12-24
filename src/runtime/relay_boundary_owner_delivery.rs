@@ -236,17 +236,18 @@ impl RelayBoundaryServices {
         unit: Unit,
     ) -> OwnerDelivery {
         let branch = self.channels.bind_relay(&batch.key, unit);
+        // The delivery waits on the heap, as `Self::deliver_to_owner` says.
         self.remote_ack_timing
             .keep_alive_while_pending(
                 batch,
-                self.deliver_to_owner(
+                Box::pin(self.deliver_to_owner(
                     domain,
                     relay,
                     unit,
                     batch,
                     &branch,
                     OwnerDeliverySource::Accepted,
-                ),
+                )),
             )
             .await
     }
@@ -263,10 +264,11 @@ impl RelayBoundaryServices {
         branch: &RelayBranchChannels,
         producer_lifetime: Option<&CancellationToken>,
     ) -> OwnerDelivery {
+        // The delivery waits on the heap, as `Self::deliver_to_owner` says.
         self.remote_ack_timing
             .keep_alive_while_pending(
                 batch,
-                self.deliver_to_owner(
+                Box::pin(self.deliver_to_owner(
                     domain,
                     relay,
                     unit,
@@ -275,11 +277,18 @@ impl RelayBoundaryServices {
                     OwnerDeliverySource::Producer {
                         lifetime: producer_lifetime,
                     },
-                ),
+                )),
             )
             .await
     }
 
+    /// Delivers `batch` to the owner of `unit` on another node, through the channels of `branch`.
+    ///
+    /// Its callers keep the delivery on the heap. Through its gates, its one charge, its question and
+    /// its parts, it keeps more than any other step of a producer that hands a batch to a relay, and
+    /// the wait that keeps its acknowledgements alive takes it by value and so keeps it twice. Held
+    /// inline, it would enlarge the future of every producer that can reach a relay on another node,
+    /// an emitter's or a processor's error arms included.
     async fn deliver_to_owner(
         &self,
         domain: &DomainName,
