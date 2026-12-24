@@ -62,7 +62,25 @@ pub(super) mod modeled_stream;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_checks;
 
+/// How many requests wait at a stream's entrance for its task to take them.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "one queued request is the entrance's backpressure contract: the stream's task \
+                  takes one request at a time, and every other caller keeps its own until then"
+    )
+)]
+const ENTRANCE_CAPACITY: usize = 1;
+
 /// The direction of a joint stream its holder writes.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "each end of a joint stream writes one frame for every request or answer"
+    )
+)]
 pub(super) trait FrameSink: Send {
     /// Writes one whole frame. Its caller waits for it to the end: a frame written in part breaks
     /// the stream.
@@ -76,6 +94,13 @@ pub(super) trait FrameSink: Send {
 }
 
 /// The direction of a joint stream its holder reads.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "each end of a joint stream reads one frame for every request or answer"
+    )
+)]
 pub(super) trait FrameSource: Send {
     /// The next whole frame, or `None` once the peer ended its direction. Its caller waits for it to
     /// the end: a frame read in part is lost.
@@ -85,6 +110,14 @@ pub(super) trait FrameSource: Send {
 }
 
 /// The connection an open joint stream travels on. Dropping it gives the stream's place back.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "a joint stream looks at its connection before every request it sends, to say \
+                  whether later requests may still find it"
+    )
+)]
 pub(super) trait JointConnection: Send + Sync {
     /// Whether the connection still takes new streams. One that takes none, because this node or
     /// its peer replaces it, still finishes the streams it carries.
@@ -95,6 +128,14 @@ pub(super) trait JointConnection: Send + Sync {
 }
 
 /// Opens one stream for the requests of a kind to a peer.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "a request that finds no open stream of its kind opens one, as a request with a \
+                  stream of its own always does"
+    )
+)]
 pub(super) trait JointCarrier: Sized + Send + 'static {
     type Requests: FrameSink;
     type Answers: FrameSource;
@@ -250,7 +291,10 @@ impl JointStreams {
                      entrance for each key",
             reason = "a request finds the open stream it shares with the others of its kind, or \
                       opens it"
-        )
+        ),
+        nervix::dispatch(reason = "the caller supplies the synchronous construction of the \
+                                   carrier that opens the stream; it hands over its own handles \
+                                   and reaches no shared state")
     )]
     fn hand_over<M, C>(
         &self,
@@ -277,7 +321,7 @@ impl JointStreams {
                 return HandedOver::Found(entrance.clone(), call);
             }
             Entry::Vacant(vacant) => {
-                let (calls, taken) = mpsc::channel(1);
+                let (calls, taken) = mpsc::channel(ENTRANCE_CAPACITY);
                 vacant.insert(Box::new(JointEntrance {
                     calls,
                     departures: Arc::clone(&departures),

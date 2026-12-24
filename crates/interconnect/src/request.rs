@@ -212,6 +212,13 @@ impl RequestContext {
 
 /// A value that the transport can validate and encode as bounded rkyv. A small message is encoded or
 /// decoded inline, a larger one behind the data-path semaphore.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "every request and every answer between nodes is encoded once and decoded once"
+    )
+)]
 #[doc(hidden)]
 pub trait RkyvMessage: Archive + Sized + Send + 'static {
     fn encode_rkyv(
