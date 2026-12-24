@@ -1141,7 +1141,7 @@ async fn a_branch_its_own_partition_keeps_is_released_to_no_claimant() {
             kept_branch = Some(branch.told_to_stop);
         }
     }
-    let holder = Holder::of(unit, ResolvedParametrizerPartitions::Inherited, &instances);
+    let holder = Holder::of(unit, ResolvedParametrizerPartitions::Inherited);
     let partition = holder
         .context
         .runtime_handle
