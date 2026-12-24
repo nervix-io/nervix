@@ -47,8 +47,8 @@ use serde_json::{
 
 use super::{
     ArrowCodecRow, CodecContractError, CodecError, CompiledCodec, CompiledCodecBatchEncoder,
-    CompiledJaqNativeCodec, CompiledWireSchema, PayloadLimitExceeded, encode_protobuf_payload,
-    run_jaq_transformation, syslog::SyslogBatchMember,
+    CompiledJaqNativeCodec, CompiledWireSchema, PayloadLimitExceeded, syslog::SyslogBatchMember,
+    transformation::TransformedValue,
 };
 
 /// The key a TOML batch holds its members under, and the root element an XML batch holds them in.
@@ -68,7 +68,7 @@ enum MemberValue {
     /// The record's complete encoding, framed as it is into the container.
     Encoded(Vec<u8>),
     /// The value the codec's `ON EMITTING` transformation produced for the record.
-    Value(JsonValue),
+    Value(TransformedValue),
     /// The RFC 5424 message the record encodes to on its own.
     Syslog(SyslogBatchMember),
 }
@@ -134,7 +134,8 @@ impl From<&JaqProgramError> for BatchContainerError {
             | JaqProgramError::BinaryStringNotJson
             | JaqProgramError::InvalidJsonText { .. }
             | JaqProgramError::JsonObjectKeyType { .. }
-            | JaqProgramError::InvalidJsonNumber { .. } => Self::Evaluation,
+            | JaqProgramError::InvalidJsonNumber { .. }
+            | JaqProgramError::ExactJson => Self::Evaluation,
         }
     }
 }
@@ -169,9 +170,8 @@ impl CompiledCodecBatchEncoder<'_> {
                 if native.transformations.on_emitting_batch.is_none() {
                     // Without a batch transformation the member is written into the container as
                     // it is, so it must be a value the format can write.
-                    native
-                        .format
-                        .write_value_into(&value, &mut io::sink())
+                    value
+                        .write(native.format, &mut io::sink())
                         .change_context_lazy(|| CodecError::JaqNativeEncode {
                             codec: codec.name.as_str().to_string(),
                         })?;
@@ -212,14 +212,17 @@ impl CompiledCodecBatchEncoder<'_> {
     }
 
     /// The value the codec's `ON EMITTING` transformation produces for row `row_index`.
-    fn emitting_value(&self, row_index: usize) -> error_stack::Result<JsonValue, CodecError> {
+    fn emitting_value(
+        &self,
+        row_index: usize,
+    ) -> error_stack::Result<TransformedValue, CodecError> {
         let codec = self.codec;
         self.check_row(row_index)?;
         let Some(program) = codec.on_emitting() else {
             return Err(codec.contract_violation(CodecContractError::OnEmittingRequired));
         };
         let row = ArrowCodecRow::new(codec, self.batch, row_index);
-        run_jaq_transformation(codec, program, row.to_json_value()?)
+        row.transform(program)
     }
 }
 
@@ -312,7 +315,8 @@ impl CompiledCodec {
                     .ok_or(BatchContainerError::Unwritable { encoding })?;
                 if let Some(program) = protobuf.transformations.on_emitting_batch.as_deref() {
                     let value = run_batch_transformation(program, members)?;
-                    let encoded = encode_protobuf_payload(batch_message, &value)
+                    let encoded = value
+                        .protobuf(batch_message)
                         .change_context(BatchContainerError::Unwritable { encoding })?;
                     return output.write_all(&encoded).map_err(unwritable);
                 }
@@ -380,34 +384,13 @@ impl CompiledJaqNativeCodec {
         let value = if let Some(program) = self.transformations.on_emitting_batch.as_deref() {
             run_batch_transformation(program, members)?
         } else {
-            match self.format {
-                JaqNativeFormat::Json | JaqNativeFormat::Cbor => {
-                    return self.write_value_sequence(members, output);
-                }
-                JaqNativeFormat::Yaml | JaqNativeFormat::Raw => {
-                    JsonValue::Array(member_values(members, encoding)?)
-                }
-                JaqNativeFormat::Toml => {
-                    let values = member_values(members, encoding)?;
-                    let mut table = JsonMap::new();
-                    table.insert(BATCH_CONTAINER_NAME.to_string(), JsonValue::Array(values));
-                    JsonValue::Object(table)
-                }
-                JaqNativeFormat::Xml => {
-                    // jaq represents an XML element with its tag in `t` and its children in `c`.
-                    let values = member_values(members, encoding)?;
-                    let mut element = JsonMap::new();
-                    element.insert(
-                        "t".to_string(),
-                        JsonValue::String(BATCH_CONTAINER_NAME.to_string()),
-                    );
-                    element.insert("c".to_string(), JsonValue::Array(values));
-                    JsonValue::Object(element)
-                }
+            if matches!(self.format, JaqNativeFormat::Json | JaqNativeFormat::Cbor) {
+                return self.write_value_sequence(members, output);
             }
+            wrap_member_values(self.format, member_values(members, encoding)?)?
         };
-        self.format
-            .write_value_into(&value, output)
+        value
+            .write(self.format, output)
             .change_context(BatchContainerError::Unwritable { encoding })
     }
 
@@ -427,8 +410,8 @@ impl CompiledJaqNativeCodec {
             if separates_with_newline && index != 0 {
                 output.write_all(b"\n").change_context(unwritable)?;
             }
-            self.format
-                .write_value_into(value, output)
+            value
+                .write(self.format, output)
                 .change_context(unwritable)?;
         }
         Ok(())
@@ -459,15 +442,73 @@ fn encoded_members<'a>(
 fn member_values(
     members: &[&BatchMember],
     encoding: &'static str,
-) -> error_stack::Result<Vec<JsonValue>, BatchContainerError> {
-    let mut values = Vec::with_capacity(members.len());
-    for member in members.iter().copied() {
-        let MemberValue::Value(value) = &member.0 else {
-            return Err(Report::new(BatchContainerError::Unwritable { encoding }));
-        };
-        values.push(value.clone());
+) -> error_stack::Result<TransformedValue, BatchContainerError> {
+    let context = BatchContainerError::Unwritable { encoding };
+    // One compiled codec made every member, so all use its schema's JSON representation.
+    if matches!(
+        members.first().map(|member| &member.0),
+        Some(MemberValue::Value(TransformedValue::Exact(_)))
+    ) {
+        let mut values = Vec::with_capacity(members.len());
+        for member in members.iter().copied() {
+            let MemberValue::Value(TransformedValue::Exact(value)) = &member.0 else {
+                return Err(Report::new(context));
+            };
+            values.push(value);
+        }
+        return TransformedValue::exact(&values).change_context(context);
     }
-    Ok(values)
+    let mut array = Vec::with_capacity(members.len());
+    for member in members.iter().copied() {
+        let MemberValue::Value(TransformedValue::Json(value)) = &member.0 else {
+            return Err(Report::new(context));
+        };
+        array.push(value.clone());
+    }
+    Ok(TransformedValue::Json(JsonValue::Array(array)))
+}
+
+fn wrap_member_values(
+    format: JaqNativeFormat,
+    values: TransformedValue,
+) -> error_stack::Result<TransformedValue, BatchContainerError> {
+    let context = BatchContainerError::Unwritable {
+        encoding: format.name(),
+    };
+    match (format, values) {
+        (JaqNativeFormat::Toml, TransformedValue::Json(value)) => {
+            let mut table = JsonMap::new();
+            table.insert(BATCH_CONTAINER_NAME.to_string(), value);
+            Ok(TransformedValue::Json(JsonValue::Object(table)))
+        }
+        (JaqNativeFormat::Toml, TransformedValue::Exact(value)) => {
+            let table = std::collections::BTreeMap::from([(BATCH_CONTAINER_NAME, value)]);
+            TransformedValue::exact(&table).change_context(context)
+        }
+        (JaqNativeFormat::Xml, TransformedValue::Json(value)) => {
+            let mut element = JsonMap::new();
+            element.insert(
+                "t".to_string(),
+                JsonValue::String(BATCH_CONTAINER_NAME.to_string()),
+            );
+            element.insert("c".to_string(), value);
+            Ok(TransformedValue::Json(JsonValue::Object(element)))
+        }
+        (JaqNativeFormat::Xml, TransformedValue::Exact(value)) => {
+            // JAQ describes an XML element by its tag and its children.
+            #[derive(serde::Serialize)]
+            struct Element<'a> {
+                t: &'a str,
+                c: &'a serde_json::value::RawValue,
+            }
+            let element = Element {
+                t: BATCH_CONTAINER_NAME,
+                c: &value,
+            };
+            TransformedValue::exact(&element).change_context(context)
+        }
+        (_, values) => Ok(values),
+    }
 }
 
 /// Runs a batch transformation over the array of `members`' values and requires exactly one
@@ -475,22 +516,14 @@ fn member_values(
 fn run_batch_transformation(
     program: &nervix_jaq::CompiledJaqProgram,
     members: &[&BatchMember],
-) -> error_stack::Result<JsonValue, BatchContainerError> {
-    let mut values = Vec::with_capacity(members.len());
-    for member in members.iter().copied() {
-        let MemberValue::Value(value) = &member.0 else {
-            return Err(Report::new(BatchContainerError::Evaluation));
-        };
-        values.push(value.clone());
-    }
-    {
-        let mapping_input = program.run_single(JsonValue::Array(values));
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err({
-                let context = BatchContainerError::from(error.current_context());
-                error.change_context(context)
-            }),
+) -> error_stack::Result<TransformedValue, BatchContainerError> {
+    let values = member_values(members, "batch transformation")
+        .change_context(BatchContainerError::Evaluation)?;
+    match values.run(program) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let context = BatchContainerError::from(error.current_context());
+            Err(error.change_context(context))
         }
     }
 }

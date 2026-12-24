@@ -166,7 +166,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_checkpoint_assignment_fences_replaced_identity_and_entity_removal() {
+    fn a_retained_assignment_fences_saves_after_its_identity_is_replaced_or_its_entity_removed() {
         let runtime = Runtime::new();
         let domain = domain("retained_guest");
         let processor: ModelName = named("guest");
@@ -199,12 +199,9 @@ mod tests {
                 },
             })
             .assured("the guest binds the current assignment");
-        assert!(matches!(
-            runtime
-                .wasm_checkpoint_boundary(&state)
-                .assured("the current guest reaches local durability"),
-            wasm_state::WasmCheckpointBoundary::LocalStorage
-        ));
+        runtime
+            .check_wasm_state_authority(&state)
+            .assured("the current guest may save");
 
         runtime.publish_state_assignment(
             entity,
@@ -219,7 +216,7 @@ mod tests {
             },
         );
         let superseded = runtime
-            .wasm_checkpoint_boundary(&state)
+            .check_wasm_state_authority(&state)
             .err()
             .assured("a replaced identity fences the guest's retained assignment");
         assert!(matches!(
@@ -227,10 +224,10 @@ mod tests {
             StateReplicationError::Superseded { .. }
         ));
         runtime.clear_state_identities(&domain);
-        assert!(state.assignment.load().is_none());
+        assert!(state.assignment().load().is_none());
         assert!(matches!(
             runtime
-                .wasm_checkpoint_boundary(&state)
+                .check_wasm_state_authority(&state)
                 .err()
                 .assured("entity removal also fences the retained assignment")
                 .current_context(),

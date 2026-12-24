@@ -135,23 +135,15 @@ fn whole_set(table: &EndpointRouteTable<usize>) -> BTreeMap<String, Vec<usize>> 
     set
 }
 
-/// Invariant: a request never finds routes of two revisions on one hostname. The path that a
-/// revision takes from one domain and the path it gives to another change together.
+/// Invariant: a request never finds routes of two revisions on one hostname. A revision that takes
+/// the hostname from one domain and gives it to another changes every path of it together.
 fn publication_keeps_every_route_of_a_revision_together() {
     let routes = Arc::new(EndpointIntakeRoutes::<usize>::default());
-    let mut before = revision(domain(), EndpointType::Http, &[key("/a")]);
-    declare(&mut before, next_domain(), EndpointType::Http, &[key("/b")]);
-    routes.install_revision(&before);
+    let keys = [key("/a"), key("/b")];
+    routes.install_revision(&revision(domain(), EndpointType::Http, &keys));
     let writer_routes = routes.clone();
     let writer = thread::spawn(move || {
-        let mut after = revision(domain(), EndpointType::Websockets, &[key("/b")]);
-        declare(
-            &mut after,
-            next_domain(),
-            EndpointType::Websockets,
-            &[key("/a")],
-        );
-        writer_routes.install_revision(&after);
+        writer_routes.install_revision(&revision(next_domain(), EndpointType::Websockets, &keys));
     });
     let reader = thread::spawn(move || {
         for _ in 0..3 {

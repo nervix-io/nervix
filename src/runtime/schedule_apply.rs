@@ -1580,7 +1580,6 @@ impl Runtime {
         desired: &ExecutionRevision,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<Vec<IngestorName>, RuntimeError> {
-        let dispatcher = self.inner.remote_dispatcher.load_full();
         let layouts = self.replaced_ingestor_layouts(domain, Some(desired));
         for ingestor in &layouts {
             nervix_primitives::task::consume_budget().await;
@@ -1591,11 +1590,7 @@ impl Runtime {
                     .await?;
                 journal.step(step).record_stopped(unit);
             }
-            self.inner.metrics.remove_ingestor_metrics(
-                domain,
-                ingestor,
-                dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
-            );
+            self.withdraw_ingestor_layout_metrics(domain, ingestor);
         }
         Ok(layouts)
     }
@@ -1644,9 +1639,9 @@ impl Runtime {
         let processor_plans = self
             .bind_installed_processor_plans(domain, &revision)
             .await?;
-        // A reset's new generation must be visible before its supervisor writes the generation's
-        // initial checkpoint. Publishing the identity first is safe because the selected inputs
-        // remain fenced until the same schedule reaches Ready.
+        // A reset's new generation must be visible before its supervisor saves the generation's
+        // first state. Publishing the identity first is safe because the selected inputs remain
+        // fenced until the same schedule reaches Ready.
         self.install_state_identities(&revision);
         let endpoints = self.current_domain_endpoints(domain, &revision).await;
         self.apply_dynamic_model_updates(domain, &revision, updates)

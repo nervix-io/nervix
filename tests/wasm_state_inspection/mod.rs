@@ -21,6 +21,8 @@ use nervix_primitives::{
 use nervix_server::WasmStatePageFault;
 use serde_json::Value;
 
+mod revisions;
+
 use crate::{
     ScenarioWorld, assert_json_values, current_leader_node, docstring, expand_placeholders,
     run_plexus_commands_on_node,
@@ -460,12 +462,12 @@ fn another_node_is_saved(world: &mut ScenarioWorld, excluded: String, placeholde
 }
 
 /// Every returned branch entry that has a checkpoint and a guest-state description restored
-/// exactly the lifetime and committed revision its checkpoint reports.
+/// exactly the lifetime and published revision its checkpoint reports.
 #[then(
-    "the last WASM state inspection JSON descriptions restored their checkpoints' committed \
+    "the last WASM state inspection JSON descriptions restored their checkpoints' published \
      revisions"
 )]
-fn descriptions_restored_committed_revisions(world: &mut ScenarioWorld) {
+fn descriptions_restored_published_revisions(world: &mut ScenarioWorld) {
     let document = inspection_view(world);
     let entries = branch_entries(&document);
     assert!(
@@ -484,8 +486,8 @@ fn descriptions_restored_committed_revisions(world: &mut ScenarioWorld) {
             "the render restored the checkpoint's lifetime: {entry}"
         );
         assert_eq!(
-            description["revision"], checkpoint["committed_revision"],
-            "the render restored the committed revision: {entry}"
+            description["revision"], checkpoint["published_revision"],
+            "the render restored the published revision: {entry}"
         );
     }
 }
