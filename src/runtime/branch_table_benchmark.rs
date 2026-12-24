@@ -30,15 +30,22 @@ pub enum BranchTableKeys {
     SharedPrefix,
     /// One random identifier written as text.
     Identifier,
+    /// Two identifiers, whose first repeats across keys: a tenant's and a user's.
+    TwoIdentifiers,
+    /// Three identifiers, whose first two repeat across keys: a tenant's, a site's and a device's.
+    /// Keys of one site differ only far behind the bytes a slot of the table has room for.
+    ThreeIdentifiers,
     /// One `U64`.
     Number,
 }
 
-pub const BRANCH_TABLE_KEYS: [BranchTableKeys; 5] = [
+pub const BRANCH_TABLE_KEYS: [BranchTableKeys; 7] = [
     BranchTableKeys::Tenant,
     BranchTableKeys::TenantUser,
     BranchTableKeys::SharedPrefix,
     BranchTableKeys::Identifier,
+    BranchTableKeys::TwoIdentifiers,
+    BranchTableKeys::ThreeIdentifiers,
     BranchTableKeys::Number,
 ];
 
@@ -48,6 +55,20 @@ fn spread(number: u64) -> u64 {
     let mixed = (number ^ (number >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     let mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     mixed ^ (mixed >> 31)
+}
+
+/// The identifier of what has `number`, written as text.
+fn identifier(number: u64) -> RuntimeValue {
+    let high = spread(number.wrapping_add(1));
+    let low = spread(number.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    RuntimeValue::String(format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        high >> 32,
+        (high >> 16) & 0xffff,
+        high & 0xffff,
+        low >> 48,
+        low & 0xffff_ffff_ffff,
+    ))
 }
 
 impl BranchTableKeys {
@@ -63,9 +84,14 @@ impl BranchTableKeys {
             Self::Tenant | Self::SharedPrefix | Self::Identifier => {
                 vec![field("tenant", ParseAsType::String)]
             }
-            Self::TenantUser => vec![
+            Self::TenantUser | Self::TwoIdentifiers => vec![
                 field("tenant", ParseAsType::String),
                 field("user_id", ParseAsType::String),
+            ],
+            Self::ThreeIdentifiers => vec![
+                field("tenant", ParseAsType::String),
+                field("site", ParseAsType::String),
+                field("device", ParseAsType::String),
             ],
             Self::Number => vec![field("tenant", ParseAsType::U64)],
         };
@@ -90,17 +116,18 @@ impl BranchTableKeys {
             Self::SharedPrefix => tenant(RuntimeValue::String(format!(
                 "customer-account-{number:010}"
             ))),
-            Self::Identifier => {
-                let high = spread(number.wrapping_add(1));
-                let low = spread(number.wrapping_add(0x9e37_79b9_7f4a_7c15));
-                tenant(RuntimeValue::String(format!(
-                    "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
-                    high >> 32,
-                    (high >> 16) & 0xffff,
-                    high & 0xffff,
-                    low >> 48,
-                    low & 0xffff_ffff_ffff,
-                )))
+            Self::Identifier => tenant(identifier(number)),
+            Self::TwoIdentifiers => vec![
+                (named("tenant"), identifier(number % 97)),
+                (named("user_id"), identifier(number)),
+            ],
+            Self::ThreeIdentifiers => {
+                let site = number % 97;
+                vec![
+                    (named("tenant"), identifier(site % 7)),
+                    (named("site"), identifier(site)),
+                    (named("device"), identifier(number)),
+                ]
             }
             Self::Number => tenant(RuntimeValue::U64(spread(number))),
         }

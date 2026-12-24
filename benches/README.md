@@ -363,10 +363,10 @@ through its production owner and through the view of a node that follows it. It 
 - placing a new key at the partition's limit, which retires the least recently active branch; and
 - the bytes one branch takes on the owner's node and on a following one.
 
-It repeats all of that for five kinds of keys (a short text, two texts, texts that share their
-beginning, random ids and numbers) with 100, 10,000 and 100,000 branches, prints the fastest and the
-middle of nine rounds, and writes every round to `target/branch-table.json`. Pass another path as
-the first argument.
+It repeats all of that for seven kinds of keys (a short text, two texts, texts that share their
+beginning, random ids, two and three random ids whose first ones repeat, and numbers) with 100,
+10,000 and 100,000 branches, prints the fastest and the middle of nine rounds, and writes every
+round to `target/branch-table.json`. Pass another path as the first argument.
 
 To compare two revisions, build both before timing, alternate their executables on one host with
 `just bench-branch-table-executable <executable> <output>`, and pin every run to the same core: a

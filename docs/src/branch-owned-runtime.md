@@ -102,6 +102,8 @@ table and keeps no second one. A node that follows the partition applies a chang
 change was made from, and takes the complete table when it missed one.
 
 For a lookup, a key's values become bytes that sort the same way, so finding a branch compares plain
-bytes. The first 40 of them stand in the table's own slot, which is room for the text of a UUID, and
-a longer key keeps the rest beside it. `just bench-branch-table` measures how long it takes to find,
-add and expire a branch, and how much memory one takes.
+bytes. The first 48 of them stand in the table's own slot, which is room for the text of a UUID and
+ten bytes behind it, and a longer key keeps the rest beside it. So a lookup among keys that share
+their first 48 bytes, such as three UUIDs whose first two repeat, reads more memory than one among
+short keys. `just bench-branch-table` measures how long it takes to find, add and expire a branch,
+and how much memory one takes.

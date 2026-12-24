@@ -32,7 +32,8 @@ mod range;
 pub(super) use range::{AfterKey, KeyEdge, KeyRange};
 
 /// How many words of its sort bytes a key keeps in its slot of a table. A comparison these words
-/// decide reads no other memory. They have room for the text of a UUID, so few keys need more.
+/// decide reads no other memory. They have room for the text of a UUID and ten bytes behind it, so
+/// one text in front of a key's other fields rarely fills them.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -41,8 +42,12 @@ pub(super) use range::{AfterKey, KeyEdge, KeyRange};
                   the lookups and the memory of a hashed one"
     )
 )]
-const HEAD_WORDS: usize = 5;
+const HEAD_WORDS: usize = 6;
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(fixed, reason = "the size of the words a slot keeps")
+)]
 const HEAD_BYTES: usize = HEAD_WORDS * size_of::<u64>();
 
 /// How many sort bytes one lookup writes on its stack before it needs the heap.
@@ -50,11 +55,11 @@ const HEAD_BYTES: usize = HEAD_WORDS * size_of::<u64>();
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "one stack frame's room for the sort bytes of a key of a few short fields; a \
-                  longer key takes the heap"
+        reason = "one stack frame's room for the sort bytes of a key, enough for the text of six \
+                  UUIDs; a longer key takes the heap"
     )
 )]
-const STACK_BYTES: usize = 96;
+const STACK_BYTES: usize = 256;
 
 const _: () = assert!(
     HEAD_BYTES <= STACK_BYTES,
@@ -127,7 +132,13 @@ impl BranchKeyOrder {
         if key.field_count() != self.fields.len() {
             return None;
         }
-        let mut buffer = SortBuffer::new();
+        // The bytes are written where the caller reads them, because a copy of the buffer would
+        // cost a lookup in a small table a quarter of its time.
+        let mut bytes = SortBytes {
+            head: [0; HEAD_WORDS],
+            buffer: SortBuffer::new(),
+        };
+        let buffer = &mut bytes.buffer;
         for field in self.fields.iter() {
             let value = key.field_at(field.position, &field.name)?;
             if !buffer.write(value, &field.ty) {
@@ -140,7 +151,8 @@ impl BranchKeyOrder {
                 buffer.write_identity(key.field_at(field.position, &field.name)?);
             }
         }
-        Some(SortBytes::of(buffer))
+        bytes.read_head();
+        Some(bytes)
     }
 
     /// `key` beside what it sorts by, or nothing when it is not a key of this parametrizer's
@@ -182,9 +194,9 @@ impl OrderedBranchKey {
 #[derive(Clone)]
 pub(super) struct BranchSortKey {
     head: [u64; HEAD_WORDS],
-    /// The sort bytes the head has no room for. They are shared by every copy of this value, and
-    /// the handle is thin because every slot of a table holds one.
-    rest: Option<Arc<Box<[u8]>>>,
+    /// The sort bytes the head has no room for, shared by every copy of this value. A comparison
+    /// that needs them reads one place in memory, whose length stands here.
+    rest: Option<Arc<[u8]>>,
 }
 
 impl BranchSortKey {
@@ -221,12 +233,14 @@ impl Eq for BranchSortKey {}
 
 /// The bytes one key sorts by, which find it in a table without a copy of the key.
 pub(super) struct SortBytes {
+    /// The first bytes of the buffer, once all of them are written.
     head: [u64; HEAD_WORDS],
     buffer: SortBuffer,
 }
 
 impl SortBytes {
-    fn of(buffer: SortBuffer) -> Self {
+    fn read_head(&mut self) {
+        let Self { head, buffer } = self;
         let start = match buffer.heap.first_chunk::<HEAD_BYTES>() {
             Some(start) => start,
             None => buffer
@@ -234,12 +248,10 @@ impl SortBytes {
                 .first_chunk::<HEAD_BYTES>()
                 .assured("the stack has room for a head, as asserted above"),
         };
-        let mut head = [0; HEAD_WORDS];
         let (words, _) = start.as_chunks();
         for (word, bytes) in head.iter_mut().zip(words) {
             *word = u64::from_be_bytes(*bytes);
         }
-        Self { head, buffer }
     }
 
     fn rest(&self) -> &[u8] {
@@ -260,7 +272,7 @@ impl SortBytes {
     fn stored(&self) -> BranchSortKey {
         let rest = match self.rest() {
             [] => None,
-            rest => Some(Arc::new(Box::from(rest))),
+            rest => Some(Arc::from(rest)),
         };
         BranchSortKey {
             head: self.head,
