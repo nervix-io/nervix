@@ -31,7 +31,6 @@ use nervix_models::{
 use nervix_primitives::{
     sync::watch,
     task::{JoinHandle, spawn, yield_now},
-    time::uuid_v7,
 };
 
 use super::{super::test_fixtures::*, *};
@@ -45,6 +44,9 @@ const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
 const DOMAIN: &str = "guest_saves";
 const PROCESSOR: &str = "counting_guest";
+/// The branch of every schedule. A key drawn anew would change the order in which a purge visits a
+/// branch's lifetimes, and the second run of a schedule would take other steps than the first.
+const TENANT: &str = "acme";
 /// The node that runs the branch, whose runtime the checks drive.
 const OWNER: &str = "node-1";
 const REPLICAS: [&str; 2] = ["node-2", "node-3"];
@@ -59,10 +61,10 @@ const FRESH: u8 = 200;
 /// Longer than any schedule. A modeled timer that a task waits for fires whatever its deadline.
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(600);
 
-/// The branch of one key on the node that runs it.
+/// The branch of [`TENANT`] on the node that runs it.
 ///
-/// The schedules of a check share one state store, which opens outside the model, and each takes a
-/// key of its own, so none reads what another stored.
+/// The schedules of a check share one state store, which opens outside the model. Each removes what
+/// it stored before it ends, so none reads what another stored.
 #[derive(Clone)]
 struct OwnedBranch {
     runtime: Runtime,
@@ -122,17 +124,24 @@ fn assign(runtime: &Runtime, generations: WasmStateGenerations) {
     );
 }
 
+fn store_of(runtime: &Runtime) -> &RuntimeStateStore {
+    runtime
+        .inner
+        .state_store
+        .as_ref()
+        .assured("the runtime was started over a state store")
+}
+
 impl OwnedBranch {
-    /// Start the branch of a new key, whose guest has saved nothing yet.
+    /// Start the branch, whose guest has saved nothing yet.
     fn start(database: &Database) -> Self {
         let runtime = Runtime::with_persistence(Some(database.clone()), SNAPSHOT_INTERVAL)
             .assured("the state store the checks share opens for every schedule");
         assign(&runtime, WasmStateGenerations::first());
-        let key = string_branch_key("tenant", &uuid_v7().to_string());
-        let placement = Self::current_placement(&runtime, key);
+        let placement = Self::current_placement(&runtime, string_branch_key("tenant", TENANT));
         let state = runtime
             .replicated_wasm_processor_state(placement.clone())
-            .assured("a new key has no stored copy to read");
+            .assured("the schedule before this one removed what it stored");
         Self {
             runtime,
             placement,
@@ -155,11 +164,7 @@ impl OwnedBranch {
     }
 
     fn store(&self) -> &RuntimeStateStore {
-        self.runtime
-            .inner
-            .state_store
-            .as_ref()
-            .assured("the runtime was started over a state store")
+        store_of(&self.runtime)
     }
 
     /// Save as the guest's callback number `saved` does.
@@ -266,7 +271,7 @@ impl SnapshotTask {
     }
 }
 
-/// Explore `invariant` with `explore`, over the branch of a new key in each schedule and one state
+/// Explore `invariant` with `explore`, over a branch that starts anew in each schedule and one state
 /// store for all of them.
 ///
 /// A check whose branch runs the snapshot task explores random and PCT schedules only: that task
@@ -289,6 +294,14 @@ where
             // stops ends those tasks and waits for them, and so does every schedule.
             runtime.inner.state_replication_tasks.close();
             runtime.inner.state_replication_tasks.wait().await;
+            store_of(&runtime)
+                .purge_entity(
+                    &domain(DOMAIN),
+                    RuntimeStateKind::WasmProcessor,
+                    ModelKind::WasmProcessor,
+                    named::<ModelName>(PROCESSOR),
+                )
+                .assured("the state store takes every write of the check");
         });
     }));
 }

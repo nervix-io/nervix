@@ -53,8 +53,8 @@ mod tests;
 /// Installing a claimed key's branch changes the unit's lifecycle. The claim settles only once a
 /// stored revision names the key: until then a crash of the unit brings it back without the key,
 /// and the key is claimed again from the holder that still keeps its state. Any save of the
-/// lifecycle settles it, whether made for the claim, by the unit's periodic snapshot, by an offer
-/// to its replicas or by a reset's commit.
+/// lifecycle settles it, whether made for the claim, by the unit's periodic snapshot or by an offer
+/// to its replicas.
 ///
 /// The unit starts one save for each claim, shared with the claims that installed before it. A save
 /// that fails is not repeated: its claims wait for whichever of the other saves comes next.

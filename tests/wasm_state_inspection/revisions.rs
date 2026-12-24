@@ -267,6 +267,29 @@ async fn branches_have_published_revision(
     .await;
 }
 
+/// The rest of the unit's branches are not judged, so a scenario can wait for the message of one
+/// branch while others come and go.
+#[then(
+    expr = "within {string} branch {string} of WASM PROCESSOR {string} has published revision \
+            {int}"
+)]
+async fn branch_has_published_revision(
+    world: &mut ScenarioWorld,
+    duration: String,
+    branch: String,
+    processor: String,
+    published: u64,
+) {
+    ExpectedSaves {
+        branches: 1,
+        published: CopyRevision::At(published),
+        persisted: None,
+        replicas: None,
+    }
+    .await_within(world, &duration, &processor, JudgedBranches::Of(&branch))
+    .await;
+}
+
 #[then(
     expr = "within {string} the {int} branches of WASM PROCESSOR {string} have published revision \
             {int} and persisted revision {int}"

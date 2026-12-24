@@ -33992,12 +33992,13 @@ async fn wait_for_cluster_observability_total(
         .map(str::to_owned)
         .collect::<Vec<_>>();
     // A node that exposes no such family counts nothing, since it never ran an instance the family
-    // counts; at least one node must expose it, so a misspelled family still fails.
+    // counts; at least one node must expose it, so a misspelled family still fails. The reading the
+    // step reports when its time runs out is the last one that covers every node.
     let mut observed = BTreeMap::new();
     let outcome = nervix_primitives::time::timeout(wait, async {
         loop {
             nervix_primitives::task::consume_budget().await;
-            observed.clear();
+            let mut reading = BTreeMap::new();
             let mut total = 0.0;
             let mut exposed = false;
             for node in world.cluster().node_ids() {
@@ -34016,8 +34017,9 @@ async fn wait_for_cluster_observability_total(
                     exposed = true;
                     total += value;
                 }
-                observed.insert(node, value);
+                reading.insert(node, value);
             }
+            observed = reading;
             if exposed && expected.is_met_by(total) {
                 break;
             }
@@ -34059,7 +34061,7 @@ async fn then_surviving_cluster_observability_metric_eventually_totals(
         nervix_primitives::time::timeout(common::status_request::STATUS_WAIT_BUDGET, async {
             loop {
                 nervix_primitives::task::consume_budget().await;
-                observed.clear();
+                let mut reading = BTreeMap::new();
                 let mut total = 0.0;
                 let mut exposed = false;
                 for node in world
@@ -34080,8 +34082,9 @@ async fn then_surviving_cluster_observability_metric_eventually_totals(
                         exposed = true;
                         total += value;
                     }
-                    observed.insert(node, value);
+                    reading.insert(node, value);
                 }
+                observed = reading;
                 if exposed && total == expected {
                     break;
                 }
@@ -34122,7 +34125,7 @@ async fn then_cluster_observability_metric_eventually_totals_across_counting_nod
         nervix_primitives::time::timeout(common::status_request::STATUS_WAIT_BUDGET, async {
             loop {
                 nervix_primitives::task::consume_budget().await;
-                observed.clear();
+                let mut reading = BTreeMap::new();
                 let mut total = 0.0;
                 for node in world.cluster().node_ids() {
                     nervix_primitives::task::consume_budget().await;
@@ -34137,8 +34140,9 @@ async fn then_cluster_observability_metric_eventually_totals_across_counting_nod
                     if let Some(value) = declared {
                         total += value;
                     }
-                    observed.insert(node, declared);
+                    reading.insert(node, declared);
                 }
+                observed = reading;
                 if total == expected {
                     break;
                 }

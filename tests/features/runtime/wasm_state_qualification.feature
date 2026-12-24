@@ -100,7 +100,8 @@ Feature: WASM guest-state qualification across failures, stops and losses
 
   # Two branches may live at once, so the third and the fourth key evict alpha and beta. No periodic
   # write runs within the 10-minute interval, so each of them continues from the save it wrote as it
-  # stopped.
+  # stopped. Each message is counted before the next key arrives, so every eviction finds its branch
+  # idle and the order of the evictions is known.
   Scenario Outline: A key that returns after its eviction continues from its branch's last save on <cluster_size> nodes
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "10m"
     And a <cluster_size> node nervix cluster is started
@@ -114,19 +115,23 @@ Feature: WASM guest-state qualification across failures, stops and losses
       """
       {"tenant":"alpha","sequence":1}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" branch "{ tenant = 'alpha' }" of WASM PROCESSOR "counting_guest" has published revision 1
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","sequence":1}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" branch "{ tenant = 'beta' }" of WASM PROCESSOR "counting_guest" has published revision 1
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"gamma","sequence":1}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "30s" branch "{ tenant = 'gamma' }" of WASM PROCESSOR "counting_guest" has published revision 1
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"delta","sequence":1}
       """
-    Then cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
+    Then within "30s" branch "{ tenant = 'delta' }" of WASM PROCESSOR "counting_guest" has published revision 1
+    And cluster observability metric "nervix_branch_evictions_total" with labels eventually totals 2
       """
       domain="{{domain}}"
       parametrizer="by_tenant"
@@ -136,13 +141,16 @@ Feature: WASM guest-state qualification across failures, stops and losses
       """
       {"tenant":"alpha","sequence":2}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "10s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
+      """
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","sequence":2}
       """
     Then within "10s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"tenant":"alpha"} | "tenant":"alpha" | "note":"even"
       key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
       """
 
