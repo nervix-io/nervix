@@ -747,6 +747,19 @@ impl Runtime {
     }
 
     #[cfg(feature = "testing")]
+    pub(crate) async fn pause_backup_copy_if_armed(
+        &self,
+        domain: &DomainName,
+        owner: &ClusterNodeName,
+        boundary: crate::fault_injection::BackupCopyBoundary,
+    ) {
+        self.inner
+            .fault_injection
+            .pause_backup_copy_if_armed(domain, owner, boundary)
+            .await;
+    }
+
+    #[cfg(feature = "testing")]
     pub(crate) async fn pause_backup_cut_application_if_armed(
         &self,
         domains: &std::collections::BTreeMap<DomainName, nervix_models::DomainState>,

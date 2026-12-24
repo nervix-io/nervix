@@ -1046,7 +1046,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                             &template,
                             &mut instances,
                             &mut steps,
-                            pending_restore.is_some(),
+                            moves.as_ref(),
                             &domain_clock,
                             request
                         )
