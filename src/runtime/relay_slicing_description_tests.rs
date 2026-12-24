@@ -6,7 +6,8 @@
 //!   nodes has the smaller limit: every row once and in order, on contiguous positions of its
 //!   channel, with its own acknowledgement. A single row no part can make smaller fails with an
 //!   error that names the node whose limit it met, and gives its position back. A refusal for size
-//!   leads to parts even when an earlier send of the batch failed before it asked anybody.
+//!   leads to parts even when an earlier send of the batch failed before it asked anybody. When the
+//!   earlier send reached the receiver, the parts wait until that attempt is decided.
 //! - **Depends on.** Production relay slicing and remote dispatch over authenticated loopback
 //!   transports, and the runtime test fixtures.
 //! - **Must not know.** Relay graphs, placement or connector behavior.
@@ -236,21 +237,24 @@ impl TwoNodes {
             deadline,
             acknowledgements,
         );
-        let mut parts = Vec::new();
-        let outcome = timeout(HANG_GUARD, async {
-            nervix_primitives::select! {
-                biased;
-                outcome = while_outcomes_arrive(&self.runtime, &mut self.outcomes, sending) => {
-                    outcome
-                }
-                () = admit_arriving(&self.receiver, &mut self.received, &mut parts) => {
-                    panic!("the receiver runs until the test stops it")
-                }
-            }
-        })
-        .await
-        .expect("a delivery to a live node that takes every part ends");
-        Delivered { outcome, parts }
+        let arriving = while_outcomes_arrive(&self.runtime, &mut self.outcomes, sending);
+        delivered_to(&self.receiver, &mut self.received, arriving).await
+    }
+
+    /// Tells the sending node that the receiver's committed record takes no batch whose body is
+    /// longer than `relay_batch_bytes`.
+    fn commit_batch_bound(&self, relay_batch_bytes: u64) {
+        let node = self.receiver.node_id().clone();
+        let mut bounds = self.receiver.local_receive_bounds();
+        bounds.relay_batch_bytes =
+            NonZeroU64::new(relay_batch_bytes).expect("a committed bound is not zero");
+        let mut record =
+            nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
+                .node_capability_record();
+        record.identity = ClusterNodeIdentity::new(node.clone(), ClusterNodeIncarnation::new(1));
+        record.capabilities.receive = bounds;
+        self.sender
+            .publish_peer_capabilities(&BTreeMap::from([(node, record)]));
     }
 
     /// How many grants the receiver refused because they described too many rows.
@@ -285,6 +289,27 @@ async fn while_outcomes_arrive<T>(
             }
         }
     }
+}
+
+/// Drives `sending` to its end while `receiver` admits every part it gets.
+async fn delivered_to(
+    receiver: &Transport,
+    received: &mut IncomingEnvelopes,
+    sending: impl Future<Output = Result<(), Report<RemoteDispatchError>>>,
+) -> Delivered {
+    let mut parts = Vec::new();
+    let outcome = timeout(HANG_GUARD, async {
+        nervix_primitives::select! {
+            biased;
+            outcome = sending => outcome,
+            () = admit_arriving(receiver, received, &mut parts) => {
+                panic!("the receiver runs until the test stops it")
+            }
+        }
+    })
+    .await
+    .expect("a delivery to a live node that takes every part ends");
+    Delivered { outcome, parts }
 }
 
 /// Admits every part that arrives at `receiver`, for as long as it runs.
@@ -352,8 +377,13 @@ fn registered_acknowledgements(rows: &[Option<RemoteAckRegistration>]) -> Vec<Op
 }
 
 /// Asserts that `parts` hold [`ROWS`] rows once and in order, `part_rows` in each part, on
-/// contiguous positions from the start of the channel, each row with its own of `acks`.
-fn assert_every_row_arrived_once(parts: &[AdmittedPart], part_rows: usize, acks: &[Option<u64>]) {
+/// contiguous positions of the channel from `position` on, each row with its own of `acks`.
+fn assert_every_row_arrived_once(
+    parts: &[AdmittedPart],
+    position: u64,
+    part_rows: usize,
+    acks: &[Option<u64>],
+) {
     let numbers =
         (0..i64::try_from(ROWS).expect("a test batch's rows fit i64")).collect::<Vec<_>>();
     let mut expected = Vec::new();
@@ -361,7 +391,7 @@ fn assert_every_row_arrived_once(parts: &[AdmittedPart], part_rows: usize, acks:
         let first = index * part_rows;
         let offset = u64::try_from(first).expect("a row's place fits u64");
         expected.push(AdmittedPart {
-            sequence: u64::try_from(index).expect("a part's place fits u64"),
+            sequence: position + u64::try_from(index).expect("a part's place fits u64"),
             first: RelayPayloadRoute::Routed(RelayMessagePosition::new([1; 16], offset)),
             described: rows.to_vec(),
             carried: rows.to_vec(),
@@ -388,7 +418,7 @@ async fn a_batch_its_sender_cannot_describe_at_once_arrives_in_parts() {
         .await;
 
     delivered.outcome.expect("the receiver admits every part");
-    assert_every_row_arrived_once(&delivered.parts, PART_ROWS, &vec![None; ROWS]);
+    assert_every_row_arrived_once(&delivered.parts, 0, PART_ROWS, &vec![None; ROWS]);
     assert_eq!(nodes.refused_descriptions(), 0);
     nodes.stop().await;
 }
@@ -438,7 +468,7 @@ async fn a_batch_its_receiver_will_not_read_about_at_once_arrives_in_parts() {
         .await;
 
     delivered.outcome.expect("the receiver admits every part");
-    assert_every_row_arrived_once(&delivered.parts, PART_ROWS, &registered);
+    assert_every_row_arrived_once(&delivered.parts, 0, PART_ROWS, &registered);
     assert_eq!(acknowledgements.admitted_rows(), ROWS);
     assert_eq!(
         nodes.refused_descriptions(),
@@ -599,17 +629,7 @@ async fn a_batch_too_large_after_a_send_that_asked_nobody_arrives_in_parts() {
         );
 
         // The receiver's committed record now names a bound that half of the batch fits.
-        let mut bounds = nodes.receiver.local_receive_bounds();
-        bounds.relay_batch_bytes =
-            NonZeroU64::new(whole_bytes * 3 / 4).expect("a body is not empty");
-        let mut record =
-            nervix_arbitrary::Arbitrary::new(&[], nervix_arbitrary::Domain::Vocabulary)
-                .node_capability_record();
-        record.identity = ClusterNodeIdentity::new(node.clone(), ClusterNodeIncarnation::new(1));
-        record.capabilities.receive = bounds;
-        nodes
-            .sender
-            .publish_peer_capabilities(&BTreeMap::from([(node.clone(), record)]));
+        nodes.commit_batch_bound(whole_bytes * 3 / 4);
 
         let mut occupied = Vec::new();
         let mut parts = Vec::new();
@@ -636,6 +656,71 @@ async fn a_batch_too_large_after_a_send_that_asked_nobody_arrives_in_parts() {
     };
 
     delivered.outcome.expect("the receiver admits every part");
-    assert_every_row_arrived_once(&delivered.parts, ROWS / 2, &vec![None; ROWS]);
+    assert_every_row_arrived_once(&delivered.parts, 0, ROWS / 2, &vec![None; ROWS]);
+    nodes.stop().await;
+}
+
+/// A send that breaks after its receiver granted it leaves an attempt there, and only the receiver
+/// knows what became of it. When the receiver's committed bounds turn out too small for the batch
+/// meanwhile, the sender first learns how that attempt ended. The attempt's position stays with the
+/// rows it was granted for, so the parts take the positions behind it.
+#[cfg(feature = "testing")]
+#[nervix_primitives::test]
+async fn a_batch_too_large_after_a_send_that_broke_at_its_receiver_arrives_in_parts() {
+    let mut nodes = TwoNodes::connect(
+        Executor::default(),
+        TransportOptions::default(),
+        Executor::default(),
+    )
+    .await;
+    let node = nodes.receiver.node_id().clone();
+
+    let delivered = {
+        let batch = numbered_rows(ROWS);
+        let mut outbound = OutboundRelayBody::new(&batch);
+        let key = RemoteBranchKey::Unparametrized;
+        let payload = nodes
+            .payload(&nodes.slot, &mut outbound, key, vec![None; ROWS])
+            .await;
+        let whole_bytes: u64 = payload.batch_ipc.len().arch_into();
+        let deadline = nodes.dispatcher.delivery_deadline(payload.ack_timing);
+        nodes
+            .sender
+            .interrupt_next_relay_body_for_test(payload.domain.clone());
+        let mut sending = pin!(nodes.dispatcher.dispatch_sliced_relay_payload(
+            &node,
+            payload,
+            &mut outbound,
+            RelayDeliveryChannel::new(&nodes.slot, None),
+            deadline,
+            None,
+        ));
+        // The body breaks within one poll of the delivery, which then waits before it sends again.
+        // This is polled right behind the delivery, so it sees the break before that wait is over.
+        let broken = std::future::poll_fn(|_| {
+            if nodes.sender.interrupted_relay_bodies_for_test() == 0 {
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(())
+        });
+        timeout(HANG_GUARD, async {
+            nervix_primitives::select! {
+                biased;
+                ended = &mut sending => panic!("a broken send is sent again: {ended:?}"),
+                () = broken => {}
+            }
+        })
+        .await
+        .expect("the batch's body breaks after its grant");
+
+        // The receiver's committed record now names a bound that half of the batch fits.
+        nodes.commit_batch_bound(whole_bytes * 3 / 4);
+
+        let arriving = while_outcomes_arrive(&nodes.runtime, &mut nodes.outcomes, sending);
+        delivered_to(&nodes.receiver, &mut nodes.received, arriving).await
+    };
+
+    delivered.outcome.expect("the receiver admits every part");
+    assert_every_row_arrived_once(&delivered.parts, 1, ROWS / 2, &vec![None; ROWS]);
     nodes.stop().await;
 }
