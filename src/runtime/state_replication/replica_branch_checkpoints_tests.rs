@@ -334,10 +334,10 @@ fn an_ended_state_the_owner_still_lists_gives_way_to_the_new_one() {
     );
 }
 
-/// This node takes an announcement only while its schedule names the state, so a state the schedule
-/// stopped naming before the step ran has ended.
+/// An owner lists a branch with its state for as long as it has that state, so a state that only an
+/// announcement names has ended.
 #[test]
-fn a_state_only_an_announcement_named_ends_with_the_schedule_that_named_it() {
+fn a_state_only_an_announcement_names_has_ended() {
     let acme = tenant("acme");
     let lifecycle = named(std::slice::from_ref(&acme));
     let mut replica = ReplicaBranchCheckpoints::default();
@@ -356,6 +356,42 @@ fn a_state_only_an_announcement_named_ends_with_the_schedule_that_named_it() {
 
     assert_eq!(replica.plan(&lifecycle), Vec::new());
     assert!(!replica.awaits_schedule());
+}
+
+/// The owner of a processor installs the schedule of a reset before its replica does, and announces
+/// a copy of the new state. The announcement overtakes the word of what changed among the branches.
+/// The replica lets it go, and waits for its schedule by the entry it reads after that.
+#[test]
+fn an_announced_state_the_schedule_does_not_name_yet_waits_by_its_entry() {
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let acme = tenant("acme");
+    let lifecycle = named(std::slice::from_ref(&acme));
+    let mut replica = ReplicaBranchCheckpoints::default();
+    replica.take_announced(HashMap::from_iter([(
+        acme.clone(),
+        AnnouncedCheckpoint {
+            state: guest_state(generation(2)),
+            revision: rev(1),
+        },
+    )]));
+    for unscheduled in replica.plan(&lifecycle) {
+        replica.settle(unscheduled, StepOutcome::Unscheduled);
+    }
+    assert!(!replica.awaits_schedule());
+
+    let _fresh = catalog.register(acme.clone(), guest_state(generation(2)), 1);
+    read_catalog(&mut replica, &catalog);
+    let fetch = BranchStep {
+        state: guest_state(generation(2)),
+        ..step(&acme, None, 1)
+    };
+    let planned = replica.plan(&lifecycle);
+    assert_eq!(planned, vec![fetch.clone()]);
+    for unscheduled in planned {
+        replica.settle(unscheduled, StepOutcome::Unscheduled);
+    }
+    assert!(replica.awaits_schedule());
+    assert_eq!(replica.plan(&lifecycle), vec![fetch]);
 }
 
 #[test]

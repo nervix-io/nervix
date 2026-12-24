@@ -1,8 +1,9 @@
 //! Layer: data plane.
-//! Owns: a replica's answers that it cannot take an owner's offers of a placement yet, the owners it
-//! told so, and telling each of them it is ready again once the cause clears.
-//! May depend on: the replicated states this node holds, their routes and assignments, and the
-//! interconnect dispatcher.
+//! Owns: a replica's answers to the owners whose offers it let go, whether it takes their offers
+//! again, and telling each owner the newest answer, also when membership drops the owner before it
+//! heard it.
+//! May depend on: the replicated states this node holds, their routes and assignments, the
+//! interconnect dispatcher and what membership says of an owner.
 //! Must not know: what a checkpoint holds, how a replica fetches or installs it, Plexus parsing,
 //! or control-plane transactions.
 
@@ -11,9 +12,22 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
+use nervix_models::CheckpointLineage;
+use nervix_primitives::{
+    collections::dash_map::Entry,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use super::*;
+use crate::runtime::remote_dispatch::RemoteDispatchError;
+
+#[cfg(test)]
+#[path = "replica_readiness_tests.rs"]
+mod connection_tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "replica_readiness_shuttle_tests.rs"]
+mod shuttle_tests;
 
 /// What a replica says it is ready or not for: one replicated state of one unit, never a branch.
 ///
@@ -27,7 +41,7 @@ pub(in crate::runtime) struct ReadinessScope {
 }
 
 impl ReadinessScope {
-    /// The scope a replica answers for when it takes or declines an offer of `placement`.
+    /// The scope a replica answers for when it takes or lets go an offer of `placement`.
     fn of(placement: &RuntimeStatePlacement) -> Self {
         let answered = placement.readiness_placement();
         Self {
@@ -39,7 +53,7 @@ impl ReadinessScope {
     /// The unit-level placement this scope names, which the owner resolves.
     fn placement(&self) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+            checkpoint_lineage: CheckpointLineage::new(0).into(),
             domain: self.unit.entity.domain.clone(),
             state: self.state,
             kind: self.unit.entity.node.kind,
@@ -50,92 +64,331 @@ impl ReadinessScope {
     }
 }
 
-/// One owner this replica told it cannot take the offers of a scope.
-struct DeclinedOffers {
+/// The offers one owner makes this replica of one scope.
+///
+/// Every owner is answered on its own. A former owner's last offer can arrive after the schedule
+/// named another one, and an answer to it says nothing to the other.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct OwnerOffers {
     scope: ReadinessScope,
     owner: ClusterNodeName,
 }
 
-/// The owners this replica told it cannot take their offers, by the scope it declined, and the
-/// numbers this run gives its switches between taking offers and not.
+impl OwnerOffers {
+    fn of(placement: &RuntimeStatePlacement, owner: &ClusterNodeName) -> Self {
+        Self {
+            scope: ReadinessScope::of(placement),
+            owner: owner.clone(),
+        }
+    }
+}
+
+/// What a replica answers an owner about its offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    /// The replica let an offer go, and says so until it takes the owner's offers again.
+    NotReady,
+    /// A copy arrived damaged, or the replica's store failed to take one, so the replica takes no
+    /// more offers for as long as it runs. That holds for the owner's `history` and the ones before
+    /// it: an owner that starts anew begins a later one, and knows nothing of this answer.
+    NotReadyInThisRun { history: CheckpointLineage },
+    /// The replica takes the owner's offers again.
+    Ready,
+}
+
+impl Answer {
+    /// Whether the replica has refused every offer of the owner's `history` for the rest of its
+    /// run.
+    fn refuses_for_good(self, history: CheckpointLineage) -> bool {
+        match self {
+            Self::NotReadyInThisRun { history: refused } => refused >= history,
+            Self::NotReady | Self::Ready => false,
+        }
+    }
+
+    /// The answer as the owner hears it.
+    fn as_remote(self) -> nervix_interconnect::ReplicaReadiness {
+        match self {
+            Self::NotReady | Self::NotReadyInThisRun { .. } => {
+                nervix_interconnect::ReplicaReadiness::NotReady
+            }
+            Self::Ready => nervix_interconnect::ReplicaReadiness::Ready,
+        }
+    }
+}
+
+/// An answer, with the number that orders it among everything this run of the node says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NumberedAnswer {
+    answer: Answer,
+    number: u64,
+}
+
+/// The newest answer to one owner.
+struct Note {
+    said: NumberedAnswer,
+    /// Whether a task is telling the owner. Each note has at most one, which goes on until the
+    /// owner heard the newest answer, so an older answer is never on its way beside a newer one.
+    telling: bool,
+}
+
+/// Whether a caller that noted an answer has to have the owner told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use = "an owner hears an answer only from a task that tells it"]
+enum Telling {
+    /// The owner has something to hear, and no task is telling it yet.
+    Start,
+    /// The owner has nothing new to hear, or the task that is telling it tells it this too.
+    Settled,
+}
+
+/// What this replica answered the owners whose offers it let go.
 ///
-/// An entry lives from the first offer the replica declines until it tells that owner it is ready
-/// again, or the owner changes, which starts every replica ready.
+/// An owner offers nothing to a replica that is not ready. So a note goes only once its owner heard
+/// that the replica takes its offers again, never because the schedule changed or because the
+/// owner is away. Offers the replica takes never reach the ledger.
 #[derive(Default)]
 #[cfg_attr(
     nervix_lint,
     nervix::context(
         bounded,
-        reason = "a replica records the owner of each replicated unit state it cannot take offers \
-                  of, and clears it when it says it is ready again; offers it takes never reach \
-                  the ledger",
-        key = "one replicated state of one unit this replica holds",
-        bound = "one shard operation per decline or readiness switch; no guard is held across an \
-                 await"
+        reason = "a replica notes what it answered an owner whose offer it let go, and drops the \
+                  note once the owner heard that it takes its offers again; offers it takes never \
+                  reach the ledger",
+        key = "one replicated state of one unit, and one node that offered copies of it in this \
+               run while this replica could not take them",
+        bound = "one shard operation per offer let go, look at what is noted or answer heard; no \
+                 guard is held across an await"
     )
 )]
 pub(in crate::runtime) struct ReplicaReadinessLedger {
-    declined: DashMap<ReadinessScope, ClusterNodeName, RandomState>,
-    /// The number of the last switch this run made, for any scope. Numbers only rise, so the owner
-    /// tells a newer switch of this run from an older one that arrives late.
-    switches: AtomicU64,
+    notes: DashMap<OwnerOffers, Note, RandomState>,
+    /// The number of the last answer of this run, to any owner. An answer takes its number while
+    /// its note is held, so the numbers of one note's answers rise in the order of the answers,
+    /// and the owner tells a newer one from an older one that arrives late.
+    numbers: AtomicU64,
 }
 
 impl ReplicaReadinessLedger {
-    /// The number of this run's next switch.
-    fn next_switch(&self) -> u64 {
-        self.switches
+    /// The number of this run's next answer.
+    fn next_number(&self) -> u64 {
+        self.numbers
             .fetch_add(1, Ordering::Relaxed)
             .checked_add(1)
-            .assured("a run makes fewer than 2^64 readiness switches")
+            .assured("a run gives fewer than 2^64 readiness answers")
     }
 
-    /// Record that this replica declines `owner`'s offers of `scope`. Whether it had not told
-    /// `owner` so already.
-    fn decline(&self, scope: &ReadinessScope, owner: &ClusterNodeName) -> bool {
-        let previous = self.declined.insert(scope.clone(), owner.clone());
-        previous.as_ref() != Some(owner)
+    /// Note the answer `decide` makes of the one noted for `offers` so far, if it makes one.
+    ///
+    /// The note is held while `decide` looks whether this node takes the offers. Whoever makes that
+    /// true publishes it first and looks at the notes afterwards. So `decide` sees what was
+    /// published, or whoever published it sees this note. An answer whose cause has gone is never
+    /// left behind.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the decision looks at published assignments and routes, takes no lock and \
+                      never waits"
+        )
+    )]
+    fn note(
+        &self,
+        offers: &OwnerOffers,
+        decide: impl FnOnce(Option<Answer>) -> Option<Answer>,
+    ) -> Telling {
+        let started = match self.notes.entry(offers.clone()) {
+            Entry::Occupied(mut noted) => {
+                let Some(answer) = decide(Some(noted.get().said.answer)) else {
+                    return Telling::Settled;
+                };
+                let note = noted.get_mut();
+                note.said = NumberedAnswer {
+                    answer,
+                    number: self.next_number(),
+                };
+                !std::mem::replace(&mut note.telling, true)
+            }
+            Entry::Vacant(free) => {
+                let Some(answer) = decide(None) else {
+                    return Telling::Settled;
+                };
+                drop(free.insert(Note {
+                    said: NumberedAnswer {
+                        answer,
+                        number: self.next_number(),
+                    },
+                    telling: true,
+                }));
+                true
+            }
+        };
+        if started {
+            Telling::Start
+        } else {
+            Telling::Settled
+        }
     }
 
-    /// The owner this replica declined the offers of `scope` from, if any.
-    fn declined_owner(&self, scope: &ReadinessScope) -> Option<ClusterNodeName> {
-        self.declined.get(scope).map(|owner| owner.value().clone())
+    /// Answer an offer in the owner's `history` that this replica let go. `takes_offers` looks
+    /// once more whether the replica takes the offers after all.
+    ///
+    /// When it does, the owner still has to make this offer again. It may have made it after it
+    /// heard an earlier "ready", so it is told so under a new number each time.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies the look at its published assignment and route, which \
+                      takes no lock and never waits"
+        )
+    )]
+    fn offer_let_go(
+        &self,
+        offers: &OwnerOffers,
+        history: CheckpointLineage,
+        takes_offers: impl FnOnce() -> bool,
+    ) -> Telling {
+        self.note(offers, |noted| {
+            if noted.is_some_and(|answer| answer.refuses_for_good(history)) {
+                return None;
+            }
+            if takes_offers() {
+                return Some(Answer::Ready);
+            }
+            match noted {
+                Some(Answer::NotReady) => None,
+                Some(Answer::NotReadyInThisRun { .. } | Answer::Ready) | None => {
+                    Some(Answer::NotReady)
+                }
+            }
+        })
     }
 
-    /// Forget a decline whose owner the schedule no longer names.
-    fn forget(&self, scope: &ReadinessScope) {
-        drop(self.declined.remove(scope));
+    /// Refuse every further offer in the owner's `history` for as long as this node runs.
+    fn refuse_for_good(&self, offers: &OwnerOffers, history: CheckpointLineage) -> Telling {
+        self.note(offers, |noted| {
+            if noted.is_some_and(|answer| answer.refuses_for_good(history)) {
+                return None;
+            }
+            Some(Answer::NotReadyInThisRun { history })
+        })
     }
 
-    /// Clear the decline of `owner`'s offers of `scope`. Whether this call cleared it, so exactly
-    /// one caller tells `owner` the replica is ready.
-    fn clear(&self, scope: &ReadinessScope, owner: &ClusterNodeName) -> bool {
-        self.declined
-            .remove_if(scope, |_, declined| declined == owner)
-            .is_some()
+    /// Take back that this replica is not ready for `offers`, when `takes_offers` finds that it
+    /// takes them now. An owner that was told nothing of the kind has every replica ready already.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies the look at its published assignment and route, which \
+                      takes no lock and never waits"
+        )
+    )]
+    fn take_back(&self, offers: &OwnerOffers, takes_offers: impl FnOnce() -> bool) -> Telling {
+        self.note(offers, |noted| {
+            (noted == Some(Answer::NotReady) && takes_offers()).then_some(Answer::Ready)
+        })
     }
 
-    /// Every decline this replica holds.
-    fn declined(&self) -> Vec<DeclinedOffers> {
-        self.declined
+    /// The offers this replica is not ready for, and may take again once something changed.
+    fn not_ready(&self) -> Vec<OwnerOffers> {
+        self.notes
             .iter()
-            .map(|entry| DeclinedOffers {
-                scope: entry.key().clone(),
-                owner: entry.value().clone(),
-            })
+            .filter(|noted| noted.value().said.answer == Answer::NotReady)
+            .map(|noted| noted.key().clone())
             .collect()
+    }
+
+    /// The newest answer to the owner of `offers`, while there is one.
+    fn newest(&self, offers: &OwnerOffers) -> Option<NumberedAnswer> {
+        self.notes.get(offers).map(|noted| noted.value().said)
+    }
+
+    /// Record that the owner of `offers` heard the answer numbered `number`. Whether that was the
+    /// newest one, which ends the telling. A note whose owner heard that the replica takes its
+    /// offers again is dropped.
+    fn heard(&self, offers: &OwnerOffers, number: u64) -> bool {
+        let Entry::Occupied(mut noted) = self.notes.entry(offers.clone()) else {
+            return true;
+        };
+        let note = noted.get_mut();
+        if note.said.number != number {
+            return false;
+        }
+        if note.said.answer == Answer::Ready {
+            drop(noted.remove());
+        } else {
+            note.telling = false;
+        }
+        true
+    }
+
+    /// Record that nothing tells the owner of `offers` any more, although it has not heard the
+    /// newest answer. The next answer starts another telling.
+    fn stopped_telling(&self, offers: &OwnerOffers) {
+        if let Some(mut noted) = self.notes.get_mut(offers) {
+            noted.value_mut().telling = false;
+        }
+    }
+
+    /// Tell the owner of `offers` the newest answer until it heard it, and every newer one that is
+    /// noted meanwhile.
+    ///
+    /// `send` gives up when membership drops the owner. The owner keeps what it heard before, so
+    /// it would go on without offering anything to a replica that takes its offers again. So the
+    /// newest answer waits for `owner_returned` and sets out again. No timer is armed: membership
+    /// wakes the wait, and each further send follows a change of membership or a newer answer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies the send to the owner and the wait for its return; each \
+                      is analysed where it is written"
+        )
+    )]
+    async fn until_heard<Sent, Returned>(
+        &self,
+        offers: &OwnerOffers,
+        mut send: impl FnMut(NumberedAnswer) -> Sent,
+        mut owner_returned: impl FnMut() -> Returned,
+    ) -> Result<(), Report<RemoteDispatchError>>
+    where
+        Sent: Future<Output = Result<(), Report<RemoteDispatchError>>>,
+        Returned: Future<Output = ()>,
+    {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let Some(newest) = self.newest(offers) else {
+                return Ok(());
+            };
+            let Err(unheard) = send(newest).await else {
+                if self.heard(offers, newest.number) {
+                    return Ok(());
+                }
+                continue;
+            };
+            if !matches!(
+                unheard.current_context(),
+                RemoteDispatchError::TargetLeft { .. }
+            ) {
+                self.stopped_telling(offers);
+                return Err(unheard);
+            }
+            debug!(
+                error = %format_args!("{unheard:#}"),
+                "what a replica answers an owner about its offers waits until the owner is back"
+            );
+            owner_returned().await;
+        }
     }
 }
 
 impl RuntimeStatePlacement {
-    /// The placement a replica says it is ready or not for when it takes or declines an offer of
+    /// The placement a replica says it is ready or not for when it takes or lets go an offer of
     /// this placement: the entity's branch lifecycle for the state of one of its branches, and
     /// the unit's placement, without a branch, otherwise.
     pub(in crate::runtime) fn readiness_placement(&self) -> RuntimeStatePlacement {
         match self.branch_lifecycle() {
             Some(lifecycle) => lifecycle,
             None => RuntimeStatePlacement {
-                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+                checkpoint_lineage: CheckpointLineage::new(0).into(),
                 branch_key: None,
                 ..self.clone()
             },
@@ -144,9 +397,14 @@ impl RuntimeStatePlacement {
 }
 
 impl Runtime {
-    /// Whether this node can take `owner`'s offers of `placement` now: it installed the schedule
-    /// that names `owner` the placement's owner and this node one of its replicas, keeps a copy of
-    /// the state, and a scenario does not have it decline every offer.
+    /// Whether this node takes `owner`'s offers of `placement`, as far as its schedule goes: it
+    /// installed the one that names `owner` the state's owner and this node one of its replicas,
+    /// and a scenario does not have it decline every offer.
+    ///
+    /// This asks about the placement a replica answers for, so an offer of one branch's state is
+    /// judged by the entity's branch lifecycle. Whether the schedule names that branch's state is
+    /// for the entity's replica task to find out. The state may have ended, and then nobody needs
+    /// the copy, or this node's next schedule names it, which the task waits for.
     pub(super) fn takes_offers_of(
         &self,
         placement: &RuntimeStatePlacement,
@@ -155,80 +413,92 @@ impl Runtime {
         if self.inner.fault_injection.state_replicas_decline_offers() {
             return false;
         }
-        self.state_replica_assignment_is_current(placement, owner)
+        self.state_replica_assignment_is_current(&placement.readiness_placement(), owner)
     }
 
-    /// Tell `owner` that this node cannot take its offers of `placement`, unless it told it so
-    /// already and has not said it is ready since.
-    pub(in crate::runtime) fn say_not_ready(
+    /// Answer `owner`, whose offer of `placement` in its `history` this node let go: that it is not
+    /// ready, unless it told `owner` so already, or that it is ready again, when it takes the
+    /// offers by now.
+    ///
+    /// The second look asks at least what [`Self::takes_offers_of`] asked the offer. If it asked
+    /// less, this node could refuse every offer and answer each that it is ready again, and the
+    /// two nodes would go on like that without end.
+    pub(super) fn answer_offer_let_go(
         &self,
         owner: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
+        history: CheckpointLineage,
     ) {
-        let scope = ReadinessScope::of(placement);
-        if !self.inner.replica_readiness.decline(&scope, owner) {
-            return;
-        }
-        let placement = scope.placement();
-        self.send_readiness(
-            owner,
-            &placement,
-            nervix_interconnect::ReplicaReadiness::NotReady,
-        );
-        // A scenario that has every node decline offers lets them take offers again later: this
-        // node then tells the owner it is ready.
-        if self.inner.fault_injection.state_replicas_decline_offers() {
-            let runtime = self.clone();
-            let owner = owner.clone();
-            drop(self.inner.state_replication_tasks.spawn(async move {
-                runtime
-                    .inner
-                    .fault_injection
-                    .state_replica_offer_declines_ended()
-                    .await;
-                runtime.say_ready_if_declined(&owner, &placement);
-            }));
+        let offers = OwnerOffers::of(placement, owner);
+        // The scenario's switch is read before the note is held, so no lock is taken under it.
+        let declines_every_offer = self.inner.fault_injection.state_replicas_decline_offers();
+        let telling = self
+            .inner
+            .replica_readiness
+            .offer_let_go(&offers, history, || {
+                !declines_every_offer && self.takes_answered_offers(&offers)
+            });
+        self.tell_owner(telling, offers);
+        if declines_every_offer {
+            self.say_ready_once_declines_end();
         }
     }
 
-    /// Tell the owner this node declined the offers of `placement` from that it is ready again,
-    /// when the owner is still `owner`, the one the installed schedule names, and this node can
-    /// take its offers now. An owner this node never declined, or one the schedule no longer
-    /// names, has every replica ready already.
+    /// Tell `owner` that this node takes no more offers of `placement` in the owner's `history`
+    /// for as long as it runs, because a copy arrived damaged or its store failed to take one.
+    pub(super) fn refuse_offers_for_good(
+        &self,
+        owner: &ClusterNodeName,
+        placement: &RuntimeStatePlacement,
+        history: CheckpointLineage,
+    ) {
+        let offers = OwnerOffers::of(placement, owner);
+        let telling = self
+            .inner
+            .replica_readiness
+            .refuse_for_good(&offers, history);
+        self.tell_owner(telling, offers);
+    }
+
+    /// Tell `owner` that this node is ready again for its offers of `placement`, when it told it
+    /// the opposite and takes them now. The replica task of a state does so when it starts, which
+    /// is when this node keeps a copy to take the offers into.
     pub(in crate::runtime) fn say_ready_if_declined(
         &self,
         owner: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
     ) {
-        let scope = ReadinessScope::of(placement);
-        let ledger = &self.inner.replica_readiness;
-        let Some(declined) = ledger.declined_owner(&scope) else {
-            return;
-        };
-        if declined != *owner {
-            ledger.forget(&scope);
-            return;
-        }
-        let placement = scope.placement();
-        if !self.takes_offers_of(&placement, owner) || !self.keeps_replica_copy(&placement) {
-            return;
-        }
-        if !ledger.clear(&scope, owner) {
-            return;
-        }
-        self.send_readiness(
-            owner,
-            &placement,
-            nervix_interconnect::ReplicaReadiness::Ready,
-        );
+        self.take_back_where_ready(OwnerOffers::of(placement, owner));
     }
 
-    /// Tell every owner this node declined that it is ready again, when it can take that owner's
-    /// offers now: once the installed schedule changed, or a scenario stops having it decline.
+    /// Tell every owner this node said it was not ready to that it is ready again, when it takes
+    /// that owner's offers now: once the installed schedule changed, or a scenario stops having it
+    /// decline.
     pub(in crate::runtime) fn say_ready_where_declined(&self) {
-        for declined in self.inner.replica_readiness.declined() {
-            self.say_ready_if_declined(&declined.owner, &declined.scope.placement());
+        for offers in self.inner.replica_readiness.not_ready() {
+            self.take_back_where_ready(offers);
         }
+    }
+
+    fn take_back_where_ready(&self, offers: OwnerOffers) {
+        if self.inner.fault_injection.state_replicas_decline_offers() {
+            self.say_ready_once_declines_end();
+            return;
+        }
+        let telling = self
+            .inner
+            .replica_readiness
+            .take_back(&offers, || self.takes_answered_offers(&offers));
+        self.tell_owner(telling, offers);
+    }
+
+    /// Whether this node takes `offers` as its published assignment and routes say now: its
+    /// schedule has it replicate the state from that owner, and it keeps a copy to take them into.
+    /// It reads publications only, so it can run while a note is held.
+    fn takes_answered_offers(&self, offers: &OwnerOffers) -> bool {
+        let answered = offers.scope.placement();
+        self.state_replica_assignment_is_current(&answered, &offers.owner)
+            && self.keeps_replica_copy(&answered)
     }
 
     /// Whether this node keeps a copy of the state `placement` places to take offers into. A
@@ -247,35 +517,58 @@ impl Runtime {
         }
     }
 
-    fn send_readiness(
-        &self,
-        owner: &ClusterNodeName,
-        placement: &RuntimeStatePlacement,
-        readiness: nervix_interconnect::ReplicaReadiness,
-    ) {
-        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return;
-        };
-        let said = nervix_interconnect::StateReplicaReadiness {
-            placement: placement.to_remote(),
-            readiness,
-            incarnation: dispatcher.local_node_incarnation(),
-            counter: self.inner.replica_readiness.next_switch(),
-        };
-        let owner = owner.clone();
-        // The dispatcher sends it until it is delivered, while the owner stays a member.
+    /// Look at every note once more after a scenario that has every node decline its offers ended.
+    /// A build without the harness declines none, so nothing calls this there.
+    fn say_ready_once_declines_end(&self) {
+        let runtime = self.clone();
         drop(self.inner.state_replication_tasks.spawn(async move {
-            if let Err(error) = dispatcher
-                .dispatch(
-                    &owner,
-                    Envelope::Control(nervix_interconnect::ControlEnvelope::StateReplicaReadiness(
-                        said,
-                    )),
+            runtime
+                .inner
+                .fault_injection
+                .state_replica_offer_declines_ended()
+                .await;
+            runtime.say_ready_where_declined();
+        }));
+    }
+
+    /// Start telling the owner of `offers` what this node noted for it, unless `telling` says that
+    /// it has nothing to hear or that a task tells it already.
+    fn tell_owner(&self, telling: Telling, offers: OwnerOffers) {
+        if telling == Telling::Settled {
+            return;
+        }
+        let runtime = self.clone();
+        drop(self.inner.state_replication_tasks.spawn(async move {
+            let ledger = &runtime.inner.replica_readiness;
+            let Some(dispatcher) = runtime.inner.remote_dispatcher.load_full() else {
+                ledger.stopped_telling(&offers);
+                return;
+            };
+            let placement = offers.scope.placement().to_remote();
+            let heard = ledger
+                .until_heard(
+                    &offers,
+                    |said| {
+                        dispatcher.dispatch(
+                            &offers.owner,
+                            Envelope::Control(
+                                nervix_interconnect::ControlEnvelope::StateReplicaReadiness(
+                                    nervix_interconnect::StateReplicaReadiness {
+                                        placement: placement.clone(),
+                                        readiness: said.answer.as_remote(),
+                                        incarnation: dispatcher.local_node_incarnation(),
+                                        counter: said.number,
+                                    },
+                                ),
+                            ),
+                        )
+                    },
+                    || dispatcher.target_returned(&offers.owner),
                 )
-                .await
-            {
+                .await;
+            if let Err(error) = heard {
                 warn!(
-                    destination = %owner,
+                    destination = %offers.owner,
                     error = %format_args!("{error:#}"),
                     "failed to tell a runtime state owner whether this replica takes its offers"
                 );
@@ -285,15 +578,11 @@ impl Runtime {
 }
 
 #[cfg(test)]
-#[path = "replica_readiness_tests.rs"]
-mod connection_tests;
-
-#[cfg(test)]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(
         harness,
-        reason = "tests what a replica answers for and its record of declines"
+        reason = "tests what a replica answers for and what its ledger notes"
     )
 )]
 mod tests {
@@ -302,13 +591,16 @@ mod tests {
     use super::*;
     use crate::runtime::test_fixtures::{domain, named, string_branch_key};
 
+    const HISTORY: CheckpointLineage = CheckpointLineage::new(4);
+    const LATER_HISTORY: CheckpointLineage = CheckpointLineage::new(9);
+
     fn placement(
         kind: ModelKind,
         state: RuntimeState,
         branch_key: Option<BranchKey>,
     ) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+            checkpoint_lineage: CheckpointLineage::new(0).into(),
             domain: domain("shop"),
             state,
             kind,
@@ -320,6 +612,14 @@ mod tests {
 
     fn schema() -> SchemaFingerprint {
         SchemaFingerprint::from_digest([1; 32])
+    }
+
+    /// The offers `owner` makes of an ingestor's positions.
+    fn offers_of(owner: &str) -> OwnerOffers {
+        OwnerOffers::of(
+            &placement(ModelKind::Ingestor, RuntimeState::KafkaOffset, None),
+            &named(owner),
+        )
     }
 
     /// A replica answers for a materialized relay unit as a whole, so two branches of one relay
@@ -350,27 +650,136 @@ mod tests {
         assert_eq!(ReadinessScope::of(&branch).placement(), lifecycle);
     }
 
-    /// The ledger tells an owner once that the replica declines, and exactly one clear of that
-    /// owner's decline succeeds; a decline of another owner replaces it.
+    /// The ledger has one task tell an owner once that the replica is not ready, however many
+    /// offers it lets go, and once that it is ready again. The note then goes.
     #[test]
-    fn the_ledger_declines_each_owner_once_and_clears_once() {
+    fn the_ledger_tells_an_owner_each_answer_once() {
         let ledger = ReplicaReadinessLedger::default();
-        let scope = ReadinessScope::of(&placement(
-            ModelKind::Ingestor,
-            RuntimeState::KafkaOffset,
-            None,
-        ));
-        let owner = named("node-1");
-        let next_owner = named("node-2");
+        let offers = offers_of("node-1");
 
-        assert!(ledger.decline(&scope, &owner));
-        assert!(!ledger.decline(&scope, &owner));
-        assert_eq!(ledger.declined_owner(&scope), Some(owner.clone()));
-        assert!(ledger.decline(&scope, &next_owner));
-        assert!(!ledger.clear(&scope, &owner));
-        assert!(ledger.clear(&scope, &next_owner));
-        assert!(!ledger.clear(&scope, &next_owner));
-        assert!(ledger.declined().is_empty());
-        assert!(ledger.next_switch() < ledger.next_switch());
+        assert_eq!(
+            ledger.offer_let_go(&offers, HISTORY, || false),
+            Telling::Start
+        );
+        let refused = ledger.newest(&offers).assured("the answer is noted");
+        assert_eq!(refused.answer, Answer::NotReady);
+        assert_eq!(
+            ledger.offer_let_go(&offers, HISTORY, || false),
+            Telling::Settled
+        );
+        assert!(ledger.heard(&offers, refused.number));
+        assert_eq!(
+            ledger.offer_let_go(&offers, HISTORY, || false),
+            Telling::Settled
+        );
+        assert_eq!(ledger.newest(&offers), Some(refused));
+
+        assert_eq!(ledger.take_back(&offers, || false), Telling::Settled);
+        assert_eq!(ledger.take_back(&offers, || true), Telling::Start);
+        let ready = ledger.newest(&offers).assured("the answer is noted");
+        assert_eq!(ready.answer, Answer::Ready);
+        assert!(ready.number > refused.number);
+        assert_eq!(ledger.take_back(&offers, || true), Telling::Settled);
+        assert!(ledger.heard(&offers, ready.number));
+
+        assert_eq!(ledger.newest(&offers), None);
+        assert_eq!(ledger.take_back(&offers, || true), Telling::Settled);
+    }
+
+    /// An offer the replica lets go although it takes the owner's offers by now is answered with
+    /// another "ready" each time: the owner may have made it after it heard the one before.
+    #[test]
+    fn an_offer_let_go_too_late_is_asked_for_again_under_a_new_number() {
+        let ledger = ReplicaReadinessLedger::default();
+        let offers = offers_of("node-1");
+
+        assert_eq!(
+            ledger.offer_let_go(&offers, HISTORY, || true),
+            Telling::Start
+        );
+        let first = ledger.newest(&offers).assured("the answer is noted");
+        assert_eq!(first.answer, Answer::Ready);
+        assert_eq!(
+            ledger.offer_let_go(&offers, HISTORY, || true),
+            Telling::Settled,
+            "the task that is telling the owner tells it the newer answer too"
+        );
+        let second = ledger.newest(&offers).assured("the answer is noted");
+        assert!(second.number > first.number);
+        assert!(!ledger.heard(&offers, first.number));
+        assert!(ledger.heard(&offers, second.number));
+        assert_eq!(ledger.newest(&offers), None);
+    }
+
+    /// What a replica answers a former owner changes nothing for the owner the schedule names now.
+    #[test]
+    fn each_owner_is_answered_on_its_own() {
+        let ledger = ReplicaReadinessLedger::default();
+        let (former, current) = (offers_of("node-1"), offers_of("node-2"));
+
+        assert_eq!(
+            ledger.offer_let_go(&current, HISTORY, || false),
+            Telling::Start
+        );
+        assert_eq!(
+            ledger.offer_let_go(&former, HISTORY, || false),
+            Telling::Start
+        );
+        assert_eq!(ledger.not_ready().len(), 2);
+        assert_eq!(ledger.take_back(&current, || true), Telling::Settled);
+        let ready = ledger.newest(&current).assured("the answer is noted");
+        assert_eq!(ready.answer, Answer::Ready);
+        assert!(ledger.not_ready() == vec![former]);
+    }
+
+    /// A replica that refused an owner's offers for the rest of its run never takes that back, and
+    /// tells the owner once. An owner that starts anew begins a later history and knows nothing of
+    /// it, so what the replica does with that history's offers is answered anew.
+    #[test]
+    fn a_refusal_for_good_holds_for_the_owners_history() {
+        let ledger = ReplicaReadinessLedger::default();
+        let offers = offers_of("node-1");
+
+        assert_eq!(ledger.refuse_for_good(&offers, HISTORY), Telling::Start);
+        let refused = ledger.newest(&offers).assured("the answer is noted");
+        assert_eq!(
+            refused.answer.as_remote(),
+            nervix_interconnect::ReplicaReadiness::NotReady
+        );
+        assert!(ledger.heard(&offers, refused.number));
+        assert_eq!(ledger.refuse_for_good(&offers, HISTORY), Telling::Settled);
+        assert_eq!(
+            ledger.offer_let_go(&offers, HISTORY, || true),
+            Telling::Settled
+        );
+        assert_eq!(ledger.take_back(&offers, || true), Telling::Settled);
+        assert!(ledger.not_ready().is_empty());
+        assert_eq!(ledger.newest(&offers), Some(refused));
+
+        assert_eq!(
+            ledger.refuse_for_good(&offers, LATER_HISTORY),
+            Telling::Start
+        );
+        let refused_again = ledger.newest(&offers).assured("the answer is noted");
+        assert!(refused_again.number > refused.number);
+        assert_eq!(
+            ledger.offer_let_go(&offers, HISTORY, || true),
+            Telling::Settled
+        );
+        assert_eq!(ledger.newest(&offers), Some(refused_again));
+    }
+
+    /// An answer that nothing could send leaves its note, and the next answer is told again.
+    #[test]
+    fn the_answer_after_one_that_could_not_be_sent_is_told() {
+        let ledger = ReplicaReadinessLedger::default();
+        let offers = offers_of("node-1");
+
+        assert_eq!(
+            ledger.offer_let_go(&offers, HISTORY, || false),
+            Telling::Start
+        );
+        ledger.stopped_telling(&offers);
+        assert_eq!(ledger.take_back(&offers, || true), Telling::Start);
     }
 }

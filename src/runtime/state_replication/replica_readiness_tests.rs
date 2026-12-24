@@ -16,7 +16,7 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     CheckpointLineage, CheckpointRevision, ClusterNodeIncarnation, Model, ModelKind,
-    ScheduledDomain, SchemaFingerprint, Statement,
+    ScheduledDomain, SchemaFingerprint, Statement, WasmStateGeneration, WasmStateGenerations,
 };
 use nervix_primitives::time::{sleep, timeout};
 
@@ -114,12 +114,21 @@ fn placement(state: RuntimeState, kind: ModelKind, name: &str) -> RuntimeStatePl
     }
 }
 
-/// Publishes on `runtime` what a schedule says of the state `placement` names, whose schema is
-/// `schema`: `owner` runs its graph node, and `replica` keeps the copies.
+/// The identity a schedule gives a state whose schema is `schema`.
+fn identity_of(schema: SchemaFingerprint) -> ScheduledStateIdentity {
+    ScheduledStateIdentity {
+        inferencer_model: None,
+        schema_fingerprint: schema,
+        wasm_state_generations: None,
+    }
+}
+
+/// Publishes on `runtime` what a schedule says of the state `placement` names: it is the one
+/// `identity` describes, `owner` runs its graph node, and `replica` keeps the copies.
 fn publish_assignment(
     runtime: &Runtime,
     placement: &RuntimeStatePlacement,
-    schema: SchemaFingerprint,
+    identity: ScheduledStateIdentity,
     owner: &ClusterNodeName,
     replica: &ClusterNodeName,
 ) {
@@ -127,11 +136,7 @@ fn publish_assignment(
         placement.entity(),
         ScheduledStateAssignment {
             checkpoint_lineage: CheckpointLineage::new(0),
-            identity: ScheduledStateIdentity {
-                inferencer_model: None,
-                schema_fingerprint: schema,
-                wasm_state_generations: None,
-            },
+            identity,
             checkpoint_owners: Some(CheckpointOwners {
                 primary: Some(owner.clone()),
                 executors: BTreeSet::from([owner.clone()]),
@@ -348,7 +353,7 @@ async fn a_replica_that_received_a_damaged_copy_refuses_offers_for_the_rest_of_i
     publish_assignment(
         &nodes.runtime,
         &branches,
-        schema,
+        identity_of(schema),
         &nodes.owner,
         &nodes.replica,
     );
@@ -391,6 +396,58 @@ async fn a_replica_that_received_a_damaged_copy_refuses_offers_for_the_rest_of_i
         next.placement,
         position().to_remote(),
         "the replica takes back that it refuses the copies of which one arrived damaged"
+    );
+    nodes.shut_down().await;
+}
+
+/// Every branch of a WASM processor starts over with a fresh state, and the processor's replica
+/// installs that schedule before its owner does. The owner still offers a copy of a state that has
+/// ended. Nobody needs that copy any more, so the replica lets it go without a word. If it refused,
+/// the refusal would count for every branch of the processor, and the owner would tell it about none
+/// of the fresh states.
+#[nervix_primitives::test]
+async fn a_replica_refuses_no_offers_over_a_copy_of_a_state_that_ended() {
+    let mut nodes = ReplicaAndOwner::connected().await;
+    let schema = SchemaFingerprint::from_digest([7; 32]);
+    let branches = placement(
+        RuntimeState::BranchLru { schema },
+        ModelKind::WasmProcessor,
+        "guest",
+    );
+    let mut generations = WasmStateGenerations::first();
+    generations.begin_every_branch();
+    publish_assignment(
+        &nodes.runtime,
+        &branches,
+        ScheduledStateIdentity {
+            wasm_state_generations: Some(generations),
+            ..identity_of(schema)
+        },
+        &nodes.owner,
+        &nodes.replica,
+    );
+    let _lifecycle = nodes.runtime.replicated_branch_lifecycle(&branches);
+
+    let ended = placement(
+        RuntimeState::WasmProcessor {
+            schema,
+            generation: WasmStateGeneration::FIRST,
+        },
+        ModelKind::WasmProcessor,
+        "guest",
+    );
+    nodes.replica_hears_of_a_copy(&nodes.owner, &ended);
+    // Whatever the replica says of the processor has time to arrive before its next answer.
+    sleep(Duration::from_millis(200)).await;
+    nodes.replica_hears_of_a_copy(&nodes.owner, &position());
+    let next = nodes
+        .next_answer()
+        .await
+        .expect("the replica refuses a copy of a state it was never told to keep");
+    assert_eq!(
+        next.placement,
+        position().to_remote(),
+        "the replica refuses every copy of the processor because one state of it has ended"
     );
     nodes.shut_down().await;
 }
@@ -611,6 +668,8 @@ async fn an_owner_offers_its_newest_copy_to_a_replica_that_its_schedule_names_ag
     assert_eq!(nodes.next_offer().await, Some(first));
     nodes.owner_installs_replicas(&[]);
     let missed = nodes.commit();
+    // The owner has time to find that nobody keeps a copy of this one.
+    sleep(Duration::from_millis(200)).await;
 
     nodes.owner_installs_replicas(&[&nodes.replica]);
     assert_eq!(
@@ -641,21 +700,18 @@ async fn a_refusal_of_a_relays_former_copies_does_not_stop_the_offers_of_its_pre
     publish_assignment(
         &nodes.runtime,
         &present,
-        SchemaFingerprint::from_digest([2; 32]),
+        identity_of(SchemaFingerprint::from_digest([2; 32])),
         &nodes.owner,
         &nodes.replica,
     );
-    let rows = nodes
-        .runtime
-        .replicated_materialized_stream_state(
-            present.clone(),
-            StdArc::new(arrow_schema::Schema::empty()),
-            Some(nodes.owner.clone()),
-            vec![nodes.replica.clone()],
-            Some(&nodes.owner),
-        )
-        .persistence
-        .read();
+    let relay = nodes.runtime.replicated_materialized_stream_state(
+        present.clone(),
+        StdArc::new(arrow_schema::Schema::empty()),
+        Some(nodes.owner.clone()),
+        vec![nodes.replica.clone()],
+        Some(&nodes.owner),
+    );
+    let rows = relay.persistence.read();
     let replicas = BTreeSet::from([nodes.replica.clone()]);
     let run = nodes.run.member.local_incarnation();
 

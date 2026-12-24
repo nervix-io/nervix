@@ -503,7 +503,7 @@ impl Runtime {
                 // A copy that arrived damaged, or that this node's store failed to take, is never
                 // fetched again: the replica stops taking the entity's offers.
                 if StateReplicationError::declines_later_offers(&error) {
-                    self.say_not_ready(owner.node(), branch_lru);
+                    self.refuse_offers_for_good(owner.node(), branch_lru, step.target.lineage);
                 }
                 return StepOutcome::Failed(Some(held));
             }
@@ -534,33 +534,16 @@ impl Runtime {
                     error.current_context(),
                     RuntimeStateOperationError::Persistence
                 ) {
-                    self.say_not_ready(owner.node(), branch_lru);
+                    self.refuse_offers_for_good(owner.node(), branch_lru, step.target.lineage);
                 } else if self
                     .inner
                     .fault_injection
                     .state_replica_installation_fails()
                 {
-                    self.decline_while_installations_fail(owner.node(), branch_lru);
+                    self.answer_offer_let_go(owner.node(), branch_lru, step.target.lineage);
                 }
                 StepOutcome::Failed(Some(held))
             }
-        }
-    }
-}
-
-impl Runtime {
-    /// Decline `owner`'s offers of the entity `branch_lru` names after a scenario that has every
-    /// node refuse installations failed this replica's install. The node says it is ready again
-    /// once the scenario ends that, and at once when it ended before the decline was recorded, so
-    /// the owner offers the newest revision whenever the refusals end.
-    fn decline_while_installations_fail(
-        &self,
-        owner: &ClusterNodeName,
-        branch_lru: &RuntimeStatePlacement,
-    ) {
-        self.say_not_ready(owner, branch_lru);
-        if !self.inner.fault_injection.state_replicas_decline_offers() {
-            self.say_ready_if_declined(owner, branch_lru);
         }
     }
 }

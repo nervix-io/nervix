@@ -339,8 +339,10 @@ impl ReplicaBranchCheckpoints {
         let (held, looked_at_again) = match outcome {
             StepOutcome::Settled(held) => (Some(held), false),
             StepOutcome::Unscheduled => {
-                // An announcement does not wait with its branch. This node took it while its
-                // schedule named the announced state, so that state has ended.
+                // An announcement does not wait with its branch. The owner's catalog lists a branch
+                // with its state before anything of that state is announced, and the owner offers
+                // what changed there. So a state this node's schedule is yet to name waits by its
+                // entry, and one without an entry has ended.
                 if self.owner.contains_key(&step.branch) {
                     self.waiting(step.branch);
                     self.awaits_schedule = true;

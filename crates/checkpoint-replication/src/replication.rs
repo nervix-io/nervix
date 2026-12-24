@@ -15,6 +15,9 @@ use nervix_primitives::sync::{
 
 use crate::ReplicaProgress;
 
+#[cfg(kani)]
+mod kani_proofs;
+
 /// The replication of one runtime-state placement's checkpoints, as this node takes part in it.
 ///
 /// As the placement's owner, this node records what each replica reported holding and whether
@@ -86,9 +89,11 @@ struct SaidReadiness {
 
 /// One switch a replica made between taking offers and not: the run of the replica's node that
 /// made it and the number that run gave it. A run numbers its switches in the order it makes them,
-/// so the newer of two switches of one run is the one with the higher number. Two switches of
-/// different runs come from different processes, and only the one of the run that lives still says
-/// anything about the replica.
+/// so the newer of two switches of one run is the one with the higher number.
+///
+/// Of two switches of different runs, the one that arrives later is the newer one. A node's next
+/// run is let in only once the connection of the run before is gone, so everything a run said
+/// arrives before the first word of the next one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadinessSwitch {
     pub incarnation: ClusterNodeIncarnation,
@@ -147,17 +152,20 @@ impl ReplicaOffers {
         });
     }
 
-    /// Forget what the replica said in any other run than `run`, the one the member list names now.
-    /// Whether that ended a refusal.
+    /// Forget that the replica refused offers in any other run than `run`, the one the member list
+    /// names now. Whether it had.
+    ///
+    /// That another run takes offers stays on record. It may be the run after this one, whose
+    /// answers came before the member list names it, and an older refusal of it can still arrive.
     fn runs(&mut self, run: ClusterNodeIncarnation) -> bool {
         let Some(said) = self.said else {
             return false;
         };
-        if said.switch.incarnation == run {
+        if said.ready || said.switch.incarnation == run {
             return false;
         }
         self.said = None;
-        !said.ready
+        true
     }
 }
 
@@ -283,13 +291,11 @@ impl CheckpointReplication {
         self.shared.state().announce(revision, &self.shared)
     }
 
-    /// Record that `replica` said, with `switch`, that it can take offers again, and return the
-    /// announcer that offers it the newest revision when none runs. A switch its run made before
-    /// the one recorded changes nothing.
-    ///
-    /// The replica is offered the newest revision again even when it was offered that revision
-    /// before: it says it can take offers again because it could not take that one.
-    #[must_use = "an announcer that nothing drives offers nothing"]
+    /// Record that `replica` said, with `switch`, that it can take offers again. Whether that
+    /// counts: a switch its run made before the one recorded changes nothing. The caller then
+    /// offers it the newest revision again ([`Self::offer_again`]), even when it was offered that
+    /// revision before: it says so because it could not take that one.
+    #[must_use = "a replica that takes offers again was not offered what is newest now"]
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -300,24 +306,16 @@ impl CheckpointReplication {
             bound = "one synchronous readiness transition; no state guard crosses a wait"
         )
     )]
-    pub fn replica_ready(
-        &self,
-        replica: &ClusterNodeName,
-        switch: ReadinessSwitch,
-    ) -> Option<Announcer> {
+    pub fn replica_ready(&self, replica: &ClusterNodeName, switch: ReadinessSwitch) -> bool {
         let mut state = self.shared.state();
         let offers = state.replicas.entry(replica.clone()).or_default();
-        if !offers.hears_ready(switch) {
-            return None;
-        }
-        let newest = state.newest?;
-        state.announce(newest, &self.shared)
+        offers.hears_ready(switch)
     }
 
     /// Offer `replica` the newest revision again, and return the announcer that offers it when none
-    /// runs: an offer to it ended undelivered and its link returned, its refusal ended with the run
-    /// that made it, or the schedule names it a replica anew. A replica that said it cannot take
-    /// offers is still offered nothing.
+    /// runs: it says it takes offers again, its refusal ended with the run that made it, an offer
+    /// to it ended undelivered and its link returned, or the schedule names it a replica anew. A
+    /// replica that said it cannot take offers is still offered nothing.
     #[must_use = "an announcer that nothing drives offers nothing"]
     #[cfg_attr(
         nervix_lint,
@@ -372,9 +370,9 @@ impl CheckpointReplication {
         offers.hears_not_ready(switch, live_run());
     }
 
-    /// Record that the member list names `run` as `replica`'s run now: what the replica said in
-    /// another one no longer counts. Whether it refused offers in that one. The caller then offers
-    /// it the newest revision, because nothing tells it of the ones it was not offered.
+    /// Record that the member list names `run` as `replica`'s run now: that the replica refused
+    /// offers in another one no longer counts. Whether it did. The caller then offers it the newest
+    /// revision, because nothing tells it of the ones it was not offered.
     #[must_use = "a replica whose refusal ended was not offered what is newest now"]
     #[cfg_attr(
         nervix_lint,
@@ -573,14 +571,37 @@ impl Announcer {
         self.lineage
     }
 
-    /// The next step while `replicas` are the placement's replicas.
+    /// The next step for the placement's replicas, which `replicas` reads.
     ///
     /// Each step offers the revision only to the replicas it was not offered to yet, and records
     /// it as offered to them, so a revision is offered to a replica once. The announcement ends in
     /// the same step that finds nobody left to offer it to. A newer revision offered concurrently,
     /// or a replica that says it can take offers again, is either offered by this step or finds the
     /// announcement ended and starts another announcer, so no offer is left without one.
-    pub fn next(&mut self, replicas: &BTreeSet<ClusterNodeName>) -> AnnouncerStep {
+    ///
+    /// `replicas` reads the published assignment under this placement's lock. Whoever publishes an
+    /// assignment that names a replica anew offers to it again afterwards
+    /// ([`CheckpointReplication::offer_again`]), which takes the same lock. So that replica is
+    /// offered the revision by this step, or by the announcer the other call starts.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and revision",
+            bound = "one synchronous announcement step; no state guard crosses a wait"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies one synchronous read of its published \
+                                   assignment")
+    )]
+    pub fn next(
+        &mut self,
+        replicas: impl FnOnce() -> BTreeSet<ClusterNodeName>,
+    ) -> AnnouncerStep {
         let mut state = self.shared.state();
         if state.lineage != self.lineage {
             self.finished = true;
@@ -593,7 +614,7 @@ impl Announcer {
             return AnnouncerStep::Finished;
         };
         let mut lagging = BTreeSet::new();
-        for replica in state.progress.awaiting(replicas, revision) {
+        for replica in state.progress.awaiting(&replicas(), revision) {
             let offers = state.replicas.entry(replica.clone()).or_default();
             if !offers.is_ready() || offers.was_offered(revision) {
                 continue;

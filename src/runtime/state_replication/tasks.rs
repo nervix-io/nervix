@@ -47,6 +47,14 @@ impl SnapshotFailureReporter for crate::metrics::InferencerStateMetrics {
     }
 }
 
+/// The units whose identity this node published from one schedule.
+#[derive(Default)]
+struct PublishedIdentities {
+    units: HashSet<DomainNodeUnitRef>,
+    /// The replicas the schedule names anew for units this node goes on owning.
+    named: NamedReplicas,
+}
+
 /// Why a materialized relay's checkpoint writer saves the relay's records.
 enum RelaySaveCause {
     /// The snapshot interval has passed.
@@ -1176,14 +1184,26 @@ impl Runtime {
         self.publish_unit_state_assignment(DomainNodeUnitRef::single(node), assignment);
     }
 
+    /// Publishes the assignment of `unit`, and returns the replicas it names that the one before
+    /// did not, while this node owns the unit under both.
     pub(in crate::runtime) fn publish_unit_state_assignment(
         &self,
         unit: DomainNodeUnitRef,
         assignment: ScheduledStateAssignment,
-    ) {
-        self.state_assignment_for_unit(&unit)
-            .store(Some(StdArc::new(assignment)));
+    ) -> BTreeSet<ClusterNodeName> {
+        let assignment = StdArc::new(assignment);
+        let replaced = self
+            .state_assignment_for_unit(&unit)
+            .rcu(|_| Some(StdArc::clone(&assignment)));
         self.announce_state_assignments();
+        let Some(replaced) = replaced else {
+            return BTreeSet::new();
+        };
+        let dispatcher = self.inner.remote_dispatcher.load();
+        let Some(dispatcher) = dispatcher.as_deref() else {
+            return BTreeSet::new();
+        };
+        assignment.replicas_named_anew(&replaced, dispatcher.local_node_id())
     }
 
     /// Announce that a state assignment this node published changed, to every wait that follows
@@ -1314,8 +1334,17 @@ impl Runtime {
     /// then finds what this node holds for each of those units, and its replication, in place. Once
     /// the swap can't fail any more, [`Self::withdraw_unscheduled_state_identities`] ends them.
     pub(in crate::runtime) fn publish_state_identities(&self, revision: &ExecutionRevision) {
-        self.publish_state_identities_from_nodes(&revision.domain, revision.nodes.values());
+        let published =
+            self.publish_state_identities_from_nodes(&revision.domain, revision.nodes.values());
+        self.follow_published_identities(published.named);
+    }
+
+    /// Catches up what waited for the assignments this node just published. As a replica, this node
+    /// can take the offers of an owner it answered that it was not ready. As an owner, it offers
+    /// the newest copies to the replicas in `named`, which those assignments name anew.
+    fn follow_published_identities(&self, named: NamedReplicas) {
         self.say_ready_where_declined();
+        self.offer_newest_to_named_replicas(named);
     }
 
     /// Withdraws every unit of `revision`'s domain the revision no longer names, after
@@ -1346,6 +1375,7 @@ impl Runtime {
             return;
         };
         let start_version = self.identity_start_version(&revision.domain);
+        let mut named = NamedReplicas::default();
         for (unit, execution) in &scheduled.units {
             self.publish_scheduled_unit_identity(
                 &revision.domain,
@@ -1353,9 +1383,10 @@ impl Runtime {
                 scheduled,
                 *unit,
                 execution,
+                &mut named,
             );
         }
-        self.say_ready_where_declined();
+        self.follow_published_identities(named);
     }
 
     /// Installs the identity of one unit without changing the other units of its node.
@@ -1368,13 +1399,16 @@ impl Runtime {
         if let Some(node) = revision.nodes.get(owner)
             && let Some(execution) = node.units.get(&unit)
         {
+            let mut named = NamedReplicas::default();
             self.publish_scheduled_unit_identity(
                 &revision.domain,
                 self.identity_start_version(&revision.domain),
                 node,
                 unit,
                 execution,
+                &mut named,
             );
+            self.follow_published_identities(named);
         }
     }
 
@@ -1383,21 +1417,19 @@ impl Runtime {
         domain: &DomainName,
         nodes: impl Iterator<Item = &'a ExecutionNode>,
     ) {
-        let scheduled = self.publish_state_identities_from_nodes(domain, nodes);
-        self.retain_state_identities(domain, &scheduled);
-        // A replica that declined an owner's offers before it installed the schedule naming that
-        // owner can take them now.
-        self.say_ready_where_declined();
+        let published = self.publish_state_identities_from_nodes(domain, nodes);
+        self.retain_state_identities(domain, &published.units);
+        self.follow_published_identities(published.named);
     }
 
-    /// Publishes the identity of every unit of `nodes`, and returns those units.
+    /// Publishes the identity of every unit of `nodes`.
     fn publish_state_identities_from_nodes<'a>(
         &self,
         domain: &DomainName,
         nodes: impl Iterator<Item = &'a ExecutionNode>,
-    ) -> HashSet<DomainNodeUnitRef> {
+    ) -> PublishedIdentities {
         let start_version = self.identity_start_version(domain);
-        let mut scheduled = HashSet::default();
+        let mut published = PublishedIdentities::default();
         for node in nodes {
             for (unit, execution) in &node.units {
                 let key = self.publish_scheduled_unit_identity(
@@ -1406,11 +1438,12 @@ impl Runtime {
                     node,
                     *unit,
                     execution,
+                    &mut published.named,
                 );
-                scheduled.insert(key);
+                published.units.insert(key);
             }
         }
-        scheduled
+        published
     }
 
     /// The start of `domain` that qualifies the identity of its materialized relay state: the
@@ -1422,8 +1455,9 @@ impl Runtime {
         }
     }
 
-    /// Publishes the identity and checkpoint owners the schedule gives `unit` of `node`, and
-    /// returns the unit.
+    /// Publishes the identity and checkpoint owners the schedule gives `unit` of `node`, notes in
+    /// `named` the replicas that gives the unit anew while this node goes on owning it, and returns
+    /// the unit.
     fn publish_scheduled_unit_identity(
         &self,
         domain: &DomainName,
@@ -1431,6 +1465,7 @@ impl Runtime {
         node: &ExecutionNode,
         unit: Unit,
         execution: &ExecutionUnit,
+        named: &mut NamedReplicas,
     ) -> DomainNodeUnitRef {
         let executors = execution
             .assigned_nodes
@@ -1453,7 +1488,7 @@ impl Runtime {
             Some(histories) => histories.of(UnitHistory::CommittedOwner).current(),
             None => CheckpointLineage::new(0),
         };
-        self.publish_unit_state_assignment(
+        let named_anew = self.publish_unit_state_assignment(
             key.clone(),
             ScheduledStateAssignment {
                 checkpoint_lineage,
@@ -1469,6 +1504,7 @@ impl Runtime {
                 }),
             },
         );
+        named.note(&key, named_anew);
         key
     }
 

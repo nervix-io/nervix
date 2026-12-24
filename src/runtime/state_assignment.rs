@@ -54,6 +54,12 @@ impl ScheduledStateAssignment {
         if !self.names(placement) {
             return None;
         }
+        self.replicas_of_owned_unit(local)
+    }
+
+    /// The replicas this assignment gives its unit while it makes `local` the unit's owner, as
+    /// [`Self::owned_replicas`] tells the owner of one of the unit's placements.
+    fn replicas_of_owned_unit(&self, local: &ClusterNodeName) -> Option<&BTreeSet<ClusterNodeName>> {
         let owners = self.checkpoint_owners.as_ref()?;
         match owners.primary.as_ref() {
             Some(primary) if primary != local => return None,
@@ -61,6 +67,25 @@ impl ScheduledStateAssignment {
             _ => {}
         }
         Some(&owners.replicas)
+    }
+
+    /// The replicas this assignment gives its unit that `previous`, the one it replaces, did not,
+    /// while both make `local` the unit's owner.
+    ///
+    /// A node that only now becomes the owner names none. It begins a later owner history, and
+    /// every state it holds is offered once in that one.
+    pub(in crate::runtime) fn replicas_named_anew(
+        &self,
+        previous: &Self,
+        local: &ClusterNodeName,
+    ) -> BTreeSet<ClusterNodeName> {
+        let Some(named_before) = previous.replicas_of_owned_unit(local) else {
+            return BTreeSet::new();
+        };
+        let Some(named) = self.replicas_of_owned_unit(local) else {
+            return BTreeSet::new();
+        };
+        named.difference(named_before).cloned().collect()
     }
 
     pub(in crate::runtime) fn assigned_to(&self, local: &ClusterNodeName) -> bool {
@@ -163,6 +188,43 @@ mod tests {
             ..without_primary
         };
         assert_eq!(unowned.owned_replicas(&placement, &named("node-1")), None);
+    }
+
+    /// The owner of a unit learns from each assignment which replicas the one before did not name.
+    /// A node that only becomes the owner learns of none, and neither does one that stops being it.
+    #[test]
+    fn an_assignment_names_anew_the_replicas_the_one_before_left_out() {
+        fn replicated_by(primary: &str, replicas: &[&str]) -> ScheduledStateAssignment {
+            ScheduledStateAssignment {
+                checkpoint_owners: Some(CheckpointOwners {
+                    primary: Some(named(primary)),
+                    executors: BTreeSet::from([named(primary)]),
+                    replicas: replicas.iter().map(|replica| named(replica)).collect(),
+                }),
+                ..deduplicator_assignment(SchemaFingerprint::from_digest([1; 32]), None)
+            }
+        }
+        let owner: ClusterNodeName = named("node-1");
+        let one = replicated_by("node-1", &["node-2"]);
+        let both = replicated_by("node-1", &["node-2", "node-3"]);
+        let elsewhere = replicated_by("node-4", &["node-2"]);
+
+        assert_eq!(
+            both.replicas_named_anew(&one, &owner),
+            BTreeSet::from([named("node-3")])
+        );
+        assert_eq!(both.replicas_named_anew(&both, &owner), BTreeSet::new());
+        assert_eq!(one.replicas_named_anew(&both, &owner), BTreeSet::new());
+        assert_eq!(
+            both.replicas_named_anew(&elsewhere, &owner),
+            BTreeSet::new(),
+            "a node that becomes the owner offers every state in the history it begins"
+        );
+        assert_eq!(
+            elsewhere.replicas_named_anew(&one, &owner),
+            BTreeSet::new(),
+            "a node that is no longer the owner offers nothing"
+        );
     }
 
     #[test]
