@@ -17,6 +17,7 @@
 use std::task::{Context, Poll, Waker};
 
 use super::{
+    branch_inputs::WaitingLook,
     waiting_input::{Attention, OpeningTurn, WaitingInput},
     *,
 };
@@ -134,7 +135,9 @@ impl SteppedUnit {
                             OpeningTurn::GoesOn(next) => opening = next,
                             OpeningTurn::Over(_) => break,
                             OpeningTurn::Superseded(_) => {
-                                panic!("the test ends a replaced lifetime before the next one opens")
+                                panic!(
+                                    "the test ends a replaced lifetime before the next one opens"
+                                )
                             }
                         }
                     }

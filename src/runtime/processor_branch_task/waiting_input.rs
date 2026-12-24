@@ -483,7 +483,7 @@ impl BranchTemplate {
     /// the branch is installed: a WASM processor's, whose branch acknowledges nothing before its
     /// replicas hold its checkpoint, and an unparametrized processor's, whose one branch is all of
     /// its work. The unit of every other processor offers the branches that appeared from its loop.
-    fn offers_lifecycle_as_branches_appear(&self) -> bool {
+    pub(super) fn offers_lifecycle_as_branches_appear(&self) -> bool {
         self.owner.node.kind == ModelKind::WasmProcessor || self.parametrizer.is_none()
     }
 }

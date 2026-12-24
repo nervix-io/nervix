@@ -137,7 +137,17 @@ impl UnitRelays {
     /// The relays of a unit that reads none.
     #[cfg(test)]
     pub(in crate::runtime) fn reading_nothing(counters: Arc<NodeQuiesceCounters>) -> Self {
-        Self::new(Vec::new(), counters, None)
+        Self::asking_nobody(Vec::new(), counters)
+    }
+
+    /// The relays of a unit whose branches run what waits for them without asking anybody whether
+    /// they live on.
+    #[cfg(test)]
+    pub(in crate::runtime) fn asking_nobody(
+        inputs: Vec<(RelayName, RelayBranchReaders)>,
+        counters: Arc<NodeQuiesceCounters>,
+    ) -> Self {
+        Self::new(inputs, counters, None)
     }
 }
 

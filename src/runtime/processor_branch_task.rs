@@ -486,7 +486,7 @@ mod node_runtime;
 pub(in crate::runtime) mod stepped_unit;
 mod waiting_input;
 pub(super) use branch_inputs::{BranchIntake, UnitRelays};
-use branch_inputs::{FoundInput, ReadingOffer, WaitingCut, WaitingLook};
+use branch_inputs::{FoundInput, ReadingOffer, WaitingCut};
 use branch_question::{BatchBranch, BranchQuestion};
 pub(super) use node_runtime::run_processor_node_runtime;
 #[cfg(test)]

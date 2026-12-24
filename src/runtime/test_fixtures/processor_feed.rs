@@ -111,4 +111,18 @@ impl ProcessorFeed {
     pub(in crate::runtime) fn unread(&self) -> usize {
         self.services.shared().unread().read()
     }
+
+    /// Waits until somebody has taken every batch in the relay.
+    pub(in crate::runtime) async fn until_taken(&self) {
+        let observer = self.services.shared().unread().observe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let changed = observer.signal().notified();
+            observer.synchronize();
+            if self.unread() == 0 {
+                return;
+            }
+            changed.await;
+        }
+    }
 }
