@@ -1403,6 +1403,8 @@ fn shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_pee
 fn shuttle_a_requested_relay_rebind_waits_for_the_peer_to_return() {
     use nervix_model_harness::shuttle::check_interleavings;
 
+    use crate::connection::outbound_end::OutboundConnectionEnd;
+
     check_interleavings(|| {
         shuttle::future::block_on(async {
             const MODEL_TASK_JOINS: &str =

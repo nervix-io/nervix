@@ -57,7 +57,7 @@ use nervix_primitives::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 use strum::EnumCount as _;
-use tracing::{Instrument as _, debug, warn};
+use tracing::{debug, warn};
 
 pub(crate) use self::control::PeerProcessFence;
 use self::{
@@ -100,6 +100,7 @@ mod incoming;
 mod join;
 mod joint;
 mod links;
+mod outbound_end;
 mod published_tls;
 mod receive_window;
 mod relay;
@@ -131,6 +132,7 @@ pub(crate) use links::ACKNOWLEDGEMENT_LINK_BREAK;
 pub use links::MemberLink;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 pub(crate) use links::MemberLinks;
+use outbound_end::wait_for_outbound_connection_end;
 pub use relay::RelaySendProgress;
 use relay_owner::{
     PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
@@ -508,41 +510,6 @@ struct ClientConnection {
     retiring: CancellationToken,
     cancel: CancellationToken,
     closed: CancellationToken,
-}
-
-/// Why a slot no longer offers its connection for new streams.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum OutboundConnectionEnd {
-    /// The peer takes no new stream on it, as after it replaced its credentials, and finishes the
-    /// ones it carries.
-    Refused,
-    /// This node retires it, or it closed.
-    Retired,
-}
-
-/// Waits until a slot has to stop offering its connection, and says why. A kept connection still
-/// carries health probes. Refresh its relay binding once a delivery needs it and membership lists
-/// the peer again.
-async fn wait_for_outbound_connection_end(
-    relay_rebind: &CancellationToken,
-    peer_returned: impl Future<Output = ()>,
-    slot_retired: &CancellationToken,
-    admission_closed: &CancellationToken,
-    connection_closed: &CancellationToken,
-    streams_refused: &CancellationToken,
-) -> OutboundConnectionEnd {
-    let relay_binding_ended = async {
-        relay_rebind.cancelled().await;
-        peer_returned.await;
-    };
-    nervix_primitives::select! {
-        biased;
-        () = relay_binding_ended => OutboundConnectionEnd::Retired,
-        _ = slot_retired.cancelled() => OutboundConnectionEnd::Retired,
-        _ = admission_closed.cancelled() => OutboundConnectionEnd::Retired,
-        _ = connection_closed.cancelled() => OutboundConnectionEnd::Retired,
-        _ = streams_refused.cancelled() => OutboundConnectionEnd::Refused,
-    }
 }
 
 /// Add one bounded count to a running total of connections, streams or slots. Every operand is
@@ -1637,21 +1604,7 @@ impl TransportState {
                                 .connection_failed(key.class, ConnectionFailureReason::Closed);
                             slot.connection.store(None);
                             self.unregister_connection(&key, &connection);
-                            match end {
-                                OutboundConnectionEnd::Retired => {
-                                    self.finish_outbound_connection(&connection).await;
-                                }
-                                // An answer the peer still owes on this connection may wait for
-                                // a request only the next one can carry, so the slot does not
-                                // wait for these streams to end. The peer keeps one connection
-                                // that finishes beside the one that serves the slot.
-                                OutboundConnectionEnd::Refused => {
-                                    let state = self.clone();
-                                    self.tasks.spawn(async move {
-                                        state.finish_outbound_connection(&connection).await;
-                                    });
-                                }
-                            }
+                            self.finish_outbound_connection(connection, end).await;
                         }
                         Err(error) => {
                             self.observations
@@ -1812,33 +1765,6 @@ impl TransportState {
         self.decrement_peer(&key.node_id);
         self.publish_link(&key.node_id, None);
         self.connection_changed.notify_waiters();
-    }
-
-    /// Closes a connection its slot no longer offers, once every stream it still carries has ended.
-    async fn finish_outbound_connection(&self, connection: &ClientConnection) {
-        self.drain_outbound_connection(connection).await;
-        connection.cancel.cancel();
-    }
-
-    /// Wait until every stream a retired connection still carries has ended: its retirement, a
-    /// rotation or a departure, costs those streams nothing. Only a forced close, at the end of
-    /// the shutdown budget, cuts them.
-    async fn drain_outbound_connection(&self, connection: &ClientConnection) {
-        if connection.closed.is_cancelled() {
-            return;
-        }
-        let drain_span = tracing::debug_span!(
-            "interconnect_connection_drain",
-            node = %connection.key.node_id,
-            class = ?connection.key.class,
-            slot = connection.key.slot,
-        );
-        let drained = connection.stream_slots.drain().instrument(drain_span);
-        nervix_primitives::select! {
-            _ = self.force_close.cancelled() => {}
-            _ = connection.closed.cancelled() => {}
-            _ = drained => {}
-        }
     }
 
     fn allocate_binding_sequence(&self) -> u64 {
