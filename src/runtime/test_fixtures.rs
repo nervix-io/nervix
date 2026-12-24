@@ -28,7 +28,8 @@ use arrow_array::{ArrayRef, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use arrow_schema::Schema as ArrowSchema;
 use nervix_interconnect::{
-    BranchOwnershipAnswer, BranchOwnershipResponse, BranchTableEntryWire, BranchTableStanding,
+    BranchExchangeRefusal, BranchOwnershipAnswer, BranchOwnershipResponse, BranchTableEntryWire,
+    BranchTableStanding,
 };
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIdentity,
