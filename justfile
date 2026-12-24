@@ -6143,6 +6143,12 @@ test-chaos-moved-branch:
 test-chaos-replaced-owner:
     exec bash scripts/chaos/tests/replaced-owner-self-test.sh
 
+# Run the restarted-replica option checks, its deployment, its record generator, the parts it gives
+# the nodes, the answers it requires in the owner's log, its expected results and its strict verdict
+# without the other external harness checks.
+test-chaos-restarted-replica:
+    exec bash scripts/chaos/tests/restarted-replica-self-test.sh
+
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
 # without the other external harness checks.
