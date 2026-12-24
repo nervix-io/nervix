@@ -64,6 +64,10 @@ impl ParametrizerPartitionService {
     /// key, it would find the key in no table and delete the key's state, which can be the only
     /// one. So every node that may keep such state has to know first where the key is now, also a
     /// node that is out of reach or runs no graph. Neither a record nor a claim waits for that.
+    ///
+    /// A record would wait where Kafka or Pulsar places the keys. The former partition can still get
+    /// older records of the key, and takes none of them before it has forgotten the key. So it waits
+    /// only for the nodes within reach there.
     pub(super) fn former_partition_may_forget(
         &self,
         owner: &ParametrizerPartition,
@@ -72,6 +76,9 @@ impl ParametrizerPartitionService {
     ) -> bool {
         if !self.claim_steps_are_settled(owner, news) {
             return false;
+        }
+        if owner.former_partition_takes_records() {
+            return true;
         }
         let Some(keeper) = owner.keeper_without_table(holder) else {
             return true;

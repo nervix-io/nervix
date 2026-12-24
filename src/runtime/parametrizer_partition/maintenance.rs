@@ -242,25 +242,25 @@ impl Runtime {
                 );
                 match owner.as_mut() {
                     Some(owner) => owner.note_former_holder(&cataloged),
-                    None => None,
+                    None => false,
                 }
             };
-            if let Some(held) = held_here {
+            if held_here {
                 // From now on the owner's own mark has a request repeated that failed or was
                 // withheld. The catalog does not have to be read again for it.
                 nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "one already held catalog key is forgotten from its previous partition after \
                      this owner has it",
-                    self.forget_claimed_partition_key(service, turn, &held, cataloged.holder),
+                    self.forget_claimed_partition_key(
+                        service,
+                        turn,
+                        &cataloged.key,
+                        cataloged.holder,
+                    ),
                 )
                 .await
                 .reported("have a cataloged key's former partition forget it");
-                continue;
-            }
-            if transition.needs_key_lookup() {
-                // A partition gives an inherited key away for a record of it, and that record still
-                // asks for the key here.
                 continue;
             }
             let claimed = nervix_primitives::expect_lint!(

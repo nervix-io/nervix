@@ -2353,8 +2353,8 @@ the owner's news, and every question about a partition, with a typed refusal tha
 long as its own progress record does. A refusal of any other node says nothing about the time to
 come, so whoever got it asks again. No answer of the owner waits for a follower that runs no graph,
 as none waits for one out of reach. Only [the forget of a moved
-key](data-plane-concurrency.md#partition-transitions-and-key-claims) waits for either of them, if it
-may keep state of the key. The owner goes on telling such a follower of every change, and looks with
+key](data-plane-concurrency.md#partition-transitions-and-key-claims) can wait for either of them, if
+it may keep state of the key. The owner goes on telling such a follower of every change, and looks with
 each expiry scan or snapshot whether the follower runs graphs by now. A follower that does gets the
 complete table then, unless it has read that table by itself and lacks only the change.
 

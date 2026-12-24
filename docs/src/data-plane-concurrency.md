@@ -1922,7 +1922,7 @@ table. A complete table replaces a view only when no other news arrived while it
 fetched, so one that arrives late never takes back later news. No placement and no report waits for
 a follower that is out of reach or whose node answers that it runs no graph, and a follower that
 fails does not keep the news from the others. Only the forget of a key that [moved to another
-partition](#partition-transitions-and-key-claims) waits for such a follower too, if its node may
+partition](#partition-transitions-and-key-claims) can wait for such a follower too, if its node may
 keep state of the key.
 
 An entry point waits with one source record and its acknowledgement while a new key is placed; later
@@ -3378,13 +3378,12 @@ and a materialized relay's holding unit has a state task but no owner task.
 Each unit's owner publishes its holdings as one immutable value, replaced when the set changes,
 never per record: every key it holds that the current count places in another unit, keyed by
 fingerprint in a persistent ordered map, with that unit; the keys it claimed in the epoch; the
-claims it has in flight; and the keys whose input it parks. No count places an inherited key, so its
-unit is unknown at first, and a parametrizer's partition names it once it has released the key to
-it. A key a unit gave away stays among those it holds until its node [has stored
-that](#confirming-a-forget). The last count changes when a key's first input parks and when its
-parked input is released, never for a further input of a key that already waits, so a parked batch
-publishes nothing. Claimants read catalog pages from that publication and DESCRIBE PARAMETRIZER and
-the leader's retirement read the counts; neither reaches the owner's registry.
+claims it has in flight; and the keys whose input it parks. A key it gave away stays among those it
+holds until its node [has stored that](#confirming-a-forget). The last count changes when a key's
+first input parks and when its parked input is released, never for a further input of a key that
+already waits, so a parked batch publishes nothing. Claimants read catalog pages from that
+publication and DESCRIBE PARAMETRIZER and the leader's retirement read the counts; neither reaches
+the owner's registry.
 
 A claim moves one key's durable state from its holding unit to the unit the current count places
 it in. Its key is `(domain, entity, epoch, branch key)`.
@@ -3525,11 +3524,12 @@ nodes. The forget waits for these from then on. If a placement rule admits no ot
 stay where they are and the forget waits for that node to come back. The transition stays open for
 its units in any case.
 
-Older records of an inherited key can still arrive in its former partition, which refuses them from
-the release until it has forgotten the key. So they wait for the forget as well, and with them
-everything behind them in the same input. Let in sooner, such a record would begin another branch of
-the key there. The node out of reach would find a lifetime it does not know in place of its own, and
-drop the state that the new partition has yet to claim.
+For an inherited key the forget waits only for the followers within reach. Older records of such a
+key can still arrive in its former partition, which refuses them from the release until it has
+forgotten the key. The route of the ingestor instance that read such a record takes one record at a
+time, so everything it is handed later waits behind this one. A forget that waited for a node out of
+reach would hold all of that up for as long. So a node that was out of reach while an inherited key
+moved can still find the key in no partition, and drop its state.
 
 A maintenance pass starts only once the owner has stored what it took over and every follower within
 reach has its table. A step of a claim can fail, or end with the request it belongs to, before every
@@ -3584,14 +3584,10 @@ that does not answer leaves one branch waiting to be forgotten, and not one for 
 A node out of reach that may keep state of the keys leaves every key waiting that is taken over
 meanwhile, at most all that the former partitions held when the count changed.
 
-An owner that starts again, as after a restart or a move of its partition, has lost these marks. Its
-former partitions still name the keys in their catalogs, so it reads them again. For each key it
-already has, it notes the partition whose catalog named the key, and has the key forgotten as
-before. A claimant of inherited keys reads no catalog when a transition begins, since none can name
-the partition of such a key before a record shows it. A partition that released an inherited key
-does name the claimant from then on. So an owner that starts with keys of the present epoch reads
-the catalogs once, and finds there what is left to forget. It takes no further key over from them:
-the record a key was released for asks for it again.
+An owner that starts again, as after a restart or a move of its partition, has lost these marks.
+Where the count places the keys, the former partitions still name them in their catalogs, so the
+owner reads these again. For each key it already has, it notes the partition whose catalog named the
+key, and has the key forgotten as before.
 
 A claimant that left the transition has nobody left to ask, and the key leaves it like any other.
 

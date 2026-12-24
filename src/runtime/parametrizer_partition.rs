@@ -770,7 +770,7 @@ impl ParametrizerPartition {
             table_entry.draining = true;
         }
         if let Some(transition) = self.transition.as_mut() {
-            transition.gave(key);
+            transition.gave_one();
         }
         self.registry.set_version(
             self.registry
