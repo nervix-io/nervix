@@ -4137,7 +4137,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime_schema/__fuzz__/runtime_schema__codec_properties__bolero_schemaful_codecs_decode_every_row_they_encode/corpus"
-domain_version = 35
+domain_version = 36
 features = []
 id = "codec-schemaful-rows"
 invariant = "Every row a generated WIRE JSON, WIRE CBOR or WIRE AVRO codec of an accepted shape encodes decodes, in one group builder, back to the exact schema, values and nulls, floats by their bits, datetimes to the nanosecond, durations under ISO8601 or NANOS to the nanosecond, native CBOR bytes, text and nested lists whose elements travel as the declared AVRO items and list-element rules, whatever order the wire schema lists the fields in."
@@ -4152,10 +4152,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime_schema/__fuzz__/runtime_schema__codec_properties__bolero_native_decimals_round_trip_and_match_the_format_readers/corpus"
-domain_version = 1
+domain_version = 2
 features = []
 id = "codec-native-decimals"
-invariant = "An AVRO or CBOR record carries a generated decimal of either Arrow width exactly as the format's own reader sees it. CBOR writes the declared exponent and the shortest integer. A truncated record is refused and leaves the next intact record exact."
+invariant = "An AVRO, CBOR or JSON record carries a generated decimal of either Arrow width exactly. CBOR writes the declared exponent and the shortest integer. JSON writes the same number as an independent base-ten rendering. A truncated record is refused and leaves the next intact record exact."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-server"
@@ -4182,7 +4182,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime_schema/__fuzz__/runtime_schema__codec_properties__bolero_damaged_payloads_leave_a_group_as_its_payloads_decode_alone/corpus"
-domain_version = 35
+domain_version = 36
 features = []
 id = "codec-schemaful-payload-groups"
 invariant = "Damaged payloads interleaved with a codec's own payloads are each accepted or refused in a group exactly as alone, with a typed failure of their own bytes, and the group's batch holds exactly the rows its accepted payloads decode to alone, in order."
@@ -5067,10 +5067,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/columnar-json/src/__fuzz__/properties__bolero_rows_match_an_independent_json_rendering_of_their_values/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "columnar-json-rows"
-invariant = "Every row of a generated batch of every supported scalar, list, fixed-size and nested list column, sliced, with every null policy, number and bytes encoding and duration form a codec rule gives, writes exactly the bytes an independent rendering of its logical values expects, floats as JSON numbers of at most their type's digits that read back to their bits, or fails with the first null a field's policy refuses or duration a field's form cannot write, naming the field and the row, and for a duration the typed reason; a row past the batch is out of bounds."
+invariant = "Every row of a generated batch of every supported scalar, list, fixed-size and nested list column, sliced, with every null policy, number and bytes encoding and duration form a codec rule gives, writes exactly the bytes an independent rendering of its logical values expects. Floats read back to their bits and decimals of both widths write every digit as a JSON number. The first refused value names its field and row, and a row past the batch is out of bounds."
 manifest = "Cargo.toml"
 max_input_bytes = 8192
 package = "nervix-columnar-json"
@@ -5607,7 +5607,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__internal_batch_packing__tests__bolero_packed_payloads_hold_their_members_exactly_within_both_limits/corpus"
-domain_version = 35
+domain_version = 36
 features = []
 id = "emitter-batch-packing"
 invariant = "Packing generated carriers of a generated schemaful codec across relays, branches, envelopes and seals ends every selected row once in order: in a payload whose bytes are the format's container of exactly its members' own encodings, within MAX SIZE and MAX MESSAGES and one relay, branch and envelope, or alone when its own container exceeds MAX SIZE, as the documented rule packs them."
@@ -5622,7 +5622,7 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime_schema/__fuzz__/runtime_schema__bounded_encoding_properties__bolero_bounded_encodings_are_the_exact_bytes_within_max_size/corpus"
-domain_version = 35
+domain_version = 36
 features = []
 id = "codec-bounded-encodings"
 invariant = "Bounded schemaful row encodings, members and containers fit exactly under their byte limits and otherwise report oversize. Containers frame their members as a JSON array, a definite-length CBOR array or one Avro block, including at 24, 64 and 256 members. At the exact limit and one byte below, a JAQ JSON or CBOR sequence counts every byte, carries each member's own encoding in order and decodes every generated row."

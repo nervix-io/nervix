@@ -1669,9 +1669,11 @@ field's type is a `DecimalFieldType` naming its precision and scale, and each va
 complement little-endian order: 16 bytes for a precision up to 38, 32 above it. The cell repeats no
 digits, so it cannot contradict its schema; a reader combines the cell with its field's type, and
 holding a batch to its schema refuses a decimal cell of another width than its field's or with more
-digits than its precision. Text writes a decimal in its canonical form, `"19.90"`, every digit of
-its scale written, and the JSON projection of an inspection writes its unscaled integer, which the
-section's schema scales. The batch a client producer submits and an emitter consumer receives is
+digits than its precision. JSON row text writes a decimal as an unquoted number, such as `19.90`,
+with every digit of its scale. The JSON projection of a typed inspection carries the unscaled
+integer, which the section's schema scales.
+
+The batch a client producer submits and an emitter consumer receives is
 Arrow, where a decimal field is a `Decimal128` column up to 38 digits and a `Decimal256` column
 above, of exactly the field's precision and scale; a value with more digits than the precision
 refuses the batch as invalid data. A sensitive field is written as `RedactedCell` in every row,

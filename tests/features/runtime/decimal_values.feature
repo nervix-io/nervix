@@ -69,10 +69,10 @@ Feature: Decimal values
     Then batch "first" completes
     And within "30s" the relay subscription receives payloads containing all fragments
       """
-      "id":"q1" | "price":"19.90" | "notional":"19.9000" | "cheaper":false | "same":true | "within":true | "differs":true | "higher":"19.90" | "fallback":"10.00" | "prices":["19.90","10.00"] | "lowest":"10.00" | "listed":false
-      "id":"q2" | "price":"-0.05" | "notional":"0.0000" | "cheaper":true | "same":false | "differs":true | "higher":"-0.05" | "fallback":"-0.05" | "prices":["-0.05","-0.05"] | "lowest":"-0.05" | "listed":true
-      "id":"q3" | "price":"99999999.99" | "notional":"999999999999999999999999999999999999.9999" | "cheaper":true | "same":false | "within":true | "higher":"99999999.99" | "fallback":"-99999999.99" | "prices":["99999999.99","-99999999.99"] | "lowest":"-99999999.99" | "listed":false
-      "id":"q4" | "price":"0.00" | "notional":"-999999999999999999999999999999999999.9999" | "cheaper":false | "same":false | "within":false | "differs":false | "higher":"0.00" | "fallback":"0.00" | "chosen":"-999999999999999999999999999999999999.9999" | "prices":["0.00","0.00"] | "lowest":"0.00" | "listed":true
+      "id":"q1" | "price":19.90 | "notional":19.9000 | "cheaper":false | "same":true | "within":true | "differs":true | "higher":19.90 | "fallback":10.00 | "prices":[19.90,10.00] | "lowest":10.00 | "listed":false
+      "id":"q2" | "price":-0.05 | "notional":0.0000 | "cheaper":true | "same":false | "differs":true | "higher":-0.05 | "fallback":-0.05 | "prices":[-0.05,-0.05] | "lowest":-0.05 | "listed":true
+      "id":"q3" | "price":99999999.99 | "notional":999999999999999999999999999999999999.9999 | "cheaper":true | "same":false | "within":true | "higher":99999999.99 | "fallback":-99999999.99 | "prices":[99999999.99,-99999999.99] | "lowest":-99999999.99 | "listed":false
+      "id":"q4" | "price":0.00 | "notional":-999999999999999999999999999999999999.9999 | "cheaper":false | "same":false | "within":false | "differs":false | "higher":0.00 | "fallback":0.00 | "chosen":-999999999999999999999999999999999999.9999 | "prices":[0.00,0.00] | "lowest":0.00 | "listed":true
       """
     And the relay subscription does not receive a payload containing fragments within "1s"
       """
@@ -134,10 +134,10 @@ Feature: Decimal values
     # size in another branch is not a duplicate.
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"price":"19.90"} | "id":"t1" | "size":"1.5000"
-      key={"price":"20.00"} | "id":"t2" | "size":"1.5000"
-      key={"price":"20.00"} | "id":"t4" | "size":"2.0000"
-      key={"price":"19.90"} | "id":"t5" | "size":"0.2500"
+      key={"price":"19.90"} | "id":"t1" | "size":1.5000
+      key={"price":"20.00"} | "id":"t2" | "size":1.5000
+      key={"price":"20.00"} | "id":"t4" | "size":2.0000
+      key={"price":"19.90"} | "id":"t5" | "size":0.2500
       """
     And the relay subscription does not receive a payload containing fragments within "1s"
       """
@@ -203,9 +203,9 @@ Feature: Decimal values
     # The reorderer sends a branch's rows of one collection by their size, smallest first.
     And within "30s" the relay subscription receives payloads in order
       """
-      key={"price":"19.90"} payload={"desk":"c","id":"t8","price":"19.90","size":"-1.0000"}
-      key={"price":"19.90"} payload={"desk":"c","id":"t9","price":"19.90","size":"0.0000"}
-      key={"price":"19.90"} payload={"desk":"c","id":"t6","price":"19.90","size":"3.0000"}
+      key={"price":"19.90"} payload={"desk":"c","id":"t8","price":19.90,"size":-1.0000}
+      key={"price":"19.90"} payload={"desk":"c","id":"t9","price":19.90,"size":0.0000}
+      key={"price":"19.90"} payload={"desk":"c","id":"t6","price":19.90,"size":3.0000}
       """
     # Text that is no decimal number names no branch. A sign right after the point is refused as a
     # comma is, not taken for the number's own sign or for a digit the field would lose.
@@ -278,9 +278,9 @@ Feature: Decimal values
     And batch "asks" completes
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"desk":"rates"} | "bid_id":"b1" | "ask_id":"a2" | "bid":"19.90" | "ask":"19.9000"
-      key={"desk":"fx"} | "bid_id":"b2" | "ask_id":"a3" | "bid":"19.90" | "ask":"19.9000"
-      key={"desk":"rates"} | "bid_id":"b3" | "ask_id":"a1" | "bid":"-0.05" | "ask":"-0.0500"
+      key={"desk":"rates"} | "bid_id":"b1" | "ask_id":"a2" | "bid":19.90 | "ask":19.9000
+      key={"desk":"fx"} | "bid_id":"b2" | "ask_id":"a3" | "bid":19.90 | "ask":19.9000
+      key={"desk":"rates"} | "bid_id":"b3" | "ask_id":"a1" | "bid":-0.05 | "ask":-0.0500
       """
 
     Examples:
@@ -346,9 +346,9 @@ Feature: Decimal values
     Then batch "orders" completes
     And within "30s" the relay subscription receives payloads containing all fragments
       """
-      key={"desk":"rates"} payload={"allowed":true,"desk":"rates","id":"o1","max_price":"25.50"}
-      key={"desk":"fx"} payload={"allowed":false,"desk":"fx","id":"o2","max_price":"-0.01"}
-      key={"desk":"rates"} payload={"allowed":false,"desk":"rates","id":"o3","max_price":"25.50"}
+      key={"desk":"rates"} payload={"allowed":true,"desk":"rates","id":"o1","max_price":25.50}
+      key={"desk":"fx"} payload={"allowed":false,"desk":"fx","id":"o2","max_price":-0.01}
+      key={"desk":"rates"} payload={"allowed":false,"desk":"rates","id":"o3","max_price":25.50}
       """
     When the cluster is restarted
     Then within "60s" node "node-1" eventually reports materialized state for relay "limits" containing
@@ -420,7 +420,7 @@ Feature: Decimal values
       CREATE SCHEMA scored (
         id STRING, score F64, total DECIMAL< 10, 2 > OPTIONAL, totals VEC< DECIMAL< 40, 4 > > OPTIONAL
       );
-      CREATE SCHEMA price_only (price DECIMAL< 10, 2 >);
+      CREATE SCHEMA price_only (price <price_type>);
       CREATE SCHEMA identified (id STRING);
       CREATE WIRE JSON SCHEMA price_json MODE STRICT (price string);
       CREATE WIRE CBOR SCHEMA price_cbor MODE STRICT (price text);
@@ -437,18 +437,14 @@ Feature: Decimal values
       """
     When each of these Plexus statements is refused with its diagnostic
       | statement                                                                                                                                                                                                                                                                      | diagnostic                                                                                                               |
-      | CREATE JAQ JSON CODEC priced_codec TO SCHEMA priced WITH JAQ TRANSFORMATIONS ON INGESTION '.[]';                                                                                                                                                                               | cannot carry DECIMAL field 'price': this codec format does not read or write a DECIMAL                                   |
       | CREATE UDF price_of WITH ROTO_0_13 ARGS (value DECIMAL< 10, 2 >) RETURNS I64 CODE $roto$ fn price_of(value: I64Column) -> I64Column { value } $roto$;                                                                                                                          | cannot take DECIMAL argument 'value': a UDF does not read a DECIMAL                                                      |
       | CREATE UDF total_of WITH ROTO_0_13 ARGS (value I64) RETURNS VEC< DECIMAL< 10, 2 > > CODE $roto$ fn total_of(value: I64Column) -> I64Column { value } $roto$;                                                                                                                   | cannot return a DECIMAL: a UDF does not write one                                                                        |
       | CREATE JUNCTION add_prices FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = input.price + input.price FLUSH IMMEDIATE;                                                                                                               | a DECIMAL takes comparisons only                                                                                         |
       | CREATE JUNCTION compare_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0 WHERE input.price > input.amount FLUSH IMMEDIATE;                                                                                                              | requires matching operand types                                                                                          |
       | CREATE POSTGRES TABLE EMITTER outgoing FROM priced_events TO postgres_main TABLE 'Orders' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'id' = input.id, 'price' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                   | VALUES key 'price' is a DECIMAL, which POSTGRES TABLE declares rejected                                                  |
-      | CREATE WIRE JSON CODEC priced_codec FROM WIRE SCHEMA price_json TO SCHEMA price_only;                                                                                                                                                                                          | cannot carry DECIMAL field 'price': this codec format does not read or write a DECIMAL                                   |
+      | CREATE WIRE JSON CODEC priced_codec FROM WIRE SCHEMA price_json TO SCHEMA price_only;                                                                                                                                                                                          | json field 'price' needs wire number for its <price_type>                                                                |
       | CREATE WIRE CBOR CODEC priced_codec FROM WIRE SCHEMA price_cbor TO SCHEMA price_only;                                                                                                                                                                                          | cbor field 'price' type mismatch: wire text                                                                              |
       | CREATE WIRE AVRO CODEC priced_codec FROM WIRE SCHEMA price_avro TO SCHEMA price_only;                                                                                                                                                                                          | avro field 'price' type mismatch: wire string                                                                            |
-      | CREATE JUNCTION read_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = JSON_VALUE::< DECIMAL< 10, 2 > >(input.id, '$.price') FLUSH IMMEDIATE;                                                                                   | which a JSON read does not produce                                                                                       |
-      | CREATE JUNCTION read_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = JSON_VALUE(input.id, '$.price') FLUSH IMMEDIATE;                                                                                                         | which a JSON read does not produce                                                                                       |
-      | CREATE JUNCTION read_prices FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, totals = TRY_JSON_VALUE(input.id, '$.prices') FLUSH IMMEDIATE;                                                                                                  | which a JSON read does not produce                                                                                       |
       | CREATE JUNCTION drop_sign FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = abs(input.price) FLUSH IMMEDIATE;                                                                                                                         | function 'abs' requires numeric input, found                                                                             |
       | CREATE JUNCTION average_prices FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = mean(input.prices) FLUSH IMMEDIATE;                                                                                                                               | function 'mean' requires numeric input, found                                                                            |
       | CREATE JUNCTION add_lists FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, totals = list_add(input.prices, input.prices) FLUSH IMMEDIATE;                                                                                                    | function 'list_add' requires numeric input, found                                                                        |
@@ -461,18 +457,14 @@ Feature: Decimal values
       | CREATE RABBITMQ QUEUE EMITTER outgoing FROM priced_events TO rabbitmq_main QUEUE 'orders' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ON LOST IN FLIGHT RESEND ENCODE USING identified_codec PROPERTIES { 'content_type' = input.price } SET id = input.id FLUSH IMMEDIATE; | envelope PROPERTIES key 'content_type' requires an exact, non-null, non-sensitive STRING value                           |
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | price_type     |
+      | 1            | DECIMAL<10, 2> |
+      | 3            | DECIMAL<10, 2> |
 
-  Scenario Outline: A protobuf codec, a WASM processor and an inferencer tensor refuse a DECIMAL when they are created
+  Scenario Outline: A WASM processor and an inferencer tensor refuse a DECIMAL when they are created
     Given a <cluster_size> node nervix cluster is started
     And node "node-1" has WASM processor fixture resource directory "wasm_processor"
     And node "node-1" has ONNX fixture resource directory "onnx_model"
-    And node "node-1" has resource directory "proto_dir" containing
-      """
-      {"price.proto":"syntax = \"proto3\";\npackage test;\nmessage Price { string price = 1; }\n"}
-      """
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
@@ -483,8 +475,6 @@ Feature: Decimal values
       UPLOAD RESOURCE guest VERSION '{{wasm_processor}}';
       CREATE RESOURCE model;
       UPLOAD RESOURCE model VERSION '{{onnx_model}}';
-      CREATE RESOURCE bundle;
-      UPLOAD RESOURCE bundle VERSION '{{proto_dir}}';
       """
     And these Plexus commands are executed on the leader node
       """
@@ -497,13 +487,7 @@ Feature: Decimal values
       CREATE RELAY listed_metrics SCHEMA priced_list UNPARAMETRIZED;
       CREATE RELAY scores SCHEMA scored UNPARAMETRIZED;
       """
-    When these Plexus commands fail with "cannot carry DECIMAL field 'price': this codec format does not read or write a DECIMAL"
-      """
-      CREATE PROTOBUF CODEC priced_codec USING RESOURCE bundle VERSION 1
-        CONFIG {'file' = 'price.proto'} MESSAGE 'test.Price'
-        TO SCHEMA priced WITH JAQ TRANSFORMATIONS ON INGESTION '.';
-      """
-    And these Plexus commands fail with "cannot pass DECIMAL field 'price' to its guest: a WASM guest does not read or write a DECIMAL"
+    When these Plexus commands fail with "cannot pass DECIMAL field 'price' to its guest: a WASM guest does not read or write a DECIMAL"
       """
       CREATE WASM PROCESSOR filtering FROM priced_metrics
         USING RESOURCE guest VERSION 1 FILE 'processors/filter_even.wasm'

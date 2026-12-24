@@ -716,7 +716,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   as `FLUSH EACH 100ms` is not a `DURATION` value and reads more spellings.
 - Declare an exact amount such as a price or rate as `DECIMAL<p, s>`, with `p` total digits from 1
   to 76 and `s` fractional digits. Each pair is its own type. A client ingestor can supply it in an
-  Arrow decimal column, and AVRO and CBOR wire codecs carry it in their native decimal forms.
+  Arrow decimal column. Use JSON `number` for a decimal field and `array` for a list of decimals.
+  `JSON_VALUE` and `TRY_JSON_VALUE` can read a decimal from the original JSON digits. AVRO and CBOR
+  wire codecs carry decimals in their native forms.
   Use `PARSE::<DECIMAL<10, 2>>('19.99')` for an exact constant in a filter or an `IN` set.
   For ClickHouse, MongoDB and Iceberg `VALUES`, check the destination's precision and scale for
   each decimal field and each decimal list element.
