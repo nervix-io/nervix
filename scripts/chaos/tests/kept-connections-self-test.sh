@@ -442,7 +442,7 @@ read_pauses() {
 }
 read_pause_logs() {
     jq -nRc --arg ingestor chaos_kept_posted_source --argjson statement 7 --argjson hosts '["nervix-1", "nervix-2"]' \
-        --argjson limit_ms 25 -f "${chaos_dir}/kept-connections-holds.jq" \
+        --argjson limit_ms 25 -f "${chaos_dir}/pause-limits.jq" \
         "${tmp_dir}/pauses/node-nervix-1-7.log" "${tmp_dir}/pauses/node-nervix-2-7.log"
 }
 read_pauses none '' >"${tmp_dir}/pauses/log.ndjson"
@@ -466,7 +466,7 @@ read_pauses nervix-1 's/^01.036000 /01.043500 /' | jq -e -s 'map([.left_ms, .out
 read_pauses nervix-2 '/^01.043000 /d' | jq -e -s 'map([.started_ms, .outlasted]) == [[1044.875, false], [null, false]]' >/dev/null \
     || fail 'a pause counts as one that its limit ended although a node did not start its next copy'
 
-[[ "$(kept_connections_log_time 1797998408007)" == 1797998408.007 ]] || fail 'a moment of the node logs is written wrongly'
+[[ "$(pause_limits_log_time 1797998408007)" == 1797998408.007 ]] || fail 'a moment of the node logs is written wrongly'
 {
     hold 1 nervix-1 1000 1020 1050 1030 false
     hold 1 nervix-2 1000 1030 1050 1040 false
@@ -474,9 +474,9 @@ read_pauses nervix-2 '/^01.043000 /d' | jq -e -s 'map([.started_ms, .outlasted])
     hold 2 nervix-1 2000 null 2025 null false
     hold 3 nervix-1 3000 3000 3050 3000.25 false
 } >"${case_dir}/holds.ndjson"
-[[ "$(kept_connections_gap_ms "${case_dir}" 1)" == 25 ]] || fail 'the limit is not the middle of the gap most nodes showed'
-[[ -z "$(kept_connections_gap_ms "${case_dir}" 2)" ]] || fail 'a limit was chosen although the alteration showed no gap'
-[[ "$(kept_connections_gap_ms "${case_dir}" 3)" == 1 ]] || fail 'the shortest limit is not one millisecond'
+[[ "$(pause_limits_gap_ms "${case_dir}" 1)" == 25 ]] || fail 'the limit is not the middle of the gap most nodes showed'
+[[ -z "$(pause_limits_gap_ms "${case_dir}" 2)" ]] || fail 'a limit was chosen although the alteration showed no gap'
+[[ "$(pause_limits_gap_ms "${case_dir}" 3)" == 1 ]] || fail 'the shortest limit is not one millisecond'
 
 # Five alterations of three nodes. The first shows the gap. The second is refused, because the limit
 # passed while the domain drained, so the third runs without that limit and shows the gap again. The

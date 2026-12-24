@@ -597,16 +597,17 @@ Terminal teardown then ends every producer still attached with `shutting down`, 
 whose acknowledgement is still unresolved as of unknown outcome with cause `interrupted`.
 
 A raw quiesce buffer is not part of the save. Payloads that a `BUFFER` mode retained during an
-earlier hold are outside runtime graph work: a shutdown does not replay them, the save reports them
-as cut, and they are discarded and counted as dropped when the ingestor stops. A retained payload
-whose unfolding was still waiting for a data-path permit stays in the buffer, so the stop ends that
-wait at once and discards it with the rest. A live payload an ingestor handed over, such as a batch
-it read, a paced poll or a WebSocket endpoint frame in `MODE NO ACK`, whose unfolding is still
-waiting for a data-path permit is work its ingestor admitted, so the save waits for it like work
-already admitted into the graph, and so is a client producer's batch from its admission until its
-rows are handed to the ingestor's routes. A payload the stop of its ingestor still finds waiting is
-not delivered and its positions stay unconfirmed: a transport that keeps positions presents it
-again, and one that keeps none loses it with the rest of its ingestor's in-flight input.
+earlier hold and no copy of the ingestor has delivered yet are outside runtime graph work: a
+shutdown does not replay them, the save reports them as cut, and they are discarded and counted as
+dropped when the ingestor stops. A retained payload whose unfolding was still waiting for a
+data-path permit stays in the buffer, so the stop ends that wait at once and discards it with the
+rest. A live payload an ingestor handed over, such as a batch it read, a paced poll or a WebSocket
+endpoint frame in `MODE NO ACK`, whose unfolding is still waiting for a data-path permit is work its
+ingestor admitted, so the save waits for it like work already admitted into the graph, and so is a
+client producer's batch from its admission until its rows are handed to the ingestor's routes. A
+payload the stop of its ingestor still finds waiting, with none of its messages decoded, is not
+delivered and its positions stay unconfirmed: a transport that keeps positions presents it again,
+and one that keeps none loses it with the rest of its ingestor's in-flight input.
 
 ## Saving What The Node Holds
 
@@ -768,7 +769,7 @@ the execution is about to cut, and reports each cut at `warn` with its `domain`,
 | Log message | Kinds | What was cut |
 | --- | --- | --- |
 | `graceful shutdown cut held work that has no saved form yet` | `required_wait_messages`, `emitter_undelivered`, `reorderer_rows`, `correlator_records`, `relay_batches`, `node_batches` | Held work whose kind has no saved form yet |
-| `graceful shutdown ended an ingestor's session and cut the payloads its pause retained` | `ingestor_pause_buffer` | Payloads an ingestor's quiesce buffer retained for a hold still open at the stop |
+| `graceful shutdown ended an ingestor's session and cut the payloads its pause retained` | `ingestor_pause_buffer` | Payloads an ingestor's quiesce buffer still retained at the stop, for a hold still open or from an earlier one |
 | `graceful shutdown cut work that was still in motion as it saved` | `publish_on_the_wire`, `relay_admitting` | A publish a retry put on the wire after the publishes on the wire had ended, or a relay that took a batch while the node looked at what it would cut |
 
 What is cut is negatively acknowledged when the domain's execution stops: an ingestor with external

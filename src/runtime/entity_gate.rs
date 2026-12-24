@@ -576,7 +576,6 @@ pub(super) struct EntityAlterHold {
 }
 
 pub(super) struct QuiescedIngestorHold {
-    pub(super) unit: Unit,
     pub(super) ingestor: IngestorName,
     pub(super) cause: IngestorQuiesceCause,
     pub(super) control: Arc<IngestorQuiesceControl>,
@@ -1776,7 +1775,6 @@ impl Runtime {
             {
                 quiesced_ingestors.push(QuiescedIngestorHold {
                     ingestor,
-                    unit: key.unit,
                     cause: quiesce_cause,
                     control,
                 });
@@ -1801,8 +1799,6 @@ impl Runtime {
         if !operation.lease_runs_at(Instant::now()) {
             operation.end_lease();
             Self::release_entity_alter_hold(
-                &self.inner.ingestors,
-                &self.inner.ingestor_quiescence,
                 &self.inner.frozen_ownership_handoff_entities,
                 domain,
                 hold,
@@ -1820,8 +1816,6 @@ impl Runtime {
         operation.complete(hold);
         let stopping = self.inner.entity_gate_tasks.stopping();
         let entity_gate_holds = self.inner.entity_gate_holds.clone();
-        let ingestors = self.inner.ingestors.clone();
-        let ingestor_quiescence = self.inner.ingestor_quiescence.clone();
         let frozen_ownership_handoff_entities =
             self.inner.frozen_ownership_handoff_entities.clone();
         let expiring_operation = operation.clone();
@@ -1848,8 +1842,6 @@ impl Runtime {
             }
             Self::release_entity_gate_operation_from_state(
                 &entity_gate_holds,
-                &ingestors,
-                &ingestor_quiescence,
                 &frozen_ownership_handoff_entities,
                 &coordination,
                 &expiring_operation,
@@ -2260,16 +2252,12 @@ impl Runtime {
             }));
         }
         let entity_gate_holds = self.inner.entity_gate_holds.clone();
-        let ingestors = self.inner.ingestors.clone();
-        let ingestor_quiescence = self.inner.ingestor_quiescence.clone();
         let frozen_ownership_handoff_entities =
             self.inner.frozen_ownership_handoff_entities.clone();
         let coordination = coordination.clone();
         let release = self.inner.entity_gate_tasks.spawn(async move {
             Self::release_entity_gate_operation_from_state(
                 &entity_gate_holds,
-                &ingestors,
-                &ingestor_quiescence,
                 &frozen_ownership_handoff_entities,
                 &coordination,
                 &operation,
@@ -2284,8 +2272,6 @@ impl Runtime {
 
     async fn release_entity_gate_operation_from_state(
         entity_gate_holds: &DashMap<CoordinationIdentity, Arc<EntityGateOperation>, RandomState>,
-        ingestors: &DashMap<DomainNodeUnitRef, IngestorRuntime, RandomState>,
-        ingestor_quiescence: &DashMap<DomainNodeUnitRef, Arc<IngestorQuiesceControl>, RandomState>,
         frozen_ownership_handoff_entities: &DashMap<
             DomainNodeUnitRef,
             Arc<OwnershipHandoffFreezeState>,
@@ -2309,8 +2295,6 @@ impl Runtime {
             return;
         };
         Self::release_entity_alter_hold(
-            ingestors,
-            ingestor_quiescence,
             frozen_ownership_handoff_entities,
             &operation.scope().domain,
             hold,
@@ -2319,8 +2303,6 @@ impl Runtime {
     }
 
     async fn release_entity_alter_hold(
-        ingestors: &DashMap<DomainNodeUnitRef, IngestorRuntime, RandomState>,
-        ingestor_quiescence: &DashMap<DomainNodeUnitRef, Arc<IngestorQuiesceControl>, RandomState>,
         frozen_ownership_handoff_entities: &DashMap<
             DomainNodeUnitRef,
             Arc<OwnershipHandoffFreezeState>,
@@ -2346,6 +2328,8 @@ impl Runtime {
         }
         for quiesced in &hold.quiesced_ingestors {
             nervix_primitives::task::consume_budget().await;
+            // The hold can end between two copies of the ingestor, at its deadline for example. It
+            // ends only the pause then: what the quiesce kept is the next copy's to deliver.
             quiesced.control.release(quiesced.cause);
             info!(
                 domain = domain.as_str(),
@@ -2353,23 +2337,6 @@ impl Runtime {
                 cause = quiesced.cause.as_str(),
                 "ingestor left quiesce"
             );
-            let key = DomainNodeUnitRef::new(
-                DomainNodeRef::node_in(
-                    domain.clone(),
-                    ModelKind::Ingestor,
-                    quiesced.ingestor.clone(),
-                ),
-                quiesced.unit,
-            );
-            // The quiesce of an endpoint's ingestor ends with the ingestor. The hold can end first,
-            // at its deadline, and what the quiesce kept until then is the next copy's to deliver.
-            if !quiesced.control.outlives_its_copies()
-                && !ingestors.contains_key(&key)
-                && let Some((_, control)) = ingestor_quiescence
-                    .remove_if(&key, |_, current| Arc::ptr_eq(current, &quiesced.control))
-            {
-                control.terminate(IngestorQuiesceEnd::Stopped);
-            }
         }
         hold.gates.release();
     }
