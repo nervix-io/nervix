@@ -504,7 +504,7 @@ impl Runtime {
         let handed_on = nervix_primitives::declare_timer!(
             deadline,
             "Bounds the wait by the operation's deadline",
-            timeout_at(deadline, flushes.flush_unit(&arms))
+            timeout_at(deadline, flushes.flush_units(std::slice::from_ref(&arms)))
         )
         .await;
         match handed_on {

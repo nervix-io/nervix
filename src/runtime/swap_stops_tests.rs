@@ -32,7 +32,7 @@ use crate::{
     registry::{ExecutionDelta, SwapStopOrder},
     runtime::{
         parametrizer_partition::TestBranchPartition,
-        test_fixtures::{scheduled_single_partition, test_named_parametrization},
+        test_fixtures::{resolved_by_tenant, single_partition_nodes},
     },
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -107,8 +107,7 @@ impl Layout {
         let mut nodes = test_event_relays(&RELAYS);
         let relays = nodes.split_off(1);
         if let Some(owner) = self.partition_on {
-            let parametrizer = scheduled_single_partition(domain, owner);
-            nodes.extend(parametrizer.schedule.nodes.into_values());
+            nodes.extend(single_partition_nodes(owner));
         }
         for (relay, name) in relays.into_iter().zip(RELAYS) {
             let mut node = self.relays_on;
@@ -130,7 +129,7 @@ impl Layout {
     fn place(self, mut part: NodeSchedule, node: &str) -> NodeSchedule {
         if self.partition_on.is_some() {
             let by_tenant = named::<ParametrizerName>("by_tenant");
-            match part.config.as_mut() {
+            match part.node.config.as_mut() {
                 Model::Relay(relay) => {
                     relay.parametrization = RelayParametrization::parametrized_by(by_tenant);
                 }
@@ -139,10 +138,7 @@ impl Layout {
                 }
                 other => panic!("the fixture runs no {other:?} for a tenant"),
             }
-            part = part.with_resolved_parametrization(Some(test_named_parametrization(
-                "by_tenant",
-                &[("tenant", ParseAsType::String)],
-            )));
+            part = part.with_resolved_parametrization(Some(resolved_by_tenant()));
         }
         let node = cluster_node(node);
         part.placed_on(Some(node.clone()), vec![node])

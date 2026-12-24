@@ -125,6 +125,8 @@ pub(super) enum CommandPausePoint {
     MaterializedRowRelease(DomainNodeRef),
     MaterializedRowTake(DomainNodeRef),
     MaterializedCheckpointSeal(DomainNodeRef),
+    /// The units of an entity, each before it asks another unit for a key that moved to it.
+    PartitionTakeover(DomainNodeRef),
     /// A participant holding a coordinator's request for the hold of a planned move, before it
     /// judges whether that coordinator leads.
     PlannedMoveHoldRequest {
@@ -134,6 +136,8 @@ pub(super) enum CommandPausePoint {
     OwnershipHandoffCommit(DomainName),
     OwnershipHandoffActivation(DomainName),
     OwnershipHandoffRelease(DomainName),
+    /// A leader's watcher about to ask the brokers for the partitions of a domain's sources.
+    PartitionObservationPass(DomainName),
     /// A leader's watcher holding the changed partition topology it observed for a domain, before
     /// it publishes it.
     PartitionObservationPublication(DomainName),

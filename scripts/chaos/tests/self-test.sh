@@ -798,7 +798,7 @@ CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
 CHAOS_OBJECT_STORE_IMAGE="${chaos_object_store_image}" \
 CHAOS_AWS_CLI_IMAGE="${chaos_aws_cli_image}" \
 CHAOS_ICEBERG_CATALOG_IMAGE="${chaos_iceberg_catalog_image}" \
-CHAOS_STAGING_DIR="${tmp_dir}/storage" \
+CHAOS_STORAGE_DIR="${tmp_dir}/storage" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
 CHAOS_ANSWERS_DIR="${tmp_dir}" \
 CHAOS_ENDPOINT_INTERVAL_MS="250" \
@@ -1086,6 +1086,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/credential-renewal-self-test.sh"
 "${script_dir}/stateful-self-test.sh"
 "${script_dir}/database-failure-self-test.sh"
+"${script_dir}/node-file-failure-self-test.sh"
 "${script_dir}/repartition-self-test.sh"
 "${script_dir}/state-inspection-self-test.sh"
 "${script_dir}/endpoint-self-test.sh"
@@ -1107,11 +1108,14 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/observed-handoff-self-test.sh"
 "${script_dir}/traded-keys-self-test.sh"
 "${script_dir}/new-keys-self-test.sh"
+"${script_dir}/backup-moving-keys-self-test.sh"
 "${script_dir}/paused-endpoint-self-test.sh"
 "${script_dir}/stopped-requests-self-test.sh"
 "${script_dir}/stopped-confirmations-self-test.sh"
 "${script_dir}/iceberg-commit-drop-self-test.sh"
 "${script_dir}/paused-subscriber-self-test.sh"
+"${script_dir}/state-defaults-self-test.sh"
+"${script_dir}/slow-replica-self-test.sh"
 "${script_dir}/kept-connections-self-test.sh"
 "${script_dir}/crowded-relays-self-test.sh"
 "${script_dir}/hostname-handover-self-test.sh"

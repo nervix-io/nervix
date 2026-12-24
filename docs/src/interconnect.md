@@ -1252,7 +1252,7 @@ peers.
 
 A coordinator that waits for nodes to reach a state asks each node once, and asks them all at
 once, over the drain exchange: an ordered duplex stream it keeps to each peer while it has a
-question outstanding there. The exchange carries eight kinds of question, each with its own
+question outstanding there. The exchange carries nine kinds of question, each with its own
 coordination identity. A question either settles, and the node answers it once it reaches the
 asked state, or stands, and the node acts on it and announces each new reading until the coordinator
 withdraws it:
@@ -1306,6 +1306,27 @@ withdraws it:
   that waits until an ingestor's records are finished. The coordinator reads what is left from the
   ingestor's own node, as [Planned Ownership Handoffs And
   Failover](./control-plane.md#planned-ownership-handoffs-and-failover) describes.
+- **Publication rehearsal.** One step of going through a partition topology publication that failed,
+  while every ingestor keeps running. Every step settles, and the node carries none out before it
+  applied the runtime revision the question names. The records step settles once every planned move
+  that held one of the graph nodes it names on the node let go of it, every record their ingestors on
+  the node had read is finished wherever its rows went, and the batches, the buffered rows and the
+  failed publishes those graph nodes held on the node have left. What reaches them later holds it
+  up nowhere. The copy step stands in for one capture of the publication's handoff. It settles once
+  the node read what it saved for one unit and had the named share of every checkpoint, the whole or
+  an empty one, on stable storage before it read the next. Three steps go through the takeover of
+  one unit. The reading step settles once the node read one share of what it saved for each unit
+  named, as the named recipient gets them: the units side by side for the node itself, and otherwise
+  as many checkpoints at a time as one node can fetch from another. The merging step settles once
+  the node wrote as many checkpoints as the unit it would take over has, each on stable storage
+  before the next, and the recording step once it wrote its record of that unit. A handoff's
+  captures each wait for a stream slot, which a rehearsal's questions do not, so the leader has no
+  more copy steps under way on another node than the handoff could have captures. The answer carries
+  no reading: the leader measures how long the steps took, because no node can tell from its own
+  part whether all of them fit one deadline. A rehearsal has no operation ceiling. The leader
+  withdraws its questions once an input of the publication changed or its leadership ended. [A
+  Publication That Fails](./partitioned-branches.md#a-publication-that-fails) describes when it
+  rehearses.
 
 The node holds each question registered with the owners of what it reads before it reads them, so
 the state changing between its read and its wait still wakes it, and it streams each new reading as
@@ -1313,9 +1334,10 @@ progress. While it holds a paused domain's question, a cut's quiet step or a sto
 drives the force flushes that release the work it holds, including work another node's flush sends
 it after its own part drained; a standing question is how the coordinator keeps every node doing so
 until the last one drains. A record delivery question drives flushes of the graph nodes it names
-alone. The node takes a backup cut's, a drop report's, a stop's, a partition transition's or a record
-delivery's question only from a coordinator it sees leading, and holds the question until it
-does. Answering never installs runtime state.
+alone, and a rehearsal's records step asks each of their units for one. The node takes a backup
+cut's, a drop report's, a stop's, a partition transition's, a record delivery's or a publication
+rehearsal's question only from a coordinator it sees leading, and holds the question until it does.
+Answering never installs runtime state.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a
 coordinator's questions to that peer, leaving the liveness subquota to probes. Cancelling or
@@ -1324,11 +1346,11 @@ at most one unsent progress update per question, and a newer update replaces an 
 Connection loss moves outstanding questions to the replacement connection with the same identities,
 so a node that restarted is asked the same question in its new run; a run still starting refuses
 the exchange until it registered its handler, and the coordinator opens it again as [a refused
-request is sent again](#sending-a-request-again). The coordinator's operation
-ceiling ends every question it asked. A question that ended without an answer is asked again, under
-a new identity, once its node can answer: once it is live again when it left, and once the run the
-question reached ended and the node is live after any other failure. Nothing is asked again on a
-timer.
+request is sent again](#sending-a-request-again). The coordinator's operation ceiling, where its
+operation has one, ends every question it asked. A question that ended without an answer is asked
+again, under a new identity, once its node can answer: once it is live again when it left, and once
+the run the question reached ended and the node is live after any other failure. Nothing is asked
+again on a timer.
 
 ## Liveness And Deadlines
 
@@ -1431,7 +1453,10 @@ says which. A joining node's clock probe, a subscription's interest check and a 
 progress delivery are sent again this way, and `Transport::retry_duplex` opens a duplex stream again
 the same way, as the [drain exchange](#drain-exchange) does. A stream opening carries no typed
 failure, so a peer answers exactly the refusals a later send may avoid with 503 Service Unavailable,
-and its opener reads that status, never the refusal's text.
+and its opener reads that status, never the refusal's text. A connection whose stream places are all
+taken resets the opening with `REFUSED_STREAM` before it reads any of it, so that opening goes again
+as well. When a stream ends while its opener or a sender of frames still writes, the failure names
+what ended it, the peer's answer, its reset or the lost connection, because that decides what follows.
 
 An envelope another node needs and that has no answer, a record acknowledgement, a progress report,
 a relay admission outcome or a replica's acknowledgement of a checkpoint, is sent again the same way
@@ -1448,6 +1473,7 @@ peer will take it.
 | The connection under the request failed, closed or was reset (`RequestError::Transport` over a transient transport error) | Yes | A connection to the member that can carry the request, which the link announces; while the connection that failed stays, the retry back-off |
 | The peer sent a GOAWAY, so its connection refuses new requests until it closes | Yes | That connection closing and a new one, which the link announces; until it closes, the retry back-off |
 | A full pool on this node (`ConnectionCapacityExhausted`) or a full queue the peer reports | Yes | Room in the pool or the queue, which nothing announces to the sender: the retry back-off |
+| A stream opening that a connection without a free stream place refused (`REFUSED_STREAM`) | Yes | A free place on the connection, which nothing announces to the sender: the retry back-off |
 | A peer that has not registered the request's handler yet, or that is stopping (`HandlerNotRegistered`, `MemoryBudgetClosed`, `ExecutionPoolClosed`, or a stream opening it refused with 503) | Yes | The handler's registration, which nothing announces: the retry back-off; a stopping peer's connection then closes, which the link announces |
 | No connection to the member | Not a failure | The request waits for a stream inside the transport until a connection exists |
 | The member left (`TargetLeft`) | No | Membership ends the retries of a request that requires a live target |
@@ -3605,6 +3631,11 @@ open. Once a request slot is free, it ends the response normally, telling the se
 The original stream limit bounds the number of pending notices. A reset or a closed connection
 ends the notice and lets the sender observe peer or leadership changes.
 
+A node that starts can know of an election before the new leader's own Raft metrics show it. A
+leader asked for a runtime-admission read therefore holds the request until it sees itself leading
+and a majority confirms the read. The asking node withdraws the request once it sees that
+leadership end, and asks the next leader.
+
 `raft.lost_nodes` in `SHOW CLUSTER STATUS`, the `lost` state of `SHOW NODES` and the `lost` line of
 `DESCRIBE CLUSTER` show each verdict with its run, since when and the leader term, apart from the
 node's cordoned and terminating states. [Control
@@ -3626,7 +3657,9 @@ for as long as its peer and the connection to it live:
 The last operation establishes [clock delivery](#domain-clock-progress). The first three carry the
 observations the [command barrier](./command-completion.md#all-live-node-barriers) uses. The barrier
 keeps its command deadline, which bounds its whole wait and is its only timer: a slow live peer
-costs the barrier latency, and liveness ends a request to a peer that is gone.
+costs the barrier latency, and liveness ends a request to a peer that is gone. A node that waits in
+the background for [another node's part](./command-completion.md#waiting-for-another-nodes-part) of
+a revision follows the same observations with no deadline.
 
 Command completion reads the leader's effective availability view through the
 `application_completion_peers` management progress request. The response names the leader's

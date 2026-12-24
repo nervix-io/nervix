@@ -28,10 +28,11 @@ use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ClusterNodeIdentity,
     ClusterNodeIncarnation, ClusterNodeName, CreateParametrizer, CreateSchema, DomainConfig,
     DomainName, DomainPace, DomainState, DomainStatus, DomainStop, DomainStopCause,
-    DomainStopEnding, ErrorArms, Expression, FieldName, FieldReference, FieldScope,
-    IngestQuiesceMode, IngestorName, ModelKind, ModelName, NodeParametrization, ParametrizerName,
-    ParseAsType, ProcessorOutput, ProcessorOutputs, RelayName, ResolvedParametrization,
-    RouteParametrization, SchemaField, SchemaFingerprint, SchemaName, StopEnding, Timestamp,
+    DomainStopEnding, ErrorArms, Expression, ExternalPartition, FieldName, FieldReference,
+    FieldScope, IngestQuiesceMode, IngestorName, InheritedPartitionOrigin, ModelKind, ModelName,
+    NodeParametrization, ParametrizerName, ParseAsType, PartitionEpochNumber, ProcessorOutput,
+    ProcessorOutputs, RelayName, ResolvedParametrization, RouteParametrization, SchemaField,
+    SchemaFingerprint, SchemaName, StopEnding, Timestamp,
 };
 use nervix_primitives::{
     sync::{Arc, watch},
@@ -352,6 +353,25 @@ pub(super) fn string_branch_key(field: &str, value: &str) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::String(value.to_string()))])
 }
 
+/// The branch of tenant `name` as a record names it in `epoch` that came from the external
+/// partition `partition`, which a parametrizer that inherits its partitions keeps in the unit of
+/// the same number.
+pub(super) fn inherited_tenant_key(
+    name: &str,
+    partition: u32,
+    epoch: PartitionEpochNumber,
+) -> BranchKey {
+    BranchKey::from_inherited_fields(
+        [(named("tenant"), RuntimeValue::String(name.to_string()))],
+        InheritedPartitionOrigin {
+            partition: ExternalPartition::new(partition),
+            epoch,
+            unit: Unit::partition(partition),
+        },
+    )
+    .expect("one field forms a branch key")
+}
+
 pub(super) fn u32_branch_key(field: &str, value: u32) -> Option<BranchKey> {
     branch_key([(named(field), RuntimeValue::U32(value))])
 }
@@ -667,6 +687,18 @@ pub(super) fn end_test_domain_stop(
         stop: Some(DomainStop::Ended(ended)),
         ..unpaced_domain_state(domain.as_str())
     };
+    runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
+}
+
+/// Installs that the unpaced `domain` is now `status`, as this node does when a backup pauses the
+/// domain and when the pause ends.
+pub(super) fn install_test_domain_status(
+    runtime: &super::Runtime,
+    domain: &DomainName,
+    status: DomainStatus,
+) {
+    let mut state = unpaced_domain_state(domain.as_str());
+    state.status = status;
     runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
 }
 
@@ -1047,6 +1079,49 @@ pub(super) fn test_optional_schema(fields: &[OptionalTestField]) -> Arc<super::C
             })
             .collect(),
     }))
+}
+
+/// A guest whose `nervix_load_state` runs `load`, and whose every other export succeeds without
+/// emitting anything.
+pub(super) fn quiet_wasm_guest(load: &str) -> String {
+    format!(
+        r#"
+        (module
+            (memory (export "memory") 1)
+            (func (export "nervix_buffer_ptr") (result i32) i32.const 1024)
+            (func (export "nervix_alloc") (param i32) (result i32) i32.const 1024)
+            (func (export "nervix_init") (param i32 i32) (result i32) i32.const 0)
+            (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
+            (func (export "nervix_process_batch") (param i32 i32) (result i32) i32.const 0)
+            (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
+            (func (export "nervix_flush") (result i32) i32.const 0)
+            (func (export "nervix_read_emit") (result i32) i32.const 0)
+            (func (export "nervix_dump_state") (result i32) i32.const 0)
+            (func (export "nervix_load_state") (param i32 i32) (result i32) {load})
+            (func (export "nervix_reset_state") (result i32) i32.const 0)
+            (func (export "nervix_describe_state") (result i32) i32.const 0)
+            (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
+            (func (export "nervix_global_error_len") (result i32) i32.const 0)
+            (func (export "nervix_clear_global_error") (result i32) i32.const 0)
+        )
+        "#
+    )
+}
+
+/// `wat` compiled as the module of a WASM processor.
+pub(super) async fn compiled_wasm_guest(
+    executor: &Executor,
+    wat: String,
+) -> WasmCompiledBranchProcessor {
+    let runtime = WasmRuntime::new(WasmRuntimeConfig::default())
+        .assured("the default WASM runtime configures");
+    let compiled = runtime
+        .compile_processor(executor, wat)
+        .await
+        .assured("the fixture module compiles");
+    WasmCompiledBranchProcessor {
+        compiled: Arc::new(compiled),
+    }
 }
 
 pub(super) async fn wasm_input_for_records(
@@ -1552,10 +1627,9 @@ pub(super) fn scheduled_statements(statements: &[&str]) -> Vec<NodeSchedule> {
     nodes
 }
 
-/// `domain` with `by_tenant`, a parametrizer of one partition which `owner` owns.
-pub(super) fn scheduled_single_partition(domain: &DomainName, owner: &str) -> ScheduledDomain {
-    let owner = named::<ClusterNodeName>(owner);
-    let key_schema = scheduled_model(nervix_models::Model::Schema(CreateSchema {
+/// The schema of the keys of `by_tenant`: the name of a tenant.
+fn tenant_key_schema() -> CreateSchema {
+    CreateSchema {
         labels: Default::default(),
         name: named("tenant_key"),
         fields: vec![SchemaField {
@@ -1564,7 +1638,29 @@ pub(super) fn scheduled_single_partition(domain: &DomainName, owner: &str) -> Sc
             optional: false,
             sensitive: false,
         }],
-    }));
+    }
+}
+
+/// How a relay or processor that runs once for each tenant is parametrized, by the one partition
+/// of `by_tenant`.
+pub(super) fn resolved_by_tenant() -> ResolvedParametrization {
+    ResolvedParametrization::parametrized(
+        named("by_tenant"),
+        tenant_key_schema(),
+        nervix_models::ResolvedParametrizerPartitions::ONE,
+    )
+}
+
+/// `domain` with `by_tenant`, a parametrizer of one partition which `owner` owns.
+pub(super) fn scheduled_single_partition(domain: &DomainName, owner: &str) -> ScheduledDomain {
+    ScheduledDomain::new(domain.clone(), single_partition_nodes(owner), Vec::new())
+}
+
+/// The nodes of `by_tenant`, a parametrizer of one partition which `owner` owns: the schema of its
+/// keys and the parametrizer itself.
+pub(super) fn single_partition_nodes(owner: &str) -> Vec<NodeSchedule> {
+    let owner = named::<ClusterNodeName>(owner);
+    let key_schema = scheduled_model(nervix_models::Model::Schema(tenant_key_schema()));
     let parametrizer = scheduled_model(nervix_models::Model::Parametrizer(CreateParametrizer {
         labels: Default::default(),
         name: named("by_tenant"),
@@ -1574,7 +1670,7 @@ pub(super) fn scheduled_single_partition(domain: &DomainName, owner: &str) -> Sc
         max_branches: nonzero_ext::nonzero!(64u64),
     }))
     .placed_on(Some(owner.clone()), vec![owner]);
-    ScheduledDomain::new(domain.clone(), vec![key_schema, parametrizer], Vec::new())
+    vec![key_schema, parametrizer]
 }
 
 fn assert_unparametrized_schedule_fixture(
@@ -1748,6 +1844,81 @@ pub(super) fn test_execution_revision(
 ) -> Arc<ExecutionRevision> {
     ExecutionRevision::from_scheduled(&ScheduledDomain::new(domain.clone(), nodes, Vec::new()))
         .assured("the test fixture schedules a complete domain revision")
+}
+
+/// The revision of `domain` in which the partition count of its parametrizer `by_tenant` changes as
+/// `epoch` says. Every partition of the parametrizer runs on node-1, and so does every unit of
+/// `followers`, whose branches `by_tenant` divides.
+pub(super) fn test_repartitioning_revision(
+    domain: &DomainName,
+    epoch: &nervix_models::ParametrizerPartitionEpoch,
+    followers: impl IntoIterator<Item = nervix_models::Model>,
+) -> Arc<ExecutionRevision> {
+    let parametrizer = named::<ParametrizerName>("by_tenant");
+    let key = CreateSchema {
+        labels: Default::default(),
+        name: named("tenant_key"),
+        fields: vec![SchemaField {
+            name: named("tenant"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        }],
+    };
+    let declared = match epoch.partitions {
+        nervix_models::ResolvedParametrizerPartitions::Direct(count) => {
+            nervix_models::ParametrizerPartitions::Direct(count)
+        }
+        nervix_models::ResolvedParametrizerPartitions::Inherited(_) => {
+            nervix_models::ParametrizerPartitions::Inherited
+        }
+    };
+    let mut units = epoch.partitions.units();
+    units.extend(epoch.holding_units());
+    let divided = |model: nervix_models::Model| {
+        NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
+            .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
+                parametrizer.clone(),
+                key.clone(),
+                epoch.partitions,
+            )))
+            .with_units(&units)
+            .placed_on(Some(named("node-1")), vec![named("node-1")])
+    };
+    let mut nodes = test_event_relays(&[]);
+    nodes.push(scheduled_model(nervix_models::Model::Schema(key.clone())));
+    nodes.push(divided(nervix_models::Model::Parametrizer(
+        CreateParametrizer {
+            labels: Default::default(),
+            name: parametrizer.clone(),
+            schema: key.name.clone(),
+            ttl: "5m".to_string(),
+            partitions: declared,
+            max_branches: nonzero_ext::nonzero!(1024u64),
+        },
+    )));
+    for follower in followers {
+        nodes.push(divided(follower));
+    }
+    let scheduled = ScheduledDomain::new(domain.clone(), nodes, Vec::new())
+        .with_partition_epochs(BTreeMap::from([(parametrizer.clone(), epoch.clone())]));
+    ExecutionRevision::from_scheduled(&scheduled)
+        .assured("the test fixture schedules a complete domain revision")
+}
+
+/// The relay `name` of the schema `event`, whose branches the parametrizer `by_tenant` divides.
+pub(super) fn test_tenant_relay(
+    name: &str,
+    materialized_state: Option<nervix_models::MaterializedRelayState>,
+) -> nervix_models::Model {
+    nervix_models::Model::Relay(nervix_models::CreateRelay {
+        labels: Default::default(),
+        name: named(name),
+        schema: named("event"),
+        buffer: NonZeroUsize::new(2).assured("two is not zero"),
+        parametrization: nervix_models::RelayParametrization::parametrized_by(named("by_tenant")),
+        materialized_state,
+    })
 }
 
 /// Adds `entity` to `revision`, a revision built here and not yet installed, with each of `units`
@@ -1936,7 +2107,8 @@ impl RowHolder {
     /// outcome waits on: the ingestor that read the row, or the watch that tells the node which
     /// forwarded it.
     pub(crate) fn take_row(&self) -> (RowInHand, AckCompletion) {
-        let (acknowledgement, completion) = AckSet::confirmed_roots(vec![self.roots.clone()]);
+        let (acknowledgement, completion) =
+            AckSet::confirmed_roots(RootCounts::Domain(self.roots.clone()));
         let row = RowInHand {
             work: NodeQuiesceWorkGuard::begin(self.work.clone()),
             acknowledgement,

@@ -52,6 +52,7 @@ mod application_progress;
 mod backup_cut;
 #[cfg(test)]
 mod backup_cut_tests;
+mod backup_download;
 mod branch_lists;
 mod client_inspection;
 mod clock_attachment;
@@ -109,6 +110,7 @@ mod ownership_handoff_commit;
 mod ownership_handoff_reads;
 mod ownership_handoff_release;
 mod partition_observation;
+mod partition_takeovers;
 mod pause;
 mod payload_decoding_hold;
 mod planned_move_hold_request;
@@ -160,6 +162,7 @@ mod wasm_state_page_reply;
 
 pub(crate) use application_progress::ApplicationProgressQuery;
 pub use application_progress::ApplicationProgressQueryError;
+pub(crate) use backup_cut::BackupCopyBoundary;
 pub use backup_cut::BackupCutBoundary;
 use backup_cut::{BackupCutGate, BackupCutGateKey};
 use cluster_identity::BootstrapProposals;
@@ -186,6 +189,7 @@ use model_publication::ModelPublicationRefusal;
 pub use model_publication::ModelPublicationRefusalKind;
 pub use ownership_handoff_commit::ObservedOwnershipHandoffReconciliations;
 pub use ownership_handoff_release::OwnershipHandoffReleaseEvent;
+use partition_observation::PartitionObservationFaults;
 use pause::TestPause;
 use payload_decoding_hold::PayloadDecodingHold;
 use processor_forward::{ProcessorForwardFaultKey, ProcessorForwardFaultState};
@@ -331,13 +335,12 @@ struct FaultInjectionState {
     /// One-shot, domain-scoped leader refusals of the next relocation commit, each keeping whether
     /// it was delivered.
     refused_relocation_commits: DashMap<DomainName, RelocationCommitRefusal, RandomState>,
+    partition_observation: PartitionObservationFaults,
     /// One-shot, domain-scoped leader refusals of the next transaction model step publication and
     /// of the pause release after it, each keeping how far it was delivered.
     refused_model_publications: DashMap<DomainName, ModelPublicationRefusal, RandomState>,
     entity_drain: EntityDrainFaults,
     domain_drain: DomainDrainFaults,
-    /// A stale drain observation on one node omits already buffered relay-owner batches.
-    stale_owner_buffer_drain_reports: DashMap<(DomainName, ClusterNodeName), (), RandomState>,
     /// Entity-swap failures armed for one node and domain, met while a swap replaces the named
     /// processor, until the scenario clears them.
     entity_swap_replacement_failures: DashMap<EntitySwapFaultKey, NodeRef, RandomState>,
@@ -736,10 +739,10 @@ impl Default for FaultInjection {
                 handoff_engagement_transport_failures: DashMap::default(),
                 lost_handoff_gate_engagements: DashMap::default(),
                 refused_relocation_commits: DashMap::default(),
+                partition_observation: PartitionObservationFaults::default(),
                 refused_model_publications: DashMap::default(),
                 entity_drain: EntityDrainFaults::default(),
                 domain_drain: DomainDrainFaults::default(),
-                stale_owner_buffer_drain_reports: DashMap::default(),
                 entity_swap_replacement_failures: DashMap::default(),
                 window_swaps_on_relay_capacity: DashMap::default(),
                 entity_swap_replacement_pauses: EntitySwapPauses::default(),
@@ -1448,18 +1451,6 @@ impl FaultInjection {
         *failure == HandoffEngagementTransportFailure::Delivered
     }
 
-    /// Simulates an incomplete drain observation so a scenario can exercise the local schedule
-    /// fence independently of the coordinator's normal quiescence check.
-    pub fn report_no_owner_buffered_batches_for_entity_drain(
-        &self,
-        domain: DomainName,
-        node: ClusterNodeName,
-    ) {
-        self.inner
-            .stale_owner_buffer_drain_reports
-            .insert((domain, node), ());
-    }
-
     pub fn drop_transaction_bindings_on(&self, node_id: ClusterNodeName) {
         self.inner.transaction_binding_drops.insert(node_id, ());
     }
@@ -1620,21 +1611,6 @@ impl FaultInjection {
             node_id: node_id.clone(),
             step: step.clone(),
         });
-    }
-
-    /// Holds the next backup archive download on `node_id`, once, after the node opened the
-    /// retained archive and before it streams any frame of it, so the archive is not collected.
-    pub fn pause_backup_download_on(&self, node_id: ClusterNodeName) {
-        self.arm_command_pause(CommandPausePoint::BackupDownload(node_id));
-    }
-
-    pub async fn wait_for_backup_download_pause(&self, node_id: &ClusterNodeName) {
-        self.wait_for_command_pause(&CommandPausePoint::BackupDownload(node_id.clone()))
-            .await;
-    }
-
-    pub fn release_backup_download_pause(&self, node_id: &ClusterNodeName) {
-        self.release_command_pause(&CommandPausePoint::BackupDownload(node_id.clone()));
     }
 
     pub fn pause_transaction_commit_after(
@@ -2297,16 +2273,6 @@ impl FaultInjection {
         true
     }
 
-    pub(crate) fn report_no_owner_buffered_batches(
-        &self,
-        domain: &DomainName,
-        node: &ClusterNodeName,
-    ) -> bool {
-        self.inner
-            .stale_owner_buffer_drain_reports
-            .contains_key(&(domain.clone(), node.clone()))
-    }
-
     /// Consumes an armed listener failure for `node_id` at its next HTTPS listener installation.
     pub(crate) fn take_armed_https_listener_installation_failure(
         &self,
@@ -2425,11 +2391,6 @@ impl FaultInjection {
             step: step.clone(),
         })
         .await;
-    }
-
-    pub(crate) async fn pause_backup_download_if_armed(&self, node_id: &ClusterNodeName) {
-        self.pause_command_if_armed(CommandPausePoint::BackupDownload(node_id.clone()))
-            .await;
     }
 
     pub(crate) async fn pause_health_response_if_armed(
