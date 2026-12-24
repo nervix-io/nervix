@@ -141,6 +141,9 @@ impl StateOwner for InProcessOwner {
         }
         Ok(self.runtime.branch_checkpoint_listing(lifecycle, after))
     }
+
+    /// No interconnect joins the two runtimes, so nothing carries an acknowledgement.
+    fn acknowledge(&self, _placement: &RuntimeStatePlacement, _revision: CheckpointRevision) {}
 }
 
 #[nervix_primitives::test]
@@ -591,6 +594,9 @@ impl StateOwner for SlowOwner {
             .changes_after(after, nonzero_ext::nonzero!(8_usize));
         Ok(OwnerCheckpointListing::Listed(changes))
     }
+
+    /// The owner scripts what it is asked. What it is told changes none of its answers.
+    fn acknowledge(&self, _placement: &RuntimeStatePlacement, _revision: CheckpointRevision) {}
 }
 
 /// A node installs the schedule of a branch's reset while its replica task still fetches another

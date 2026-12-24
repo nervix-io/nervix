@@ -751,15 +751,24 @@ impl Runtime {
                 version: resource_version,
                 file: file.to_string(),
             })?;
-        let wasm =
-            tokio::fs::read(&path)
-                .await
-                .change_context_lazy(|| WasmInstanceError::ReadModule {
-                    processor: processor.clone(),
-                    resource: resource.clone(),
-                    version: resource_version,
-                    path: path.clone(),
-                })?;
+        let read_failure = || WasmInstanceError::ReadModule {
+            processor: processor.clone(),
+            resource: resource.clone(),
+            version: resource_version,
+            path: path.clone(),
+        };
+        // The executor's blocking call, not Tokio's file API, so that a simulated node finishes
+        // the read in the step that awaits it.
+        let executor = self.executor();
+        let module = path.clone();
+        let wasm = executor
+            .run_blocking(
+                executor.charge_nothing(nervix_execution::MemoryClass::Bulk),
+                move |_charge, _cancellation| std::fs::read(module),
+            )
+            .await
+            .change_context_lazy(read_failure)?
+            .change_context_lazy(read_failure)?;
         let compiled = self
             .inner
             .wasm_runtime
