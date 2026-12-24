@@ -110,6 +110,11 @@ pub(super) enum ProcessorBranchStopMode {
     Forget,
     Detach,
     Handoff(oneshot::Sender<ProcessorBranchHandoff>),
+    /// A reset ends the lifetime of the branch's guest. The branch finishes the work it holds and
+    /// hands over as for a handoff, but it leaves the last write of its state to the runtime, as a
+    /// reset waits for no disk. A reset that is not published starts the branch again from the
+    /// state in memory.
+    Reset(oneshot::Sender<ProcessorBranchHandoff>),
     /// The drop that destroys the processor: the branch publishes nothing more, releases every
     /// message it holds as done and answers what it released.
     Discard(oneshot::Sender<entity_drop::DiscardedWorkCounts>),
@@ -125,10 +130,9 @@ pub(super) enum ProcessorBranchLifetime {
 /// What a processor's branches publish when they are asked to checkpoint, decided by who asks.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ProcessorCheckpointPurpose {
-    /// A backup capture reads the state store next. A branch publishes the state its periodic
-    /// snapshot may not hold yet. A WASM branch publishes nothing: the checkpoint that completed
-    /// its last callback already holds the guest state on its owner and its replicas, and saving
-    /// the guest again would wait for those replicas inside the cut.
+    /// A backup capture reads the branch's state next. A branch publishes the state its periodic
+    /// snapshot may not hold yet. A WASM branch publishes nothing: its guest saved after its last
+    /// callback, and the capture reads that save from memory while the disk does not hold it.
     BackupCut,
     /// An ownership handoff moves the processor next, so every branch checkpoints its live state,
     /// a WASM guest included.
@@ -339,7 +343,9 @@ pub(in crate::runtime) struct ProcessorRuntimeContext {
 }
 
 impl ProcessorRuntimeContext {
-    /// The context of a unit that runs on from its start.
+    /// The context of a unit that runs on for as long as it is there. Nothing can tell it anything
+    /// else, so only a test or a benchmark that runs a unit or a branch by itself has such a unit.
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(in crate::runtime) fn new(runtime_handle: Runtime, domain: DomainName) -> Self {
         Self::on_course(runtime_handle, domain, UnitCourse::RunsOn)
     }
@@ -1035,11 +1041,44 @@ impl PendingBranchBuild {
 
 impl BranchTemplate {
     /// Whether a new branch of this processor offers the processor's lifecycle to its replicas as
-    /// the branch is installed: a WASM processor's, whose branch acknowledges nothing before its
-    /// replicas hold its checkpoint, and an unparametrized processor's, whose one branch is all of
-    /// its work. The unit of every other processor offers the branches that appeared from its loop.
+    /// the branch is installed: an unparametrized processor's, whose one branch is all of its work.
+    /// The unit of every other processor offers the branches that appeared from its loop.
     fn offers_lifecycle_as_branches_appear(&self) -> bool {
-        self.owner.node.kind == ModelKind::WasmProcessor || self.parametrizer.is_none()
+        self.parametrizer.is_none()
+    }
+
+    /// Offer the lifecycle that names the branches just installed among `instances`, when this
+    /// processor offers them as they appear.
+    ///
+    /// An unparametrized processor's one branch is all of its work, and its replicas copy that
+    /// branch's state before they hold any lifecycle. A forced recovery continues only the branches
+    /// a surviving lifecycle names, so the branch is offered as it appears, and a promoted replica
+    /// continues from the copy it holds. The unit's loop stores and offers the new branches of every
+    /// other processor whose branches publish state, at most once every publication interval.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "an unparametrized processor offers its one branch as the branch is installed"
+        )
+    )]
+    pub(super) fn offer_appeared_lifecycle(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        instances: &ProcessorBranches,
+    ) {
+        if !self.offers_lifecycle_as_branches_appear() {
+            return;
+        }
+        if let Err(error) = publish_branch_lru_snapshot(runtime, domain, self, instances) {
+            warn!(
+                domain = domain.as_str(),
+                processor = self.owner.node.identifier.as_str(),
+                error = %format_args!("{error:#}"),
+                "failed to offer a new processor branch to its replicas"
+            );
+        }
     }
 }
 
@@ -1157,28 +1196,7 @@ impl FirstBatch {
         );
         // A unit the new branch takes over its branch limit evicts its least recently active
         // branches as a step of its own, which its supervisor starts before it takes more input.
-        // A replica installs a branch's checkpoint only once it knows the branch, and a WASM
-        // branch acknowledges nothing before its replicas hold its checkpoint. Offering the new
-        // branch to them now, rather than on the next lifecycle snapshot, keeps the branch's first
-        // checkpoint from waiting on that snapshot.
-        // An unparametrized processor's one branch is all of its work, and its replicas copy that
-        // branch's state before they hold any lifecycle. A forced recovery continues only the
-        // branches a surviving lifecycle names, so the branch is offered as it appears too, and a
-        // promoted replica continues from the copy it holds.
-        // The unit's loop stores and offers the new branches of every other processor whose
-        // branches publish state, at most once every publication interval.
-        let offers_lifecycle = template.offers_lifecycle_as_branches_appear();
-        if offers_lifecycle
-            && let Err(error) =
-                publish_branch_lru_snapshot(runtime_handle, domain, template, instances)
-        {
-            warn!(
-                domain = domain.as_str(),
-                processor = template.owner.node.identifier.as_str(),
-                error = %format_args!("{error:#}"),
-                "failed to offer a new processor branch to its replicas"
-            );
-        }
+        template.offer_appeared_lifecycle(runtime_handle, domain, instances);
         deliver_processor_node_input(context, instances, state, key, relay, batch, dequeued_work)
             .await;
     }
@@ -1477,6 +1495,7 @@ pub(super) async fn stop_processor_snapshot_task(
     branch: &mut BranchRuntime,
     processor: &ModelName,
     snapshot: &mut ProcessorSnapshotTask,
+    stop_mode: Option<&ProcessorBranchStopMode>,
 ) {
     if let Some(requests) = snapshot.requests.as_mut() {
         requests.close();
@@ -1506,9 +1525,15 @@ pub(super) async fn stop_processor_snapshot_task(
         );
     }
     snapshot.shutdown_tx.send_replace(true);
-    if let Some(task) = snapshot.task.take()
-        && let Err(error) = task.await
-    {
+    let Some(last_write) = snapshot.task.take() else {
+        return;
+    };
+    if let Some(ProcessorBranchStopMode::Reset(_)) = stop_mode {
+        // The snapshot tasks' owner keeps the write, and nothing here waits for it.
+        drop(last_write);
+        return;
+    }
+    if let Err(error) = last_write.await {
         warn!(
             processor = processor.as_str(),
             error = %error,
@@ -1886,9 +1911,11 @@ async fn run_processor_branch_task(
     // publish through the one finalizing flush below: collected input, guest buffers and route
     // output. Only the end of the branch's lifetime drops branch-local work, which is its contract.
     let finalization_snapshot = match &stop_mode {
-        Some(ProcessorBranchStopMode::Handoff(_)) => Some(handoff_execution_snapshot.verified(
-            "the handoff command arm captures the validated domain time for this stop mode",
-        )),
+        Some(ProcessorBranchStopMode::Handoff(_) | ProcessorBranchStopMode::Reset(_)) => {
+            Some(handoff_execution_snapshot.verified(
+                "the handoff command arm captures the validated domain time for this stop mode",
+            ))
+        }
         Some(ProcessorBranchStopMode::Detach) | None => match domain_clock.snapshot() {
             Ok(snapshot) => Some(snapshot),
             Err(error) => {
@@ -1926,7 +1953,7 @@ async fn run_processor_branch_task(
     if let Some(ProcessorBranchStopMode::Discard(_)) = &stop_mode {
         branch.release_processor_held_work_as_done(&processor, &mut released);
     }
-    stop_processor_snapshot_task(&mut branch, &processor, &mut snapshot).await;
+    stop_processor_snapshot_task(&mut branch, &processor, &mut snapshot, stop_mode.as_ref()).await;
     match stop_mode {
         Some(ProcessorBranchStopMode::Evict | ProcessorBranchStopMode::Forget) => {
             if let Some(node) = branch.processors.get(&processor) {
@@ -1938,7 +1965,9 @@ async fn run_processor_branch_task(
                 );
             }
         }
-        Some(ProcessorBranchStopMode::Handoff(response)) => {
+        Some(
+            ProcessorBranchStopMode::Handoff(response) | ProcessorBranchStopMode::Reset(response),
+        ) => {
             let restored_at = finalization_snapshot
                 .verified("a handoff stop always finalizes with the snapshot its command captured")
                 .now();

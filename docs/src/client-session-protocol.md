@@ -3339,12 +3339,15 @@ describe the complete facts for each unit:
 the default generation, the latest reset as `WasmResetFacts` (request reference, the `WasmStateScope`
 union of `WasmUnparametrizedScope`, `WasmBranchScope` with its 32-byte `Fingerprint` and
 `WasmAllBranchesScope`, phase, reason, published generation and readiness), the complete entry
-count, `WasmCheckpointCounts` and `WasmRecoveryCounts`, and the returned `WasmBranchStateFacts` in
-strictly increasing branch order. An entry's absent `branch` is the unparametrized execution; it carries
-a `WasmCheckpointFacts` (generation, optional committed and latest revisions, stage and optional
-required and confirmed replica counts), a `WasmRecoveryFacts` (refused generation, rejection,
-request reference and outcome) or both, never neither. An entry with a checkpoint also carries a
-`WasmGuestStateDescription`: the generation and optional committed revision the scratch render
+count, `WasmCheckpointCounts`, `WasmProgressFacts` and `WasmRecoveryCounts`, and the returned
+`WasmBranchStateFacts` in strictly increasing branch order. `WasmProgressFacts` holds the newest
+published and persisted revisions among the selected branches and one `WasmReplicaFacts` for each
+scheduled replica, its node and the newest revision it reported. An entry's absent `branch` is the
+unparametrized execution; it carries a `WasmCheckpointFacts` (generation, the branch's own published
+and persisted revisions and `WasmReplicaFacts`, and whether its latest save failed), a
+`WasmRecoveryFacts` (refused generation, rejection, request reference and outcome) or both, never
+neither. A revision that does not exist yet is absent. An entry with a checkpoint also carries a
+`WasmGuestStateDescription`: the generation and optional revision the scratch render
 restored, and the `WasmGuestStateRender` union of `WasmGuestStateSections`, each
 `WasmGuestStateSection` with its name, its `RowField`s and its row count, or
 `WasmGuestStateRenderFailure` with its `WasmGuestStateRenderStage` and diagnostic. Guest state is
@@ -3371,7 +3374,7 @@ and `InvalidCondition`.
 
 The JSON projection preserves cell types: integer values, float bits, datetime nanoseconds, duration
 nanoseconds, base64 bytes, nested typed lists, null and redacted cells. Counts and origin fields
-remain structural metadata; WASM stages, phases, reasons, readiness, rejections, outcomes and render
+remain structural metadata; WASM phases, reasons, readiness, rejections, outcomes and render
 stages render as snake-case strings and reset scopes as `{"kind": ..., "branch": ...}`, and a
 guest-state description's fields carry their Plexus type text. See [Inspect Materialized
 State](./relay.md#inspect-materialized-state) and [WASM State And

@@ -649,10 +649,10 @@ own contract.
 - Resource catalog, upload installation and replication, version resolution, binding validation,
   classification, pinning and loading, `REBIND RESOURCE` and HTTPS certificate installation.
   [Resource Versions And Bindings](docs/src/resource-versions.md)
-- Guest save contents, callback-completing checkpoints and held acknowledgements, local and replica
-  durability, generations and what advances them, ownership fencing and forced recovery,
-  coordinated, guest-requested and rejected-state resets, save/restore/reset ABI and rebinding.
-  [WASM State And Recovery](docs/src/wasm-state.md)
+- Guest save contents, the save that completes a callback and the acknowledgements it holds, the
+  save's copies on disk and replicas, generations and what advances them, ownership fencing and
+  forced recovery, coordinated, guest-requested and rejected-state resets, save/restore/reset ABI
+  and rebinding. [WASM State And Recovery](docs/src/wasm-state.md)
 - Per-branch inferencer `STATE` tensors, schema and model identity, publication after admitted
   batches, snapshot frame, cadence and bound, branch-incarnation restore, eviction, replicas,
   planned handoff, forced recovery, archive sections, rebinding and redeclaration, and recovery
@@ -1221,8 +1221,8 @@ apply throughout the transition.
   acknowledgements, because a source sends a row it was never answered for again after a restore,
   and an archived copy would come out beside it. [Data-Plane
   Concurrency](docs/src/data-plane-concurrency.md#periodically-snapshotted-branch-state) owns the
-  carrier; WASM guest state keeps the per-callback checkpoint [WASM State And
-  Recovery](docs/src/wasm-state.md) owns.
+  carrier. A WASM guest saves after every callback, and its newest save is such a generation, so no
+  message waits for a copy of it. [WASM State And Recovery](docs/src/wasm-state.md) owns the save.
 
 ### State inspection
 

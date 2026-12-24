@@ -12,7 +12,7 @@ use super::*;
 use crate::{
     runtime::{
         RuntimeEvent,
-        test_fixtures::{WasmGuestBodies, compiled_wasm_guest, wasm_guest},
+        test_fixtures::{CountingGuest, GuestBodies},
     },
     runtime_ack::{AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -693,12 +693,14 @@ async fn reorderer_deadline_failure_removes_the_rows_whose_acks_it_answers() {
 /// answer of an input it keeps tells how often the guest was asked to flush.
 async fn branch_of_a_keeping_guest() -> OneProcessorBranch {
     // The guest notes its first flush in memory that no envelope of the host reaches.
-    let guest = wasm_guest(WasmGuestBodies {
+    let bodies = GuestBodies {
         load: "i32.const 0",
+        dump: "i32.const 0",
         flush: "(if (i32.load (i32.const 65000)) (then unreachable)) (i32.store (i32.const 65000) \
                 (i32.const 1)) (i32.const 0)",
-    });
-    let compiled = compiled_wasm_guest(&Executor::default(), guest).await;
+    };
+    let CountingGuest { compiled, .. } =
+        CountingGuest::compile_bodies(&Executor::default(), bodies).await;
     let node = OneProcessorBranch::new(|processor| {
         processor.kind = ModelKind::WasmProcessor;
         processor.operation = RelayProcessorOperationTemplate::WasmProcessor {
