@@ -3632,6 +3632,11 @@ open. Once a request slot is free, it ends the response normally, telling the se
 The original stream limit bounds the number of pending notices. A reset or a closed connection
 ends the notice and lets the sender observe peer or leadership changes.
 
+A node that starts can know of an election before the new leader's own Raft metrics show it. A
+leader asked for a runtime-admission read therefore holds the request until it sees itself leading
+and a majority confirms the read. The asking node withdraws the request once it sees that
+leadership end, and asks the next leader.
+
 `raft.lost_nodes` in `SHOW CLUSTER STATUS`, the `lost` state of `SHOW NODES` and the `lost` line of
 `DESCRIBE CLUSTER` show each verdict with its run, since when and the leader term, apart from the
 node's cordoned and terminating states. [Control
@@ -3653,7 +3658,9 @@ for as long as its peer and the connection to it live:
 The last operation establishes [clock delivery](#domain-clock-progress). The first three carry the
 observations the [command barrier](./command-completion.md#all-live-node-barriers) uses. The barrier
 keeps its command deadline, which bounds its whole wait and is its only timer: a slow live peer
-costs the barrier latency, and liveness ends a request to a peer that is gone.
+costs the barrier latency, and liveness ends a request to a peer that is gone. A node that waits in
+the background for [another node's part](./command-completion.md#waiting-for-another-nodes-part) of
+a revision follows the same observations with no deadline.
 
 Command completion reads the leader's effective availability view through the
 `application_completion_peers` management progress request. The response names the leader's
