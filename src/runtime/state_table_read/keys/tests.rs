@@ -487,9 +487,9 @@ async fn a_page_waits_until_its_node_shows_the_tables_it_walks() {
     page.assert_comes_to(&page.moving);
 }
 
-/// The next revision of a domain can put another partition in the place of the one whose table a
-/// page waits for, for example when another node owns it now. The page then waits for the table of
-/// the partition that is there.
+/// A move to another node puts another partition in the place of the one whose table a page waits
+/// for, before the node installs the rest of the move's schedule. The page then waits for the table
+/// of the partition that is there.
 #[nervix_primitives::test]
 async fn a_page_waits_for_the_table_of_the_partition_that_is_there_now() {
     let page = AwaitedPage::taken_over();
@@ -499,9 +499,6 @@ async fn a_page_waits_for_the_table_of_the_partition_that_is_there_now() {
     let mut followed = pin!(page.follow());
     assert!(futures_util::poll!(followed.as_mut()).is_pending());
     let current = page.install(AwaitedPage::CURRENT);
-    page.node
-        .runtime
-        .announce_installed_revision(&page.node.domain);
     assert!(futures_util::poll!(followed.as_mut()).is_pending());
     current.replace(1, [(tenant(&page.moving[0]), 1)]);
     timeout(PATIENCE, followed)

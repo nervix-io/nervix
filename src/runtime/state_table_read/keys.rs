@@ -25,7 +25,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{Cancellation, Reservation};
-use nervix_interconnect::StateTableCopies;
+use nervix_interconnect::{HandoffRelease, StateTableCopies};
 use nervix_models::{
     BranchKeyPosition, DomainName, DomainNodeRef, DomainNodeUnitRef, NodeRef, ParametrizerName,
     PartitionEpochNumber, ResolvedParametrization, ScheduledUnit, StatePartitioning,
@@ -318,7 +318,12 @@ impl Runtime {
         loop {
             nervix_primitives::task::consume_budget().await;
             // Joined first: whatever this node installs from now on can be what the page waits for,
-            // or put another partition in the place of the one whose table is awaited.
+            // or put another partition in the place of the one whose table is awaited. A move does
+            // the latter before the node installs the rest of the move's schedule.
+            let mut services = self
+                .inner
+                .handoff_releases
+                .subscribe(HandoffRelease::ServicesChanged);
             let Some(mut installed) = self.installed_revisions(read.domain) else {
                 return;
             };
@@ -338,6 +343,7 @@ impl Runtime {
                         "the announcements end with a partition this node no longer has, and the \
                          tables are looked up again either way",
                     ),
+                    _ = services.changed() => {}
                     () = installation => {}
                 },
             }
