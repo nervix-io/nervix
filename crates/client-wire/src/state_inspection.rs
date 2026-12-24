@@ -27,7 +27,7 @@ mod wasm;
 pub use describe::{DescribeRecord, DescribeUnitResult, ParametrizerUnitReport};
 pub use stream::{BufferedWasmStateRead, WasmStateReadSequence, WasmStateRecord};
 pub use wasm::{
-    MAX_ENCODED_WASM_BRANCH_ENTRY_BYTES, encoded_wasm_branch_entry_bytes, wasm_unit_summary_lines,
+    encoded_wasm_branch_entry_bytes, max_encoded_wasm_branch_entry_bytes, wasm_unit_summary_lines,
 };
 
 /// One read, with either a page from its captured generations, a flat state table page, or a

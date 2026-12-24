@@ -600,8 +600,8 @@ use ingest_metadata::{
     IngestMetadataProjection,
 };
 use ingest_rate_limit::{
-    AllowanceDecision, BoundRateLimit, PayloadCost, RateLimitRejection, RateLimitRejectionCause,
-    RateLimitReporting, UnitAllowance,
+    AllowanceDecision, BoundRateLimit, PayloadCost, RateLimitRejection, RateLimitReporting,
+    UnitAllowance,
 };
 pub(in crate::runtime) use ingestor_quiesce::{
     BufferedIngestMetadata, BufferedIngestPayload, IngestorQuiesceCause, IngestorQuiesceControl,
@@ -821,7 +821,7 @@ use vm_input::{
     vm_typed_batch_to_runtime_batch,
 };
 use wasm_checkpoint::{
-    WasmCallbackReporting, WasmCheckpointHolds, checkpoint_wasm_guest_state,
+    WasmCallbackCompletion, WasmCallbackHolds, save_wasm_guest_for_handoff,
     wasm_callback_decided_tokens,
 };
 pub(crate) use wasm_guest_state_reset::GuestWasmStateResetRequest;
@@ -830,15 +830,15 @@ use wasm_guest_state_reset::{
     refuse_fenced_wasm_branch_input, request_wasm_guest_state_reset,
 };
 use wasm_output::{
-    WasmCallbackOutput, WasmMaterializedOutput, WasmOutputContext, dispatch_wasm_output_envelopes,
+    WasmCallbackOutput, WasmMaterializedOutput, WasmOutputContext, WasmOutputDispatch,
+    dispatch_wasm_output_envelopes,
 };
 pub(crate) use wasm_processor::WasmInstanceError;
 use wasm_processor::{
     WasmBranchModule, WasmLiveInstance, WasmModuleFile, flush_branch_wasm_processor,
 };
 use wasm_state::{
-    CapturedWasmCheckpoint, CompletedWasmCheckpoint, LocallyDurableWasmCheckpoint,
-    ReplicatedWasmProcessorState, RestorableGuestState, WasmCheckpointBoundary, WasmGuestState,
+    GuestSave, ObservedGuestState, ReplicatedWasmProcessorState, RestorableGuestState,
 };
 pub(crate) use wasm_state_description::{
     WasmDescriptionPlan, WasmDescriptionSize, WasmDescriptionSource,

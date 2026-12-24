@@ -1,80 +1,86 @@
-//! The guest-state checkpoints of one WASM processor branch, on the node that executes the branch.
+//! The state one WASM processor branch's guest saves, on the node that executes the branch.
 //!
 //! Layer: data plane.
-//! - **Owns.** The committed and published checkpoints of one branch, the revisions they are
-//!   stamped with, the typed stages a checkpoint passes through, the boundary each checkpoint has
-//!   to reach, the progress of the latest checkpoint, the replication through which each replica
-//!   reports its durable progress, and the catalog entry through which the replicas learn of each
-//!   checkpoint on this node's stable storage.
-//! - **Depends on.** Runtime-state placements, the revision sequence, cluster node names,
-//!   checkpoint replication and the branch checkpoint catalog.
-//! - **Must not know.** How a checkpoint reaches stable storage or a replica, guest execution, or
-//!   which acknowledgements a completed checkpoint releases.
+//! - **Owns.** What the newest save of one branch holds and what a new guest instance restores
+//!   from it, the count of its bytes in the node's state memory, writing one save of the branch at
+//!   a time, and whether the latest save failed.
+//! - **Depends on.** The shared owner of published branch state, runtime-state placements, the
+//!   state store and held memory.
+//! - **Must not know.** When a save is offered or written, how a replica receives it, guest
+//!   execution, or which acknowledgements a save releases.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::{collections::BTreeSet, num::NonZeroU64};
+use std::{fmt, num::NonZeroU64};
 
-use meticulous::{OptionExt as _, ResultExt as _};
+use error_stack::{Report, ResultExt as _};
+use meticulous::OptionExt as _;
 use nervix_checkpoint_replication::CheckpointReplication;
+use nervix_execution::{Executor, HeldBytes, HeldLine};
 use nervix_interconnect::RuntimeState;
 use nervix_models::{
-    ClusterNodeName, WasmCheckpointInspection, WasmCheckpointStage, WasmCheckpointState,
-    WasmStateGeneration,
+    CheckpointRevision, ClusterNodeName, WasmCheckpointInspection, WasmCheckpointState,
+    WasmReplicaProgress, WasmStateGeneration,
 };
-use nervix_primitives::{
-    publication::{ArcSwap, ArcSwapOption},
-    sync::StdArc,
+use nervix_primitives::sync::{
+    Arc, Mutex, OwnedMutexGuard, StdArc,
+    atomic::{AtomicBool, Ordering},
 };
 
 use super::{
-    PersistedRuntimeStateEntry, RuntimeStatePlacement, SharedStateAssignment,
-    branch_checkpoint_catalog::{BranchCheckpointCatalog, CatalogRegistration},
-    lsm_sequence::LsmSequence,
+    PersistedRuntimeStateEntry, Runtime, RuntimeStateOperationError, RuntimeStatePlacement,
+    RuntimeStateResult, RuntimeStateStore, SharedStateAssignment,
+    branch_checkpoint_catalog::BranchCheckpointCatalog,
+    published_generation::{Generation, PublishedGenerations},
+    replicated_branch_state::{BranchSnapshotCodec, ReplicatedBranchState},
+    snapshot_staging::SnapshotStaging,
+    state_memory,
+    state_replication::StateReplicationError,
 };
 
-/// One branch's guest-state checkpoints.
+/// One branch's guest state on the node that runs the branch.
 ///
-/// A checkpoint is captured, written to this node's stable storage, and confirmed by the replicas
-/// its boundary names, in that order and one at a time per branch. Only a checkpoint that reached
-/// its boundary becomes the committed checkpoint a new guest instance restores. A checkpoint that
-/// fails leaves the committed checkpoint where it was.
+/// The guest saves its state after every callback, and each save becomes the branch's newest
+/// generation in memory at once. The shared owner offers the newest one to the replicas and writes
+/// it to the disk afterwards, at its own pace, so no callback waits for either.
 #[derive(Debug)]
 pub(super) struct ReplicatedWasmProcessorState {
-    pub(super) placement: RuntimeStatePlacement,
-    pub(super) assignment: SharedStateAssignment,
-    /// The last checkpoint that reached its boundary. Replaced as one pointer, so nothing that
-    /// reads it waits for the branch task or makes it copy the guest buffer.
-    committed: ArcSwap<WasmGuestState>,
-    /// The newest checkpoint on this node's stable storage, which is what replicas synchronize. It
-    /// runs ahead of the committed checkpoint while a checkpoint waits for its replicas, and stays
-    /// ahead when that wait fails.
-    published: ArcSwap<WasmGuestState>,
-    /// Allocates the revision each capture is stamped with. A revision is never reused, including
-    /// the revision of a checkpoint that failed, because a replica or this node's storage may still
-    /// hold it.
-    current_lsm: LsmSequence,
-    /// The latest checkpoint's non-sensitive revision and boundary, published as one read-only
-    /// observation. Absence means this lifetime has not captured a checkpoint on this owner.
-    latest: ArcSwapOption<ObservedWasmCheckpoint>,
-    /// The highest revision each replica reported holding on its stable storage, the offer of the
-    /// newest checkpoint to the replicas that lack it, and the wake-up of a checkpoint waiting for
-    /// its replicas when one of them reports.
-    replication: CheckpointReplication,
-    /// The entry of the entity's branch checkpoint catalog that every checkpoint reaching this
-    /// node's stable storage is recorded in, absent for a state that only checks a checkpoint.
-    catalog: Option<CatalogRegistration>,
+    pub(super) saves: ReplicatedBranchState<WasmSnapshotCodec>,
+    /// Whether the latest attempt to save failed, which left the save before it the newest one.
+    latest_save_failed: AtomicBool,
 }
 
-/// The bytes a WASM processor guest returned when its state was saved, and the revision of that
-/// save.
+/// What the newest generation of a branch holds of its guest's state.
 #[derive(Debug)]
-pub(super) struct WasmGuestState {
-    revision: u64,
+pub(super) enum WasmGuestSave {
+    /// The guest has saved nothing in this lifetime, so its first instance restores nothing.
+    Nothing,
+    /// What the guest's newest save returned.
+    Held(Arc<SavedGuestState>),
+    /// Memory keeps no save of the branch any more. Either the branch left its unit, and a key that
+    /// returns starts a new state from the copy on this node's disk, or a reset ended the lifetime,
+    /// and nothing restores its saves again.
+    Released,
+}
+
+/// The bytes a guest returned when it saved its state. Everything that reads the save shares them:
+/// a new guest instance, the write to the disk, a description and a backup.
+pub(super) struct SavedGuestState {
     bytes: Vec<u8>,
+    /// The bytes' count in the node's state memory, which ends with the last reader of the save.
+    /// Absent for a state that has no node around it, as a benchmark builds one.
+    _counted: Option<HeldBytes>,
+}
+
+/// One save of a guest with the revision it was published at, for a reader that keeps the save
+/// while the branch goes on.
+#[derive(Debug, Clone)]
+pub(super) struct GuestSave {
+    revision: NonZeroU64,
+    state: Arc<SavedGuestState>,
 }
 
 /// Saved guest state a new guest instance restores, and the revision it was saved at.
@@ -83,155 +89,90 @@ pub(super) struct RestorableGuestState<'a> {
     pub(super) bytes: &'a [u8],
 }
 
-/// Where the latest checkpoint of one branch stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum WasmCheckpointProgress {
-    /// The latest checkpoint reached its boundary, so the committed checkpoint is current.
-    Committed,
-    /// The guest saved its state, and the state is being written to this node's stable storage.
-    Captured,
-    /// The state is on this node's stable storage and waits for the replicas its boundary names.
-    LocallyDurable,
-    /// The latest checkpoint did not reach its boundary, so the previous committed checkpoint
-    /// stays current.
-    Failed,
+/// One read of a branch's guest state for a state inspection.
+pub(super) struct ObservedGuestState {
+    pub(super) checkpoint: WasmCheckpointInspection,
+    /// The newest save, absent while the guest has saved nothing in this lifetime.
+    pub(super) newest: Option<GuestSave>,
 }
 
-#[derive(Debug, Clone)]
-enum ObservedWasmCheckpoint {
-    /// The boundary or guest save failed before a new checkpoint had a revision.
-    FailedBeforeCapture,
-    Captured {
-        revision: NonZeroU64,
-        boundary: WasmCheckpointBoundary,
-        progress: WasmCheckpointProgress,
-    },
+/// Writes the saves of one branch's guest.
+///
+/// The bytes the guest returned are the stored payload, so a write reads the buffer every other
+/// reader shares and encodes nothing.
+#[derive(Debug)]
+pub(super) struct WasmSnapshotCodec {
+    /// The permit to write one save of the branch. The write itself keeps it until it ended, also
+    /// when its caller stopped waiting, and a save is chosen for writing only under it. A branch
+    /// therefore holds its newest save and at most the one being written. The branch task never
+    /// takes it.
+    writing: StdArc<Mutex<()>>,
+    /// What says whether this node still holds the lifetime and the ownership the saves belong to.
+    /// The branch task reads it before each save, and a write before it stores one.
+    assignment: SharedStateAssignment,
 }
 
-impl ObservedWasmCheckpoint {
-    fn captured(&self) -> Option<(NonZeroU64, &WasmCheckpointBoundary)> {
-        match self {
-            Self::FailedBeforeCapture => None,
-            Self::Captured {
-                revision, boundary, ..
-            } => Some((*revision, boundary)),
+/// A save on its way to the disk, with the branch's permit to write one.
+struct WritingSave {
+    state: Arc<SavedGuestState>,
+    _permit: OwnedMutexGuard<()>,
+}
+
+impl fmt::Debug for SavedGuestState {
+    /// A guest's state is its user's data, so only its size is ever printed.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SavedGuestState")
+            .field("bytes", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SavedGuestState {
+    fn new(bytes: Vec<u8>, line: Option<&HeldLine>) -> Self {
+        let counted = line.map(|line| line.hold(state_memory::slots::<u8>(bytes.capacity())));
+        Self {
+            bytes,
+            _counted: counted,
         }
     }
+
+    /// The allocation the save keeps in memory.
+    fn allocated_bytes(&self) -> u64 {
+        state_memory::slots::<u8>(self.bytes.capacity())
+    }
 }
 
-/// The boundary a checkpoint has to reach before the success acknowledgements it covers are
-/// released.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum WasmCheckpointBoundary {
-    /// The schedule assigns the processor no replicas, so this node's stable storage completes the
-    /// checkpoint.
-    LocalStorage,
-    /// The checkpoint also has to be on the stable storage of every one of these replicas.
-    Replicas(WasmCheckpointReplicas),
-}
+impl GuestSave {
+    pub(super) fn revision(&self) -> NonZeroU64 {
+        self.revision
+    }
 
-/// The replicas one checkpoint waits for. There is always at least one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct WasmCheckpointReplicas(BTreeSet<ClusterNodeName>);
+    pub(super) fn bytes(&self) -> &[u8] {
+        &self.state.bytes
+    }
 
-/// A checkpoint promised to a number of replicas that the schedule no longer assigns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct WasmCheckpointReplicasShrunk {
-    pub(super) required: usize,
-    pub(super) assigned: usize,
-}
-
-impl WasmCheckpointBoundary {
-    /// The boundary of a checkpoint taken while the schedule assigns `replicas` to the processor.
-    pub(super) fn assigned(replicas: BTreeSet<ClusterNodeName>) -> Self {
-        if replicas.is_empty() {
-            return Self::LocalStorage;
+    /// The state a new guest instance restores, or `None` when the guest saved no bytes, which
+    /// leaves a new instance nothing to restore.
+    pub(super) fn restorable(&self) -> Option<RestorableGuestState<'_>> {
+        if self.state.bytes.is_empty() {
+            return None;
         }
-        Self::Replicas(WasmCheckpointReplicas(replicas))
+        Some(RestorableGuestState {
+            revision: self.revision.get(),
+            bytes: &self.state.bytes,
+        })
     }
 }
 
-impl WasmCheckpointReplicas {
-    pub(super) fn nodes(&self) -> &BTreeSet<ClusterNodeName> {
-        &self.0
-    }
-
-    /// The replicas this checkpoint waits for once the schedule assigns `assigned`.
-    ///
-    /// The replicas follow the schedule, so a replaced replica is replaced in the wait as well. The
-    /// number of replicas never falls: a checkpoint promised to some number of replicas is refused
-    /// rather than completed with fewer.
-    pub(super) fn followed(
-        self,
-        assigned: WasmCheckpointBoundary,
-    ) -> Result<Self, WasmCheckpointReplicasShrunk> {
-        let assigned = match assigned {
-            WasmCheckpointBoundary::LocalStorage => {
-                return Err(WasmCheckpointReplicasShrunk {
-                    required: self.0.len(),
-                    assigned: 0,
-                });
-            }
-            WasmCheckpointBoundary::Replicas(assigned) => assigned,
-        };
-        if assigned.0.len() < self.0.len() {
-            return Err(WasmCheckpointReplicasShrunk {
-                required: self.0.len(),
-                assigned: assigned.0.len(),
-            });
+#[cfg(test)]
+impl GuestSave {
+    /// The save of `bytes` at `revision`, which an owner test reads without a branch around it.
+    pub(super) fn saved_at(revision: NonZeroU64, bytes: Vec<u8>) -> Self {
+        Self {
+            revision,
+            state: Arc::new(SavedGuestState::new(bytes, None)),
         }
-        Ok(assigned)
-    }
-}
-
-/// Guest state the guest has just saved, stamped with its revision, before any of it is on stable
-/// storage.
-#[derive(Debug)]
-pub(super) struct CapturedWasmCheckpoint {
-    saved: StdArc<WasmGuestState>,
-    boundary: WasmCheckpointBoundary,
-}
-
-/// A captured checkpoint that is on this node's stable storage.
-#[derive(Debug)]
-pub(super) struct LocallyDurableWasmCheckpoint {
-    saved: StdArc<WasmGuestState>,
-    boundary: WasmCheckpointBoundary,
-}
-
-/// A checkpoint that reached its boundary: on this node's stable storage, and on the stable storage
-/// of every replica its boundary names. Committing one is what lets the acknowledgements it covers
-/// be released.
-#[derive(Debug)]
-pub(super) struct CompletedWasmCheckpoint {
-    saved: StdArc<WasmGuestState>,
-}
-
-impl CapturedWasmCheckpoint {
-    pub(super) fn revision(&self) -> u64 {
-        self.saved.revision
-    }
-
-    /// The saved buffer, shared rather than copied, for the storage job that writes it.
-    pub(super) fn saved(&self) -> StdArc<WasmGuestState> {
-        self.saved.clone()
-    }
-}
-
-impl LocallyDurableWasmCheckpoint {
-    pub(super) fn revision(&self) -> u64 {
-        self.saved.revision
-    }
-
-    pub(super) fn boundary(&self) -> &WasmCheckpointBoundary {
-        &self.boundary
-    }
-
-    /// This checkpoint, once the caller has established that it reached its boundary: on this
-    /// node's stable storage when its boundary is local storage, and confirmed by every replica
-    /// otherwise.
-    pub(super) fn completed(self) -> CompletedWasmCheckpoint {
-        CompletedWasmCheckpoint { saved: self.saved }
     }
 }
 
@@ -248,303 +189,376 @@ impl<'a> RestorableGuestState<'a> {
     }
 }
 
-impl WasmGuestState {
-    pub(super) fn revision(&self) -> u64 {
-        self.revision
-    }
-
-    pub(super) fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    /// The state a new guest instance restores from, or `None` while the guest has saved nothing.
-    pub(super) fn restorable(&self) -> Option<RestorableGuestState<'_>> {
-        if self.bytes.is_empty() {
-            return None;
-        }
-        Some(RestorableGuestState {
-            revision: self.revision,
-            bytes: &self.bytes,
-        })
+impl AsRef<[u8]> for WritingSave {
+    fn as_ref(&self) -> &[u8] {
+        &self.state.bytes
     }
 }
 
-#[cfg(test)]
-impl WasmGuestState {
-    /// The guest state saved at `revision`, which an owner test restores without a checkpoint
-    /// lifecycle around it.
-    pub(super) fn saved_at(revision: u64, bytes: Vec<u8>) -> Self {
-        Self { revision, bytes }
+impl WasmSnapshotCodec {
+    /// Wait until no other save of the branch is being written, and keep others from starting for
+    /// as long as the permit lives.
+    async fn write_permit(&self) -> OwnedMutexGuard<()> {
+        StdArc::clone(&self.writing).lock_owned().await
+    }
+}
+
+impl BranchSnapshotCodec for WasmSnapshotCodec {
+    type Published = WasmGuestSave;
+
+    /// Write the newest save, which covers every one before it, unless the disk holds it.
+    async fn persist_after(
+        state: &ReplicatedBranchState<Self>,
+        _after_lsm: u64,
+        store: &RuntimeStateStore,
+        _executor: &Executor,
+        _staging: &SnapshotStaging,
+    ) -> RuntimeStateResult<Option<u64>> {
+        let permit = state.codec.write_permit().await;
+        // The write that held the permit may have stored what this one was called for.
+        let newest = state.generations.load();
+        if newest.revision <= state.generations.last_persisted_lsm() {
+            return Ok(None);
+        }
+        state.write_save(permit, newest, store).await
+    }
+}
+
+impl ReplicatedBranchState<WasmSnapshotCodec> {
+    /// Write the save `newest` holds under `permit`, and return its revision once the store took
+    /// it. `None` when the generation holds no save, the store keeps a newer copy, or the schedule
+    /// has given the branch another lifetime, as a reset does while the last write of the one it
+    /// ends is still on its way.
+    ///
+    /// From here on the write alone keeps the save. A caller that kept it too would still hold it
+    /// once the permit is free again, beside the next save being written and the newest one.
+    async fn write_save(
+        &self,
+        permit: OwnedMutexGuard<()>,
+        newest: StdArc<Generation<WasmGuestSave>>,
+        store: &RuntimeStateStore,
+    ) -> RuntimeStateResult<Option<u64>> {
+        let WasmGuestSave::Held(saved) = &newest.value else {
+            return Ok(None);
+        };
+        let revision =
+            CheckpointRevision::new(self.placement.checkpoint_lineage.current(), newest.revision);
+        let writing = WritingSave {
+            state: saved.clone(),
+            _permit: permit,
+        };
+        drop(newest);
+        let placement = self.placement.clone();
+        let assignment = self.codec.assignment.clone();
+        let names_this_lifetime = move || match assignment.load().as_ref() {
+            Some(current) => current.names(&placement),
+            // No schedule is installed, so nothing has ended the lifetime.
+            None => true,
+        };
+        let written = store
+            .persist_shared_snapshot_while(&self.placement, revision, writing, names_this_lifetime)
+            .await
+            .change_context(RuntimeStateOperationError::Persistence)?;
+        Ok(written.then_some(revision.lsm))
     }
 }
 
 impl ReplicatedWasmProcessorState {
-    /// The checkpoints of a branch whose committed checkpoint is `initial`: what this node's
-    /// storage holds for the branch or an ownership transfer handed over, or nothing for a branch
-    /// that has never saved state.
+    /// The guest state of a branch whose newest save is `initial`: what this node's storage holds
+    /// for the branch or a transfer handed over, or nothing for a guest that never saved.
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(super) fn new(
         placement: RuntimeStatePlacement,
         initial: Option<PersistedRuntimeStateEntry>,
         assignment: SharedStateAssignment,
     ) -> Self {
-        let mut committed = WasmGuestState {
-            revision: 0,
-            bytes: Vec::new(),
-        };
-        if let Some(initial) = initial {
-            committed = WasmGuestState {
-                revision: initial.lsm,
-                bytes: initial.payload,
-            };
-        }
-        let committed = StdArc::new(committed);
+        Self::from_checkpoint(placement, initial, assignment, None)
+    }
+
+    /// The guest state of a branch this node starts, as [`Self::from_checkpoint`] reads it from
+    /// `initial`, with every save it keeps counted in the node's state memory.
+    pub(super) fn counted(
+        placement: RuntimeStatePlacement,
+        initial: Option<PersistedRuntimeStateEntry>,
+        assignment: SharedStateAssignment,
+        runtime: &Runtime,
+    ) -> Self {
+        let line = state_memory::line(runtime.executor());
+        let Self {
+            saves,
+            latest_save_failed,
+        } = Self::from_checkpoint(placement, initial, assignment, Some(&line));
+        let saves = saves.account(runtime, |generation, memory| {
+            if let WasmGuestSave::Held(saved) = &generation.value {
+                memory.add_private(saved.allocated_bytes());
+            }
+        });
         Self {
-            placement,
-            assignment,
-            current_lsm: LsmSequence::restored(committed.revision),
-            published: ArcSwap::from(committed.clone()),
-            committed: ArcSwap::from(committed),
-            latest: ArcSwapOption::empty(),
-            replication: CheckpointReplication::new(),
-            catalog: None,
+            saves,
+            latest_save_failed,
         }
     }
 
-    /// These checkpoints as those of a branch this node owns, with every checkpoint that reaches
-    /// this node's stable storage recorded in `catalog`, so the entity's replicas learn of it.
-    pub(super) fn cataloged(mut self, catalog: &BranchCheckpointCatalog) -> Self {
-        let revision = self.published.load().revision;
-        self.catalog = Some(catalog.register_in_line(
-            self.placement.branch_key.clone(),
-            self.placement.state,
-            self.placement.checkpoint_lineage.current(),
-            revision,
-        ));
-        self
+    /// A copy at revision zero stands for a guest that has saved nothing: a transfer hands one
+    /// over for a branch without a save, and a recovery that found no copy starts from one.
+    fn from_checkpoint(
+        placement: RuntimeStatePlacement,
+        initial: Option<PersistedRuntimeStateEntry>,
+        assignment: SharedStateAssignment,
+        line: Option<&HeldLine>,
+    ) -> Self {
+        let generations = match initial {
+            Some(saved) if saved.lsm > 0 => PublishedGenerations::restored(
+                saved.lsm,
+                WasmGuestSave::Held(Arc::new(SavedGuestState::new(saved.payload, line))),
+            ),
+            Some(_) | None => PublishedGenerations::restored(0, WasmGuestSave::Nothing),
+        };
+        let codec = WasmSnapshotCodec {
+            writing: StdArc::new(Mutex::new(())),
+            assignment,
+        };
+        Self {
+            saves: ReplicatedBranchState::with_codec(placement, generations, codec),
+            latest_save_failed: AtomicBool::new(false),
+        }
     }
 
-    /// The committed checkpoint, which a new guest instance restores from.
-    pub(super) fn restore_guest_state(&self) -> StdArc<WasmGuestState> {
-        self.committed.load_full()
+    /// This state as that of a branch this node owns, with every offered save recorded in
+    /// `catalog`, so the entity's replicas learn of it.
+    pub(super) fn cataloged(self, catalog: &BranchCheckpointCatalog) -> Self {
+        Self {
+            saves: self.saves.cataloged(catalog),
+            latest_save_failed: self.latest_save_failed,
+        }
     }
 
-    /// The guest-state lifetime these checkpoints belong to.
+    pub(super) fn placement(&self) -> &RuntimeStatePlacement {
+        &self.saves.placement
+    }
+
+    /// The schedule's current assignment of the unit these saves belong to.
+    pub(super) fn assignment(&self) -> &SharedStateAssignment {
+        &self.saves.codec.assignment
+    }
+
+    /// The guest-state lifetime these saves belong to.
     pub(super) fn generation(&self) -> WasmStateGeneration {
-        let named = match self.placement.state {
+        let named = match self.saves.placement.state {
             RuntimeState::WasmProcessor { generation, .. } => Some(generation),
             _ => None,
         };
         named.assured("a WASM processor's state is only ever placed as WASM processor state")
     }
 
-    /// The revision of the committed checkpoint.
-    #[cfg(test)]
-    pub(super) fn committed_revision(&self) -> u64 {
-        self.committed.load().revision
+    /// This branch's replication: what each replica reported holding, and the offer of its newest
+    /// stored save to the replicas that lack it.
+    pub(super) fn replication(&self) -> &CheckpointReplication {
+        self.saves.replication()
     }
 
-    /// Where the latest checkpoint of this branch stands.
-    #[cfg(test)]
-    pub(super) fn progress(&self) -> WasmCheckpointProgress {
-        match self.latest.load().as_deref() {
-            Some(ObservedWasmCheckpoint::Captured { progress, .. }) => *progress,
-            Some(ObservedWasmCheckpoint::FailedBeforeCapture) => WasmCheckpointProgress::Failed,
-            None => WasmCheckpointProgress::Committed,
+    /// Make `bytes`, what the guest returned from a save, the branch's newest save, and return the
+    /// revision it is stamped with. Keeping it is one pointer, not a copy of the guest's buffer.
+    pub(super) fn save(&self, bytes: Vec<u8>) -> u64 {
+        let saved = Arc::new(SavedGuestState::new(bytes, self.saves.held_state.as_ref()));
+        let revision = self
+            .saves
+            .generations
+            .publish_ahead(WasmGuestSave::Held(saved));
+        self.latest_save_failed.store(false, Ordering::Release);
+        revision
+    }
+
+    /// Make the newest save of `former`, the state this node kept from when it owned the branch's
+    /// unit before, the newest save here. The two share its bytes.
+    pub(super) fn carry_over(&self, former: &Self) {
+        let kept = former.saves.generations.load();
+        if let WasmGuestSave::Held(state) = &kept.value {
+            self.saves
+                .generations
+                .publish_ahead(WasmGuestSave::Held(state.clone()));
         }
     }
 
-    fn record_progress(&self, progress: WasmCheckpointProgress) {
-        let observed = self
-            .latest
-            .load_full()
-            .assured("checkpoint progress changes only after capture published its observation");
-        let (revision, boundary) = observed
-            .captured()
-            .assured("local durability and commit follow a captured checkpoint");
-        self.latest
-            .store(Some(StdArc::new(ObservedWasmCheckpoint::Captured {
-                revision,
-                boundary: boundary.clone(),
-                progress,
-            })));
+    /// Record that a save failed. The newest save stays the one before it.
+    pub(super) fn record_failed_save(&self) {
+        self.latest_save_failed.store(true, Ordering::Release);
     }
 
-    /// A read-only observation of the latest checkpoint and its completed predecessor. Replica
-    /// reports are read as progress facts; this does not synchronize or advance a checkpoint.
-    pub(super) fn inspection(&self) -> WasmCheckpointInspection {
-        let committed = self.committed.load_full();
-        let committed_revision = NonZeroU64::new(committed.revision);
-        let latest = self.latest.load_full();
-        let (latest_revision, stage, required_replicas, confirmed_replicas) = match latest
-            .as_deref()
-        {
-            None => (
-                committed_revision,
-                match committed_revision {
-                    Some(_) => WasmCheckpointStage::LocallyDurable,
-                    None => WasmCheckpointStage::Empty,
-                },
-                None,
-                None,
-            ),
-            Some(ObservedWasmCheckpoint::FailedBeforeCapture) => {
-                (None, WasmCheckpointStage::Failed, None, None)
-            }
-            Some(ObservedWasmCheckpoint::Captured {
-                revision,
-                boundary,
-                progress,
-            }) => {
-                let (required_replicas, confirmed_replicas) = match boundary {
-                    WasmCheckpointBoundary::LocalStorage => (Some(0), Some(0)),
-                    WasmCheckpointBoundary::Replicas(replicas) => {
-                        let required = u32::try_from(replicas.nodes().len())
-                            .assured("a cluster cannot contain more than u32::MAX nodes");
-                        let awaiting = self.replicas_awaiting(replicas, revision.get());
-                        let confirmed = required
-                            .checked_sub(u32::try_from(awaiting.len()).assured(
-                                "the awaiting set is a subset of the u32-bounded required replicas",
-                            ))
-                            .assured("the awaiting set cannot exceed the required replicas");
-                        (Some(required), Some(confirmed))
-                    }
-                };
-                let stage = match progress {
-                    WasmCheckpointProgress::Committed => WasmCheckpointStage::ReplicaConfirmed,
-                    WasmCheckpointProgress::Captured => WasmCheckpointStage::Captured,
-                    WasmCheckpointProgress::LocallyDurable => WasmCheckpointStage::LocallyDurable,
-                    WasmCheckpointProgress::Failed => WasmCheckpointStage::Failed,
-                };
-                (
-                    Some(*revision),
-                    stage,
-                    required_replicas,
-                    confirmed_replicas,
-                )
-            }
-        };
-        WasmCheckpointInspection {
-            branch: self
-                .placement
-                .branch_key
-                .as_ref()
-                .map(|key| key.fingerprint()),
-            state: WasmCheckpointState {
-                generation: self.generation(),
-                committed_revision,
-                latest_revision,
-                stage,
-                required_replicas,
-                confirmed_replicas,
-            },
+    /// The newest save, which a new guest instance restores, or `None` while the guest has saved
+    /// nothing in this lifetime.
+    ///
+    /// Refuses a state that keeps no save in memory any more. The save of a branch that left its
+    /// unit is on the disk alone, and restoring nothing in its place would silently start the guest
+    /// over.
+    pub(super) fn newest_save(
+        &self,
+    ) -> error_stack::Result<Option<GuestSave>, StateReplicationError> {
+        let newest = self.saves.generations.load();
+        match &newest.value {
+            WasmGuestSave::Nothing => Ok(None),
+            WasmGuestSave::Held(state) => Ok(Some(Self::held_save(&newest, state))),
+            WasmGuestSave::Released => Err(Report::new(StateReplicationError::Superseded {
+                placement: self.saves.placement.clone(),
+            })),
         }
     }
 
-    /// Stamp `bytes`, what the guest returned from a save, with the next revision. Keeping the
-    /// capture is one pointer, not a copy of the guest buffer.
-    pub(super) fn capture(
-        &self,
-        bytes: Vec<u8>,
-        boundary: WasmCheckpointBoundary,
-    ) -> CapturedWasmCheckpoint {
-        let saved = StdArc::new(WasmGuestState {
-            revision: self.current_lsm.advance(),
-            bytes,
-        });
-        let revision = NonZeroU64::new(saved.revision)
-            .assured("a captured checkpoint advances the revision beyond zero");
-        self.latest
-            .store(Some(StdArc::new(ObservedWasmCheckpoint::Captured {
-                revision,
-                boundary: boundary.clone(),
-                progress: WasmCheckpointProgress::Captured,
-            })));
-        CapturedWasmCheckpoint { saved, boundary }
-    }
-
-    /// Record that `captured` is on this node's stable storage, which is what lets replicas fetch
-    /// it.
-    pub(super) fn record_locally_durable(
-        &self,
-        captured: CapturedWasmCheckpoint,
-    ) -> LocallyDurableWasmCheckpoint {
-        let CapturedWasmCheckpoint { saved, boundary } = captured;
-        let revision = saved.revision;
-        self.published.store(saved.clone());
-        if let Some(catalog) = &self.catalog {
-            catalog.record_in_line(self.placement.checkpoint_lineage.current(), revision);
-        }
-        self.record_progress(WasmCheckpointProgress::LocallyDurable);
-        LocallyDurableWasmCheckpoint { saved, boundary }
-    }
-
-    /// Make `completed` the committed checkpoint, which a new guest instance restores from.
-    pub(super) fn commit(&self, completed: CompletedWasmCheckpoint) {
-        self.committed.store(completed.saved);
-        self.record_progress(WasmCheckpointProgress::Committed);
-    }
-
-    /// Record that the latest checkpoint did not reach its boundary. The committed checkpoint
-    /// stays where it was.
-    pub(super) fn record_failed(&self) {
-        let latest = self.latest.load_full();
-        let failed = match latest.as_deref() {
-            Some(ObservedWasmCheckpoint::Captured {
-                revision,
-                boundary,
-                progress: WasmCheckpointProgress::Captured | WasmCheckpointProgress::LocallyDurable,
-            }) => ObservedWasmCheckpoint::Captured {
-                revision: *revision,
-                boundary: boundary.clone(),
-                progress: WasmCheckpointProgress::Failed,
-            },
-            _ => ObservedWasmCheckpoint::FailedBeforeCapture,
-        };
-        self.latest.store(Some(StdArc::new(failed)));
-    }
-
-    /// The committed checkpoint, as an ownership handoff transfers it.
-    /// The newest guest save this branch committed, shared rather than copied.
-    pub(super) fn latest_save(&self) -> StdArc<WasmGuestState> {
-        self.committed.load_full()
-    }
-
-    /// The committed guest save when its revision is `lsm`, shared rather than copied.
-    pub(super) fn committed_save_at(&self, lsm: u64) -> Option<StdArc<WasmGuestState>> {
-        let committed = self.committed.load_full();
-        (committed.revision == lsm).then_some(committed)
-    }
-
-    /// The newest guest save when its revision is after `after_lsm`, shared rather than copied, as
-    /// a replica synchronizes it. It is on this node's stable storage, since a save is published
-    /// only once it is written.
-    pub(super) fn published_save_after(
-        &self,
-        after_lsm: Option<u64>,
-    ) -> Option<StdArc<WasmGuestState>> {
-        let published = self.published.load_full();
-        if let Some(after_lsm) = after_lsm
-            && published.revision <= after_lsm
-        {
+    /// The revision of the state this node keeps in memory, under the history it owned the state
+    /// in, or `None` once memory keeps no save of the branch any more.
+    pub(super) fn resident_revision(&self) -> Option<CheckpointRevision> {
+        let newest = self.saves.generations.load();
+        if let WasmGuestSave::Released = &newest.value {
             return None;
         }
-        Some(published)
+        Some(CheckpointRevision::new(
+            self.saves.placement.checkpoint_lineage.current(),
+            newest.revision,
+        ))
     }
 
-    /// This branch's replication: what each replica reported holding, and the offer of its newest
-    /// checkpoint to the replicas that lack it.
-    pub(super) fn replication(&self) -> &CheckpointReplication {
-        &self.replication
+    /// The revision of the save this node keeps in memory, or `None` when memory holds none: the
+    /// guest has saved nothing in this lifetime, or its newest save left memory.
+    pub(super) fn held_revision(&self) -> Option<CheckpointRevision> {
+        let newest = self.saves.generations.load();
+        let WasmGuestSave::Held(_) = &newest.value else {
+            return None;
+        };
+        Some(CheckpointRevision::new(
+            self.saves.placement.checkpoint_lineage.current(),
+            newest.revision,
+        ))
     }
 
-    /// The replicas of `replicas` that have not reported holding revision `lsm`.
-    pub(super) fn replicas_awaiting(
-        &self,
-        replicas: &WasmCheckpointReplicas,
-        lsm: u64,
-    ) -> BTreeSet<ClusterNodeName> {
-        self.replication
-            .with_progress(|progress| progress.awaiting(replicas.nodes(), lsm))
+    /// The newest save, when memory holds it and it is ahead of `stored`, the newest copy this
+    /// node's store holds.
+    pub(super) fn held_beyond(&self, stored: Option<CheckpointRevision>) -> Option<GuestSave> {
+        let newest = self.saves.generations.load();
+        let WasmGuestSave::Held(state) = &newest.value else {
+            return None;
+        };
+        let held = CheckpointRevision::new(
+            self.saves.placement.checkpoint_lineage.current(),
+            newest.revision,
+        );
+        if stored >= Some(held) {
+            return None;
+        }
+        Some(Self::held_save(&newest, state))
+    }
+
+    fn held_save(newest: &Generation<WasmGuestSave>, state: &Arc<SavedGuestState>) -> GuestSave {
+        GuestSave {
+            revision: NonZeroU64::new(newest.revision)
+                .assured("a guest's first save is revision one, and no save is kept at zero"),
+            state: state.clone(),
+        }
+    }
+
+    /// One read of this state for an inspection, or `None` once memory keeps no save of the branch
+    /// any more.
+    ///
+    /// `replicas` are the replicas the schedule assigns to the branch's unit. What each reported
+    /// and what the disk holds are read before the newest save, so neither ever appears to be
+    /// ahead of it.
+    pub(super) fn observe(&self, replicas: &[&ClusterNodeName]) -> Option<ObservedGuestState> {
+        let mut progress = Vec::with_capacity(replicas.len());
+        self.saves.replication().with_progress(|reported| {
+            for replica in replicas {
+                progress.push(WasmReplicaProgress {
+                    node: ClusterNodeName::clone(replica),
+                    replicated_revision: reported.held(replica).and_then(NonZeroU64::new),
+                });
+            }
+        });
+        let persisted_revision = NonZeroU64::new(self.saves.generations.last_persisted_lsm());
+        let newest = self.saves.generations.load();
+        let newest = match &newest.value {
+            WasmGuestSave::Nothing => None,
+            WasmGuestSave::Held(state) => Some(Self::held_save(&newest, state)),
+            WasmGuestSave::Released => return None,
+        };
+        let placement = &self.saves.placement;
+        Some(ObservedGuestState {
+            checkpoint: WasmCheckpointInspection {
+                branch: placement
+                    .branch_key
+                    .as_ref()
+                    .map(super::BranchKey::fingerprint),
+                state: WasmCheckpointState {
+                    generation: self.generation(),
+                    published_revision: newest.as_ref().map(GuestSave::revision),
+                    persisted_revision,
+                    replicas: progress,
+                    latest_save_failed: self.latest_save_failed.load(Ordering::Acquire),
+                },
+            },
+            newest,
+        })
+    }
+
+    /// Offer the newest save to the replicas and the disk, for a reader that needs everything the
+    /// guest saved and not only what the last periodic offer covered.
+    pub(super) fn offer_newest(&self) {
+        self.saves.offer_newest();
+    }
+
+    /// The revision the replicas are told of, under the history this node owns the state in, or
+    /// `None` while the guest has saved nothing in this lifetime.
+    pub(super) fn offered_revision(&self) -> Option<CheckpointRevision> {
+        let offered = NonZeroU64::new(self.saves.generations.offered_lsm())?;
+        Some(CheckpointRevision::new(
+            self.saves.placement.checkpoint_lineage.current(),
+            offered.get(),
+        ))
+    }
+
+    /// Write the newest save unless the store already holds what was offered last, so that a
+    /// replica, a handoff or a recovery reads a stored copy that covers the offer.
+    pub(super) async fn store_offered(&self, store: &RuntimeStateStore) -> RuntimeStateResult<()> {
+        let permit = self.saves.codec.write_permit().await;
+        // The write that held the permit may have stored what this caller waited for.
+        let stored = store
+            .latest_checkpoint_revision(&self.saves.placement)
+            .change_context(RuntimeStateOperationError::Persistence)?;
+        if stored >= self.offered_revision() {
+            return Ok(());
+        }
+        let newest = self.saves.generations.load();
+        if let Some(revision) = self.saves.write_save(permit, newest, store).await? {
+            self.saves.generations.record_persisted(revision);
+        }
+        Ok(())
+    }
+
+    /// Drop the newest save from memory as the branch leaves its unit, once this node's disk holds
+    /// it.
+    ///
+    /// The state itself stays registered: replicas go on learning of the save and read the stored
+    /// copy, and a key that returns starts from that copy. A save the disk does not hold stays in
+    /// memory, which is the only place that has it.
+    pub(super) fn leave_memory(&self) {
+        let generations = &self.saves.generations;
+        let newest = generations.load();
+        if let WasmGuestSave::Held(_) = &newest.value
+            && newest.revision <= generations.last_persisted_lsm()
+        {
+            generations.replace_at_revision(&newest, WasmGuestSave::Released);
+        }
+    }
+
+    /// Drop the newest save from memory as the schedule ends this lifetime, whether or not the disk
+    /// holds it, since nothing restores it again.
+    ///
+    /// The last write of the lifetime may still wait for the one before it. It then finds nothing
+    /// to store, and the branch keeps no more than the save being written beside the newest one of
+    /// its next lifetime.
+    pub(super) fn end_lifetime(&self) {
+        let generations = &self.saves.generations;
+        let newest = generations.load();
+        if let WasmGuestSave::Held(_) = &newest.value {
+            generations.replace_at_revision(&newest, WasmGuestSave::Released);
+        }
     }
 }
 
@@ -554,270 +568,531 @@ impl ReplicatedWasmProcessorState {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
+    use std::time::Duration;
+
+    use meticulous::ResultExt as _;
     use nervix_models::{
-        DomainName, FieldName, ModelKind, ModelName, SchemaFingerprint, WasmStateGeneration,
+        CheckpointLineage, HeldMemoryHolder, ModelKind, ModelName, SchemaFingerprint, Unit,
+        WasmStateGenerations, WasmStateResetScope,
     };
-    use nervix_primitives::sync::Arc;
+    use nervix_primitives::publication::ArcSwapOption;
 
     use super::*;
-    use crate::{
-        runtime::{BranchKey, RuntimeState},
-        runtime_schema::RuntimeValue,
+    use crate::runtime::{
+        ScheduledStateIdentity,
+        state_assignment::ScheduledStateAssignment,
+        test_fixtures::{domain, named, string_branch_key},
     };
 
     fn placement() -> RuntimeStatePlacement {
+        placement_in(CheckpointLineage::new(0))
+    }
+
+    /// The branch's place in the checkpoint history `lineage`.
+    fn placement_in(lineage: CheckpointLineage) -> RuntimeStatePlacement {
         RuntimeStatePlacement {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
-            domain: DomainName::parse("test").expect("valid domain"),
+            checkpoint_lineage: lineage.into(),
+            domain: domain("test"),
             state: RuntimeState::WasmProcessor {
                 schema: SchemaFingerprint::from_digest([7; 32]),
                 generation: WasmStateGeneration::FIRST,
             },
             kind: ModelKind::WasmProcessor,
-            identifier: ModelName::parse("filter").expect("valid identifier"),
-            unit: nervix_models::Unit::SINGLE,
-            branch_key: BranchKey::from_fields([(
-                FieldName::parse("tenant").expect("valid identifier"),
-                RuntimeValue::String("acme".to_string()),
-            )])
-            .expect("test branch key must be non-empty")
-            .into(),
+            identifier: named::<ModelName>("filter"),
+            unit: Unit::SINGLE,
+            branch_key: string_branch_key("tenant", "acme"),
         }
     }
 
+    fn unassigned() -> SharedStateAssignment {
+        Arc::new(ArcSwapOption::empty())
+    }
+
+    /// The schedule's assignment of the branch's unit in the lifetimes `generations` names.
+    fn assigned(generations: WasmStateGenerations) -> StdArc<ScheduledStateAssignment> {
+        StdArc::new(ScheduledStateAssignment {
+            checkpoint_lineage: CheckpointLineage::new(0),
+            identity: ScheduledStateIdentity {
+                schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
+                inferencer_model: None,
+                wasm_state_generations: Some(generations),
+            },
+            checkpoint_owners: None,
+        })
+    }
+
+    /// The state of a branch whose guest has saved nothing.
+    fn fresh() -> ReplicatedWasmProcessorState {
+        ReplicatedWasmProcessorState::new(placement(), None, unassigned())
+    }
+
+    fn stored_copy(lsm: u64, payload: Vec<u8>) -> PersistedRuntimeStateEntry {
+        PersistedRuntimeStateEntry {
+            lineage: CheckpointLineage::new(0),
+            lsm,
+            payload,
+        }
+    }
+
+    fn revision(lineage: u64, lsm: u64) -> CheckpointRevision {
+        CheckpointRevision::new(CheckpointLineage::new(lineage), lsm)
+    }
+
     fn node(name: &str) -> ClusterNodeName {
-        ClusterNodeName::parse(name).expect("valid name")
+        named(name)
     }
 
-    fn replicas(names: &[&str]) -> WasmCheckpointBoundary {
-        WasmCheckpointBoundary::assigned(names.iter().map(|name| node(name)).collect())
+    fn newest(state: &ReplicatedWasmProcessorState) -> Option<GuestSave> {
+        state
+            .newest_save()
+            .assured("the branch has not left its unit")
     }
 
-    fn replica_set(names: &[&str]) -> WasmCheckpointReplicas {
-        let WasmCheckpointBoundary::Replicas(replicas) = replicas(names) else {
-            panic!("a non-empty assignment names replicas");
-        };
-        replicas
+    fn observed(
+        state: &ReplicatedWasmProcessorState,
+        replicas: &[&ClusterNodeName],
+    ) -> WasmCheckpointState {
+        state
+            .observe(replicas)
+            .assured("the branch has not left its unit")
+            .checkpoint
+            .state
+    }
+
+    fn runtime(directory: &tempfile::TempDir) -> Runtime {
+        let database = fjall::Database::builder(directory.path())
+            .open()
+            .assured("a new state directory opens");
+        Runtime::with_persistence(Some(database), Duration::from_secs(600))
+            .assured("a runtime opens an empty state store")
+    }
+
+    fn store(runtime: &Runtime) -> &RuntimeStateStore {
+        runtime
+            .inner
+            .state_store
+            .as_ref()
+            .assured("the runtime was started over a state store")
+    }
+
+    fn on_disk(runtime: &Runtime) -> Option<PersistedRuntimeStateEntry> {
+        store(runtime)
+            .latest_snapshot(&placement())
+            .assured("the stored copy reads back whole")
+    }
+
+    /// Write what the periodic write of the branch would.
+    async fn persist(
+        state: &ReplicatedWasmProcessorState,
+        runtime: &Runtime,
+    ) -> RuntimeStateResult<Option<u64>> {
+        state
+            .saves
+            .persist_published(
+                store(runtime),
+                &runtime.inner.executor,
+                &runtime.inner.snapshot_staging,
+            )
+            .await
     }
 
     #[test]
-    fn a_checkpoint_waits_for_every_replica_it_names() {
-        let state =
-            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()));
-        let replicas = replica_set(&["node-2", "node-3"]);
-        let captured = state.capture(
-            vec![1, 2, 3],
-            WasmCheckpointBoundary::Replicas(replicas.clone()),
-        );
-        let lsm = captured.revision();
-
-        assert_eq!(
-            state.replicas_awaiting(&replicas, lsm),
-            BTreeSet::from([node("node-2"), node("node-3")])
-        );
-        state.replication().record(&node("node-2"), lsm);
-        assert_eq!(
-            state.replicas_awaiting(&replicas, lsm),
-            BTreeSet::from([node("node-3")])
-        );
-        state.replication().record(&node("node-3"), lsm);
-        assert!(state.replicas_awaiting(&replicas, lsm).is_empty());
-
-        let older = lsm
-            .checked_sub(1)
-            .expect("the first capture is revision one");
-        state.replication().record(&node("node-3"), older);
-        assert!(
-            state.replicas_awaiting(&replicas, lsm).is_empty(),
-            "an older report must not lower the progress a replica already reported"
-        );
-    }
-
-    #[test]
-    fn a_checkpoint_restores_raw_guest_bytes() {
-        let initial = PersistedRuntimeStateEntry {
-            lineage: nervix_models::CheckpointLineage::new(0),
-            lsm: 7,
-            payload: vec![9, 8, 7],
-        };
+    fn a_stored_copy_restores_the_guests_own_bytes() {
         let state = ReplicatedWasmProcessorState::new(
             placement(),
-            Some(initial),
-            Arc::new(ArcSwapOption::empty()),
+            Some(stored_copy(7, vec![9, 8, 7])),
+            unassigned(),
         );
 
-        let saved = state.restore_guest_state();
-        let restorable = saved
-            .restorable()
-            .expect("a persisted payload must be restorable");
+        let saved = newest(&state).assured("a stored copy is the branch's newest save");
+        let restorable = saved.restorable().assured("the guest saved three bytes");
         assert_eq!(restorable.bytes, [9_u8, 8, 7].as_slice());
         assert_eq!(restorable.revision, 7);
-    }
-
-    /// Guest state is saved after every callback. Keeping it for persistence, replication and the
-    /// next guest instance must not copy the whole guest buffer each time.
-    #[test]
-    fn a_capture_keeps_the_saved_buffer_without_copying_it() {
-        let state =
-            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()));
-        let guest_state = vec![7_u8; 4_096];
-        let saved_buffer = guest_state.as_ptr();
-        let captured = state.capture(guest_state, WasmCheckpointBoundary::LocalStorage);
-        assert_eq!(
-            captured.saved().bytes().as_ptr(),
-            saved_buffer,
-            "capturing guest state copied the whole guest buffer"
+        assert!(
+            !state.saves.generations.holds_unsaved_publication(),
+            "the disk already holds what was read from it"
         );
-
-        let durable = state.record_locally_durable(captured);
-        state.commit(durable.completed());
         assert_eq!(
-            state.restore_guest_state().bytes().as_ptr(),
-            saved_buffer,
-            "committing guest state copied the whole guest buffer"
+            state.save(vec![6]),
+            8,
+            "the next save takes the next revision"
         );
     }
 
-    /// Only a checkpoint that reached its boundary is what a new guest instance restores. A capture
-    /// on its way, and one that failed, leave the committed checkpoint in place, and a failed
-    /// revision is never stamped on a later capture.
-    #[test]
-    fn only_a_completed_checkpoint_becomes_the_committed_checkpoint() {
-        let state =
-            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()));
-        assert_eq!(state.inspection().state.stage, WasmCheckpointStage::Empty);
-        let first = state.capture(vec![1], WasmCheckpointBoundary::LocalStorage);
-        assert_eq!(state.progress(), WasmCheckpointProgress::Captured);
-        let captured = state.inspection().state;
-        assert_eq!(captured.stage, WasmCheckpointStage::Captured);
-        assert_eq!(captured.committed_revision, None);
-        assert_eq!(captured.required_replicas, Some(0));
-        assert_eq!(captured.confirmed_replicas, Some(0));
-        let first = state.record_locally_durable(first);
-        assert_eq!(state.progress(), WasmCheckpointProgress::LocallyDurable);
-        assert_eq!(
-            state.inspection().state.stage,
-            WasmCheckpointStage::LocallyDurable
-        );
-        state.commit(first.completed());
-        assert_eq!(state.progress(), WasmCheckpointProgress::Committed);
-        assert_eq!(
-            state.inspection().state.stage,
-            WasmCheckpointStage::ReplicaConfirmed
-        );
-        assert_eq!(state.committed_revision(), 1);
+    /// The guest is saved after every callback. Keeping the save for the next guest instance, the
+    /// replicas, an inspection and the disk must not copy the guest's whole buffer each time.
+    #[nervix_primitives::test]
+    async fn every_reader_of_a_save_shares_the_guests_buffer() {
+        let state = fresh();
+        let bytes = vec![7_u8; 4_096];
+        let buffer = bytes.as_ptr();
+        assert_eq!(state.save(bytes), 1);
 
-        let failed = state.capture(vec![2], replicas(&["node-2"]));
-        let failed = state.record_locally_durable(failed);
-        let awaiting = state.inspection().state;
-        assert_eq!(awaiting.stage, WasmCheckpointStage::LocallyDurable);
-        assert_eq!(awaiting.required_replicas, Some(1));
-        assert_eq!(awaiting.confirmed_replicas, Some(0));
-        assert_eq!(failed.revision(), 2);
-        state.record_failed();
-        assert_eq!(state.progress(), WasmCheckpointProgress::Failed);
-        let failed_inspection = state.inspection().state;
-        assert_eq!(failed_inspection.stage, WasmCheckpointStage::Failed);
-        assert_eq!(failed_inspection.committed_revision, NonZeroU64::new(1));
-        assert_eq!(state.committed_revision(), 1);
-        assert_eq!(state.restore_guest_state().bytes(), [1_u8].as_slice());
-        assert_eq!(
+        let restored = newest(&state).assured("the guest saved once");
+        assert_eq!(restored.bytes().as_ptr(), buffer);
+        let inspected = state
+            .observe(&[])
+            .assured("the branch has not left its unit")
+            .newest
+            .assured("the guest saved once");
+        assert_eq!(inspected.bytes().as_ptr(), buffer);
+        let archived = state
+            .held_beyond(None)
+            .assured("the store holds no copy of the save");
+        assert_eq!(archived.bytes().as_ptr(), buffer);
+        let writing = WritingSave {
+            state: restored.state.clone(),
+            _permit: state.saves.codec.write_permit().await,
+        };
+        assert_eq!(writing.as_ref().as_ptr(), buffer);
+
+        let next = fresh();
+        next.carry_over(&state);
+        let carried = newest(&next).assured("the former state held a save");
+        assert_eq!(carried.bytes().as_ptr(), buffer);
+    }
+
+    /// A guest that could not save goes on from the save before it, and the failure shows until the
+    /// guest saves again. A failed save takes no revision.
+    #[test]
+    fn a_failed_save_keeps_the_one_before_it_the_newest() {
+        let state = fresh();
+        state.record_failed_save();
+        let first_failed = observed(&state, &[]);
+        assert!(first_failed.latest_save_failed);
+        assert_eq!(first_failed.published_revision, None);
+        assert!(newest(&state).is_none());
+
+        assert_eq!(state.save(vec![1]), 1);
+        assert!(!observed(&state, &[]).latest_save_failed);
+        state.record_failed_save();
+        let failed = observed(&state, &[]);
+        assert!(failed.latest_save_failed);
+        assert_eq!(failed.published_revision, NonZeroU64::new(1));
+        let kept = newest(&state).assured("the save before the failed one stays");
+        assert_eq!(kept.bytes(), [1_u8].as_slice());
+
+        assert_eq!(state.save(vec![2]), 2);
+        let saved = observed(&state, &[]);
+        assert!(!saved.latest_save_failed);
+        assert_eq!(saved.published_revision, NonZeroU64::new(2));
+    }
+
+    /// An inspection names the newest save in memory, the newest one on the disk and what each
+    /// assigned replica reported, in the schedule's order, whether or not a replica reported yet.
+    #[test]
+    fn an_inspection_reports_memory_the_disk_and_each_replica() {
+        let state = fresh();
+        let nearby = node("node-2");
+        let remote = node("node-1");
+        let replicas = [&nearby, &remote];
+        let nothing = observed(&state, &replicas);
+        assert_eq!(nothing.published_revision, None);
+        assert_eq!(nothing.persisted_revision, None);
+        let mut progress = Vec::new();
+        for replica in &nothing.replicas {
+            progress.push((replica.node.as_str(), replica.replicated_revision));
+        }
+        assert_eq!(progress, [("node-2", None), ("node-1", None)]);
+
+        for saved in 1..=3 {
+            state.save(vec![saved]);
+        }
+        state.saves.generations.record_persisted(2);
+        state.replication().record(&remote, 1);
+        state.replication().record(&node("node-9"), 3);
+        let inspected = observed(&state, &replicas);
+        assert_eq!(inspected.generation, WasmStateGeneration::FIRST);
+        assert_eq!(inspected.published_revision, NonZeroU64::new(3));
+        assert_eq!(inspected.persisted_revision, NonZeroU64::new(2));
+        let mut progress = Vec::new();
+        for replica in &inspected.replicas {
+            progress.push((replica.node.as_str(), replica.replicated_revision));
+        }
+        assert_eq!(progress, [("node-2", None), ("node-1", NonZeroU64::new(1))]);
+    }
+
+    /// A guest that has saved nothing leaves nothing to restore, offer, archive or write. A copy at
+    /// revision zero, which a transfer leaves for such a branch, means the same.
+    #[nervix_primitives::test]
+    async fn a_guest_that_saved_nothing_leaves_nothing_to_copy() {
+        let directory = tempfile::tempdir().assured("the state directory opens");
+        let runtime = runtime(&directory);
+        for initial in [None, Some(stored_copy(0, Vec::new()))] {
+            let state = ReplicatedWasmProcessorState::new(placement(), initial, unassigned());
+            assert!(newest(&state).is_none());
+            assert_eq!(state.held_revision(), None);
+            assert!(state.held_beyond(None).is_none());
+            assert_eq!(state.resident_revision(), Some(revision(0, 0)));
+            state.offer_newest();
+            assert_eq!(state.offered_revision(), None);
+            assert_eq!(
+                persist(&state, &runtime)
+                    .await
+                    .assured("there is nothing to write"),
+                None
+            );
             state
-                .published_save_after(Some(1))
-                .map(|save| save.revision()),
-            Some(2),
-            "a replica keeps being offered the newest checkpoint on this node's storage"
-        );
-        assert_eq!(state.latest_save().revision(), 1);
-
-        let retried = state.capture(vec![3], WasmCheckpointBoundary::LocalStorage);
-        assert_eq!(retried.revision(), 3);
+                .store_offered(store(&runtime))
+                .await
+                .assured("there is nothing to write");
+            assert_eq!(on_disk(&runtime), None);
+            assert_eq!(state.save(vec![1]), 1);
+        }
     }
 
-    #[test]
-    fn failure_before_capture_keeps_the_committed_revision_without_claiming_a_new_one() {
-        let state =
-            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()));
-        state.record_failed();
-        let failed = state.inspection().state;
-        assert_eq!(failed.stage, WasmCheckpointStage::Failed);
-        assert_eq!(failed.committed_revision, None);
-        assert_eq!(failed.latest_revision, None);
-        assert_eq!(failed.required_replicas, None);
-
-        let captured = state.capture(vec![1], WasmCheckpointBoundary::LocalStorage);
-        let durable = state.record_locally_durable(captured);
-        state.commit(durable.completed());
-        state.record_failed();
-        let failed = state.inspection().state;
-        assert_eq!(failed.stage, WasmCheckpointStage::Failed);
-        assert_eq!(failed.committed_revision, NonZeroU64::new(1));
-        assert_eq!(failed.latest_revision, None);
-
-        state.capture(vec![2], WasmCheckpointBoundary::LocalStorage);
-        state.record_failed();
-        let failed_capture = state.inspection().state;
-        assert_eq!(failed_capture.stage, WasmCheckpointStage::Failed);
-        assert_eq!(failed_capture.committed_revision, NonZeroU64::new(1));
-        assert_eq!(failed_capture.latest_revision, NonZeroU64::new(2));
-    }
-
-    #[test]
-    fn inspection_counts_only_replica_reports_for_the_current_revision() {
-        let state =
-            ReplicatedWasmProcessorState::new(placement(), None, Arc::new(ArcSwapOption::empty()));
-        let captured = state.capture(vec![1], replicas(&["node-2", "node-3"]));
-        let durable = state.record_locally_durable(captured);
-        state.replication().record(&node("node-2"), 1);
-        let inspection = state.inspection().state;
-        assert_eq!(inspection.required_replicas, Some(2));
-        assert_eq!(inspection.confirmed_replicas, Some(1));
-        state.replication().record(&node("node-3"), 1);
-        assert_eq!(state.inspection().state.confirmed_replicas, Some(2));
-        state.commit(durable.completed());
+    /// The disk receives the newest save, which covers every one before it, and receives it once.
+    /// What a replica was told of is stored before the replica is answered.
+    #[nervix_primitives::test]
+    async fn a_write_stores_the_newest_save_once() {
+        let directory = tempfile::tempdir().assured("the state directory opens");
+        let runtime = runtime(&directory);
+        let state = fresh();
+        for saved in 1..=3 {
+            state.save(vec![saved]);
+        }
+        assert_eq!(state.offered_revision(), None);
         assert_eq!(
-            state.inspection().state.stage,
-            WasmCheckpointStage::ReplicaConfirmed
+            persist(&state, &runtime).await.assured("the store is open"),
+            Some(3)
+        );
+        assert_eq!(on_disk(&runtime), Some(stored_copy(3, vec![3])));
+        assert_eq!(state.offered_revision(), Some(revision(0, 3)));
+        assert_eq!(
+            persist(&state, &runtime).await.assured("the store is open"),
+            None,
+            "the disk already holds the newest save"
         );
 
-        let next = state.capture(vec![2], replicas(&["node-2", "node-3"]));
-        assert_eq!(state.inspection().state.confirmed_replicas, Some(0));
-        state.record_locally_durable(next);
+        state.save(vec![4]);
+        state
+            .store_offered(store(&runtime))
+            .await
+            .assured("the store is open");
         assert_eq!(
-            state.inspection().state.committed_revision,
-            NonZeroU64::new(1)
+            on_disk(&runtime),
+            Some(stored_copy(3, vec![3])),
+            "the stored copy already covers what the replicas were told of"
         );
+        state.offer_newest();
+        state.save(vec![5]);
+        state
+            .store_offered(store(&runtime))
+            .await
+            .assured("the store is open");
+        assert_eq!(on_disk(&runtime), Some(stored_copy(5, vec![5])));
+        assert!(!state.saves.generations.holds_unsaved_publication());
     }
 
-    #[test]
-    fn a_checkpoint_follows_replaced_replicas_but_never_completes_with_fewer() {
-        let promised = replica_set(&["node-2"]);
+    /// An owner that starts again begins a checkpoint history of its own. The copy on its disk, and
+    /// the one a replica holds, still belong to the history before it. The replica is answered with a
+    /// copy of the present history, also when the guest has saved nothing since the start.
+    #[nervix_primitives::test]
+    async fn a_restarted_owner_answers_with_a_copy_of_its_own_history() {
+        let directory = tempfile::tempdir().assured("the state directory opens");
+        let runtime = runtime(&directory);
+        let before = fresh();
+        before.save(vec![1]);
+        before.save(vec![2]);
+        persist(&before, &runtime)
+            .await
+            .assured("the store is open");
+        let kept = on_disk(&runtime).assured("the owner stored its save before it ended");
+        assert_eq!(kept, stored_copy(2, vec![2]));
 
-        let replaced = promised
-            .clone()
-            .followed(replicas(&["node-3"]))
-            .expect("a replaced replica is followed");
-        assert_eq!(replaced, replica_set(&["node-3"]));
-
+        let restarted = ReplicatedWasmProcessorState::new(
+            placement_in(CheckpointLineage::new(1)),
+            Some(kept),
+            unassigned(),
+        );
+        assert_eq!(restarted.offered_revision(), Some(revision(1, 2)));
+        restarted
+            .store_offered(store(&runtime))
+            .await
+            .assured("the store is open");
         assert_eq!(
-            promised
-                .clone()
-                .followed(WasmCheckpointBoundary::LocalStorage),
-            Err(WasmCheckpointReplicasShrunk {
-                required: 1,
-                assigned: 0,
+            on_disk(&runtime),
+            Some(PersistedRuntimeStateEntry {
+                lineage: CheckpointLineage::new(1),
+                ..stored_copy(2, vec![2])
             })
         );
+    }
+
+    /// A branch that left its unit keeps its save in memory until the disk holds it. From then on
+    /// its state names no save of its own, and no guest instance silently starts over from nothing.
+    #[test]
+    fn a_departed_branch_keeps_its_save_until_the_disk_holds_it() {
+        let state = fresh();
+        state.save(vec![1]);
+        state.save(vec![2]);
+        state.saves.generations.record_persisted(1);
+        state.leave_memory();
+        assert_eq!(state.held_revision(), Some(revision(0, 2)));
+        let kept = newest(&state).assured("the disk holds an older save");
+        assert_eq!(kept.bytes(), [2_u8].as_slice());
+
+        state.saves.generations.record_persisted(2);
+        state.leave_memory();
+        assert_eq!(state.held_revision(), None);
+        assert_eq!(state.resident_revision(), None);
         assert_eq!(
-            replica_set(&["node-2", "node-3"]).followed(replicas(&["node-3"])),
-            Err(WasmCheckpointReplicasShrunk {
-                required: 2,
-                assigned: 1,
-            })
+            state.offered_revision(),
+            Some(revision(0, 2)),
+            "the replicas are still told of the stored save"
+        );
+        assert!(state.observe(&[]).is_none());
+        assert!(state.held_beyond(None).is_none());
+        let refused = state
+            .newest_save()
+            .err()
+            .assured("the save is on the disk alone");
+        assert!(matches!(
+            refused.current_context(),
+            StateReplicationError::Superseded { .. }
+        ));
+    }
+
+    /// A reset ends a lifetime while its last write is still on its way. Once the schedule names
+    /// the next lifetime the write stores nothing, and the save it was for leaves memory with the
+    /// lifetime.
+    #[nervix_primitives::test]
+    async fn a_lifetime_a_reset_ended_writes_nothing_more_and_leaves_memory() {
+        let directory = tempfile::tempdir().assured("the state directory opens");
+        let runtime = runtime(&directory);
+        let mut generations = WasmStateGenerations::first();
+        let assignment: SharedStateAssignment =
+            Arc::new(ArcSwapOption::from(Some(assigned(generations.clone()))));
+        let state = ReplicatedWasmProcessorState::new(placement(), None, assignment.clone());
+        state.save(vec![1]);
+        assert_eq!(
+            persist(&state, &runtime).await.assured("the store is open"),
+            Some(1),
+            "the schedule names the lifetime"
+        );
+
+        state.save(vec![2]);
+        generations.begin_reset(&WasmStateResetScope::AllBranches);
+        assignment.store(Some(assigned(generations)));
+        assert_eq!(
+            persist(&state, &runtime).await.assured("the store is open"),
+            None
+        );
+        assert_eq!(on_disk(&runtime), Some(stored_copy(1, vec![1])));
+
+        state.end_lifetime();
+        assert_eq!(state.held_revision(), None);
+        assert!(state.observe(&[]).is_none());
+        assert!(
+            state.newest_save().is_err(),
+            "nothing restores a save of the ended lifetime"
         );
         assert_eq!(
-            promised.followed(replicas(&["node-2", "node-3"])),
-            Ok(replica_set(&["node-2", "node-3"]))
+            persist(&state, &runtime).await.assured("the store is open"),
+            None
         );
+    }
+
+    /// The node counts the newest save, and an earlier one for exactly as long as something reads
+    /// it.
+    #[nervix_primitives::test]
+    async fn a_node_counts_the_newest_save_and_those_still_read() {
+        let directory = tempfile::tempdir().assured("the state directory opens");
+        let runtime = runtime(&directory);
+        let counted = || {
+            runtime
+                .executor()
+                .held_memory()
+                .report()
+                .bytes_of(HeldMemoryHolder::State)
+        };
+        assert_eq!(counted(), Some(0));
+        let state = ReplicatedWasmProcessorState::counted(
+            placement(),
+            Some(stored_copy(1, vec![0; 100])),
+            unassigned(),
+            &runtime,
+        );
+        assert_eq!(counted(), Some(100), "a restored save counts too");
+        state.save(vec![0; 1_000]);
+        assert_eq!(counted(), Some(1_000));
+
+        let reading = newest(&state).assured("the guest saved");
+        state.save(vec![0; 10]);
+        assert_eq!(counted(), Some(1_010), "the save being read still counts");
+        let next = ReplicatedWasmProcessorState::counted(placement(), None, unassigned(), &runtime);
+        next.carry_over(&state);
+        assert_eq!(
+            counted(),
+            Some(1_010),
+            "two states that share a save count it once"
+        );
+        drop(reading);
+        assert_eq!(counted(), Some(10));
+        drop(state);
+        assert_eq!(counted(), Some(10));
+        drop(next);
+        assert_eq!(counted(), Some(0));
+    }
+
+    /// A unit that returns to this node goes on from the save the node kept, as the first of the
+    /// history it owns the unit in now. A former state without a save in memory adds none.
+    #[test]
+    fn a_kept_save_becomes_the_newest_of_the_next_history() {
+        let former = fresh();
+        for saved in 1..=5 {
+            former.save(vec![saved]);
+        }
+        let next = ReplicatedWasmProcessorState::new(
+            placement_in(CheckpointLineage::new(1)),
+            None,
+            unassigned(),
+        );
+        next.carry_over(&former);
+        assert_eq!(next.held_revision(), Some(revision(1, 1)));
+        let kept = newest(&next).assured("the former state held a save");
+        assert_eq!(kept.bytes(), [5_u8].as_slice());
+        assert!(
+            next.saves.generations.is_live_dirty(),
+            "the replicas of the new history are owed the save"
+        );
+
+        former.saves.generations.record_persisted(5);
+        former.leave_memory();
+        for without in [&former, &fresh()] {
+            let next = ReplicatedWasmProcessorState::new(
+                placement_in(CheckpointLineage::new(1)),
+                None,
+                unassigned(),
+            );
+            next.carry_over(without);
+            assert_eq!(next.held_revision(), None);
+        }
+    }
+
+    /// A backup reads a save from memory only when the store holds nothing as new. The history a
+    /// copy belongs to decides before its revision does.
+    #[test]
+    fn a_save_is_ahead_of_the_store_by_history_before_revision() {
+        let state = ReplicatedWasmProcessorState::new(
+            placement_in(CheckpointLineage::new(1)),
+            None,
+            unassigned(),
+        );
+        state.save(vec![1]);
+        state.save(vec![2]);
+        for behind in [None, Some(revision(0, 9)), Some(revision(1, 1))] {
+            let ahead = state
+                .held_beyond(behind)
+                .assured("the store holds an older copy");
+            assert_eq!(ahead.revision().get(), 2);
+        }
+        for covering in [revision(1, 2), revision(2, 1)] {
+            assert!(state.held_beyond(Some(covering)).is_none());
+        }
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "wasm_state_shuttle_tests.rs"]
+mod shuttle_tests;

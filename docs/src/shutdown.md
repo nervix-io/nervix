@@ -597,16 +597,17 @@ Terminal teardown then ends every producer still attached with `shutting down`, 
 whose acknowledgement is still unresolved as of unknown outcome with cause `interrupted`.
 
 A raw quiesce buffer is not part of the save. Payloads that a `BUFFER` mode retained during an
-earlier hold are outside runtime graph work: a shutdown does not replay them, the save reports them
-as cut, and they are discarded and counted as dropped when the ingestor stops. A retained payload
-whose unfolding was still waiting for a data-path permit stays in the buffer, so the stop ends that
-wait at once and discards it with the rest. A live payload an ingestor handed over, such as a batch
-it read, a paced poll or a WebSocket endpoint frame in `MODE NO ACK`, whose unfolding is still
-waiting for a data-path permit is work its ingestor admitted, so the save waits for it like work
-already admitted into the graph, and so is a client producer's batch from its admission until its
-rows are handed to the ingestor's routes. A payload the stop of its ingestor still finds waiting is
-not delivered and its positions stay unconfirmed: a transport that keeps positions presents it
-again, and one that keeps none loses it with the rest of its ingestor's in-flight input.
+earlier hold and no copy of the ingestor has delivered yet are outside runtime graph work: a
+shutdown does not replay them, the save reports them as cut, and they are discarded and counted as
+dropped when the ingestor stops. A retained payload whose unfolding was still waiting for a
+data-path permit stays in the buffer, so the stop ends that wait at once and discards it with the
+rest. A live payload an ingestor handed over, such as a batch it read, a paced poll or a WebSocket
+endpoint frame in `MODE NO ACK`, whose unfolding is still waiting for a data-path permit is work its
+ingestor admitted, so the save waits for it like work already admitted into the graph, and so is a
+client producer's batch from its admission until its rows are handed to the ingestor's routes. A
+payload the stop of its ingestor still finds waiting, with none of its messages decoded, is not
+delivered and its positions stay unconfirmed: a transport that keeps positions presents it again,
+and one that keeps none loses it with the rest of its ingestor's in-flight input.
 
 ## Saving What The Node Holds
 
@@ -764,7 +765,7 @@ the execution is about to cut, and reports each cut at `warn` with its `domain`,
 | Log message | Kinds | What was cut |
 | --- | --- | --- |
 | `graceful shutdown cut held work that has no saved form yet` | `required_wait_messages`, `emitter_undelivered`, `reorderer_rows`, `correlator_records`, `relay_batches`, `node_batches` | Held work whose kind has no saved form yet |
-| `graceful shutdown ended an ingestor's session and cut the payloads its pause retained` | `ingestor_pause_buffer` | Payloads an ingestor's quiesce buffer retained for a hold still open at the stop |
+| `graceful shutdown ended an ingestor's session and cut the payloads its pause retained` | `ingestor_pause_buffer` | Payloads an ingestor's quiesce buffer still retained at the stop, for a hold still open or from an earlier one |
 | `graceful shutdown cut work that was still in motion as it saved` | `publish_on_the_wire`, `relay_admitting` | A publish a retry put on the wire after the publishes on the wire had ended, or a relay that took a batch while the node looked at what it would cut |
 
 What is cut is negatively acknowledged when the domain's execution stops: an ingestor with external
@@ -786,12 +787,12 @@ background task and writes the partition registry's last membership and activity
 this before waiting for the domain's final checkpoint writes. The task cannot keep a stopped node's
 database open, and a restart or promoted replica reads the last completed branch registry.
 
-A WASM processor branch keeps the acknowledgements of its latest guest callback open until that
-callback's checkpoint reaches stable storage and every assigned replica, and its callback holds the
-work it took until then, so the save waits for that checkpoint as work in motion. The checkpoint has
-no deadline of its own: replicas that are slow while they live cost the save time. A checkpoint that
-cannot complete, because the schedule assigns fewer replicas than it was captured for or the node no
-longer executes the processor, fails and negatively acknowledges what it held.
+A WASM processor branch keeps the acknowledgements of its latest guest callback open until the guest
+has saved and the branch holds that state in memory, and its callback holds the work it took until
+then, so the node's save waits for the callback as work in motion. It waits for no disk and no
+replica at that point: the branch's newest state reaches the disk with its final checkpoint, once
+the branch's task has ended. A guest that cannot save negatively acknowledges what its callback
+held.
 
 No task has a stop limit of its own. Runtime teardown waits for each processor task, and each
 processor task for each of its branch tasks, until it has finished the work in its hands and ended,
@@ -832,24 +833,24 @@ the limit of the node's termination: the shutdown timeout, counted from the end 
 emitters and its ingestors' sources are waited for within that limit too. A task still running when
 that limit passes is ended at once, and a processor task together with every branch task it holds,
 and each task ended there is reported at `warn`, as [Observability](#observability) describes. A
-branch still waiting for its checkpoint therefore never outlives its node: it cannot keep the node's
-runtime database open past terminal teardown, continue a checkpoint, or settle acknowledgements
+WASM branch still in a guest callback therefore never outlives its node: it cannot keep the node's
+runtime database open past terminal teardown, save its guest, or settle acknowledgements
 after the node stopped. Its unreleased acknowledgements are negatively acknowledged, and a restart
-finds whatever that checkpoint had already written to the node's storage, exactly as after a forced
-ending.
+finds the state its guest saved before that callback, as far as its snapshot task wrote it.
 
-A deduplicator, window, stateful inferencer or reorderer branch also has a snapshot task, which
-writes what the branch published last on every snapshot interval and once more as the branch stops.
-That task
-belongs to the runtime, not to its branch task, because it goes on after it: a branch ended at once,
-by an enforced stop or by the limit of the node's termination, before its own stop was reached
+A deduplicator, window, stateful inferencer, reorderer or WASM processor branch also has a snapshot
+task, which writes what the branch published last on every snapshot interval and once more as the
+branch stops. That task belongs to the runtime, not to its branch task, because it goes on after it:
+a branch ended at once by the limit of the node's termination, before its own stop was reached,
 published nothing as it went, so what it published before is the newest state a restart can restore,
 and the snapshot task still writes it. A branch that stops gracefully publishes its state first and
-waits for that write itself. A branch ended at once does not, so the stop of its domain waits for it
-instead. A reorderer branch that stops gracefully publishes that it holds nothing, and that write
-ends before any row the stop cuts is negatively acknowledged, so a restart never finds a row that
-its source also sends again. When an enforced stop ended the domain, the branch leaves its last
-publication as it is, also when it ends by itself before the teardown reaches it.
+waits for that write itself; a WASM branch published it with its last callback. A branch ended at
+once does not wait, so the stop of its domain waits for it instead. A reorderer branch that stops
+gracefully publishes that it holds nothing, and that write ends before any row the stop cuts is
+negatively acknowledged, so a restart never finds a row that its source also sends again. An
+enforced `STOP` of a domain writes nothing more: each branch keeps the last snapshot it took, as [A
+Domain's Stop](#a-domains-stop) describes, and a reorderer branch leaves its last publication as it
+is, also when it ends by itself before the teardown reaches it.
 
 The state a node keeps for a scheduled node's placement has a checkpoint writer of the same kind:
 the materialized records of a relay, on its owner and on each replica, the offsets of a Kafka
@@ -864,15 +865,14 @@ the placement's other tasks.
 
 Once every task of a stopping domain execution has ended, the stop tells each checkpoint writer of
 the domain to make its last write, then waits, with no grace, for those writes and for the last
-write of each of the domain's deduplicator, window, stateful inferencer and reorderer branches, and
-only then completes. `STOP`, a rebuild of the domain's execution and runtime teardown alike
-therefore never
-leave such a write
-running after the domain's stop, and a stopped domain's stored checkpoints are what its state held
-last. A [stopped backup cut](./backup-and-restore-architecture.md#cut-kinds) and a restart read
-them, and the next `START` resumes its branches and domain offsets from them, while it clears
-materialized relay state. Either way the write is finished before terminal teardown releases the
-node's storage, as [Terminal Teardown](#terminal-teardown) describes.
+write of each of the domain's deduplicator, window, stateful inferencer, reorderer and WASM processor
+branches, and only then completes. `STOP`, a rebuild of the domain's execution and runtime teardown
+alike therefore never leave such a write running after the domain's stop, and a stopped domain's
+stored checkpoints are what its state held last. A [stopped backup
+cut](./backup-and-restore-architecture.md#cut-kinds) and a restart read them, and the next `START`
+resumes its branches and domain offsets from them, while it clears materialized relay state. Either
+way the write is finished before terminal teardown releases the node's storage, as [Terminal
+Teardown](#terminal-teardown) describes.
 
 A coordinated WASM state reset is serialized with domain lifecycle, placement, ownership movement,
 resource rebinding, and model mutation by the domain alteration lease and its entity gate. If node
@@ -881,16 +881,16 @@ authoritative; ordinary reset error handling restores the stopped task when it c
 teardown may discard its volatile handoff and negatively acknowledge what it held. Restart then
 restores the old generation. If the reset's `Publishing` schedule wins, the old generation is
 already fenced permanently. The save keeps schedule activation, state storage, replication, and
-interconnect handlers alive so the fresh initial checkpoint and `Ready` publication can finish
+interconnect handlers alive so the fresh branches can start and the `Ready` publication can finish
 within their ordinary bounds. If shutdown ends first, restart observes `Publishing` and resumes the
 new generation rather than restoring the old one.
 
 Read-only WASM state inspection after restart uses the committed schedule's generation and
 retained reset and recovery outcomes. A pre-publication failure leaves the preceding generation
-visible; a published but not yet usable reset remains `PUBLISHING` until its initial checkpoint
-and activation finish. Runtime checkpoint observations from a replaced generation are excluded,
-and a restored checkpoint reports unknown prior replica confirmation when that boundary cannot
-be reconstructed. Inspection never settles an uncertain transaction outcome or resumes a reset.
+visible; a published but not yet usable reset remains `PUBLISHING` until its fresh branches have
+started and its activation finished. Observations of a replaced generation are excluded, and a
+replica counts as holding a branch's state only once it has reported to the restarted owner.
+Inspection never settles an uncertain transaction outcome or resumes a reset.
 
 An admitted Plexus reset is recorded as an ordered transaction effect. If shutdown interrupts the
 command after its effect is recorded, recovery resumes it with the original execution reference;
@@ -1178,14 +1178,16 @@ same schedule publication, and activation publishes the staged checkpoints in th
 former owner's saves, and those of any replica that missed the recovery, belong to the generation it
 replaced, so a node that restarts or rejoins with them never restores, serves, or supplies them to a
 later recovery. A later owner loss therefore resets a branch whose only surviving checkpoints are of
-an earlier generation instead of reviving them. When the processor has replicas, a replica holds
-every checkpoint whose acknowledgements the lost owner released, because the owner released them
-only after its replicas had synchronized the checkpoint, so forced recovery continues each branch
-from at least the state its acknowledged inputs produced. The promoted replica restores every
-staged checkpoint into a guest before the schedule is published, from the module it compiled while
-it was a replica, so the recovery does not wait for the module to compile. A preparation that fails,
-including a guest that cannot restore a staged checkpoint, publishes the recovery with recreated
-state; see [Forced Recovery](./wasm-state.md#forced-recovery).
+an earlier generation instead of reviving them. When the processor has replicas, forced recovery
+continues each branch from the newest copy that reached a surviving node, as for a window or a
+deduplicator. The owner answers an input once the guest's state is saved in its memory and offers
+the newest state to its replicas at most once per publication interval, so the changes made after
+that copy are lost with the owner, normally about one second of them, and no source sends their
+inputs again. The promoted replica restores every staged checkpoint into a guest before the schedule
+is published, from the module it compiled while it was a replica, so the recovery does not wait for
+the module to compile. A preparation that fails, including a guest that cannot restore a staged
+checkpoint, publishes the recovery with recreated state; see [Forced
+Recovery](./wasm-state.md#forced-recovery).
 
 A forced recovery of a stateful inferencer stages, for every branch of the lifecycle it recovers,
 the newest tensor snapshot that survives on the destination or on another node the unit is
@@ -1532,9 +1534,9 @@ once and reported, as [Saving What The Node Holds](#saving-what-the-node-holds) 
 execution no save stopped. An emitter finishes its emitter by the deadline its domain's stop gave
 it, so its own wait ends there, and the node's termination limits that wait too. Once the domain's
 tasks have ended, its stop tells the checkpoint writer of each placement's state to make its last
-write, and waits for those writes and for the last write of each of its deduplicator, window and
-stateful inferencer branches, which a branch ended at once left to its snapshot task, before
-teardown moves to the next domain.
+write, and waits for those writes and for the last write of each of its deduplicator, window,
+stateful inferencer, reorderer and WASM processor branches, which a branch ended at once left to its
+snapshot task, before teardown moves to the next domain.
 
 The routes of an ingestor or a reingestor that divide rows into branches have no limit of their
 own either. A domain's stop ends an ingestor's routes when it stops the ingestor, before the domain's
@@ -1645,8 +1647,8 @@ client as it stops, within that client's own declared deadlines, and a source wh
 answer costs the stop that wait once rather than once for each unit.
 
 Once every domain has stopped, runtime teardown tells the snapshot task of every deduplicator,
-window, stateful inferencer and reorderer branch that is still waiting for its branch, one no domain
-stop ended, to write what that
+window, stateful inferencer, reorderer and WASM processor branch that is still waiting for its
+branch, one no domain stop ended, to write what that
 branch published last, and every checkpoint writer no domain stop told to make its last write, and
 waits for all of them. A snapshot task and a checkpoint writer hold the runtime and its storage,
 so these waits, the domain's and this one, are what keep the node database from being released
@@ -1679,6 +1681,12 @@ Closing a Kafka offset replica task also cancels its pending revision request or
 stream immediately. A partially received or cancelled conversion never publishes a checkpoint or
 acknowledges its revision. Native conversion checks cancellation between entries and before
 publication; the replica's assignment token still fences installation if ownership changed.
+
+A replica task of any other state finishes the round it is in before it ends, so it still takes the
+copies a live owner is sending it. An owner that is gone holds up no stop: once membership drops it,
+every request to it ends, the opening of a copy's stream included, and a task that was told to stop
+does not wait for the owner's return, as [Liveness And
+Deadlines](./interconnect.md#liveness-and-deadlines) describes.
 
 A replica that has to acknowledge a copy to an owner that left the cluster waits for the owner's
 return, whatever kind of state it copies. Telling its replica task to stop ends that wait at once,
@@ -1829,10 +1837,10 @@ strongly consistent, selected runtime state is checkpointed, and the hot path is
 | Committed control-plane state: models, schedules, domain lifecycle, cordons, users, resources | Reopens from the committed generation | Reopens from the last committed generation; nothing acknowledged is lost |
 | Published consensus snapshots | Reopen from the current manifest; a marked installation is finished before state is exposed | Reopen from the current manifest; a marked installation is redone before state is exposed |
 | Durable handoff and forced-recovery preparations | Preserved, then reconciled or activated | Preserved, then reconciled or activated |
-| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, including a branch an enforced stop ended; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are sealed to quota-owned files and written as segments synchronized before their header | Reopen at the last completed periodic checkpoint; a window continues without the rows it confirmed after that checkpoint, which no source sends again |
-| Stateful inferencer tensors | The branch's final published tensor generation is persisted before its stop completes, including a branch an enforced stop ended; `STOP` and `START` retain it | Reopen at the newest surviving snapshot for the same model identity and branch incarnation; admitted inputs after that snapshot are not replayed |
+| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, also when the limit of the node's termination ended it; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are sealed to quota-owned files and written as segments synchronized before their header | Reopen at the last completed periodic checkpoint; a window continues without the rows it confirmed after that checkpoint, which no source sends again |
+| Stateful inferencer tensors | The branch's final published tensor generation is persisted before its stop completes, also when the limit of the node's termination ended it; `STOP` and `START` retain it | Reopen at the newest surviving snapshot for the same model identity and branch incarnation; admitted inputs after that snapshot are not replayed |
 | Rows a reorderer holds | Cut and negatively acknowledged; the branch's last snapshot is an empty one, so none returns beside the row its source sends again | Continue, in order, from the newest surviving snapshot. Rows taken in after it come again only from a source that waits for their acknowledgement; a row of the snapshot that such a source sends again is passed on twice |
-| WASM guest-state checkpoints | Every checkpoint that released an acknowledgement is already synchronized | Reopen at the newest checkpoint on the node's storage, which covers every acknowledged input |
+| WASM guest state | Each branch's newest state, which its guest saved after its last callback, is written before its domain's stop completes, also when the limit of the node's termination ended the branch; `STOP` and `START` retain it | Reopens at the last completed periodic checkpoint; the changes made after it are lost, although their inputs were acknowledged, and no source sends those again |
 | Restored backup state: materialized relay rows, WASM guest saves, Kafka domain offsets, branch lifecycle, deduplicator keys and window state | A restore synchronizes a complete chunked namespace and its atomic active-generation pointer before releasing the stopped domain's START gate or resuming its archived lifecycle | Reopens pointer and checkpoints from one complete database view on each assigned owner and replica; a durable pointer alone does not release an incomplete replicated installation gate. A resumed domain retains every restored kind. A normal START continues saved guest state, ingestor positions, branch incarnations, deduplicator keys and windows, and resets materialized rows |
 | External ingestor offsets and emitter commits | Complete when the drain succeeds | Only the external connector's own delivery and transaction guarantee applies |
 | Relay batches, queued payload attempts, suspended work, ACK guards, ACK tokens, ACK maps, handoff payloads, gate leases, clock progress | The drain tries to resolve them before its deadline | Volatile; lost |
@@ -1861,6 +1869,10 @@ relay is: its periodic and stopping checkpoints seal in bounded pieces to a quot
 its segments are synchronized before the header that selects them, so a restored window larger
 than the bulk memory budget survives a graceful restart with the rows it admitted afterwards.
 
+The graceful column does not hold for a domain's enforced `STOP`: a deduplicator, window, stateful
+inferencer or WASM processor branch it ends keeps the last snapshot it took before the stop, as
+after a forced ending.
+
 `COLLECT_VEC` and `COLLECT_ARRAY` use those retained input and argument columns, including
 list-valued arguments. Their sequence order survives with the window's rows through stop/start,
 restart, planned handoff and restore; promotion continues from the checkpoint the replica holds.
@@ -1882,19 +1894,17 @@ Durability is not uniform across those rows, and the difference is operationally
   exact counts are guaranteed only for checkpoints known durable before the kill. Segmented
   checkpoints, those of materialized relays and of windows beyond one snapshot section, synchronize
   their segments and then their header, so a power loss keeps the previous complete checkpoint.
-- A WASM guest-state checkpoint is synchronized, on the branch's owner and on every replica the
-  schedule assigns, before the ingestor acknowledgements it covers are released, so every checkpoint
-  that released an acknowledgement survives a host power loss. Checkpoints that branches take at the
-  same time share one synchronization. See
-  [Failure At Each Boundary](wasm-state.md#failure-at-each-boundary) and
+- WASM guest state is one of those periodic checkpoints, whatever its size, and no acknowledgement
+  waits for it. A replica synchronizes its copy before it reports that it holds it, as it does for
+  every kind of state. See [Failure At Each Boundary](wasm-state.md#failure-at-each-boundary) and
   [WASM Processor Guests](wasm-processor-guests.md#recovery-replay-and-duplicates) for what a
   recovered branch continues from and which inputs its ingestor redelivers.
 
 Branch-local processor state survives only to its latest publication. A branch task that an enforced
 stop or a forced exit ends keeps what it had published and loses the changes it made afterwards.
-Stateful inference publishes after every admitted batch. Eviction publishes an empty final
-generation, so a returning branch begins with `INITIALIZE`; dropping the inferencer removes its
-snapshots. A reorderer publishes the rows it holds at most once per
+Stateful inference publishes after every admitted batch, and a WASM guest after every callback. An
+inferencer's eviction publishes an empty final generation, so a returning branch begins with
+`INITIALIZE`; dropping the inferencer removes its snapshots. A reorderer publishes the rows it holds at most once per
 `--runtime-state-publication-interval` while they change, and once that it holds none after it has
 released them. A row it released after its last publication is still in that copy, so a branch that
 continues from the copy releases the row again; [Held Rows When A Node Is

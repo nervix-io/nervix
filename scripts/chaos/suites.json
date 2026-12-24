@@ -350,6 +350,13 @@
           "run": ["kept-connections", "--nodes", "3"]
         },
         {
+          "id": "kept-records",
+          "shard": 2,
+          "budget_minutes": 12,
+          "note": "An MQTT load while alterations outlast the pause of the ingestor that reads it",
+          "run": ["kept-records"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,
@@ -864,6 +871,13 @@
           "run": ["stopped-intake", "--nodes", "3"]
         },
         {
+          "id": "stopped-rate-limit",
+          "shard": 6,
+          "budget_minutes": 10,
+          "note": "an excess record is refused when read and accepted orders survive a STOP",
+          "run": ["stopped-rate-limit", "--nodes", "3"]
+        },
+        {
           "id": "stopped-poll-1",
           "shard": 6,
           "budget_minutes": 10,
@@ -993,6 +1007,20 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of a replica that got no more copies once a graph node's state was replaced: by a schema change taken back, a new deduplication key, another model version or a guest state reset",
           "run": ["replaced-state"]
+        },
+        {
+          "id": "wasm-replica-loss",
+          "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of State Replication 05",
+          "run": ["wasm-replica-loss"]
+        },
+        {
+          "id": "wasm-reset-owner-loss",
+          "shard": 3,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a replica that took copies of a reset state for ones it already held",
+          "run": ["wasm-reset-owner-loss"]
         },
         {
           "id": "held-rows",

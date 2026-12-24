@@ -2082,10 +2082,9 @@ impl RelayProcessorNode {
                     ) else {
                         return;
                     };
-                    let output_key = branch.key.clone();
-                    // Every timeout callback is completed by its own checkpoint, so a later
-                    // callback that ends the instance never takes the decisions of an earlier one,
-                    // which no checkpoint has covered yet, down with it.
+                    // Every timeout callback is completed on its own, so a later callback that ends
+                    // the instance never takes the decisions of an earlier one, or the state it
+                    // left, down with it.
                     for timeout in due_timeouts {
                         nervix_primitives::task::consume_budget().await;
                         let Some(live) = instance.as_mut() else {
@@ -2117,78 +2116,20 @@ impl RelayProcessorNode {
                             );
                             break;
                         }
-                        let mut holds = WasmCheckpointHolds::default();
-                        match timeout_result {
-                            Ok(outputs) => {
-                                let dispatch = dispatch_wasm_output_envelopes(
-                                    WasmOutputContext {
-                                        branch: &mut *branch,
-                                        node_kind: self.kind,
-                                        processor: &self.processor,
-                                        output_routes: &mut *output_routes,
-                                        input_schema: &schemas.input,
-                                        output_schemas: &schemas.outputs,
-                                        key: &output_key,
-                                        module: &instance
-                                            .as_ref()
-                                            .verified(
-                                                "the let-else above found this branch's instance, \
-                                                 and only a completed callback ends it",
-                                            )
-                                            .module,
-                                        callback: WasmCallbackOutput::Timeout,
-                                        result_roots,
-                                        execution_now: now,
-                                    },
-                                    outputs,
-                                    ack_map,
-                                    &mut holds,
-                                )
-                                .await;
-                                if let Err(error) = dispatch {
-                                    branch.runtime.handle_internal_processor_error_for_acks(
-                                        &branch.domain,
-                                        self.kind,
-                                        &self.processor,
-                                        holds.acks(),
-                                        &error,
-                                    );
-                                }
-                            }
-                            Err(error) => {
-                                let reporting = WasmCallbackReporting {
-                                    runtime: &branch.runtime,
-                                    domain: &branch.domain,
-                                    node_kind: self.kind,
-                                    processor: &self.processor,
-                                    routing: branch.routing_snapshot.as_deref(),
-                                    key: &branch.key,
-                                    execution_now: now,
-                                };
-                                reporting
-                                    .fail_callback(error, instance, ack_map, &mut holds)
-                                    .await;
-                            }
-                        }
-                        let reporting = WasmCallbackReporting {
-                            runtime: &branch.runtime,
-                            domain: &branch.domain,
+                        WasmCallbackCompletion {
+                            branch: &mut *branch,
                             node_kind: self.kind,
                             processor: &self.processor,
-                            routing: branch.routing_snapshot.as_deref(),
-                            key: &branch.key,
+                            output_routes: &mut *output_routes,
+                            input_schema: &schemas.input,
+                            output_schemas: &schemas.outputs,
+                            replicated_state,
+                            callback: WasmCallbackOutput::Timeout,
+                            result_roots,
                             execution_now: now,
-                        };
-                        reporting
-                            .complete_callback(
-                                &self.remote_ack_timing,
-                                replicated_state,
-                                instance,
-                                ack_map,
-                                holds,
-                                now,
-                            )
-                            .await;
+                        }
+                        .complete(timeout_result, instance, ack_map)
+                        .await;
                     }
                 }
             }
@@ -2328,83 +2269,28 @@ impl RelayProcessorNode {
                 );
                 return;
             }
-            let mut holds = WasmCheckpointHolds::default();
-            match flush_result {
-                // A flush that emits nothing decides no input, so no acknowledgement waits for a
-                // checkpoint of it. Draining asks every branch to flush again and again, and a
-                // checkpoint of each empty flush would synchronize storage for nothing.
-                Ok(outputs) if outputs.is_empty() => return,
-                Ok(outputs) => {
-                    let output_key = branch.key.clone();
-                    let dispatch = dispatch_wasm_output_envelopes(
-                        WasmOutputContext {
-                            branch: &mut *branch,
-                            node_kind: self.kind,
-                            processor: &self.processor,
-                            output_routes,
-                            input_schema: &schemas.input,
-                            output_schemas: &schemas.outputs,
-                            key: &output_key,
-                            module: &instance
-                                .as_ref()
-                                .verified(
-                                    "the is_none check above returned unless this branch holds an \
-                                     instance",
-                                )
-                                .module,
-                            callback: WasmCallbackOutput::QuiesceFlush,
-                            result_roots,
-                            execution_now,
-                        },
-                        outputs,
-                        ack_map,
-                        &mut holds,
-                    )
-                    .await;
-                    if let Err(error) = dispatch {
-                        branch.runtime.handle_internal_processor_error_for_acks(
-                            &branch.domain,
-                            self.kind,
-                            &self.processor,
-                            holds.acks(),
-                            &error,
-                        );
-                    }
-                }
-                Err(error) => {
-                    let reporting = WasmCallbackReporting {
-                        runtime: &branch.runtime,
-                        domain: &branch.domain,
-                        node_kind: self.kind,
-                        processor: &self.processor,
-                        routing: branch.routing_snapshot.as_deref(),
-                        key: &branch.key,
-                        execution_now,
-                    };
-                    reporting
-                        .fail_callback(error, instance, ack_map, &mut holds)
-                        .await;
-                }
+            // A flush that emits nothing decides no input, so no acknowledgement waits for a save of
+            // it. Draining asks every branch to flush again and again, and saving after each empty
+            // flush would copy and write the unchanged state of every idle branch for nothing.
+            if let Ok(outputs) = &flush_result
+                && outputs.is_empty()
+            {
+                return;
             }
-            let reporting = WasmCallbackReporting {
-                runtime: &branch.runtime,
-                domain: &branch.domain,
+            WasmCallbackCompletion {
+                branch,
                 node_kind: self.kind,
                 processor: &self.processor,
-                routing: branch.routing_snapshot.as_deref(),
-                key: &branch.key,
+                output_routes,
+                input_schema: &schemas.input,
+                output_schemas: &schemas.outputs,
+                replicated_state,
+                callback: WasmCallbackOutput::QuiesceFlush,
+                result_roots,
                 execution_now,
-            };
-            reporting
-                .complete_callback(
-                    &self.remote_ack_timing,
-                    replicated_state,
-                    instance,
-                    ack_map,
-                    holds,
-                    execution_now,
-                )
-                .await;
+            }
+            .complete(flush_result, instance, ack_map)
+            .await;
         })
     }
 
@@ -2587,9 +2473,10 @@ impl RelayProcessorNode {
                     return Ok(());
                 };
                 match purpose {
+                    // The guest saved its state after its last callback that decided an input.
                     ProcessorCheckpointPurpose::BackupCut => Ok(()),
                     ProcessorCheckpointPurpose::OwnershipHandoff => {
-                        checkpoint_wasm_guest_state(
+                        save_wasm_guest_for_handoff(
                             &branch.runtime,
                             &self.processor,
                             replicated_state,
@@ -2660,12 +2547,27 @@ impl RelayProcessorNode {
                 };
                 PublishedBranchState::Inferencer(carried.publication().clone())
             }
+            RelayProcessorOperationNode::WasmProcessor {
+                replicated_state, ..
+            } => {
+                // The branch publishes its guest's state after every callback by itself, so the
+                // task has nothing to ask it for.
+                let task = runtime.spawn_published_branch_state_snapshot_task(
+                    shutdown_tx,
+                    PublishedBranchState::WasmProcessor(replicated_state.clone()),
+                    None,
+                    (),
+                );
+                return SpawnedSnapshotTask {
+                    task,
+                    requests: None,
+                };
+            }
             RelayProcessorOperationNode::Reorderer { held_copy, .. } => {
                 PublishedBranchState::Reorderer(held_copy.publication().clone())
             }
             RelayProcessorOperationNode::Junction { .. }
-            | RelayProcessorOperationNode::Correlator { .. }
-            | RelayProcessorOperationNode::WasmProcessor { .. } => {
+            | RelayProcessorOperationNode::Correlator { .. } => {
                 return SpawnedSnapshotTask {
                     task: None,
                     requests: None,
@@ -2679,14 +2581,14 @@ impl RelayProcessorNode {
             runtime.spawn_published_branch_state_snapshot_task(
                 shutdown_tx,
                 published,
-                request_tx,
+                Some(request_tx),
                 carried.metrics(),
             )
         } else {
             runtime.spawn_published_branch_state_snapshot_task(
                 shutdown_tx,
                 published,
-                request_tx,
+                Some(request_tx),
                 (),
             )
         };

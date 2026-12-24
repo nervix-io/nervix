@@ -20,7 +20,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_client_core::CommandDisposition;
+use nervix_models::ModelKind;
 use nervix_primitives::{
     net::TcpStream,
     sync::{CancellationToken, watch},
@@ -29,9 +29,9 @@ use nervix_primitives::{
 };
 
 use super::{
-    Client, ClusterNodeName, ConfiguredFaultInjection, DnsResolver, DnsSettings, Fault,
-    FaultRequest, NODES, POLL, READY, SemanticTrace, command, host_name, mpsc, ready, request,
-    wait_for_node_recorded_lost,
+    Client, ClusterNodeName, ConfiguredFaultInjection, DnsResolver, DnsSettings, DomainName, Fault,
+    FaultRequest, NODES, POLL, READY, SemanticTrace, command, commit, host_name, mpsc, ready,
+    request, wait_for_node_recorded_lost,
 };
 
 /// The port on which every simulated node takes endpoint requests.
@@ -103,12 +103,43 @@ fn endpoint(kind: &str, path: &str) -> String {
     )
 }
 
+/// Waits until the committed schedule of `domain`, read on `node`, runs none of its ingestors on
+/// `away`, as the cluster has it once it moved the domain off a node it counts as lost.
+async fn wait_for_ingestors_off(
+    controls: &ConfiguredFaultInjection,
+    node: &ClusterNodeName,
+    domain: &str,
+    away: &ClusterNodeName,
+) -> io::Result<()> {
+    let observer = controls.consensus_observer(node);
+    let domain: DomainName = domain
+        .parse()
+        .assured("the handover domain names are valid");
+    timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let inputs = observer.domain_planning_inputs(&domain).await;
+            if let Some(scheduled) = inputs.scheduled() {
+                let mut runs_away = false;
+                for placed in scheduled.nodes() {
+                    if placed.identity().kind == ModelKind::Ingestor
+                        && placed.execution_nodes().contains(away)
+                    {
+                        runs_away = true;
+                    }
+                }
+                if !runs_away {
+                    return;
+                }
+            }
+            sleep(POLL).await;
+        }
+    })
+    .await
+    .map_err(|_| io::Error::other(format!("{domain} kept an ingestor on {away}")))
+}
+
 /// Runs `statements` in `domain` through `session`, as one transaction.
-///
-/// The leader reacts to a lost node in its own time, so it can publish another schedule of the
-/// domain between the last statement and the commit. The server then refuses the commit, applies
-/// nothing and keeps the transaction open. The client inspects the plan that stands now and commits
-/// again, as the contract asks of every client.
 async fn change(session: &Client, domain: &str, statements: &str) -> io::Result<()> {
     session
         .set_domain(Some(
@@ -119,29 +150,9 @@ async fn change(session: &Client, domain: &str, statements: &str) -> io::Result<
         .await;
     command(session, "BEGIN;").await?;
     command(session, statements).await?;
-    let committed = timeout(READY, async {
-        loop {
-            consume_budget().await;
-            let outcome = session
-                .execute("COMMIT;")
-                .await
-                .map_err(|report| io::Error::other(report.into_error()))?;
-            if outcome.succeeded() {
-                return Ok(());
-            }
-            let CommandDisposition::PreviewStale { .. } = outcome.disposition else {
-                return Err(io::Error::other(format!("'COMMIT;': {}", outcome.message)));
-            };
-            command(session, "DESCRIBE TRANSACTION;").await?;
-        }
-    })
-    .await;
-    match committed {
-        Ok(outcome) => outcome,
-        Err(_) => Err(io::Error::other(format!(
-            "every preview of the change of '{domain}' went stale before its commit"
-        ))),
-    }
+    commit(session)
+        .await
+        .map_err(|error| io::Error::other(format!("the change of '{domain}': {error}")))
 }
 
 /// Which owner's answers the client found so far.
@@ -340,15 +351,15 @@ pub(super) async fn hostname_handover_plan(
     orders.push_str(&endpoint("HTTP", "given"));
     change(session, "handover_orders", &orders).await?;
     command(session, "START;").await?;
-    let mut billing = definitions(other_host);
-    billing.push_str(&endpoint("HTTP", "shared"));
-    billing.push_str(&endpoint("HTTP", "claimed"));
-    change(session, "handover_billing", &billing).await?;
 
     let mut asking = Asking::start(returning_host).await?;
     asking.finds_only(Owner::Orders, HELD).await?;
     request(&faults, Fault::Partition(returning_host)).await?;
     wait_for_node_recorded_lost(session, returning_host).await?;
+    // The cluster then moves the ingestors of orders off the lost node. A transaction planned
+    // before that would commit against other inputs than it was planned from, and be refused.
+    let returning: ClusterNodeName = returning_host.parse().assured("the follower is named");
+    wait_for_ingestors_off(&controls, &other, "handover_orders", &returning).await?;
     trace.record(
         "observer",
         format!("{returning_host} is cut off and recorded lost"),
@@ -360,13 +371,12 @@ pub(super) async fn hostname_handover_plan(
          ENDPOINT given; DROP VHOST edge;",
     )
     .await?;
-    session
-        .set_domain(Some(
-            "handover_billing"
-                .parse()
-                .assured("the handover domain names are valid"),
-        ))
-        .await;
+    // A hostname belongs to one domain, so billing declares it only once the release has finished,
+    // which it does without the node that is cut off.
+    let mut billing = definitions(other_host);
+    billing.push_str(&endpoint("HTTP", "shared"));
+    billing.push_str(&endpoint("HTTP", "claimed"));
+    change(session, "handover_billing", &billing).await?;
     command(session, "START;").await?;
     asking.finds_only(Owner::Orders, HELD).await?;
     trace.record(

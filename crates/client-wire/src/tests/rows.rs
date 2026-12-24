@@ -1243,14 +1243,14 @@ fn rows_display_as_json_objects_in_field_name_order_after_their_branch_key() {
         [
             concat!(
                 r#"key={"tenant":"acme","region":7} "#,
-                r#"payload={"amount":0.5,"price":"-0.05","rates":["19.9000","0.0000"],"#,
+                r#"payload={"amount":0.5,"price":-0.05,"rates":[19.9000,0.0000],"#,
                 r#""secret":"<masked>","seen_at":"1970-01-01T00:00:01.500+00:00","#,
                 r#""tags":["a","b"],"user_id":1}"#,
             ),
             concat!(
                 r#"key={"tenant":"acme","region":7} "#,
                 r#"payload={"amount":0.10000000149011612,"note":"say \"hi\"\n","#,
-                r#""price":"-0.05","rates":["19.9000","0.0000"],"#,
+                r#""price":-0.05,"rates":[19.9000,0.0000],"#,
                 r#""secret":"<masked>","seen_at":"1970-01-01T00:00:01.500+00:00","#,
                 r#""tags":["a","b"],"user_id":2}"#,
             ),
@@ -1288,7 +1288,7 @@ fn unparametrized_rows_display_without_a_key() {
     assert_eq!(
         lines,
         [concat!(
-            r#"{"amount":-1.25,"note":"","price":"-0.05","rates":["19.9000","0.0000"],"#,
+            r#"{"amount":-1.25,"note":"","price":-0.05,"rates":[19.9000,0.0000],"#,
             r#""secret":"<masked>","seen_at":"1970-01-01T00:00:01.500+00:00","#,
             r#""tags":["a","b"],"user_id":3}"#,
         )]

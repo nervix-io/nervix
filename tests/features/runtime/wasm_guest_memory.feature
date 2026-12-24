@@ -63,9 +63,9 @@ Feature: A WASM guest's memory waits for room in its node's memory
       | 3            |
 
   Scenario Outline: A guest that grows its memory shows the growth in its description and in its server's total until its branch ends
-    # The guest starts with two pages, 128 KiB, and grows its linear memory by 1 MiB at the start of
-    # every batch. The parametrizer keeps one branch, so the second tenant's branch takes the place
-    # of the first, whose guest ends with it.
+    # The guest starts with two pages, 128 KiB, and grows its linear memory by 1 MiB with every
+    # batch. The parametrizer keeps one branch, so the second tenant's branch takes the place of the
+    # first, whose guest ends with it.
     Given the production sticky scheduler is configured
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has memory-growing WASM processor fixture growing 1 MiB a batch in resource directory "wasm_processor"

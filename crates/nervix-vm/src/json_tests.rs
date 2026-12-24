@@ -97,6 +97,89 @@ fn exists(path_text: &str, operation: usize) -> JsonScanOutput {
     }
 }
 
+#[test]
+fn decimal_reads_keep_the_original_number_and_its_last_member() {
+    let digits = nervix_models::DecimalType::new(20, 2).expect("test decimal digits are valid");
+    let declared = ParseAsType::Decimal(digits);
+    let documents = [
+        Some(r#"{"price":0,"text":"1e20","price":1234567890123456.780}"#),
+        Some(r#"{"price":19.999}"#),
+        Some(r#"{"price":1.99e1}"#),
+        Some(r#"{"price":"19.90"}"#),
+    ];
+    let outputs = [tolerant("$.price", &declared, 0), exists("$.text", 1)];
+    let scanned = Scanned::of(&documents, &outputs);
+
+    let prices = scanned.column::<arrow_array::Decimal128Array>(0);
+    assert_eq!(prices.value(0), 123_456_789_012_345_678);
+    assert!(prices.is_null(1));
+    assert_eq!(prices.value(2), 1990);
+    assert!(prices.is_null(3));
+    assert!(scanned.column::<BooleanArray>(1).value(0));
+}
+
+#[test]
+fn a_decimal_reports_digits_outside_its_range_even_beyond_float_range() {
+    let digits = nervix_models::DecimalType::new(10, 2).expect("test decimal digits are valid");
+    let declared = ParseAsType::Decimal(digits);
+    let documents = [Some(r#"{"price":1e400}"#), Some(r#"{"price":19.999}"#)];
+    let output = strict("$.price", &declared, 0);
+    let scanned = Scanned::of(&documents, &[output]);
+
+    assert!(scanned.column::<arrow_array::Decimal128Array>(0).is_null(0));
+    assert!(scanned.column::<arrow_array::Decimal128Array>(0).is_null(1));
+    assert_eq!(
+        scanned.reasons(0),
+        [json(
+            JsonDefect::Decimal {
+                path: path("$.price"),
+                place: JsonPlace::Value,
+                digits,
+                refusal: nervix_models::DecimalTextRefusal::TooManyDigits { precision: 10 },
+            },
+            0,
+        )],
+    );
+    assert_eq!(
+        scanned.reasons(1),
+        [json(
+            JsonDefect::Decimal {
+                path: path("$.price"),
+                place: JsonPlace::Value,
+                digits,
+                refusal: nervix_models::DecimalTextRefusal::LostDigit { scale: 2 },
+            },
+            0,
+        )],
+    );
+}
+
+#[test]
+fn a_failed_wide_decimal_array_leaves_the_next_row_intact() {
+    let digits = nervix_models::DecimalType::new(40, 4).expect("test decimal digits are valid");
+    let declared = array_of(ParseAsType::Decimal(digits), 2);
+    let documents = [
+        Some(r#"{"amounts":[1.25,19.99999]}"#),
+        Some(r#"{"amounts":[1e,0]}"#),
+        Some(r#"{"amounts":[999999999999999999999999999999999999.1234,0.125]}"#),
+    ];
+    let scanned = Scanned::of(&documents, &[tolerant("$.amounts", &declared, 0)]);
+    let arrays = scanned.column::<arrow_array::FixedSizeListArray>(0);
+    assert!(arrays.is_null(0));
+    assert!(arrays.is_null(1));
+    assert!(arrays.is_valid(2));
+    let values = arrays.value(2);
+    let values = values
+        .as_any()
+        .downcast_ref::<arrow_array::Decimal256Array>()
+        .expect("the array holds wide decimals");
+    let wide = "9999999999999999999999999999999999991234"
+        .parse::<nervix_models::i256>()
+        .expect("the exact coefficient fits Decimal256");
+    assert_eq!(values.value(0), wide);
+    assert_eq!(values.value(1), nervix_models::i256::from_i128(1_250));
+}
+
 /// The answers of one scan over every row of `documents`, and the errors it recorded.
 struct Scanned {
     answers: StructArray,

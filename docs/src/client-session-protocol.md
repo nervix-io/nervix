@@ -1668,9 +1668,11 @@ field's type is a `DecimalFieldType` naming its precision and scale, and each va
 complement little-endian order: 16 bytes for a precision up to 38, 32 above it. The cell repeats no
 digits, so it cannot contradict its schema; a reader combines the cell with its field's type, and
 holding a batch to its schema refuses a decimal cell of another width than its field's or with more
-digits than its precision. Text writes a decimal in its canonical form, `"19.90"`, every digit of
-its scale written, and the JSON projection of an inspection writes its unscaled integer, which the
-section's schema scales. The batch a client producer submits and an emitter consumer receives is
+digits than its precision. JSON row text writes a decimal as an unquoted number, such as `19.90`,
+with every digit of its scale. The JSON projection of a typed inspection carries the unscaled
+integer, which the section's schema scales.
+
+The batch a client producer submits and an emitter consumer receives is
 Arrow, where a decimal field is a `Decimal128` column up to 38 digits and a `Decimal256` column
 above, of exactly the field's precision and scale; a value with more digits than the precision
 refuses the batch as invalid data. A sensitive field is written as `RedactedCell` in every row,
@@ -3342,12 +3344,15 @@ describe the complete facts for each unit:
 the default generation, the latest reset as `WasmResetFacts` (request reference, the `WasmStateScope`
 union of `WasmUnparametrizedScope`, `WasmBranchScope` with its 32-byte `Fingerprint` and
 `WasmAllBranchesScope`, phase, reason, published generation and readiness), the complete entry
-count, `WasmCheckpointCounts` and `WasmRecoveryCounts`, and the returned `WasmBranchStateFacts` in
-strictly increasing branch order. An entry's absent `branch` is the unparametrized execution; it carries
-a `WasmCheckpointFacts` (generation, optional committed and latest revisions, stage and optional
-required and confirmed replica counts), a `WasmRecoveryFacts` (refused generation, rejection,
-request reference and outcome) or both, never neither. An entry with a checkpoint also carries a
-`WasmGuestStateDescription`: the generation and optional committed revision the scratch render
+count, `WasmCheckpointCounts`, `WasmProgressFacts` and `WasmRecoveryCounts`, and the returned
+`WasmBranchStateFacts` in strictly increasing branch order. `WasmProgressFacts` holds the newest
+published and persisted revisions among the selected branches and one `WasmReplicaFacts` for each
+scheduled replica, its node and the newest revision it reported. An entry's absent `branch` is the
+unparametrized execution; it carries a `WasmCheckpointFacts` (generation, the branch's own published
+and persisted revisions and `WasmReplicaFacts`, and whether its latest save failed), a
+`WasmRecoveryFacts` (refused generation, rejection, request reference and outcome) or both, never
+neither. A revision that does not exist yet is absent. An entry with a checkpoint also carries a
+`WasmGuestStateDescription`: the generation and optional revision the scratch render
 restored, and the `WasmGuestStateRender` union of `WasmGuestStateSections`, each
 `WasmGuestStateSection` with its name, its `RowField`s and its row count, or
 `WasmGuestStateRenderFailure` with its `WasmGuestStateRenderStage` and diagnostic. Guest state is
@@ -3374,7 +3379,7 @@ and `InvalidCondition`.
 
 The JSON projection preserves cell types: integer values, float bits, datetime nanoseconds, duration
 nanoseconds, base64 bytes, nested typed lists, null and redacted cells. Counts and origin fields
-remain structural metadata; WASM stages, phases, reasons, readiness, rejections, outcomes and render
+remain structural metadata; WASM phases, reasons, readiness, rejections, outcomes and render
 stages render as snake-case strings and reset scopes as `{"kind": ..., "branch": ...}`, and a
 guest-state description's fields carry their Plexus type text. See [Inspect Materialized
 State](./relay.md#inspect-materialized-state) and [WASM State And

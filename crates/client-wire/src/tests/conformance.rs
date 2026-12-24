@@ -3595,18 +3595,19 @@ fn describe_lines(shown: &[String], lines: &mut Vec<String>) {
 fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines: &mut Vec<String>) {
     let counts = &state.checkpoints;
     lines.push(format!(
-        "STATE_WASM_UNIT default_generation={} entries={} total={} empty={} captured={} \
-         locally_durable={} awaiting_replicas={} replica_confirmed={} failed={} attempted={} \
+        "STATE_WASM_UNIT default_generation={} entries={} total={} empty={} awaiting_storage={} \
+         awaiting_replicas={} failed={} published={} persisted={} replicas={} attempted={} \
          recovered={} recovery_failed={}",
         state.default_generation,
         state.entries,
         counts.total,
         counts.empty,
-        counts.captured,
-        counts.locally_durable,
+        counts.awaiting_storage,
         counts.awaiting_replicas,
-        counts.replica_confirmed,
         counts.failed,
+        optional_text(state.progress.published_revision),
+        optional_text(state.progress.persisted_revision),
+        wasm_replicas(&state.progress.replicas),
         state.recoveries.attempted,
         state.recoveries.recovered,
         state.recoveries.failed
@@ -3629,6 +3630,21 @@ fn render_wasm_unit_state(state: &nervix_models::WasmUnitStateInspection, lines:
     }
 }
 
+/// The replicas of a unit or of a branch's newest save, each with the revision it reported.
+fn wasm_replicas(replicas: &[nervix_models::WasmReplicaProgress]) -> String {
+    replicas
+        .iter()
+        .map(|replica| {
+            format!(
+                "{}:{}",
+                replica.node.as_str(),
+                optional_text(replica.replicated_revision)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn render_wasm_branch(entry: &nervix_models::WasmBranchStateInspection, lines: &mut Vec<String>) {
     let branch = match &entry.branch {
         Some(branch) => branch.to_string(),
@@ -3636,14 +3652,13 @@ fn render_wasm_branch(entry: &nervix_models::WasmBranchStateInspection, lines: &
     };
     if let Some(checkpoint) = &entry.checkpoint {
         lines.push(format!(
-            "STATE_WASM_CHECKPOINT branch={branch} generation={} committed={} latest={} \
-             stage={:?} required={} confirmed={}",
+            "STATE_WASM_CHECKPOINT branch={branch} generation={} published={} persisted={} \
+             replicas={} latest_save_failed={}",
             checkpoint.generation,
-            optional_text(checkpoint.committed_revision),
-            optional_text(checkpoint.latest_revision),
-            checkpoint.stage,
-            optional_text(checkpoint.required_replicas),
-            optional_text(checkpoint.confirmed_replicas)
+            optional_text(checkpoint.published_revision),
+            optional_text(checkpoint.persisted_revision),
+            wasm_replicas(&checkpoint.replicas),
+            checkpoint.latest_save_failed
         ));
     }
     if let Some(recovery) = &entry.recovery {

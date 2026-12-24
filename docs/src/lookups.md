@@ -143,6 +143,11 @@ the entry keyed by the same name, every NaN alike. These are read-only control-p
 require a running domain clock, so a loaded hash map remains directly queryable while its domain is
 stopped.
 
+A decimal key matches by its exact numeric value. For example, a key stored as `19.90` matches
+`LOOKUP rates KEY '19.9';` and a Plexus expression that supplies `19.9` from a field declared with
+one decimal place. Decimal fields in the result are written as JSON numbers with all their
+declared decimal places.
+
 Expressions can call `LOOKUP_HASH_MAP`:
 
 ```plexus,ignore
