@@ -1720,7 +1720,7 @@ impl RelayProcessorNode {
                         let outcomes = match self
                             .remote_ack_timing
                             .keep_alive_while_pending(
-                                &*state,
+                                &**state,
                                 evaluate_correlator_output_batch(
                                     ProgramRun {
                                         executor: branch.runtime.executor(),
@@ -1775,7 +1775,7 @@ impl RelayProcessorNode {
                         }
                         self.remote_ack_timing
                             .keep_alive_while_pending(
-                                &*state,
+                                &**state,
                                 enqueue_correlator_output(
                                     CorrelatorOutputContext {
                                         branch,
