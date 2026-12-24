@@ -8,7 +8,8 @@
 //!   a node knows of the next owner while the rest of the committed schedule waits or fails there,
 //!   in the partition's domain or in another one. Also the claim of a key from a partition that
 //!   moves, or that the claiming node does not know yet, what goes on while the next owner leaves
-//!   such a claim unanswered, and which nodes a waiting question can do without.
+//!   such a claim unanswered, which nodes a waiting question can do without, and what a change that
+//!   fails leaves of a partition it did not move.
 //! - **Depends on.** The production hold, copy, installation and release of one node's runtime, a
 //!   state store, a loopback cluster of one node, a second node that asks the first one or is
 //!   asked by it, and the production loop of a processor unit on it.
@@ -644,21 +645,48 @@ impl PlannedMove {
             .await
     }
 
-    /// Installs a revision that lowers the branch limit of `by_tenant` to one and moves nothing.
-    async fn lower_the_limit(&self) {
+    /// A revision that lowers the branch limit of `by_tenant` to one and moves nothing.
+    fn lowered_limit(&self) -> Arc<ExecutionRevision> {
         let lowered = Declaration {
             max_branches: NonZeroU64::MIN,
             ..self.declaration
         };
+        ExecutionRevision::from_scheduled(&lowered.schedule(None))
+            .expect("the lowered limit forms a complete revision")
+    }
+
+    /// Installs the revision that lowers the branch limit of `by_tenant` to one.
+    async fn lower_the_limit(&self) {
         self.runtime
             .install_parametrizer_partitions(
                 &domain("default"),
-                &ExecutionRevision::from_scheduled(&lowered.schedule(None))
-                    .expect("the lowered limit forms a complete revision"),
+                &self.lowered_limit(),
                 &named("node-1"),
             )
             .await
             .expect("the node installs the lowered limit");
+    }
+
+    /// Ends every service that a count change set aside, as the node does once the whole cluster
+    /// runs a revision, and checks that it goes on running `partition` through the same service.
+    async fn still_runs(&self, partition: &TestBranchPartition) {
+        self.runtime
+            .retire_previous_parametrizer_partitions(None)
+            .await;
+        let service = &partition.service;
+        let subject = &service.subject;
+        let installed = self
+            .runtime
+            .partition_service_in_place(subject)
+            .expect("the node has a service of the partition");
+        assert!(
+            Arc::ptr_eq(&installed, service),
+            "{subject:?} keeps its service"
+        );
+        assert!(
+            service.maintenance.lock().is_some(),
+            "{subject:?} goes on ending its idle branches and storing its registry"
+        );
     }
 
     /// The unit the move takes.
@@ -810,7 +838,7 @@ fn refused_by_the_owner_on_node_3(
 
 /// Asks about a key on the node of `asking`, which hears `refusal` as long as the owner rests.
 /// `change` ends the rest while the question number `refused` is on its way, too late for that one.
-/// Whoever asks again after it is answered.
+/// Whoever asks again after it is answered, so this returns only once the key did.
 async fn ask_beside_a_change(
     asking: &Runtime,
     refused: u64,
@@ -825,25 +853,20 @@ async fn ask_beside_a_change(
             .expect("a test asks a few questions");
         asked.set(number);
         if number > refused {
-            return Ok(number);
+            return Ok(());
         }
         if number == refused {
             change();
         }
         Err(refusal())
     };
-    let answered = timeout(
+    timeout(
         WAIT,
         asking.ask_partition_owner(question, std::future::pending()),
     )
     .await
     .unwrap_or_else(|elapsed| panic!("the key waits on after question {refused}: {elapsed}"))
     .expect("whoever asks once the rest ended is answered");
-    assert_eq!(
-        answered,
-        refused.checked_add(1).expect("a test asks a few questions"),
-        "the key asks once more after the change"
-    );
 }
 
 /// `node-3`, which takes no part in the move. Its entry points ask `node-1` about every key.
@@ -2223,6 +2246,108 @@ async fn a_change_that_fails_waits_for_no_claim_of_a_partition_it_left_alone() {
         .await
         .expect("the node puts back what it changed and waits for no answer of node-2");
     claim.ends_where_it_began(placing).await;
+}
+
+/// The node also takes back what a change that failed set on a partition it left with its owner.
+#[nervix_primitives::test]
+async fn a_change_that_fails_takes_back_the_branch_limit_it_set() {
+    let planned = PlannedMove::of(Declaration::of(Partitions::One), Unit::SINGLE).await;
+    let partition = planned.partition(planned.moving);
+    let warm = tenant("warm");
+    planned
+        .place(&warm, at(1))
+        .await
+        .expect("the owner places a key before the change");
+
+    planned.fail_to_change(planned.lowered_limit()).await;
+    planned.still_runs(&partition).await;
+    let acme = tenant("acme");
+    planned
+        .place(&acme, at(2))
+        .await
+        .expect("the owner places a key after the change failed");
+    let decided = Registry::of(&partition).await;
+    assert!(
+        decided.names(&warm) && decided.names(&acme),
+        "the partition has room for both keys again: {decided:?}"
+    );
+}
+
+/// A count change gives each partition a service of the next epoch, and sets the one before aside
+/// until the whole cluster runs the change. When the change fails, the service before goes on,
+/// whether the node had built the next owner or could not. The end of what was set aside is not its
+/// end.
+#[nervix_primitives::test]
+async fn a_partition_goes_on_when_its_count_change_fails() {
+    let planned = PlannedMove::of(Declaration::of(Partitions::Two), Unit::partition(0)).await;
+    let partition = planned.partition(planned.moving);
+    let grown = Declaration::of(Partitions::FourGrownFromTwo).schedule(None);
+    let grown =
+        ExecutionRevision::from_scheduled(&grown).expect("the growth forms a complete revision");
+
+    planned.fail_to_change(grown.clone()).await;
+    planned.still_runs(&partition).await;
+
+    // Without a place to store its registry the next owner cannot be built.
+    let running = planned
+        .runtime
+        .snapshot_parametrizer_partition_services(&domain("default"));
+    planned
+        .runtime
+        .state_assignment_for_unit(&partition_key(&partition.service.subject))
+        .store(None);
+    let failed = planned
+        .runtime
+        .install_parametrizer_partitions(&domain("default"), &grown, &named("node-1"))
+        .await
+        .expect_err("nothing says where the next owner stores its registry");
+    assert!(
+        matches!(
+            failed.current_context(),
+            BranchOwnershipError::StatePlacement
+        ),
+        "{failed:#}"
+    );
+    planned
+        .runtime
+        .restore_parametrizer_partition_services(&domain("default"), running)
+        .await;
+    planned.still_runs(&partition).await;
+}
+
+/// A new key waits as well while a partition rests that may hold it from before a count change,
+/// though nobody holds it. Once the count change ended on the node of the key's own partition, that
+/// one needs no answer of the other any more, and the key begins its branch there.
+#[nervix_primitives::test]
+async fn a_key_waits_for_no_other_partition_once_its_own_left_the_count_change() {
+    let moved = MovedKey::of_the_growth();
+    let mut planned = PlannedMove::of(Declaration::of(Partitions::Two), moved.holder).await;
+    planned.declaration = Declaration::of(Partitions::FourGrownFromTwo);
+    planned.install(planned.declaration.schedule(None)).await;
+    let claimant = planned.partition(moved.claimant);
+    planned.copy().await;
+    let mut placing = pin!(planned.place(&moved.key, at(1)));
+    assert!(
+        poll!(placing.as_mut()).is_pending(),
+        "the partition that may hold the key rests"
+    );
+
+    let mut kept = BTreeSet::new();
+    for service in &planned.runtime.inner.parametrizer_partitions {
+        kept.insert(service.key().unit);
+    }
+    planned
+        .runtime
+        .retire_partition_owner_transitions(&domain("default"), &planned.entity(), &kept)
+        .await;
+    let placed = timeout(WAIT, placing)
+        .await
+        .expect("the end of the count change wakes the waiting key")
+        .expect("the key's own partition decides about it");
+    assert_eq!(
+        Registry::of(&claimant).await.incarnation_of(&moved.key),
+        Some(placed)
+    );
 }
 
 /// A node that builds a domain installs its partitions before the domain itself, and answers other

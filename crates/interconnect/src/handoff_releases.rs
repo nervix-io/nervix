@@ -47,8 +47,9 @@ use crate::{InterconnectRequest, PoolClass, RequestAnswer, RequestSubquota};
 pub enum HandoffRelease {
     /// It released the hold of a planned move, so what the hold kept from working goes on there.
     HoldEnded,
-    /// It installed or withdrew a partition's service. So it may name the next owner of a partition
-    /// that moved, and ask that one from now on.
+    /// It installed or withdrew a partition's service, or its partitions left a change of the
+    /// partition count. So from now on it may ask the next owner of a partition that moved, or no
+    /// other partition for a key at all.
     ServicesChanged,
 }
 

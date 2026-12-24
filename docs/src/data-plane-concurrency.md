@@ -2502,9 +2502,11 @@ hold ended. The asker therefore also follows the node whose owner rests, which c
 releases ([Following Handoff Releases](./interconnect.md#following-handoff-releases)). When the
 resting partition was asked for a key that another one claims, the asker follows the node of the
 claiming partition as well, which counts the changes of its partition services. Only that node asks
-for the key, and it can install the next owner later than the asker's node does. It has to reach the
-node whose owner rests in any case, so it is the one that tells the asker of the holds released
-there. The asker itself needs a connection to the node it asked and to no other.
+for the key, and it can install the next owner later than the asker's node does. When the partition
+count change ends there, it asks for the key no more, and counts that too. Either way it has to
+reach the node whose owner rests, because every node learns of a new branch before its place is
+answered. So it is the one that tells the asker of the holds released there. The asker itself needs
+a connection to the node it asked and to no other.
 
 The asker begins to watch one of these after another: the services of its own node first, those of
 the claiming node next, and the released holds last. It asks again after each, because the move can
@@ -2513,10 +2515,10 @@ have ended before the asker watched. Once it watches them all, it asks only afte
 To watch another node the asker needs that node's first answer. It waits for this answer only after
 a question that was refused although it watched everything before. So the next question needs the
 same node, and whatever sends that question elsewhere, such as the partition's next owner, ends the
-wait. A key therefore never waits for a node that its question can do without. While a connection
-that the question needs is broken, the asker waits until the connection returns, as the question
-itself does. When a node it follows has left the cluster, the asker takes the refusal like any
-other: it reports it and asks again at its retry cadence.
+wait. The wait therefore depends on no connection that the next question can do without. A question
+that is already on its way stays with the node it was sent to. When the connection to that node
+breaks, the question waits until it returns. When a node it follows has left the cluster, the asker
+takes the refusal like any other: it reports it and asks again at its retry cadence.
 
 A node that stops goes on installing the committed schedule and ending the holds of planned moves
 until everything it runs rests, so what waits for a move on it goes on as it does on any node
@@ -2537,8 +2539,10 @@ another one, still waits or fails. A key that has to be claimed from the moving 
 that owner in these tests too, also when its record waits on another node than the claiming
 partition's, one that cannot reach the node the partition leaves. While the next owner gives no
 answer to such a claim, the claiming node finishes the change all the same, or puts back what it
-changed when the change fails. A key whose question goes to the next owner does not wait for the
-node the partition left, which cannot be reached any more in these tests.
+changed when the change fails. A key asks again as soon as its own node, or the claiming
+partition's, has other services, although the node that the partition left cannot be reached any
+more. It also asks again once the claiming partition left the count change, although the move goes
+on.
 `tests/features/cluster/parametrizer_partition_move.feature` drains a node while new and known keys
 arrive, stops the drained node, and stops the leader that drains it.
 
@@ -3501,11 +3505,11 @@ claim waits, and two partitions that claim from each other both finish, as when 
 four to six and keys move both ways. Whatever replaces a partition's service or ends it, and a copy
 of the registry for a planned move or a backup, takes the turn before the owner, so none of them
 meets a half-done claim of that partition. An installation that leaves the partition with its owner
-takes the owner alone, and a node that puts back what a failed schedule changed leaves such a
-partition as it is. So neither waits for the answer of another partition. A claim under way can wait
-for that answer as long as the other partition's node cannot be reached, and the rest of the
-schedule, other domains included, would wait for that node too. The claim ends in the same owner,
-which it reads anew at each step.
+takes the owner alone. So does a node that puts back what a failed schedule changed of such a
+partition: its branch limit, its idle lifetime and the nodes that follow its table. Neither waits
+for the answer of another partition. A claim under way can wait for that answer as long as the other
+partition's node cannot be reached, and the rest of the schedule, other domains included, would wait
+for that node too. The claim ends in the same owner, which it reads anew at each step.
 
 The claiming partition asks the owner that its node's service of the other partition names, as every
 question about that partition does. A node installs these services before the domain's execution and

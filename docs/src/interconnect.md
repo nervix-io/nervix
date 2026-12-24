@@ -3369,7 +3369,9 @@ changes the answer. Two things a node does can, and each is a handoff release:
 - **It changes its partition services** (`ServicesChanged`). Every node installs a committed move by
   itself, one earlier than the other. When one partition has to claim a key from another one, the
   claiming partition's node asks the next owner only once it has installed that owner. So whoever
-  waits for the key on another node has to ask the claiming node when it did.
+  waits for the key on another node has to ask the claiming node when it did. Once the claiming
+  partition left the partition count change, it needs no other partition for the key, so its node
+  counts that as a change too.
 
 Each run of a node counts each of the two, from zero on. A count advances once whoever asks again
 finds the change: the released units are free, or the new service is in its place. A waiting node
@@ -3390,7 +3392,7 @@ A first count takes as long as the node that counts cannot be reached. So whoeve
 only when its own question has to reach that node as well, and stops waiting for it as soon as
 anything it already watches changes ([Moving a parametrizer
 partition](./data-plane-concurrency.md#moving-a-parametrizer-partition)). A wait therefore depends
-on no connection that its question can do without.
+on no connection that the next question can do without.
 
 Because the run and the number are those of the node that released the hold, no release is missed
 while the node between the two follows nobody, as between two questions or after it started again:

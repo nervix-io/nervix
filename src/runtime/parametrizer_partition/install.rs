@@ -243,8 +243,9 @@ impl Runtime {
     }
 
     /// Announces, here and to every node that waits for it, that this node answers for a partition
-    /// through another service, or no longer does.
-    fn announce_partition_services(&self) {
+    /// through another service, or no longer does, or that its partitions left a count change and
+    /// ask no other one for a key any more.
+    pub(super) fn announce_partition_services(&self) {
         self.inner
             .handoff_releases
             .announce(HandoffRelease::ServicesChanged);
@@ -386,14 +387,6 @@ impl Runtime {
                         current.registry.version(),
                     ));
                 }
-                // Another node may still run the previous schedule while this one prepares the
-                // next. Its old entry points need this exact epoch's owner and table until cluster
-                // activation.
-                drop(current);
-                self.inner.previous_parametrizer_partitions.insert(
-                    (service_key.clone(), existing.subject.epoch),
-                    existing.clone(),
-                );
             } else {
                 if let Some(current) = current.as_ref() {
                     for entry in current.registry.snapshot_entries() {
@@ -427,6 +420,18 @@ impl Runtime {
         } else {
             None
         };
+        if let Some(existing) = &existing
+            && existing.subject != partition.subject
+        {
+            // Another node may still run the previous schedule while this one prepares the next. Its
+            // old entry points need this exact epoch's owner and table until cluster activation,
+            // which ends every service set aside. So this one is set aside only now that the next
+            // is sure to take its place: one that stays in service must not end then.
+            self.inner.previous_parametrizer_partitions.insert(
+                (service_key.clone(), existing.subject.epoch),
+                existing.clone(),
+            );
+        }
         let service = ParametrizerPartitionService::new(
             partition.subject.clone(),
             owner,

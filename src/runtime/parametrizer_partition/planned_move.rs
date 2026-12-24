@@ -83,9 +83,9 @@ impl BranchOwnershipError {
         let hold_ended = FollowedRelease::of(node, HandoffRelease::HoldEnded);
         let awaited = match claimant {
             // The question goes to the claimant again, which asks the resting owner's partition.
-            // It asks the next owner once it knows that one, which the asker can know long before.
-            // The claimant has to reach the node that rests as well, so it is asked about that one
-            // too. The asker itself need not reach it.
+            // It asks the next owner once it knows that one, which the asker can know long before,
+            // and nobody once it left the count change. The claimant has to reach the node that
+            // rests as well, so it is asked about that one too. The asker itself need not reach it.
             Some(claimant) => vec![
                 FollowedRelease::of(claimant, HandoffRelease::ServicesChanged),
                 hold_ended.through(claimant),

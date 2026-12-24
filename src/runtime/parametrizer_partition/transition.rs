@@ -130,6 +130,9 @@ impl Runtime {
     /// leaves the installed services, and answers the nodes that have yet to retire the transition
     /// until the cluster activates the revision.
     ///
+    /// A key can be waiting for the planned move of a partition that may hold it. It asks again once
+    /// the owners kept here left the transition, because its own partition then needs no other one.
+    ///
     /// Repeating a retirement changes nothing: a kept owner has no transition left to end, and a
     /// dropped partition is no longer installed.
     #[cfg_attr(
@@ -152,15 +155,21 @@ impl Runtime {
                 installed.insert(service.key().unit, service.value().clone());
             }
         }
+        let mut left_transition = false;
         for (unit, service) in installed {
             nervix_primitives::task::consume_budget().await;
             if !kept.contains(&unit) {
                 self.set_partition_service_aside(&partition_key(&service.subject));
                 continue;
             }
-            if let Some(owner) = service.owner.lock().await.as_mut() {
-                owner.transition = None;
+            if let Some(owner) = service.owner.lock().await.as_mut()
+                && owner.transition.take().is_some()
+            {
+                left_transition = true;
             }
+        }
+        if left_transition {
+            self.announce_partition_services();
         }
     }
 
