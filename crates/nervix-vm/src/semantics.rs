@@ -319,6 +319,7 @@ impl CaseMapping {
 mod catalog;
 mod list_arithmetic;
 mod list_statistics;
+mod numeric;
 mod temporal;
 pub use catalog::builtin_descriptor;
 pub use list_arithmetic::ListArithmetic;
@@ -1487,12 +1488,12 @@ fn builtin_output_type(
             }
             Ok(arg_types[0].clone())
         }
-        BuiltinLowering::Abs => {
-            require_builtin_arity_exact(function, arg_types, 1, span.clone())?;
-            let input = require_supported_register_type(function, &arg_types[0], span.clone())?;
-            require_numeric_arg(function, input, span)?;
-            Ok(input.data_type())
-        }
+        BuiltinLowering::Abs
+        | BuiltinLowering::Ceil
+        | BuiltinLowering::Floor
+        | BuiltinLowering::Sign
+        | BuiltinLowering::Trunc => numeric::argument_type(function, arg_types, span),
+        BuiltinLowering::Round => numeric::rounded_type(function, arg_types, span),
         BuiltinLowering::Acos
         | BuiltinLowering::Asin
         | BuiltinLowering::Atan
@@ -1505,35 +1506,8 @@ fn builtin_output_type(
         | BuiltinLowering::Log2
         | BuiltinLowering::Radians
         | BuiltinLowering::Degrees => {
-            require_builtin_arity_exact(function, arg_types, 1, span.clone())?;
-            let input = require_supported_register_type(function, &arg_types[0], span.clone())?;
-            require_numeric_arg(function, input, span)?;
-            Ok(DataType::Float64)
+            numeric::floating_point_type(function, arg_types, 1..=1, span)
         }
-        BuiltinLowering::Ceil
-        | BuiltinLowering::Floor
-        | BuiltinLowering::Sign
-        | BuiltinLowering::Trunc => {
-            require_builtin_arity_exact(function, arg_types, 1, span.clone())?;
-            let input = require_supported_register_type(function, &arg_types[0], span.clone())?;
-            require_numeric_arg(function, input, span)?;
-            Ok(input.data_type())
-        }
-        BuiltinLowering::Round => match arg_types {
-            [value] => {
-                let input = require_supported_register_type(function, value, span.clone())?;
-                require_numeric_arg(function, input, span)?;
-                Ok(input.data_type())
-            }
-            [value, digits] => {
-                let input = require_supported_register_type(function, value, span.clone())?;
-                let digits = require_supported_register_type(function, digits, span.clone())?;
-                require_numeric_arg(function, input, span.clone())?;
-                require_integral_arg(function, digits, span)?;
-                Ok(input.data_type())
-            }
-            _ => Err(invalid_builtin_arity_error(function, arg_types.len(), span)),
-        },
         BuiltinLowering::IsNan | BuiltinLowering::IsFinite | BuiltinLowering::IsInfinite => {
             require_builtin_arity_exact(function, arg_types, 1, span.clone())?;
             let input = require_supported_register_type(function, &arg_types[0], span.clone())?;
@@ -1926,21 +1900,7 @@ fn builtin_output_type(
             require_integral_arg(function, count, span)?;
             Ok(DataType::Utf8)
         }
-        BuiltinLowering::Log => match arg_types {
-            [value] => {
-                let input = require_supported_register_type(function, value, span.clone())?;
-                require_numeric_arg(function, input, span)?;
-                Ok(DataType::Float64)
-            }
-            [base, value] => {
-                let base = require_supported_register_type(function, base, span.clone())?;
-                let value = require_supported_register_type(function, value, span.clone())?;
-                require_numeric_arg(function, base, span.clone())?;
-                require_numeric_arg(function, value, span)?;
-                Ok(DataType::Float64)
-            }
-            _ => Err(invalid_builtin_arity_error(function, arg_types.len(), span)),
-        },
+        BuiltinLowering::Log => numeric::floating_point_type(function, arg_types, 1..=2, span),
         BuiltinLowering::Lpad | BuiltinLowering::Rpad => {
             require_builtin_arity_exact(function, arg_types, 3, span.clone())?;
             let string = require_supported_register_type(function, &arg_types[0], span.clone())?;
@@ -1952,12 +1912,7 @@ fn builtin_output_type(
             Ok(DataType::Utf8)
         }
         BuiltinLowering::Pow | BuiltinLowering::Atan2 => {
-            require_builtin_arity_exact(function, arg_types, 2, span.clone())?;
-            let left = require_supported_register_type(function, &arg_types[0], span.clone())?;
-            let right = require_supported_register_type(function, &arg_types[1], span.clone())?;
-            require_numeric_arg(function, left, span.clone())?;
-            require_numeric_arg(function, right, span)?;
-            Ok(DataType::Float64)
+            numeric::floating_point_type(function, arg_types, 2..=2, span)
         }
         BuiltinLowering::Replace | BuiltinLowering::Translate => {
             require_builtin_arity_exact(function, arg_types, 3, span.clone())?;
