@@ -75,11 +75,13 @@ during the move to branch-owned runtime.
 
 ## The Branch Table
 
-Each partition keeps its branches in one table, sorted by key. The partition's owner holds the table
-that decides, and every other node that runs parts of the partition holds one that follows it. A
-record finds its branch in this table, and a [state read](state-inspection.md#the-order-of-a-read)
-walks the same table from any key on. No index and no list of keys stands beside it for either of
-them.
+Each partition keeps its branches in one table. The partition's owner holds the table that decides,
+and every other node that runs parts of the partition holds one that follows it. The table links its
+branches in two ways. Hashing leads from a key to its branch, which is how a record finds its
+branch, and a sorted order leads from one key to the next, which is how a [state
+read](state-inspection.md#the-order-of-a-read) walks the table from any key on. Only the table's own
+operations change the two, and each of them changes both, so a branch never stands in one and is
+missing from the other. No other index and no list of keys stands beside the table.
 
 Keys sort by their real values, field by field in the order the key schema declares them. With a key
 of `(tenant STRING, user_id I64)`, all branches of tenant `acme` lie together, and among them user 9
@@ -91,7 +93,7 @@ by their UTF-8 bytes, times by their instant and lists element by element.
 Two different keys never share a place, even when all their values compare equal. One instant
 written with two offsets makes two keys, and so do `0.0` and `-0.0`. They stand next to each other.
 
-The order only says where a branch is found. Which branch a full partition evicts, and when an idle
+The order only says where a branch stands. Which branch a full partition evicts, and when an idle
 one expires, is still decided by the partition's registry, which keeps the branches in the order of
 their last use.
 
@@ -101,9 +103,8 @@ undisturbed while records arrive and branches come and go. The owner's own node 
 table and keeps no second one. A node that follows the partition applies a change to the version the
 change was made from, and takes the complete table when it missed one.
 
-For a lookup, a key's values become bytes that sort the same way, so finding a branch compares plain
-bytes. The first 48 of them stand in the table's own slot, which is room for the text of a UUID and
-ten bytes behind it, and a longer key keeps the rest beside it. So a lookup among keys that share
-their first 48 bytes, such as three UUIDs whose first two repeat, reads more memory than one among
-short keys. `just bench-branch-table` measures how long it takes to find, add and expire a branch,
-and how much memory one takes.
+Finding a branch compares its key with one key of the table at most, except where the hashes of two
+keys are equal, however many branches the partition has. For the sorted order, a key's values become
+bytes that sort the same way, so putting a branch into its place compares plain bytes, about 17
+times among 100,000 branches. `just bench-branch-table` measures how long it takes to find, add and
+expire a branch, and how much memory one takes.

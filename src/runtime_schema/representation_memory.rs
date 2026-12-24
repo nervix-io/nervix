@@ -750,6 +750,32 @@ impl RowsLayout {
         Some(bytes)
     }
 
+    /// The most each row adds to what a section's body says of nulls. An array says it of all of its
+    /// elements once one of them is null. A row has as many elements in a list of fixed size as that
+    /// size, and none that is null in a list of any other size. Nothing when that does not fit a
+    /// `u64`.
+    pub(crate) fn row_validity_bytes(&self) -> Option<u64> {
+        let mut bits = 0_u64;
+        for (index, start) in self.columns.iter().enumerate() {
+            let end = match self.columns.get(index.checked_add(1)?) {
+                Some(next) => *next,
+                None => self.nodes.len(),
+            };
+            let mut elements = 1_u64;
+            for node in self.nodes.get(*start..end)? {
+                if node.may_be_null {
+                    bits = bits.checked_add(elements)?;
+                }
+                match node.shape {
+                    NodeShape::FixedList(size) => elements = elements.checked_mul(size)?,
+                    NodeShape::List => break,
+                    NodeShape::Null | NodeShape::Fixed(_) | NodeShape::Bits | NodeShape::Bytes => {}
+                }
+            }
+        }
+        Some(bits.div_ceil(8))
+    }
+
     /// What directly constructing the columns holds: their buffers and shared array allocations,
     /// and the temporary array data and buffer lists used to build null list columns.
     pub(crate) fn direct_projection_bytes(&self) -> Option<u64> {

@@ -4190,10 +4190,12 @@ one attempt within allowances of the state-read, restore metadata and bulk class
 starts from the room the class has free, up to the most the page can take. A charge the page cannot
 begin without, and that its share has no room for, runs the attempt again within the share it
 needed, waited for while it holds nothing. With each row it takes, the page sets aside what the row
-adds to the reply: its place in the descriptor, the bytes of the body that will carry it, that
-body's Arrow framing and the job that computes its digest. Every column of the table adds to the
-framing, and nothing bounds how many a table has, so the page measures it for the table it reads and
-estimates nothing. A row whose share of that has no room ends the page. The reply is therefore
+adds to the reply: its place in the descriptor, the bytes of the body that will carry it, a bit for
+each of its values and list elements that can be null, that body's Arrow framing and the job that
+computes its digest. Once one row lacks a value, a body says of every row whether it has that value,
+so the rows with it count the bit as well. Every column of the table adds to the framing, and
+nothing bounds how many a table has, so the page measures it for the table it reads and estimates
+nothing. A row whose share of that has no room ends the page. The reply is therefore
 encoded from memory the page already holds, and never waits for memory while it holds a body.
 
 The stream has an eight-byte little-endian descriptor length, a bounded typed rkyv descriptor and
@@ -4204,15 +4206,17 @@ descriptor carries
 - the branches of the page in key order, each with its typed key fields and the number of its rows;
 - the position of each row in its branch, one list for the whole page. Kinds with one row per branch
   have none;
-- how far the owner came: to a position, or to the end of the unit. Without this the owner has
-  looked at nothing, and the page says so;
+- how far the owner came: to a position, or to the end of the unit;
 - the exact byte length and SHA-256 digest of each section.
+
+An owner whose time to begin was over before it had looked at anything answers only that, and a
+refusal gives only its reason. Neither answer has a descriptor or a section.
 
 A descriptor travels as one message, so the owner also ends a page before the descriptor would pass
 the class's payload bound. A page whose sections together pass the request's byte bound, or a single
-row whose own section passes the snapshot section bound, is refused as `reply_too_large`. A refusal
-carries no section. No operator payload crosses the interconnect as Row frames or row maps; the
-reader writes Row frames at the session reporting boundary.
+row whose own section passes the snapshot section bound, is refused as `reply_too_large`. No
+operator payload crosses the interconnect as Row frames or row maps; the reader writes Row frames at
+the session reporting boundary.
 
 The reader takes its memory one step ahead of what spends it. It reads the descriptor's length and
 admits what the descriptor's bytes and decoded value take. Once the descriptor is decoded, it checks
@@ -4239,10 +4243,13 @@ the request only once it has the stream, so the request carries the time that is
 that neither side has a timer: the stream opens without a deadline, and the page is received without
 one. The owner ends its page by the time the request gives it, so only the owner's end, which
 liveness and membership report, leaves a request unanswered. The read is then refused as
-`owner_unavailable`. A reader that got no stream in time asks its [link](#the-link-to-each-member)
-to the owner. With a connection, other exchanges held every stream, and the page counts as one that
-has looked at nothing. Without one, the read is refused as `owner_unavailable`. A read that fails or
-is cancelled leaves nothing behind: neither side keeps a cursor or a page between two requests.
+`owner_unavailable`. Encoding the answer can still wait for a processor permit, and an answer
+without a section for memory as well. Such an answer comes later, and a reader that is told to stop
+waiting resets the stream, which ends the owner's work for it. A reader that got no stream in time
+asks its [link](#the-link-to-each-member) to the owner. With a connection, other exchanges held
+every stream, and the page counts as one that has looked at nothing. Without one, the read is
+refused as `owner_unavailable`. A read that fails or is cancelled leaves nothing behind: neither
+side keeps a cursor or a page between two requests.
 
 ## State Count Operations
 

@@ -57,8 +57,7 @@ pub(super) enum TablePartitions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Lane {
     pub(super) id: StateTableLane,
-    /// Never empty for a lane of an entity that has units. A branch that is in several of them
-    /// counts once.
+    /// Never empty in a lane that a read has left. A branch that is in several of them counts once.
     pub(super) sources: Vec<LaneSource>,
 }
 
@@ -180,15 +179,15 @@ impl TablePartitions {
             }
         }
         if !self.are_moving() {
-            let next = lanes.first().map(|lane| lane.id);
             for lane in &mut lanes {
                 lane.sources
                     .retain(|source| partition.matches_unit(source.unit));
             }
-            lanes.retain(|lane| !lane.sources.is_empty());
-            if lanes.first().map(|lane| lane.id) != next {
-                after = None;
-            }
+        }
+        let next = lanes.first().map(|lane| lane.id);
+        lanes.retain(|lane| !lane.sources.is_empty());
+        if lanes.first().map(|lane| lane.id) != next {
+            after = None;
         }
         Some(UnreadLanes { lanes, after })
     }
@@ -601,6 +600,18 @@ mod tests {
             (vec![lane(9)], Some(branch))
         );
         assert_eq!(unread(PartitionLookup::Only(3), &within), (vec![], None));
+    }
+
+    /// Every lane a read asks has a unit to ask, so an entity without units has nothing to read.
+    #[test]
+    fn a_table_that_no_unit_keeps_has_no_lane() {
+        for partitions in [
+            settled(),
+            moving(inherited(2), inherited(4), true),
+            moving(inherited(2), inherited(4), false),
+        ] {
+            assert_eq!(begun(partitions, &BTreeSet::new()), Vec::new());
+        }
     }
 
     #[test]

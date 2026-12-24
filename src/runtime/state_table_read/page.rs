@@ -35,7 +35,9 @@ use crate::{
             memory::{self as page_memory, VecGrowth},
         },
     },
-    runtime_schema::{RuntimeRecordBatch, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE},
+    runtime_schema::{
+        RuntimeRecordBatch, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionFraming,
+    },
 };
 
 /// How a page reaches its reader, which decides what taking a row also sets aside.
@@ -115,8 +117,8 @@ impl RemoteStateTableReply {
 struct ReplyRoom {
     /// What the page may still put into its descriptor.
     room: StateTableDescriptorRoom,
-    /// The most the framing of one body adds to its rows.
-    framing: u64,
+    /// The most a body adds to the values of its rows.
+    framing: SectionFraming,
     /// The encoded bodies the reader takes beyond those of the page's first row.
     body_bytes: u32,
 }
@@ -138,7 +140,7 @@ impl ReplyRoom {
             .limits()
             .snapshot_section_bytes
             .as_u64()
-            .checked_sub(framing)
+            .checked_sub(framing.section)
             .ok_or_else(too_large)?;
         let limit = PoolClass::Bulk.payload_limit(executor);
         Ok(Self {
@@ -150,7 +152,8 @@ impl ReplyRoom {
 
     /// The memory the bodies of rows of `row_bytes` are encoded within.
     fn bodies(&self, room: &StateTableDescriptorRoom, row_bytes: u64) -> Option<u64> {
-        let framing = self.framing.checked_mul(room.most_bodies(row_bytes)?)?;
+        let bodies = room.most_bodies(row_bytes)?;
+        let framing = self.framing.section.checked_mul(bodies)?;
         row_bytes.checked_add(framing)
     }
 }
@@ -330,7 +333,7 @@ impl Charging {
 pub(in crate::runtime) struct RowCharge {
     /// Gathering the row into the page's columns.
     pub(in crate::runtime) columns: u64,
-    /// The row's part of an encoded body.
+    /// The row's values in an encoded body.
     pub(in crate::runtime) body: u64,
 }
 
@@ -367,7 +370,7 @@ pub(super) struct PageRows<S: StateTableSource> {
     runs: Vec<StateTableRun>,
     /// The bytes charged for gathering the rows into columns.
     columns: u64,
-    /// The bytes of the rows' bodies without any framing.
+    /// The bytes of the rows in their bodies, without what frames each body.
     row_bytes: u64,
 }
 
@@ -505,6 +508,7 @@ impl<S: StateTableSource> PageRows<S> {
         let mut row_bytes = self.row_bytes;
         if let Some(remote) = &mut reply {
             row_bytes = page_memory::add(row_bytes, row.body)?;
+            row_bytes = page_memory::add(row_bytes, remote.framing.row)?;
             let Some(room) = remote.room.with_row(row_bytes) else {
                 return Self::past_descriptor(charging);
             };
@@ -632,7 +636,7 @@ impl<S: StateTableSource> PageRows<S> {
                 let reply = ReplyMemory {
                     descriptor,
                     bodies,
-                    framing: remote.framing,
+                    framing: remote.framing.section,
                 };
                 (rest, Some(reply))
             }

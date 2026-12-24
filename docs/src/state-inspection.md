@@ -604,6 +604,11 @@ they need, also when the reply's own time is over:
 A reply that has brought the read further asks for nothing more once its time is over. It also gives
 up a further stretch that not every unit has answered by then, and the next reply reads it.
 
+So a reply can take longer than `state-inspection-read-timeout`, and nobody has to wait for it. A
+read changes nothing, so like [a summary](#summaries-in-describe) it never admits itself: an
+operator's interrupt, a `CancelRequest`, stops it at once, whatever it waits for, and frees its
+session. Its owners stop as well, because the streams they answer on are reset.
+
 The wait for a stream to the owner is one of the waits of a page, because nothing has been looked at
 before the request is sent. When others keep every stream busy that long, the reply ends with what
 it has and a continuation. When there is no connection to the owner at all, the read is refused as

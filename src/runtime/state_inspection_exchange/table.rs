@@ -15,8 +15,8 @@
 
 use arrow_schema::Schema;
 use nervix_interconnect::{
-    ReadStateTablePage, StateTablePageDescriptor, StateTablePageRefusal, StateTablePageReply,
-    StateTableRunTransfer,
+    ReadStateTablePage, StateTablePageAnswer, StateTablePageDescriptor, StateTablePageRefusal,
+    StateTablePageReply, StateTableRunTransfer,
 };
 use nervix_models::StateTableReach;
 
@@ -33,8 +33,8 @@ struct EncodedPage {
     descriptor: StateTablePageDescriptor,
     /// The bodies the descriptor names, in order.
     bodies: Vec<ChargedBytes>,
-    /// What the page set aside for its descriptor. A page that examined nothing set nothing aside.
-    share: Option<Reservation>,
+    /// What the page set aside for its descriptor.
+    share: Reservation,
 }
 
 /// The page stream a unit's owner answers with.
@@ -48,27 +48,26 @@ pub(crate) async fn stream_state_table_page(
     answer: Result<StateTablePage, StateTablePageRefusal>,
     max_bytes: u64,
 ) -> Result<StreamingResponse, Report<StreamHandlerError>> {
-    let encoded = match answer {
-        Ok(page) => encoded_page(executor, page, max_bytes)
-            .await?
-            .map_err(StateTablePageRefusal::from),
-        Err(refusal) => Err(refusal),
+    let page = match answer {
+        Ok(page) => page,
+        Err(refusal) => return stream_refusal(executor, refusal).await,
     };
-    // A refused page has given all of its memory back by now, so its refusal may wait for room.
+    let Some(reached) = page.reached.clone() else {
+        // The page holds nothing, so its answer may wait for the room it takes.
+        drop(page);
+        let reply: StateTablePageReply = Ok(StateTablePageAnswer::Unexamined);
+        return stream_without_bodies(executor, reply).await;
+    };
     let EncodedPage {
         descriptor,
         bodies,
         share,
-    } = match encoded {
+    } = match encoded_page(executor, page, reached, max_bytes).await? {
         Ok(encoded) => encoded,
-        Err(refusal) => {
-            return stream_without_bodies::<StateTablePageReply>(executor, Err(refusal)).await;
-        }
+        // A refused page has given all of its memory back by now, so its refusal may wait too.
+        Err(reason) => return stream_refusal(executor, reason.into()).await,
     };
-    let reply: StateTablePageReply = Ok(descriptor);
-    let Some(share) = share else {
-        return stream_without_bodies(executor, reply).await;
-    };
+    let reply: StateTablePageReply = Ok(StateTablePageAnswer::Examined(descriptor));
     let (prefix, charge) = share
         .split(RemoteStateTableReply::DESCRIPTOR_LENGTH_BYTES)
         .map_err(StreamHandlerError::with_cause)?;
@@ -82,19 +81,29 @@ pub(crate) async fn stream_state_table_page(
     page_stream(executor, header, charge, prefix, bodies)
 }
 
-/// Encodes the rows of `page` and names each body by its digest. Whatever a refused page held is
-/// free again once this returns.
+/// The page stream of a refusal, which names nothing beside its reason.
+async fn stream_refusal(
+    executor: &Executor,
+    refusal: StateTablePageRefusal,
+) -> Result<StreamingResponse, Report<StreamHandlerError>> {
+    let reply: StateTablePageReply = Err(refusal);
+    stream_without_bodies(executor, reply).await
+}
+
+/// Encodes the rows of `page`, which came as far as `reached`, and names each body by its digest.
+/// Whatever a refused page held is free again once this returns.
 async fn encoded_page(
     executor: &Executor,
     page: StateTablePage,
+    reached: StateTableReach,
     max_bytes: u64,
 ) -> Result<Result<EncodedPage, StateInspectionRejection>, Report<StreamHandlerError>> {
     let StateTablePage {
         runs,
         positions,
-        reached,
         batches,
         mut memory,
+        ..
     } = page;
     let mut transfers = Vec::with_capacity(runs.len());
     for StateTableRun { branch, rows } in runs {
@@ -119,16 +128,9 @@ async fn encoded_page(
         framing,
     }) = set_aside
     else {
-        if !batches.is_empty() {
-            return Err(StreamHandlerError::with_cause(Report::new(
-                StatePageExchangeError::Framing,
-            )));
-        }
-        return Ok(Ok(EncodedPage {
-            descriptor,
-            bodies: Vec::new(),
-            share: None,
-        }));
+        return Err(StreamHandlerError::with_cause(Report::new(
+            StatePageExchangeError::Framing,
+        )));
     };
     let (mut job, share) = share
         .split(RemoteStateTableReply::DIGEST_JOB_BYTES)
@@ -160,7 +162,7 @@ async fn encoded_page(
     Ok(Ok(EncodedPage {
         descriptor,
         bodies,
-        share: Some(share),
+        share,
     }))
 }
 
@@ -200,7 +202,11 @@ pub(crate) async fn receive_state_table_page(
         Err(reason) => return Ok(Err(reason.into())),
     };
     let descriptor = match reply {
-        Ok(descriptor) => descriptor,
+        Ok(StateTablePageAnswer::Examined(descriptor)) => descriptor,
+        Ok(StateTablePageAnswer::Unexamined) => {
+            read_to_end(&mut stream).await?;
+            return Ok(Ok(StateTablePage::unexamined()));
+        }
         Err(refusal) => {
             // Planning again by a state the read was planned by already would not end.
             if let StateTablePageRefusal::Superseded { revision } = refusal
@@ -237,7 +243,7 @@ pub(crate) async fn receive_state_table_page(
         return Ok(Ok(StateTablePage {
             runs,
             positions,
-            reached,
+            reached: Some(reached),
             batches: Vec::new(),
             memory: None,
         }));
@@ -266,7 +272,7 @@ pub(crate) async fn receive_state_table_page(
     Ok(Ok(StateTablePage {
         runs,
         positions,
-        reached,
+        reached: Some(reached),
         batches,
         memory: held.map(StateTablePageMemory::received),
     }))
@@ -309,10 +315,9 @@ fn checked_rows(
         return Err(framing());
     }
     match reached {
-        None if !runs.is_empty() => Err(framing()),
         // Asking for the next page at a position the read has already come to would not end.
-        Some(StateTableReach::Branch(position)) if !request.moves_on_to(position) => Err(framing()),
-        _ => Ok(rows),
+        StateTableReach::Branch(position) if !request.moves_on_to(position) => Err(framing()),
+        StateTableReach::Branch(_) | StateTableReach::End => Ok(rows),
     }
 }
 

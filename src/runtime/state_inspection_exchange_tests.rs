@@ -25,8 +25,9 @@ use arrow_array::{StringArray, UInt64Array};
 use arrow_schema::Schema;
 use nervix_execution::{ExecutionConfig, OperationLimits};
 use nervix_interconnect::{
-    ReadStateTablePage, StatePageTime, StateTableCopies, StateTablePageDescriptor,
-    StateTablePageRefusal, StateTablePageReply, StateTableRunTransfer, Transport,
+    ReadStateTablePage, StatePageTime, StateTableCopies, StateTablePageAnswer,
+    StateTablePageDescriptor, StateTablePageRefusal, StateTablePageReply, StateTableRunTransfer,
+    Transport,
 };
 use nervix_models::{
     BranchKeyPosition, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
@@ -489,7 +490,8 @@ async fn a_full_page_of_a_wide_table_is_within_what_its_reader_takes() {
     let relay = RecordedRelay::of_wide_records(runtime, ["acme", "beta"], FIELDS, 1_000).await;
     let columns = layout(&wide_columns(FIELDS));
     let framing = RuntimeRecordBatch::snapshot_section_framing(&columns)
-        .assured("the columns of the table are ones a page carries");
+        .assured("the columns of the table are ones a page carries")
+        .section;
     let carried = CarriedRelay::over(relay, Executor::default(), columns).await;
     let mut request = first_rows();
     let both = carried.page(&request, None).await;
@@ -703,7 +705,7 @@ impl SentPage {
             descriptor: StateTablePageDescriptor {
                 runs: vec![run("acme", 2), run("beta", 1)],
                 positions: StateTableRowPositions::Sequences(vec![4, 9, 1]),
-                reached: Some(StateTableReach::Branch(through("beta", 1))),
+                reached: StateTableReach::Branch(through("beta", 1)),
                 bodies: vec![body.identity],
             },
             bodies: vec![body.bytes],
@@ -730,7 +732,8 @@ impl SentPage {
 
     /// The page as its stream carries it.
     async fn stream(&self, executor: &Executor) -> SentBytes {
-        framed(executor, Ok(self.descriptor.clone()), &self.bodies).await
+        let answer = StateTablePageAnswer::Examined(self.descriptor.clone());
+        framed(executor, Ok(answer), &self.bodies).await
     }
 }
 
@@ -828,7 +831,7 @@ async fn every_kind_of_row_arrives_with_its_position() {
             .assured("the page is no refusal");
         assert_eq!(row_tenants(&arrived), ["acme", "acme", "beta"]);
         assert_eq!(arrived.positions, positions);
-        assert_eq!(arrived.reached, page.descriptor.reached);
+        assert_eq!(arrived.reached, Some(page.descriptor.reached));
         assert_eq!(arrived_rows(&arrived), &numbered(&[4, 9, 1], 1));
     }
 }
@@ -910,9 +913,6 @@ async fn a_descriptor_that_disagrees_with_itself_or_the_read_is_refused() {
         Breach::of("more rows than u64 counts", page, |breach| {
             breach.request.max_rows = NonZeroU64::MAX;
             breach.page.descriptor.runs = vec![run("acme", u64::MAX), run("beta", 1)];
-        }),
-        Breach::of("rows of a page that examined nothing", page, |breach| {
-            breach.page.descriptor.reached = None;
         }),
         Breach::of("the position the read is at", page, |breach| {
             breach.request.after = Some(through("beta", 1));

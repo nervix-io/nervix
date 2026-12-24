@@ -2169,7 +2169,8 @@ pub use state_inspection::{
 mod state_table_read;
 pub use state_table_read::{
     ReadStateTablePage, StatePageBody, StatePageTime, StateTableCopies, StateTableDescriptorRoom,
-    StateTablePageDescriptor, StateTablePageRefusal, StateTablePageReply, StateTableRunTransfer,
+    StateTablePageAnswer, StateTablePageDescriptor, StateTablePageRefusal, StateTablePageReply,
+    StateTableRunTransfer,
 };
 
 mod wasm_state_inspection;

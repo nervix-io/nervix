@@ -930,11 +930,13 @@ async fn a_page_for_another_node_sets_aside_the_reply_it_travels_as() {
     );
     let table = node.section(ProcessorStateSection::Rows);
     let executor = executor();
-    let row = state
-        .bytes(&state.rows()[0].row)
-        .assured("a row has a length");
     let framing = RuntimeRecordBatch::snapshot_section_framing(&layout(&columns()))
         .assured("the columns of the table are ones a page carries");
+    let row = state
+        .bytes(&state.rows()[0].row)
+        .assured("a row has a length")
+        + framing.row;
+    let framing = framing.section;
     let preferences = [
         // One row is what every page takes.
         (0, 1),

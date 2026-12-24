@@ -1,8 +1,8 @@
 //! The owner-page operation of an ordered state table read.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** The request for one page of the rows a unit holds, and the descriptor its answer
-//!   begins with.
+//! - **Owns.** The request for one page of the rows a unit holds, and the owner's answer, which
+//!   begins with a descriptor of the page.
 //! - **Depends on.** State table positions, state identities and interconnect bulk admission.
 //! - **Must not know.** Plexus, Row frames, how a page finds its rows, or how the pages of several
 //!   units become one reply.
@@ -113,6 +113,15 @@ impl InterconnectStreamRequest for ReadStateTablePage {
     const SUBQUOTA: RequestSubquota = RequestSubquota::Snapshot;
 }
 
+/// What the owner of a unit answers a request for a page with.
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub enum StateTablePageAnswer {
+    /// The owner's time to begin was over before it had examined anything, so the reader is still
+    /// where it was. Nothing follows this answer.
+    Unexamined,
+    Examined(StateTablePageDescriptor),
+}
+
 /// What one page holds. Its rows follow in Arrow bodies, which have the fields the table's state
 /// identity gives them.
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
@@ -123,8 +132,8 @@ pub struct StateTablePageDescriptor {
     pub runs: Vec<StateTableRunTransfer>,
     /// Where each row stands in its branch.
     pub positions: StateTableRowPositions,
-    /// How far the owner has examined the unit's branches, or nothing when it examined none.
-    pub reached: Option<StateTableReach>,
+    /// How far the owner has examined the unit's branches.
+    pub reached: StateTableReach,
     /// The identities of the Arrow bodies that hold the rows, in row order, each within the owner's
     /// snapshot section bound. A page without rows has none.
     pub bodies: Vec<StatePageBody>,
@@ -165,7 +174,7 @@ impl From<StateInspectionRejection> for StateTablePageRefusal {
     }
 }
 
-pub type StateTablePageReply = Result<StateTablePageDescriptor, StateTablePageRefusal>;
+pub type StateTablePageReply = Result<StateTablePageAnswer, StateTablePageRefusal>;
 
 /// What a page may still put into its descriptor, counted from above while the page grows.
 ///
@@ -431,18 +440,24 @@ mod tests {
                 digest: arbitrary.digest(),
             });
         }
-        let reached = match arbitrary.entropy().byte() % 3 {
-            0 => None,
-            1 => Some(StateTableReach::End),
-            _ => Some(StateTableReach::Branch(
-                arbitrary.state_table_branch_position(),
-            )),
+        let reached = if arbitrary.entropy().flag() {
+            StateTableReach::Branch(arbitrary.state_table_branch_position())
+        } else {
+            StateTableReach::End
         };
         StateTablePageDescriptor {
             runs,
             positions: arbitrary.state_table_row_positions(rows),
             reached,
             bodies,
+        }
+    }
+
+    fn reply(arbitrary: &mut Arbitrary<'_>) -> StateTablePageReply {
+        match arbitrary.entropy().byte() % 3 {
+            0 => Err(refusal(arbitrary)),
+            1 => Ok(StateTablePageAnswer::Unexamined),
+            _ => Ok(StateTablePageAnswer::Examined(descriptor(arbitrary))),
         }
     }
 
@@ -470,11 +485,7 @@ mod tests {
             .for_each(|bytes: &[u8]| {
                 let mut arbitrary = Arbitrary::new(bytes, Domain::Vocabulary);
                 let request = request(&mut arbitrary);
-                let reply: StateTablePageReply = if arbitrary.entropy().flag() {
-                    Ok(descriptor(&mut arbitrary))
-                } else {
-                    Err(refusal(&mut arbitrary))
-                };
+                let reply = reply(&mut arbitrary);
                 runtime.block_on(async {
                     let executor = Executor::default();
                     assert_round_trip(&executor, request).await;
@@ -576,12 +587,13 @@ mod tests {
                         digest: arbitrary.digest(),
                     });
                 }
-                let reply: StateTablePageReply = Ok(StateTablePageDescriptor {
+                let descriptor = StateTablePageDescriptor {
                     runs,
                     positions: arbitrary.state_table_row_positions(rows.len()),
-                    reached: Some(StateTableReach::Branch(position)),
+                    reached: StateTableReach::Branch(position),
                     bodies,
-                });
+                };
+                let reply: StateTablePageReply = Ok(StateTablePageAnswer::Examined(descriptor));
                 let counted = room
                     .bytes(row_bytes)
                     .assured("a few rows fit the greatest limit");

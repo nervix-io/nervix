@@ -187,6 +187,16 @@ impl SectionEncoding {
     }
 }
 
+/// What a snapshot section takes beside the values of its rows, at most.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SectionFraming {
+    /// The section itself takes this, however many rows it holds.
+    pub(crate) section: u64,
+    /// Each row takes this, because a section says of every row whether its values are null once
+    /// one of them is. A row without a null does not show that in its own length.
+    pub(crate) row: u64,
+}
+
 /// What decoding one snapshot section into a batch takes, by the steps of Arrow's IPC reader, at
 /// most: what the decoded batch keeps, and what the decoding borrows beside it until it ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -423,22 +433,27 @@ impl RuntimeRecordBatch {
         Ok(counted.0)
     }
 
-    /// The most bytes one snapshot section of `schema` takes beside the values of its rows, however
-    /// many rows it holds: the section of an empty batch, which names every column, and what a batch
-    /// with rows adds to that for its lengths and to align its buffers. It grows with the columns
-    /// of the schema, whose number nothing bounds.
+    /// What one snapshot section of `schema` takes beside the values of its rows, at most: the
+    /// section of an empty batch, which names every column, what a batch with rows adds to that for
+    /// its lengths and to align its buffers, and which values of its rows are null. All of it grows
+    /// with the columns of the schema, whose number nothing bounds.
     pub(crate) fn snapshot_section_framing(
         schema: &StdArc<ArrowSchema>,
-    ) -> Result<u64, Report<ArrowBodyError>> {
+    ) -> Result<SectionFraming, Report<ArrowBodyError>> {
         let empty = Self::empty_snapshot_section_length(schema)?;
         let layout = RowsLayout::new(schema).change_context(ArrowBodyError::Encode {
             reason: "a column has a type no section carries".to_owned(),
         })?;
-        let framing = match layout.body_padding() {
+        let section = match layout.body_padding() {
             Some(padding) => SectionEncoding::encoded_bound(padding, empty),
             None => None,
         };
-        Ok(framing.assured("the framing of a schema in memory fits u64"))
+        Ok(SectionFraming {
+            section: section.assured("the framing of a schema in memory fits u64"),
+            row: layout
+                .row_validity_bytes()
+                .assured("a row of a schema's types has fewer elements than u64 counts"),
+        })
     }
 
     async fn encode_body(
@@ -1118,7 +1133,10 @@ mod projection_tests {
 mod framing_tests {
     use std::ops::Range;
 
-    use arrow_array::{ArrayRef, Int32Array, Int64Array};
+    use arrow_array::{
+        Array as _, ArrayRef, Int32Array, Int64Array,
+        builder::{FixedSizeListBuilder, Float32Builder},
+    };
     use arrow_schema::{DataType, Field};
     use futures_util::FutureExt as _;
 
@@ -1355,6 +1373,48 @@ mod framing_tests {
                 .checked_add(found[0])
                 .assured("a position inside the section is far below the address width")
         }
+    }
+
+    /// A page counts its rows one by one. As soon as one of them has no vector, the section says of
+    /// every element of every row whether it is there, and the count covers that too.
+    #[nervix_primitives::test]
+    async fn rows_counted_one_by_one_cover_a_section_in_which_one_has_no_vector() {
+        const ROWS: usize = 100;
+        const ELEMENTS: i32 = 768;
+        let element = Field::new("item", DataType::Float32, false);
+        let mut vectors =
+            FixedSizeListBuilder::new(Float32Builder::new(), ELEMENTS).with_field(element);
+        for row in 0..ROWS {
+            let held = row != ROWS / 2;
+            for _ in 0..ELEMENTS {
+                vectors.values().append_option(held.then_some(1.0));
+            }
+            vectors.append(held);
+        }
+        let vectors: ArrayRef = StdArc::new(vectors.finish());
+        let column = Field::new("vector", vectors.data_type().clone(), true);
+        let schema = StdArc::new(ArrowSchema::new(vec![column]));
+        let rows = RecordBatch::try_new(schema.clone(), vec![vectors])
+            .assured("the column is the declared one");
+        let framing = RuntimeRecordBatch::snapshot_section_framing(&schema)
+            .assured("a section carries vectors");
+        let mut counted = framing.section;
+        for row in 0..ROWS {
+            counted = batch_payload_bytes(&rows.slice(row, 1))
+                .checked_add(framing.row)
+                .and_then(|row| counted.checked_add(row))
+                .assured("a hundred vectors are far below 64 bits");
+        }
+        let section = RuntimeRecordBatch::from_record_batch(schema, rows)
+            .assured("the batch has its own schema")
+            .encode_arrow_snapshot_section(&Executor::default())
+            .await
+            .assured("a hundred vectors fit one section");
+        let length: u64 = section.len().arch_into();
+        assert!(
+            length <= counted,
+            "a section of {length} bytes is longer than the {counted} its rows count"
+        );
     }
 
     #[nervix_primitives::test]

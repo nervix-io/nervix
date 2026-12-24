@@ -193,6 +193,9 @@ the lines already printed stay, the server stops asking the owners, and the CLI 
 first and the total keys pending and claimed once every node has answered. Ctrl-C cancels the read
 and leaves the progress already printed on screen.
 
+Ctrl-C stops a `SHOW ... STATE` at once too, whatever it waits for, and the CLI reports the same
+cancellation.
+
 For any other command the server runs, the CLI asks the server to cancel
 it and reports what the server decided:
 

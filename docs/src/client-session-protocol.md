@@ -735,15 +735,16 @@ have admitted cannot be withdrawn.
 
 A command admits itself just before its durable admission or first effect. Transaction attach,
 subscribe, unsubscribe, clock requests, and producer and consumer opens admit themselves when the
-ordered lane starts serving them; a concurrent request, and a `DESCRIBE` that streams a summary, never admits itself, so cancelling one
-always stops it. A command cancelled after admission keeps the ordered lane until its work finishes,
-and an attach cancelled after admission still binds the transaction. A domain clock attach cancelled
-after admission also keeps the ordered lane until it is served, but then attaches nothing, because
-the server delivers only an attachment whose reply it queued; a domain clock detach cancelled after
-admission has still detached, and sending it again reports the session's state. A cancellation never
-rolls back admitted work: it is how a client stops waiting, not how it undoes a command, and undoing
-is a new command. `CANCEL '<id>'` is such a command: it calls off the waiting operation itself, where
-a `CancelRequest` for the same command only ends this client's wait for it.
+ordered lane starts serving them; a concurrent request, a `DESCRIBE` that streams a summary and a
+`SHOW ... STATE` never admit themselves, so cancelling one always stops it. A command cancelled
+after admission keeps the ordered lane until its work finishes, and an attach cancelled after
+admission still binds the transaction. A domain clock attach cancelled after admission also keeps
+the ordered lane until it is served, but then attaches nothing, because the server delivers only an
+attachment whose reply it queued; a domain clock detach cancelled after admission has still
+detached, and sending it again reports the session's state. A cancellation never rolls back admitted
+work: it is how a client stops waiting, not how it undoes a command, and undoing is a new command.
+`CANCEL '<id>'` is such a command: it calls off the waiting operation itself, where a
+`CancelRequest` for the same command only ends this client's wait for it.
 
 ### Rejections
 
@@ -3296,6 +3297,10 @@ declared sensitive is a redacted cell, and any sensitive input or key redacts ev
 cell. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
 each table's columns. All clients preserve both `StateTablePage` and `StateInspectionPage`
 through their typed inspection surface.
+
+A `SHOW ... STATE` changes nothing and never admits itself. A `CancelRequest` therefore always stops
+it, answered as cancelled before admission, whatever it waits for and whether or not a WASM read has
+sent records by then.
 
 A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
 relay delivers typed `DescribeRecord` responses under the command's request ID before its one
