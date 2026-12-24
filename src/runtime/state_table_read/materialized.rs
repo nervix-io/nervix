@@ -16,7 +16,7 @@
 mod tests;
 
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{Cancellation, Executor, MemoryClass, Reservation};
+use nervix_execution::{Cancellation, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation};
 use nervix_models::{ModelKind, RelayName, Timestamp};
 use nervix_primitives::sync::Arc;
 use nervix_vm::TypedArray;
@@ -139,29 +139,38 @@ impl Runtime {
             .open_stored_materialized_snapshot(executor, None, &placement)
             .await
             .change_context(ProcessorStatePageError::Stored)?;
-        let records = match &snapshot {
-            Some(snapshot) => snapshot.records.as_slice(),
-            None => &[],
+        let (order, snapshot) = match (branches.order(), snapshot) {
+            (Some(order), Some(snapshot)) => (order.clone(), snapshot),
+            (_, snapshot) => {
+                return Ok(StoredRecords {
+                    snapshot,
+                    branches: Arc::new(StoredBranches::unordered()),
+                    _memory: executor.charge_nothing(MemoryClass::Bulk),
+                });
+            }
         };
+        let rows = snapshot.records.len();
         let memory = executor
-            .reserve(
-                MemoryClass::Bulk,
-                StoredBranches::bytes(records.len())?.max(1),
-            )
+            .reserve(MemoryClass::Bulk, StoredBranches::slot_bytes(rows)?.max(1))
             .await
             .change_context(ProcessorStatePageError::Admission)?;
-        let ordered = match branches.order() {
-            Some(order) => {
-                let keys = records.iter().map(|record| record.branch.as_ref());
-                StoredBranches::of(order, keys)?
-            }
-            None => StoredBranches::unparametrized(),
-        };
-        Ok(StoredRecords {
-            snapshot,
-            branches: Arc::new(ordered),
-            _memory: memory,
-        })
+        // Ordering millions of branches takes seconds, which no async worker may spend on it.
+        executor
+            .run(
+                CpuForm::for_items(rows, CpuSemaphore::Control),
+                memory,
+                move |mut memory, cancellation| {
+                    let keys = snapshot.records.iter().map(|record| record.branch.as_ref());
+                    let ordered = StoredBranches::of(&order, keys, &mut memory, cancellation)?;
+                    Ok::<_, Report<ProcessorStatePageError>>(StoredRecords {
+                        snapshot: Some(snapshot),
+                        branches: Arc::new(ordered),
+                        _memory: memory,
+                    })
+                },
+            )
+            .await
+            .change_context(ProcessorStatePageError::Admission)?
     }
 }
 

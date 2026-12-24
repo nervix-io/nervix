@@ -13,6 +13,8 @@
     nervix::layer(control_plane, reason = "owns the boundary declared above")
 )]
 
+use std::cmp::Ordering;
+
 use arrow_array::RecordBatch;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
@@ -22,6 +24,7 @@ use nervix_client_wire::{
 use nervix_execution::Cancellation;
 use nervix_models::{
     BranchKeyPosition, StateTableBranchPosition, StateTableBranchRows, StateTableReach,
+    StateTableRowPositions,
 };
 
 use super::{
@@ -138,7 +141,12 @@ impl FrameLayout {
         } in runs
         {
             let key = self.position(branch.as_ref())?;
-            if !follows(branches.last(), &key, bounds) {
+            let first = match count {
+                0 => Some(StateTableBranchRows::All),
+                _ => positions.through(row),
+            };
+            let follows = first.is_some_and(|first| follows(branches.last(), &key, first, bounds));
+            if !follows {
                 return Err(Report::new(PageWriteError::Order));
             }
             let mut written = FramedBranch {
@@ -182,8 +190,8 @@ impl FrameLayout {
         if rows.next().is_some() {
             return Err(Report::new(PageWriteError::Columns));
         }
-        if let (Some(last), StateTableReach::Branch(end)) = (branches.last(), &reached)
-            && last.key > end.branch
+        if let StateTableReach::Branch(end) = &reached
+            && !comes_past(end, &branches, &positions)
         {
             return Err(Report::new(PageWriteError::Order));
         }
@@ -263,10 +271,12 @@ fn spent(bytes: usize, left: usize) -> usize {
         .verified("a page takes its frames out of the bytes it began with")
 }
 
-/// Whether `key` is where a page within `bounds` can go on after its branch `last`.
+/// Whether a page within `bounds` can go on after its branch `last` with the branch `key`, of which
+/// it has examined the rows `first` once it has come past the first of them.
 fn follows(
     last: Option<&FramedBranch>,
     key: &Option<BranchKeyPosition>,
+    first: StateTableBranchRows,
     bounds: &PageBounds,
 ) -> bool {
     if let Some(last) = last {
@@ -274,9 +284,10 @@ fn follows(
             return false;
         }
     } else if let Some(after) = &bounds.after {
-        let goes_on = match after.rows {
-            StateTableBranchRows::All => *key > after.branch,
-            StateTableBranchRows::Through(_) => *key >= after.branch,
+        let goes_on = match key.cmp(&after.branch) {
+            Ordering::Less => false,
+            Ordering::Equal => first.exceed(after.rows),
+            Ordering::Greater => true,
         };
         if !goes_on {
             return false;
@@ -289,12 +300,31 @@ fn follows(
     }
 }
 
+/// Whether a page that ends at `end` has come past everything it holds. A read that went on from an
+/// earlier place would return those rows again.
+fn comes_past(
+    end: &StateTableBranchPosition,
+    branches: &[FramedBranch],
+    positions: &StateTableRowPositions,
+) -> bool {
+    let Some((last, before)) = branches.split_last() else {
+        return true;
+    };
+    if end.branch < last.key {
+        return false;
+    }
+    match written_up_to(before, last, positions) {
+        Some(held) => *end == held || end.follows(&held),
+        None => true,
+    }
+}
+
 /// How far a page has come that ends within or before the branch `current`, or nothing when it has
 /// not come past anything.
 fn written_up_to(
     before: &[FramedBranch],
     current: &FramedBranch,
-    positions: &nervix_models::StateTableRowPositions,
+    positions: &StateTableRowPositions,
 ) -> Option<StateTableBranchPosition> {
     let Some(last) = current.frames.len().checked_sub(1) else {
         let last = before.last()?;
@@ -372,7 +402,7 @@ mod tests {
     use nervix_models::{
         ExternalPartition, FieldName, InheritedPartitionOrigin, ParametrizerName, ParseAsType,
         PartitionEpochNumber, ResolvedParametrizerPartitions, SchemaField, StateTableRowPosition,
-        StateTableRowPositions, Unit,
+        Unit,
     };
     use nervix_primitives::sync::StdArc;
     use nonzero_ext::nonzero;
@@ -769,8 +799,16 @@ mod tests {
             Answer::whole("with one branch twice", &["acme", "acme"]),
             Answer::whole("with a branch the read has all of", &both).after(all_of("acme")),
             Answer::whole("from before its position", &both).after(through("beta", 0)),
+            Answer::whole("with a row the read has", &both).after(through("acme", 1)),
             Answer::whole("beyond the last branch it may read", &both).until("acme"),
             Answer::whole("less far than its last branch", &both).reaching(all_of("acme")),
+            Answer::whole("less far than its last row", &both).reaching(through("beta", 0)),
+            Answer::whole("as far as a row of another kind", &both).reaching(
+                StateTableBranchPosition {
+                    branch: place("beta"),
+                    rows: StateTableBranchRows::Through(StateTableRowPosition::HeldRecord(1)),
+                },
+            ),
         ];
         for answer in disorder {
             let case = answer.case;

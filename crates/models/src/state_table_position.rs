@@ -2,8 +2,10 @@
 //!
 //! Layer: vocabulary.
 //! - **Owns.** The order a state table is read in, the position of a branch key and of a row in that
-//!   order, and the positions the rows of one page take.
-//! - **Depends on.** Execution units, timestamps, serialization and hexadecimal text.
+//!   order, which kind of position the rows of each table have, and the positions the rows of one
+//!   page take.
+//! - **Depends on.** The state tables, execution units, timestamps, serialization and hexadecimal
+//!   text.
 //! - **Must not know.** A table's columns, how a key's values are written into its position, where
 //!   state is held, owners, transport or how a continuation is sealed.
 //!
@@ -17,12 +19,12 @@
     nervix::layer(vocabulary, reason = "owns the boundary declared above")
 )]
 
-use std::fmt;
+use std::{fmt, ops::Range};
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-use crate::{Timestamp, Unit};
+use crate::{ProcessorStateSection, StateTable, Timestamp, Unit};
 
 /// One stretch of a state table that is read in key order. A read takes the lanes of a table in
 /// this order, and each one to its end before the next.
@@ -251,7 +253,7 @@ pub enum StateTableBranchRows {
 
 impl StateTableBranchRows {
     /// Whether these are more rows of a branch than `fewer`.
-    fn exceed(self, fewer: Self) -> bool {
+    pub fn exceed(self, fewer: Self) -> bool {
         match (self, fewer) {
             (_, Self::All) => false,
             (Self::All, Self::Through(_)) => true,
@@ -320,6 +322,47 @@ pub enum StateTableRowPositions {
 }
 
 impl StateTableRowPositions {
+    /// Whether the rows of `table` have positions of this kind. The match names every table, so a
+    /// new one does not compile until it says.
+    pub fn are_of(&self, table: StateTable) -> bool {
+        match table {
+            StateTable::Record
+            | StateTable::Section(ProcessorStateSection::Header | ProcessorStateSection::State) => {
+                matches!(self, Self::OnePerBranch)
+            }
+            StateTable::Section(ProcessorStateSection::Rows) => matches!(self, Self::Sequences(_)),
+            StateTable::Section(ProcessorStateSection::Accumulators) => {
+                matches!(self, Self::Accumulators(_))
+            }
+            StateTable::Section(ProcessorStateSection::Left | ProcessorStateSection::Right) => {
+                matches!(self, Self::HeldRecords(_))
+            }
+            StateTable::Section(ProcessorStateSection::Pending) => {
+                matches!(self, Self::HeldRows(_))
+            }
+            StateTable::Section(ProcessorStateSection::Keys) => matches!(self, Self::SeenKeys(_)),
+        }
+    }
+
+    /// Whether `rows` of the page, all of one branch, stand in the order of their branch, each
+    /// after the one before it. A branch that keeps one row has no second one to stand there, and
+    /// a row the page does not have stands nowhere.
+    pub fn ascend(&self, rows: Range<usize>) -> bool {
+        fn ascending<P: Ord>(positions: &[P], rows: Range<usize>) -> bool {
+            match positions.get(rows) {
+                Some(positions) => positions.is_sorted_by(|earlier, later| earlier < later),
+                None => false,
+            }
+        }
+        match self {
+            Self::OnePerBranch => rows.len() <= 1,
+            Self::Sequences(positions) | Self::HeldRecords(positions) => ascending(positions, rows),
+            Self::Accumulators(positions) => ascending(positions, rows),
+            Self::HeldRows(positions) => ascending(positions, rows),
+            Self::SeenKeys(positions) => ascending(positions, rows),
+        }
+    }
+
     /// How many rows the page has, where the positions of its rows say it. A page of rows their
     /// branches name counts them by its branches.
     pub fn rows(&self) -> Option<usize> {
@@ -352,6 +395,7 @@ mod tests {
     use meticulous::ResultExt as _;
 
     use super::*;
+    use crate::ModelKind;
 
     #[test]
     fn lanes_are_read_by_partition_number() {
@@ -473,5 +517,61 @@ mod tests {
         let records = StateTableRowPositions::OnePerBranch;
         assert_eq!(records.rows(), None);
         assert_eq!(records.through(0), Some(StateTableBranchRows::All));
+    }
+
+    #[test]
+    fn the_rows_of_every_table_have_one_kind_of_position() {
+        let kinds = [
+            StateTableRowPositions::OnePerBranch,
+            StateTableRowPositions::Sequences(Vec::new()),
+            StateTableRowPositions::Accumulators(Vec::new()),
+            StateTableRowPositions::HeldRecords(Vec::new()),
+            StateTableRowPositions::HeldRows(Vec::new()),
+            StateTableRowPositions::SeenKeys(Vec::new()),
+        ];
+        let mut used = vec![false; kinds.len()];
+        for kind in <ModelKind as strum::IntoEnumIterator>::iter() {
+            for table in kind.state_tables() {
+                let fitting = kinds.iter().map(|positions| positions.are_of(table));
+                let fitting = fitting.collect::<Vec<_>>();
+                let count = fitting.iter().filter(|fits| **fits).count();
+                assert_eq!(count, 1, "the rows of {table:?} have one kind of position");
+                for (used, fits) in used.iter_mut().zip(fitting) {
+                    *used |= fits;
+                }
+            }
+        }
+        assert!(
+            used.iter().all(|used| *used),
+            "some table has each kind of position: {used:?}"
+        );
+    }
+
+    #[test]
+    fn the_rows_of_a_branch_stand_in_its_order() {
+        let held = |route, arrival| HeldRowPosition { route, arrival };
+        let seen = |seen_at, digest| SeenKeyPosition {
+            seen_at: Timestamp::from_unix_nanos(seen_at),
+            key: SeenKeyDigest::new([digest; SeenKeyDigest::BYTES]),
+        };
+        // The first two rows are of one branch, the third is the first of another.
+        for ascending in [
+            StateTableRowPositions::Sequences(vec![4, 9, 1]),
+            StateTableRowPositions::Accumulators(vec![0, 1, 0]),
+            StateTableRowPositions::HeldRecords(vec![4, 9, 1]),
+            StateTableRowPositions::HeldRows(vec![held(1, 9), held(2, 1), held(0, 1)]),
+            StateTableRowPositions::SeenKeys(vec![seen(1, 9), seen(2, 1), seen(1, 1)]),
+        ] {
+            assert!(ascending.ascend(0..2), "{ascending:?}");
+            assert!(ascending.ascend(2..3), "{ascending:?}");
+            assert!(ascending.ascend(1..1), "{ascending:?}");
+            assert!(!ascending.ascend(1..3), "{ascending:?}");
+            assert!(!ascending.ascend(2..4), "{ascending:?} has three rows");
+        }
+        let twice = StateTableRowPositions::Sequences(vec![4, 4]);
+        assert!(!twice.ascend(0..2), "a branch has each of its rows once");
+        let records = StateTableRowPositions::OnePerBranch;
+        assert!(records.ascend(7..8));
+        assert!(!records.ascend(0..2), "a branch keeps one record");
     }
 }

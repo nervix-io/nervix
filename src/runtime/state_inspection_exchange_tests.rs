@@ -3,10 +3,10 @@
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** What a page keeps on its way: its branches, the positions of its rows, how far it
 //!   came and every row in order, also when its rows outgrow one snapshot section. What a reader
-//!   refuses: a descriptor that disagrees with itself or with the read, and a body with other
-//!   columns, rows, bytes or another length than the table and the descriptor name. And what the
-//!   two nodes wait for: memory while they hold none of the page's, and a control permit, but
-//!   never the data work.
+//!   refuses: a descriptor that disagrees with itself, with the read or with how the rows of the
+//!   table stand in their branches, and a body with other columns, rows, bytes or another length
+//!   than the table and the descriptor name. And what the two nodes wait for: memory while they
+//!   hold none of the page's, and a control permit, but never the data work.
 //! - **Depends on.** The page stream and its receiver, the page reader's fixtures and a loopback
 //!   connection.
 //! - **Must not know.** Which units a read asks, or how pages become a reply.
@@ -30,10 +30,10 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     BranchKeyPosition, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
-    HeldRowPosition, ParseAsType, PartitionEpochNumber, RemoteBranchKey, SchemaField,
-    SchemaFingerprint, SeenKeyDigest, SeenKeyPosition, StateTableBranchPosition,
-    StateTableBranchRows, StateTableReach, StateTableRef, StateTableRowPosition,
-    StateTableRowPositions, Timestamp, Unit,
+    HeldRowPosition, ModelKind, ModelName, NodeRef, ParseAsType, PartitionEpochNumber,
+    ProcessorStateSection, RemoteBranchKey, SchemaField, SchemaFingerprint, SeenKeyDigest,
+    SeenKeyPosition, StateTableBranchPosition, StateTableBranchRows, StateTableReach,
+    StateTableRef, StateTableRowPosition, StateTableRowPositions, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, blocking::Mutex},
@@ -98,6 +98,22 @@ fn first_rows() -> ReadStateTablePage {
             begins_within: PATIENCE,
         },
         target: ClusterNodeIdentity::new(named("node-1"), ClusterNodeIncarnation::new(1)),
+    }
+}
+
+/// The table `section` of a processor of `kind`.
+fn section_of(kind: ModelKind, section: ProcessorStateSection) -> StateTableRef {
+    StateTableRef::Processor {
+        processor: NodeRef::new(kind, named::<ModelName>("summary")),
+        section,
+    }
+}
+
+/// The same read of the rows a window retains, of which a branch can have several.
+fn first_retained_rows() -> ReadStateTablePage {
+    ReadStateTablePage {
+        table: section_of(ModelKind::WindowProcessor, ProcessorStateSection::Rows),
+        ..first_rows()
     }
 }
 
@@ -581,8 +597,8 @@ impl PageStream for SentBytes {
     }
 }
 
-/// A page a test sends itself: three rows, two of the tenant `acme` and one of `beta`, until the
-/// test changes what the descriptor says or what follows it.
+/// A page of a window's rows that a test sends itself: three rows, two of the tenant `acme` and one
+/// of `beta`, until the test changes what the descriptor says or what follows it.
 #[derive(Clone)]
 struct SentPage {
     descriptor: StateTablePageDescriptor,
@@ -684,17 +700,39 @@ async fn every_kind_of_row_arrives_with_its_position() {
         key: SeenKeyDigest::new([digest; SeenKeyDigest::BYTES]),
     };
     let held = |arrival| HeldRowPosition { route: 1, arrival };
-    for positions in [
-        StateTableRowPositions::Sequences(vec![4, 9, 1]),
-        StateTableRowPositions::Accumulators(vec![0, 1, 0]),
-        StateTableRowPositions::HeldRecords(vec![3, 2, 8]),
-        StateTableRowPositions::HeldRows(vec![held(5), held(6), held(1)]),
-        StateTableRowPositions::SeenKeys(vec![seen(0), seen(1), seen(0)]),
+    for (table, positions) in [
+        (
+            section_of(ModelKind::WindowProcessor, ProcessorStateSection::Rows),
+            StateTableRowPositions::Sequences(vec![4, 9, 1]),
+        ),
+        (
+            section_of(
+                ModelKind::WindowProcessor,
+                ProcessorStateSection::Accumulators,
+            ),
+            StateTableRowPositions::Accumulators(vec![0, 1, 0]),
+        ),
+        (
+            section_of(ModelKind::Correlator, ProcessorStateSection::Left),
+            StateTableRowPositions::HeldRecords(vec![3, 8, 2]),
+        ),
+        (
+            section_of(ModelKind::Reorderer, ProcessorStateSection::Pending),
+            StateTableRowPositions::HeldRows(vec![held(5), held(6), held(1)]),
+        ),
+        (
+            section_of(ModelKind::Deduplicator, ProcessorStateSection::Keys),
+            StateTableRowPositions::SeenKeys(vec![seen(0), seen(1), seen(0)]),
+        ),
     ] {
         let mut page = page.clone();
         page.descriptor.positions = positions.clone();
         let stream = page.stream(&executor).await;
-        let arrived = received_by(&executor, stream, &first_rows(), PATIENCE)
+        let request = ReadStateTablePage {
+            table,
+            ..first_rows()
+        };
+        let arrived = received_by(&executor, stream, &request, PATIENCE)
             .await
             .assured("the page agrees with itself and with the read")
             .assured("the page is no refusal");
@@ -717,7 +755,7 @@ impl Breach {
         let mut breach = Self {
             name,
             page: page.clone(),
-            request: first_rows(),
+            request: first_retained_rows(),
         };
         change(&mut breach);
         breach
@@ -761,7 +799,17 @@ async fn a_descriptor_that_disagrees_with_itself_or_the_read_is_refused() {
             breach.page.descriptor.runs.push(run("zeta", 0));
         }),
         Breach::of("two rows of a branch that keeps one", page, |breach| {
+            breach.request.table = first_rows().table;
             breach.page.descriptor.positions = StateTableRowPositions::OnePerBranch;
+        }),
+        Breach::of("rows of another kind of state", page, |breach| {
+            breach.page.descriptor.positions = StateTableRowPositions::HeldRecords(vec![4, 9, 1]);
+        }),
+        Breach::of("a branch whose rows turn back", page, |breach| {
+            breach.page.descriptor.positions = StateTableRowPositions::Sequences(vec![9, 4, 1]);
+        }),
+        Breach::of("a branch with one row twice", page, |breach| {
+            breach.page.descriptor.positions = StateTableRowPositions::Sequences(vec![4, 4, 1]);
         }),
         Breach::of("a row without a position", page, |breach| {
             breach.page.descriptor.positions = StateTableRowPositions::Sequences(vec![4, 9]);
@@ -920,7 +968,7 @@ async fn a_body_with_other_columns_than_the_table_is_refused() {
 #[nervix_primitives::test]
 async fn a_stream_that_is_no_page_is_refused() {
     let executor = &Executor::default();
-    let mut request = first_rows();
+    let mut request = first_retained_rows();
     request.max_bytes = 1024;
     let mut cut_short = SentPage::of(executor, 1).await.stream(executor).await.bytes;
     cut_short.truncate(16);
@@ -1032,7 +1080,7 @@ async fn a_reader_waits_for_the_control_permit_to_decode_a_page() {
     let page = SentPage::of(&Executor::default(), LONG_TEXT).await;
     let reader = single_worker_executor();
     let stream = page.stream(&reader).await;
-    let request = first_rows();
+    let request = first_retained_rows();
     let full = FilledCpuPlace::fill(&reader, CpuSemaphore::Control).await;
     // The answer is there, so the reader waits for the permit even when it waits for no memory.
     let mut receiving = pin!(received_by(&reader, stream, &request, Duration::ZERO));
@@ -1076,7 +1124,7 @@ async fn a_reader_without_room_waits_and_then_presents_the_page() {
     let page = SentPage::of(&Executor::default(), LONG_TEXT).await;
     let reader = Executor::default();
     let stream = page.stream(&reader).await;
-    let request = first_rows();
+    let request = first_retained_rows();
     let held = hold_all_but(&reader, MemoryClass::Bulk, DESCRIPTOR_ROOM);
     let mut receiving = pin!(received_by(&reader, stream, &request, PATIENCE));
     until_it_waits_for_memory(&reader, receiving.as_mut()).await;
@@ -1103,7 +1151,7 @@ async fn a_reader_waits_for_memory_as_long_as_its_read_allows() {
     let page = SentPage::of(&Executor::default(), LONG_TEXT).await;
     let reader = Executor::default();
     let stream = page.stream(&reader).await;
-    let request = first_rows();
+    let request = first_retained_rows();
     for room in [0, DESCRIPTOR_ROOM] {
         let held = hold_all_but(&reader, MemoryClass::Bulk, room);
         let asked_at = Instant::now();
@@ -1137,7 +1185,7 @@ async fn a_page_the_reader_could_never_hold_is_refused_at_once() {
     let reader = small_bulk_executor();
     let stream = page.stream(&reader).await;
     let _held = hold_all_but(&reader, MemoryClass::Bulk, DESCRIPTOR_ROOM);
-    let request = first_rows();
+    let request = first_retained_rows();
     let refused = timeout(PATIENCE, received_by(&reader, stream, &request, PATIENCE))
         .await
         .assured("the reader does not wait for room it never has")

@@ -191,7 +191,8 @@ impl StateTableReply {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct StateTablePageBounds {
     pub(crate) rows: usize,
-    /// The most bytes the values of the page's rows take together.
+    /// The most bytes the values of the page's rows take together. The names of a page that names
+    /// every branch take no more than that either.
     pub(crate) bytes: u64,
     pub(crate) reply: StateTableReply,
 }
@@ -339,6 +340,9 @@ pub(super) struct PageRows<S: StateTableSource> {
     reply: StateTableReply,
     rows_left: usize,
     bytes_left: u64,
+    /// The bytes the names of the page's branches may still take, when it names every branch. The
+    /// names of any other page are no more than its rows.
+    names_left: Option<u64>,
     rows: Vec<S::Row>,
     positions: Vec<S::Position>,
     runs: Vec<StateTableRun>,
@@ -350,7 +354,11 @@ pub(super) struct PageRows<S: StateTableSource> {
 
 impl<S: StateTableSource> PageRows<S> {
     /// An empty page. One that travels sets its descriptor aside before anything else.
-    pub(super) fn begin(executor: &Executor, bounds: StateTablePageBounds) -> ReadResult<Self> {
+    pub(super) fn begin(
+        executor: &Executor,
+        bounds: StateTablePageBounds,
+        names_every_branch: bool,
+    ) -> ReadResult<Self> {
         let mut memory = executor.charge_nothing(MemoryClass::Bulk);
         if let StateTableReply::Remote(reply) = bounds.reply {
             page_memory::require(&mut memory, reply.descriptor)?;
@@ -360,6 +368,7 @@ impl<S: StateTableSource> PageRows<S> {
             reply: bounds.reply,
             rows_left: bounds.rows,
             bytes_left: bounds.bytes,
+            names_left: names_every_branch.then_some(bounds.bytes),
             rows: Vec::new(),
             positions: Vec::new(),
             runs: Vec::new(),
@@ -395,6 +404,15 @@ impl<S: StateTableSource> PageRows<S> {
         if self.runs.last().is_some_and(|run| run.is_of(branch)) {
             return Ok(true);
         }
+        let mut names_left = self.names_left;
+        if let Some(left) = &mut names_left {
+            *left = match (left.checked_sub(branch.name_bytes()?), charging) {
+                (Some(left), _) => left,
+                // A page that could not name its first branch would never come past it.
+                (None, Charging::Required) => 0,
+                (None, Charging::Optional) => return Ok(false),
+            };
+        }
         let mut reply = self.reply;
         if let StateTableReply::Remote(remote) = &mut reply {
             let key = branch.descriptor_bytes()?;
@@ -409,6 +427,7 @@ impl<S: StateTableSource> PageRows<S> {
         }
         growth.allocate(&mut self.runs);
         self.reply = reply;
+        self.names_left = names_left;
         self.runs.push(StateTableRun {
             branch: branch.key().cloned(),
             rows: 0,

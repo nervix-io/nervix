@@ -66,7 +66,8 @@ pub struct ReadStateTablePage {
     /// The last branch the page may read. The reader has read another copy of the keys that far.
     pub until: Option<BranchKeyPosition>,
     pub max_rows: NonZeroU64,
-    /// The hard byte bound for the encoded bodies.
+    /// The hard byte bound for the encoded bodies. The names of a page that names every branch take
+    /// no more of the reader's memory than that either.
     pub max_bytes: u32,
     /// The encoded bodies the reader's currently free bulk memory can hold with their decoding
     /// charge. This limits optional rows. The first row is still eligible for admission.

@@ -18,7 +18,7 @@ use nervix_interconnect::{
     ReadStateTablePage, StateTablePageDescriptor, StateTablePageRefusal, StateTablePageReply,
     StateTableRunTransfer,
 };
-use nervix_models::{StateTableReach, StateTableRowPositions};
+use nervix_models::StateTableReach;
 
 use super::*;
 use crate::runtime::{
@@ -273,7 +273,8 @@ pub(crate) async fn receive_state_table_page(
 }
 
 /// How many rows a received page holds, once its branches, its row positions and how far it came
-/// agree with one another and with the read.
+/// agree with one another and with the read. The order of its branches is checked by whoever writes
+/// the rows, who has the order of their keys.
 fn checked_rows(
     descriptor: &StateTablePageDescriptor,
     request: &ReadStateTablePage,
@@ -285,20 +286,26 @@ fn checked_rows(
         reached,
         ..
     } = descriptor;
-    let one_per_branch = matches!(positions, StateTableRowPositions::OnePerBranch);
-    let mut rows = 0_u64;
-    for run in runs {
-        if run.rows == 0 && !request.names_every_branch || run.rows > 1 && one_per_branch {
-            return Err(framing());
-        }
-        rows = rows.checked_add(run.rows).ok_or_else(framing)?;
-    }
-    if rows > request.max_rows.get() {
+    if !positions.are_of(request.table.table()) {
         return Err(framing());
     }
-    if let Some(positions) = positions.rows()
-        && u64::try_from(positions).assured("a resident list fits u64") != rows
-    {
+    let mut rows = 0_usize;
+    for run in runs {
+        if run.rows == 0 && !request.names_every_branch {
+            return Err(framing());
+        }
+        let count = usize::try_from(run.rows).map_err(|_| framing())?;
+        let end = rows.checked_add(count).ok_or_else(framing)?;
+        if !positions.ascend(rows..end) {
+            return Err(framing());
+        }
+        rows = end;
+    }
+    if positions.rows().is_some_and(|positions| positions != rows) {
+        return Err(framing());
+    }
+    let rows = u64::try_from(rows).assured("a count that fits usize fits u64");
+    if rows > request.max_rows.get() {
         return Err(framing());
     }
     match reached {

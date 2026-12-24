@@ -16,6 +16,7 @@
 use std::pin::pin;
 
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_execution::{Executor, MemoryClass};
 use nervix_models::{
     ExternalPartition, InheritedPartitionOrigin, ModelKind, ParametrizerPartitionEpoch, RelayName,
     ResolvedParametrizerPartitions, StateTableRef,
@@ -71,6 +72,26 @@ fn position(name: &str) -> BranchKeyPosition {
         .assured("a tenant is the whole key of a test partition")
 }
 
+/// The branches of a stored copy in the order of their keys, and the memory they are kept within.
+struct OrderedCopy {
+    branches: StoredBranches,
+    memory: Reservation,
+}
+
+/// Orders a stored copy whose rows belong to `keys`.
+fn ordered(keys: &[Option<&BranchKey>]) -> ReadResult<OrderedCopy> {
+    let mut memory = Executor::default()
+        .try_reserve(MemoryClass::Bulk, StoredBranches::slot_bytes(keys.len())?)
+        .assured("an idle node has room for a few slots");
+    let branches = StoredBranches::of(
+        &tenant_order(),
+        keys.iter().copied(),
+        &mut memory,
+        &Cancellation::cooperative(),
+    )?;
+    Ok(OrderedCopy { branches, memory })
+}
+
 /// A stopped domain has no branch table, so a read walks the keys of the stored copy instead. It
 /// begins and ends at the same branches a walk of the table does, for every place a page can begin
 /// and end at, those of branches that are gone included.
@@ -80,9 +101,8 @@ async fn a_stored_copy_is_walked_as_the_branch_table_is() {
     let node = TableNode::of_tenants(Runtime::default(), ModelKind::Relay, "events", names);
     let table = table();
     let keys = ["c", "a", "ba", "ab", "b"].map(tenant);
-    let stored = StoredBranches::of(&tenant_order(), keys.iter().map(Some))
-        .assured("each key has the schema of the order");
-    let stored = Arc::new(stored);
+    let stored = ordered(&keys.each_ref().map(Some)).assured("each key has the order's schema");
+    let stored = Arc::new(stored.branches);
 
     let text = |value: &str| RuntimeValue::String(value.to_owned());
     let seeks = [
@@ -151,17 +171,39 @@ async fn a_stored_copy_is_walked_as_the_branch_table_is() {
 /// a copy of this state.
 #[test]
 fn a_stored_key_of_another_schema_is_refused() {
-    let order = tenant_order();
     let other = BranchKey::from_fields([(named("region"), RuntimeValue::String("eu".to_owned()))])
         .assured("one field forms a branch key");
     for key in [None, Some(&other)] {
-        let refused = StoredBranches::of(&order, [Some(&tenant("acme")), key].into_iter()).err();
+        let refused = ordered(&[Some(&tenant("acme")), key]).err();
         let refused = refused.assured("the second row names no branch of this state");
         assert!(matches!(
             refused.current_context(),
             ProcessorStatePageError::Branch
         ));
     }
+}
+
+/// A slot has room for the beginning of a key. A longer key keeps the rest beside its slot, and a
+/// stopped domain can have stored millions of them.
+#[test]
+fn a_stored_copy_is_charged_for_what_its_long_keys_keep() {
+    const LENGTH: usize = 1_000;
+    let slots = StoredBranches::slot_bytes(2).assured("two slots are addressable");
+    let charged = |names: [&str; 2]| {
+        let keys = names.map(tenant);
+        let copy = ordered(&keys.each_ref().map(Some)).assured("each key has the order's schema");
+        copy.memory.bytes()
+    };
+    assert_eq!(charged(["acme", "beta"]), slots);
+
+    let long = ["a", "b"].map(|letter| letter.repeat(LENGTH));
+    let beside_slots = charged([&long[0], &long[1]])
+        .checked_sub(slots)
+        .assured("the slots stay charged");
+    assert!(
+        (1_900..2_100).contains(&beside_slots),
+        "two keys of {LENGTH} bytes keep about as many beside their slots: {beside_slots}"
+    );
 }
 
 /// The first `count` tenants that `partitions` places in `unit`.

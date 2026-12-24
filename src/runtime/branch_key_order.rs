@@ -268,8 +268,22 @@ impl SortBytes {
         }
     }
 
+    /// What a table keeps of these bytes beside the slot it stores them in.
+    pub(super) fn kept_beside_slot(&self) -> usize {
+        let rest = self.rest();
+        if rest.is_empty() {
+            return 0;
+        }
+        let counted = size_of::<usize>()
+            .checked_add(rest.len())
+            .assured("bytes that are in memory have room for a count of their owners");
+        counted
+            .checked_next_multiple_of(align_of::<usize>())
+            .assured("an allocation of a few bytes more has room in memory too")
+    }
+
     /// These bytes as a table stores them.
-    fn stored(&self) -> BranchSortKey {
+    pub(super) fn stored(&self) -> BranchSortKey {
         let rest = match self.rest() {
             [] => None,
             rest => Some(Arc::from(rest)),

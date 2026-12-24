@@ -43,6 +43,7 @@ use nervix_vm::TypedArray;
 
 use super::{
     fixtures::{PATIENCE, TableNode, column, layout, read_to_end, tenant, tenant_of},
+    keys::NextBranch,
     *,
 };
 use crate::{
@@ -577,6 +578,49 @@ async fn a_page_names_the_branches_it_examined_and_no_other() {
     read.condition = Some(node.condition("state.reading = 2", &columns()));
     let pages = state.pages(&node, read).await;
     assert_eq!(named_branches(&pages[0]), ["c"]);
+}
+
+/// A reader that compares copies keeps the names of every page until it has the pages of all units,
+/// however few rows its condition selects. The names of a page therefore take no more than its rows
+/// may. A page names its first branch in any case, or the read would never come past it.
+#[nervix_primitives::test]
+async fn the_names_of_a_page_take_no_more_than_its_rows_may() {
+    let tenants = ["a", "b", "c", "d", "e"];
+    let node = TableNode::of_tenants(
+        Runtime::default(),
+        ModelKind::WindowProcessor,
+        "totals",
+        tenants,
+    );
+    let state = ListedRows::of(1, tenants.map(|tenant| Begun { tenant, rows: 1 }));
+    let table = node.section(ProcessorStateSection::Rows);
+    let mut branches = node
+        .branches(&node.read(&table, &layout(&columns())))
+        .branches;
+    let Some(NextBranch::Listed(first)) = branches.next() else {
+        panic!("the node lists its tenants");
+    };
+    let name = first.name_bytes().assured("a short name is addressable");
+    let after_three = name
+        .checked_mul(3)
+        .assured("three short names are addressable");
+    for (bytes, expected) in [
+        (
+            1,
+            vec![vec!["a"], vec!["b"], vec!["c"], vec!["d"], vec!["e"]],
+        ),
+        (after_three, vec![vec!["a", "b", "c"], vec!["d", "e"]]),
+        (u64::MAX, vec![tenants.to_vec()]),
+    ] {
+        let mut read = node.read(&table, &layout(&columns()));
+        read.names_every_branch = true;
+        read.condition = Some(node.condition("state.reading < 0", &columns()));
+        read.bounds.bytes = bytes;
+        let pages = state.pages(&node, read).await;
+        assert!(rows_of_all(&pages).is_empty());
+        let named = pages.iter().map(named_branches).collect::<Vec<_>>();
+        assert_eq!(named, expected, "with {bytes} bytes for a page's names");
+    }
 }
 
 /// A page takes no row that would bring its rows past their bytes. A row that is longer than that

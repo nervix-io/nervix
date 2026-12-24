@@ -21,8 +21,10 @@ mod tests;
 
 use std::ops::Bound;
 
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
+use nervix_execution::{Cancellation, Reservation};
 use nervix_interconnect::StateTableCopies;
 use nervix_models::{
     BranchKeyPosition, DomainName, DomainNodeRef, DomainNodeUnitRef, NodeRef, ParametrizerName,
@@ -39,7 +41,7 @@ use crate::{
         branch_key_order::{BranchKeyOrder, BranchSortKey, KeyEdge, KeyRange},
         parametrizer_partition::{BranchTableView, BranchWalk, WalkedBranch},
         partition_holdings::UnitHoldings,
-        processor_state_inspection::ProcessorStatePageError,
+        processor_state_inspection::{ProcessorStatePageError, memory as page_memory},
     },
     runtime_schema::RuntimeValue,
 };
@@ -88,6 +90,23 @@ impl PageKey {
             Self::Unparametrized => 0,
             Self::Branch(branch) => branch.sort_key.position_bytes(),
         }
+    }
+
+    /// What a name takes beside its key while a reader compares the pages of all units that may
+    /// hold the branch.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "an upper bound on the slots a named branch has in the lists of its page and \
+                      of the round the page is merged into"
+        )
+    )]
+    const NAME_SLOTS: u64 = 256;
+
+    /// What a reader that compares several copies of the branch keeps of this one's name.
+    pub(super) fn name_bytes(&self) -> ReadResult<u64> {
+        page_memory::add(self.position_bytes(), Self::NAME_SLOTS)
     }
 
     /// What naming the branch in a page descriptor takes beside the record of its run.
@@ -148,20 +167,33 @@ struct StoredBranch {
 
 impl StoredBranches {
     /// Orders the branches of `rows`, the keys of a stored copy in its own order. Each row belongs
-    /// to a branch whose key has the schema of `order`.
+    /// to a branch whose key has the schema of `order`. The slots are charged to `memory` already
+    /// ([`Self::slot_bytes`]). What a long key keeps beside its slot is added to the charge as the
+    /// order comes to it.
     pub(in crate::runtime) fn of<'a>(
         order: &BranchKeyOrder,
         rows: impl ExactSizeIterator<Item = Option<&'a BranchKey>>,
+        memory: &mut Reservation,
+        cancellation: &Cancellation,
     ) -> ReadResult<Self> {
         let mut branches = Vec::with_capacity(rows.len());
         for (row, key) in rows.enumerate() {
+            cancellation
+                .check()
+                .change_context(ProcessorStatePageError::Admission)?;
             let key = key.ok_or_else(|| Report::new(ProcessorStatePageError::Branch))?;
-            let ordered = order
-                .ordered(key.clone())
+            let sort_bytes = order
+                .sort_bytes(key)
                 .ok_or_else(|| Report::new(ProcessorStatePageError::Branch))?;
-            let (sort_key, key) = ordered.into_parts();
+            let beside_slot = sort_bytes.kept_beside_slot();
+            if beside_slot > 0 {
+                page_memory::require(memory, beside_slot.arch_into())?;
+            }
             branches.push(StoredBranch {
-                branch: WalkedBranch { sort_key, key },
+                branch: WalkedBranch {
+                    sort_key: sort_bytes.stored(),
+                    key: key.clone(),
+                },
                 row,
             });
         }
@@ -169,16 +201,16 @@ impl StoredBranches {
         Ok(Self { branches })
     }
 
-    /// The one row of unparametrized state, which no key names.
-    pub(in crate::runtime) fn unparametrized() -> Self {
+    /// A copy that names no branch: the one row of unparametrized state, or none at all.
+    pub(in crate::runtime) fn unordered() -> Self {
         Self {
             branches: Vec::new(),
         }
     }
 
-    /// What ordering `rows` branches allocates.
-    pub(in crate::runtime) fn bytes(rows: usize) -> ReadResult<u64> {
-        crate::runtime::processor_state_inspection::memory::slots::<StoredBranch>(rows)
+    /// What the slots of `rows` branches take.
+    pub(in crate::runtime) fn slot_bytes(rows: usize) -> ReadResult<u64> {
+        page_memory::slots::<StoredBranch>(rows)
     }
 
     /// The place of `key`'s row in the stored copy.

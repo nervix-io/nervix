@@ -489,12 +489,17 @@ impl StateTableRef {
         }
     }
 
-    /// The name a statement gives the table.
-    pub fn name(&self) -> &str {
+    /// Which of the graph node's tables this is.
+    pub fn table(&self) -> StateTable {
         match self {
-            Self::Relay(_) => StateTable::Record.name(),
-            Self::Processor { section, .. } => section.name(),
+            Self::Relay(_) => StateTable::Record,
+            Self::Processor { section, .. } => StateTable::Section(*section),
         }
+    }
+
+    /// The name a statement gives the table.
+    pub fn name(&self) -> &'static str {
+        self.table().name()
     }
 }
 
