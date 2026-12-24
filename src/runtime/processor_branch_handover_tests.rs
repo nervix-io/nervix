@@ -287,6 +287,11 @@ impl ChangedWindow {
         let slot = fixture
             .start_unit(&node, &domain, &acme, UnitCourse::RunsOn)
             .await;
+        assert_eq!(
+            Self::time_on(&node, &domain),
+            opened_at(),
+            "the window's unit reads the clock the check holds"
+        );
         Self {
             fixture,
             domain,
@@ -312,13 +317,21 @@ impl ChangedWindow {
         node.domain_clock_lifecycle(domain)
             .assured("the node installed the domain above")
             .hold(now);
-        let read = node
-            .bind_domain_clock(domain)
-            .assured("the node installed the domain above")
-            .snapshot()
-            .assured("the held clock is readable");
-        assert_eq!(read.now(), now, "the clock stands where the check holds it");
+        assert_eq!(
+            Self::time_on(&node, domain),
+            now,
+            "the clock stands where the check holds it"
+        );
         node
+    }
+
+    /// The time of `domain` as its units on `node` read it.
+    fn time_on(node: &Runtime, domain: &DomainName) -> Timestamp {
+        node.bind_domain_clock(domain)
+            .assured("the node installed the domain before")
+            .snapshot()
+            .assured("the held clock is readable")
+            .now()
     }
 
     /// The same window as its unit continues it from a copy that was published while its branch

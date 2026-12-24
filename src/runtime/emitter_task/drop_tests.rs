@@ -18,7 +18,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{future::Future, num::NonZeroU32, time::Duration};
+use std::{num::NonZeroU32, time::Duration};
 
 use nervix_models::{Model, NodeRef, ScheduledDomain};
 use nervix_primitives::time::{Instant, timeout};
@@ -32,7 +32,8 @@ use crate::{
         test_fixtures::{
             FilledCpuPlace, assert_no_runtime_events, domain, emitter_context, input_batch_with,
             install_test_domain_revision, named, nonzero_capacity, offloaded_vm_settings,
-            publish_state_identity, scheduled_model, single_worker_executor,
+            on_a_node_worker_stack, publish_state_identity, scheduled_model,
+            single_worker_executor,
         },
     },
     runtime_ack::{AckCompletion, AckOutcome},
@@ -146,28 +147,6 @@ const INDIVISIBLE: Order = Order {
     amount: 6,
     divisor: 0,
 };
-
-/// Runs `test`, and the emitter task it starts, on a thread with the stack a node gives each of its
-/// own runtime workers, which run an emitter's task there. An unoptimized build keeps a copy of every
-/// future the task's loop awaits in the frame of that loop, which leaves too little of a test
-/// thread's stack for the programs and arms a batch runs.
-fn on_a_node_worker_stack(test: impl Future<Output = ()> + Send + 'static) {
-    let stack = usize::try_from(nervix_execution::RuntimeThreadStackSize::default_bytes().as_u64())
-        .assured("the declared worker stack fits the address space");
-    let worker = nervix_primitives::thread::Builder::new()
-        .stack_size(stack)
-        .spawn(move || {
-            nervix_primitives::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .assured("the test runtime starts")
-                .block_on(test);
-        })
-        .assured("the thread of the test starts");
-    if let Err(failure) = worker.join() {
-        std::panic::resume_unwind(failure);
-    }
-}
 
 fn parsed(source: &str) -> Model {
     let statement = nervix_plexus::server_statement::parse_server_statement(source)

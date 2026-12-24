@@ -1900,13 +1900,22 @@ pub(super) fn test_topology_revision(
 }
 
 /// Installs `revision` as the execution of `domain` through the path that installs every rebuilt
-/// execution, which announces it to the waits on what it commits.
+/// execution, which announces it to the waits on what it commits. Its units read the clock the node
+/// has for the domain, as those of every built execution do. Only on a node without the domain does
+/// the execution get a clock of its own.
 pub(super) fn install_test_domain_revision(
     runtime: &Runtime,
     domain: &DomainName,
     revision: Arc<ExecutionRevision>,
     routing: DomainRoutingSnapshot,
 ) {
+    let domain_clock = if runtime.inner.domains.contains_key(domain) {
+        runtime
+            .bind_domain_clock(domain)
+            .assured("the test's node runs the domain it installed")
+    } else {
+        test_domain_clock(domain)
+    };
     let (shutdown, _) = watch::channel(false);
     runtime.install_domain_execution(
         domain,
@@ -1914,7 +1923,7 @@ pub(super) fn install_test_domain_revision(
             mqtt_ingestor_clients: HashMap::default(),
             revision,
             start_version: 0,
-            domain_clock: test_domain_clock(domain),
+            domain_clock,
             shutdown,
             routing: runtime.stage_domain_routing(domain, routing),
 
@@ -2754,6 +2763,28 @@ impl FilledCpuPlace {
             job.await
                 .assured("the fixture's jobs end once the fill is released");
         }
+    }
+}
+
+/// Runs `test` on a thread with the stack a node gives each of its own runtime workers, which run the
+/// tasks of a domain's graph. An unoptimized build keeps a copy of every future a task's loop awaits
+/// in the frame of that loop, which leaves too little of a test thread's stack for what runs deep in
+/// one, as the programs and arms of an emitter's batch and a branch's WASM guest do.
+pub(super) fn on_a_node_worker_stack(test: impl Future<Output = ()> + Send + 'static) {
+    let stack = usize::try_from(nervix_execution::RuntimeThreadStackSize::default_bytes().as_u64())
+        .assured("the declared worker stack fits the address space");
+    let worker = nervix_primitives::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(move || {
+            nervix_primitives::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .assured("the test runtime starts")
+                .block_on(test);
+        })
+        .assured("the thread of the test starts");
+    if let Err(failure) = worker.join() {
+        std::panic::resume_unwind(failure);
     }
 }
 

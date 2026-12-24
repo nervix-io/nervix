@@ -21,7 +21,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_model_harness::{
     InvariantId,
     loom::{explore, spawn},
@@ -32,10 +32,13 @@ use nervix_primitives::sync::{
 };
 
 use super::{
-    super::entity_gate::BranchQuiesceDepths, BranchQuiesceGauges, DomainAtRest, DomainDrainStatus,
-    DomainRestStatus, NodeQuiesceCounters, NodeQuiesceWorkGuard, UnitAtRest,
+    BranchQuiesceGauges, DomainAtRest, DomainDrainStatus, DomainRestStatus, NodeQuiesceCounters,
+    NodeQuiesceWorkGuard, UnitAtRest,
 };
-use crate::runtime_ack::{AckRootTracker, AckSet};
+use crate::{
+    runtime::entity_gate::BranchQuiesceDepths,
+    runtime_ack::{AckRootTracker, AckSet},
+};
 
 const TURN_BEHIND_READING: InvariantId =
     InvariantId::new("runtime.domain-rest.turn-behind-reading");

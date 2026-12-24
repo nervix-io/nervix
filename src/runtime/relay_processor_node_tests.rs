@@ -12,7 +12,7 @@ use super::*;
 use crate::{
     runtime::{
         RuntimeEvent,
-        test_fixtures::{CountingGuest, GuestBodies},
+        test_fixtures::{CountingGuest, GuestBodies, on_a_node_worker_stack},
     },
     runtime_ack::{AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -728,59 +728,61 @@ async fn branch_of_a_keeping_guest() -> OneProcessorBranch {
 /// Once a unit moved away, its guest's saved state is the last word of it, so the last flush of the
 /// unit leaves the guest alone. It asks the guest only if input or a timeout ran it after its last
 /// flush, because the guest can then hold rows nobody else has.
-#[nervix_primitives::test]
-async fn the_guest_of_a_moved_unit_is_asked_to_flush_only_if_it_ran_since_its_last_flush() {
-    let mut node = branch_of_a_keeping_guest().await;
-    let snapshot = node
-        .branch
-        .domain_clock
-        .snapshot()
-        .assured("the test domain is running");
-    let (acks, completion) = AckSet::root();
-    let mut answer = pin!(completion.wait());
-    node.hand(value_batch(acks)).await;
-    assert!(
-        node.operation().has_unflushed_guest(),
-        "the guest took a row in and was not asked to flush since"
-    );
+#[test]
+fn the_guest_of_a_moved_unit_is_asked_to_flush_only_if_it_ran_since_its_last_flush() {
+    on_a_node_worker_stack(async {
+        let mut node = branch_of_a_keeping_guest().await;
+        let snapshot = node
+            .branch
+            .domain_clock
+            .snapshot()
+            .assured("the test domain is running");
+        let (acks, completion) = AckSet::root();
+        let mut answer = pin!(completion.wait());
+        node.hand(value_batch(acks)).await;
+        assert!(
+            node.operation().has_unflushed_guest(),
+            "the guest took a row in and was not asked to flush since"
+        );
 
-    node.branch
-        .force_flush(UnitCourse::HandedOver, &snapshot)
-        .await;
-    assert!(
-        !node.operation().has_unflushed_guest(),
-        "the guest was asked, whatever it kept"
-    );
-    node.branch
-        .force_flush(UnitCourse::HandedOver, &snapshot)
-        .await;
-    assert!(
-        answer.as_mut().now_or_never().is_none(),
-        "nothing ran the guest since its first flush, so it was not asked a second time"
-    );
+        node.branch
+            .force_flush(UnitCourse::HandedOver, &snapshot)
+            .await;
+        assert!(
+            !node.operation().has_unflushed_guest(),
+            "the guest was asked, whatever it kept"
+        );
+        node.branch
+            .force_flush(UnitCourse::HandedOver, &snapshot)
+            .await;
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "nothing ran the guest since its first flush, so it was not asked a second time"
+        );
 
-    let RelayProcessorOperationNode::WasmProcessor {
-        instance: Some(live),
-        ..
-    } = node.operation()
-    else {
-        panic!("the branch keeps the guest it started for the row");
-    };
-    live.runs_a_timeout();
-    assert!(
-        !node.operation().has_unflushed_guest(),
-        "a move waits for no guest that only a timeout ran"
-    );
-    node.branch
-        .force_flush(UnitCourse::HandedOver, &snapshot)
-        .await;
-    let AckOutcome::NoAck(reason) = answer.await else {
-        panic!("the guest's second flush fails the row it keeps");
-    };
-    assert!(
-        reason.contains("node"),
-        "the answer names the processor whose guest failed: {reason}"
-    );
+        let RelayProcessorOperationNode::WasmProcessor {
+            instance: Some(live),
+            ..
+        } = node.operation()
+        else {
+            panic!("the branch keeps the guest it started for the row");
+        };
+        live.runs_a_timeout();
+        assert!(
+            !node.operation().has_unflushed_guest(),
+            "a move waits for no guest that only a timeout ran"
+        );
+        node.branch
+            .force_flush(UnitCourse::HandedOver, &snapshot)
+            .await;
+        let AckOutcome::NoAck(reason) = answer.await else {
+            panic!("the guest's second flush fails the row it keeps");
+        };
+        assert!(
+            reason.contains("node"),
+            "the answer names the processor whose guest failed: {reason}"
+        );
+    });
 }
 
 fn text_batch(acks: AckSet) -> RelayRecordBatch {
