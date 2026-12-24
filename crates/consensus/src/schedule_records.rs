@@ -512,7 +512,7 @@ mod tests {
             ownership_transition: None,
             wasm_state_generations: None,
             wasm_state_reset: None,
-            wasm_state_recoveries: None,
+            wasm_state_recovery: None,
         };
         let mut records = ScheduleRecords::default();
         records.place_unit(&domain, &unit, &placed, 10);

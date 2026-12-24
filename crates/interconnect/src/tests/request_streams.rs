@@ -313,6 +313,7 @@ async fn an_owners_publication_advances_with_every_shared_command_stream_occupie
                 key: acme(),
                 incarnation: 1,
                 kind: BranchDecisionKind::Create,
+                wasm: nervix_models::BranchWasmStates::none(),
             }],
         }),
     )
