@@ -666,7 +666,9 @@ the licensing stop, which nothing calls off, has no buttons. The terminal prints
 statement of its own when it begins to wait. The buttons run `CANCEL '<id>';` and `ENFORCE '<id>';`,
 described in [Ending A Waiting Operation By
 Hand](./domains-and-time.md#ending-a-waiting-operation-by-hand). A `STOP` waits on when the console
-that sent it is closed or loses its connection. A `SYNC` ends with the connection it was sent over.
+that sent it is closed or loses its connection. A `SYNC` ends with the connection it was sent over. A
+console that only lost its connection sends the statement again once it is connected, as it does any
+pending command, and the `SYNC` starts anew.
 
 The header carries the domain's lifecycle state — `RUNNING`, `PAUSED`, `STOPPING`, or `STOPPED` — and the state
 of the feed: `LIVE` while snapshots arrive, `STALE` when they stop, and `OFFLINE` when the session

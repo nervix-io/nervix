@@ -515,9 +515,9 @@ Keeps](control-plane.md#what-each-graph-node-keeps) lists the states.
 A graph node that runs on every server, such as the ingestor of an HTTP endpoint, keeps a state of
 its own on each of them, and no other server copies it. No replica is asked for it, whatever the
 level: `DURABLE` saves it on its own server, and `IN MEMORY` has nothing to do. The answer has one
-entry for each server that ran the graph node at the request. A server that is cordoned or shut down
-meanwhile saves its part as it gives the graph node up, and the answer leaves it out. A server that
-crashes takes its part with it, and that part fails.
+entry for each server that ran the graph node at the request. A cordoned server goes on running it,
+so it saves its part like every other one. A server that leaves meanwhile takes its part with it,
+and that part fails, whether the server crashed or was shut down.
 
 A relay's materialized state is covered as a read would show it. A row the relay took and still has
 queued for the state is not in it yet, so the statement does not cover that row.
@@ -587,9 +587,10 @@ A partition fails for one of two reasons:
   copy, one without a change the `SYNC` covers. The statement cannot know, so it fails even when
   nothing is missing: it may fail without need, but it never reports a safety that was not reached.
   No other server has a copy of the part a graph node keeps on every server, so that part fails with
-  its server: once the server restarted, or once the cluster counts it as lost. A planned move hands
-  the whole state over and fails nothing, unless the server that the partition left restarts at the
-  same moment. A server that cannot write to its disk stops itself
+  its server: once the server restarted, or once the cluster counts it as lost. A server that [runs
+  no graph](control-plane.md#a-node-that-runs-no-graph) loses its partitions like one that is down.
+  A planned move hands the whole state over and fails nothing, unless the server that the partition
+  left restarts at the same moment. A server that cannot write to its disk stops itself
   ([Local Database Failures](shutdown.md#local-database-failures)), so a failed disk shows as a lost
   owner as well.
 - `its owner could not save it`: the save failed on a server that goes on. The log of that server

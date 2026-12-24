@@ -417,55 +417,64 @@ fn a_node_on_every_server_is_asked_once_for_each_server_of_the_request() {
     }
 }
 
+/// The partitions of `coverage` that are lost.
+fn lost_partitions(coverage: &SyncCoverage) -> Vec<CoveredPartition> {
+    let mut lost = Vec::new();
+    for (partition, need) in coverage.partitions() {
+        if matches!(need, PartitionNeed::Lost { .. }) {
+            lost.push(partition.clone());
+        }
+    }
+    lost
+}
+
 #[test]
 fn a_server_that_starts_again_loses_only_its_own_part_of_a_node_on_every_server() {
     let mut committed = revision(vec![listener("intake", &["node-1", "node-2"])]);
     let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
     restart(&mut committed, "node-2");
     coverage.look(&committed);
-    let mut lost_parts = Vec::new();
-    for (partition, need) in coverage.partitions() {
-        if matches!(need, PartitionNeed::Lost { .. }) {
-            lost_parts.push(partition.clone());
-        }
-    }
-    assert_eq!(lost_parts, vec![listener_part("intake", "node-2")]);
+    assert_eq!(
+        lost_partitions(&coverage),
+        vec![listener_part("intake", "node-2")]
+    );
 }
 
 #[test]
-fn a_server_that_leaves_a_node_on_every_server_loses_its_part_only_when_it_is_recorded_lost() {
+fn a_server_that_leaves_a_node_on_every_server_takes_its_part_with_it() {
     let both = revision(vec![listener("intake", &["node-1", "node-2"])]);
-    let mut one_left = revision(vec![listener("intake", &["node-1"])]);
-    let mut needs_after = |lost: Option<&str>| {
-        one_left.lost = lost.into_iter().map(node_named).collect();
-        let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &both);
-        coverage.look(&one_left);
-        let mut needs = BTreeMap::new();
-        for (partition, need) in coverage.partitions() {
-            let CoveredPartition::ServerPart { server, .. } = partition else {
-                panic!("the fixture schedules only a listener");
-            };
-            let is_lost = matches!(need, PartitionNeed::Lost { .. });
-            needs.insert(server.as_str().to_owned(), is_lost);
-        }
-        needs
-    };
+    let without_verdict = revision(vec![listener("intake", &["node-1"])]);
+    let mut recorded_lost = without_verdict.clone();
+    recorded_lost.lost.insert(node_named("node-2"));
 
+    for (left, why) in [
+        (recorded_lost, "a server that never answered again"),
+        (
+            without_verdict,
+            "a server that runs no graph, which no verdict counts as lost",
+        ),
+    ] {
+        let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &both);
+        coverage.look(&left);
+        assert_eq!(
+            lost_partitions(&coverage),
+            vec![listener_part("intake", "node-2")],
+            "{why}"
+        );
+        assert_eq!(coverage.partitions().count(), 2, "{why}");
+    }
+}
+
+#[test]
+fn a_server_recorded_lost_keeps_its_part_as_long_as_it_is_placed_there() {
+    let mut committed = revision(vec![listener("intake", &["node-1", "node-2"])]);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    committed.lost.insert(node_named("node-2"));
+    coverage.look(&committed);
     assert_eq!(
-        needs_after(None),
-        BTreeMap::from([("node-1".to_owned(), false)]),
-        "a cordoned server saves its part as it gives it up"
-    );
-    assert_eq!(
-        needs_after(Some("node-2")),
-        BTreeMap::from([("node-1".to_owned(), false), ("node-2".to_owned(), true)]),
-        "a server that never answered again saved nothing"
-    );
-    assert_eq!(
-        needs_after(Some("node-1")),
-        BTreeMap::from([("node-1".to_owned(), false)]),
-        "a verdict decides nothing while the server still has its part, because it may be \
-         withdrawn"
+        lost_partitions(&coverage),
+        Vec::new(),
+        "the verdict may be withdrawn"
     );
 }
 

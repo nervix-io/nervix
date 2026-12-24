@@ -302,7 +302,6 @@ impl SyncCoverage {
             return;
         };
         let runs = &committed.runs;
-        let lost = &committed.lost;
         for placed in scheduled.nodes() {
             let identity = placed.node.identity();
             // A graph node created after the request holds nothing the request is about.
@@ -350,28 +349,35 @@ impl SyncCoverage {
             }
             self.nodes.insert(identity, covered);
         }
-        self.keep_lost(formerly, runs, lost);
+        self.keep_lost(formerly, committed);
     }
 
-    /// Keeps those of `gone`, partitions that the newest revision no longer has, that were lost
-    /// before their graph node gave them up in an orderly way. A graph node that every server runs
-    /// gives up the part of a server that is cordoned or stops, and equally the part of one that is
-    /// recorded `lost`, whose run goes on in its record until another run of the server commits one.
+    /// Keeps those of `gone`, partitions that the newest revision no longer has, that were lost and
+    /// not given up in an orderly way.
+    ///
+    /// A partition retires in order once the ones that replace it hold its keys, unless its server
+    /// was lost before. The run of a server that is recorded lost goes on in its record until
+    /// another run of the server commits one, so both are looked at. The part of a server is never
+    /// given up in order: every server that counts runs such a graph node, a cordoned one too, so
+    /// only a server that left the cluster, is recorded lost or runs no graph has none.
     fn keep_lost(
         &mut self,
         gone: BTreeMap<CoveredPartition, PartitionPlace>,
-        runs: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
-        lost: &BTreeSet<ClusterNodeName>,
+        committed: &CommittedDomain,
     ) {
         for (partition, place) in gone {
             // A dropped graph node takes what it kept with it, however its servers ended.
             if !self.nodes.contains_key(&partition.unit().node) {
                 continue;
             }
-            let last = match &place {
-                PartitionPlace::Lost { last } => Some(last.clone()),
-                PartitionPlace::On(_) | PartitionPlace::Nowhere { .. } => match place.asked() {
-                    Some(asked) if !asked.still_runs(runs) || lost.contains(&asked.server) => {
+            let last = match (&partition, &place) {
+                (_, PartitionPlace::Lost { last }) => Some(last.clone()),
+                (CoveredPartition::ServerPart { server, .. }, _) => Some(server.clone()),
+                (CoveredPartition::Unit(_), _) => match place.asked() {
+                    Some(asked)
+                        if !asked.still_runs(&committed.runs)
+                            || committed.lost.contains(&asked.server) =>
+                    {
                         Some(asked.server.clone())
                     }
                     Some(_) | None => None,
