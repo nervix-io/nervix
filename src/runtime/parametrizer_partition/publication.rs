@@ -17,6 +17,18 @@ use std::future::Future;
 
 use super::{followers::FollowerNews, *};
 
+/// What became of a table that this node read from the partition's owner by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnReading {
+    /// This node's view holds it, or a later one of the same owner.
+    Followed,
+    /// The owner asked this node about branches while it read the table, as one that does not follow
+    /// the partition. The table can be older than what the owner said with that.
+    Outdated,
+    /// This node gave the view up meanwhile.
+    GivenUp,
+}
+
 impl ParametrizerPartitionService {
     /// Whether this node's view shows the table of `owner`.
     fn shows_table_of(&self, owner: &ParametrizerPartition) -> bool {
@@ -194,6 +206,29 @@ impl ParametrizerPartitionService {
         Some(HeldBranchTable {
             version: Some(followed.table.version),
         })
+    }
+
+    /// Have this node's view follow the owner's whole table `followed`, which this node read by
+    /// itself since it had `heard` that much.
+    pub(super) fn follow_own_reading(
+        &self,
+        heard: u64,
+        followed: &OwnersTable,
+        former: &FormerViews,
+    ) -> OwnReading {
+        {
+            let Some(_updating) = self.view_updates.begin() else {
+                return OwnReading::GivenUp;
+            };
+            let current = self.view.load_full();
+            if current.owner.is_none() && current.heard != heard {
+                return OwnReading::Outdated;
+            }
+            self.follow_table(&current, followed, former);
+        }
+        self.repeat_finished_branches();
+        self.announce_view();
+        OwnReading::Followed
     }
 }
 

@@ -34,6 +34,7 @@ mod named_branch_tests;
 mod paused_takeover_tests;
 mod planned_move;
 mod publication;
+mod reader_notices;
 mod requests;
 mod service_restore;
 #[cfg(test)]
@@ -52,16 +53,17 @@ use counted_view::{
     ViewCounts, ViewUpdates,
 };
 use error_stack::{Report, ResultExt as _};
+use expiry::NamedBranch;
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 pub(in crate::runtime) use installed::InstalledPartitions;
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
-    BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal, BranchOwnershipAnswer,
-    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchPublicationRequest, BranchReference, BranchTableEntryWire, BranchTablePageRequest,
-    BranchTablePublication, BranchTableStanding, HeldBranchTable, PartitionClaimOutcome,
-    PartitionClaimSubject, PartitionTransitionAnswer, PoolClass, ReleasedBranch, ReleasedKey,
-    RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
+    AskedStanding, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
+    BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
+    BranchPlaceMode, BranchPublicationRequest, BranchReference, BranchTableEntryWire,
+    BranchTablePageRequest, BranchTablePublication, BranchTableStanding, HeldBranchTable,
+    PartitionClaimOutcome, PartitionClaimSubject, PartitionTransitionAnswer, PoolClass,
+    ReleasedBranch, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
     ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind,
@@ -76,6 +78,7 @@ use nervix_primitives::{
 };
 use nervix_recovery::Reported as _;
 use planned_move::{InstalledOwner, OwnerReadiness};
+use publication::OwnReading;
 #[cfg(test)]
 pub(super) use test_fixtures::{TestBranchPartition, test_table_view};
 
@@ -192,10 +195,14 @@ pub(super) struct BranchTableView {
     /// a branch that the table does not name.
     held: usize,
     pub(super) version: u64,
+    /// Whose table this view holds. `None` for a view that has yet to get one, or that gave back
+    /// the one it had, whose entries go on showing what that table said last.
     owner: Option<ClusterNodeName>,
     /// How many times the owner's news changed this node's view of the partition. Two tables of an
     /// owner that started again can have the same version, and this tells them apart.
     heard: u64,
+    /// From how many keys that the table does not name this view looks for counts nobody uses.
+    next_sweep: usize,
 }
 
 impl BranchTableView {
@@ -337,6 +344,7 @@ impl BranchTableView {
             version: table.version,
             owner: Some(followed.owner.clone()),
             heard: self.heard_once_more(),
+            next_sweep: 0,
         };
         let mut decisions = Vec::new();
         for (key, decision) in &table.branches {
@@ -375,6 +383,7 @@ impl BranchTableView {
             version: 0,
             owner: None,
             heard: 0,
+            next_sweep: 0,
         }
     }
 }
@@ -387,13 +396,15 @@ pub(super) struct ParametrizerPartition {
     pub(super) subject: BranchPartitionSubject,
     pub(super) limit: NonZeroUsize,
     pub(super) ttl: std::time::Duration,
-    /// Every node that hears this owner's decisions: those the schedule has run a part of the
-    /// domain's graph or listen for its input, those that placed a branch without that, and those
-    /// whose sessions read the partition's branches.
+    /// Every node that hears this owner's decisions before the owner answers anybody: those the
+    /// schedule has run a part of the domain's graph, and those whose entry points placed a branch.
     followers: PartitionFollowers,
     /// Which of the branches' nodes this owner asks what they have in motion, and what it knows of
     /// their answers.
     expiry: expiry::BranchExpiry,
+    /// The branches that this owner began to drain, or removed, since the nodes whose sessions read
+    /// them were told last. One that it gave to another partition is not among them.
+    ended: Vec<NamedBranch>,
     /// The history this owner forms its registry in. It is the owner's own, because the owner of an
     /// earlier partition epoch goes on here even after this node took the unit over anew.
     checkpoint_lineage: CheckpointLineageHandle,
@@ -499,6 +510,10 @@ impl ParametrizerPartition {
         self.registry.remove(key);
         self.refresh_holdings();
         self.table.branches.remove(key);
+        self.ended.push(NamedBranch {
+            key: key.clone(),
+            incarnation,
+        });
         Some(BranchDecisionChange {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation,
@@ -553,6 +568,7 @@ impl ParametrizerPartition {
             limit,
             ttl,
             expiry: expiry::BranchExpiry::new(&followers),
+            ended: Vec::new(),
             followers: PartitionFollowers::new(followers),
             checkpoint_lineage,
             last_persisted_lsm: 0,
@@ -688,11 +704,10 @@ impl ParametrizerPartition {
                     .remove(&key)
                     .verified("the retired branch has one published table entry")
                     .incarnation;
-                BranchDecisionChange {
-                    key: BranchKey::to_remote_key(&Some(key)),
-                    incarnation,
-                    kind: BranchDecisionKind::Remove,
-                }
+                let branch = NamedBranch { key, incarnation };
+                let removal = branch.change(BranchDecisionKind::Remove);
+                self.ended.push(branch);
+                removal
             })
             .collect();
         self.refresh_holdings();
@@ -1185,22 +1200,31 @@ impl ParametrizerPartitionService {
     }
 
     /// Replace this node's view by the owner's whole table `followed`, unless the view holds a later
-    /// one of the same owner. Returns whether this node still goes by the view.
-    fn replace_view(&self, followed: OwnersTable, former: &FormerViews) -> bool {
+    /// one of the same owner, or was given up.
+    fn replace_view(&self, followed: OwnersTable, former: &FormerViews) {
         {
             let Some(_updating) = self.view_updates.begin() else {
-                return false;
+                return;
             };
-            let current = self.view.load_full();
-            let superseded = current.owner.as_ref() == Some(&followed.owner)
-                && current.version > followed.table.version;
-            if !superseded {
-                self.store_view(current.following(&followed, &self.counts(former)));
-            }
+            self.follow_table(&self.view.load_full(), &followed, former);
         }
         self.repeat_finished_branches();
         self.announce_view();
-        true
+    }
+
+    /// Have `current`, this node's view, follow the owner's whole table `followed`, unless it holds
+    /// a later one of the same owner. The caller holds the update of the view.
+    fn follow_table(
+        &self,
+        current: &BranchTableView,
+        followed: &OwnersTable,
+        former: &FormerViews,
+    ) {
+        let superseded = current.owner.as_ref() == Some(&followed.owner)
+            && current.version > followed.table.version;
+        if !superseded {
+            self.store_view(current.following(followed, &self.counts(former)));
+        }
     }
 
     /// Bring the view of the owner's own node to the owner's table after the view missed a change.
@@ -1516,8 +1540,8 @@ impl Runtime {
         self.count_input_in_partition(&subject, key)
     }
 
-    /// Count input for `key`'s living branch, as [`Self::count_entrypoint_input`] does, by this
-    /// node's own table alone: for a route that is ending and waits for no owner any more.
+    /// Count input for `key`'s living branch, as [`Self::count_entrypoint_input`] does, but by the
+    /// last table this node had: for a route that is ending and waits for no owner any more.
     ///
     /// A key whose branch drains or was removed needs a new branch, which only the owner can place.
     pub(super) fn count_input_of_ending_route(
@@ -1527,7 +1551,8 @@ impl Runtime {
         key: &BranchKey,
     ) -> error_stack::Result<BranchHold, BranchOwnershipError> {
         let subject = self.named_partition_subject(domain, parametrizer, key)?;
-        match self.count_input_in_partition(&subject, key)? {
+        let service = self.branch_partition_service(&subject)?;
+        match service.count_input_by_last_table(key) {
             Some(hold) => Ok(hold),
             None => Err(Report::new(BranchOwnershipError::Unnamed)),
         }
@@ -1561,25 +1586,35 @@ impl Runtime {
 
     /// Wait until `key`'s branch, if it drains, is removed or lives again. A draining branch takes
     /// nothing new, so until then the partition's owner has no place for the key's next record.
+    ///
+    /// The owner's table says so as long as this node has it. The wait ends when the node gives the
+    /// table back, or another owner has the partition: the owner is asked for a place then.
     async fn wait_for_draining_branch(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
         key: &BranchKey,
     ) {
-        let Ok(subject) = self.branch_partition_subject(domain, parametrizer, key) else {
-            return;
-        };
-        let Ok(service) = self.branch_partition_service(&subject) else {
-            return;
-        };
-        let draining = service.view.load().draining(key).cloned();
-        let Some(branch) = draining else {
-            return;
-        };
-        nervix_primitives::select! {
-            () = branch.ends() => {},
-            () = branch.lives() => {},
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let Ok(subject) = self.branch_partition_subject(domain, parametrizer, key) else {
+                return;
+            };
+            let Ok(service) = self.branch_partition_service(&subject) else {
+                return;
+            };
+            // Before the look at the view, so that no change of it goes unseen.
+            let mut changes = service.changes();
+            let Some(branch) = service.draining_branch(key) else {
+                return;
+            };
+            // Another service can take this one's place meanwhile.
+            drop(service);
+            nervix_primitives::select! {
+                () = branch.ends() => return,
+                () = branch.lives() => return,
+                _ = changes.changed() => {}
+            }
         }
     }
 
@@ -1712,12 +1747,12 @@ impl Runtime {
             if let Some(installed) = self.inner.parametrizer_partitions.get(&unit)
                 && installed.subject != *subject
             {
-                views.push(installed.view.load_full());
+                views.push(installed);
             }
         }
         for ((unit, epoch), earlier) in self.inner.previous_parametrizer_partitions.all().iter() {
             if *unit == own && *epoch != subject.epoch {
-                views.push(earlier.view.load_full());
+                views.push(earlier.clone());
             }
         }
         FormerViews::of(views)
@@ -1747,10 +1782,10 @@ impl Runtime {
         key: &BranchKey,
         incarnation: u64,
     ) -> Option<BranchWork> {
-        if let Some(work) = service.view.load().work(key, incarnation) {
-            return Some(work.clone());
+        if let Some(work) = service.known_work(key, incarnation) {
+            return Some(work);
         }
-        self.former_views(service).work(key, incarnation).cloned()
+        self.former_views(service).known_work(key, incarnation)
     }
 
     /// The count of what `key`'s living branch has in motion on this node, for a part that makes
@@ -2096,14 +2131,20 @@ impl Runtime {
         &self,
         service: &ParametrizerPartitionService,
     ) -> error_stack::Result<(), BranchOwnershipError> {
-        let owner = service.scheduled_owner.clone();
-        let table = self
-            .fetch_branch_partition_table(&service.subject, owner, None)
-            .await?;
-        if service.replace_view(table, &self.former_views(service)) {
-            Ok(())
-        } else {
-            Err(Report::new(BranchOwnershipError::Unavailable))
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let heard = service.view.load().heard;
+            let owner = service.scheduled_owner.clone();
+            let table = self
+                .fetch_branch_partition_table(&service.subject, owner, None)
+                .await?;
+            match service.follow_own_reading(heard, &table, &self.former_views(service)) {
+                OwnReading::Followed => return Ok(()),
+                OwnReading::Outdated => {}
+                OwnReading::GivenUp => {
+                    return Err(Report::new(BranchOwnershipError::Unavailable));
+                }
+            }
         }
     }
 

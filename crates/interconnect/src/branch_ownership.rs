@@ -59,6 +59,18 @@ pub enum BranchTableStanding {
     Draining,
 }
 
+/// How the branches of a question stand, and whether the node that is asked could know it by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub enum AskedStanding {
+    /// The node follows the owner, whose table tells it how each of the branches stands.
+    Followed,
+    /// The node does not follow the owner. The branches live.
+    Living,
+    /// The node does not follow the owner. The branches take nothing new any more: they drain, or
+    /// are removed already. From its answer on, the node starts nothing in them.
+    Draining,
+}
+
 /// One branch of a partition: its key, and the incarnation the partition gave it.
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub struct BranchReference {
@@ -133,12 +145,23 @@ pub enum BranchOwnershipRequest {
     },
     /// The owner asks what the node has in motion of these branches. The answer gives one report
     /// for each, in this order.
+    ///
+    /// A node that does not follow the owner learns with the question how the branches stand. It
+    /// gives back whatever table of the partition it has, since nobody keeps that one up to date.
     ReadWork {
         subject: BranchPartitionSubject,
         /// The units of the partition that run on the node and start with the rows they held
         /// before. Those rows are in motion in the branches, so the node cannot tell what is until
         /// each of these units has its rows back, and refuses.
         row_holders: Vec<NodeUnitRef>,
+        standing: AskedStanding,
+        branches: Vec<BranchReference>,
+    },
+    /// The node that hands a relay's rows to the sessions of another one tells it that the rows'
+    /// branches take nothing new any more. A node that follows the partition's owner knows better
+    /// and ignores it.
+    Ending {
+        subject: BranchPartitionSubject,
         branches: Vec<BranchReference>,
     },
     /// A node has finished the last thing it had in motion of these draining branches, so the owner
@@ -411,13 +434,22 @@ mod properties {
                 incarnation: self.incarnation,
                 accepted_at: Timestamp::from_unix_nanos(self.time),
             });
-            for row_holders in [Vec::new(), vec![self.row_holder()]] {
+            for (standing, row_holders) in [
+                (AskedStanding::Followed, vec![self.row_holder()]),
+                (AskedStanding::Living, Vec::new()),
+                (AskedStanding::Draining, Vec::new()),
+            ] {
                 requests.push(BranchOwnershipRequest::ReadWork {
                     subject: self.subject(),
                     row_holders,
+                    standing,
                     branches: self.branches(),
                 });
             }
+            requests.push(BranchOwnershipRequest::Ending {
+                subject: self.subject(),
+                branches: self.branches(),
+            });
             requests.push(BranchOwnershipRequest::Finished {
                 subject: self.subject(),
                 branches: self.branches(),

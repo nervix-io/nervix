@@ -2129,6 +2129,24 @@ impl Runtime {
         .await
     }
 
+    /// The branch that has the rows of `remote`, received under `key` for the sessions here, as
+    /// this node counts it. `None` when no partition decides about the rows.
+    fn branch_of_session_rows(
+        &self,
+        remote: &RelayPayload,
+        parametrizer: Option<&ParametrizerName>,
+        key: Option<&BranchKey>,
+    ) -> Option<BranchWork> {
+        let incarnation = remote.branch?.incarnation;
+        self.branch_work_for_readers(
+            &remote.domain,
+            parametrizer?,
+            remote.unit,
+            key?,
+            incarnation,
+        )
+    }
+
     /// Take the rows `remote` carries into this node's relay: at the relay's owner here for a
     /// delivery that names an `ingress`, and for the relay's consumers here otherwise.
     ///
@@ -2379,15 +2397,9 @@ impl Runtime {
                 )));
             }
         };
-        let branch = nervix_primitives::select! {
-            biased;
-            () = until_delivery_cancelled(admission.as_ref()) => return Ok(()),
-            branch = self.branch_of_received_rows(
-                &remote,
-                parametrizer.as_ref(),
-                decoded.key.as_ref(),
-            ) => branch,
-        };
+        // Before this node admits the rows, because the sender tells it of their branch's end next.
+        let branch =
+            self.branch_of_session_rows(&remote, parametrizer.as_ref(), decoded.key.as_ref());
         let rows = RowAcks::unanswered(remote.acks.len(), branch);
         let batch = RelayRecordBatch::from_runtime_batch(
             schema,

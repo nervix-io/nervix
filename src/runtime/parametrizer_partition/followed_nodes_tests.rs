@@ -1,9 +1,9 @@
 //! Which nodes the owner of a partition tells its decisions, and asks before it ends a branch.
 //!
 //! Layer: test harness.
-//! - **Owns.** The claims that an owner knows every node that listens for its domain's input from
-//!   the moment it is installed, that it ends no branch while it cannot ask one of them, and that
-//!   it finds the nodes whose sessions read its branches.
+//! - **Owns.** The claims that an owner's answers wait for no node that only listens for its domain's
+//!   input, that it ends no branch while it cannot ask one of them, and that it finds the nodes
+//!   whose sessions read its branches.
 //! - **Depends on.** The installation of a partition's service from a schedule, a loopback cluster
 //!   of one node, and the subscription interests a cluster announces.
 //! - **Must not know.** How a listener takes input, or how a session reads a relay.
@@ -13,15 +13,18 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::time::Duration;
+
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, CreateEndpoint, CreateIngestor, CreateVhost,
     EndpointIngestMode, EndpointKind, EndpointPauseResponse, ErrorArms, FlushPolicy,
     HttpEndpointIngestor, HttpIngestor, IngestQuiesceMode, IngestorEntity, IngestorInput, Model,
     ParseAsType, ProcessorOutputs, RelayName, ResolvedParametrization, TransportIngestorInput,
 };
+use nervix_primitives::time::timeout;
 
 use super::{
-    maintenance::nodes_with_readers,
+    reader_notices::nodes_with_readers,
     tests::{at, tenant},
     *,
 };
@@ -184,10 +187,9 @@ impl InstalledPartition {
 #[nervix_primitives::test]
 async fn an_owner_ends_no_branch_before_it_asked_every_node_that_listens_for_input() {
     let beside_a_listener = InstalledPartition::taking_input_on(&[LOCAL, ELSEWHERE]).await;
-    assert_eq!(
-        beside_a_listener.followers().await,
-        [named::<ClusterNodeName>(ELSEWHERE)],
-        "the owner tells the listener's node its decisions from the start"
+    assert!(
+        beside_a_listener.followers().await.is_empty(),
+        "none of the owner's answers waits for the listener's node"
     );
     assert!(
         beside_a_listener.keeps_an_idle_branch().await,
@@ -203,6 +205,26 @@ async fn an_owner_ends_no_branch_before_it_asked_every_node_that_listens_for_inp
         !alone.keeps_an_idle_branch().await,
         "the owner asked every node that can hold something of the branch"
     );
+}
+
+/// A server that is stopped takes no connection any more, and the cluster notices it a while later.
+/// An HTTP listener runs on every server, so each new key would wait for as long if the owner had to
+/// reach the listener's server before it answers.
+#[nervix_primitives::test]
+async fn a_new_key_waits_for_no_node_that_only_listens_for_input() {
+    let partition = InstalledPartition::taking_input_on(&[LOCAL, ELSEWHERE]).await;
+    let domain = domain("default");
+    let parametrizer = named("by_events");
+    let key = tenant("acme");
+    let placing = partition
+        .runtime
+        .place_entrypoint_branch(&domain, &parametrizer, &key, at(1), 1);
+
+    let placed = timeout(Duration::from_secs(30), placing)
+        .await
+        .expect("the owner answers although the listener's node takes no connection");
+
+    assert!(placed.is_ok(), "the owner places the key: {placed:?}");
 }
 
 /// A session can read a branch's rows on a node that runs no part of the graph. The owner takes

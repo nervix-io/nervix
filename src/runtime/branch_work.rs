@@ -124,6 +124,10 @@ enum Naming {
 struct TableWord {
     view: ViewGeneration,
     standing: BranchStanding,
+    /// Whether whoever said so would tell this node otherwise. The word of a table that is gone
+    /// stands only while no other one decides about the branch: the view was installed anew and has
+    /// yet to get its table, or it gave back one that nobody kept up to date.
+    is_current: bool,
     /// Whether the draining branch was finished, here or on another node that said so, and nobody
     /// behind this view has looked at it since.
     finished: bool,
@@ -193,14 +197,21 @@ impl Naming {
     /// Whether the branch takes input and makes output. It does while one table says that it
     /// lives. One that only the partition its key has left still names goes on too, until the
     /// partition that takes the key over names it.
+    ///
+    /// A table that is gone is not asked once another one decides. The partition a key has left
+    /// can have said last that the branch lives, on a node that hears of it no more.
     fn is_living(&self) -> bool {
         let words = match self {
             Self::Unnamed => return true,
             Self::Over => return false,
             Self::Named(words) => words,
         };
+        let is_decided = words.iter().any(|word| word.is_current && word.decides());
         let mut drains = false;
         for word in words {
+            if is_decided && !word.is_current {
+                continue;
+            }
             match word.standing {
                 BranchStanding::Living => return true,
                 BranchStanding::Draining(_) => drains = true,
@@ -223,18 +234,39 @@ impl Naming {
 
     /// The table of `view` holds the branch, as `standing`.
     fn hear(&mut self, view: ViewGeneration, standing: BranchStanding) {
-        let said = TableWord {
+        self.put(TableWord {
             view,
             standing,
+            is_current: true,
             finished: false,
-        };
-        if let Some(word) = self.word_of(view) {
+        });
+    }
+
+    /// Keep `said` as the one word of its view.
+    fn put(&mut self, said: TableWord) {
+        if let Some(word) = self.word_of(said.view) {
             *word = said;
         } else if let Self::Named(words) = self {
             words.push(said);
         } else {
             *self = Self::Named(vec![said]);
         }
+    }
+
+    /// The partition behind `view` says that the branch takes nothing new any more, to a node that
+    /// has no table of it. `partition` is whom to wake when the branch is finished here. What was
+    /// finished since the partition began to drain the branch is still to be looked at.
+    fn close(&mut self, view: ViewGeneration, partition: &Arc<Notify>) {
+        if matches!(self, Self::Over) {
+            return;
+        }
+        let finished = self.word_of(view).is_some_and(|word| word.finished);
+        self.put(TableWord {
+            view,
+            standing: BranchStanding::Draining(partition.clone()),
+            is_current: true,
+            finished,
+        });
     }
 
     /// The table of `view` does not hold the branch. That ends the branch unless another table
@@ -286,6 +318,7 @@ impl BranchWork {
         let named = Naming::Named(vec![TableWord {
             view,
             standing: BranchStanding::Living,
+            is_current: true,
             finished: false,
         }]);
         Self::with(key, incarnation, clock, named)
@@ -327,6 +360,15 @@ impl BranchWork {
     /// Whether both handles name the same count.
     pub(crate) fn is(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    /// Whether nobody would miss the count: this is its only handle, and nothing was ever counted
+    /// here. The caller sees to it that nobody gets another handle meanwhile.
+    ///
+    /// A count that took something is missed even when it is idle again, because the partition's
+    /// owner compares how much a node took between two questions.
+    pub(crate) fn is_unused(&self) -> bool {
+        Arc::strong_count(&self.0) == 1 && self.0.count.lock().taken == 0
     }
 
     /// Count something new: input an entry point accepted for the branch, or output the branch
@@ -450,6 +492,26 @@ impl BranchWork {
         self.0.decided.notify_waiters();
     }
 
+    /// Record that the partition behind `view`, whose table this node does not have, says that the
+    /// branch takes nothing new any more, and return what it has in motion here then. Whoever
+    /// looks for finished branches is woken through `partition`.
+    ///
+    /// Nothing starts in the branch after the reading, as after [`Self::decide`].
+    pub(crate) fn close(&self, view: ViewGeneration, partition: &Arc<Notify>) -> NodeWork {
+        self.0.count.lock().naming.close(view, partition);
+        self.0.decided.notify_waiters();
+        self.read()
+    }
+
+    /// Record that the table of `view` is gone, which nobody kept up to date. What it said stands
+    /// until another table decides about the branch.
+    pub(crate) fn outdate(&self, view: ViewGeneration) {
+        if let Some(word) = self.0.count.lock().naming.word_of(view) {
+            word.is_current = false;
+        }
+        self.0.decided.notify_waiters();
+    }
+
     /// Record that the table of `view` does not hold the branch.
     pub(crate) fn let_go(&self, view: ViewGeneration) {
         self.0.count.lock().naming.lose(view);
@@ -469,15 +531,18 @@ impl BranchWork {
     }
 
     /// `next` was installed in place of `view`, which nobody follows any more. What the table of
-    /// `view` said stands until that of `next` arrives.
+    /// `view` said stands until that of `next` arrives, or another table decides about the branch.
     pub(crate) fn succeed(&self, view: ViewGeneration, next: ViewGeneration) {
         if let Some(word) = self.0.count.lock().naming.word_of(view) {
             word.view = next;
+            word.is_current = false;
         }
+        self.0.decided.notify_waiters();
     }
 
     /// `other` goes on beside `view` or in its place, and its own table has not arrived. Until it
-    /// does, what the table of `view` says now is the word of `other` too, if that has none.
+    /// does, or another table decides about the branch, what the table of `view` says now is the
+    /// word of `other` too, if that has none.
     pub(crate) fn share(&self, view: ViewGeneration, other: ViewGeneration) {
         let mut count = self.0.count.lock();
         if count.naming.word_of(other).is_some() {
@@ -487,7 +552,12 @@ impl BranchWork {
             return;
         };
         let standing = word.standing.clone();
-        count.naming.hear(other, standing);
+        count.naming.put(TableWord {
+            view: other,
+            standing,
+            is_current: false,
+            finished: false,
+        });
     }
 
     /// Have the partition behind `view` look at the branch again, if it drains it: another node

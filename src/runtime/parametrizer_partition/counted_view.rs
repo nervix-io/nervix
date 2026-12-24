@@ -3,10 +3,19 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Finding a branch's one count on this node when the branch enters a view, keeping the
-//!   count of a branch that no table has named here yet, what a changed view tells the counts, and
-//!   for how long a view's table has a say in its branches.
+//!   count of a branch that no table has named here yet, what a changed view tells the counts, for
+//!   how long a view's table has a say in its branches, and what the counts hear on a node that has
+//!   no table.
 //! - **Depends on.** The view's entries, the domain's clock and the counts.
 //! - **Must not know.** The owner's registry, the interconnect, or what a count's holds travel with.
+//!
+//! The partition's owner brings its table to the nodes that follow it. Another node can hold
+//! something of a branch as well: a record that waits at an entry point, or rows that a session has
+//! yet to read. Whatever table such a node has, nobody keeps up to date. So it gives the table back
+//! when the owner asks it about branches, and goes by what the question says of them.
+//!
+//! Nobody else has the count of a branch that no table names. So a handle on one is given out only
+//! while the view that holds it cannot change, and the view can leave it out once nobody uses it.
 
 #![cfg_attr(
     nervix_lint,
@@ -18,11 +27,16 @@
 
 use std::collections::BTreeMap;
 
-use super::*;
+use nervix_branches::NodeWork;
+
+use super::{expiry::NamedBranch, *};
 use crate::runtime::{
     DomainClockLifecycle,
     branch_work::{BranchStanding, BranchWork, ViewGeneration},
 };
+
+/// How many keys that no table names a view keeps before it looks for counts nobody uses.
+const FIRST_SWEEP: usize = 64;
 
 pub(super) type BranchViewMap =
     GenericHashMap<BranchKey, BranchViewEntry, ahash::RandomState, DefaultSharedPtr>;
@@ -75,9 +89,33 @@ impl BranchViewEntry {
     }
 
     /// The count of every lifetime of the key that this view knows.
-    fn works(&self) -> impl Iterator<Item = &BranchWork> {
+    pub(super) fn works(&self) -> impl Iterator<Item = &BranchWork> {
         let decided = self.decided.iter().map(|decided| &decided.work);
         decided.chain(self.awaited.values())
+    }
+
+    /// Whether a lifetime of the key can be draining by the table that holds this entry. One that
+    /// the table does not name can: the owner may have said so to a node without a table.
+    pub(super) fn may_drain(&self) -> bool {
+        let drains = match &self.decided {
+            Some(decided) => decided.decision.standing == BranchTableStanding::Draining,
+            None => false,
+        };
+        drains || !self.awaited.is_empty()
+    }
+
+    /// The entry without the counts that no table names and nobody uses.
+    fn without_unused_counts(&self) -> Self {
+        let mut awaited = BTreeMap::new();
+        for (incarnation, work) in &self.awaited {
+            if !work.is_unused() {
+                awaited.insert(*incarnation, work.clone());
+            }
+        }
+        Self {
+            decided: self.decided.clone(),
+            awaited,
+        }
     }
 
     pub(super) fn work(&self, incarnation: u64) -> Option<&BranchWork> {
@@ -101,15 +139,26 @@ impl BranchViewEntry {
 /// named it: those of the partition's other epochs, and those of the parametrizer's other
 /// partitions while its partition count changes.
 #[derive(Default)]
-pub(in crate::runtime) struct FormerViews(Vec<StdArc<BranchTableView>>);
+pub(in crate::runtime) struct FormerViews(Vec<Arc<ParametrizerPartitionService>>);
 
 impl FormerViews {
-    pub(super) fn of(views: Vec<StdArc<BranchTableView>>) -> Self {
-        Self(views)
+    pub(super) fn of(services: Vec<Arc<ParametrizerPartitionService>>) -> Self {
+        Self(services)
     }
 
-    pub(super) fn work(&self, key: &BranchKey, incarnation: u64) -> Option<&BranchWork> {
-        self.0.iter().find_map(|view| view.work(key, incarnation))
+    /// The count one of the views has, for a caller that only reads it, or takes it into a view of
+    /// its own.
+    pub(super) fn work(&self, key: &BranchKey, incarnation: u64) -> Option<BranchWork> {
+        self.0
+            .iter()
+            .find_map(|service| service.view.load().work(key, incarnation).cloned())
+    }
+
+    /// The count one of the views has, for whoever goes on to use it.
+    pub(super) fn known_work(&self, key: &BranchKey, incarnation: u64) -> Option<BranchWork> {
+        self.0
+            .iter()
+            .find_map(|service| service.known_work(key, incarnation))
     }
 }
 
@@ -167,7 +216,7 @@ impl ViewCounts<'_> {
             return work.clone();
         }
         match self.former.work(key, incarnation) {
-            Some(work) => work.clone(),
+            Some(work) => work,
             None => BranchWork::new(key.clone(), incarnation, self.view, self.clock.clone()),
         }
     }
@@ -247,6 +296,77 @@ impl BranchTableView {
             self.branches.insert(key, entry);
         }
     }
+
+    /// What this node has in motion of each of `branches`, as this view counts it, or one of the
+    /// `former` ones.
+    pub(super) fn in_motion(
+        &self,
+        branches: &[NamedBranch],
+        former: &FormerViews,
+    ) -> Vec<NodeWork> {
+        let mut in_motion = Vec::with_capacity(branches.len());
+        for NamedBranch { key, incarnation } in branches {
+            let counted = match self.work(key, *incarnation) {
+                Some(work) => Some(work.clone()),
+                None => former.work(key, *incarnation),
+            };
+            in_motion.push(match counted {
+                Some(work) => work.read(),
+                None => NodeWork::UNKNOWN,
+            });
+        }
+        in_motion
+    }
+
+    /// This view without the owner's table, which nobody keeps up to date on this node. The entries
+    /// go on showing what the table said last.
+    fn without_table(&self) -> Self {
+        Self {
+            owner: None,
+            heard: self.heard_once_more(),
+            ..self.clone()
+        }
+    }
+
+    /// Keep `work` as the count of a lifetime of `key` that the table does not name.
+    fn await_name(&mut self, key: &BranchKey, work: BranchWork) {
+        let entry = self.branches.entry(key.clone()).or_default();
+        entry.awaited.insert(work.incarnation(), work);
+    }
+
+    /// How many keys this view keeps only for counts that the table does not name.
+    fn unnamed_keys(&self) -> usize {
+        self.branches
+            .len()
+            .checked_sub(self.held)
+            .verified("each branch the table holds has an entry in the map")
+    }
+
+    /// This view as the start of one with a further count that no table names.
+    ///
+    /// The next table ends the counts it does not name, but a node that does not follow the owner
+    /// gets none, and counts each branch whose rows its sessions read. So the counts that nobody
+    /// uses are left out there, each time as many keys have been added as were left the last time.
+    fn before_a_further_count(&self) -> Self {
+        if self.owner.is_some() || self.unnamed_keys() < self.next_sweep.max(FIRST_SWEEP) {
+            return self.clone();
+        }
+        let mut swept = Self {
+            branches: BranchViewMap::default(),
+            ..self.clone()
+        };
+        for (key, entry) in &self.branches {
+            let entry = entry.without_unused_counts();
+            if !entry.is_empty() {
+                swept.branches.insert(key.clone(), entry);
+            }
+        }
+        swept.next_sweep = swept
+            .unnamed_keys()
+            .checked_mul(2)
+            .assured("the keys are entries of one map in memory, so twice their count fits");
+        swept
+    }
 }
 
 /// Orders the changes of a partition's view on this node. Each change holds it while the next view is
@@ -289,10 +409,16 @@ impl ViewUpdates {
         }
     }
 
+    /// Wait for the change in progress, and hold back the next one until the guard is dropped,
+    /// whether or not this node still goes by the view.
+    fn hold(&self) -> blocking::MutexGuard<'_, ViewUse> {
+        self.0.lock()
+    }
+
     /// Wait for the change in progress, so that the stored view carries every decision its counts
     /// have heard.
     pub(super) fn wait_out(&self) {
-        drop(self.0.lock());
+        drop(self.hold());
     }
 }
 
@@ -343,20 +469,27 @@ impl ParametrizerPartitionService {
         subject: &BranchPartitionSubject,
         next: ViewGeneration,
     ) -> BranchTableView {
-        let mut used = self.view_updates.0.lock();
-        let view = self.view.load();
         let is_replaced = self.subject == *subject;
-        for work in view.branches.values().flat_map(BranchViewEntry::works) {
-            if is_replaced {
-                work.succeed(self.view_generation(), next);
-            } else {
-                work.share(self.view_generation(), next);
+        let begun = {
+            let mut used = self.view_updates.0.lock();
+            let view = self.view.load();
+            for work in view.branches.values().flat_map(BranchViewEntry::works) {
+                if is_replaced {
+                    work.succeed(self.view_generation(), next);
+                } else {
+                    work.share(self.view_generation(), next);
+                }
             }
-        }
+            if is_replaced {
+                *used = ViewUse::GivenUp;
+            }
+            view.awaiting_its_table()
+        };
         if is_replaced {
-            *used = ViewUse::GivenUp;
+            // Whoever waits for news of this view gets none any more.
+            self.announce_view();
         }
-        view.awaiting_its_table()
+        begun
     }
 
     /// Give this view up: the cluster has retired its partition epoch, or the service was taken
@@ -370,12 +503,15 @@ impl ParametrizerPartitionService {
         )
     )]
     pub(super) fn give_up(&self) {
-        let mut used = self.view_updates.0.lock();
-        *used = ViewUse::GivenUp;
-        let view = self.view.load();
-        for work in view.branches.values().flat_map(BranchViewEntry::works) {
-            work.withdraw(self.view_generation());
+        {
+            let mut used = self.view_updates.0.lock();
+            *used = ViewUse::GivenUp;
+            let view = self.view.load();
+            for work in view.branches.values().flat_map(BranchViewEntry::works) {
+                work.withdraw(self.view_generation());
+            }
         }
+        self.announce_view();
     }
 
     /// Go by this view again, because the service `installed` after this one is being taken back.
@@ -390,14 +526,17 @@ impl ParametrizerPartitionService {
         {
             let mut used = self.view_updates.0.lock();
             *used = ViewUse::Followed;
-            for entry in self.view.load().branches.values() {
+            let view = self.view.load();
+            for entry in view.branches.values() {
                 if let Some(installed) = installed {
-                    // This view handed them on before its own table arrived.
-                    for work in entry.awaited.values() {
+                    // What this view knew of a branch without a table went to the one after it.
+                    for work in entry.works() {
                         work.share(installed.view_generation(), self.view_generation());
                     }
                 }
-                if let Some(DecidedBranch { decision, work }) = &entry.decided {
+                if view.owner.is_some()
+                    && let Some(DecidedBranch { decision, work }) = &entry.decided
+                {
                     self.tell_held(work, decision.standing);
                 }
             }
@@ -434,11 +573,13 @@ impl ParametrizerPartitionService {
             && self.unnamed_lifetimes().are_over(view.version, incarnation)
     }
 
-    /// Whether the partition's table, as this node holds it, names a later branch of `key`.
+    /// Whether the scheduled owner's table, as this node holds it, names a later branch of `key`.
     pub(super) fn names_later_branch(&self, key: &BranchKey, incarnation: u64) -> bool {
         let view = self.view.load();
-        view.entry(key)
-            .is_some_and(|entry| entry.incarnation > incarnation)
+        view.owner.as_ref() == Some(&self.scheduled_owner)
+            && view
+                .entry(key)
+                .is_some_and(|entry| entry.incarnation > incarnation)
     }
 
     /// Whether the layout this partition was installed with places `key` in it.
@@ -455,6 +596,28 @@ impl ParametrizerPartitionService {
         BranchWork::removed(key.clone(), incarnation, self.clock.clone())
     }
 
+    /// The count of `key`'s branch of `incarnation`, when the last table this node had of the
+    /// partition holds the branch.
+    pub(super) fn decided_work(&self, key: &BranchKey, incarnation: u64) -> Option<BranchWork> {
+        let view = self.view.load();
+        let DecidedBranch { decision, work } = view.branches.get(key)?.decided.as_ref()?;
+        if decision.incarnation != incarnation {
+            return None;
+        }
+        Some(work.clone())
+    }
+
+    /// The count of `key`'s branch of `incarnation`, when this view knows that lifetime, for whoever
+    /// goes on to use it.
+    pub(super) fn known_work(&self, key: &BranchKey, incarnation: u64) -> Option<BranchWork> {
+        if let Some(work) = self.decided_work(key, incarnation) {
+            return Some(work);
+        }
+        self.view.load().work(key, incarnation)?;
+        let _unchanged = self.view_updates.hold();
+        self.view.load().work(key, incarnation).cloned()
+    }
+
     /// The count of a branch whose rows, or a part of it, came to this node before a table that
     /// names it. The view keeps the count beside what the table holds for the key, until a table
     /// says what became of the branch. `None` for a view that was given up, in which no table would
@@ -465,20 +628,189 @@ impl ParametrizerPartitionService {
         incarnation: u64,
         former: &FormerViews,
     ) -> Option<BranchWork> {
+        // No view waits for the turn of another one while it has its own, so these come first.
+        let counted_before = former.known_work(key, incarnation);
         let _updating = self.view_updates.begin()?;
         let current = self.view.load_full();
         // A table can have named the branch while this waited for its turn.
-        if let Some(work) = current
-            .work(key, incarnation)
-            .or_else(|| former.work(key, incarnation))
-        {
+        if let Some(work) = current.work(key, incarnation) {
             return Some(work.clone());
         }
+        if counted_before.is_some() {
+            return counted_before;
+        }
+        Some(self.count_unnamed(&current, key, incarnation))
+    }
+
+    /// The count by which a session on this node learns that the branch of its rows takes nothing
+    /// new any more: the one the node has of the branch, or else a new one. `None` for a view that
+    /// was given up.
+    ///
+    /// A node without the owner's table hears when a branch drains, but not when it lives again, as
+    /// it does once its partition has another owner. So a count that heard of a drain and that
+    /// nobody uses makes room for a new one there. If the branch does drain, the node that sent the
+    /// rows says so once they are here.
+    pub(super) fn count_for_readers(
+        &self,
+        key: &BranchKey,
+        incarnation: u64,
+        former: &FormerViews,
+    ) -> Option<BranchWork> {
+        let counted_before = former.known_work(key, incarnation);
+        let _updating = self.view_updates.begin()?;
+        let current = self.view.load_full();
+        if let Some(work) = current.work(key, incarnation) {
+            let is_decided = current
+                .entry(key)
+                .is_some_and(|entry| entry.incarnation == incarnation);
+            if is_decided || work.is_living() || !work.is_unused() {
+                return Some(work.clone());
+            }
+        } else if let Some(work) = counted_before
+            && work.is_living()
+        {
+            return Some(work);
+        }
+        Some(self.count_unnamed(&current, key, incarnation))
+    }
+
+    /// Begin a count for `key`'s branch of `incarnation`, which the table of `current`, this view,
+    /// does not name. The caller holds the update of the view.
+    fn count_unnamed(
+        &self,
+        current: &BranchTableView,
+        key: &BranchKey,
+        incarnation: u64,
+    ) -> BranchWork {
         let work = BranchWork::unnamed(key.clone(), incarnation, self.clock.clone());
-        let mut view = BranchTableView::clone(&current);
-        let entry = view.branches.entry(key.clone()).or_default();
-        entry.awaited.insert(incarnation, work.clone());
+        let mut view = current.before_a_further_count();
+        view.await_name(key, work.clone());
         self.view.store(StdArc::new(view));
-        Some(work)
+        work
+    }
+
+    /// What this node has in motion of `branches`, which live, for an owner that does not count this
+    /// node among its followers.
+    ///
+    /// The owner's word that a branch lives opens no count again that heard of the branch's end,
+    /// because it can be the older one. `None` for a view that was given up.
+    pub(super) fn work_of_living(
+        &self,
+        branches: &[NamedBranch],
+        former: &FormerViews,
+    ) -> Option<Vec<NodeWork>> {
+        self.answer_without_table(|view| view.in_motion(branches, former))
+    }
+
+    /// [`Self::work_of_living`] for branches that take nothing new any more. From this answer on,
+    /// nothing starts in them on this node.
+    pub(super) fn work_of_draining(
+        &self,
+        branches: &[NamedBranch],
+        former: &FormerViews,
+    ) -> Option<Vec<NodeWork>> {
+        self.answer_without_table(|view| self.close_branches(view, branches, former))
+    }
+
+    /// Take the word of a node that sent rows of `branches` here: they take nothing new any more. A
+    /// node that has the owner's table goes by that instead.
+    pub(super) fn hear_of_ending(&self, branches: &[NamedBranch], former: &FormerViews) {
+        let Some(_updating) = self.view_updates.begin() else {
+            return;
+        };
+        let current = self.view.load_full();
+        if current.owner.is_some() {
+            return;
+        }
+        let mut view = current.without_table();
+        self.close_branches(&mut view, branches, former);
+        self.view.store(StdArc::new(view));
+    }
+
+    /// Give back whatever table this node has of the partition, and return what `answer` finds in
+    /// the view then. `None` for a view that was given up.
+    ///
+    /// The node read such a table by itself, or has it of an owner that started again since, and
+    /// nobody corrects it. What it said of the branches stands until somebody knows better, but
+    /// nothing new goes by it: an entry point here asks the owner for a place next, and follows its
+    /// table from then on. A table that this node is reading right now can be older than what the
+    /// owner said with its question, so that one is read again.
+    fn answer_without_table(
+        &self,
+        answer: impl FnOnce(&mut BranchTableView) -> Vec<NodeWork>,
+    ) -> Option<Vec<NodeWork>> {
+        let had_table;
+        let in_motion;
+        {
+            let _updating = self.view_updates.begin()?;
+            let current = self.view.load_full();
+            had_table = current.owner.is_some();
+            if had_table {
+                for entry in current.branches.values() {
+                    if let Some(DecidedBranch { work, .. }) = &entry.decided {
+                        work.outdate(self.view_generation());
+                    }
+                }
+            }
+            let mut view = current.without_table();
+            in_motion = answer(&mut view);
+            self.view.store(StdArc::new(view));
+        }
+        if had_table {
+            self.announce_view();
+        }
+        Some(in_motion)
+    }
+
+    /// Have every count this node has of `branches` hear that its branch takes nothing new any more,
+    /// and return what each branch has in motion here then. A branch without a count has nothing
+    /// here, and gets none. The caller stores `view`, this service's next one.
+    fn close_branches(
+        &self,
+        view: &mut BranchTableView,
+        branches: &[NamedBranch],
+        former: &FormerViews,
+    ) -> Vec<NodeWork> {
+        let mut in_motion = Vec::with_capacity(branches.len());
+        for NamedBranch { key, incarnation } in branches {
+            if view.work(key, *incarnation).is_none()
+                && let Some(work) = former.work(key, *incarnation)
+            {
+                // Whoever looks for finished branches of this partition looks in this view.
+                view.await_name(key, work);
+            }
+            in_motion.push(match view.work(key, *incarnation) {
+                Some(work) => work.close(self.view_generation(), &self.finished),
+                None => NodeWork {
+                    draining: true,
+                    ..NodeWork::UNKNOWN
+                },
+            });
+        }
+        in_motion
+    }
+
+    /// Count input for `key`'s branch if the last table this node had of the partition holds one
+    /// that lives, and nobody has said since that it takes nothing new.
+    pub(super) fn count_input_by_last_table(&self, key: &BranchKey) -> Option<BranchHold> {
+        if let Some(hold) = self.view.load().living(key)?.start(WorkOrigin::Accepted) {
+            return Some(hold);
+        }
+        // The partition ended the branch after the view was loaded, and can have the key's next one
+        // already.
+        self.view_updates.wait_out();
+        self.view.load().living(key)?.start(WorkOrigin::Accepted)
+    }
+
+    /// The count of `key`'s branch, if the scheduled owner's table, as this node holds it, says
+    /// that the branch drains. A view that was given up hears of nothing any more, so it has no
+    /// table to go by.
+    pub(super) fn draining_branch(&self, key: &BranchKey) -> Option<BranchWork> {
+        let _updating = self.view_updates.begin()?;
+        let view = self.view.load();
+        if view.owner.as_ref() != Some(&self.scheduled_owner) {
+            return None;
+        }
+        view.draining(key).cloned()
     }
 }

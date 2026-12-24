@@ -19,6 +19,11 @@
 //! any node. A draining branch that is not that far stays, and the node that finishes the last of
 //! it says so.
 //!
+//! The nodes that run a part of the domain's graph follow the owner's table, which tells them how a
+//! branch stands. A node that only listens for the graph's input follows no owner before it asked
+//! that one for a branch, and none of the owner's answers waits for it. The owner asks it all the
+//! same, because a record can wait there, and says with the question how the branches stand.
+//!
 //! A reorderer that starts again continues with the rows of its last copies, and those rows are in
 //! motion too. So the owner names the reorderers it knows on each node, and a node answers for its
 //! branches only once every one of them runs there and has its rows back.
@@ -56,9 +61,9 @@ pub(super) struct BranchExpiry {
 
 /// One branch: its key, and the incarnation the partition gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct NamedBranch {
-    key: BranchKey,
-    incarnation: u64,
+pub(super) struct NamedBranch {
+    pub(super) key: BranchKey,
+    pub(super) incarnation: u64,
 }
 
 /// One run of a node, which the owner asks about branches.
@@ -67,6 +72,9 @@ struct NodeRun {
     node: ClusterNodeName,
     /// The incarnation of the node's process.
     incarnation: ClusterNodeIncarnation,
+    /// Whether the node follows the owner, whose table then tells it how the branches stand that it
+    /// is asked about. Any other node learns that with the question.
+    follows: bool,
     /// The units of the partition there that start with the rows they held before.
     row_holders: Vec<NodeUnitRef>,
 }
@@ -192,9 +200,10 @@ impl BranchExpiry {
 impl NodeRun {
     /// What the node has in motion of the `branches` it was asked about, as its `answer` tells it.
     ///
-    /// A node that runs no graph has taken nothing of any branch since it started, and hears which
-    /// ones drain with the table it gets before it runs its first graphs. So it counts as one that
-    /// is done with all of them, unless one of its units is to bring back the rows it held.
+    /// A node that runs no graph has taken nothing of any branch since it started. Once it runs
+    /// some, it starts nothing in a branch before it has the owner's table, which says which ones
+    /// drain. So it counts as one that is done with all of them, unless one of its units is to bring
+    /// back the rows it held.
     fn work_told(
         &self,
         branches: usize,
@@ -261,7 +270,7 @@ impl RowHolders {
 }
 
 impl NamedBranch {
-    fn reference(&self) -> BranchReference {
+    pub(super) fn reference(&self) -> BranchReference {
         BranchReference {
             key: BranchKey::to_remote_key(&Some(self.key.clone())),
             incarnation: self.incarnation,
@@ -275,7 +284,7 @@ impl NamedBranch {
         })
     }
 
-    fn change(&self, kind: BranchDecisionKind) -> BranchDecisionChange {
+    pub(super) fn change(&self, kind: BranchDecisionKind) -> BranchDecisionChange {
         BranchDecisionChange {
             key: BranchKey::to_remote_key(&Some(self.key.clone())),
             incarnation: self.incarnation,
@@ -395,6 +404,7 @@ impl ParametrizerPartition {
                         entry.standing = BranchTableStanding::Draining;
                     }
                     changes.push(branch.change(BranchDecisionKind::Drain));
+                    self.ended.push(branch.clone());
                     draining.push(asked);
                 }
             }
@@ -435,6 +445,9 @@ impl ParametrizerPartition {
                     self.registry.remove(&branch.key);
                     self.table.branches.remove(&branch.key);
                     changes.push(branch.change(BranchDecisionKind::Remove));
+                    // Rows of the branch can have reached a session after its node was told of the
+                    // drain, when the node that sent them heard of it later. By now all have.
+                    self.ended.push(branch);
                 }
                 DrainingBranch::Finishing => {}
                 DrainingBranch::Moving => moving.push(branch),
@@ -462,16 +475,17 @@ impl ParametrizerPartitionService {
         let view = self.view.load();
         let mut finished = Vec::new();
         for (key, entry) in &view.branches {
-            let Some(DecidedBranch { decision, work }) = &entry.decided else {
+            // Without the owner's table, a count alone knows whether its branch drains.
+            if view.owner.is_some() && !entry.may_drain() {
                 continue;
-            };
-            if decision.standing == BranchTableStanding::Draining
-                && work.take_finished(self.view_generation())
-            {
-                finished.push(NamedBranch {
-                    key: key.clone(),
-                    incarnation: decision.incarnation,
-                });
+            }
+            for work in entry.works() {
+                if work.take_finished(self.view_generation()) {
+                    finished.push(NamedBranch {
+                        key: key.clone(),
+                        incarnation: work.incarnation(),
+                    });
+                }
             }
         }
         finished
@@ -496,7 +510,7 @@ impl ParametrizerPartitionService {
     /// with the service it installed this one in place of.
     pub(super) fn repeat_finished_branches(&self) {
         for entry in self.view.load().branches.values() {
-            if let Some(DecidedBranch { work, .. }) = &entry.decided {
+            for work in entry.works() {
                 work.repeat_finish(self.view_generation());
             }
         }
@@ -514,18 +528,7 @@ impl ParametrizerPartitionService {
         if view.owner.as_ref() != Some(&self.scheduled_owner) {
             return None;
         }
-        let mut in_motion = Vec::with_capacity(branches.len());
-        for branch in branches {
-            let counted = match view.work(&branch.key, branch.incarnation) {
-                Some(work) => Some(work),
-                None => former.work(&branch.key, branch.incarnation),
-            };
-            in_motion.push(match counted {
-                Some(work) => work.read(),
-                None => NodeWork::UNKNOWN,
-            });
-        }
-        Some(in_motion)
+        Some(view.in_motion(branches, former))
     }
 }
 
@@ -644,14 +647,19 @@ impl Runtime {
         }
         let nodes = nodes_with_branch_parts(&dispatcher, &owner, &row_holders)?;
         let mut draining = service.take_finished_branches();
-        if owner.expiry.asks_about_every_draining_branch(&nodes) {
+        let asks_anew = owner.expiry.asks_about_every_draining_branch(&nodes);
+        if asks_anew {
             draining = owner.draining_branches();
         }
         let quiet = match now {
             Some(now) => owner.quiet_branches(now),
             None => Vec::new(),
         };
-        if quiet.is_empty() && draining.is_empty() {
+        // A node that does not follow this owner can have a table all the same, which the owner
+        // told it before it started again. A record there can wait for what that table says, so the
+        // node gives it back at once, with a question about no branch if there is none to ask about.
+        let greets = asks_anew && nodes.others.iter().any(|asked| !asked.follows);
+        if quiet.is_empty() && draining.is_empty() && !greets {
             return None;
         }
         Some(ExpiryScan {
@@ -668,17 +676,26 @@ impl Runtime {
         now: Option<Timestamp>,
         scan: &ExpiryScan,
     ) -> error_stack::Result<(), BranchWorkError> {
+        if scan.draining.is_empty() && scan.quiet.is_empty() {
+            self.ask_about(service, scan, Vec::new(), AskedStanding::Living)
+                .await?;
+            return Ok(());
+        }
         // Input can be waiting for a draining branch's key, so those come first.
         let limit = page_limit(&scan.dispatcher);
         for page in branch_pages(limit, &scan.draining) {
-            let asked = self.ask_about(service, scan, page).await?;
+            let asked = self
+                .ask_about(service, scan, page, AskedStanding::Draining)
+                .await?;
             self.remove_drained_branches(service, scan, asked).await?;
         }
         let Some(now) = now else {
             return Ok(());
         };
         for page in branch_pages(limit, &scan.quiet) {
-            let asked = self.ask_about(service, scan, page).await?;
+            let asked = self
+                .ask_about(service, scan, page, AskedStanding::Living)
+                .await?;
             let draining = self.drain_answered_branches(service, now, asked).await?;
             self.remove_drained_branches(service, scan, draining)
                 .await?;
@@ -734,7 +751,9 @@ impl Runtime {
             return Ok(());
         }
         let branches = answered.iter().map(|asked| asked.branch.clone()).collect();
-        let again = self.ask_about(service, scan, branches).await?;
+        let again = self
+            .ask_about(service, scan, branches, AskedStanding::Draining)
+            .await?;
         let row_holders = self.row_holders(&service.subject);
         let Some(mut installed) = self.deciding_owner(service).await else {
             return Err(Report::new(BranchWorkError::NotDeciding));
@@ -793,12 +812,14 @@ impl Runtime {
             .is_some_and(|installed| installed.generation == service.generation)
     }
 
-    /// Ask every node of the scan, and this one, what it has in motion of `branches`.
+    /// Ask every node of the scan, and this one, what it has in motion of `branches`. A node that
+    /// does not follow the owner hears with it that each of them has this `standing`.
     async fn ask_about(
         &self,
         service: &Arc<ParametrizerPartitionService>,
         scan: &ExpiryScan,
         branches: Vec<NamedBranch>,
+        standing: AskedStanding,
     ) -> error_stack::Result<Vec<AskedBranch>, BranchWorkError> {
         let awaited =
             self.holder_without_its_rows(&service.subject.domain, &scan.nodes.own_row_holders);
@@ -809,11 +830,15 @@ impl Runtime {
             .iter()
             .map(NamedBranch::reference)
             .collect::<Vec<_>>();
-        let questions = scan
-            .nodes
-            .others
-            .iter()
-            .map(|asked| ask_node(&scan.dispatcher, &service.subject, asked, &references));
+        let questions = scan.nodes.others.iter().map(|asked| {
+            ask_node(
+                &scan.dispatcher,
+                &service.subject,
+                asked,
+                standing,
+                &references,
+            )
+        });
         let mut answers = try_join_all(questions).await?;
         answers.push(
             service
@@ -837,11 +862,15 @@ impl Runtime {
 
     /// Answer the partition's owner what this node has in motion of `branches`, once `row_holders`,
     /// the units the owner knows here that start with the rows they held, have those rows back.
+    ///
+    /// The branches stand as the owner's table says if this node follows it, and as `standing` says
+    /// otherwise.
     pub(super) fn answer_branch_work(
         &self,
         peer: &ClusterNodeName,
         subject: &BranchPartitionSubject,
         row_holders: &[NodeUnitRef],
+        standing: AskedStanding,
         branches: Vec<BranchReference>,
     ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
         let service = self
@@ -856,9 +885,14 @@ impl Runtime {
             ));
         }
         let branches = named_branches(subject, branches)?;
-        let work = service
-            .work_in_motion(&branches, &self.former_views(&service))
-            .ok_or_else(|| RemoteOperationFailure::not_ready(subject_failure(subject)))?;
+        let former = self.former_views(&service);
+        let work = match standing {
+            AskedStanding::Followed => service.work_in_motion(&branches, &former),
+            AskedStanding::Living => service.work_of_living(&branches, &former),
+            AskedStanding::Draining => service.work_of_draining(&branches, &former),
+        };
+        let work =
+            work.ok_or_else(|| RemoteOperationFailure::not_ready(subject_failure(subject)))?;
         Ok(BranchOwnershipAnswer::Work {
             reports: work.into_iter().map(report_of).collect(),
         })
@@ -950,6 +984,7 @@ fn nodes_with_branch_parts(
         Some(NodeRun {
             node: node.clone(),
             incarnation,
+            follows: owner.followers.follows(node),
             row_holders: row_holders.on(node),
         })
     };
@@ -967,13 +1002,13 @@ fn nodes_with_branch_parts(
 
 /// How many bytes of branch names one command carries: half of what it can, which leaves the rest
 /// for what a request or a publication says beside the names.
-fn page_limit(dispatcher: &RemoteDispatcher) -> u64 {
+pub(super) fn page_limit(dispatcher: &RemoteDispatcher) -> u64 {
     PoolClass::Commands.payload_limit(&dispatcher.executor) / 2
 }
 
 /// Split `branches` into lists whose names take at most `limit` bytes each. A name longer than that
 /// has a list to itself.
-fn branch_pages(limit: u64, branches: &[NamedBranch]) -> Vec<Vec<NamedBranch>> {
+pub(super) fn branch_pages(limit: u64, branches: &[NamedBranch]) -> Vec<Vec<NamedBranch>> {
     let mut pages = Vec::new();
     let mut page = Vec::new();
     let mut taken = 0;
@@ -1011,12 +1046,18 @@ async fn ask_node(
     dispatcher: &RemoteDispatcher,
     subject: &BranchPartitionSubject,
     asked: &NodeRun,
+    standing: AskedStanding,
     references: &[BranchReference],
 ) -> error_stack::Result<Vec<NodeWork>, BranchWorkError> {
     let node = &asked.node;
     let question = BranchOwnershipRequest::ReadWork {
         subject: subject.clone(),
         row_holders: asked.row_holders.clone(),
+        standing: if asked.follows {
+            AskedStanding::Followed
+        } else {
+            standing
+        },
         branches: references.to_vec(),
     };
     let answer = dispatcher
@@ -1064,7 +1105,7 @@ async fn report_finished_branches(
     }
 }
 
-fn named_branches(
+pub(super) fn named_branches(
     subject: &BranchPartitionSubject,
     branches: Vec<BranchReference>,
 ) -> Result<Vec<NamedBranch>, RemoteOperationFailure> {

@@ -120,7 +120,9 @@ fn hear_table(
         owner: service.scheduled_owner.clone(),
         table: test_fixtures::test_table(version, branches),
     };
-    service.replace_view(followed, &runtime.former_views(service))
+    let heard = service.view.load().heard;
+    let read = service.follow_own_reading(heard, &followed, &runtime.former_views(service));
+    read == OwnReading::Followed
 }
 
 /// The scheduled owner's next decision, about `key`'s branch of `incarnation`, reaches the view of

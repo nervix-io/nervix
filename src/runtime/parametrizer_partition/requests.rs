@@ -250,10 +250,14 @@ impl Runtime {
             BranchOwnershipRequest::ReadWork {
                 subject,
                 row_holders,
+                standing,
                 branches,
-            } => self.answer_branch_work(peer, &subject, &row_holders, branches),
+            } => self.answer_branch_work(peer, &subject, &row_holders, standing, branches),
             BranchOwnershipRequest::Finished { subject, branches } => {
                 self.hear_finished_branches(&subject, branches)
+            }
+            BranchOwnershipRequest::Ending { subject, branches } => {
+                self.hear_ending_branches(&subject, branches)
             }
         }
     }

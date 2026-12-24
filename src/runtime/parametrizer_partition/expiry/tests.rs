@@ -445,6 +445,7 @@ fn a_scan_asks_about_every_draining_branch_when_an_answer_is_missing_or_a_node_r
         others: vec![NodeRun {
             node: named("node-2"),
             incarnation: ClusterNodeIncarnation::new(incarnation),
+            follows: true,
             row_holders: Vec::new(),
         }],
         own_row_holders: Vec::new(),
@@ -625,7 +626,14 @@ async fn a_node_answers_about_branches_once_its_reorderers_have_their_rows_back(
     );
     let ordered = reorderer("ordered", subject.unit);
     let ask = |row_holders: &[NodeUnitRef]| {
-        runtime.answer_branch_work(&owner, &subject, row_holders, vec![branch.reference()])
+        let branches = vec![branch.reference()];
+        runtime.answer_branch_work(
+            &owner,
+            &subject,
+            row_holders,
+            AskedStanding::Followed,
+            branches,
+        )
     };
     let nothing_in_motion = Ok(BranchOwnershipAnswer::Work {
         reports: vec![report_of(NodeWork::UNKNOWN)],
@@ -704,6 +712,7 @@ fn a_node_that_runs_no_graph_is_done_with_every_branch_unless_it_held_rows() {
         let asked = NodeRun {
             node: node.clone(),
             incarnation: ClusterNodeIncarnation::new(1),
+            follows: true,
             row_holders,
         };
         let runs_no_graph = BranchOwnershipResponse {

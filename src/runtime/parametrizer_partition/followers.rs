@@ -71,6 +71,11 @@ impl PartitionFollowers {
         self.tables.keys()
     }
 
+    /// Whether `node` follows the partition.
+    pub(super) fn follows(&self, node: &ClusterNodeName) -> bool {
+        self.tables.contains_key(node)
+    }
+
     /// Follow a newly applied schedule that keeps this owner. `nodes` join the followers the owner
     /// already has, the entry points that enrolled themselves among them. Any follower may have
     /// installed the partition anew with that schedule, or run its first graphs since, so each one
@@ -78,15 +83,9 @@ impl PartitionFollowers {
     pub(super) fn reschedule(&mut self, nodes: &[ClusterNodeName]) {
         self.tell_all_again();
         for node in nodes {
-            self.follow(node);
-        }
-    }
-
-    /// Add `node` to the followers. What the owner knows of one that follows already stays, because
-    /// `node` itself said nothing.
-    pub(super) fn follow(&mut self, node: &ClusterNodeName) {
-        if !self.tables.contains_key(node) {
-            self.tables.insert(node.clone(), FollowerTable::Unconfirmed);
+            self.tables
+                .entry(node.clone())
+                .or_insert(FollowerTable::Unconfirmed);
         }
     }
 

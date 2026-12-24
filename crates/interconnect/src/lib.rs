@@ -39,11 +39,11 @@ mod application_progress;
 mod authentication;
 mod branch_ownership;
 pub use branch_ownership::{
-    BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal, BranchOwnershipAnswer,
-    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchPublicationRequest, BranchPublicationResponse, BranchReference, BranchTableEntryWire,
-    BranchTablePageRequest, BranchTablePublication, BranchTableStanding, BranchWorkReport,
-    HeldBranchTable,
+    AskedStanding, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
+    BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
+    BranchPlaceMode, BranchPublicationRequest, BranchPublicationResponse, BranchReference,
+    BranchTableEntryWire, BranchTablePageRequest, BranchTablePublication, BranchTableStanding,
+    BranchWorkReport, HeldBranchTable,
 };
 pub mod backup;
 mod capability_publication;

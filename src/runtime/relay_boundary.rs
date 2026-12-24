@@ -2529,6 +2529,14 @@ impl Runtime {
         self.inner
             .fault_injection
             .mark_owner_relay_fanout_complete(domain);
+        self.tell_readers_of_ended_branch(
+            domain,
+            relay,
+            unit,
+            branches.parametrizer.as_ref(),
+            batch,
+        )
+        .await;
         // The channels this delivery bound here belong to a branch the partition has removed, so
         // they end with the delivery rather than wait for a removal this owner has already seen.
         if matches!(branch, RelayOwnerBatchBranch::Removed) {
