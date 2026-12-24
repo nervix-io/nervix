@@ -175,7 +175,7 @@ impl LaidOutGeneration {
         &self,
         executor: &Executor,
     ) -> Result<SealedSnapshotDescriptor, Report<MaterializedSnapshotError>> {
-        let mut output = StagedSnapshotWriter::in_order(Measuring::default(), Arc::default());
+        let mut output = StagedSnapshotWriter::in_order(Measuring::new(executor), Arc::default());
         self.parts().write_into(&mut output, executor).await?;
         let measured = output
             .finish_written(executor)

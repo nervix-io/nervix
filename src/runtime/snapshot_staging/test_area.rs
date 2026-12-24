@@ -35,7 +35,10 @@ pub(super) const HELD_BACK: Duration = Duration::from_millis(100);
 /// How long a test gives a wait that must end.
 #[cfg_attr(
     nervix_lint,
-    nervix::constant(fixed, reason = "a bound that a broken wait passes and a loaded host keeps")
+    nervix::constant(
+        fixed,
+        reason = "a bound that a broken wait passes and a loaded host keeps"
+    )
 )]
 pub(super) const PROGRESS: Duration = Duration::from_secs(20);
 
@@ -82,7 +85,7 @@ pub(crate) async fn written_in_order<L: LaidOutCheckpoint>(
         "a layout states exactly what it writes late"
     );
     let late = Arc::new(late);
-    let measured = StagedSnapshotWriter::in_order(Measuring::default(), late.clone());
+    let measured = StagedSnapshotWriter::in_order(Measuring::new(executor), late.clone());
     let measured = run(layout, measured, executor).await;
     let taken = StagedSnapshotWriter::in_order(Taken::default(), late);
     let taken = run(layout, taken, executor).await;
@@ -122,8 +125,7 @@ pub(super) struct TestArea {
 impl TestArea {
     pub(super) fn with_mebibytes(mebibytes: u64) -> Self {
         let directory = tempfile::tempdir().assured("the staging directory opens");
-        let executor =
-            Executor::new(ExecutionConfig::default()).assured("default limits validate");
+        let executor = Executor::new(ExecutionConfig::default()).assured("default limits validate");
         let staging = SnapshotStaging::new(
             directory.path().to_path_buf(),
             executor.clone(),

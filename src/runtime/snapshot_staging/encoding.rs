@@ -31,10 +31,44 @@ pub(crate) struct Encoded<T> {
     pub(super) result: T,
 }
 
+/// The one stretch of an encoder's bytes that its output keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct KeptStretch {
+    /// How many bytes come before the first one that is kept.
+    pub(super) before: u64,
+    /// The most bytes that are kept from there on.
+    pub(super) room: u64,
+}
+
+impl KeptStretch {
+    /// The bytes of `unit`, which follows everything this was asked about before, that are kept.
+    fn of<'u>(&mut self, unit: &'u [u8]) -> &'u [u8] {
+        let length: u64 = unit.len().arch_into();
+        let skipped = self.before.min(length);
+        self.before = self
+            .before
+            .checked_sub(skipped)
+            .verified("no more bytes are skipped than come before the kept ones");
+        let reached = length
+            .checked_sub(skipped)
+            .verified("no more bytes are skipped than the unit holds");
+        let kept = self.room.min(reached);
+        self.room = self
+            .room
+            .checked_sub(kept)
+            .verified("no more bytes are kept than there is room for");
+        let start: usize = skipped.arch_into();
+        let kept: usize = kept.arch_into();
+        &unit[start..][..kept]
+    }
+}
+
 /// Every writer call is split into bounded units even when the codec presents a large string.
 pub(super) struct EncodingWriter<'a> {
     unit: usize,
     output: &'a mut dyn Write,
+    /// The part of the bytes `output` takes, or all of them.
+    kept: Option<KeptStretch>,
     /// Non-security BLAKE3: measures controlled staged artifact bytes, not their authenticity.
     hasher: Option<&'a mut blake3::Hasher>,
     cancellation: &'a Cancellation,
@@ -44,7 +78,7 @@ pub(super) struct EncodingWriter<'a> {
 
 impl<'a> EncodingWriter<'a> {
     /// A writer of at most `maximum` bytes into `output`, one unit of `unit` bytes at a time, which
-    /// `hasher` checksums as they pass.
+    /// `hasher` checksums as `output` takes them.
     pub(super) fn new(
         output: &'a mut dyn Write,
         unit: usize,
@@ -55,11 +89,18 @@ impl<'a> EncodingWriter<'a> {
         Self {
             unit,
             output,
+            kept: None,
             hasher,
             cancellation,
             maximum,
             written: 0,
         }
+    }
+
+    /// Hands the output only the bytes `kept` names, and counts the others.
+    pub(super) fn keeping(mut self, kept: Option<KeptStretch>) -> Self {
+        self.kept = kept;
+        self
     }
 
     /// Runs `encode` and flushes what it wrote.
@@ -99,6 +140,10 @@ impl Write for EncodingWriter<'_> {
         }
         for unit in bytes.chunks(self.unit) {
             self.cancellation.check().map_err(io::Error::other)?;
+            let unit = match &mut self.kept {
+                Some(kept) => kept.of(unit),
+                None => unit,
+            };
             self.output.write_all(unit)?;
             if let Some(hasher) = &mut self.hasher {
                 hasher.update(unit);

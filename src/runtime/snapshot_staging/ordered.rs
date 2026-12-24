@@ -16,18 +16,28 @@
     )
 )]
 
-use std::{collections::BTreeMap, future::Future};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    io::{self, Write},
+};
 
 use arch_into::ArchInto as _;
 /// Non-security BLAKE3: names the content of a checkpoint this node assembles; its owner scopes it.
 use blake3::Hasher;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{COOPERATIVE_UNIT_BYTES, ChargedBytes, Executor, MemoryClass, yield_unit};
+use nervix_execution::{
+    COOPERATIVE_UNIT_BYTES, Cancellation, ChargedBytes, Executor, MemoryClass, Reservation,
+    yield_unit,
+};
 use nervix_primitives::sync::Arc;
 
 use super::{
     SnapshotStagingError,
-    writer::{AdmittedBytes, StagedDestination, StagedSnapshotWriter},
+    encoding::{Encoded, EncodingWriter},
+    writer::{
+        AdmittedBytes, EncodingDestination, StagedDestination, StagedSnapshotWriter, encode_nowhere,
+    },
 };
 
 /// A checkpoint laid out before any of it is encoded.
@@ -109,10 +119,18 @@ pub(crate) struct MeasuredOutput {
 }
 
 /// Measures the bytes it takes without keeping them.
-#[derive(Default)]
 pub(crate) struct Measuring {
-    /// Non-security BLAKE3: names the content of the measured output.
+    /// Non-security BLAKE3: names the content of the measured output. An encoder that failed took it
+    /// along, with a part of its bytes, so nothing more is measured.
+    hasher: Option<Box<Hasher>>,
+    /// Admits the encoders that write into the measurement.
+    executor: Executor,
+}
+
+/// What an encoder left of a measurement.
+struct MeasuredPart<T> {
     hasher: Box<Hasher>,
+    encoded: Encoded<T>,
 }
 
 impl StagedSnapshotWriter<LatePartsOutput> {
@@ -176,6 +194,31 @@ impl StagedDestination for LatePartsOutput {
     }
 }
 
+impl EncodingDestination for LatePartsOutput {
+    fn executor(&self) -> &Executor {
+        &self.executor
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies a cancellable encoder and a retained \
+                                   reservation to the admitted job")
+    )]
+    async fn encode_at<T: Send + 'static>(
+        &mut self,
+        position: u64,
+        maximum: u64,
+        charge: Reservation,
+        encode: impl FnOnce(&mut dyn Write, &Cancellation) -> Result<T, Report<SnapshotStagingError>>
+        + Send
+        + 'static,
+    ) -> Result<Encoded<T>, Report<SnapshotStagingError>> {
+        let encoded = encode_nowhere(&self.executor, maximum, charge, encode).await?;
+        self.end = end_after(position, encoded.length)?;
+        Ok(encoded)
+    }
+}
+
 impl<O: OrderedOutput> StagedDestination for InOrder<O> {
     type Finished = O::Finished;
 
@@ -213,8 +256,35 @@ impl<O: OrderedOutput> StagedDestination for InOrder<O> {
     }
 }
 
+impl EncodingDestination for InOrder<Measuring> {
+    fn executor(&self) -> &Executor {
+        &self.output.executor
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies a cancellable encoder and a retained \
+                                   reservation to the admitted job")
+    )]
+    async fn encode_at<T: Send + 'static>(
+        &mut self,
+        position: u64,
+        maximum: u64,
+        charge: Reservation,
+        encode: impl FnOnce(&mut dyn Write, &Cancellation) -> Result<T, Report<SnapshotStagingError>>
+        + Send
+        + 'static,
+    ) -> Result<Encoded<T>, Report<SnapshotStagingError>> {
+        self.fill_slots(position).await?;
+        let encoded = self.output.encode(maximum, charge, encode).await?;
+        self.taken = end_after(position, encoded.length)?;
+        Ok(encoded)
+    }
+}
+
 impl<O: OrderedOutput> InOrder<O> {
-    /// Hands the output the late parts between what it took and `position`.
+    /// Hands the output the late parts between what it took and `position`, which end exactly there
+    /// in every run of the same assembly.
     async fn fill_slots(&mut self, position: u64) -> Result<(), Report<SnapshotStagingError>> {
         let late = Arc::clone(&self.late);
         while self.taken < position {
@@ -223,6 +293,9 @@ impl<O: OrderedOutput> InOrder<O> {
                 return Err(Report::new(SnapshotStagingError::Unrepeatable));
             };
             self.take(part.as_ref()).await?;
+        }
+        if self.taken > position {
+            return Err(Report::new(SnapshotStagingError::Unrepeatable));
         }
         Ok(())
     }
@@ -234,30 +307,91 @@ impl<O: OrderedOutput> InOrder<O> {
     }
 }
 
+impl Measuring {
+    /// A measurement that took nothing yet, whose encoders `executor` admits.
+    /// Non-security BLAKE3: starts the checksum that names the measured output.
+    pub(crate) fn new(executor: &Executor) -> Self {
+        Self {
+            hasher: Some(Box::new(Hasher::new())),
+            executor: executor.clone(),
+        }
+    }
+
+    /// The checksum so far, which an encoder that failed took with it.
+    fn hasher(&mut self) -> Result<Box<Hasher>, Report<SnapshotStagingError>> {
+        self.hasher
+            .take()
+            .ok_or_else(|| Report::new(SnapshotStagingError::Execution))
+    }
+
+    /// Takes the at most `maximum` bytes `encode` writes in one admitted job under `charge`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies a cancellable encoder and a retained \
+                                   reservation to the admitted job")
+    )]
+    async fn encode<T: Send + 'static>(
+        &mut self,
+        maximum: u64,
+        charge: Reservation,
+        encode: impl FnOnce(&mut dyn Write, &Cancellation) -> Result<T, Report<SnapshotStagingError>>
+        + Send
+        + 'static,
+    ) -> Result<Encoded<T>, Report<SnapshotStagingError>> {
+        let mut hasher = self.hasher()?;
+        let unit: usize = StagedSnapshotWriter::encoding_buffer_bytes(&self.executor).arch_into();
+        let measured = self
+            .executor
+            .run_blocking(charge, move |_charge, cancellation| {
+                let encoded = EncodingWriter::new(
+                    &mut io::sink(),
+                    unit,
+                    Some(&mut *hasher),
+                    maximum,
+                    cancellation,
+                )
+                .run(encode)?;
+                Ok::<_, Report<SnapshotStagingError>>(MeasuredPart { hasher, encoded })
+            })
+            .await
+            .change_context(SnapshotStagingError::Execution)??;
+        self.hasher = Some(measured.hasher);
+        Ok(measured.encoded)
+    }
+}
+
 impl OrderedOutput for Measuring {
     type Finished = MeasuredOutput;
 
     async fn take(&mut self, bytes: &[u8]) -> Result<(), Report<SnapshotStagingError>> {
+        let mut hasher = self.hasher()?;
         for unit in bytes.chunks(COOPERATIVE_UNIT_BYTES.arch_into()) {
             nervix_primitives::task::consume_budget().await;
-            self.hasher.update(unit);
+            hasher.update(unit);
             yield_unit().await;
         }
+        self.hasher = Some(hasher);
         Ok(())
     }
 
-    async fn finish(self) -> Result<MeasuredOutput, Report<SnapshotStagingError>> {
+    async fn finish(mut self) -> Result<MeasuredOutput, Report<SnapshotStagingError>> {
+        let hasher = self.hasher()?;
         Ok(MeasuredOutput {
-            length: self.hasher.count(),
-            digest: *self.hasher.finalize().as_bytes(),
+            length: hasher.count(),
+            digest: *hasher.finalize().as_bytes(),
         })
     }
 }
 
 /// Where `bytes` end that start at `position`.
 fn end_of(position: u64, bytes: &[u8]) -> Result<u64, Report<SnapshotStagingError>> {
+    end_after(position, bytes.len().arch_into())
+}
+
+/// Where `length` bytes end that start at `position`.
+fn end_after(position: u64, length: u64) -> Result<u64, Report<SnapshotStagingError>> {
     position
-        .checked_add(bytes.len().arch_into())
+        .checked_add(length)
         .ok_or_else(|| Report::new(SnapshotStagingError::Unaddressable))
 }
 
@@ -336,7 +470,7 @@ mod tests {
         let measured = assemble(
             executor,
             b"header",
-            StagedSnapshotWriter::in_order(Measuring::default(), late.clone()),
+            StagedSnapshotWriter::in_order(Measuring::new(executor), late.clone()),
         )
         .await
         .assured("the output is measured");
@@ -402,8 +536,10 @@ mod tests {
     async fn an_assembly_without_slots_needs_no_earlier_run() {
         let area = TestArea::with_mebibytes(1);
         let executor = &area.executor;
-        let mut output =
-            StagedSnapshotWriter::in_order(Measuring::default(), Arc::new(LateParts::default()));
+        let mut output = StagedSnapshotWriter::in_order(
+            Measuring::new(executor),
+            Arc::new(LateParts::default()),
+        );
         let mut expected = Vec::new();
         for part in [b"first".to_vec(), vec![1_u8; 70 * 1024], b"last".to_vec()] {
             expected.extend_from_slice(&part);

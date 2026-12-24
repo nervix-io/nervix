@@ -33,6 +33,7 @@ mod encoding;
 mod fault_tests;
 mod mapped;
 mod ordered;
+mod piece;
 mod room;
 #[cfg(test)]
 mod test_area;
@@ -54,13 +55,19 @@ use thiserror::Error;
 pub(in crate::runtime) use self::mapped::MappedArtifact;
 #[cfg(test)]
 pub(crate) use self::test_area::written_in_order;
-use self::writer::StagedFile;
+use self::writer::{StagedFile, StagedFileOutput};
 pub(crate) use self::{
     assembly::{StagedAssembly, StagedAssemblyBuilder, StagedAssemblyReader},
-    ordered::{LaidOutCheckpoint, LateParts, MeasuredOutput, Measuring, OrderedOutput},
+    ordered::{
+        InOrder, LaidOutCheckpoint, LateParts, LatePartsOutput, MeasuredOutput, Measuring,
+        OrderedOutput,
+    },
+    piece::{PieceOutput, StagedPiece},
     room::{StagingAttempt, StagingClaim, StagingNeed, StagingReservation},
     volume::{EncodedPart, StagedVolume, StagedVolumeWriter, VolumePart},
-    writer::{CountedOutput, StagedDestination, StagedSlot, StagedSnapshotWriter},
+    writer::{
+        CountedOutput, EncodingDestination, StagedDestination, StagedSlot, StagedSnapshotWriter,
+    },
 };
 use crate::node_files::{NodeFile, NodeFileOperation as Op, NodeFileReader, NodeFiles};
 
@@ -193,14 +200,15 @@ impl SnapshotStaging {
         StagedSnapshotWriter::writing_to(CountedOutput::new(self.executor.clone()))
     }
 
-    /// Opens the staging file `length` bytes land in, holding `room` for as long as they exist.
+    /// Opens the staging file at most `length` bytes land in, holding `room` for as long as they
+    /// exist.
     async fn open(
         &self,
         length: u64,
         room: HeldRoom,
-    ) -> Result<StagedSnapshotWriter, Report<SnapshotStagingError>> {
+    ) -> Result<StagedFileOutput, Report<SnapshotStagingError>> {
         let staged = self.create(room).await?;
-        Ok(StagedSnapshotWriter::for_file(
+        Ok(StagedFileOutput::new(
             staged,
             length,
             self.executor.clone(),

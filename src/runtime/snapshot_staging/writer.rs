@@ -34,7 +34,7 @@ use nervix_staging_room::HeldRoom;
 
 use super::{
     SnapshotStagingError, StagedArtifact, StagedSnapshot,
-    encoding::{Encoded, EncodingWriter},
+    encoding::{Encoded, EncodingWriter, KeptStretch},
     room::file_blocks,
 };
 use crate::node_files::{NodeFile, NodeFileOperation as Op, NodeFileWriter, NodeFiles};
@@ -336,25 +336,6 @@ struct Complete {
 }
 
 impl StagedSnapshotWriter {
-    /// A writer into the fresh file `staged`, which may hold at most `declared` bytes.
-    /// Non-security BLAKE3: starts a checksum for the selected snapshot or artifact.
-    pub(super) fn for_file(
-        staged: StagedFile,
-        declared: u64,
-        executor: Executor,
-        files: NodeFiles,
-    ) -> Self {
-        Self::writing_to(StagedFileOutput {
-            open: Some(OpenFile {
-                digest: Digesting::AsWritten(Hasher::new()),
-                staged,
-            }),
-            declared,
-            executor,
-            files,
-        })
-    }
-
     /// The buffer a caller accounts for in the reservation it hands to an encoding job.
     /// The job uses the same resolved size when it allocates the buffer.
     pub(crate) fn encoding_buffer_bytes(executor: &Executor) -> u64 {
@@ -494,16 +475,63 @@ impl EncodingDestination for StagedFileOutput {
             .declared
             .checked_sub(position)
             .verified("a writer never passes the room its file was given");
-        let maximum = maximum.min(room);
-        let buffer_bytes = StagedSnapshotWriter::encoding_buffer_bytes(&self.executor);
-        self.run(charge, move |open, files, cancellation| {
-            open.encode_at(files, position, maximum, buffer_bytes, cancellation, encode)
-        })
-        .await
+        self.encode_into(position, None, maximum.min(room), charge, encode)
+            .await
     }
 }
 
 impl StagedFileOutput {
+    /// An output into the fresh file `staged`, which may hold at most `declared` bytes.
+    /// Non-security BLAKE3: starts a checksum for the selected snapshot or artifact.
+    pub(super) fn new(
+        staged: StagedFile,
+        declared: u64,
+        executor: Executor,
+        files: NodeFiles,
+    ) -> Self {
+        Self {
+            open: Some(OpenFile {
+                digest: Digesting::AsWritten(Hasher::new()),
+                staged,
+            }),
+            declared,
+            executor,
+            files,
+        }
+    }
+
+    /// Runs `encode` in one admitted storage job under `charge`, taking at most `maximum` bytes from
+    /// it, and writes them into the file from `position` on, or only those `kept` names.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies a cancellable encoder and a retained \
+                                   reservation to the admitted storage job")
+    )]
+    pub(super) async fn encode_into<T: Send + 'static>(
+        &mut self,
+        position: u64,
+        kept: Option<KeptStretch>,
+        maximum: u64,
+        charge: Reservation,
+        encode: impl FnOnce(&mut dyn Write, &Cancellation) -> Result<T, Report<SnapshotStagingError>>
+        + Send
+        + 'static,
+    ) -> Result<Encoded<T>, Report<SnapshotStagingError>> {
+        let buffer_bytes = StagedSnapshotWriter::encoding_buffer_bytes(&self.executor);
+        self.run(charge, move |open, files, cancellation| {
+            let mut buffered = buffered_from(&mut open.staged.file, files, position, buffer_bytes)?;
+            let unit = buffered.capacity();
+            let hasher = match &mut open.digest {
+                Digesting::AsWritten(hasher) => Some(hasher),
+                Digesting::WhenComplete => None,
+            };
+            EncodingWriter::new(&mut buffered, unit, hasher, maximum, cancellation)
+                .keeping(kept)
+                .run(encode)
+        })
+        .await
+    }
+
     /// The file, which a storage job that never came back took with it.
     fn take_open(&mut self) -> Result<OpenFile, Report<SnapshotStagingError>> {
         self.open
@@ -617,29 +645,6 @@ impl OpenFile {
         Ok(())
     }
 
-    /// Runs `encode` into the file from `position`, through one buffer of `buffer_bytes` its
-    /// caller's job is charged for.
-    fn encode_at<T>(
-        &mut self,
-        files: &NodeFiles,
-        position: u64,
-        maximum: u64,
-        buffer_bytes: u64,
-        cancellation: &Cancellation,
-        encode: impl FnOnce(&mut dyn Write, &Cancellation) -> Result<T, Report<SnapshotStagingError>>,
-    ) -> Result<Encoded<T>, Report<SnapshotStagingError>> {
-        cancellation
-            .check()
-            .change_context(SnapshotStagingError::Cancelled)?;
-        let mut buffered = buffered_from(&mut self.staged.file, files, position, buffer_bytes)?;
-        let unit = buffered.capacity();
-        let hasher = match &mut self.digest {
-            Digesting::AsWritten(hasher) => Some(hasher),
-            Digesting::WhenComplete => None,
-        };
-        EncodingWriter::new(&mut buffered, unit, hasher, maximum, cancellation).run(encode)
-    }
-
     /// The digest of the `length` bytes the complete file holds, read back one chunk of at most
     /// `chunk_bytes` at a time, which the caller's job is charged for, unless every byte was hashed
     /// as it was written.
@@ -705,6 +710,31 @@ impl CountedOutput {
     }
 }
 
+/// Runs `encode` in one job `executor` admits under `charge`, for an output that keeps none of the
+/// at most `maximum` bytes it writes.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "the caller supplies a cancellable encoder and a retained \
+                               reservation to the admitted job")
+)]
+pub(super) async fn encode_nowhere<T: Send + 'static>(
+    executor: &Executor,
+    maximum: u64,
+    charge: Reservation,
+    encode: impl FnOnce(&mut dyn Write, &Cancellation) -> Result<T, Report<SnapshotStagingError>>
+    + Send
+    + 'static,
+) -> Result<Encoded<T>, Report<SnapshotStagingError>> {
+    let unit = usize::try_from(StagedSnapshotWriter::encoding_buffer_bytes(executor))
+        .assured("the validated bulk chunk fits the node address width");
+    executor
+        .run_blocking(charge, move |_charge, cancellation| {
+            EncodingWriter::new(&mut io::sink(), unit, None, maximum, cancellation).run(encode)
+        })
+        .await
+        .change_context(SnapshotStagingError::Execution)?
+}
+
 impl StagedDestination for CountedOutput {
     /// How many bytes the output takes.
     type Finished = u64;
@@ -753,14 +783,7 @@ impl EncodingDestination for CountedOutput {
         + Send
         + 'static,
     ) -> Result<Encoded<T>, Report<SnapshotStagingError>> {
-        let unit = usize::try_from(StagedSnapshotWriter::encoding_buffer_bytes(&self.executor))
-            .assured("the validated bulk chunk fits the node address width");
-        self.executor
-            .run_blocking(charge, move |_charge, cancellation| {
-                EncodingWriter::new(&mut io::sink(), unit, None, maximum, cancellation).run(encode)
-            })
-            .await
-            .change_context(SnapshotStagingError::Execution)?
+        encode_nowhere(&self.executor, maximum, charge, encode).await
     }
 }
 

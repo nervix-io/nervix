@@ -21,7 +21,9 @@ use error_stack::Report;
 use meticulous::OptionExt as _;
 use nervix_staging_room::{HeldRoom, RoomClaim, RoomRefusal};
 
-use super::{SnapshotStaging, SnapshotStagingError, StagedSnapshotWriter, writer::StagedFile};
+use super::{
+    PieceOutput, SnapshotStaging, SnapshotStagingError, StagedSnapshotWriter, writer::StagedFile,
+};
 
 /// How many bytes one block of the staging area stands for. A file holds whole blocks, so a small
 /// one takes a whole block for its name, its metadata and its bytes.
@@ -71,6 +73,13 @@ impl StagingNeed {
         self.blocks.saturating_mul(STAGING_BLOCK_BYTES)
     }
 
+    /// Half of this room, in whole blocks, which is none for a single block.
+    fn half(self) -> Self {
+        Self {
+            blocks: self.blocks / 2,
+        }
+    }
+
     /// A claim is never empty: an operation without a file yet claims the block of its first one.
     fn blocks_to_claim(self) -> NonZeroU64 {
         NonZeroU64::new(self.blocks).unwrap_or(NonZeroU64::MIN)
@@ -117,7 +126,20 @@ impl StagingReservation {
 
     /// Opens the file this room was held for. It needs no more room until it is dropped.
     pub(crate) async fn open(self) -> Result<StagedSnapshotWriter, Report<SnapshotStagingError>> {
-        self.staging.open(self.bytes, self.room).await
+        let file = self.staging.open(self.bytes, self.room).await?;
+        Ok(StagedSnapshotWriter::writing_to(file))
+    }
+
+    /// Opens the file this room was held for, for an output of any length. The file keeps the bytes
+    /// of the output from `position` on that fit into the room, and the rest are only counted.
+    pub(crate) async fn open_piece(
+        self,
+        position: u64,
+    ) -> Result<StagedSnapshotWriter<PieceOutput>, Report<SnapshotStagingError>> {
+        let file = self.staging.open(self.bytes, self.room).await?;
+        Ok(StagedSnapshotWriter::writing_to(PieceOutput::new(
+            position, self.bytes, file,
+        )))
     }
 
     /// Creates the empty file of a volume, which starts with this room.
@@ -196,6 +218,32 @@ impl StagingClaim {
         self.staging.blocks_within_area(bytes)?;
         match self.claim.hold_more(file_blocks(bytes)).await {
             Some(room) => Ok(self.staging.reservation(bytes, room)),
+            None => Err(Report::new(SnapshotStagingError::NoRoomNow)),
+        }
+    }
+
+    /// Holds room for one file with as much of `bytes` as the area has now: all of it if the claim
+    /// keeps or the area can spare that much, and otherwise the largest half, quarter and so on the
+    /// area can spare, but never less than what the claim has left for itself.
+    ///
+    /// Nothing waits here. A claim that called its room in, and has a block left that no file of its
+    /// own holds, always answers with a file.
+    pub(crate) fn hold_most_now(
+        &self,
+        bytes: u64,
+    ) -> Result<StagingReservation, Report<SnapshotStagingError>> {
+        let own = StagingNeed {
+            blocks: self.claim.left(),
+        };
+        let mut wanted = StagingNeed::of_file(bytes);
+        while wanted > own {
+            if let Some(spare) = self.staging.spare(bytes.min(wanted.bytes())) {
+                return Ok(spare);
+            }
+            wanted = wanted.half();
+        }
+        match self.hold_now(bytes.min(own.bytes()))? {
+            Some(kept) => Ok(kept),
             None => Err(Report::new(SnapshotStagingError::NoRoomNow)),
         }
     }

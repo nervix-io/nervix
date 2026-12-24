@@ -132,7 +132,7 @@ impl<L: LaidOutCheckpoint> LaidOutSave<'_, L> {
                 .await?;
         }
         let late = Arc::new(late);
-        let measured = StagedSnapshotWriter::in_order(Measuring::default(), late.clone());
+        let measured = StagedSnapshotWriter::in_order(Measuring::new(share), late.clone());
         let measured = self.run(measured, share).await?;
         let metadata = CheckpointMetadata {
             lineage: self.revision.lineage,
