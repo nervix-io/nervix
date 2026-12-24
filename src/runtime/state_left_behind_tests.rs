@@ -229,10 +229,14 @@ async fn a_swap_that_fails_has_the_parts_here_take_rows_again(
         &window.domain,
         NodeRef::new(ModelKind::WindowProcessor, named::<ModelName>("counts")),
     );
-    window
+    let error = window
         .give_up(taken_over)
         .await
         .expect_err("the armed window fails the swap");
+    assert!(
+        format!("{error:#}").ends_with("injected entity-level schedule apply failure"),
+        "nothing else fails the swap: {error:#}"
+    );
     faults.clear_entity_swap_failures_on(&local_node, &window.domain);
     assert!(window.confirms(1).await);
 }
