@@ -654,10 +654,10 @@ schedule the domain runs:
   then hands over its branches, with the rows that wait there for materialized state. A relay
   further down can be full because a reader takes nothing from it. When the processors have made no
   progress for as long as an entity gate may take (`ENTITY_GATE_DEADLINE`), and such a relay has let
-  nothing through either, the swap fails. Every processor of the stage goes on with all it holds,
-  and the next try applies whatever has been committed by then, such as the change that repairs that
-  reader. An emitter has the time a domain's drain has to write what it holds to its sink. One that
-  needs longer keeps what it holds, and the swap fails.
+  nothing through for that long either, the swap fails. Every processor of the stage goes on with
+  all it holds, and the next try applies whatever has been committed by then, such as the change
+  that repairs that reader. An emitter has the time a domain's drain has to write what it holds to
+  its sink. One that needs longer keeps what it holds, and the swap fails.
 - Once every stage is done, the swap force-flushes the domain and replaces the rest of what it
   changes. A processor or emitter whose rows reach no held relay ends only now, so its input is
   without a reader no longer than its own replacement takes. The replacement of a processor starts

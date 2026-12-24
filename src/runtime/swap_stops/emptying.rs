@@ -20,6 +20,11 @@
 //! either: holding that relay would fail in the same way. The swap is tried again, with whatever
 //! has been changed by then. Where every such relay moves or is empty, the processors wait for
 //! something else, which their end waits for as well, and the swap goes on to end them.
+//!
+//! The processors and that relay need not come to a standstill at the same moment. A relay passes
+//! a batch on shortly after the processor that delivered its last row has stopped moving. So the
+//! swap follows each of the relays by itself, and gives up over one that has stood still for all
+//! of the time, counted from the last batch it let through.
 
 #![cfg_attr(
     nervix_lint,
@@ -34,7 +39,9 @@
     )
 )]
 
-use nervix_primitives::time::timeout;
+use std::time::Duration;
+
+use nervix_primitives::sync::futures::Notified;
 
 use super::*;
 use crate::runtime::{
@@ -123,36 +130,133 @@ enum Emptying {
 /// What the wait for the units of a stage woke for.
 enum EmptyingStep {
     Emptied,
-    Moved,
+    /// Something of the units moved.
+    UnitsMoved,
+    /// The relay at this place among the relays further down handed a batch on.
+    RelayMoved(usize),
 }
 
-/// How far the relays of the later stages were when the swap last read them, in stage order.
+/// Resolves with `place`, that of a relay among the relays further down, once the relay has handed
+/// on a batch after `announced` was registered with it.
+async fn handed_on(place: usize, announced: Notified<'_>) -> usize {
+    announced.await;
+    place
+}
+
+/// The relays of the later stages in stage order, each as a whole and in each of its partitions
+/// here, as the swap saw them when it last looked.
 struct RelaysFurtherDown {
-    relays: Vec<RelayReading>,
+    relays: Vec<RelayFurtherDown>,
 }
 
-struct RelayReading {
+struct RelayFurtherDown {
     relay: RelayName,
-    transits: Vec<TransitReading>,
-}
-
-struct TransitReading {
     transit: Arc<RelayTransit>,
     standing: RelayStanding,
+    looked_at: Instant,
+    /// Since when batches have waited there without one getting through, as far as the looks show:
+    /// never earlier than it was. Nothing while none waits.
+    stands_since: Option<Instant>,
+    /// The look after which a batch last got through. It can have done so right after that look,
+    /// because a delivery that ends at the relay's owner on another node announces nothing.
+    moved_after: Option<Instant>,
+}
+
+/// Whether a relay further down is why units make no progress.
+#[derive(Debug, PartialEq, Eq)]
+enum ReasonFurtherDown {
+    /// Batches wait in this relay, and none has got through for as long as an entity gate may take.
+    Stuck(RelayName),
+    /// No batch waits in any of the relays, or one got through although the units stood still.
+    NoRelay,
+    /// It shows at this moment, unless something moves before.
+    OpenUntil(Instant),
+}
+
+impl RelayFurtherDown {
+    fn new(relay: RelayName, transit: Arc<RelayTransit>, now: Instant) -> Self {
+        let standing = transit.standing();
+        Self {
+            relay,
+            transit,
+            standing,
+            looked_at: now,
+            stands_since: standing.has_batches_waiting().then_some(now),
+            moved_after: None,
+        }
+    }
+
+    fn look_again(&mut self, now: Instant) {
+        let standing = self.transit.standing();
+        if standing.let_a_batch_through_since(self.standing) {
+            self.moved_after = Some(self.looked_at);
+            self.stands_since = None;
+        }
+        if !standing.has_batches_waiting() {
+            self.stands_since = None;
+        } else if self.stands_since.is_none() {
+            self.stands_since = Some(now);
+        }
+        self.standing = standing;
+        self.looked_at = now;
+    }
 }
 
 impl RelaysFurtherDown {
-    /// The relay furthest down that has let nothing through since this reading although batches
-    /// wait there.
-    fn furthest_stuck(self) -> Option<RelayName> {
-        for reading in self.relays.into_iter().rev() {
-            for read in &reading.transits {
-                if read.transit.standing().is_stuck_since(read.standing) {
-                    return Some(reading.relay);
-                }
+    fn transits(&self) -> Vec<Arc<RelayTransit>> {
+        let mut transits = Vec::with_capacity(self.relays.len());
+        for further in &self.relays {
+            transits.push(further.transit.clone());
+        }
+        transits
+    }
+
+    /// Looks at each of the relays. Nothing announces a batch that comes into one, so that shows
+    /// only here.
+    fn look_again(&mut self, now: Instant) {
+        for further in &mut self.relays {
+            further.look_again(now);
+        }
+    }
+
+    /// Looks at the relay at `place` alone, which has announced that it handed a batch on.
+    fn look_again_at(&mut self, place: usize, now: Instant) {
+        self.relays[place].look_again(now);
+    }
+
+    /// Whether one of these relays is why units have made no progress since `still_since`, as far
+    /// as that shows at `now`. Both have to have stood still for `limit`, each counted by itself.
+    ///
+    /// A relay that lets a batch through once the units have stood still for that long goes on
+    /// without them, so they wait for something else. Among several that are stuck, the one
+    /// furthest down is the reason: it can be what keeps the others full.
+    fn reason(&self, still_since: Instant, limit: Duration, now: Instant) -> ReasonFurtherDown {
+        let still_for_long = still_since + limit;
+        if now < still_for_long {
+            return ReasonFurtherDown::OpenUntil(still_for_long);
+        }
+        let mut open_until = None::<Instant>;
+        for further in self.relays.iter().rev() {
+            let Some(stands_since) = further.stands_since else {
+                continue;
+            };
+            if let Some(moved_after) = further.moved_after
+                && moved_after >= still_for_long
+            {
+                continue;
+            }
+            let stuck_from = stands_since + limit;
+            if stuck_from <= now {
+                return ReasonFurtherDown::Stuck(further.relay.clone());
+            }
+            if open_until.is_none_or(|until| stuck_from < until) {
+                open_until = Some(stuck_from);
             }
         }
-        None
+        match open_until {
+            Some(until) => ReasonFurtherDown::OpenUntil(until),
+            None => ReasonFurtherDown::NoRelay,
+        }
     }
 }
 
@@ -163,7 +267,8 @@ impl Runtime {
     /// The swap holds the relays the processors read, and none of `further_down`, those they write
     /// into among them. While the units make progress this takes as long as they do. Where nothing
     /// of theirs moves for as long as an entity gate may take, the swap fails if one of the relays
-    /// further down lets nothing through either, and ends the units as they are otherwise.
+    /// further down lets nothing through for that long either, and ends the units as they are
+    /// otherwise.
     ///
     /// Two kinds of units stay out of it. A unit that a planned move holds here is empty already,
     /// and finishes no flush until that move ends. And a reingestor or emitter of the stage is no
@@ -301,29 +406,30 @@ impl Runtime {
             },
         );
         let mut emptied = std::pin::pin!(emptied);
+        let limit = self.entity_gate_deadline();
+        let mut relays = self.relays_further_down(domain, further_down);
+        // Kept until the wait ends: a relay announces the batches it hands on only while somebody
+        // observes it. The question above must not cover these relays, because it has the units
+        // flush again whenever something it covers moves.
+        let transits = relays.transits();
+        let mut observers = Vec::with_capacity(transits.len());
+        for transit in &transits {
+            observers.push(transit.drain_count().observe());
+        }
+        let mut hand_ons = FuturesUnordered::new();
+        for (relay, observer) in observers.iter().enumerate() {
+            hand_ons.push(handed_on(relay, observer.signal().notified()));
+            observer.synchronize();
+        }
+        relays.look_again(Instant::now());
+        let mut still_since = Instant::now();
         loop {
             nervix_primitives::task::consume_budget().await;
-            let before = self.read_relays_further_down(domain, further_down);
-            let step = async {
-                nervix_primitives::select! {
-                    biased;
-                    _ = emptied.as_mut() => EmptyingStep::Emptied,
-                    _ = movement.changed() => EmptyingStep::Moved,
-                }
-            };
-            let stepped = nervix_primitives::declare_timer!(
-                silence,
-                "A processor that empties shows each batch and flush it finishes",
-                timeout(self.entity_gate_deadline(), step)
-            )
-            .await;
-            match stepped {
-                Ok(EmptyingStep::Emptied) => return Ok(Emptying::Emptied),
-                Ok(EmptyingStep::Moved) => {}
-                Err(_) => {
-                    let (Some(relay), Some(owner)) =
-                        (before.furthest_stuck(), leaving.first_that_holds())
-                    else {
+            let open_until = match relays.reason(still_since, limit, Instant::now()) {
+                ReasonFurtherDown::OpenUntil(until) => until,
+                ReasonFurtherDown::NoRelay => return Ok(Emptying::Unfinished),
+                ReasonFurtherDown::Stuck(relay) => {
+                    let Some(owner) = leaving.first_that_holds() else {
                         return Ok(Emptying::Unfinished);
                     };
                     return Err(Report::new(ExecutionBuildError::ProcessorHandOnStalled {
@@ -331,15 +437,49 @@ impl Runtime {
                         relay,
                     }));
                 }
+            };
+            let step = async {
+                nervix_primitives::select! {
+                    biased;
+                    _ = emptied.as_mut() => EmptyingStep::Emptied,
+                    _ = movement.changed() => EmptyingStep::UnitsMoved,
+                    Some(relay) = hand_ons.next(), if !hand_ons.is_empty() => {
+                        EmptyingStep::RelayMoved(relay)
+                    }
+                }
+            };
+            let stepped = nervix_primitives::declare_timer!(
+                silence,
+                "A processor that empties shows each batch and flush it finishes, and a relay \
+                 each batch it hands on",
+                timeout_at(open_until, step)
+            )
+            .await;
+            match stepped {
+                Ok(EmptyingStep::Emptied) => return Ok(Emptying::Emptied),
+                Ok(EmptyingStep::UnitsMoved) => {
+                    still_since = Instant::now();
+                    relays.look_again(still_since);
+                }
+                Ok(EmptyingStep::RelayMoved(relay)) => {
+                    // Registered before the relay is read, so a batch it hands on after that shows
+                    // here again.
+                    let observer = &observers[relay];
+                    hand_ons.push(handed_on(relay, observer.signal().notified()));
+                    observer.synchronize();
+                    relays.look_again_at(relay, Instant::now());
+                }
+                Err(_) => relays.look_again(Instant::now()),
             }
         }
     }
 
-    fn read_relays_further_down(
+    fn relays_further_down(
         &self,
         domain: &DomainName,
         further_down: &[SwapStopStage],
     ) -> RelaysFurtherDown {
+        let now = Instant::now();
         let mut relays = Vec::new();
         for stage in further_down {
             for relay in &stage.holds {
@@ -347,15 +487,9 @@ impl Runtime {
                 let Some(fanout) = self.inner.relay_boundary_fanouts.get(&node) else {
                     continue;
                 };
-                let mut transits = Vec::new();
                 for transit in fanout.every_transit() {
-                    let standing = transit.standing();
-                    transits.push(TransitReading { transit, standing });
+                    relays.push(RelayFurtherDown::new(relay.clone(), transit, now));
                 }
-                relays.push(RelayReading {
-                    relay: relay.clone(),
-                    transits,
-                });
             }
         }
         RelaysFurtherDown { relays }
@@ -369,6 +503,171 @@ impl Runtime {
 )]
 mod tests {
     use super::*;
+    use crate::runtime::relay_transit::{
+        RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayOwnerSend,
+    };
+
+    /// How long units and relays have to stand still in these tests.
+    const LIMIT: Duration = Duration::from_secs(30);
+
+    /// The relay `name` with `waiting` batches in it.
+    fn relay_with(name: &str, waiting: usize, now: Instant) -> RelayFurtherDown {
+        let transit = Arc::new(RelayTransit::default());
+        for _ in 0..waiting {
+            let_one_in(&transit);
+        }
+        RelayFurtherDown::new(named::<RelayName>(name), transit, now)
+    }
+
+    fn let_one_in(relay: &Arc<RelayTransit>) {
+        RelayOwnerAdmission::new(relay.clone()).accept();
+    }
+
+    fn let_one_through(relay: &Arc<RelayTransit>) {
+        drop(RelayOwnerBatchCompletion::new(relay.clone()));
+    }
+
+    /// The units delivered their last batch into the relay, and a moment later the relay moved up
+    /// by one for the last time.
+    #[test]
+    fn a_relay_that_stood_still_a_moment_after_the_units_is_the_reason() {
+        let start = Instant::now();
+        let mut relays = RelaysFurtherDown {
+            relays: vec![relay_with("outgoing", 2, start)],
+        };
+        let outgoing = relays.relays[0].transit.clone();
+        let moved_up = start + Duration::from_millis(5);
+        let_one_through(&outgoing);
+        relays.look_again(moved_up);
+        assert_eq!(
+            relays.reason(start, LIMIT, moved_up),
+            ReasonFurtherDown::OpenUntil(start + LIMIT)
+        );
+
+        let units_stood_still = start + LIMIT;
+        relays.look_again(units_stood_still);
+        assert_eq!(
+            relays.reason(start, LIMIT, units_stood_still),
+            ReasonFurtherDown::OpenUntil(moved_up + LIMIT),
+            "the relay let a batch through after the units had stopped"
+        );
+
+        let both_stood_still = moved_up + LIMIT;
+        relays.look_again(both_stood_still);
+        assert_eq!(
+            relays.reason(start, LIMIT, both_stood_still),
+            ReasonFurtherDown::Stuck(named("outgoing"))
+        );
+    }
+
+    /// Other parts deliver into the relay as well, and it always has a batch waiting.
+    #[test]
+    fn a_relay_that_goes_on_without_the_units_is_not_the_reason() {
+        let start = Instant::now();
+        let mut relays = RelaysFurtherDown {
+            relays: vec![relay_with("outgoing", 2, start)],
+        };
+        let outgoing = relays.relays[0].transit.clone();
+        let mut now = start;
+        for _ in 0..3 {
+            now += Duration::from_secs(9);
+            let_one_in(&outgoing);
+            let_one_through(&outgoing);
+            relays.look_again(now);
+        }
+        let last_moved = now;
+        let units_stood_still = start + LIMIT;
+        relays.look_again(units_stood_still);
+        assert_eq!(
+            relays.reason(start, LIMIT, units_stood_still),
+            ReasonFurtherDown::OpenUntil(last_moved + LIMIT)
+        );
+
+        let_one_in(&outgoing);
+        let_one_through(&outgoing);
+        let went_on = units_stood_still + Duration::from_secs(1);
+        relays.look_again(went_on);
+        assert_eq!(
+            relays.reason(start, LIMIT, went_on),
+            ReasonFurtherDown::NoRelay
+        );
+    }
+
+    /// The relay's owner is on another node. A delivery to it ended soon after the units had
+    /// stopped, which nothing announced, and the next one never ends.
+    #[test]
+    fn a_delivery_that_ended_unnoticed_does_not_make_a_stuck_relay_look_busy() {
+        let start = Instant::now();
+        let transit = Arc::new(RelayTransit::default());
+        let first = RelayOwnerSend::begin(&transit);
+        let _never_ends = RelayOwnerSend::begin(&transit);
+        let mut relays = RelaysFurtherDown {
+            relays: vec![RelayFurtherDown::new(
+                named::<RelayName>("outgoing"),
+                transit.clone(),
+                start,
+            )],
+        };
+        drop(first);
+
+        let units_stood_still = start + LIMIT + Duration::from_millis(1);
+        relays.look_again(units_stood_still);
+        assert_eq!(
+            relays.reason(start, LIMIT, units_stood_still),
+            ReasonFurtherDown::OpenUntil(units_stood_still + LIMIT)
+        );
+        let both_stood_still = units_stood_still + LIMIT;
+        relays.look_again(both_stood_still);
+        assert_eq!(
+            relays.reason(start, LIMIT, both_stood_still),
+            ReasonFurtherDown::Stuck(named("outgoing"))
+        );
+    }
+
+    /// Nothing announces a batch that comes in, so the swap can see it only as it looks for the
+    /// reason. That says nothing yet about how long the batch has waited.
+    #[test]
+    fn a_batch_the_swap_has_just_seen_come_in_gets_the_whole_time() {
+        let start = Instant::now();
+        let mut relays = RelaysFurtherDown {
+            relays: vec![relay_with("outgoing", 0, start)],
+        };
+        let outgoing = relays.relays[0].transit.clone();
+        let units_stood_still = start + LIMIT;
+        relays.look_again(units_stood_still);
+        assert_eq!(
+            relays.reason(start, LIMIT, units_stood_still),
+            ReasonFurtherDown::NoRelay,
+            "nothing waits in an empty relay"
+        );
+
+        let_one_in(&outgoing);
+        relays.look_again(units_stood_still);
+        assert_eq!(
+            relays.reason(start, LIMIT, units_stood_still),
+            ReasonFurtherDown::OpenUntil(units_stood_still + LIMIT)
+        );
+    }
+
+    /// The reader behind the last relay takes nothing. That relay is full, and so is the one before
+    /// it.
+    #[test]
+    fn the_last_of_several_stuck_relays_is_the_reason() {
+        let start = Instant::now();
+        let mut relays = RelaysFurtherDown {
+            relays: vec![
+                relay_with("between", 1, start),
+                relay_with("outgoing", 1, start),
+                relay_with("failed", 0, start),
+            ],
+        };
+        let units_stood_still = start + LIMIT;
+        relays.look_again(units_stood_still);
+        assert_eq!(
+            relays.reason(start, LIMIT, units_stood_still),
+            ReasonFurtherDown::Stuck(named("outgoing"))
+        );
+    }
 
     /// The swap gave up before it came to the unit, which serves on and holds its rows as before.
     #[nervix_primitives::test]

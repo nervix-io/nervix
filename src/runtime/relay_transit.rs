@@ -63,13 +63,15 @@ pub(super) struct RelayStanding {
 }
 
 impl RelayStanding {
-    /// Whether batches wait in the relay, or on their way to its owner on another node, and not one
-    /// got through since `before` was read.
-    pub(super) fn is_stuck_since(self, before: Self) -> bool {
-        let let_nothing_through =
-            self.handed_on == before.handed_on && self.sends_ended == before.sends_ended;
-        let batches_wait = self.admitted > self.handed_on || self.sends_begun > self.sends_ended;
-        let_nothing_through && batches_wait
+    /// Whether batches wait in the relay, or on their way to its owner on another node.
+    pub(super) fn has_batches_waiting(self) -> bool {
+        self.admitted > self.handed_on || self.sends_begun > self.sends_ended
+    }
+
+    /// Whether a batch got through the relay, or to its owner on another node, since `before` was
+    /// read.
+    pub(super) fn let_a_batch_through_since(self, before: Self) -> bool {
+        self.handed_on != before.handed_on || self.sends_ended != before.sends_ended
     }
 }
 
@@ -359,45 +361,49 @@ impl RelayAdmissions {
 mod tests {
     use super::*;
 
-    /// A relay with nothing in it is not stuck, however long nothing gets through it.
+    /// A batch that comes in changes what waits, and lets nothing through.
     #[test]
-    fn a_relay_is_stuck_while_a_batch_waits_in_it_and_none_gets_through() {
+    fn a_relay_shows_whether_batches_wait_in_it_and_whether_one_got_through() {
         let transit = Arc::new(RelayTransit::default());
         let idle = transit.standing();
-        assert!(!transit.standing().is_stuck_since(idle));
+        assert!(!idle.has_batches_waiting());
 
         RelayOwnerAdmission::new(transit.clone()).accept();
         RelayOwnerAdmission::new(transit.clone()).accept();
         let full = transit.standing();
-        assert!(transit.standing().is_stuck_since(full));
+        assert!(full.has_batches_waiting());
+        assert!(!full.let_a_batch_through_since(idle));
 
         drop(RelayOwnerBatchCompletion::new(transit.clone()));
-        assert!(
-            !transit.standing().is_stuck_since(full),
-            "one of the two batches got through"
-        );
         let halfway = transit.standing();
-        assert!(transit.standing().is_stuck_since(halfway));
+        assert!(halfway.has_batches_waiting());
+        assert!(halfway.let_a_batch_through_since(full));
+
         drop(RelayOwnerBatchCompletion::new(transit.clone()));
         let empty = transit.standing();
-        assert!(!transit.standing().is_stuck_since(empty));
+        assert!(!empty.has_batches_waiting());
+        assert!(empty.let_a_batch_through_since(halfway));
+        assert!(!transit.standing().let_a_batch_through_since(empty));
     }
 
     /// The relay itself holds nothing of such a batch, so no drain waits for it here.
     #[test]
-    fn a_relay_is_stuck_while_a_delivery_to_its_owner_elsewhere_waits() {
+    fn a_delivery_to_the_owner_elsewhere_waits_until_it_ends() {
         let transit = Arc::new(RelayTransit::default());
+        let idle = transit.standing();
         let first = RelayOwnerSend::begin(&transit);
         let second = RelayOwnerSend::begin(&transit);
         assert_eq!(transit.held(), 0);
-        let before = transit.standing();
-        assert!(transit.standing().is_stuck_since(before));
+        let both = transit.standing();
+        assert!(both.has_batches_waiting());
+        assert!(!both.let_a_batch_through_since(idle));
+
         drop(first);
-        assert!(!transit.standing().is_stuck_since(before));
-        let before = transit.standing();
-        assert!(transit.standing().is_stuck_since(before));
+        let one = transit.standing();
+        assert!(one.has_batches_waiting());
+        assert!(one.let_a_batch_through_since(both));
+
         drop(second);
-        let before = transit.standing();
-        assert!(!transit.standing().is_stuck_since(before));
+        assert!(!transit.standing().has_batches_waiting());
     }
 }

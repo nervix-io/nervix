@@ -4284,11 +4284,17 @@ The swap has each of these units flush, and waits until none of them holds anyth
 batches a unit has yet to take from its queues before the work the unit has in hand. A unit counts a
 batch as its work before the batch leaves the queue, so reading in this order misses none. The wait
 goes on for as long as anything of the units moves. When nothing did for the time of an entity gate,
-the swap looks at the relays of the later stages. Where batches wait in one of them, or on their way
-to its owner on another node, and it let none of them through in all that time, holding that relay
-would fail in the same way. The swap then fails and names that relay, and the units go on with what
-they hold. Otherwise the units wait for something their end waits for as well, and the swap goes on
-to end them.
+a relay of a later stage can be the reason: batches wait in it, or on their way to its owner on
+another node, and it has let none of them through for that long either. Holding that relay would
+fail in the same way. The swap then fails and names that relay, and the units go on with what they
+hold.
+
+The time of the units and the time of such a relay are counted apart, because the relay can pass on
+one more batch after the last of the units has stopped. While the swap waits, it follows each of
+these relays through what the relay announces about the batches it hands on, and gives a relay that
+stopped later the rest of its time. A relay in which nothing waits is not the reason, and neither is
+one that lets a batch through once the units have stood still for their whole time. The units then
+wait for something their end waits for as well, and the swap goes on to end them.
 
 **What an error arm batches.** An error arm that sends keeps its records in a delivery task that
 serves every unit of its part and outlives their stop. Where its relay loses its owner here, the

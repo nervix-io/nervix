@@ -34,6 +34,7 @@ use crate::{
     runtime::{
         parametrizer_partition::TestBranchPartition,
         test_fixtures::{
+            node_worker_stack::on_a_node_worker_stack,
             running_domain::{
                 node_running, relay_services, resolved_by_tenant, swap_running_domain,
             },
@@ -49,6 +50,9 @@ const PATIENCE: Duration = Duration::from_secs(120);
 
 /// Every relay of [`Layout::schedule`].
 const RELAYS: [&str; 5] = ["incoming", "between", "outgoing", "failed", "spare"];
+
+/// The lifetime of the one branch, for a test whose partition has an owner on another node.
+const INCARNATION: u64 = 3;
 
 fn cluster_node(name: &str) -> ClusterNodeName {
     ClusterNodeName::parse(name).assured("the test node is an identifier-shaped literal")
@@ -397,12 +401,14 @@ enum Change {
     ReplacesTheSecondJunction,
     /// Another node takes over the junctions and all their relays.
     MovesEverythingAway,
-    /// Both junctions stop and start again where they run, and the partition of their branches goes
-    /// to another owner.
-    ReplacesBothJunctionsAndMovesThePartition(&'static str),
-    /// The first junction stops and starts again. The partition, and the relay `failed` into which
-    /// only that junction writes, go to node-3.
-    ReplacesTheFirstJunctionAndMovesThePartition,
+    /// Node-3 takes over the junctions, all their relays and the partition of their branches.
+    MovesEverythingAwayWithThePartition,
+    /// Both junctions stop and start again where they run, and this node takes over the partition
+    /// of their branches.
+    ReplacesBothJunctionsAndTakesThePartition,
+    /// The first junction stops and starts again, and this node takes over the partition. The relay
+    /// `failed`, into which only that junction writes, goes to node-3.
+    ReplacesTheFirstJunctionAndTakesThePartition,
     /// The last relay comes here from node-2, which is gone, and the first junction stops and
     /// starts again.
     TakesTheLastRelayAndReplacesTheFirstJunction,
@@ -434,16 +440,22 @@ impl Change {
                 junctions_on: "node-2",
                 ..running
             },
-            Self::ReplacesBothJunctionsAndMovesThePartition(node) => Layout {
-                first_reads_spare: true,
-                second_reads_spare: true,
-                partition_on: Some(node),
+            Self::MovesEverythingAwayWithThePartition => Layout {
+                relays_on: "node-3",
+                junctions_on: "node-3",
+                partition_on: Some("node-3"),
                 ..running
             },
-            Self::ReplacesTheFirstJunctionAndMovesThePartition => Layout {
+            Self::ReplacesBothJunctionsAndTakesThePartition => Layout {
+                first_reads_spare: true,
+                second_reads_spare: true,
+                partition_on: Some("node-1"),
+                ..running
+            },
+            Self::ReplacesTheFirstJunctionAndTakesThePartition => Layout {
                 first_reads_spare: true,
                 apart: const { &[ApartRelay::on("node-3", "failed")] },
-                partition_on: Some("node-3"),
+                partition_on: Some("node-1"),
                 ..running
             },
             Self::TakesTheLastRelayAndReplacesTheFirstJunction => Layout {
@@ -492,9 +504,9 @@ impl RunningJunctions {
         Self::start_as(Layout::on_node_1(mode)).await
     }
 
-    /// Starts the junctions once for each tenant. The owner of the partition has left the cluster,
-    /// and this node still has a copy of its table, which names the tenant of every row the tests
-    /// send.
+    /// Starts the junctions once for each tenant. The owner of the partition has left the cluster.
+    /// This node still follows the table that owner published last, and has the list the cluster
+    /// recovered for the next owner. Both name the tenant of every row the tests send.
     async fn start_with_a_lost_partition_owner() -> Self {
         let junctions = Self::start_as(Layout {
             partition_on: Some("node-2"),
@@ -519,8 +531,38 @@ impl RunningJunctions {
             .value()
             .clone();
         let branch = junctions.layout.branch().assured("each row has a tenant");
-        TestBranchPartition { service }.replace(1, [(branch, 3)]);
+        TestBranchPartition { service }.replace(1, [(branch.clone(), INCARNATION)]);
+        junctions.keep_recovered_list(branch);
         junctions
+    }
+
+    /// Leaves this node the list of a partition with only `branch` in it, as a failover does for
+    /// the next owner.
+    fn keep_recovered_list(&self, branch: BranchKey) {
+        let placement = self
+            .runtime
+            .owner_state_placement_for_unit(
+                &self.domain,
+                RuntimeStateKind::BranchLru,
+                ModelKind::Parametrizer,
+                named::<ModelName>("by_tenant"),
+                Unit::SINGLE,
+                None,
+            )
+            .assured("the fixture's schedule places the list of its partition");
+        let entry = BranchSnapshotEntry {
+            key: Some(branch),
+            last_ingestion: Timestamp::now(),
+            incarnation: INCARNATION,
+        };
+        let list = PersistedRuntimeStateEntry {
+            lineage: CheckpointLineage::new(0),
+            lsm: 1,
+            payload: encode_branch_lru_snapshot(&[entry]).assured("a list of one branch encodes"),
+        };
+        self.runtime
+            .persist_branch_lru_snapshot(placement, list)
+            .assured("no later list of the partition is here");
     }
 
     async fn start_as(layout: Layout) -> Self {
@@ -642,13 +684,16 @@ impl RunningJunctions {
 
     /// Waits until the two junctions have taken every row that was sent to them.
     async fn until_the_junctions_hold_every_row(&self) {
+        self.until_the_reader_took_every_row_of("incoming").await;
+        self.until_the_reader_took_every_row_of("between").await;
+    }
+
+    async fn until_the_reader_took_every_row_of(&self, relay: &str) {
+        let services = relay_services(&self.runtime, &self.domain, relay);
         let taken = timeout(PATIENCE, async {
-            for relay in ["incoming", "between"] {
-                let services = relay_services(&self.runtime, &self.domain, relay);
-                while services.fanout.outstanding_work_len() > 0 {
-                    nervix_primitives::task::consume_budget().await;
-                    sleep(Duration::from_millis(1)).await;
-                }
+            while services.fanout.outstanding_work_len() > 0 {
+                nervix_primitives::task::consume_budget().await;
+                sleep(Duration::from_millis(1)).await;
             }
         })
         .await;
@@ -688,8 +733,11 @@ impl RunningJunctions {
     }
 
     fn holds_anything(&self) -> bool {
-        if self.any_holds_a_row(&RELAYS) {
-            return true;
+        for relay in RELAYS {
+            let services = relay_services(&self.runtime, &self.domain, relay);
+            if services.fanout.outstanding_work_len() > 0 {
+                return true;
+            }
         }
         for name in ["first", "second"] {
             let counters = self
@@ -700,32 +748,6 @@ impl RunningJunctions {
             }
         }
         false
-    }
-
-    fn any_holds_a_row(&self, relays: &[&str]) -> bool {
-        for relay in relays {
-            let services = relay_services(&self.runtime, &self.domain, relay);
-            if services.fanout.outstanding_work_len() > 0 {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Takes each row that is on its way out of the last relays, without asking for a flush.
-    async fn take_what_is_on_its_way_out(&mut self) {
-        let emptied = timeout(PATIENCE, async {
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                self.take_what_came_out();
-                if !self.any_holds_a_row(&["outgoing", "failed"]) {
-                    return;
-                }
-                sleep(Duration::from_millis(1)).await;
-            }
-        })
-        .await;
-        assert!(emptied.is_ok(), "the owner of a relay hands on what it has");
     }
 
     /// Waits until this node counts nothing of the domain any more, without asking for a flush.
@@ -782,8 +804,7 @@ async fn acknowledged(completions: Vec<AckCompletion>) {
 /// swap that fails at the second junction puts everything back, and more rows come in before the
 /// next try.
 #[rstest::rstest]
-#[nervix_primitives::test]
-async fn a_swap_lets_out_each_row_its_parts_hold_once(
+fn a_swap_lets_out_each_row_its_parts_hold_once(
     #[values(
         Change::ReplacesBothJunctions,
         Change::ReplacesTheSecondJunction,
@@ -792,6 +813,10 @@ async fn a_swap_lets_out_each_row_its_parts_hold_once(
     change: Change,
     #[values(false, true)] fails_first: bool,
 ) {
+    on_a_node_worker_stack(lets_out_each_row_once(change, fails_first));
+}
+
+async fn lets_out_each_row_once(change: Change, fails_first: bool) {
     let mut junctions = RunningJunctions::start(AckMode::Attached).await;
     let everything = running_here(&junctions.runtime, &junctions.domain);
     assert_eq!(
@@ -897,10 +922,16 @@ async fn a_swap_gives_up_while_a_reader_takes_nothing_and_no_row_is_lost(
     completions.push(junctions.send("incoming", held).await);
     junctions.until_the_junctions_hold_every_row().await;
 
+    let swap_began = Instant::now();
     let error = junctions
         .swap(Change::MovesEverythingAway)
         .await
         .expect_err("the last relay lets nothing through");
+    let gave_up_after = swap_began.elapsed();
+    assert!(
+        gave_up_after < junctions.runtime.entity_gate_deadline() + Duration::from_secs(1),
+        "what the relay did before it got stuck gives the swap no more time: {gave_up_after:?}"
+    );
     if has_a_place_left {
         assert!(matches!(
             what_kept(&error),
@@ -1093,33 +1124,46 @@ async fn a_row_routed_here_while_its_reader_is_replaced_reaches_the_replacement(
     }
 }
 
-/// The owner of the partition is gone, and each junction has a row in front of it whose branch that
-/// owner was to confirm. The swap that replaces both junctions also gives the partition to another
-/// node, or to this one, which installs it only after the junctions have stopped.
+/// The owner of the partition is gone, and each junction waits with a row for that owner's word
+/// about the row's branch. The swap that ends both junctions also gives the partition its next
+/// owner. That is another node, which nobody can reach yet, or this one, which takes the partition
+/// over only after the first junction has stopped.
 #[rstest::rstest]
 #[nervix_primitives::test]
-async fn a_swap_that_takes_a_partition_from_a_lost_owner_lets_out_the_rows_in_front_of_its_parts(
-    #[values("node-1", "node-3")] next_owner: &'static str,
+async fn a_swap_that_takes_a_partition_from_a_lost_owner_lets_out_the_rows_its_parts_ask_about(
+    #[values(
+        Change::MovesEverythingAwayWithThePartition,
+        Change::ReplacesBothJunctionsAndTakesThePartition
+    )]
+    change: Change,
 ) {
     let mut junctions = RunningJunctions::start_with_a_lost_partition_owner().await;
     let completions = vec![
         junctions.send("between", 1).await,
         junctions.send("incoming", 2).await,
     ];
+    junctions.until_the_junctions_hold_every_row().await;
     junctions
-        .swap(Change::ReplacesBothJunctionsAndMovesThePartition(
-            next_owner,
-        ))
+        .swap(change)
         .await
         .expect("nothing fails the swap");
-    junctions.take_what_is_on_its_way_out().await;
+    if change == Change::MovesEverythingAwayWithThePartition {
+        // Nobody here could hand a row on any more, so each one is out as the swap ends.
+        junctions.take_what_came_out();
+        assert_eq!(junctions.passed, [1, 2]);
+        junctions.until_nothing_is_held().await;
+    } else {
+        junctions.flush_until_empty().await;
+    }
     assert_eq!(junctions.passed, [1, 2]);
+    assert!(junctions.refused.is_empty());
     acknowledged(completions).await;
 }
 
-/// The second junction stays, with as many rows in front of it as its queue and its relay can take.
-/// The first one has another row to hand on to it before the swap closes the relay that leaves, so
-/// the swap waits for the rows of a junction it doesn't touch.
+/// The second junction stays, with as many rows in front of it as its queue and its relay can take,
+/// and waits for the lost owner's word about the first of them. The first junction has another row
+/// to hand on to it before the swap closes the relay that leaves, so the swap waits for the rows of
+/// a junction it doesn't touch.
 #[nervix_primitives::test(start_paused = true)]
 async fn a_swap_that_takes_a_partition_from_a_lost_owner_also_frees_a_part_it_leaves_in_place() {
     let mut junctions = RunningJunctions::start_with_a_lost_partition_owner().await;
@@ -1127,10 +1171,14 @@ async fn a_swap_that_takes_a_partition_from_a_lost_owner_also_frees_a_part_it_le
     let last = junctions.fill("between", 1, &mut completions).await;
     completions.push(junctions.send("incoming", last).await);
     junctions
-        .swap(Change::ReplacesTheFirstJunctionAndMovesThePartition)
+        .until_the_reader_took_every_row_of("incoming")
+        .await;
+    junctions
+        .swap(Change::ReplacesTheFirstJunctionAndTakesThePartition)
         .await
         .expect("nothing fails the swap");
     junctions.flush_until_empty().await;
     assert_eq!(junctions.passed, Vec::from_iter(1..=last));
+    assert!(junctions.refused.is_empty());
     acknowledged(completions).await;
 }
