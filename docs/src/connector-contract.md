@@ -2363,9 +2363,16 @@ The generated per-entity tables show the declaration.
 The registry refuses a mapping whose type exceeds the declaration at `CREATE` or `ALTER`. Decimal
 type limits apply to the declared precision, including the innermost element of a list. The host
 checks fixed value domains in its row projection, such as the whole milliseconds a BSON Date
-holds. ClickHouse checks decimal values in its encoder because the destination column declares the
-precision and scale. A value outside its destination's representation rejects its row before the
-write with a `validation` error naming the field. Other rows keep their own outcomes.
+holds. ClickHouse, PostgreSQL and MySQL check decimal values at the connector because the
+destination column declares the precision and scale. A value outside its destination's
+representation rejects its row before the write with a `validation` error naming the field.
+Other rows keep their own outcomes.
+
+PostgreSQL binds scalar and array elements through the driver's native numeric representation.
+Its insert guard compares the catalog's numeric precision and scale with the definitions used
+to check the rows. MySQL and MariaDB keep the destination definitions stable during a decimal
+insert and bind canonical text to a decimal column. Decimal lists bind as JSON numbers to text
+storage, including MariaDB's text-backed JSON alias.
 
 MongoDB encodes the declared decimal scale in BSON `Decimal128`. Iceberg checks the exact precision
 and scale against its catalog table when the emitter opens. The staged Arrow schema, table
