@@ -4,14 +4,13 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Running each heavy step a command or the unit's own schedule starts on a task of
-//!   its own (a checkpoint's visit of every branch, a WASM reset's preparation and the
-//!   confirmations its commit waits for, a claimant's release or forget of a key, and the branch
-//!   stops of an expiry scan or of an eviction to the branch limit), what each step holds while it
-//!   runs and what it reports once it ends; for a checkpoint, an expiry and an eviction, also
-//!   marking the branches the step changes in the unit's branch list and applying its result.
+//!   its own (a checkpoint's visit of every branch, a WASM reset's preparation, a claimant's
+//!   release or forget of a key, and the branch stops of an expiry scan or of an eviction to the
+//!   branch limit), what each step holds while it runs and what it reports once it ends; for a
+//!   checkpoint, an expiry and an eviction, also marking the branches the step changes in the
+//!   unit's branch list and applying its result.
 //! - **Depends on.** Processor branch tasks and their stop, the unit's branch list, the WASM
-//!   reset's fresh guests and initial checkpoints, partition-move checkpoint descriptors and the
-//!   branch lifecycle's replica confirmation.
+//!   reset's fresh guests and partition-move checkpoint descriptors.
 //! - **Must not know.** The unit's input or how its commands arrive: the supervisor starts each
 //!   step, hands its result back here or to the step's owner, and answers the command that started
 //!   it.
@@ -34,12 +33,9 @@ use nervix_interconnect::{PartitionClaimOutcome, RemoteOperationFailure};
 use nervix_primitives::task::{AbortOnDropHandle, Cancelled};
 
 use super::{
-    partition_holdings::HolderReply,
-    processor_branch_task::*,
-    processor_partition_moves::ReleasedProcessorBranch,
-    processor_wasm_state_reset::{ConfirmedReset, PreparedReset},
-    stored_revision::StoredRevision,
-    *,
+    partition_holdings::HolderReply, processor_branch_task::*,
+    processor_partition_moves::ReleasedProcessorBranch, processor_wasm_state_reset::PreparedReset,
+    stored_revision::StoredRevision, *,
 };
 
 /// The heavy steps of one processor unit that run on tasks of their own: at most one that needs
@@ -65,8 +61,7 @@ pub(super) enum StepReach {
     /// A checkpoint visits every branch, so nothing else changes the branches while it runs and
     /// the unit takes no input.
     WholeUnit,
-    /// A WASM reset's preparation or the confirmations of its commit own the branches the reset's
-    /// scope selects.
+    /// A WASM reset's preparation owns the branches the reset's scope selects.
     Reset(WasmStateResetScope),
     /// An eviction to the branch limit stops the branches it marked, and the unit takes no input
     /// until they have stopped, as it held its input while it evicted them before.
@@ -90,7 +85,6 @@ impl StepReach {
 pub(super) enum StepDone {
     Checkpointed(Checkpointed),
     Prepared(PreparedReset),
-    Confirmed(ConfirmedReset),
     Released(Released),
     Forgotten(Forgotten),
     Stopped(Stopped),
@@ -609,6 +603,7 @@ fn retained_state_placement(
     let state = match owner.node.kind {
         ModelKind::Deduplicator => RuntimeStateKind::Deduplicator,
         ModelKind::Inferencer => RuntimeStateKind::Inferencer,
+        ModelKind::WasmProcessor => RuntimeStateKind::WasmProcessor,
         ModelKind::WindowProcessor => RuntimeStateKind::WindowProcessor,
         ModelKind::Reorderer => RuntimeStateKind::Reorderer,
         _ => return None,

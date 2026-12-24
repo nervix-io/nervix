@@ -635,19 +635,19 @@ weakened = ".compare_exchange_weak(state, state + 1, Ordering::Release, Ordering
 
 [[qualification]]
 failure = "the cut omitted a publication registered before it closed"
-id = "server.backup.relaxed-drain-observation"
+id = "server.backup.missing-cut-acquire"
 invariant = "server.backup.cut-includes-publication"
-original = "while fence.state.load(Ordering::Acquire) & ACTIVE != 0 {"
+original = ".compare_exchange_weak(state, state | CLOSED, Ordering::AcqRel, Ordering::Relaxed)"
 path = "src/runtime/backup_capture_fence.rs"
-weakened = "while fence.state.load(Ordering::Relaxed) & ACTIVE != 0 {"
+weakened = ".compare_exchange_weak(state, state | CLOSED, Ordering::Release, Ordering::Relaxed)"
 
 [[qualification]]
 failure = "a publisher observed the cut generation without its prior writes"
-id = "server.backup.relaxed-cut-close"
+id = "server.backup.missing-cut-release"
 invariant = "server.backup.cut-generation"
-original = "let previous = fence.state.fetch_or(CLOSED, Ordering::Release);"
+original = ".compare_exchange_weak(state, state | CLOSED, Ordering::AcqRel, Ordering::Relaxed)"
 path = "src/runtime/backup_capture_fence.rs"
-weakened = "let previous = fence.state.fetch_or(CLOSED, Ordering::Relaxed);"
+weakened = ".compare_exchange_weak(state, state | CLOSED, Ordering::Acquire, Ordering::Relaxed)"
 
 [[invariant]]
 claim = "Concurrent runtime admission and transport cancellation choose exactly one irreversible relay verdict; later participants cannot overwrite the winner."

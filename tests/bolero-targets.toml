@@ -852,10 +852,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/state_replication/__fuzz__/runtime__state_replication__replica_branch_checkpoints__tests__bolero_a_replica_catches_up_every_named_branch_with_its_owner/corpus"
-domain_version = 2
+domain_version = 4
 features = []
 id = "replica-catch-up"
-invariant = "Whatever catalog reads and branch fetches fail, however announcements are lost, repeated or reordered, and however often a reset gives a branch a new state whose revisions start over, a replica holds the current state of every branch its lifecycle names at its owner's revision once reads and fetches succeed, never records holding what its storage does not, and every listing reaches it through its wire form unchanged."
+invariant = "Whatever catalog reads and branch fetches fail, however announcements are lost, repeated or reordered, however often a reset gives a branch a new state whose revisions start over, in whichever order the two nodes install the resets, and also when an installation on the replica's node fails first, a replica holds the current state of every branch its lifecycle names at its owner's revision once reads and fetches succeed and it has installed the newest schedule, never records holding what its storage does not, takes each of a round's branches once in the order of their keys, and every listing reaches it through its wire form unchanged."
 manifest = "Cargo.toml"
 max_input_bytes = 256
 package = "nervix-server"
@@ -2547,10 +2547,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/models/tests/representations/__fuzz__/models__bolero_archived_counts_round_trip/corpus"
-domain_version = 8
+domain_version = 9
 features = []
 id = "models-archived-counts"
-invariant = "Every vocabulary count preserves its complete native value in its owning Model, statement, transaction identity, plan header and WASM unit inspection and page archives, including entry, checkpoint-stage and recovery-outcome counts."
+invariant = "Every vocabulary count preserves its complete native value in its owning Model, statement, transaction identity, plan header and WASM unit inspection and page archives, including entry, checkpoint and recovery-outcome counts."
 manifest = "Cargo.toml"
 max_input_bytes = 16
 package = "nervix-models"
@@ -2757,10 +2757,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__replies__bolero_replies_keep_complete_values/corpus"
-domain_version = 59
+domain_version = 60
 features = []
 id = "client-replies"
-invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop and state change reports of every kind, the loaded and refused graphs of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, a producer's credit granted or not granted with its typed refusal included."
+invariant = "Every current reply family decodes to the complete original typed value, including dispositions, typed subscribe and clock attach refusals, every producer, consumer and subscription open refusal with each refusal recovery, diagnostics, metadata, typed label owners, drop, stop and state change reports of every kind, the loaded and refused graphs of a cluster status, every DESCRIBE record with each unit result and its optional resident memory, owner, lines and parametrizer movement totals, every WASM state record with complete checkpoint, replica revision, reset, recovery and guest-state description facts, continuation and pinned binding, and client I/O, a producer's credit granted or not granted with its typed refusal included."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-client-wire"
@@ -2847,10 +2847,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/client-wire/src/tests/properties/__fuzz__/tests__properties__malformed__bolero_current_frame_corruption_is_bounded/corpus"
-domain_version = 3
+domain_version = 4
 features = []
 id = "client-frame-corruption"
-invariant = "Truncation, offset, length, bit and size mutations of current valid frames decode deterministically or fail within verification and collection budgets."
+invariant = "Truncation, offset, length, bit and size mutations of current valid frames, a WASM unit's and a guest branch's included, decode deterministically or fail within verification and collection budgets."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-client-wire"
@@ -3792,10 +3792,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/state_store/__fuzz__/runtime__state_store__store_properties__bolero_runtime_state_checkpoints_read_back_from_the_store/corpus"
-domain_version = 40
+domain_version = 41
 features = []
 id = "runtime-state-store-checkpoints"
-invariant = "Checkpoints of up to three placements of one domain stored inline, as chunked streams or in a published restore generation, at, beside and between the chunk boundaries, read back byte for byte at their revision through the latest-snapshot read and the streaming reader, and a backup cut lists exactly them in key order and by kind, beside an unpublished generation and another domain, each with its stored size and reading back whole through its aligned, entry and streaming readers, before and after the database reopens."
+invariant = "Checkpoints of up to three placements of one domain stored whole, from a buffer their readers share, as chunked streams or in a published restore generation, at, beside and between the chunk boundaries, read back byte for byte at their revision through the latest-snapshot read and the streaming reader, and a backup cut lists exactly them in key order and by kind, beside an unpublished generation and another domain, each with its stored size and reading back whole through its aligned, entry and streaming readers, before and after the database reopens; a purge of the domain then announces every chunk set it left, so reclaiming those alone leaves no header, index entry or chunk of it in its active namespace."
 manifest = "Cargo.toml"
 max_input_bytes = 4096
 package = "nervix-server"
@@ -4627,6 +4627,36 @@ package = "nervix-vm"
 random_iterations = 256
 source = "crates/nervix-vm/src/conversion_tests.rs"
 test = "conversion::tests::bolero_float_conversions_match_an_exact_reference"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__decimal__bolero_decimal_casts_and_exact_text_match_a_digit_reference/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-decimal"
+invariant = "Valid decimal text and casts between either decimal storage width, every integer type, F32, F64 and STRING agree with independent digit and float references. Exact text and rescaling refuse excess nonzero digits, finite floats round at the target scale with halves away from zero, the closest float is checked bit for bit, and successful canonical text and failed or absent lanes preserve their shape."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_decimal_tests.rs"
+test = "conversion::tests::decimal::bolero_decimal_casts_and_exact_text_match_a_digit_reference"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/nervix-vm/src/__fuzz__/conversion__tests__decimal__bolero_malformed_decimal_text_is_refused/corpus"
+domain_version = 1
+features = []
+id = "vm-conversion-malformed-decimal-text"
+invariant = "Decimal PARSE refuses malformed text outside an independent pattern, including exponents, missing digits around the point, separators, whitespace and special float spellings. The failed row is null with an unreadable-text reason, and an input null does not fail."
+manifest = "Cargo.toml"
+max_input_bytes = 512
+package = "nervix-vm"
+random_iterations = 256
+source = "crates/nervix-vm/src/conversion_decimal_tests.rs"
+test = "conversion::tests::decimal::bolero_malformed_decimal_text_is_refused"
 test_target = "lib"
 
 [[target]]
@@ -7137,16 +7167,31 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "crates/interconnect/src/__fuzz__/wasm_state_inspection__tests__bolero_wasm_state_page_messages_round_trip/corpus"
-domain_version = 26
+domain_version = 27
 features = []
 id = "interconnect-wasm-state-inspection"
-invariant = "Every field of the owner WASM state page request and each typed stream frame survives the production admitted rkyv codec unchanged, including selectors, resume keys, entry, section and byte budgets, time remaining, process origins, lifetimes, resets, complete counts and each branch's checkpoint, recovery and guest-state description or failed render, typed refusals and whether the page has more entries, plus inherited diagnostics with their actual units and complete checkpoint facts."
+invariant = "Every field of the owner WASM state page request and each typed stream frame survives the production admitted rkyv codec unchanged, including selectors, resume keys, entry, section and byte budgets, time remaining, process origins, lifetimes, resets, complete counts, the unit's published, persisted and per-replica revisions and each branch's checkpoint, recovery and guest-state description or failed render, typed refusals and whether the page has more entries, and so does every field of the request for a WASM processor's description and of each of its stream frames: the owner's metric lines, a unit's lifetimes, reset, complete counts and revisions beside what its live guests hold, and every typed refusal."
 manifest = "Cargo.toml"
 max_input_bytes = 512
 package = "nervix-interconnect"
 random_iterations = 128
 source = "crates/interconnect/src/wasm_state_inspection.rs"
 test = "wasm_state_inspection::tests::bolero_wasm_state_page_messages_round_trip"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/interconnect/src/__fuzz__/wasm_state_inspection__tests__bolero_damaged_wasm_state_page_messages_fail_typed/corpus"
+domain_version = 1
+features = []
+id = "interconnect-wasm-state-inspection-malformed"
+invariant = "A current owner WASM state page or processor description request or stream frame that is cut short, has one bit flipped or one word raised to its largest value, or is replaced by arbitrary bytes, is refused as a typed decode failure or is a message its own encoding decodes to again, and neither outcome leaves memory charged."
+manifest = "Cargo.toml"
+max_input_bytes = 1024
+package = "nervix-interconnect"
+random_iterations = 128
+source = "crates/interconnect/src/wasm_state_inspection.rs"
+test = "wasm_state_inspection::tests::bolero_damaged_wasm_state_page_messages_fail_typed"
 test_target = "lib"
 
 [[target]]
@@ -7875,7 +7920,7 @@ corpus = "src/runtime/state_store/__fuzz__/runtime__state_store__store_propertie
 domain_version = 3
 features = []
 id = "checkpoint-owner-history-sequences"
-invariant = "Published owner copies, durable local writes, replica catch-up, a crash that restores an earlier disk copy, a later owner run, late former-owner copies and database reopen select exactly the checkpoint with the greatest committed history and then local revision at every step, and each save of an owner reports whether the store wrote it."
+invariant = "Published owner copies, durable local writes of a captured copy or of the shared publication itself, replica catch-up, a crash that restores an earlier disk copy, a later owner run, late former-owner copies and database reopen select exactly the checkpoint with the greatest committed history and then local revision at every step, and each save of an owner reports whether the store wrote it."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-server"

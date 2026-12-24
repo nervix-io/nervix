@@ -274,9 +274,7 @@ impl Runtime {
     /// A deduplicator's key, a reorderer's order and a stateful inferencer's model are part of the
     /// identity their state is kept under, and no other step of the swap reaches a node that only
     /// keeps the copy. A new key or order also gives the unit a new list of branches, which a task
-    /// that follows the previous list never asks for. A new model leaves the list as it is. But a
-    /// node that installs the swap late, because it was cut off, may have been offered the new state
-    /// before it knew that state, and its task then passed the offer over.
+    /// that follows the previous list never asks for. A new model leaves the list as it is.
     ///
     /// The new task reads the owner's whole catalog again and begins with the list this node has
     /// stored under the unit's identity. The one it may hold in memory comes from a task that the

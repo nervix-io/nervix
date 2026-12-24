@@ -885,7 +885,7 @@ impl RelayProcessorTemplate {
                             branch: BranchScope::from(key),
                         })?;
                     let resumed = runtime
-                        .read_transferred_copy(&placement)
+                        .read_guest_copy(&placement)
                         .await
                         .change_context_lazy(|| ProcessorTemplateError::ReplicatedState {
                             kind: self.kind,

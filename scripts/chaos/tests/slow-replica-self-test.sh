@@ -192,11 +192,17 @@ run_cli() {
             | {branch: "branch-\(.key)", recovery: null, checkpoint: .value}]}}]}' \
         | jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq"
 }
-complete='{"stage": "replica_confirmed", "latest_revision": 4, "committed_revision": 4, "required_replicas": 1, "confirmed_replicas": 1}'
-waiting='{"stage": "locally_durable", "latest_revision": 5, "committed_revision": 4, "required_replicas": 1, "confirmed_replicas": 0}'
-captured='{"stage": "captured", "latest_revision": 5, "committed_revision": 4, "required_replicas": 1, "confirmed_replicas": 0}'
-answered='{"stage": "locally_durable", "latest_revision": 5, "committed_revision": 4, "required_replicas": 1, "confirmed_replicas": 1}'
-behind='{"stage": "replica_confirmed", "latest_revision": 5, "committed_revision": 4, "required_replicas": 1, "confirmed_replicas": 1}'
+# One branch's saves: the revision of its newest one, the one on its owner's disk and the one its
+# replica holds.
+saves() {
+    printf '{"published_revision": %s, "persisted_revision": %s, "latest_save_failed": false, "replicas": [{"node": "node-3", "replicated_revision": %s}]}' \
+        "$1" "$2" "$3"
+}
+copied="$(saves 4 4 4)"
+ahead="$(saves 6 6 4)"
+unstored="$(saves 6 4 4)"
+never_copied="$(saves 6 6 null)"
+unreplicated='{"published_revision": 6, "persisted_revision": 6, "latest_save_failed": false, "replicas": []}'
 expect_checkpoints() {
     local case_name="$1"
     checkpoints="$2"
@@ -206,17 +212,18 @@ expect_checkpoints() {
     "slow_replica_checkpoints_${reading}" "${tmp_dir}/checkpoints" || actual=false
     [[ "${actual}" == "${expected}" ]] || fail "${case_name}: ${reading} is ${actual}, expected ${expected}"
 }
-expect_checkpoints 'both checkpoints stored by the replica' "[${complete}, ${complete}]" complete true
-expect_checkpoints 'both checkpoints stored by the replica' "[${complete}, ${complete}]" waiting false
-expect_checkpoints 'both checkpoints waiting for the replica' "[${waiting}, ${waiting}]" waiting true
-expect_checkpoints 'both checkpoints waiting for the replica' "[${waiting}, ${waiting}]" complete false
-expect_checkpoints 'one checkpoint waiting' "[${waiting}, ${complete}]" waiting false
-expect_checkpoints 'one checkpoint waiting' "[${waiting}, ${complete}]" complete false
-expect_checkpoints 'a checkpoint its own node has not stored' "[${waiting}, ${captured}]" waiting false
-expect_checkpoints 'a checkpoint the replica has answered' "[${waiting}, ${answered}]" waiting false
-expect_checkpoints 'a checkpoint behind a newer one' "[${complete}, ${behind}]" complete false
-expect_checkpoints 'a page without one of the branches' "[${waiting}]" waiting false
-expect_checkpoints 'a branch without a checkpoint' "[${waiting}, null]" waiting false
+expect_checkpoints 'both newest saves on the replica' "[${copied}, ${copied}]" complete true
+expect_checkpoints 'both newest saves on the replica' "[${copied}, ${copied}]" behind false
+expect_checkpoints 'both branches ahead of the replica' "[${ahead}, ${ahead}]" behind true
+expect_checkpoints 'both branches ahead of the replica' "[${ahead}, ${ahead}]" complete false
+expect_checkpoints 'one branch ahead of the replica' "[${ahead}, ${copied}]" behind false
+expect_checkpoints 'one branch ahead of the replica' "[${ahead}, ${copied}]" complete false
+expect_checkpoints 'a save its own node has not stored' "[${ahead}, ${unstored}]" behind true
+expect_checkpoints 'a replica that never took a copy' "[${ahead}, ${never_copied}]" behind true
+expect_checkpoints 'a replica that never took a copy' "[${copied}, ${never_copied}]" complete false
+expect_checkpoints 'a branch without its replica' "[${ahead}, ${unreplicated}]" behind false
+expect_checkpoints 'a page without one of the branches' "[${ahead}]" behind false
+expect_checkpoints 'a branch without a save' "[${ahead}, null]" behind false
 
 # --- What the hold proves ----------------------------------------------------------------------------
 
@@ -224,29 +231,27 @@ topic_end_offset() { printf '%s\n' "${output_end}"; }
 burst_load_committed() { printf '%s\n' "${committed_offset}"; }
 epoch_ms() { printf '%s\n' "${now_ms}"; }
 placed_replica=node-3
-# Looks at the hold three times, 25 seconds apart, with LAST_CHECKPOINTS, LAST_OUTPUT as the third
-# look's, then judges it with nodes that stayed MEMBERS and the placement AFTER.
+# Looks at the hold three times, 25 seconds apart, with LAST_CHECKPOINTS as the third look's, then
+# judges it with nodes that stayed MEMBERS and the placement AFTER.
 expect_hold() {
     local case_name="$1"
     local last_checkpoints="$2"
-    local last_output="$3"
-    local members="$4"
-    local after="$5"
-    local expected="$6"
+    local members="$3"
+    local after="$4"
+    local expected="$5"
     local case_dir="${tmp_dir}/hold"
     rm -rf "${case_dir}"
     mkdir -p "${case_dir}"
     printf '{"owners": ["node-1"], "replica": "node-3"}\n' >"${case_dir}/placement-before.json"
     printf '{"owners": ["node-1"], "replica": "%s"}\n' "${after}" >"${case_dir}/placement-after.json"
     : >"${case_dir}/held.ndjson"
-    committed_offset="${slow_replica_warm_records}"
-    output_end="${slow_replica_warm_records}"
-    checkpoints="[${waiting}, ${waiting}]"
+    committed_offset=$((slow_replica_warm_records + slow_replica_held_records))
+    output_end="${committed_offset}"
+    checkpoints="[${ahead}, ${ahead}]"
     for now_ms in 1000 26000; do
         slow_replica_observe_hold "${case_dir}" || fail "${case_name}: a look at the hold failed"
     done
     checkpoints="${last_checkpoints}"
-    output_end="${last_output}"
     now_ms="${last_look_ms}"
     slow_replica_observe_hold "${case_dir}" || fail "${case_name}: the last look at the hold failed"
     slow_replica_exercise "${case_dir}" "${members}"
@@ -254,16 +259,17 @@ expect_hold() {
     slow_replica_exercised "${case_dir}" || actual=false
     [[ "${actual}" == "${expected}" ]] || fail "${case_name}: the hold is ${actual}, expected ${expected}: $(cat "${case_dir}/exercise.json")"
 }
-moved_on='{"stage": "locally_durable", "latest_revision": 6, "committed_revision": 5, "required_replicas": 1, "confirmed_replicas": 0}'
+further_ahead="$(saves 7 6 4)"
+copied_late="$(saves 7 7 5)"
 last_look_ms=51000
-expect_hold 'a full hold' "[${waiting}, ${waiting}]" 2 true node-3 true
-expect_hold 'a checkpoint that completed during the hold' "[${waiting}, ${complete}]" 2 true node-3 false
-expect_hold 'a checkpoint that moved on during the hold' "[${waiting}, ${moved_on}]" 2 true node-3 false
-expect_hold 'a row delivered during the hold' "[${waiting}, ${waiting}]" 3 true node-3 false
-expect_hold 'a node that left during the hold' "[${waiting}, ${waiting}]" 2 false node-3 false
-expect_hold 'a replica that moved' "[${waiting}, ${waiting}]" 2 true node-2 false
+expect_hold 'a full hold' "[${ahead}, ${ahead}]" true node-3 true
+expect_hold 'a branch that saved again during the hold' "[${ahead}, ${further_ahead}]" true node-3 true
+expect_hold 'a replica that caught up during the hold' "[${ahead}, $(saves 6 6 6)]" true node-3 false
+expect_hold 'a replica that took one copy during the hold' "[${ahead}, ${copied_late}]" true node-3 false
+expect_hold 'a node that left during the hold' "[${ahead}, ${ahead}]" false node-3 false
+expect_hold 'a replica that moved' "[${ahead}, ${ahead}]" true node-2 false
 last_look_ms=40000
-expect_hold 'a hold shorter than the run means' "[${waiting}, ${waiting}]" 2 true node-3 false
+expect_hold 'a hold shorter than the run means' "[${ahead}, ${ahead}]" true node-3 false
 
 # --- When the output has settled -----------------------------------------------------------------------
 
@@ -333,7 +339,7 @@ expect_verdict() {
 }
 expect_verdict 'every row delivered once' "${tmp_dir}/expected.ndjson" 0 '["pass", []]'
 
-# An image that leaves held rows silent receives each of them once for every ACK TIMEOUT the hold
+# A source nobody tells about its held rows sends each of them again for every ACK TIMEOUT the hold
 # outlasted. The guest counts each presentation, so the later ones, and every row after them, carry
 # a place their row does not have.
 jq -sc --argjson warm "${slow_replica_warm_records}" --argjson held "${slow_replica_held_records}" '
