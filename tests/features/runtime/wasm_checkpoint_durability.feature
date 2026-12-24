@@ -612,3 +612,92 @@ Feature: WASM guest-state checkpoint durability
       """
       key={"tenant":"beta"} | "tenant":"beta" | "value":14
       """
+
+  # A change that is taken back gives the processor the state identity it had before, and so does a
+  # processor created again with its name and its schemas. What its nodes kept under that identity
+  # ended with it, so the guest's next saves reach their boundary as a new processor's do.
+  Scenario Outline: A WASM processor goes on acknowledging its source after <event> on <cluster_size> nodes
+    Given Kafka is running
+    And runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has WASM processor fixture resource directory "wasm_processor"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "wasm_returned_in_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed through the client on the leader node
+      """
+      CREATE RESOURCE wasm_returned_filter;
+      UPLOAD RESOURCE wasm_returned_filter VERSION '{{wasm_processor}}';
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA metric ( value I32, tenant STRING );
+      CREATE SCHEMA filtered_metric ( value I32, tenant STRING );
+      CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( value integer, tenant string );
+      CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
+      CREATE SCHEMA tenant_branch ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY raw_metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY filtered_metrics SCHEMA filtered_metric PARAMETRIZED BY by_tenant;
+      CREATE KAFKA CLIENT kafka_ingress CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      };
+      CREATE KAFKA TOPIC INGESTOR metric_ingestor
+        FROM kafka_ingress TOPIC 'wasm_returned_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'wasm_returned_group_{{test_id}}' START AT EARLIEST
+          MODE ACK SEQUENTIAL ACK TIMEOUT 30s
+            RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND DECODE USING metric_codec
+        TO raw_metrics
+          INHERIT ALL
+          PARAMETRIZED BY by_tenant
+          SET tenant = message.tenant
+          FLUSH IMMEDIATE;
+      CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics
+        USING RESOURCE wasm_returned_filter VERSION 1
+        FILE 'processors/filter_even.wasm'
+        MAX FUEL 1000000000
+        MAX MEMORY 64MiB
+        MAX TABLE ELEMENTS 4096
+        PARAMETRIZED BY by_tenant
+        TO filtered_metrics
+        SET value = value, tenant = tenant;
+      START;
+      """
+    And these Kafka messages are rapidly published to topic "wasm_returned_in_{{test_id}}"
+      """
+      {"value":1,"tenant":"alpha"}
+      {"value":11,"tenant":"beta"}
+      """
+    Then within "60s" Kafka consumer group "wasm_returned_group_{{test_id}}" next offset for topic "wasm_returned_in_{{test_id}}" partition 0 is "at least 2"
+    When these Plexus commands are executed on the leader node
+      """
+      <change>
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      <return>
+      """
+    And these Kafka messages are rapidly published to topic "wasm_returned_in_{{test_id}}"
+      """
+      {"value":2,"tenant":"alpha"}
+      {"value":12,"tenant":"beta"}
+      """
+    Then within "60s" Kafka consumer group "wasm_returned_group_{{test_id}}" next offset for topic "wasm_returned_in_{{test_id}}" partition 0 is "at least 4"
+    When these Plexus commands are executed on the leader node
+      """
+      DESCRIBE WASM PROCESSOR filter_even_rows;
+      """
+    Then the last command output contains
+      """
+      failed checkpoints: 0
+      """
+
+    Examples:
+      | event                                                         | cluster_size | replica_count | change                                                       | return                                                                                                                                                                                                                                                                                         |
+      | the schema it writes got a field and lost it again            | 3            | 1             | ALTER SCHEMA filtered_metric ADD FIELD note STRING OPTIONAL; | ALTER SCHEMA filtered_metric DROP FIELD note;                                                                                                                                                                                                                                                  |
+      | it was dropped and created again while its domain ran         | 3            | 1             | DROP WASM PROCESSOR filter_even_rows;                        | CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics USING RESOURCE wasm_returned_filter VERSION 1 FILE 'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 PARAMETRIZED BY by_tenant TO filtered_metrics SET value = value, tenant = tenant;        |
+      | it was dropped and created again while its domain was stopped | 1            | 0             | STOP; DROP WASM PROCESSOR filter_even_rows;                  | CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics USING RESOURCE wasm_returned_filter VERSION 1 FILE 'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 PARAMETRIZED BY by_tenant TO filtered_metrics SET value = value, tenant = tenant; START; |
+      | it was dropped and created again while its domain was stopped | 3            | 1             | STOP; DROP WASM PROCESSOR filter_even_rows;                  | CREATE WASM PROCESSOR filter_even_rows FROM raw_metrics USING RESOURCE wasm_returned_filter VERSION 1 FILE 'processors/filter_even.wasm' MAX FUEL 1000000000 MAX MEMORY 64MiB MAX TABLE ELEMENTS 4096 PARAMETRIZED BY by_tenant TO filtered_metrics SET value = value, tenant = tenant; START; |

@@ -151,7 +151,9 @@ Every other wait of a shutdown has a bound of its own:
 - A publish on the wire ends when its destination answers or its client's own request deadline
   passes.
 - An acknowledgement on its way ends when the transport it is for answers or that confirmation's own
-  deadline passes, or when the node it is for took it or left the cluster.
+  deadline passes, or when the node it is for took it or left the cluster. For a Kafka position kept
+  with `OFFSET BY DOMAIN` the assigned state replicas answer. A replica that lost this node before it
+  could answer does so once the two can reach each other again.
 - Each emitter finishes what its client holds within the domain drain timeout, as a domain's stop
   gives it.
 - The release of the cordon the moves set waits for what remains of the shutdown timeout, and for
@@ -1342,8 +1344,11 @@ unanswered commit fails the acknowledgement and remains the instance's one nativ
 coordinator answers or its client gives it up; a later commit waits for that same outcome first.
 Cancelling the caller does not cancel or replace that native job. An ingestor whose process ends
 while its commit is unanswered, as a forced exit ends it, can leave the commit's outcome uncertain.
-`OFFSET BY DOMAIN` instead waits for Nervix's assigned state replicas; it commits no consumer-group
-offset on Kafka. Neither mode's commit confirmation waits for native client destruction, which runs
+`OFFSET BY DOMAIN` instead waits for Nervix's assigned state replicas, with no deadline of its own;
+it commits no consumer-group offset on Kafka. A `STOP` waits for such a commit as well. When a
+replica loses the ingestor's node before it could acknowledge the position, it acknowledges once the
+two can reach each other again, and the commit and the `STOP` go on. Neither mode's commit
+confirmation waits for native client destruction, which runs
 separately under the executor's connector semaphore.
 
 RabbitMQ `ACK PARALLEL` retains a separate admitted acknowledgement root for each delivery through
@@ -1674,6 +1679,11 @@ Closing a Kafka offset replica task also cancels its pending revision request or
 stream immediately. A partially received or cancelled conversion never publishes a checkpoint or
 acknowledges its revision. Native conversion checks cancellation between entries and before
 publication; the replica's assignment token still fences installation if ownership changed.
+
+A replica that has to acknowledge a copy to an owner that left the cluster waits for the owner's
+return, whatever kind of state it copies. Telling its replica task to stop ends that wait at once,
+and so does the end of the task. An owner that never returns therefore holds up neither a `STOP` nor
+the node's own stop.
 
 Consensus stops Raft and then waits for its storage to reach an idle barrier, which proves every
 earlier durable write has returned and released the store, before its dedicated database handle is
@@ -2102,9 +2112,15 @@ different binding
 cannot reopen its tensors. Its frame records the snapshot revision, tensor shapes, exact float
 bits and branch incarnation. A checkpoint written under a replaced fingerprint is never restored
 as the new layout, served, replicated, handed over, or selected by a forced recovery. Applying the
-committed schedule of a running domain removes it. Until the node has applied a schedule that names
-an entity,
-it has no fingerprint for that entity's schema-bound state and does not place that state at all.
+committed schedule of a running domain removes it, and with it everything the node holds in memory
+under that fingerprint: the unit's list of branches, its states and their replication. A later
+change can bring the fingerprint back, as dropping a field that an earlier change added does. The
+unit then begins with nothing under it, on its owner and on every replica that applied both changes,
+and its copies reach the replicas like those of any other unit. While a domain is stopped nothing is
+removed, so a change that is taken back before the next `START` keeps the state the stop saved.
+What a node holds in memory for a unit that leaves the schedule ends with the unit, whether the
+domain runs or is stopped. Until the node has applied a schedule that names an entity, it has no
+fingerprint for that entity's schema-bound state and does not place that state at all.
 
 Within one placement, each checkpoint also records an owner history from the committed Raft log
 and a local revision within that history. The former changes when the owner changes, the unit is

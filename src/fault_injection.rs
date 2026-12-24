@@ -125,6 +125,7 @@ pub use relay_slicing::RelayCapabilityRefusal;
 mod relocation_commit;
 mod remote_acknowledgement_hold;
 pub use remote_acknowledgement_hold::RemoteAcknowledgementStep;
+mod replica_acknowledgement_hold;
 mod request_progress;
 mod resource_discovery;
 mod resource_publication;
@@ -199,6 +200,7 @@ use processor_forward::{ProcessorForwardFaultKey, ProcessorForwardFaultState};
 use relay_memory::RelayMemoryFill;
 use relocation_commit::RelocationCommitRefusal;
 use remote_acknowledgement_hold::{RemoteAcknowledgementHold, RemoteAcknowledgementHop};
+use replica_acknowledgement_hold::{ReplicaAcknowledgementHold, ReplicaAcknowledgementLink};
 use resource_publication::ResourcePublicationRefusal;
 use resource_upload_reply::ResourceUploadReplyLoss;
 use resource_upload_start::ResourceUploadStartRefusal;
@@ -475,6 +477,11 @@ struct FaultInjectionState {
     /// them. Runtime and harness waiters clone a hold so it remains alive after its map guard drops.
     remote_acknowledgement_holds:
         DashMap<RemoteAcknowledgementHop, Arc<RemoteAcknowledgementHold>, RandomState>,
+    /// The acknowledgements of copied runtime state a scenario holds on their way from one replica
+    /// to the owner until it releases them, and whether one ended undelivered since. A waiter clones
+    /// its hold so the hold remains alive after its map guard drops.
+    replica_acknowledgement_holds:
+        DashMap<ReplicaAcknowledgementLink, Arc<ReplicaAcknowledgementHold>, RandomState>,
     /// Gaps a scenario opens in the live view one node's acknowledgement watchers read. Each keeps
     /// whether a watcher read it, so a scenario waits for the read instead of assuming it.
     live_view_gaps: DashMap<LiveViewGap, watch::Sender<LiveViewGapState>, RandomState>,
@@ -797,6 +804,7 @@ impl Default for FaultInjection {
                 interrupted_relay_bodies: DashMap::default(),
                 lost_remote_acknowledgements: DashMap::default(),
                 remote_acknowledgement_holds: DashMap::default(),
+                replica_acknowledgement_holds: DashMap::default(),
                 live_view_gaps: DashMap::default(),
                 published_live_targets,
                 withheld_gossip_peers: DashMap::default(),
