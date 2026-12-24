@@ -154,8 +154,8 @@ impl IngestorDeclaration for ClientProducerIngestor {
         acknowledgement_confirmation: AcknowledgementConfirmation::None,
         delivery: &[DeclaredDelivery::ACK_SEQUENTIAL, CLIENT_ACK_PARALLEL],
         quiesce: &[DeclaredQuiesce::SUSPEND],
-        // A producer's batches wait in its queue, and it submits no more than its credit.
-        rate_limit: crate::RateLimitDeclaration::Held,
+        // The producer already sent the batch to Nervix when the allowance decides on it.
+        rate_limit: crate::RateLimitDeclaration::Throttled,
         locator: None,
         options: &[],
         bounds: PRODUCER_BOUNDS,
