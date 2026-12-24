@@ -13,6 +13,8 @@ mod hostname_handover;
 mod node_detection;
 #[path = "common/presented_certificate.rs"]
 mod presented_certificate;
+#[path = "whole_nodes_turmoil/ready_replica.rs"]
+mod ready_replica;
 #[path = "whole_nodes_turmoil/required_wait.rs"]
 mod required_wait;
 #[path = "whole_nodes_turmoil/returned_owner.rs"]
@@ -506,6 +508,23 @@ fn whole_nodes_confirm_a_copy_again_once_its_owner_is_back() {
 }
 
 #[test]
+fn whole_nodes_offer_copies_again_to_a_replica_that_was_ready_while_its_owner_was_away() {
+    Scenario {
+        name: "an owner offers its newest copy to a replica that became ready while it was away",
+        fault_plan: "have a replica refuse the checkpoint of a WASM branch, break its link to the \
+                     owner and block gossip about the owner until each drops the other, let the \
+                     replica take copies again meanwhile, then mend the link and require the owner \
+                     to count the copy without a newer checkpoint",
+        seeds: &[41],
+    }
+    .check(configuration, |run| {
+        Fixture::new()
+            .assured("the simulation provisions node directories and certificates")
+            .run(run, Check::ReadyReplica)
+    });
+}
+
+#[test]
 fn whole_nodes_keep_restarted_owner_checkpoints_across_a_partition_and_failover() {
     Scenario {
         name: "a replica follows the current history after its owner restarts behind a broken link",
@@ -850,6 +869,7 @@ enum Check {
     Barrier(BarrierFault),
     ReplicaFreshness,
     ReturnedOwner,
+    ReadyReplica,
     RestartedOwnerHistory,
     FormerOwnerHistory,
     BranchFollowing,
@@ -1156,6 +1176,7 @@ impl Fixture {
             | Check::Placement
             | Check::ReplicaFreshness
             | Check::ReturnedOwner
+            | Check::ReadyReplica
             | Check::RestartedOwnerHistory
             | Check::FormerOwnerHistory
             | Check::OneWayLoss(_)
@@ -1261,8 +1282,8 @@ impl Fixture {
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
         }
-        if check == Check::ReturnedOwner {
-            // The owner waits for exactly one copy, the one whose acknowledgement the plan loses.
+        if matches!(check, Check::ReturnedOwner | Check::ReadyReplica) {
+            // The owner waits for exactly one copy, the one whose replica the plan cuts off.
             settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
                 .map_err(|report| io::Error::other(report.into_error()))?;
             // The engine interrupts a guest's call after a stretch of real time. That never passes
@@ -1410,6 +1431,16 @@ async fn exercise(
         }
         Check::ReturnedOwner => {
             return returned_owner::returned_owner_plan(
+                trace,
+                [&first, &second, &third],
+                &faults,
+                &pauses,
+                &leader,
+            )
+            .await;
+        }
+        Check::ReadyReplica => {
+            return ready_replica::ready_replica_plan(
                 trace,
                 [&first, &second, &third],
                 &faults,

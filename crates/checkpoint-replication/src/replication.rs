@@ -87,7 +87,8 @@ struct SaidReadiness {
 /// One switch a replica made between taking offers and not: the run of the replica's node that
 /// made it and the number that run gave it. A run numbers its switches in the order it makes them,
 /// so the newer of two switches of one run is the one with the higher number. Two switches of
-/// different runs come from different processes, and the one that arrives later is the newer.
+/// different runs come from different processes, and only the one of the run that lives still says
+/// anything about the replica.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReadinessSwitch {
     pub incarnation: ClusterNodeIncarnation,
@@ -114,6 +115,49 @@ impl ReplicaOffers {
 
     fn was_offered(&self, revision: u64) -> bool {
         self.offered.is_some_and(|offered| offered >= revision)
+    }
+
+    /// Hear the replica say, with `switch`, that it takes offers again. Whether that counts: a
+    /// switch its run made before the one recorded does not.
+    fn hears_ready(&mut self, switch: ReadinessSwitch) -> bool {
+        if !switch.supersedes(self.said) {
+            return false;
+        }
+        self.said = Some(SaidReadiness {
+            switch,
+            ready: true,
+        });
+        self.offered = None;
+        true
+    }
+
+    /// Hear the replica say, with `switch`, that it cannot take offers, while the member list names
+    /// `live` as the replica's run.
+    ///
+    /// It counts only when that run said it. An earlier run may have ended before it could take it
+    /// back, and nothing would then. Not to count a refusal costs offers the replica refuses, and
+    /// it still says when it takes them again.
+    fn hears_not_ready(&mut self, switch: ReadinessSwitch, live: Option<ClusterNodeIncarnation>) {
+        if live != Some(switch.incarnation) || !switch.supersedes(self.said) {
+            return;
+        }
+        self.said = Some(SaidReadiness {
+            switch,
+            ready: false,
+        });
+    }
+
+    /// Forget what the replica said in any other run than `run`, the one the member list names now.
+    /// Whether that ended a refusal.
+    fn runs(&mut self, run: ClusterNodeIncarnation) -> bool {
+        let Some(said) = self.said else {
+            return false;
+        };
+        if said.switch.incarnation == run {
+            return false;
+        }
+        self.said = None;
+        !said.ready
     }
 }
 
@@ -180,6 +224,10 @@ impl CheckpointReplication {
     /// A later history has no progress or outstanding offers in common with the preceding one, even
     /// if its first local revision is smaller. An earlier one changes nothing: the installation of
     /// a history and the publication of a state that carries one can reach this in either order.
+    ///
+    /// What each replica said about taking offers goes on into the later history, because it is
+    /// about the replica. Without it, a switch the replica overtook before the change and that
+    /// arrives after it would count again.
     pub fn set_lineage(&self, lineage: CheckpointLineage) {
         let mut state = self.shared.state();
         if let Some(current) = state.lineage
@@ -187,8 +235,13 @@ impl CheckpointReplication {
         {
             return;
         }
+        let mut replicas = std::mem::take(&mut state.replicas);
+        for offers in replicas.values_mut() {
+            offers.offered = None;
+        }
         *state = ReplicationState {
             lineage: Some(lineage),
+            replicas,
             ..ReplicationState::default()
         };
         drop(state);
@@ -231,8 +284,8 @@ impl CheckpointReplication {
     }
 
     /// Record that `replica` said, with `switch`, that it can take offers again, and return the
-    /// announcer that offers it the newest revision when none runs. A switch older than the one
-    /// recorded changes nothing.
+    /// announcer that offers it the newest revision when none runs. A switch its run made before
+    /// the one recorded changes nothing.
     ///
     /// The replica is offered the newest revision again even when it was offered that revision
     /// before: it says it can take offers again because it could not take that one.
@@ -254,21 +307,17 @@ impl CheckpointReplication {
     ) -> Option<Announcer> {
         let mut state = self.shared.state();
         let offers = state.replicas.entry(replica.clone()).or_default();
-        if !switch.supersedes(offers.said) {
+        if !offers.hears_ready(switch) {
             return None;
         }
-        offers.said = Some(SaidReadiness {
-            switch,
-            ready: true,
-        });
-        offers.offered = None;
         let newest = state.newest?;
         state.announce(newest, &self.shared)
     }
 
-    /// Offer `replica` the newest revision again, as an offer to it ended undelivered and its link
-    /// returned, and return the announcer that offers it when none runs. A replica that said it
-    /// cannot take offers is still offered nothing.
+    /// Offer `replica` the newest revision again, and return the announcer that offers it when none
+    /// runs: an offer to it ended undelivered and its link returned, its refusal ended with the run
+    /// that made it, or the schedule names it a replica anew. A replica that said it cannot take
+    /// offers is still offered nothing.
     #[must_use = "an announcer that nothing drives offers nothing"]
     #[cfg_attr(
         nervix_lint,
@@ -290,7 +339,13 @@ impl CheckpointReplication {
     }
 
     /// Record that `replica` said, with `switch`, that it cannot take offers, so none is made to it
-    /// until it says it can again. A switch older than the one recorded changes nothing.
+    /// until it says it can again or its run ends. A switch its run made before the one recorded
+    /// changes nothing, and so does one of a run other than `live_run`, the one the member list
+    /// names as the replica's now.
+    ///
+    /// `live_run` is read under this placement's lock. [`Self::replica_runs`] takes the same lock
+    /// after its caller read the list, so a refusal of a run that ended either is there for it to
+    /// forget or finds here that the list names another run.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -301,16 +356,42 @@ impl CheckpointReplication {
             bound = "one synchronous readiness transition; no state guard crosses a wait"
         )
     )]
-    pub fn replica_not_ready(&self, replica: &ClusterNodeName, switch: ReadinessSwitch) {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies one synchronous read of its published \
+                                   member list")
+    )]
+    pub fn replica_not_ready(
+        &self,
+        replica: &ClusterNodeName,
+        switch: ReadinessSwitch,
+        live_run: impl FnOnce() -> Option<ClusterNodeIncarnation>,
+    ) {
         let mut state = self.shared.state();
         let offers = state.replicas.entry(replica.clone()).or_default();
-        if !switch.supersedes(offers.said) {
-            return;
-        }
-        offers.said = Some(SaidReadiness {
-            switch,
-            ready: false,
-        });
+        offers.hears_not_ready(switch, live_run());
+    }
+
+    /// Record that the member list names `run` as `replica`'s run now: what the replica said in
+    /// another one no longer counts. Whether it refused offers in that one. The caller then offers
+    /// it the newest revision, because nothing tells it of the ones it was not offered.
+    #[must_use = "a replica whose refusal ended was not offered what is newest now"]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            bounded,
+            reason = "the retained checkpoint replication handle serializes progress and \
+                      announcement state",
+            key = "checkpoint placement and replica",
+            bound = "one synchronous readiness transition; no state guard crosses a wait"
+        )
+    )]
+    pub fn replica_runs(&self, replica: &ClusterNodeName, run: ClusterNodeIncarnation) -> bool {
+        let mut state = self.shared.state();
+        let Some(offers) = state.replicas.get_mut(replica) else {
+            return false;
+        };
+        offers.runs(run)
     }
 
     /// The replicas among `replicas` that can take offers, as each said last.

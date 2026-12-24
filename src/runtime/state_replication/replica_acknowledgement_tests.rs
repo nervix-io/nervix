@@ -12,22 +12,13 @@
 )]
 
 use futures_util::FutureExt as _;
-use nervix_interconnect::{
-    ControlEnvelope, DescribeKafkaOffsets, IncomingEnvelopes, KafkaOffsetRevision,
-    StateReplicationAck, Transport, TransportOptions,
-};
-use nervix_models::NodeEndpoint;
+use nervix_interconnect::{ControlEnvelope, StateReplicationAck};
 use nervix_primitives::time::{sleep, timeout};
 
 use super::*;
-use crate::{
-    application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
-    runtime::{
-        kafka_offset_state::KafkaOffsetStateRead,
-        test_fixtures::{
-            attach_loopback_cluster_over, domain, named, publish_state_identity, string_branch_key,
-        },
-    },
+use crate::runtime::{
+    kafka_offset_state::KafkaOffsetStateRead,
+    test_fixtures::{ReplicaAndOwner, domain, named, publish_state_identity, string_branch_key},
 };
 
 /// How long a test waits for something that has to happen.
@@ -37,71 +28,7 @@ fn rev(lsm: u64) -> CheckpointRevision {
     CheckpointRevision::new(nervix_models::CheckpointLineage::new(0), lsm)
 }
 
-/// A replica, and the owner of the state it copies on another node, joined by a real connection.
-struct ReplicaAndOwner {
-    runtime: Runtime,
-    replica: ClusterNodeName,
-    owner: ClusterNodeName,
-    replica_transport: Transport,
-    owner_transport: Transport,
-    /// What the owner's node receives.
-    received: IncomingEnvelopes,
-}
-
 impl ReplicaAndOwner {
-    /// Both nodes, each a member to the other. The owner answers every question about a Kafka
-    /// position with: this replica holds the newest one.
-    async fn connected() -> Self {
-        let authority = TestCertificateAuthority::generate();
-        let replica = named::<ClusterNodeName>("node-2");
-        let owner = named::<ClusterNodeName>("node-1");
-        let (owner_transport, received) = authority
-            .interconnect_at(
-                "test",
-                &owner,
-                "127.0.0.1:0"
-                    .parse()
-                    .assured("a loopback address with no port of its own parses"),
-                TransportOptions::default(),
-                nervix_execution::Executor::default(),
-            )
-            .await;
-        owner_transport
-            .register_handler::<DescribeKafkaOffsets, _, _>(|_context, _request| async {
-                Ok(KafkaOffsetRevision::Current)
-            })
-            .assured("the owner registers its handler once");
-        let replica_transport = authority.interconnect("test", &replica).await;
-        let runtime = Runtime::default();
-        attach_loopback_cluster_over(&runtime, &replica, replica_transport.clone()).await;
-        let nodes = Self {
-            runtime,
-            replica,
-            owner,
-            replica_transport,
-            owner_transport,
-            received,
-        };
-        nodes.name_the_owner();
-        nodes
-    }
-
-    /// Takes the owner out of the replica's membership, as a node that answers no more is.
-    fn drop_the_owner(&self) {
-        self.replica_transport
-            .replace_live_nodes(&BTreeSet::from([self.replica.clone()]));
-    }
-
-    /// Names the owner a member to the replica, at the address it serves.
-    fn name_the_owner(&self) {
-        self.replica_transport.register_outbound_target(
-            self.owner.clone(),
-            NodeEndpoint::from(self.owner_transport.local_addr()),
-        );
-        self.replica_transport
-            .replace_live_nodes(&BTreeSet::from([self.replica.clone(), self.owner.clone()]));
-    }
-
     fn hold_acknowledgements(&self) {
         self.runtime
             .inner
@@ -142,22 +69,11 @@ impl ReplicaAndOwner {
 
     /// The next acknowledgement the owner's node receives, or nothing when none arrives in time.
     async fn next_acknowledgement(&mut self) -> Option<StateReplicationAck> {
-        let received = timeout(PATIENCE, self.received.recv()).await.ok()?;
-        let envelope = received
-            .expect("the owner's transport runs for as long as the test")
-            .envelope;
-        let Envelope::Control(ControlEnvelope::StateReplicationAck(acknowledgement)) = envelope
-        else {
-            panic!("the owner receives nothing but acknowledgements: {envelope:?}");
+        let heard = self.owner_hears(PATIENCE).await?;
+        let ControlEnvelope::StateReplicationAck(acknowledgement) = heard else {
+            panic!("the owner receives nothing but acknowledgements: {heard:?}");
         };
         Some(acknowledgement)
-    }
-
-    async fn shut_down(self) {
-        self.replica_transport
-            .shutdown(test_teardown_ceiling())
-            .await;
-        self.owner_transport.shutdown(test_teardown_ceiling()).await;
     }
 }
 

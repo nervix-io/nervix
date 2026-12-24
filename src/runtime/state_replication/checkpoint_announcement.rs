@@ -421,14 +421,32 @@ impl Runtime {
             incarnation: said.incarnation,
             counter: said.counter,
         };
+        let ready = matches!(said.readiness, nervix_interconnect::ReplicaReadiness::Ready);
         debug!(
             replica = %source,
             domain = placement.domain.as_str(),
             kind = placement.kind.as_str(),
             name = placement.identifier.as_str(),
-            ready = matches!(said.readiness, nervix_interconnect::ReplicaReadiness::Ready),
+            ready,
             "a replica switched whether it takes the offers of a runtime state"
         );
+        self.switch_replica_readiness(source, said.readiness, switch, &placement);
+        self.inner.fault_injection.observe_state_replica_readiness(
+            source,
+            &placement.unit_ref().entity,
+            placement.state.kind(),
+            ready,
+        );
+    }
+
+    /// Apply one replica's readiness switch to the replication of every state it answers for.
+    fn switch_replica_readiness(
+        &self,
+        source: &ClusterNodeName,
+        readiness: nervix_interconnect::ReplicaReadiness,
+        switch: ReadinessSwitch,
+        placement: &RuntimeStatePlacement,
+    ) {
         // A materialized relay's replica answers for the relay unit, so the switch applies to the
         // replication of each of the unit's branch states.
         if placement.state.kind() == RuntimeStateKind::MaterializedRelay {
@@ -440,14 +458,14 @@ impl Runtime {
                 return;
             };
             published.visit_routes(|route| {
-                self.apply_replica_readiness(source, said.readiness, switch, &placement, route);
+                self.apply_replica_readiness(source, readiness, switch, placement, route);
             });
             return;
         }
-        let Some(route) = self.inner.state_replication_routing.resolve(&placement) else {
+        let Some(route) = self.inner.state_replication_routing.resolve(placement) else {
             return;
         };
-        self.apply_replica_readiness(source, said.readiness, switch, &placement, &route);
+        self.apply_replica_readiness(source, readiness, switch, placement, &route);
     }
 
     /// Apply one replica's readiness switch to the replication of the state `route` installs, and

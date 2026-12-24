@@ -285,6 +285,10 @@ impl Runtime {
 }
 
 #[cfg(test)]
+#[path = "replica_readiness_tests.rs"]
+mod connection_tests;
+
+#[cfg(test)]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(

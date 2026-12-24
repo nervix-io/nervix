@@ -327,6 +327,7 @@ mod rabbitmq_no_ack_window;
 mod rabbitmq_properties;
 mod redis_tls;
 mod relay_partitions;
+mod replica_refusals;
 mod restarted_voter;
 mod runtime_settings;
 mod schedule_records;

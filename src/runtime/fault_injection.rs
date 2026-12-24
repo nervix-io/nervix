@@ -230,6 +230,15 @@ impl ConfiguredFaultInjection {
         std::future::pending::<()>().await;
     }
 
+    pub(in crate::runtime) fn observe_state_replica_readiness(
+        &self,
+        _replica: &ClusterNodeName,
+        _node: &DomainNodeRef,
+        _state: nervix_interconnect::RuntimeStateKind,
+        _takes_offers: bool,
+    ) {
+    }
+
     pub(in crate::runtime) fn wasm_checkpoint_storage_fails(&self) -> bool {
         false
     }

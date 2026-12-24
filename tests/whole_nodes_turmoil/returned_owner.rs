@@ -71,14 +71,14 @@ const COUNTING_GRAPH: &str = "
 
 /// How long the plan lets the replica store everything that was on its way to it, before the link
 /// breaks and once an acknowledgement ended: several round trips and synchronizations.
-const SETTLE: Duration = Duration::from_secs(3);
+pub(super) const SETTLE: Duration = Duration::from_secs(3);
 
 /// How long an exchange of gossip with the owner waits before it fails while the plan blocks it.
 const GOSSIP_DELAY: Duration = Duration::from_secs(5);
 
 /// How soon the owner must count the copy once the two nodes can reach each other again. Membership
 /// lists the owner again with its next health round, and the acknowledgement then sets out at once.
-const RETURN_BOUND: Duration = Duration::from_secs(30);
+pub(super) const RETURN_BOUND: Duration = Duration::from_secs(30);
 
 /// The newest checkpoint of the counter's one branch is stored, and its one replica reported it.
 const CONFIRMED: CheckpointCounts = CheckpointCounts {
@@ -90,7 +90,7 @@ const CONFIRMED: CheckpointCounts = CheckpointCounts {
 
 /// The newest checkpoint of the counter's one branch is stored, and its one replica has not
 /// reported it.
-const UNCONFIRMED: CheckpointCounts = CheckpointCounts {
+pub(super) const UNCONFIRMED: CheckpointCounts = CheckpointCounts {
     awaiting_replicas: 1,
     ..CONFIRMED
 };
@@ -102,20 +102,16 @@ pub(super) async fn returned_owner_plan(
     pauses: &ConfiguredFaultInjection,
     leader: &ClusterNodeName,
 ) -> io::Result<()> {
-    let coordinator = host_name(leader)?;
-    let mut others = NODES.into_iter().filter(|name| *name != coordinator);
-    let (Some(owner), Some(replica), None) = (others.next(), others.next(), others.next()) else {
-        return Err(io::Error::other(format!(
-            "the leader {leader} is not one of the three simulated nodes"
-        )));
-    };
-    let owner_node: ClusterNodeName = owner.parse().assured("a fixture node name is valid");
-    let replica_node: ClusterNodeName = replica.parse().assured("a fixture node name is valid");
-    let session = sessions[NODES
-        .into_iter()
-        .position(|name| name == coordinator)
-        .assured("the leader is one of the simulated nodes")];
-    start_counting_graph(session, coordinator, owner, replica).await?;
+    let nodes = CountingNodes::assign(sessions, leader)?;
+    nodes.start_counting().await?;
+    let CountingNodes {
+        session,
+        owner,
+        replica,
+        ref owner_node,
+        ref replica_node,
+        ..
+    } = nodes;
     publish(session, 1).await?;
     wait_until_confirmed(session, replica, "first", READY).await?;
     trace.record(
@@ -127,27 +123,18 @@ pub(super) async fn returned_owner_plan(
     let waiting = begin_publishing(session, 2);
     timeout(
         READY,
-        pauses.wait_for_held_replica_acknowledgement(&replica_node, &owner_node),
+        pauses.wait_for_held_replica_acknowledgement(replica_node, owner_node),
     )
     .await
     .map_err(|_| io::Error::other(format!("{replica} never acknowledged the second record")))?;
     // The list of branches and the branch's checkpoint are acknowledged each on its own. Once both
     // are stored, the broken link can lose nothing but the acknowledgements.
     sleep(SETTLE).await;
-    request(faults, Fault::Sever(owner, replica)).await?;
-    // Gossip about the owner would reach the replica through the leader, and a live peer keeps an
-    // acknowledgement waiting for its link. The leader goes on hearing both, so nothing moves.
-    pauses.block_gossip_for_node(owner_node.clone(), GOSSIP_DELAY);
-    for (observer, peer) in [(&replica_node, &owner_node), (&owner_node, &replica_node)] {
-        consume_budget().await;
-        timeout(READY, pauses.wait_until_live_targets_omit(observer, peer))
-            .await
-            .map_err(|_| io::Error::other(format!("{observer} never dropped {peer}")))?;
-    }
-    pauses.release_replica_acknowledgements(&replica_node, &owner_node);
+    nodes.part(faults, pauses).await?;
+    pauses.release_replica_acknowledgements(replica_node, owner_node);
     timeout(
         READY,
-        pauses.wait_for_undelivered_replica_acknowledgement(&replica_node, &owner_node),
+        pauses.wait_for_undelivered_replica_acknowledgement(replica_node, owner_node),
     )
     .await
     .map_err(|_| io::Error::other(format!("{replica}'s acknowledgement never ended")))?;
@@ -167,8 +154,7 @@ pub(super) async fn returned_owner_plan(
         ),
     );
 
-    request(faults, Fault::Mend(owner, replica)).await?;
-    pauses.restore_gossip_for_node(&owner_node);
+    nodes.reunite(faults, pauses).await?;
     wait_until_confirmed(session, replica, "second", RETURN_BOUND).await?;
     timeout(RETURN_BOUND, waiting)
         .await
@@ -188,6 +174,85 @@ pub(super) async fn returned_owner_plan(
         format!("{replica} acknowledged the third record's checkpoint"),
     );
     Ok(())
+}
+
+/// What each simulated node does while the counter runs: the leader takes no unit, one follower owns
+/// every unit, and the other keeps the copies.
+pub(super) struct CountingNodes<'a> {
+    /// A session on the leader, which goes on reaching both followers.
+    pub(super) session: &'a Client,
+    coordinator: &'static str,
+    pub(super) owner: &'static str,
+    pub(super) replica: &'static str,
+    pub(super) owner_node: ClusterNodeName,
+    pub(super) replica_node: ClusterNodeName,
+}
+
+impl<'a> CountingNodes<'a> {
+    pub(super) fn assign(
+        sessions: [&'a Client; NODES.len()],
+        leader: &ClusterNodeName,
+    ) -> io::Result<Self> {
+        let coordinator = host_name(leader)?;
+        let mut others = NODES.into_iter().filter(|name| *name != coordinator);
+        let (Some(owner), Some(replica), None) = (others.next(), others.next(), others.next())
+        else {
+            return Err(io::Error::other(format!(
+                "the leader {leader} is not one of the three simulated nodes"
+            )));
+        };
+        let session = sessions[NODES
+            .into_iter()
+            .position(|name| name == coordinator)
+            .assured("the leader is one of the simulated nodes")];
+        Ok(Self {
+            session,
+            coordinator,
+            owner,
+            replica,
+            owner_node: owner.parse().assured("a fixture node name is valid"),
+            replica_node: replica.parse().assured("a fixture node name is valid"),
+        })
+    }
+
+    /// Starts the counter where these nodes expect it.
+    pub(super) async fn start_counting(&self) -> io::Result<()> {
+        start_counting_graph(self.session, self.coordinator, self.owner, self.replica).await
+    }
+
+    /// Breaks the link between the owner and its replica until each has dropped the other from its
+    /// live members.
+    pub(super) async fn part(
+        &self,
+        faults: &mpsc::Sender<FaultRequest>,
+        pauses: &ConfiguredFaultInjection,
+    ) -> io::Result<()> {
+        request(faults, Fault::Sever(self.owner, self.replica)).await?;
+        // Gossip about the owner would reach the replica through the leader, and a message to a live
+        // peer waits for its link. The leader goes on hearing both, so nothing moves.
+        pauses.block_gossip_for_node(self.owner_node.clone(), GOSSIP_DELAY);
+        for (observer, peer) in [
+            (&self.replica_node, &self.owner_node),
+            (&self.owner_node, &self.replica_node),
+        ] {
+            consume_budget().await;
+            timeout(READY, pauses.wait_until_live_targets_omit(observer, peer))
+                .await
+                .map_err(|_| io::Error::other(format!("{observer} never dropped {peer}")))?;
+        }
+        Ok(())
+    }
+
+    /// Mends the link that `part` broke, so each lists the other again with a later health round.
+    pub(super) async fn reunite(
+        &self,
+        faults: &mpsc::Sender<FaultRequest>,
+        pauses: &ConfiguredFaultInjection,
+    ) -> io::Result<()> {
+        request(faults, Fault::Mend(self.owner, self.replica)).await?;
+        pauses.restore_gossip_for_node(&self.owner_node);
+        Ok(())
+    }
 }
 
 /// Uploads the counting guest and starts its graph with every unit on `owner`, so its one replica
@@ -252,7 +317,7 @@ async fn start_counting_graph(
 /// their revisions too, but it has the guest describe its state on a scheduler of its own, which
 /// cannot start inside the simulation's.
 #[derive(Debug, PartialEq, Eq)]
-struct CheckpointCounts {
+pub(super) struct CheckpointCounts {
     branches: u64,
     awaiting_storage: u64,
     awaiting_replicas: u64,
@@ -260,7 +325,7 @@ struct CheckpointCounts {
 }
 
 impl CheckpointCounts {
-    async fn read(session: &Client) -> io::Result<Self> {
+    pub(super) async fn read(session: &Client) -> io::Result<Self> {
         let described = command(session, "DESCRIBE WASM PROCESSOR counter;").await?;
         let count = |name: &str| {
             let reported = described
@@ -286,7 +351,7 @@ impl CheckpointCounts {
 
 /// Waits for at most `bound` until the owner counts `replica`'s copy of the newest checkpoint, the
 /// one of the `ordinal` record.
-async fn wait_until_confirmed(
+pub(super) async fn wait_until_confirmed(
     session: &Client,
     replica: &str,
     ordinal: &str,
@@ -321,7 +386,7 @@ fn begin_publishing(session: &Client, sequence: i64) -> AbortOnDropHandle<io::Re
 }
 
 /// Sends one record of the tenant `acme` and waits until it is answered.
-async fn publish(session: &Client, sequence: i64) -> io::Result<()> {
+pub(super) async fn publish(session: &Client, sequence: i64) -> io::Result<()> {
     let limits = ClientProducerLimits {
         batches: NonZeroU32::MIN,
         bytes: NonZeroU64::new(65_536).assured("the test permits one small Arrow batch"),

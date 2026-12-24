@@ -518,10 +518,23 @@ pub(super) async fn attach_loopback_cluster_over(
     node_id: &ClusterNodeName,
     interconnect: Transport,
 ) -> ClusterNodeIncarnation {
+    let cluster = loopback_member(node_id, &interconnect, None).await;
+    let incarnation = cluster.local_incarnation();
+    runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
+    incarnation
+}
+
+/// The member `node_id` of a cluster on loopback, reached on `interconnect`. It joins through
+/// `bootstrap` when that names a member, and is the cluster's one node otherwise.
+pub(super) async fn loopback_member(
+    node_id: &ClusterNodeName,
+    interconnect: &Transport,
+    bootstrap: Option<std::net::SocketAddr>,
+) -> crate::cluster::ClusterHandle {
     // Nothing serves gRPC or the web console in a runtime test. Gossip only announces these
     // addresses, so they name the interconnect listener.
     let interconnect_addr = interconnect.local_addr();
-    let cluster = crate::cluster::start_cluster(crate::cluster::ClusterSettings {
+    crate::cluster::start_cluster(crate::cluster::ClusterSettings {
         cluster_id: "test".to_string(),
         node_id: node_id.clone(),
         grpc_listen_addr: interconnect_addr,
@@ -532,7 +545,7 @@ pub(super) async fn attach_loopback_cluster_over(
             interconnect_addr,
         ),
         interconnect_advertise_addr: interconnect_addr.into(),
-        bootstrap_host: None,
+        bootstrap_host: bootstrap.map(|member| member.to_string()),
         recovered_members: Default::default(),
         interconnect: interconnect.clone(),
         membership: crate::cluster::MembershipSettings::default(),
@@ -541,10 +554,85 @@ pub(super) async fn attach_loopback_cluster_over(
         fault_injection: Default::default(),
     })
     .await
-    .expect("a loopback cluster of one node should start");
-    let incarnation = cluster.local_incarnation();
-    runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
-    incarnation
+    .expect("a member of a loopback cluster should start")
+}
+
+/// A replica, and the owner of the state it copies on another node, joined by a real connection.
+/// The runtime is the replica's, and a test reads what its owner hears.
+pub(super) struct ReplicaAndOwner {
+    pub(super) runtime: Runtime,
+    pub(super) replica: ClusterNodeName,
+    pub(super) owner: ClusterNodeName,
+    replica_transport: Transport,
+    owner_transport: Transport,
+    /// What the owner's node receives.
+    pub(super) received: nervix_interconnect::IncomingEnvelopes,
+}
+
+impl ReplicaAndOwner {
+    /// Both nodes, each a member to the other. The owner answers every question about a Kafka
+    /// position with: this replica holds the newest one.
+    pub(super) async fn connected() -> Self {
+        let authority = crate::application::test_fixtures::TestCertificateAuthority::generate();
+        let replica = named::<ClusterNodeName>("node-2");
+        let owner = named::<ClusterNodeName>("node-1");
+        let (owner_transport, received) = authority.receiving_interconnect("test", &owner).await;
+        owner_transport
+            .register_handler::<nervix_interconnect::DescribeKafkaOffsets, _, _>(
+                |_context, _request| async {
+                    Ok(nervix_interconnect::KafkaOffsetRevision::Current)
+                },
+            )
+            .assured("the owner registers its handler once");
+        let replica_transport = authority.interconnect("test", &replica).await;
+        let runtime = Runtime::default();
+        attach_loopback_cluster_over(&runtime, &replica, replica_transport.clone()).await;
+        let nodes = Self {
+            runtime,
+            replica,
+            owner,
+            replica_transport,
+            owner_transport,
+            received,
+        };
+        nodes.name_the_owner();
+        nodes
+    }
+
+    /// Takes the owner out of the replica's membership, as a node that answers no more is.
+    pub(super) fn drop_the_owner(&self) {
+        self.replica_transport
+            .replace_live_nodes(&BTreeSet::from([self.replica.clone()]));
+    }
+
+    /// Names the owner a member to the replica, at the address it serves.
+    pub(super) fn name_the_owner(&self) {
+        self.replica_transport
+            .register_outbound_target(self.owner.clone(), self.owner_transport.local_addr().into());
+        self.replica_transport
+            .replace_live_nodes(&BTreeSet::from([self.replica.clone(), self.owner.clone()]));
+    }
+
+    /// What the owner's node hears next, or nothing when nothing arrives within `patience`.
+    pub(super) async fn owner_hears(
+        &mut self,
+        patience: Duration,
+    ) -> Option<nervix_interconnect::ControlEnvelope> {
+        let received = timeout(patience, self.received.recv()).await.ok()?;
+        let envelope = received
+            .expect("the owner's transport runs for as long as the test")
+            .envelope;
+        let nervix_interconnect::Envelope::Control(heard) = envelope else {
+            panic!("a replica sends its owner nothing but control messages: {envelope:?}");
+        };
+        Some(heard)
+    }
+
+    pub(super) async fn shut_down(self) {
+        let ceiling = crate::application::test_fixtures::test_teardown_ceiling;
+        self.replica_transport.shutdown(ceiling()).await;
+        self.owner_transport.shutdown(ceiling()).await;
+    }
 }
 
 /// What a materialized relay offers its replicas, read in the place of the announcer that would send
