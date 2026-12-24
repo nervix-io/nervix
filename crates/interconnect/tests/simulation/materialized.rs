@@ -212,7 +212,9 @@ impl CheckpointFixture {
         let expected = match self {
             Self::Window => Self::window_batch(tenant, revision),
             Self::Reorderer => Self::held_rows_batch(tenant, revision),
-            Self::Materialized | Self::MaterializedPage | Self::Inferencer => return,
+            Self::Materialized | Self::MaterializedPage | Self::Inferencer | Self::Correlator => {
+                return;
+            }
         };
         let mut reader = StreamReader::try_new(Cursor::new(payload), None)
             .assured("a transferred copy keeps its Arrow framing");

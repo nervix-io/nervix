@@ -13,7 +13,7 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use std::ops::Range;
+use std::{iter, ops::Range};
 
 use ahash::HashMap;
 use arch_into::ArchInto as _;
@@ -349,7 +349,7 @@ impl SavedTable {
         let part = table.part();
         let framing = RuntimeRecordBatch::empty_snapshot_section_length(table.schema())
             .change_context(CorrelatorSnapshotError::Encode { part })?;
-        let mut undivided = vec![0..table.len()];
+        let mut undivided = iter::once(0..table.len()).collect::<Vec<_>>();
         while let Some(rows) = undivided.pop() {
             nervix_primitives::task::consume_budget().await;
             let encoding = table.encoding(rows.clone(), framing).await?;

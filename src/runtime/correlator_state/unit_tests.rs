@@ -522,10 +522,8 @@ async fn only_an_enforced_stop_leaves_the_orders_of_the_last_copy() {
             CommandExecutionReference::parse("operator-stop").assured("the reference is valid"),
         ),
     };
-    for (ending, left) in [
-        (StopEnding::Completed, &[] as &[&str]),
-        (enforced, &["A-1"]),
-    ] {
+    let cut: &[&str] = &[];
+    for (ending, left) in [(StopEnding::Completed, cut), (enforced, &["A-1"])] {
         let server = TakingOver::new(
             Duration::from_secs(3_600),
             Duration::ZERO,
