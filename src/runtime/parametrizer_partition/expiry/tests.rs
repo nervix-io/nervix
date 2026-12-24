@@ -717,6 +717,7 @@ fn a_node_that_runs_no_graph_is_done_with_every_branch_unless_it_held_rows() {
 
     let keeps_rows = told(vec![reorderer("ordered", Unit::SINGLE)])
         .expect_err("nobody can tell what the reorderer comes back with");
+    let keeps_rows = keeps_rows.current_context();
     assert!(matches!(keeps_rows, BranchWorkError::WithoutGraphs { .. }));
     assert_eq!(
         keeps_rows.follower_without_table(&subject()),

@@ -80,12 +80,11 @@ impl SessionServiceImpl {
         let service = self.clone();
         self.inner
             .interconnect
-            .register_handler::<BranchTablePageRequest, _, _>(move |context, request| {
+            .register_handler::<BranchTablePageRequest, _, _>(move |_context, request| {
                 let service = service.clone();
-                let peer = context.peer_node_id().clone();
                 async move {
                     let inner = &service.inner;
-                    let answer = inner.runtime.answer_branch_table_page(&peer, &request);
+                    let answer = inner.runtime.answer_branch_table_page(&request);
                     let progress = &inner.application_progress;
                     BranchOwnershipResponse {
                         result: answer.map_err(|failure| progress.branch_exchange_refusal(failure)),

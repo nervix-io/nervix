@@ -20,6 +20,8 @@ mod counted_ahead_tests;
 mod counted_view;
 mod expiry;
 #[cfg(test)]
+mod followed_nodes_tests;
+#[cfg(test)]
 pub(super) mod follower_tests;
 mod followers;
 mod install;
@@ -373,8 +375,9 @@ pub(super) struct ParametrizerPartition {
     pub(super) subject: BranchPartitionSubject,
     pub(super) limit: NonZeroUsize,
     pub(super) ttl: std::time::Duration,
-    /// Every node that hears this owner's decisions: those that run a part of the domain's graph,
-    /// and those that placed a branch or read the table without running one.
+    /// Every node that hears this owner's decisions: those the schedule has run a part of the
+    /// domain's graph or listen for its input, those that placed a branch without that, and those
+    /// whose sessions read the partition's branches.
     followers: PartitionFollowers,
     /// Which of the branches' nodes this owner asks what they have in motion, and what it knows of
     /// their answers.
@@ -977,37 +980,6 @@ impl ParametrizerPartition {
     }
 }
 
-/// The nodes that read the owner's table on their own, until the owner sends them its decisions
-/// too.
-#[cfg_attr(
-    nervix_lint,
-    nervix::context(
-        bounded,
-        reason = "a reader's request names its node, and the owner's next maintenance tick takes \
-                  the names",
-        key = "one installed partition on its owner's node",
-        bound = "one name for each node of the cluster; the guard never crosses an await"
-    )
-)]
-struct TableReaders(blocking::Mutex<BTreeSet<ClusterNodeName>>);
-
-impl TableReaders {
-    fn new() -> Self {
-        Self(blocking::Mutex::new(BTreeSet::new()))
-    }
-
-    fn note(&self, node: &ClusterNodeName) {
-        let mut nodes = self.0.lock();
-        if !nodes.contains(node) {
-            nodes.insert(node.clone());
-        }
-    }
-
-    fn take(&self) -> BTreeSet<ClusterNodeName> {
-        std::mem::take(&mut *self.0.lock())
-    }
-}
-
 /// A node's one view of a partition, and its owner state only when the schedule places the
 /// partition here. Tokio's mutex admits place requests in their arrival order.
 pub(super) struct ParametrizerPartitionService {
@@ -1034,7 +1006,6 @@ pub(super) struct ParametrizerPartitionService {
     /// Wakes whoever looks for draining branches that were finished: the partition's owner, or this
     /// node's reports to it. The branches' own counts say which ones were.
     finished: Arc<Notify>,
-    readers: TableReaders,
     /// The version of the last table that took a branch from its followers, or replaced the whole
     /// view. Each follower then compares everything it holds with the view.
     changed: watch::Sender<u64>,
@@ -1091,7 +1062,6 @@ impl ParametrizerPartitionService {
             transition,
             clock,
             finished: Arc::new(Notify::new()),
-            readers: TableReaders::new(),
             changed: watch::channel(0).0,
             drains: watch::channel(0).0,
             created: watch::channel(0).0,
@@ -1110,13 +1080,6 @@ impl ParametrizerPartitionService {
 
     fn drains(&self) -> watch::Receiver<u64> {
         self.drains.subscribe()
-    }
-
-    /// Remember that `node` read the owner's table, so that the owner sends it its decisions too. A
-    /// node that no part of the graph runs on reads the table for a session's rows alone, and has to
-    /// hear when their branch is removed.
-    fn note_reader(&self, node: &ClusterNodeName) {
-        self.readers.note(node);
     }
 
     /// The claim this partition makes of a key that the partition `holder` holds.
@@ -2149,7 +2112,7 @@ impl Runtime {
                 .load_full()
                 .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))?;
             let result = if dispatcher.local_node_id() == &owner {
-                self.answer_branch_table_page(dispatcher.local_node_id(), &request)
+                self.answer_branch_table_page(&request)
                     .map_err(BranchOwnershipError::Refused)
             } else {
                 dispatcher

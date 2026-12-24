@@ -12,7 +12,26 @@
 )]
 
 use super::*;
-use crate::runtime::DomainClockLifecycle;
+use crate::runtime::{DomainClockLifecycle, DomainRoutingSnapshot, SubscriptionInterestIndex};
+
+/// The nodes with a session that reads a relay of the partition's branches, by the relays `routing`
+/// knows and the `interests` the cluster announced.
+pub(super) fn nodes_with_readers<'interests>(
+    subject: &BranchPartitionSubject,
+    routing: &DomainRoutingSnapshot,
+    interests: &'interests SubscriptionInterestIndex,
+) -> BTreeSet<&'interests ClusterNodeName> {
+    let mut nodes = BTreeSet::new();
+    for (relay, parametrization) in &routing.relay_parametrizations {
+        if parametrization.parametrizer() != Some(&subject.parametrizer) {
+            continue;
+        }
+        if let Some(interested) = interests.nodes(subject.domain.as_str(), relay.as_str()) {
+            nodes.extend(interested.keys());
+        }
+    }
+    nodes
+}
 
 /// What woke the maintenance of a partition.
 enum MaintenanceWake {
@@ -98,14 +117,34 @@ impl Runtime {
         true
     }
 
-    /// Send the owner's decisions to the nodes that read its table since the last maintenance tick.
-    fn follow_new_readers(
+    /// Have the nodes whose sessions read the partition's branches follow it. Such a node can run no
+    /// part of the domain's graph, so neither the schedule nor a request of its own names it. It has
+    /// to hear all the same when a branch drains, because a session that stopped reading holds back
+    /// the branch's relay until then.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each maintenance tick looks once at the domain's relays for nodes whose \
+                      sessions began to read the partition's branches"
+        )
+    )]
+    pub(super) fn follow_readers(
+        &self,
         service: &ParametrizerPartitionService,
         owner: &mut ParametrizerPartition,
     ) {
-        for reader in service.readers.take() {
-            if reader != service.scheduled_owner {
-                owner.followers.enroll(&reader);
+        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
+            return;
+        };
+        // A domain that starts has its partitions before its routing, and a later tick finds it.
+        let Some(routing) = self.domain_routing(&service.subject.domain) else {
+            return;
+        };
+        let interests = dispatcher.subscription_interests();
+        for node in nodes_with_readers(&service.subject, &routing.load(), &interests) {
+            if *node != service.scheduled_owner {
+                owner.followers.follow(node);
             }
         }
     }
@@ -497,7 +536,7 @@ impl Runtime {
                         break;
                     };
                     let _backup_publication = runtime.backup_publication(&owner.subject.domain);
-                    Self::follow_new_readers(&service, owner);
+                    runtime.follow_readers(&service, owner);
                     runtime
                         .resynchronize_partition_followers(&service, owner)
                         .await;

@@ -248,11 +248,10 @@ impl OwnerAndFollower {
             .transport
             .register_handler::<BranchTablePageRequest, _, _>({
                 let runtime = owner.runtime.clone();
-                move |context, request| {
+                move |_context, request| {
                     let runtime = runtime.clone();
-                    let peer = context.peer_node_id().clone();
                     async move {
-                        let answer = runtime.answer_branch_table_page(&peer, &request);
+                        let answer = runtime.answer_branch_table_page(&request);
                         BranchOwnershipResponse {
                             result: answer.map_err(BranchExchangeRefusal::Operation),
                         }

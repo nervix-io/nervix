@@ -294,17 +294,15 @@ impl Runtime {
     /// every shared command stream is holding a branch placement request open.
     pub(crate) fn answer_branch_table_page(
         &self,
-        peer: &ClusterNodeName,
         request: &BranchTablePageRequest,
     ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
-        self.answer_branch_table_query(peer, &request.subject, request.version, request.offset)
+        self.answer_branch_table_query(&request.subject, request.version, request.offset)
     }
 
     /// Read a page without taking the owner's placement lock. The owner may be waiting for this
     /// answer while it holds that lock to bring a follower the complete table.
     fn answer_branch_table_query(
         &self,
-        peer: &ClusterNodeName,
         subject: &BranchPartitionSubject,
         version: Option<u64>,
         offset: u64,
@@ -326,7 +324,6 @@ impl Runtime {
         {
             return Err(RemoteOperationFailure::not_ready(subject_failure(subject)));
         }
-        service.note_reader(peer);
         // The owner's own view holds its complete table. Beside it, the view can count a branch the
         // table does not name, which is no answer.
         let branches = view.held;

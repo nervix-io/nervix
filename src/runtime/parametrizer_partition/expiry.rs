@@ -42,8 +42,9 @@ use crate::runtime::{ScheduledNodeTask, remote_dispatch::RemoteDispatcher};
 
 /// What an owner keeps from one expiry scan to the next about the nodes it asks.
 pub(super) struct BranchExpiry {
-    /// The other nodes that run a part of the domain's graph. Each can hold something of any
-    /// branch, so the owner decides nothing while one of them cannot answer.
+    /// The other nodes that run a part of the domain's graph, those that only listen for its input
+    /// included. Each can hold something of any branch, so the owner decides nothing while one of
+    /// them cannot answer.
     scheduled: Vec<ClusterNodeName>,
     /// Those who last said what they have in motion of the draining branches. A node that still
     /// finishes one of them says when it is done, for as long as its run lasts.
@@ -195,25 +196,26 @@ impl NodeRun {
         &self,
         branches: usize,
         answer: BranchOwnershipResponse,
-    ) -> Result<Vec<NodeWork>, BranchWorkError> {
+    ) -> error_stack::Result<Vec<NodeWork>, BranchWorkError> {
         let node = self.node.clone();
-        match answer.result {
+        let failure = match answer.result {
             Ok(BranchOwnershipAnswer::Work { reports }) if reports.len() == branches => {
-                Ok(reports.into_iter().map(work_of).collect())
+                return Ok(reports.into_iter().map(work_of).collect());
             }
-            Ok(_) => Err(BranchWorkError::UnexpectedAnswer { node }),
+            Ok(_) => BranchWorkError::UnexpectedAnswer { node },
             Err(BranchExchangeRefusal::RunsNoGraph) if self.row_holders.is_empty() => {
                 let done = NodeWork {
                     draining: true,
                     ..NodeWork::UNKNOWN
                 };
-                Ok(vec![done; branches])
+                return Ok(vec![done; branches]);
             }
-            Err(BranchExchangeRefusal::RunsNoGraph) => Err(BranchWorkError::WithoutGraphs { node }),
+            Err(BranchExchangeRefusal::RunsNoGraph) => BranchWorkError::WithoutGraphs { node },
             Err(BranchExchangeRefusal::Operation(failure)) => {
-                Err(BranchWorkError::Refused { node, failure })
+                BranchWorkError::Refused { node, failure }
             }
-        }
+        };
+        Err(Report::new(failure))
     }
 }
 
@@ -926,7 +928,8 @@ impl Runtime {
 }
 
 /// The nodes that can hold something of the partition's branches: this one, the others that run a
-/// part of the domain's graph, and those that only take input for it. `None` while one of the second
+/// part of the domain's graph or listen for its input, and those that follow the partition without
+/// that, as an entry point does whose node knows a later schedule. `None` while one of the second
 /// kind is not in the cluster, since nobody can tell then what it holds. A node of the third kind
 /// that left took what it held with it.
 fn nodes_with_branch_parts(
@@ -1013,9 +1016,7 @@ async fn ask_node(
         .request(node, question)
         .await
         .change_context_lazy(|| BranchWorkError::Unanswered { node: node.clone() })?;
-    asked
-        .work_told(references.len(), answer)
-        .map_err(Report::new)
+    asked.work_told(references.len(), answer)
 }
 
 /// Send `report` to `owner` until it answers, whatever the answer is: an owner that refuses it was

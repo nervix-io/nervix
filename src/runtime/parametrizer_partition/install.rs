@@ -16,6 +16,24 @@ use std::time::Duration;
 use super::*;
 use crate::registry::ExecutionNode;
 
+/// The nodes other than `local_node_id` that `revision` has run a part of its graph. A node that
+/// only listens for the graph's input is one of them, because records wait there as well.
+///
+/// Each of them receives every publication from the start. An entry point on any other node joins
+/// this set on its first place request and receives the complete table before the answer. A stopped
+/// or drained replica joins after promotion, when it can admit input again.
+fn scheduled_peers(
+    revision: &ExecutionRevision,
+    local_node_id: &ClusterNodeName,
+) -> Vec<ClusterNodeName> {
+    let mut peers = BTreeSet::new();
+    for node in revision.nodes.values() {
+        peers.extend(node.execution_nodes());
+    }
+    peers.remove(local_node_id);
+    peers.into_iter().cloned().collect()
+}
+
 impl Runtime {
     /// Apply a changed share before a scheduled owner resumes. A new owner has no local view yet;
     /// an existing owner publishes its removals after the registry has been persisted.
@@ -161,22 +179,7 @@ impl Runtime {
         revision: &ExecutionRevision,
         local_node_id: &ClusterNodeName,
     ) -> error_stack::Result<(), BranchOwnershipError> {
-        // Scheduled graph peers receive every publication. An entry point on another node joins
-        // this set on its first place request and receives the complete table before the answer.
-        // A stopped or drained replica joins after promotion, when it can admit input again.
-        let peer_set = revision
-            .nodes
-            .values()
-            .flat_map(|node| {
-                node.units
-                    .keys()
-                    .filter_map(|unit| node.unit_execution_node(*unit).cloned())
-            })
-            .collect::<BTreeSet<_>>();
-        let peers = peer_set
-            .into_iter()
-            .filter(|peer| peer != local_node_id)
-            .collect::<Vec<_>>();
+        let peers = scheduled_peers(revision, local_node_id);
         let mut expected = Vec::new();
         for node in revision.nodes.values() {
             let Some(declaration) = &node.parametrizer else {

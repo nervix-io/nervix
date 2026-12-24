@@ -368,6 +368,22 @@ impl ExecutionNode {
             self.is_primary_on(node)
         }
     }
+
+    /// Every cluster node [`Self::executes_on`] accepts, across every unit: each assigned node of a
+    /// node that runs on every cluster node, and otherwise each unit's primary, or each of its
+    /// assigned nodes when it has no primary.
+    pub(crate) fn execution_nodes(&self) -> BTreeSet<&ClusterNodeName> {
+        let mut nodes = BTreeSet::new();
+        for unit in self.units.values() {
+            match &unit.primary_node {
+                Some(primary) if !self.executes_on_every_cluster_node => {
+                    nodes.insert(primary);
+                }
+                Some(_) | None => nodes.extend(&unit.assigned_nodes),
+            }
+        }
+        nodes
+    }
 }
 
 /// A complete, in-memory revision; every plan and assignment comes from the same schedule.
@@ -1105,6 +1121,33 @@ mod tests {
         )
         .with_resolved_parametrization(Some(ResolvedParametrization::unparametrized()));
         ScheduledDomain::new(named(domain), vec![schema, relay], Vec::new())
+    }
+
+    /// Which nodes execute a graph node is told in two ways, by asking about one node and by
+    /// listing them all. Both say the same of a node with a primary, of one that has none, and of a
+    /// listener, which executes wherever it is assigned.
+    #[test]
+    fn the_execution_nodes_are_exactly_the_nodes_an_entity_executes_on() {
+        let cluster = ["node-1", "node-2", "node-3"].map(named::<ClusterNodeName>);
+        let [owner, replica, _] = cluster.clone();
+        let assigned = vec![owner.clone(), replica.clone()];
+        for (primary, listens, expected) in [
+            (Some(owner.clone()), false, vec![&owner]),
+            (None, false, vec![&owner, &replica]),
+            (Some(owner.clone()), true, vec![&owner, &replica]),
+            (None, true, vec![&owner, &replica]),
+        ] {
+            let mut scheduled = schedule(nonzero!(2usize));
+            relay_placement(&mut scheduled).place_every_unit(primary, assigned.clone());
+            let revision = ExecutionRevision::from_scheduled(&scheduled)
+                .assured("the fixture schedules a complete domain");
+            let mut entity = revision.nodes[&relay()].clone();
+            entity.executes_on_every_cluster_node = listens;
+
+            let executing = cluster.iter().filter(|node| entity.executes_on(node));
+            assert_eq!(entity.execution_nodes(), executing.collect());
+            assert_eq!(entity.execution_nodes(), expected.into_iter().collect());
+        }
     }
 
     #[test]

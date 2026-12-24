@@ -32,7 +32,7 @@ use super::{
 const TENANTS: [&str; 4] = ["acme", "beta", "delta", "gamma"];
 
 /// The nodes that follow the partition. The first two are in its schedule. The last one runs an
-/// entry point, and follows once it asked the owner for a branch.
+/// entry point, and follows once it asked the owner for a branch or its sessions read one.
 const FOLLOWING: [&str; 3] = ["node-2", "node-3", ENTRY_POINT];
 const ENTRY_POINT: &str = "node-4";
 
@@ -139,6 +139,12 @@ enum Event {
     Rescheduled,
     /// The entry point asks the owner for the first time.
     EntryPointEnrolls,
+    /// The owner sees that sessions on a follower's node read the partition's branches. The node
+    /// itself says nothing.
+    SessionsRead {
+        #[generator(0..FOLLOWING.len())]
+        follower: usize,
+    },
     /// The owner's node restarts, and goes on from the registry it stored last.
     OwnerRestarts,
 }
@@ -441,6 +447,9 @@ impl Partition {
                 if self.follower(ENTRY_POINT).runs_graphs {
                     self.owner.followers.enroll(&node(ENTRY_POINT));
                 }
+            }
+            Some(Event::SessionsRead { follower }) => {
+                self.owner.followers.follow(&node(FOLLOWING[follower]));
             }
             Some(Event::OwnerRestarts) => {
                 let stored = self.nodes.stored.lock().clone();
@@ -853,6 +862,31 @@ fn a_new_schedule_brings_every_follower_the_complete_table_again() {
         Table::held_by(&partition.follower("node-2").service),
         Some(Table::of_owner(&partition.owner))
     );
+}
+
+/// A node whose sessions read the partition's branches asks its owner for nothing. The owner
+/// brings it the complete table all the same. What it knows of a node that follows already stays,
+/// because no news came from there.
+#[test]
+fn a_node_that_follows_for_its_sessions_gets_the_table_without_asking() {
+    let mut partition = Partition::start();
+    partition.place("acme", Troubles::default());
+
+    partition.owner.followers.follow(&node(ENTRY_POINT));
+    partition.look_after_followers(Troubles::default());
+    assert_eq!(
+        Table::held_by(&partition.follower(ENTRY_POINT).service),
+        Some(Table::of_owner(&partition.owner))
+    );
+
+    partition.follower("node-3").restart(false);
+    partition.place("beta", Troubles::default());
+    let known = FOLLOWING.map(|name| partition.known(name));
+    for name in FOLLOWING {
+        partition.owner.followers.follow(&node(name));
+    }
+    assert_eq!(FOLLOWING.map(|name| partition.known(name)), known);
+    assert!(known.contains(&FollowerTable::WithoutGraphs));
 }
 
 /// An entry point follows the partition once it enrolled, and gets the complete table first.

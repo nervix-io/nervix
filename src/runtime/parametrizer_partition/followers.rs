@@ -78,9 +78,15 @@ impl PartitionFollowers {
     pub(super) fn reschedule(&mut self, nodes: &[ClusterNodeName]) {
         self.tell_all_again();
         for node in nodes {
-            self.tables
-                .entry(node.clone())
-                .or_insert(FollowerTable::Unconfirmed);
+            self.follow(node);
+        }
+    }
+
+    /// Add `node` to the followers. What the owner knows of one that follows already stays, because
+    /// `node` itself said nothing.
+    pub(super) fn follow(&mut self, node: &ClusterNodeName) {
+        if !self.tables.contains_key(node) {
+            self.tables.insert(node.clone(), FollowerTable::Unconfirmed);
         }
     }
 

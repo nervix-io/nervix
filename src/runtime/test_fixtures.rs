@@ -560,7 +560,8 @@ pub(super) async fn attach_loopback_cluster_over(
 
 /// The owner of a partition on another node, which takes every question about its branches and
 /// answers none, as an owner does that is itself held up while its connection stays alive. It
-/// answers the questions for its table once a test gives it one.
+/// answers the questions for its table once a test gives it one, and refuses every question once
+/// its node lost its graphs.
 pub(super) struct SilentOwner {
     pub(super) node: ClusterNodeName,
     /// The transport of the node beside the owner, which hears of the owner's departure.
@@ -584,6 +585,7 @@ impl SilentOwner {
         let (asking, asked) = watch::channel(false);
         let asking_for_table = asking.clone();
         let (without_graphs, runs_no_graph) = watch::channel(false);
+        let has_no_table = runs_no_graph.clone();
         transport
             .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
                 move |_context, _request| {
@@ -607,14 +609,22 @@ impl SilentOwner {
                 move |_context, _request| {
                     asking_for_table.send_replace(true);
                     let mut answers = answers.clone();
+                    let mut has_no_table = has_no_table.clone();
                     async move {
-                        let table = match answers.wait_for(Option::is_some).await {
-                            Ok(table) => table.clone(),
-                            Err(_) => None,
+                        let answer = nervix_primitives::select! {
+                            biased;
+                            lost = has_no_table.wait_for(|lost| *lost) => match lost {
+                                Ok(_) => Some(Err(BranchExchangeRefusal::RunsNoGraph)),
+                                Err(_) => None,
+                            },
+                            table = answers.wait_for(Option::is_some) => match table {
+                                Ok(table) => table.clone().map(Ok),
+                                Err(_) => None,
+                            },
                         };
-                        match table {
-                            Some(table) => BranchOwnershipResponse { result: Ok(table) },
-                            // The test ended without a table.
+                        match answer {
+                            Some(result) => BranchOwnershipResponse { result },
+                            // The test ended before the owner had an answer.
                             None => std::future::pending().await,
                         }
                     }
