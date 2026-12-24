@@ -222,7 +222,8 @@ impl OwnedBranch {
             .answer_state_sync_request(self.admitted_request(), after)
             .await
             .assured("the state store takes every write of the check")?
-            .describe();
+            .describe()
+            .await;
         assert_describes_its_save(&described);
         Some(described)
     }
@@ -398,7 +399,7 @@ async fn replicas_beside_a_guest_that_goes_on(branch: OwnedBranch) {
             let Some(fetched) = fetched else {
                 panic!("the node no longer holds {described:?}, which it described last");
             };
-            assert_eq!(fetched.describe(), described);
+            assert_eq!(fetched.describe().await, described);
         }));
     }
     for saved in 2..=SAVES {

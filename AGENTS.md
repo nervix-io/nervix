@@ -155,10 +155,10 @@ ownership. State the target contract and name any contradiction and the layer it
   stores a revision before it offers it to another node, and every copy it keeps for another node
   (a replica's checkpoint, a prepared handoff or forced recovery, a Kafka start offer or seed, an
   ingestor layout's projected checkpoint) lives in its state store. A copy crosses the interconnect
-  as a stream of bulk chunks, read from the sender's store and written to the receiver's store as
-  each chunk arrives, so no side reserves memory for the whole copy; only a node that decodes a
-  copy, to run its unit or to project or apply it, reserves the copy's exact size, once, before it
-  reads the copy. [Cluster
+  as a stream of bulk chunks, read from the store or from a save the sender already holds and
+  written to the receiver's store as each chunk arrives, so no side reserves memory for the whole
+  copy; only a node that decodes a copy, to run its unit or to project or apply it, reserves the
+  copy's exact size, once, before it reads the copy. [Cluster
   Interconnect](docs/src/interconnect.md#membership-consensus-and-bulk-transfer) owns the transfer.
 - The registry validates domains, references, schemas, branches, capabilities and execution
   contracts before a graph becomes active.

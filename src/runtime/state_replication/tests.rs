@@ -1942,7 +1942,7 @@ async fn state_sync_request_returns_latest_snapshot_only_when_lsm_advances() {
         .await
         .expect("initial state sync request should succeed")
         .expect("an explicit empty checkpoint should be returned");
-    assert_eq!(initial.describe().lsm, 0);
+    assert_eq!(initial.describe().await.lsm, 0);
     let unchanged_initial = runtime
         .capture_state_checkpoint(&placement, Some(0))
         .await
@@ -1970,7 +1970,7 @@ async fn state_sync_request_returns_latest_snapshot_only_when_lsm_advances() {
         .await
         .expect("state sync request should succeed")
         .expect("snapshot should be returned");
-    assert_eq!(first.describe().lsm, lsm);
+    assert_eq!(first.describe().await.lsm, lsm);
 
     let none = runtime
         .capture_state_checkpoint(&placement, Some(lsm))
@@ -2052,7 +2052,7 @@ async fn an_owner_reads_storage_only_for_a_placement_it_holds_no_state_for() {
         .await
         .expect("a stored checkpoint answers")
         .expect("storage holds a newer checkpoint of a placement without state");
-    assert_eq!(stored.describe().lsm, 3);
+    assert_eq!(stored.describe().await.lsm, 3);
     let nothing_newer = runtime
         .capture_state_checkpoint(&unheld, Some(3))
         .await

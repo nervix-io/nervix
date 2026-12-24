@@ -1096,7 +1096,7 @@ async fn a_repeated_forget_tells_the_followers_that_the_first_one_did_not_reach(
 async fn a_branch_is_forgotten_only_after_a_cut_that_asked_before_it() {
     let (node, moving) = KeyToMove::start().await;
     let cut = node.runtime.hold_backup_cut(&domain("default"));
-    let mut forget = pin!(node.ask(moving.claim(PartitionClaimStep::Forget)));
+    let mut forget = pin!(node.ask(moving.forget()));
     assert!(
         forget.as_mut().now_or_never().is_none(),
         "the former partition waits for the cut"
@@ -1105,12 +1105,7 @@ async fn a_branch_is_forgotten_only_after_a_cut_that_asked_before_it() {
 
     drop(cut);
 
-    assert_eq!(
-        forget.await,
-        Ok(PartitionTransitionAnswer::Claim(
-            PartitionClaimOutcome::Forgotten
-        ))
-    );
+    assert_eq!(forget.await, Ok(PartitionTransitionAnswer::Forgotten));
     assert!(!node.holds(moving.holder, &moving.key).await);
 }
 
