@@ -22,8 +22,8 @@
         lifecycle,
         reason = "a unit publishes its holdings when it starts and whenever a key it holds \
                   outside its partition is released, forgotten, expires or is claimed, and when a \
-                  key's first input parks or its parked input is released; no record path reaches \
-                  this registry"
+                  key's input begins to wait for its claim or waits no more; no record path \
+                  reaches this registry"
     )
 )]
 
@@ -98,7 +98,7 @@ pub(super) struct UnitHoldings {
     pub(super) claimed: u64,
     /// The keys whose claim the unit has in flight: each still has its state in another unit.
     pub(super) claiming: u64,
-    /// The keys whose input the unit parks while it finds or claims them.
+    /// The keys whose input waits while the unit finds or claims them.
     pub(super) waiting: u64,
     /// How many of `misplaced` the unit released and keeps until it is told to forget them.
     pub(super) released: u64,
@@ -242,10 +242,10 @@ impl PartitionHoldingsRegistry {
         PartitionTransitionDrainStatus { units }
     }
 
-    /// Waits until every unit of `asked` publishes holdings for `parametrizer` in `epoch` that hold,
-    /// claim and park nothing outside their partition, and returns them. A unit that has published
-    /// nothing in the epoch yet is waited for like one that still holds a key. Only the registry's
-    /// own changes wake the wait, and a wait that is dropped leaves nothing registered.
+    /// Waits until every unit of `asked` publishes holdings for `parametrizer` in `epoch` that name
+    /// no key held, claimed or waited for outside their partition, and returns them. A unit that has
+    /// published nothing in the epoch yet is waited for like one that still holds a key. Only the
+    /// registry's own changes wake the wait, and a wait that is dropped leaves nothing registered.
     async fn settled(
         &self,
         domain: &DomainName,
@@ -668,12 +668,12 @@ impl HoldingsTracker {
     }
 
     /// Publishes the unit's holdings with `claiming` claims in flight and `waiting` keys whose input
-    /// it parks.
+    /// waits for the unit to find or claim them.
     pub(super) fn publish(&self, claiming: usize, waiting: usize) {
         let claiming =
             u64::try_from(claiming).assured("a unit claims fewer keys at once than it can address");
         let waiting =
-            u64::try_from(waiting).assured("a unit parks fewer keys at once than it can address");
+            u64::try_from(waiting).assured("a unit awaits fewer keys at once than it can address");
         self.publication.publish(UnitHoldings {
             parametrizer: self.parametrizer.clone(),
             epoch: self.epoch,
@@ -743,9 +743,9 @@ impl Runtime {
         }
     }
 
-    /// The holdings `units` publish for `parametrizer` in `epoch`, once every one of them holds,
-    /// claims and parks nothing outside its partition: a leader's question about the units this node
-    /// runs of a partition transition.
+    /// The holdings `units` publish for `parametrizer` in `epoch`, once none of them holds, claims or
+    /// waits for a key outside its partition: a leader's question about the units this node runs of a
+    /// partition transition.
     pub(crate) async fn settled_partition_holdings(
         &self,
         domain: &DomainName,

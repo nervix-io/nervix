@@ -53,7 +53,12 @@ fn unit_reading(relays: &TenantRelays) -> RelayBranchReaders {
 
 /// The task of the branch `name` in its lifetime `incarnation` begins to read.
 fn branch_reading(unit: &RelayBranchReaders, name: &str, incarnation: u64) -> RelayBranchFanIn {
-    unit.bind(&tenant(name), Some(incarnation))
+    unit.attach(part_read(unit, name, incarnation))
+}
+
+/// The part that the task of the branch `name` in its lifetime `incarnation` reads.
+fn part_read(unit: &RelayBranchReaders, name: &str, incarnation: u64) -> PartUse {
+    unit.part_of(&tenant(name), incarnation)
         .expect("the partition is installed here")
 }
 
@@ -268,10 +273,7 @@ async fn a_late_batch_of_an_earlier_lifetime_stays_ahead_of_what_its_sender_sent
     );
     assert_eq!(waiting(&unit), [tenant("acme"), tenant("acme")]);
 
-    assert!(
-        unit.hand_on(&tenant("acme"), Some(2))
-            .expect("the partition is installed here")
-    );
+    assert!(unit.hand_on(&part_read(&unit, "acme", 2)));
     assert_eq!(waiting(&unit), []);
     assert_eq!(read(&mut acme), 1);
     assert_eq!(read(&mut acme), 2);
