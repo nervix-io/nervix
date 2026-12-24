@@ -974,6 +974,13 @@
           "run": ["moved-branch", "--nodes", "3"]
         },
         {
+          "id": "replaced-state",
+          "shard": 13,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a replica that got no more copies once a graph node's state was replaced: by a schema change taken back, a new deduplication key, another model version or a guest state reset",
+          "run": ["replaced-state"]
+        },
+        {
           "id": "held-rows",
           "shard": 15,
           "budget_minutes": 12,
