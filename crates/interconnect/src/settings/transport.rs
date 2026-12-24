@@ -109,7 +109,8 @@ impl SettingDefinition for ConnectionSetupTimeout {
 
 /// The node's `interconnect-reconnect-backoff`: the first pause of every retry towards another
 /// node, a redial, a request sent again and a relay cancellation asked again, and the least spacing
-/// between two dials of one pool slot.
+/// between two dials of one pool slot by its peer's name, and between two to one address the peer
+/// announced.
 pub struct ReconnectBackoff;
 impl SettingDefinition for ReconnectBackoff {
     type Class = NodeCapabilities;

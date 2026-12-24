@@ -1653,6 +1653,24 @@ impl Transport {
         self.inner.register_outbound_target(node_id, endpoint);
     }
 
+    /// Take `target`'s address as the one `node_id` announced for itself in an exchange that
+    /// authenticated it.
+    ///
+    /// While membership holds the node live and dialling its registered endpoint does not lead to
+    /// it, its pool dials this address too, and authenticates the node there against the same
+    /// endpoint. An address announced for an endpoint the node is not registered at changes
+    /// nothing.
+    pub fn note_announced_address(&self, node_id: &ClusterNodeName, target: &PeerTarget) {
+        self.inner.note_announced_address(node_id, target);
+    }
+
+    /// Take `target`'s address as the one other members report for `node_id`. The pool uses it as
+    /// [`Self::note_announced_address`] describes until the node announces one itself. From then on
+    /// a report changes nothing, because it can still name the address of an earlier run.
+    pub fn note_reported_address(&self, node_id: &ClusterNodeName, target: &PeerTarget) {
+        self.inner.note_reported_address(node_id, target);
+    }
+
     /// Add `node_id`'s pool target at `endpoint` only when the node has no target, and return the
     /// endpoint the node is dialled at afterwards: `endpoint`, or the one it already had. Unlike
     /// [`Self::register_outbound_target`], this never moves a node, so restoring the route to an
