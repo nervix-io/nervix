@@ -4910,7 +4910,9 @@ its customer lay in.
 
 In front of the deduplicator, a junction collects each customer's orders with a long `FLUSH EACH` and
 a small `MAX BATCH SIZE`. A short order therefore waits there, and a long one fills the batch and
-leaves at once. That is how an order overtakes one that Nervix read before it.
+leaves at once. That is how an order overtakes one that Nervix read before it. The source reads in
+`MODE NO ACK`, because one that waits for acknowledgements reads no further order of a partition
+while an earlier one waits in the junction.
 
 **The customers.** There are 64, sixteen in each of the four partitions the topic starts with. When
 the topic has eight, a customer of partition `p` belongs to partition `p + 4`. Half of the customers

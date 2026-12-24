@@ -5,6 +5,8 @@ BEGIN;
 // junction in front of it collects each customer's orders until they fill a batch. So a short order
 // waits there while a long one passes at once, and an order the producer wrote later, to another
 // partition of the topic, can reach the deduplicator before one that Nervix read earlier.
+// The source reads on without waiting for acknowledgements. Otherwise an order that waits in the
+// junction would hold back every later order of its partition.
 
 CREATE SCHEMA grown_order (
   event_id STRING,
@@ -51,7 +53,7 @@ CREATE KAFKA CLIENT grown_destination
   };
 
 CREATE KAFKA TOPIC INGESTOR grown_in
-  FROM grown_source TOPIC 'chaos_grown_input' OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION MODE ACK PARALLEL MAX 64 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  FROM grown_source TOPIC 'chaos_grown_input' OFFSET BY DOMAIN INSTANCES PER TRANSPORT PARTITION MODE NO ACK ON QUIESCE SUSPEND
   DECODE USING grown_order_json
   TO grown_arrived
     INHERIT ALL
