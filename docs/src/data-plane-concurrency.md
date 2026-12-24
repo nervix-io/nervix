@@ -902,9 +902,13 @@ The concurrent map inventory records their lifecycle registration, observation a
 ### Server endpoint intake
 
 `EndpointIntakeRoutes` owns one immutable table. It holds the published routes by host and path,
-each with the definition of every domain that declares it and the seats of the ingestors it reaches.
-Beside them it holds every seat whose ingestor goes on, whether a route shows it or not, with the
-definition its connections opened under. Definitions and seats change apart. A revision publishes
+each with the one domain that owns it, that domain's definition and the seats of the ingestors it
+reaches, all of them that domain's. A hostname belongs to one domain, so a revision declares each
+host and path for one domain; where state from before that rule holds two, the first in name order
+owns the route, and a route that stays as it was keeps its owner. Beside the routes the table holds
+every seat whose ingestor goes on, whether a route shows it or not, with the definition its
+connections opened under. A seat goes on a route only once the route's owner is the ingestor's
+domain. Definitions and seats change apart. A revision publishes
 what all domains of the node declare in one step, at the end of the pass over them, and an
 ingestor's bind, hand-over or end changes the ingestor's own seats. The table derives from both
 what a route reaches. No route keeps a seat its definition no longer names, and no teardown, retry
@@ -936,7 +940,7 @@ a pass succeeds. All other routes follow the revision at once.
 
 Endpoint definitions carry `EndpointKind` through activation and route publication. Its WebSockets
 variant carries the optional prepared signaling protocol, and request classification derives from
-that same kind. A retained route therefore retains its selected kind and signaling allocation
+that same kind. A retained route therefore retains its owner's kind and signaling allocation
 alongside the seats of the ingestors it reaches. The route-table and acknowledgement Shuttle checks
 construct these typed definitions and exercise their publication and intake owners.
 
@@ -1030,15 +1034,15 @@ frame is refused for the whole route in the same way.
 
 The ingestor's end removes its quiesce control, which discards what it kept, and ends its seats,
 whoever has them. That happens when a statement drops the ingestor or replaces it with another
-entity, when an applied schedule no longer runs it on this node, and when its domain stops or goes. An
-ingestor that ran on only for a hostname its domain gave up ends once the hostname passed on, or as
-soon as its copy stops.
-The expiry of an entity hold only releases the quiesce, so an alteration that outlasts its hold
-loses nothing the quiesce kept. A paused domain's rebuild leaves the domain's routes published from
-the stop of its execution to the publication that ends the installation. That one keeps a stand-in as
-long as the domain declares one of its routes, and ends it otherwise. A rebuild that ends without
-installing withdraws the domain's routes as a stop does and leaves each ingestor's quiesce, with what
-it kept, to the attempt that follows it. No attempt follows once the schedule
+entity, when an applied schedule no longer runs it on this node, and when its domain stops or goes.
+An ingestor that ran on only for a hostname its domain gave up ends once the hostname passed on, or
+as soon as its copy stops. The expiry of an entity hold only releases the quiesce, so an alteration
+that outlasts its hold loses nothing the quiesce kept. That is the rule for [every ingestor
+unit](#what-a-pause-keeps-for-the-next-copy). A paused domain's rebuild leaves the domain's routes
+published from the stop of its execution to the publication that ends the installation. That one
+keeps a stand-in as long as the domain declares one of its routes, and ends it otherwise. A rebuild
+that ends without installing withdraws the domain's routes as a stop does and leaves each ingestor's
+quiesce, with what it kept, to the attempt that follows it. No attempt follows once the schedule
 lacks the domain or the ingestor, so applying that schedule ends the quiesce.
 
 The unit that stops its source waits for the closed tracker to empty before stopping its routes. An
@@ -3182,10 +3186,8 @@ end the domain's clock, or replace the unit's graph, under a row still on its wa
 intake that opened the group stays with the group, so an open group counts as one item however many
 intakes filled it. What quiesces a unit makes its open group due at once, and the host flushes the
 group before it waits for input or for another attempt at its transport, so a drain waits for
-neither. A payload the unit's `RATE LIMIT` allowance still holds back is not admitted, and not
-counted. An operation that ends the unit meanwhile drops that payload, which loses it where the
-source counts it as delivered. [Deliver a record that a rate limit holds back when a STOP, a move or
-an alteration begins](https://app.clickup.com/t/1k5v1m796xp) records it.
+neither. The rate limiter judges each payload as part of intake. It consumes excess as a
+throttled refusal, leaving the admitted work to finish through the planned operation.
 
 A request an ingestor lets in is the ingestor's work until the last of its rows is handed to the
 ingestor's routes, however long its body takes to decode or a route takes to accept it. An endpoint
@@ -4353,10 +4355,10 @@ A read lasts until the host has taken in everything the read returned, and ends 
 returned nothing. The host counts what it takes in as its unit's work before the read ends, so a
 drain that looks at the reads first and at the work second misses neither. The read covers nothing
 that comes after the intake: no acknowledgement, no confirmation on the transport and no wait before
-another attempt. It does not cover the time a [`RATE LIMIT`
-allowance](#ingestor-rate-limit-allowances) holds a payload back either. So a drain waits for the
-answer to a read the loop has already [cancelled](./connector-contract.md#interrupted-reads) and for
-the intake of what it returned, and never for the source to send something.
+another attempt, including a pre-read [`RATE LIMIT` allowance](#ingestor-rate-limit-allowances)
+wait. A drain waits for the answer to a read the loop has already
+[cancelled](./connector-contract.md#interrupted-reads) and for the intake or refusal of what it
+returned.
 
 Every operation that waits for an ingestor asks this one question. A domain stop, a shutdown's save,
 a backup's cut and a paused domain's drain ask whether the ingestor has stopped admitting. An entity
@@ -6081,6 +6083,7 @@ A family of names means each member runs independently through the recipe.
 | Broker ingestor reconnect (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector.rs`) | `shuttle_a_reconnect_discards_rejections_the_broker_redelivers` loses the connection of a `broker_redelivered` ingestor at any point, once or twice, while the host loop acknowledges two messages one at a time. The host never asks a connection to acknowledge or reject a delivery of a lost one. Every message is acknowledged exactly once, on the connection that delivered it, and each rejection a lost connection failed is discarded and counted exactly once. The check fails under a loop that retries the failed rejection after the reconnect. |
 | Broker ingestor read interruption (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector_read.rs`, `src/runtime/ingestors/connector.rs`) | `shuttle_an_interrupted_broker_read_hands_the_host_every_message_it_took` lets a stop, or a suspension of intake, meet the broker loop at any point while its ingestor gathers a batch of up to three messages from a transport that delivers two. The host cancels the read and awaits it rather than dropping it: every message the ingestor took reaches the host's intake exactly once, and before the ingestor is suspended or closed, and the ingestor is never asked to read, suspend or close while a read the host dropped is still in flight. The check fails under a loop that drops the read it stops waiting for. |
 | Unacknowledged intake accounting (`src/runtime/ingestors/composition_shuttle_tests.rs`; `src/runtime/ingestors/connector.rs`, `src/runtime/ingest_group.rs`) | `shuttle_a_payload_a_composed_unit_read_stays_in_hand_until_its_route_holds_it` composes a unit through the production path, hands it one payload its transport never presents again, and reads the unit's admitted work at any point while a stop of its domain engages and is called off. Once a reading found the payload, every later one finds it until its route holds its row. `shuttle_a_stops_drain_finds_a_replayed_payload_or_leaves_it_retained` engages the stop around the replay of a payload an ended pause had retained. When the stop's drain first reads no admitted work, the payload has reached its route or is still retained; no row reaches the route afterwards while the stop lasts, and the payload arrives exactly once after the stop is called off. The first check fails under a group that stops counting once its payload is decoded, and the second under a replay that counts nothing. |
+| What a pause kept for the next copy (`src/runtime/ingestors/kept_payload_shuttle_tests.rs`; `src/runtime/entity_gate.rs`, `src/runtime/ingestor_start.rs`, `src/runtime/ingestor_quiesce.rs`, `src/runtime/ingestors/connector.rs`, `src/runtime/ingestors/connector_retained.rs`) | Each check starts a unit through the production path, and a pause of it retains three payloads. `shuttle_what_a_pause_kept_for_a_unit_reaches_its_next_copy` and `shuttle_what_a_pause_kept_for_a_unit_that_acknowledges_reaches_its_next_copy` end the hold behind the pause at any point while the copy stops and the next one starts. The next copy delivers every retained payload exactly once, in the order they arrived and before the payload it reads itself; nothing is dropped and nothing stays behind. In the first check nothing acknowledges what the unit reads, and one more payload that the first copy read as the pause ended arrives too. `shuttle_what_a_pause_kept_goes_ahead_of_what_its_unit_reads_as_the_pause_ends` lets one more payload reach the running copy as the pause ends, and it arrives after the retained ones. These three decode in the loop and in a job of its own, for which the loop waits. `shuttle_a_batch_that_meets_the_end_of_its_pause_keeps_its_order` ends the pause at any point while the host takes in an acknowledged batch of three payloads, which arrive in their order. The checks fail under a hold release or a stop of the copy that ends the control, under a copy that starts with a control of its own, under a host that takes in what it has in hand ahead of what is retained, and under a stop that cuts unacknowledged input the copy has begun to decode. |
 | The last read of a quiesced ingestor (`src/runtime/ingestors/intake_drain_shuttle_tests.rs`; `src/runtime/ingestor_quiesce_reads.rs`, `src/runtime/ingestors/connector.rs`, `src/runtime/ingestors/connector_paced.rs`) | Each check composes a unit through the production path, presents one payload to its transport and begins one of six planned operations meanwhile: a domain stop, a shutdown, the rebuild of a paused domain, a backup's cut, an alteration or a planned move. The host sees the payload as soon as the unit took it, or only after the operation's drain looked at the node once, as when a connector decodes a whole answer on the loop's own task. The check drives that operation's production drain, and requires that no row reaches the route after the drain first found nothing left. Once the operation is called off, the payload arrives exactly once. `shuttle_a_drain_waits_for_what_a_broker_unit_is_reading` covers a Kafka and a NATS subject unit whose pause suspends them, `shuttle_a_drain_waits_for_what_an_acknowledging_unit_is_reading` a Kafka unit that waits for acknowledgements and an MQTT unit whose pause retains what it goes on reading, `shuttle_a_drain_waits_for_what_a_polled_unit_is_reading` a paced HTTP request unit, and `shuttle_a_drain_meets_a_unit_that_reads_through_its_pause` a NATS subject and an HTTP request unit whose pause already retained the payload. `shuttle_an_operation_finds_a_row_on_its_way_out_of_a_read` moves rows from their reads' count to the unit's work while the operation looks at the node again and again, and requires that no look finds nothing. `shuttle_a_pause_finds_a_payload_in_hand_or_decides_on_it` hands the host of a NATS subject unit, and of an MQTT unit that waits for acknowledgements, payloads while a pause begins that lets the unit read on, and requires that no row of a payload reaches the route once a look at the paused unit found nothing in hand. |
 | Broker ingestor rate-limit hold (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector_read.rs`, `src/runtime/ingestors/connector.rs`) | `shuttle_a_spent_allowance_holds_the_broker_loop_back_through_a_quiesce_until_it_returns_or_the_ingestor_stops` runs the production broker loop while the allowance is spent and a message waits in the transport. The connector services the transport without taking the message. A quiesce change cancels that service, brings the loop back to ask for its budget again and starts fresh maintenance while the allowance remains spent. After the allowance returns, the service ends and the loop reads the waiting message. A stop cancels maintenance and closes the connector before the hold's deadline. The check observes the order of maintenance, read and close across those transitions. |
 | Relay dispatch gate and fan-out (`src/runtime/relay_channel_shuttle_tests.rs`) | `shuttle_dispatch_permits_never_overlap_a_quiescent_lease_and_release_frees_every_waiter`, `shuttle_overlapping_gate_leases_all_release_before_dispatch_resumes`, `shuttle_expired_gate_fence_frees_every_waiter_without_reporting_quiescence`, `shuttle_canceled_dispatch_returns_its_permit_to_the_gate_fence`, and `shuttle_dispatches_parked_behind_a_lease_wake_only_on_its_release` hold the fence, lease, expiry, cancellation, and waiter contract; in-flight dispatches drain before quiescence. `shuttle_capacity_shrink_keeps_buffered_batches_and_wakes_publishers_after_the_drain`, `shuttle_capacity_growth_admits_waiting_publishers_without_a_take`, `shuttle_publishers_wait_for_the_slowest_consumer_and_skip_consumers_that_leave`, and `shuttle_losing_every_consumer_delivers_or_returns_the_waiting_batch` keep queued batches across capacity changes, release waiting publishers, and return or deliver each batch when receivers leave. |
@@ -6400,6 +6403,54 @@ checkpoint locks. These are lifecycle and interleaving claims; no new cross-loca
 protocol is introduced. The concurrent-map ledger records preparation, observation and retirement
 frequency for each affected registry, including the execution-owned immutable MQTT client cache.
 
+### What a pause keeps for the next copy
+
+A unit's quiesce control, with the payloads its `ON QUIESCE` mode retained, lasts as long as the
+node runs the unit. A copy of the unit only borrows it. When a statement replaces the copy, the copy
+that stops leaves the control registered with everything in it, and the next one takes it over with
+the mode of its own definition. The same holds when a copy stops before it has delivered what an
+earlier pause retained.
+
+The end of a hold ends the pause and nothing else. A hold ends at its deadline,
+`ENTITY_GATE_DEADLINE`, whether or not the next copy runs by then. The release takes the hold's
+cause off the exact control the hold engaged. It reads no registry and decides nothing from the
+copies that run, so it cannot race the stop of one copy or the start of the next. A copy that starts
+later finds an open control and replays what it retains.
+
+A control ends once, with its unit, and whoever ends it reports how many payloads it discarded:
+
+| The unit ends because | Where the count is reported |
+| --- | --- |
+| a statement drops its ingestor, or replaces it with one of another entity | in the statement's answer, as retained payloads |
+| its domain stops | in the answer of the `STOP`, as `discarded with the ingestor session` |
+| its node shuts down | in the warning about what the shutdown cut, of kind `ingestor_pause_buffer` |
+| an applied schedule no longer runs it on this node, because another node owns it now or its ingestor has fewer instances | in a warning on this node, with the ingestor and the unit |
+
+A changed unit layout withdraws the metric series of the units it stops, but for the four of a
+control that goes on, which it writes until its unit leaves the node. Those leave with the unit.
+
+What a pause retained goes ahead of everything the unit reads after it. The loops replay before they
+read, but a pause can also end while a loop has input in hand that it read last. The host therefore
+delivers what the control still retains first, and only then reads the decision it takes the input
+in under. A pause that begins meanwhile ends that delivery and decides on the input behind what is
+still retained, and a stop ends it too. One decision takes in the whole of an acknowledged batch, so
+a pause that ends between two of its messages lets neither pass the other. Such a batch is
+dispatched as ingest groups of its own, so the host first hands on the rows a replay left in the
+open group.
+
+A copy that stops can have input in hand that nothing acknowledges and that its transport therefore
+never presents again. The host hands it to the control as a pause would, behind everything retained
+and within the bound and the overflow policy of a `BUFFER ... ON OVERFLOW` mode, and the next copy
+delivers it. Input of which some messages were already decoded is work in motion instead. The copy
+delivers the rest of it before it ends, as it does with a payload it replays, because the next copy
+could not tell which part is missing. What still ends with the copy is a polled answer whose body is
+arriving, and input not decoded yet that meets any other mode, a stop of the domain, a shutdown or
+an ownership handoff. An acknowledged batch stays unconfirmed, and its transport presents it again.
+
+The checks in `src/runtime/ingestors/kept_payload_shuttle_tests.rs` hold these rules over the
+production loop, host, control and hold release; see [Protocols and their
+checks](#protocols-and-their-checks).
+
 ## Independent Emitter Instances
 
 Emitter tasks are keyed by `NodeUnitRef`, and the emitter status, readiness, confirmation-wait,
@@ -6493,18 +6544,19 @@ borrow it exclusively, so the allowance takes no lock and publishes nothing; the
 program-rejection counters are children the unit resolves when it starts and withdraws with its
 other series. No shared map is reached by a read, a payload or a hold.
 
-A wait for the allowance is a deadline on the boundary's timer, after which its owner asks the
-allowance again. The broker loop holds before a read while the allowance admits nothing, and ends
-the hold at once for a quiesce change or a stop, servicing its ingest group's flush cadence
-meanwhile; an intake that holds a payload already read flushes its open group at once when the unit
-is quiesced and goes on holding the payload, while a stop ends it and leaves the batch's positions
-unconfirmed. The loop's read is not underway for the length of either hold, so no drain waits for an
-allowance to return. It counts again before an intake goes on after its hold.
+A source-holding broker loop may wait for allowance before starting a read. Its timer ends at the
+allowance deadline or an intake change, and the loop services its ingest group's flush cadence
+meanwhile. The read count starts only when the loop asks the transport. At intake an excess
+payload becomes a `THROTTLED` refusal, so the read and its batch settlement can finish without
+waiting for allowance. A client producer's worker applies the same immediate decision to each
+batch it takes.
+
 `shuttle_a_spent_allowance_holds_the_broker_loop_back_through_a_quiesce_until_it_returns_or_the_ingestor_stops`
-explores that protocol over the production loop. The allowance's own exclusive transactions keep
-the engine's Shuttle and Loom evidence, and `rate-limit-capacity` holds the read budget's capacity
-equal to what admission takes at the same instant. The host path is async and takes no tracked
-lock, so the Deloxide detector does not see it.
+exercises the pre-read wait. `shuttle_planned_operations_settle_an_excess_payload_once` covers
+a read that reaches its rate-limit decision while a planned operation drains the unit. The
+allowance's exclusive transactions keep the engine's Shuttle and Loom evidence.
+`rate-limit-capacity` holds the read budget's capacity equal to what admission takes at the same
+instant. The host path is async and takes no tracked lock.
 
 Kafka's allowance maintenance pauses the consumer's fetches in one job of the existing per-consumer
 connector control turn and then polls the driver's stream on the ingestor's own task, as a read does,

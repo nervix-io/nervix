@@ -159,6 +159,7 @@ mod restore;
 mod retention;
 mod runtime_admission_read;
 pub use runtime_admission_read::RuntimeAdmissionReadError;
+mod hostname_owners;
 mod schedule_records;
 mod settings;
 mod snapshot;
@@ -456,6 +457,9 @@ impl ScheduleTopologyInputs {
 pub struct TransactionControlSnapshot {
     pub planning_inputs: DomainPlanningInputs,
     pub resources: ResourceVersionStatus,
+    /// The owner of each hostname the vhosts of every other domain serve, which a change of the
+    /// domain may not claim.
+    pub hostname_owners: nervix_models::HostnameOwners,
 }
 
 #[derive(
@@ -2164,6 +2168,7 @@ impl StateMachineData {
         TransactionControlSnapshot {
             planning_inputs: self.domain_planning_inputs(domain),
             resources: (&self.resources).into(),
+            hostname_owners: self.hostname_owners_beside(domain),
         }
     }
 
@@ -13315,6 +13320,54 @@ mod tests {
             Some(before),
             "a rollback puts back exactly the schedule its step found"
         );
+    }
+
+    #[test]
+    fn a_hostname_an_applying_step_gave_up_stays_its_domains_until_the_step_finishes() {
+        let before = vhost_schedule("tenant", 1);
+        let after = ScheduledDomain::new(domain("tenant"), Vec::new(), Vec::new());
+        let mut state = StateMachineData::default();
+        applying_model_step(&mut state, &before, &after);
+        let edge = nervix_models::VhostName::try_from("edge").expect("valid vhost name");
+
+        let owners = state.transaction_control(&domain("orders")).hostname_owners;
+        let claim = ScheduledDomain::new(
+            domain("orders"),
+            vec![nervix_models::NodeSchedule::new(
+                nervix_models::Model::Vhost(nervix_models::CreateVhost {
+                    labels: Default::default(),
+                    name: nervix_models::VhostName::try_from("front").expect("valid vhost name"),
+                    hostnames: vec!["edge.example.com".to_string()],
+                    tls: None,
+                }),
+                nervix_models::SchemaFingerprint::from_digest([1; 32]),
+            )],
+            Vec::new(),
+        );
+        let change = captured_inputs(&state, "orders").model_change(Some(&claim));
+        let refused = apply_consensus_command(
+            &mut state,
+            &ConsensusCommand::ChangeDomainSchedule {
+                tenure: None,
+                change: Box::new(change),
+                mutation: None,
+            },
+        );
+
+        assert_eq!(
+            owners.owner_of("edge.example.com"),
+            Some(&nervix_models::HostnameOwner {
+                domain: domain("tenant"),
+                vhost: edge.clone(),
+            }),
+            "undoing the step would give the hostname back to the domain that gave it up"
+        );
+        assert!(matches!(
+            refused.response,
+            ConsensusResponse::Conflict(ConsensusConflict::DomainReads {
+                cause: DomainReadConflict::Hostname { owner_domain, owner_vhost, .. },
+            }) if owner_domain == domain("tenant") && owner_vhost == edge
+        ));
     }
 
     #[test]

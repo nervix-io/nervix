@@ -601,8 +601,8 @@ use ingest_metadata::{
     IngestMetadataProjection,
 };
 use ingest_rate_limit::{
-    AllowanceDecision, BoundRateLimit, PayloadCost, RateLimitRejection, RateLimitRejectionCause,
-    RateLimitReporting, UnitAllowance,
+    AllowanceDecision, BoundRateLimit, PayloadCost, RateLimitRejection, RateLimitReporting,
+    UnitAllowance,
 };
 pub(in crate::runtime) use ingestor_quiesce::{
     BufferedIngestMetadata, BufferedIngestPayload, IngestorQuiesceCause, IngestorQuiesceControl,
