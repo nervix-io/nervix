@@ -460,6 +460,7 @@ fn test_session_service(
             client_endpoint_availability,
             interconnect,
             drain_peers: Default::default(),
+            hold_endings: Default::default(),
             state_change_runs: Default::default(),
             completion_exchanges: super::completion::CompletionExchanges::new(),
             domain_clock_attachments: super::domain_clock::DomainClockAttachments::new(

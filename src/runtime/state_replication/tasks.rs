@@ -47,9 +47,10 @@ impl SnapshotFailureReporter for crate::metrics::InferencerStateMetrics {
     }
 }
 
-/// The units whose identity this node published from one schedule.
+/// What this node found as it published the identities of one schedule.
 #[derive(Default)]
 struct PublishedIdentities {
+    /// Every unit of the schedule, also one that keeps the identity it had.
     units: HashSet<DomainNodeUnitRef>,
     /// The replicas the schedule names anew for units this node goes on owning.
     named: NamedReplicas,
@@ -1206,6 +1207,22 @@ impl Runtime {
         assignment.replicas_named_anew(&replaced, dispatcher.local_node_id())
     }
 
+    /// Puts back the assignment `unit` had before a change of its placement that failed.
+    ///
+    /// As a replica, this node can then take the offers of the owner that assignment names again.
+    /// As that owner, it offers nothing anew. The committed schedule goes on naming another one, and
+    /// a later schedule that gives the unit back begins a later history, in which this node offers
+    /// its list of branches again ([`Self::continue_held_lifecycles`]).
+    pub(in crate::runtime) fn restore_unit_state_assignment(
+        &self,
+        unit: &DomainNodeUnitRef,
+        previous: Option<StdArc<ScheduledStateAssignment>>,
+    ) {
+        self.state_assignment_for_unit(unit).store(previous);
+        self.announce_state_assignments();
+        self.say_ready_where_declined();
+    }
+
     /// Announce that a state assignment this node published changed, to every wait that follows
     /// a unit's replicas or owner. A waiter subscribes through
     /// [`Self::state_assignment_publications`] before it reads the assignment it waits on.
@@ -1330,7 +1347,17 @@ impl Runtime {
     /// Publishes the identity `revision` gives each unit of its domain and withdraws every unit it
     /// no longer names.
     pub(in crate::runtime) fn install_state_identities(&self, revision: &ExecutionRevision) {
-        self.install_state_identities_from_nodes(&revision.domain, revision.nodes.values());
+        self.install_state_identities_except(revision, &BTreeSet::new());
+    }
+
+    /// Publishes the identity `revision` gives each unit of its domain, except the units in `kept`,
+    /// which keep the one they have, and withdraws every unit it no longer names.
+    pub(in crate::runtime) fn install_state_identities_except(
+        &self,
+        revision: &ExecutionRevision,
+        kept: &BTreeSet<DomainNodeUnitRef>,
+    ) {
+        self.install_state_identities_from_nodes(&revision.domain, revision.nodes.values(), kept);
     }
 
     /// Publishes the identity `revision` gives each unit of its domain and leaves the units it no
@@ -1338,8 +1365,11 @@ impl Runtime {
     /// then finds what this node holds for each of those units, and its replication, in place. Once
     /// the swap can't fail any more, [`Self::withdraw_unscheduled_state_identities`] ends them.
     pub(in crate::runtime) fn publish_state_identities(&self, revision: &ExecutionRevision) {
-        let published =
-            self.publish_state_identities_from_nodes(&revision.domain, revision.nodes.values());
+        let published = self.publish_state_identities_from_nodes(
+            &revision.domain,
+            revision.nodes.values(),
+            &BTreeSet::new(),
+        );
         self.follow_published_identities(published.named);
     }
 
@@ -1420,30 +1450,35 @@ impl Runtime {
         &self,
         domain: &DomainName,
         nodes: impl Iterator<Item = &'a ExecutionNode>,
+        kept: &BTreeSet<DomainNodeUnitRef>,
     ) {
-        let published = self.publish_state_identities_from_nodes(domain, nodes);
+        let published = self.publish_state_identities_from_nodes(domain, nodes, kept);
         self.retain_state_identities(domain, &published.units);
         self.follow_published_identities(published.named);
     }
 
-    /// Publishes the identity of every unit of `nodes`.
+    /// Publishes the identity of every unit of `nodes` except those in `kept`.
     fn publish_state_identities_from_nodes<'a>(
         &self,
         domain: &DomainName,
         nodes: impl Iterator<Item = &'a ExecutionNode>,
+        kept: &BTreeSet<DomainNodeUnitRef>,
     ) -> PublishedIdentities {
         let start_version = self.identity_start_version(domain);
         let mut published = PublishedIdentities::default();
         for node in nodes {
             for (unit, execution) in &node.units {
-                let key = self.publish_scheduled_unit_identity(
-                    domain,
-                    start_version,
-                    node,
-                    *unit,
-                    execution,
-                    &mut published.named,
-                );
+                let key = DomainNodeUnitRef::new(node.identity.in_domain(domain), *unit);
+                if !kept.contains(&key) {
+                    self.publish_scheduled_unit_identity(
+                        domain,
+                        start_version,
+                        node,
+                        *unit,
+                        execution,
+                        &mut published.named,
+                    );
+                }
                 published.units.insert(key);
             }
         }
@@ -1459,9 +1494,8 @@ impl Runtime {
         }
     }
 
-    /// Publishes the identity and checkpoint owners the schedule gives `unit` of `node`, notes in
-    /// `named` the replicas that gives the unit anew while this node goes on owning it, and returns
-    /// the unit.
+    /// Publishes the identity and checkpoint owners the schedule gives `unit` of `node`, and notes
+    /// in `named` the replicas that gives the unit anew while this node goes on owning it.
     fn publish_scheduled_unit_identity(
         &self,
         domain: &DomainName,
@@ -1470,7 +1504,7 @@ impl Runtime {
         unit: Unit,
         execution: &ExecutionUnit,
         named: &mut NamedReplicas,
-    ) -> DomainNodeUnitRef {
+    ) {
         let executors = execution
             .assigned_nodes
             .iter()
@@ -1509,7 +1543,6 @@ impl Runtime {
             },
         );
         named.note(&key, named_anew);
-        key
     }
 
     #[cfg(test)]
@@ -1521,7 +1554,11 @@ impl Runtime {
             .nodes()
             .map(|placed| ExecutionNode::from_scheduled(placed, scheduled))
             .collect::<Vec<_>>();
-        self.install_state_identities_from_nodes(scheduled.domain(), nodes.iter());
+        self.install_state_identities_from_nodes(
+            scheduled.domain(),
+            nodes.iter(),
+            &BTreeSet::new(),
+        );
     }
 
     /// Before cluster assignment, preserve an existing guest-state generation while installing

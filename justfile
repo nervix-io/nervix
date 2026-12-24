@@ -6201,6 +6201,11 @@ test-chaos-node-file-failure:
 test-chaos-observed-handoff:
     exec bash scripts/chaos/tests/observed-handoff-self-test.sh
 
+# Run the moved-partition option checks, its record generator, how it reads a drain's answer and its
+# strict verdict without the other external harness checks.
+test-chaos-moved-partition:
+    exec bash scripts/chaos/tests/moved-partition-self-test.sh
+
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.
 test-chaos-traded-keys:

@@ -404,6 +404,33 @@ async fn a_replica_whose_unit_was_put_back_tells_the_owner_it_refused_meanwhile(
     nodes.shut_down().await;
 }
 
+/// The ingestor moves to another node, but the replica can't install what the move needs, so it puts
+/// the assignment back that it had. It refused a copy of the owner it follows again, and tells that
+/// owner that it takes copies.
+#[nervix_primitives::test]
+async fn a_replica_that_puts_an_assignment_back_tells_the_owner_it_refused_meanwhile() {
+    let mut nodes = ReplicaAndOwner::connected().await;
+    nodes.replica_installs_its_schedule();
+    let unit = position().unit_ref();
+    let previous = nodes.runtime.state_assignment_for_unit(&unit).load_full();
+
+    install_schedule(&nodes.runtime, &named("node-3"), &[&nodes.replica]);
+    nodes.replica_hears_of_a_copy(&nodes.owner, &position());
+    assert_eq!(
+        nodes.next_readiness().await,
+        Some(ReplicaReadiness::NotReady),
+        "the replica follows another owner now"
+    );
+
+    nodes.runtime.restore_unit_state_assignment(&unit, previous);
+    assert_eq!(
+        nodes.next_readiness().await,
+        Some(ReplicaReadiness::Ready),
+        "the assignment is back, and the owner still takes its replica for one that is not ready"
+    );
+    nodes.shut_down().await;
+}
+
 /// A copy arrives damaged, so its replica refuses every later one for as long as its node runs. A
 /// schedule it installs after that and a copying task that starts anew change nothing about it: the
 /// next copy could arrive damaged too, and the two nodes would go on asking and refusing.
