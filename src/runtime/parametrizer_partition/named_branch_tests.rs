@@ -1,8 +1,9 @@
-//! What this node's own copy of a partition's table says about a branch once the domain's plan has
-//! left the node.
+//! What this node's own copy of a partition's table says about a branch, once the domain's plan has
+//! left the node and while the partition count changes.
 //!
 //! Layer: test harness.
-//! - **Owns.** Tests of the lookup a stopping unit or route uses when it can ask no owner.
+//! - **Owns.** Tests of the lookups that go by this node's own table alone: those of a stopping unit
+//!   or route, which can ask no owner, and those of a unit whose partition count changes.
 //! - **Depends on.** Installed partition services of a domain that has no execution on the node.
 //! - **Must not know.** Which task looks a branch up, or what becomes of its records.
 
@@ -82,6 +83,26 @@ fn counting_incarnation(
     Ok(hold.branch().incarnation())
 }
 
+/// The lifetime of its own partition's branch that a unit finds while the partition count changes.
+fn incarnation_in_transition(runtime: &Runtime, unit: Unit, key: &BranchKey) -> Option<u64> {
+    let BranchPartitionSubject {
+        domain,
+        parametrizer,
+        epoch,
+        ..
+    } = subject();
+    let transition = UnitPartitionTransition {
+        parametrizer,
+        epoch,
+        current: two_partitions(),
+        previous: two_partitions(),
+        unit,
+    };
+    runtime
+        .transition_branch_incarnation(&domain, &transition, key)
+        .expect("this node has the partition's table")
+}
+
 /// The domain's plan divides keys among the partitions, and a teardown removes it before it ends
 /// the domain's tasks. The partitions the node still holds were installed with the same layout, so
 /// each branch is found in the table of its own partition.
@@ -156,4 +177,43 @@ fn a_draining_branch_takes_what_it_has_in_motion_and_no_new_input() {
         refusal.current_context(),
         BranchOwnershipError::Unnamed
     ));
+}
+
+/// While the partition count changes, a partition gives a branch to the one that claims its key. Its
+/// table lists the branch until the claimant has it forget the key, but from the claim on the
+/// branch is the claimant's. A branch that drains is still the partition's own until it is removed.
+#[test]
+fn a_branch_its_partition_gave_away_is_no_longer_one_of_its_own() {
+    let runtime = Runtime::default();
+    let unit = Unit::partition(0);
+    let [given_away, draining] = branches_of(unit);
+    let partition = install_partition(
+        &runtime,
+        unit,
+        [(given_away.clone(), 3), (draining.clone(), 4)],
+    );
+    assert_eq!(
+        incarnation_in_transition(&runtime, unit, &given_away),
+        Some(3)
+    );
+
+    partition.publish(
+        2,
+        [
+            (given_away.clone(), 3, BranchDecisionKind::Release),
+            (draining.clone(), 4, BranchDecisionKind::Drain),
+        ],
+    );
+
+    let refusal = named_incarnation(&runtime, &given_away)
+        .expect_err("the branch belongs to the partition that claimed its key");
+    assert!(matches!(
+        refusal.current_context(),
+        BranchOwnershipError::Unnamed
+    ));
+    assert_eq!(incarnation_in_transition(&runtime, unit, &given_away), None);
+    assert_eq!(
+        incarnation_in_transition(&runtime, unit, &draining),
+        Some(4)
+    );
 }

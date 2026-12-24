@@ -183,6 +183,13 @@ impl BranchTableView {
         self.branches.get(key)?.decision()
     }
 
+    /// What the owner decided about `key`'s branch, unless the partition gave the branch away. The
+    /// table still lists such a branch, and the partition that claimed the key decides about it.
+    fn kept(&self, key: &BranchKey) -> Option<BranchTableEntry> {
+        let entry = self.entry(key)?;
+        (entry.standing != BranchTableStanding::Released).then_some(entry)
+    }
+
     /// Every branch the table holds, with what the owner decided about it.
     pub(super) fn decided(&self) -> impl Iterator<Item = (&BranchKey, BranchTableEntry)> {
         self.branches
@@ -1563,9 +1570,22 @@ impl Runtime {
         Ok(view.entry(key).map(|entry| entry.incarnation))
     }
 
+    /// The incarnation of `key`'s branch that the partition entry points route the key to still has,
+    /// draining or not. A partition that gave the branch to the one that claims its key has it no
+    /// longer.
+    pub(super) fn kept_branch_incarnation(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        key: &BranchKey,
+    ) -> error_stack::Result<Option<u64>, BranchOwnershipError> {
+        let view = self.owners_view(domain, parametrizer, key)?;
+        Ok(view.kept(key).map(|entry| entry.incarnation))
+    }
+
     /// The incarnation that a unit in `transition` finds for `key`, a key of its own partition, in
-    /// that partition's table of the epoch the unit runs in, draining or not, as
-    /// [`Self::followed_branch_incarnation`] reads the table entry points route by.
+    /// that partition's table of the epoch the unit runs in, as [`Self::kept_branch_incarnation`]
+    /// reads the table entry points route by.
     ///
     /// An activation starts the unit before it publishes the revision that entry points route by.
     /// Until then the table they route by is still the previous epoch's, where the key can belong
@@ -1583,12 +1603,12 @@ impl Runtime {
             epoch: transition.epoch,
         };
         let view = self.view_of_partition(&subject)?;
-        Ok(view.entry(key).map(|entry| entry.incarnation))
+        Ok(view.kept(key).map(|entry| entry.incarnation))
     }
 
-    /// The lifetime of `key`'s branch as this node's own table names it, draining or not, for a
-    /// unit that is ending and waits for no owner any more. A draining branch still delivers what
-    /// it has in motion, so the unit takes what reaches it of that branch.
+    /// The lifetime of `key`'s branch that this node's own table says its partition still has,
+    /// draining or not, for a unit that is ending and waits for no owner any more. A draining branch
+    /// still delivers what it has in motion, so the unit takes what reaches it of that branch.
     pub(super) fn named_branch_incarnation(
         &self,
         domain: &DomainName,
@@ -1597,7 +1617,7 @@ impl Runtime {
     ) -> error_stack::Result<u64, BranchOwnershipError> {
         let subject = self.named_partition_subject(domain, parametrizer, key)?;
         let view = self.view_of_partition(&subject)?;
-        match view.entry(key) {
+        match view.kept(key) {
             Some(entry) => Ok(entry.incarnation),
             None => Err(Report::new(BranchOwnershipError::Unnamed)),
         }
