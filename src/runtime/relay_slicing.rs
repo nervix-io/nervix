@@ -1,4 +1,4 @@
-//! Ordered relay re-slicing after a definitive pre-admission receive-bound refusal.
+//! Ordered relay re-slicing after a definitive pre-admission refusal of a batch's size.
 //!
 //! Layer: data plane.
 //! - **Owns.** The one encoded body a batch's destinations share, contiguous row ranges, unchanged
@@ -15,9 +15,10 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::ChargedBytes;
-use nervix_interconnect::{RelayPayload, RelaySliceCursor};
+use nervix_interconnect::{RelayDelivery, RelayPayload};
 use nervix_models::ClusterNodeName;
 use nervix_primitives::time::Instant;
+use nervix_relay_slicing::{RelayPartFit, RelaySliceCursor};
 
 use super::{
     relay_boundary::{RelayDeliveryChannel, UnusedRelayPosition},
@@ -38,7 +39,7 @@ pub(super) struct OutboundRelayBody<'a> {
     encoded: Option<EncodedRelayBody>,
 }
 
-/// The encoded body of a whole batch, beside what its rows decode into.
+/// The encoded body of a whole batch or of one part of it, beside what its rows decode into.
 #[derive(Clone)]
 pub(super) struct EncodedRelayBody {
     pub(super) batch_ipc: ChargedBytes,
@@ -81,9 +82,11 @@ impl<'a> OutboundRelayBody<'a> {
 }
 
 impl RemoteDispatcher {
-    /// The ordinary path sends the original shared body once. A refusal creates no receiver
-    /// attempt, so its sequence can carry a smaller prefix; accepted prefixes keep their ACKs. The
-    /// delivery holds no whole body once its receiver asked for the batch in parts.
+    /// The ordinary path sends the original shared body once. A batch goes in parts when its
+    /// receiver asks for less at once, or when describing all of its rows takes more than this node
+    /// or the receiver allows in one message. Such a refusal creates no receiver attempt, so its
+    /// sequence can carry a smaller prefix; accepted prefixes keep their ACKs. The delivery holds no
+    /// whole body once it goes in parts.
     pub(super) async fn dispatch_sliced_relay_payload(
         &self,
         node: &ClusterNodeName,
@@ -124,17 +127,15 @@ impl RemoteDispatcher {
                 Ok(())
             }
             Err(error) => {
-                let RemoteDispatchError::ReceiveBounds { bounds, .. } = error.current_context()
-                else {
-                    return Err(error);
-                };
                 let mut cursor = RelaySliceCursor::new(batch.batch().num_rows());
-                cursor.refuse(*bounds);
                 let mut delivery = payload.delivery;
-                unused_position.retain(delivery);
+                if error.current_context().asks_for_parts() {
+                    unused_position.retain(delivery);
+                }
                 if cursor.total_rows() == 0 {
                     return Err(error);
                 }
+                take_size_refusal(&mut cursor, error)?;
                 drop(payload.batch_ipc);
                 outbound.give_back();
                 while cursor.admitted_rows() < cursor.total_rows() {
@@ -148,58 +149,26 @@ impl RemoteDispatcher {
                             timeout: payload.ack_timing.remote_relay_total_timeout,
                         }));
                     }
-                    let selected = batch
-                        .slice(cursor.admitted_rows(), cursor.part_rows())
-                        .change_context(RemoteDispatchError::Send {
-                            target: node.clone(),
-                        })?;
-                    let decoded = batch_payload_bytes(selected.batch());
-                    let bounds = cursor
-                        .receive_bounds()
-                        .assured("a sizing refusal supplied receive bounds");
-                    if decoded > bounds.relay_decoded_bytes.get() {
-                        if cursor.shrink() {
-                            continue;
+                    let encoding =
+                        self.encode_relay_part(node, batch, &mut cursor, channel, delivery);
+                    let encoded = match encoding.await {
+                        Ok(Some(encoded)) => encoded,
+                        Ok(None) => continue,
+                        Err(error) => {
+                            #[cfg(feature = "testing")]
+                            if let RemoteDispatchError::RowAboveReceiveBounds { .. } =
+                                error.current_context()
+                            {
+                                self.fault_injection.observe_capability_relay_refusal(
+                                    &payload.domain,
+                                    node,
+                                    delivery,
+                                    batch.batch().num_rows(),
+                                );
+                            }
+                            return Err(error);
                         }
-                        #[cfg(feature = "testing")]
-                        self.fault_injection.observe_capability_relay_refusal(
-                            &payload.domain,
-                            node,
-                            delivery,
-                            batch.batch().num_rows(),
-                        );
-                        return Err(Report::new(RemoteDispatchError::RowAboveReceiveBounds {
-                            target: node.clone(),
-                        }));
-                    }
-                    // A relay delivery answers no waiting caller, so a full queue holds the
-                    // delivery back rather than failing it.
-                    let encoding = selected.encode_arrow_ipc(self.executor());
-                    let encoded = channel
-                        .while_producer_lives(encoding)
-                        .await
-                        .ok_or_else(|| producer_evicted(node, delivery.sequence))?
-                        .change_context(RemoteDispatchError::Send {
-                            target: node.clone(),
-                        })?
-                        .held_as(&self.held_deliveries);
-                    if u64::try_from(encoded.len()).assured("body length fits u64")
-                        > bounds.relay_batch_bytes.get()
-                    {
-                        if cursor.shrink() {
-                            continue;
-                        }
-                        #[cfg(feature = "testing")]
-                        self.fault_injection.observe_capability_relay_refusal(
-                            &payload.domain,
-                            node,
-                            delivery,
-                            batch.batch().num_rows(),
-                        );
-                        return Err(Report::new(RemoteDispatchError::RowAboveReceiveBounds {
-                            target: node.clone(),
-                        }));
-                    }
+                    };
                     let end = cursor
                         .admitted_rows()
                         .checked_add(cursor.part_rows())
@@ -207,7 +176,7 @@ impl RemoteDispatcher {
                     let mut part = RelayPayload {
                         ack_timing: payload.ack_timing,
                         delivery,
-                        decoded_bytes: decoded,
+                        decoded_bytes: encoded.decoded_bytes,
                         route: payload
                             .route
                             .at_offset(cursor.admitted_rows().arch_into())
@@ -216,7 +185,7 @@ impl RemoteDispatcher {
                         relay: payload.relay.clone(),
                         unit: payload.unit,
                         key: payload.key.clone(),
-                        batch_ipc: encoded,
+                        batch_ipc: encoded.batch_ipc,
                         metadata: payload.metadata[cursor.admitted_rows()..end].to_vec(),
                         acks: payload.acks[cursor.admitted_rows()..end].to_vec(),
                         admission: None,
@@ -245,15 +214,11 @@ impl RemoteDispatcher {
                             }
                         }
                         Err(error) => {
-                            if let RemoteDispatchError::ReceiveBounds { bounds, .. } =
-                                error.current_context()
-                            {
+                            if error.current_context().asks_for_parts() {
                                 delivery = part.delivery;
                                 unused_position.retain(delivery);
-                                cursor.refuse(*bounds);
-                            } else {
-                                return Err(error);
                             }
+                            take_size_refusal(&mut cursor, error)?;
                         }
                     }
                 }
@@ -261,6 +226,84 @@ impl RemoteDispatcher {
             }
         }
     }
+
+    /// The part `cursor` selects, encoded, or `None` when it was above the bounds its receiver
+    /// named and `cursor` now selects a shorter one.
+    async fn encode_relay_part(
+        &self,
+        node: &ClusterNodeName,
+        batch: &RuntimeRecordBatch,
+        cursor: &mut RelaySliceCursor,
+        channel: RelayDeliveryChannel<'_>,
+        delivery: RelayDelivery,
+    ) -> Result<Option<EncodedRelayBody>, Report<RemoteDispatchError>> {
+        let selected = batch
+            .slice(cursor.admitted_rows(), cursor.part_rows())
+            .change_context(RemoteDispatchError::Send {
+                target: node.clone(),
+            })?;
+        let decoded_bytes = batch_payload_bytes(selected.batch());
+        match cursor.fit_decoded(decoded_bytes) {
+            RelayPartFit::Fits => {}
+            RelayPartFit::Cut => return Ok(None),
+            RelayPartFit::RowTooLarge => return Err(row_above_receive_bounds(node)),
+        }
+        // A relay delivery answers no waiting caller, so a full queue holds the delivery back
+        // rather than failing it.
+        let encoding = selected.encode_arrow_ipc(self.executor());
+        let batch_ipc = channel
+            .while_producer_lives(encoding)
+            .await
+            .ok_or_else(|| producer_evicted(node, delivery.sequence))?
+            .change_context(RemoteDispatchError::Send {
+                target: node.clone(),
+            })?
+            .held_as(&self.held_deliveries);
+        let body_bytes = u64::try_from(batch_ipc.len()).assured("body length fits u64");
+        match cursor.fit_body(body_bytes) {
+            RelayPartFit::Fits => Ok(Some(EncodedRelayBody {
+                batch_ipc,
+                decoded_bytes,
+            })),
+            RelayPartFit::Cut => Ok(None),
+            RelayPartFit::RowTooLarge => Err(row_above_receive_bounds(node)),
+        }
+    }
+}
+
+/// Takes what `refusal` asks of the part `cursor` selects, or ends the delivery with it when a
+/// smaller part would not help.
+///
+/// The bounds a receiver names judge every later part before it is sent. A description that was too
+/// long names none, so the part is cut at once, and a single row that was refused has no smaller
+/// part.
+fn take_size_refusal(
+    cursor: &mut RelaySliceCursor,
+    refusal: Report<RemoteDispatchError>,
+) -> Result<(), Report<RemoteDispatchError>> {
+    let row_too_large = match refusal.current_context() {
+        RemoteDispatchError::ReceiveBounds { bounds, .. } => {
+            cursor.refuse(*bounds);
+            return Ok(());
+        }
+        RemoteDispatchError::DescriptionLimit { target, limited_by } => {
+            RemoteDispatchError::RowAboveDescriptionLimit {
+                target: target.clone(),
+                limited_by: limited_by.clone(),
+            }
+        }
+        _ => return Err(refusal),
+    };
+    if cursor.shrink() {
+        return Ok(());
+    }
+    Err(refusal.change_context(row_too_large))
+}
+
+fn row_above_receive_bounds(node: &ClusterNodeName) -> Report<RemoteDispatchError> {
+    Report::new(RemoteDispatchError::RowAboveReceiveBounds {
+        target: node.clone(),
+    })
 }
 
 fn producer_evicted(node: &ClusterNodeName, sequence: u64) -> Report<RemoteDispatchError> {
@@ -269,6 +312,10 @@ fn producer_evicted(node: &ClusterNodeName, sequence: u64) -> Report<RemoteDispa
         sequence,
     })
 }
+
+#[cfg(test)]
+#[path = "relay_slicing_description_tests.rs"]
+mod description_tests;
 
 #[cfg(test)]
 #[cfg_attr(
