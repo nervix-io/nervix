@@ -202,8 +202,12 @@ mod tests {
 
     use super::*;
     use crate::runtime::{
-        BranchKey, materialized_columns_frame, materialized_container_header,
-        materialized_identity_section, state_store::checkpoint_reader::CheckpointReader,
+        BranchKey,
+        materialized_snapshot::{
+            materialized_columns_frame, materialized_container_header,
+            materialized_identity_section,
+        },
+        state_store::checkpoint_reader::CheckpointReader,
     };
 
     fn container(groups: u32) -> Vec<u8> {

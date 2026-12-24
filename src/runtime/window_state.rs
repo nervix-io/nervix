@@ -420,6 +420,15 @@ impl<'a> WindowTypedSections<'a> {
             section: WindowSnapshotSection::Header,
         })
     }
+
+    /// The most bytes the sections take together.
+    fn bound(&self) -> Result<u64, Report<WindowSnapshotError>> {
+        let mut sections = Vec::with_capacity(self.sections.len());
+        for section in &self.sections {
+            sections.push(section.bound()?);
+        }
+        total_bytes(sections)
+    }
 }
 
 impl WindowTypedSection<'_> {

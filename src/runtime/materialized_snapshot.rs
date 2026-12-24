@@ -49,9 +49,8 @@ use container_memory::{
     empty_section_length, header_bytes, identity_kept_bound, identity_kept_bytes,
     identity_open_scratch,
 };
-pub(in crate::runtime) use container_writer::{
-    ContainerParts, ContainerPlan, LaidOutGeneration, SealedContainer,
-};
+pub(crate) use container_writer::{IdentitySection, SealedContainer};
+pub(in crate::runtime) use container_writer::{ContainerParts, ContainerPlan, LaidOutGeneration};
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{
@@ -883,7 +882,7 @@ fn archive_identities(
 }
 
 /// Native framing for a generation assembled from bounded external column sections.
-pub(crate) fn materialized_container_header(
+pub(in crate::runtime) fn materialized_container_header(
     revision: u64,
     fence: u64,
     branch_generation: u64,
@@ -906,7 +905,7 @@ pub(crate) fn materialized_container_header(
 }
 
 /// Convert bounded typed identities into their native record frame, without any payload rows.
-pub(crate) fn materialized_identity_section(
+pub(in crate::runtime) fn materialized_identity_section(
     identities: Vec<(nervix_models::RemoteBranchKey, RemoteRuntimeRecordMetadata)>,
 ) -> Result<Vec<u8>, Report<MaterializedSnapshotError>> {
     let identities = identities
@@ -920,7 +919,9 @@ pub(crate) fn materialized_identity_section(
     Ok(bytes)
 }
 
-pub(crate) fn materialized_columns_frame(
+/// The frame of a column section, for tests that write a container by hand.
+#[cfg(test)]
+pub(in crate::runtime) fn materialized_columns_frame(
     length: usize,
 ) -> Result<Vec<u8>, Report<MaterializedSnapshotError>> {
     section_frame(SealedSectionKind::RecordColumns, length)

@@ -15,21 +15,26 @@
 
 use std::ops::Range;
 
+use arch_into::ArchInto as _;
 use arrow_schema::Schema as ArrowSchema;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{ChargedBytes, Executor};
-use nervix_models::{RemoteRuntimeRecordMetadata, Timestamp};
+use nervix_models::{RemoteBranchKey, RemoteRuntimeRecordMetadata, Timestamp};
 use nervix_primitives::sync::{Arc, StdArc};
 
 use super::{
     BranchKey, LinearHistogramDelayedRemovalSnapshot, MaterializedGeneration,
     MaterializedGenerationRecord, WindowAccumulatorSnapshot, WindowProcessorStateSnapshot,
+    materialized_snapshot::materialized_identity_section,
     published_generation::Generation,
     snapshot_staging::{StagedDestination, StagedSnapshotWriter},
     window_state::{
         WindowCopy, WindowPublishedSnapshot,
-        assembly::{WindowCheckpointArguments, WindowCheckpointHead, WindowCheckpointRows},
+        assembly::{
+            WindowCheckpointArguments, WindowCheckpointHead, WindowCheckpointRows,
+            most_bytes_beside_rows, most_late_bytes,
+        },
     },
 };
 use crate::runtime_schema::{RuntimeRecordBatch, RuntimeRecordMetadata, RuntimeRow};
@@ -525,6 +530,37 @@ impl WindowAccumulatorState {
 }
 
 impl WindowConversion {
+    /// The most bytes of a restored window's checkpoint that are written after what follows them.
+    pub(crate) fn most_late_bytes(executor: &Executor) -> u64 {
+        most_late_bytes(executor)
+    }
+
+    /// About how many bytes the native checkpoint takes beside the archived column sections, which
+    /// it keeps: its headers, its typed sections, and what identifies each row. Every input row
+    /// repeats the window's branch key there, while the archive holds it once.
+    pub(crate) fn bytes_beside_columns(
+        &self,
+        executor: &Executor,
+    ) -> error_stack::Result<u64, WindowArchiveError> {
+        let unencodable = || Report::new(WindowArchiveError::Checkpoint);
+        let mut bytes = most_bytes_beside_rows(&self.accumulators, executor)
+            .change_context(WindowArchiveError::Checkpoint)?;
+        let Some(first) = self.window.rows.first() else {
+            return Ok(bytes);
+        };
+        let rows: u64 = self.window.rows.len().arch_into();
+        // An input row names the branch, and the row of its argument columns names none.
+        let named = BranchKey::to_remote_key(&self.window.branch);
+        for branch in [named, RemoteBranchKey::Unparametrized] {
+            let identity = materialized_identity_section(vec![(branch, first.clone())])
+                .change_context(WindowArchiveError::Checkpoint)?;
+            let identity: u64 = identity.len().arch_into();
+            let identities = identity.checked_mul(rows).ok_or_else(unencodable)?;
+            bytes = bytes.checked_add(identities).ok_or_else(unencodable)?;
+        }
+        Ok(bytes)
+    }
+
     /// Starts the window's native checkpoint in `output`, which its branch task restores and
     /// re-admits, charging through `executor`.
     pub(crate) fn checkpoint<'w, D: StagedDestination>(

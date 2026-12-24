@@ -27,7 +27,6 @@ use tracing::info;
 
 use super::{
     BackupError, CapturePass,
-    cut_wait::tenure_ended,
     interconnect::{ReserveCaptureRoom, StagingRoomRefusal},
 };
 use crate::{
@@ -187,6 +186,7 @@ impl SessionServiceImpl {
             Some(tenure) if tenure.leader_id() == local => tenure,
             _ => return Err(Report::new(BackupError::TenureLostBeforeCapture)),
         };
+        let mut topology = self.inner.consensus.subscribe_topology();
         let deadline = Instant::now() + time_until(valid_until);
         for (node, needed) in &claims.nodes {
             nervix_primitives::task::consume_budget().await;
@@ -213,7 +213,7 @@ impl SessionServiceImpl {
                 timeout_at(deadline, async {
                     nervix_primitives::select! {
                         biased;
-                        () = tenure_ended(&self.inner.consensus, &tenure) => {
+                        _ = topology.changed_tenure(Some(&tenure)) => {
                             Err(Report::new(BackupError::TenureLostBeforeCapture))
                         }
                         promised = promise => Ok(promised),

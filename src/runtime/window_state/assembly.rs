@@ -29,6 +29,36 @@ pub(in crate::runtime) struct WindowCheckpointHead<'w> {
     pub(in crate::runtime) copy: WindowCopy,
 }
 
+/// The parts of a window checkpoint that are written after what follows them: `header`, the bytes of
+/// its framed header, and the header of each nested container.
+fn late_parts(header: u64) -> [u64; 3] {
+    [
+        header,
+        SealedContainer::header_bytes(),
+        SealedContainer::header_bytes(),
+    ]
+}
+
+/// The most bytes any window checkpoint writes after what follows them. A header beyond the node's
+/// header limit is refused, so no checkpoint takes more.
+pub(in crate::runtime) fn most_late_bytes(executor: &Executor) -> u64 {
+    let frame: u64 = WINDOW_SNAPSHOT_FRAME_BYTES.arch_into();
+    let header = frame
+        .checked_add(executor.limits().snapshot_header_bytes.as_u64())
+        .assured("a fixed frame and a header within the node's limit fit a u64");
+    total_bytes(late_parts(header)).assured("three headers, each bounded, fit a u64")
+}
+
+/// The most bytes the headers and the typed sections of a checkpoint with `accumulators` take, which
+/// is everything but its rows.
+pub(in crate::runtime) fn most_bytes_beside_rows(
+    accumulators: &[WindowAccumulatorSnapshot],
+    executor: &Executor,
+) -> Result<u64, Report<WindowSnapshotError>> {
+    let typed = WindowTypedSections::of(accumulators, executor)?;
+    total_bytes([most_late_bytes(executor), typed.bound()?])
+}
+
 impl WindowCheckpointHead<'_> {
     /// The number the nested containers carry. As in the resident encoding, only the outer typed
     /// incarnation selects behavior; an empty window without a lifetime still numbers them.
@@ -359,16 +389,8 @@ impl<'w> LiveWindowCheckpoint<'w> {
         )?;
         let typed = WindowTypedSections::of(head.accumulators, executor)?;
         let header: u64 = head.header(&typed)?.framed(executor)?.len().arch_into();
-        let mut parts = vec![header, input.bound(), arguments.bound()];
-        for section in &typed.sections {
-            parts.push(section.bound()?);
-        }
-        let bound = total_bytes(parts)?;
-        let late_bytes = total_bytes([
-            header,
-            SealedContainer::header_bytes(),
-            SealedContainer::header_bytes(),
-        ])?;
+        let bound = total_bytes([header, input.bound(), arguments.bound(), typed.bound()?])?;
+        let late_bytes = total_bytes(late_parts(header))?;
         Ok(Self {
             head,
             first_sequence: snapshot.entries.first().map(|entry| entry.sequence),

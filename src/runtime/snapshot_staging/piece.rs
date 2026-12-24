@@ -254,7 +254,7 @@ mod tests {
                 .assured("the area could hold a piece")
                 .assured("the piece before this one gave its room back");
             let output = reservation
-                .open_piece(position)
+                .open_piece_within(position, room)
                 .await
                 .assured("the piece opens");
             let piece = assemble(&area.executor, encoded_bytes, output)
@@ -333,6 +333,29 @@ mod tests {
         }
         assert_eq!(executor.memory(MemoryClass::Bulk).reserved_bytes, 0);
         assert_eq!(executor.memory(MemoryClass::StateRead).reserved_bytes, 0);
+    }
+
+    /// A piece fills the blocks its room covers, whatever part of them it was asked for. So only the
+    /// last piece of an output ends within a block.
+    #[nervix_primitives::test]
+    async fn a_piece_fills_the_blocks_of_its_room() {
+        const MIB: u64 = 1024 * 1024;
+        let area = TestArea::with_mebibytes(3);
+        for (asked, kept) in [(5, MIB), (MIB, MIB), (MIB + 1, 2 * MIB)] {
+            let output = area
+                .staging
+                .reserve(asked)
+                .await
+                .assured("the area could hold the piece")
+                .open_piece(0)
+                .await
+                .assured("the piece opens");
+            let piece = assemble(&area.executor, 2 * 1024 * 1024 + 5, output)
+                .await
+                .assured("the piece is written");
+            assert!(!piece.is_whole());
+            assert_eq!(piece.into_file().length(), kept);
+        }
     }
 
     /// An encoder that fails leaves a measurement nobody can finish, so half of its bytes never end

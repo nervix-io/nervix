@@ -22,14 +22,15 @@ use std::ops::Range;
 
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
-use nervix_execution::{ChargedBytes, Executor, MemoryClass};
+use nervix_execution::{ChargedBytes, Executor, MemoryClass, Reservation};
+use nervix_models::{RemoteBranchKey, RemoteRuntimeRecordMetadata};
 use nervix_primitives::sync::Arc;
 
 use super::{
     EncodingCharges, IdentityTally, MaterializedGeneration, MaterializedSnapshotError,
     SealedMaterializedSnapshot, SealedSection, SealedSectionKind, SealedSnapshotDescriptor,
     container_memory::{empty_section_length, framed_header_bytes},
-    materialized_container_header, section_frame,
+    materialized_container_header, materialized_identity_section, section_frame,
 };
 use crate::runtime::snapshot_staging::{
     Measuring, StagedDestination, StagedSlot, StagedSnapshotWriter, StagingReservation,
@@ -331,7 +332,7 @@ fn charged_frame(
 /// bulk charge ends there and the container never exists whole in memory. The header, which counts
 /// every record and group, fills the slot left for it ahead of the groups.
 #[derive(Debug)]
-pub(in crate::runtime) struct SealedContainer {
+pub(crate) struct SealedContainer {
     revision: u64,
     fence: u64,
     branch_generation: u64,
@@ -342,14 +343,43 @@ pub(in crate::runtime) struct SealedContainer {
     header: StagedSlot,
 }
 
+/// One group's identity record in the form a container holds it, and how many records it names.
+#[derive(Debug)]
+pub(crate) struct IdentitySection {
+    records: usize,
+    bytes: ChargedBytes,
+}
+
+/// The next group of a container, whose identity record is written and whose columns are not.
+#[derive(Debug)]
+pub(crate) struct SealedIdentities {
+    records: usize,
+}
+
+impl IdentitySection {
+    /// Encodes `identities`, which are in the order of the group's rows, under `charge`, which the
+    /// section keeps.
+    pub(crate) fn encode(
+        identities: Vec<(RemoteBranchKey, RemoteRuntimeRecordMetadata)>,
+        charge: Reservation,
+    ) -> Result<Self, Report<MaterializedSnapshotError>> {
+        let records = identities.len();
+        let bytes = materialized_identity_section(identities)?;
+        Ok(Self {
+            records,
+            bytes: ChargedBytes::from_owned(bytes, charge),
+        })
+    }
+}
+
 impl SealedContainer {
     /// What a container takes before it holds a group.
-    pub(in crate::runtime) fn header_bytes() -> u64 {
+    pub(crate) fn header_bytes() -> u64 {
         framed_header_bytes()
     }
 
     /// Starts a container behind what `output` holds so far.
-    pub(in crate::runtime) fn start<D: StagedDestination>(
+    pub(crate) fn start<D: StagedDestination>(
         output: &mut StagedSnapshotWriter<D>,
         revision: u64,
         fence: u64,
@@ -411,20 +441,55 @@ impl SealedContainer {
                 .await;
         }
         let identities = generation.seal_identities(executor, &(0..records)).await?;
+        Self::write_section(output, executor, identities).await?;
+        self.append_columns(output, executor, SealedIdentities { records }, columns)
+            .await
+    }
+
+    /// Writes the identity record of the next group. [`Self::append_columns`] completes the group.
+    pub(crate) async fn append_identities<D: StagedDestination>(
+        &mut self,
+        output: &mut StagedSnapshotWriter<D>,
+        identities: IdentitySection,
+    ) -> Result<SealedIdentities, Report<MaterializedSnapshotError>> {
+        let IdentitySection { records, bytes } = identities;
+        output
+            .write_chunk(bytes)
+            .await
+            .change_context(MaterializedSnapshotError::Execution)?;
+        Ok(SealedIdentities { records })
+    }
+
+    /// Writes `columns`, the Arrow section of the records whose identities were written last.
+    pub(crate) async fn append_columns<D: StagedDestination>(
+        &mut self,
+        output: &mut StagedSnapshotWriter<D>,
+        executor: &Executor,
+        identities: SealedIdentities,
+        columns: ChargedBytes,
+    ) -> Result<(), Report<MaterializedSnapshotError>> {
         let columns = SealedSection {
             kind: SealedSectionKind::RecordColumns,
             bytes: columns,
         };
-        for section in [identities, columns] {
-            let frame = charged_frame(executor, &section)?;
-            for part in [frame, section.bytes] {
-                output
-                    .write_chunk(part)
-                    .await
-                    .change_context(MaterializedSnapshotError::Execution)?;
-            }
+        Self::write_section(output, executor, columns).await?;
+        self.count(identities.records, 1)
+    }
+
+    /// Writes `section` behind the frame that names it.
+    async fn write_section<D: StagedDestination>(
+        output: &mut StagedSnapshotWriter<D>,
+        executor: &Executor,
+        section: SealedSection,
+    ) -> Result<(), Report<MaterializedSnapshotError>> {
+        let frame = charged_frame(executor, &section)?;
+        for part in [frame, section.bytes] {
+            output
+                .write_chunk(part)
+                .await
+                .change_context(MaterializedSnapshotError::Execution)?;
         }
-        self.count(records, 1)
+        Ok(())
     }
 
     fn count(
@@ -446,7 +511,7 @@ impl SealedContainer {
     }
 
     /// Writes the header ahead of the groups, and answers how many bytes the container takes.
-    pub(in crate::runtime) async fn finish<D: StagedDestination>(
+    pub(crate) async fn finish<D: StagedDestination>(
         self,
         output: &mut StagedSnapshotWriter<D>,
         executor: &Executor,

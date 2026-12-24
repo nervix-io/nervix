@@ -131,14 +131,25 @@ impl StagingReservation {
     }
 
     /// Opens the file this room was held for, for an output of any length. The file keeps the bytes
-    /// of the output from `position` on that fit into the room, and the rest are only counted.
+    /// of the output from `position` on that fit into the blocks of this room, and the rest are only
+    /// counted. A piece with another one behind it therefore ends where a block does.
     pub(crate) async fn open_piece(
         self,
         position: u64,
     ) -> Result<StagedSnapshotWriter<PieceOutput>, Report<SnapshotStagingError>> {
-        let file = self.staging.open(self.bytes, self.room).await?;
+        let blocks = StagingNeed::of_file(self.bytes).bytes();
+        self.open_piece_within(position, blocks).await
+    }
+
+    /// Opens the file for the at most `room` bytes of an output from `position` on.
+    pub(super) async fn open_piece_within(
+        self,
+        position: u64,
+        room: u64,
+    ) -> Result<StagedSnapshotWriter<PieceOutput>, Report<SnapshotStagingError>> {
+        let file = self.staging.open(room, self.room).await?;
         Ok(StagedSnapshotWriter::writing_to(PieceOutput::new(
-            position, self.bytes, file,
+            position, room, file,
         )))
     }
 

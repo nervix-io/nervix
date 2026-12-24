@@ -1,15 +1,17 @@
-//! Receiving a restore's archive, verifying it, and planning the restore before anything changes.
+//! Verifying a restore's staged archive, and planning the restore before anything changes.
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** Staging a restore stream's archive in this node's staging area, reading and
-//!   verifying every section of it off the async workers, parsing each domain's models, planning
-//!   the restore against the users and domains the cluster has, planning each domain's model run
-//!   with the transaction planner, and the restore metadata all of it holds: the archive's
-//!   description, and the room its keyspaces convert in when the restore has to wait for that.
-//! - **Depends on.** The staging area, the archive format's reader, the language layer, and the
-//!   decision layer's restore and transaction planners.
-//! - **Must not know.** How a plan is applied, or which transport carried the stream.
+//! - **Owns.** Reading and verifying every section of a staged archive off the async workers,
+//!   parsing each domain's models, planning the restore against the users and domains the cluster
+//!   has, planning each domain's model run with the transaction planner, converting the archived
+//!   state once to find what an installation would refuse, and the restore metadata all of it
+//!   holds: the archive's description, and the room its keyspaces convert in when the restore has
+//!   to wait for that.
+//! - **Depends on.** The archive as its restore staged it, the archive format's reader, the language
+//!   layer, and the decision layer's restore and transaction planners.
+//! - **Must not know.** How a plan is applied, how the archive found room in the staging area, or
+//!   which transport carried it.
 
 #![cfg_attr(
     nervix_lint,
@@ -29,10 +31,7 @@ use std::{
     path::Path,
 };
 
-use arch_into::ArchInto as _;
-use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
-use futures_util::Stream;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_backup::{
     ArchiveContents, ArchiveReadError, DescribedRuntimeState, DescribedSection, SectionPath,
@@ -44,7 +43,7 @@ use nervix_execution::{
 use nervix_models::{
     CreateStatement, DomainName, Model, ModelKind, ModelName, PlacedNode, RequestedResourceVersion,
     ResourceUpload, ResourceUploadState, ResourceUploads, ResourceUploadsError, Restore,
-    RestoreArchive, RestoreStep, ScheduledDomain, Statement, Timestamp, TransactionImpactReport,
+    RestoreState, RestoreStep, ScheduledDomain, Statement, Timestamp, TransactionImpactReport,
     UserName,
 };
 use nervix_plexus::client_statement::{ClientStatement, parse_client_statement_sources};
@@ -53,24 +52,34 @@ use thiserror::Error;
 
 use self::branch_keys::ArchivedKeyPlace;
 pub(in crate::application) use self::branch_keys::RestoredParametrizations;
+pub(super) use self::{
+    metadata::DescriptionCharge,
+    native::{ArchivedRecordConversion, RegroupedLifecycleConversion},
+};
 use super::{
-    archives::{
-        RestoreStaging, RestoreStagingWriter, RestoreStreamPart, StagingFailure, StagingOutcome,
-        StagingRefusal, stage_restore_archive,
+    branch_state::{
+        BranchStateRestoreError, ConversionRoom, KeyspaceConversion, WindowStateConversion,
     },
-    branch_state::{BranchStateRestoreError, ConversionRoom},
+    conversions::{InstallationRoom, check},
+    inferencer::InferencerConversion,
+    materialized::{
+        ArchivedMaterializedUnit, MaterializedConversion, RegroupTarget,
+        RegroupedMaterializedConversion,
+    },
+    partitions::RestoredPartitions,
+    staging_room::StagedRestoreArchive,
     steps::restored_upload_key,
 };
 use crate::{
     application::{
-        session_service::SessionServiceImpl, transaction::restored::RestoredDomainInputs,
+        backup::retained::RetainedArtifact as _, session_service::SessionServiceImpl,
+        transaction::restored::RestoredDomainInputs,
     },
     registry::{
         ArchiveToRestore, ExistingState, PlannedDomain, RestorePlan, deduplicator_skip_reason,
     },
     runtime::{
-        Runtime, SnapshotStagingError, StagedArtifact, StagedSnapshotWriter,
-        restored_keyspace_bytes,
+        SnapshotStaging, SnapshotStagingError, StagedArtifact, StagingNeed, restored_keyspace_bytes,
     },
 };
 
@@ -100,6 +109,11 @@ pub(in crate::application) enum RestoreRefusal {
     },
     #[error("the restore cannot be applied to this cluster")]
     Plan,
+    #[error(
+        "the archive's {archive} bytes fill the leader's staging area of {area} bytes, which leaves \
+         no room to convert the state it holds"
+    )]
+    NoRoomBesideArchive { archive: u64, area: u64 },
     #[error("RESUME cannot run the restored domains: licensing stopped processing: {reason}")]
     LicensingStop {
         reason: nervix_models::LicensingStopReason,
@@ -153,7 +167,7 @@ pub(in crate::application) enum ArchiveSectionReadError {
 
 /// An archive a restore stream staged and verified, with each domain's models parsed.
 pub(in crate::application) struct VerifiedArchive {
-    artifact: Arc<StagedArtifact>,
+    staged: Arc<StagedRestoreArchive>,
     data: Arc<VerifiedArchiveData>,
 }
 
@@ -161,7 +175,7 @@ struct VerifiedArchiveData {
     contents: ArchiveContents,
     models: BTreeMap<DomainName, Vec<Model<RequestedResourceVersion>>>,
     /// What the archive's description, and everything planned from it, holds of restore metadata.
-    description: Reservation,
+    description: DescriptionCharge,
 }
 
 /// A restore's archive, open again after the restore gave it back to wait for memory.
@@ -220,6 +234,38 @@ impl VerifiedArchive {
             }
         }
         ConversionRoom::new(conversions, room)
+    }
+
+    /// The room an installation converts this archive's checkpoints in, one after another. `executor`
+    /// admits what a conversion writes that keeps no file.
+    pub(super) fn installation_room<'r>(&'r self, executor: &'r Executor) -> InstallationRoom<'r> {
+        InstallationRoom::new(executor, self.staged.claim(), &self.data.description)
+    }
+
+    /// Refuses the archive when it holds state of `domains` that is converted when it is installed
+    /// and leaves none of `staging` for that. A guest's save is installed from the archive as it is.
+    fn require_room_beside<'plan>(
+        &self,
+        staging: &SnapshotStaging,
+        domains: impl IntoIterator<Item = &'plan PlannedDomain>,
+    ) -> Result<(), Report<RestoreRefusal>> {
+        let archive = self.staged.length();
+        let area = staging.area_bytes();
+        let with_a_checkpoint = StagingNeed::of_file(archive).and(StagingNeed::of_file(1));
+        if with_a_checkpoint <= StagingNeed::of_file(area) {
+            return Ok(());
+        }
+        for domain in domains {
+            for state in self.states_for(&domain.source) {
+                if !matches!(state, DescribedRuntimeState::Wasm { .. }) {
+                    return Err(Report::new(RestoreRefusal::NoRoomBesideArchive {
+                        archive,
+                        area,
+                    }));
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(in crate::application) fn states_for(
@@ -290,12 +336,17 @@ impl VerifiedArchive {
 
     /// The staged archive file, which holds every section at the offset its description names.
     pub(in crate::application) fn path(&self) -> &Path {
-        self.artifact.path()
+        self.staged.file().path()
     }
 
     /// Keeps the verified archive and its disk quota alive through an admitted state read.
     pub(in crate::application) fn artifact(&self) -> Arc<StagedArtifact> {
-        self.artifact.clone()
+        self.staged.file().clone()
+    }
+
+    /// The archive as its restore staged it, together with the restore's staging room.
+    pub(super) fn staged(&self) -> Arc<StagedRestoreArchive> {
+        self.staged.clone()
     }
 
     /// The Plexus of the archived domain `domain`, as the archive holds it.
@@ -304,68 +355,6 @@ impl VerifiedArchive {
             Some(text) => text.as_str(),
             None => "",
         }
-    }
-}
-
-/// Stages restore archives in the runtime's staging area, charged to the bulk memory budget as
-/// they are written.
-struct ServerRestoreStaging<'a> {
-    runtime: &'a Runtime,
-    executor: Executor,
-}
-
-struct ServerRestoreWriter {
-    writer: StagedSnapshotWriter,
-    executor: Executor,
-}
-
-impl RestoreStaging for ServerRestoreStaging<'_> {
-    type Writer = ServerRestoreWriter;
-
-    async fn stage(&self, length: u64) -> Result<Self::Writer, Report<StagingRefusal>> {
-        match self.runtime.try_stage_artifact(length).await {
-            Ok(writer) => Ok(ServerRestoreWriter {
-                writer,
-                executor: self.executor.clone(),
-            }),
-            Err(error) => {
-                let refusal = match error.current_context() {
-                    SnapshotStagingError::QuotaExceeded { limit, .. } => StagingRefusal::TooLarge {
-                        declared: length,
-                        limit: *limit,
-                    },
-                    SnapshotStagingError::Full { .. } => {
-                        StagingRefusal::StagingFull { declared: length }
-                    }
-                    _ => StagingRefusal::StagingFailed,
-                };
-                Err(error.change_context(refusal))
-            }
-        }
-    }
-}
-
-impl RestoreStagingWriter for ServerRestoreWriter {
-    type Artifact = StagedArtifact;
-
-    async fn write(&mut self, bytes: Bytes) -> Result<(), Report<StagingFailure>> {
-        let length: u64 = bytes.len().arch_into();
-        let reservation = self
-            .executor
-            .reserve(MemoryClass::Bulk, length)
-            .await
-            .change_context(StagingFailure)?;
-        self.writer
-            .write_chunk(ChargedBytes::from_owned(bytes.to_vec(), reservation))
-            .await
-            .change_context(StagingFailure)
-    }
-
-    async fn finish(self) -> Result<StagedArtifact, Report<StagingFailure>> {
-        self.writer
-            .finish_artifact()
-            .await
-            .change_context(StagingFailure)
     }
 }
 
@@ -388,31 +377,15 @@ impl<R: Read> Read for CancellableRead<'_, R> {
 }
 
 impl SessionServiceImpl {
-    /// Stages the archive `parts` carry in this node's staging area.
-    pub(super) async fn stage_restore_stream<P, E>(
-        &self,
-        declared: RestoreArchive,
-        parts: P,
-    ) -> StagingOutcome<StagedArtifact, E>
-    where
-        P: Stream<Item = Result<RestoreStreamPart, E>> + Unpin + Send,
-    {
-        let staging = ServerRestoreStaging {
-            runtime: &self.inner.runtime,
-            executor: self.inner.runtime.executor().clone(),
-        };
-        stage_restore_archive(&staging, declared, parts).await
-    }
-
-    /// Reads every section of `artifact` and verifies it against its manifest, off the async
+    /// Reads every section of `staged` and verifies it against its manifest, off the async
     /// workers, and parses each domain's models. An archive that does not verify is released.
     pub(super) async fn verify_restore_archive(
         &self,
-        artifact: Arc<StagedArtifact>,
+        staged: Arc<StagedRestoreArchive>,
     ) -> Result<VerifiedArchive, Report<RestoreRefusal>> {
         let executor = self.inner.runtime.executor();
-        let description = metadata::reserve_metadata(executor, artifact.clone()).await?;
-        self.open_restore_archive(artifact, description).await
+        let description = metadata::reserve_metadata(executor, staged.file().clone()).await?;
+        self.open_restore_archive(staged, description).await
     }
 
     /// Opens `archive` again together with `room` more restore metadata for its conversions.
@@ -426,7 +399,7 @@ impl SessionServiceImpl {
         archive: VerifiedArchive,
         room: u64,
     ) -> Result<ReopenedArchive, Report<RestoreRefusal>> {
-        let VerifiedArchive { artifact, data } = archive;
+        let VerifiedArchive { staged, data } = archive;
         let description = data.description.bytes();
         drop(data);
         let admitted = description
@@ -441,27 +414,25 @@ impl SessionServiceImpl {
             .split(description)
             .verified("the charge holds the description beside the room");
         let conversions = executor.allowance_of(room);
-        let archive = self.open_restore_archive(artifact, description).await?;
+        let archive = self.open_restore_archive(staged, description).await?;
         Ok(ReopenedArchive {
             archive,
             conversions,
         })
     }
 
-    /// Reads and verifies `artifact`, whose contents and parsed models `description` admits for as
+    /// Reads and verifies `staged`, whose contents and parsed models `description` admits for as
     /// long as they live.
     async fn open_restore_archive(
         &self,
-        artifact: Arc<StagedArtifact>,
+        staged: Arc<StagedRestoreArchive>,
         description: Reservation,
     ) -> Result<VerifiedArchive, Report<RestoreRefusal>> {
         let executor = self.inner.runtime.executor();
-        let reader_artifact = artifact.clone();
+        let archive = staged.file().clone();
         let read = executor
             .run_blocking(description, move |charge, cancellation| {
-                let file = reader_artifact
-                    .open_at(0)
-                    .change_context(ArchiveReadError::Read)?;
+                let file = archive.open_at(0).change_context(ArchiveReadError::Read)?;
                 let contents = read_archive_contents(CancellableRead {
                     inner: BufReader::new(file),
                     cancellation,
@@ -471,6 +442,7 @@ impl SessionServiceImpl {
             .await
             .change_context(RestoreRefusal::Unreadable)?;
         let (contents, description) = read.change_context(RestoreRefusal::InvalidArchive)?;
+        let share = executor.clone();
         let data = executor
             .run(
                 CpuForm::Behind(CpuSemaphore::Control),
@@ -506,20 +478,21 @@ impl SessionServiceImpl {
                     Ok::<_, Report<RestoreRefusal>>(VerifiedArchiveData {
                         contents,
                         models,
-                        description: charge,
+                        description: DescriptionCharge::new(&share, charge),
                     })
                 },
             )
             .await
             .change_context(RestoreRefusal::Unreadable)??;
         Ok(VerifiedArchive {
-            artifact,
+            staged,
             data: Arc::new(data),
         })
     }
 
-    /// Plans `restore` of `archive` against the users and domains the cluster has now. A step in
-    /// `recorded` was applied by an earlier attempt of the same restore and is not checked again.
+    /// Plans `restore` of `archive` against the users and domains the cluster has now, and against the
+    /// room this node's staging area has beside the archive. A step in `recorded` was applied by an
+    /// earlier attempt of the same restore and is not checked again.
     pub(super) async fn plan_restore(
         &self,
         restore: &Restore,
@@ -541,12 +514,13 @@ impl SessionServiceImpl {
             .into_keys()
             .collect();
         let data = archive.data.clone();
+        let state = restore.state;
         let restore = restore.clone();
         let recorded = recorded.clone();
         let label_limits = nervix_models::EntityLabelLimits::from(&self.cluster_parameters());
         let executor = self.inner.runtime.executor();
         let charge = executor.charge_nothing(MemoryClass::Bulk);
-        executor
+        let plan = executor
             .run(
                 CpuForm::Behind(CpuSemaphore::Control),
                 charge,
@@ -569,7 +543,12 @@ impl SessionServiceImpl {
                 },
             )
             .await
-            .change_context(RestoreRefusal::Plan)?
+            .change_context(RestoreRefusal::Plan)??;
+        if state != RestoreState::ConfigurationOnly {
+            let staging = self.inner.runtime.snapshot_staging();
+            archive.require_room_beside(staging, plan.domains.values())?;
+        }
+        Ok(plan)
     }
 
     /// Plans `restore` of `archive`, not admitted yet, with each domain's model run and the state
@@ -624,7 +603,7 @@ impl SessionServiceImpl {
         plan: &RestorePlan,
         owner: &UserName,
         archive: &VerifiedArchive,
-        state: nervix_models::RestoreState,
+        state: RestoreState,
         conversions: Executor,
     ) -> Result<Vec<Option<TransactionImpactReport>>, Report<RestoreRefusal>> {
         let room = archive.conversion_room(conversions, plan.domains.values());
@@ -658,7 +637,7 @@ impl SessionServiceImpl {
                 .await
                 .change_context_lazy(refusal)?;
             let report = planned.report().change_context_lazy(refusal)?;
-            if state != nervix_models::RestoreState::ConfigurationOnly {
+            if state != RestoreState::ConfigurationOnly {
                 let scheduled = planned
                     .steps()
                     .iter()
@@ -717,18 +696,19 @@ impl SessionServiceImpl {
                     let declarations =
                         RestoredParametrizations::of(&scheduled.schedule, &reference)
                             .change_context_lazy(refusal)?;
-                    // Validate the same bounded conversion used by installation before admission.
-                    // Its temporary file drops here; no checkpoint namespace is published.
-                    super::materialized::convert_materialized_checkpoint(
-                        &self.inner.runtime,
+                    // Validate the conversion the installation runs before admission. It is only
+                    // counted here, and no checkpoint namespace is published.
+                    let conversion = MaterializedConversion {
+                        executor: self.inner.runtime.executor(),
                         archive,
                         descriptor,
                         groups,
-                        schema.clone(),
-                        Arc::new(declarations),
-                    )
-                    .await
-                    .change_context_lazy(refusal)?;
+                        schema: schema.clone(),
+                        declarations: Arc::new(declarations),
+                    };
+                    check(self.inner.runtime.snapshot_staging(), &conversion)
+                        .await
+                        .change_context_lazy(refusal)?;
                 }
             }
             reports.push(Some(report));
@@ -738,10 +718,10 @@ impl SessionServiceImpl {
 }
 
 impl SessionServiceImpl {
-    /// Validates the same bounded conversion installation runs for every unit of each materialized
-    /// relay a parametrizer's partitions divide: the rows of every archived unit regrouped by the
-    /// unit the restored count places each key in. Their temporary files drop here; no checkpoint
-    /// namespace is published.
+    /// Validates the conversion installation runs for every unit of each materialized relay a
+    /// parametrizer's partitions divide: the rows of every archived unit regrouped by the unit the
+    /// restored count places each key in. They are only counted here, and no checkpoint namespace is
+    /// published.
     async fn validate_regrouped_materialized(
         &self,
         domain: &PlannedDomain,
@@ -749,10 +729,9 @@ impl SessionServiceImpl {
         scheduled: &ScheduledDomain,
     ) -> Result<(), Report<RestoreRefusal>> {
         let states = archive.states_for(&domain.source);
-        let partitions = super::partitions::RestoredPartitions::of(scheduled, states)
-            .change_context(RestoreRefusal::Plan)?;
-        let relays =
-            super::materialized::ArchivedMaterializedUnit::of_divided_relays(states, &partitions);
+        let partitions =
+            RestoredPartitions::of(scheduled, states).change_context(RestoreRefusal::Plan)?;
+        let relays = ArchivedMaterializedUnit::of_divided_relays(states, &partitions);
         for (reference, mut archived) in relays {
             nervix_primitives::task::consume_budget().await;
             let refusal = || RestoreRefusal::MaterializedState {
@@ -772,25 +751,25 @@ impl SessionServiceImpl {
             for unit in node.placement.units.keys() {
                 nervix_primitives::task::consume_budget().await;
                 archived.sort_by_key(|source| source.descriptor.unit != *unit);
-                super::materialized::regroup_materialized_checkpoint(
-                    &self.inner.runtime,
+                let conversion = RegroupedMaterializedConversion {
+                    executor: self.inner.runtime.executor(),
                     archive,
-                    &archived,
-                    *unit,
-                    node,
-                    schema.clone(),
-                    declarations.clone(),
-                )
-                .await
-                .change_context_lazy(refusal)?;
+                    archived: &archived,
+                    target: RegroupTarget { unit: *unit, node },
+                    schema: schema.clone(),
+                    declarations: declarations.clone(),
+                };
+                check(self.inner.runtime.snapshot_staging(), &conversion)
+                    .await
+                    .change_context_lazy(refusal)?;
             }
         }
         Ok(())
     }
 
-    /// Validates the same bounded conversion installation runs for every archived deduplicator
-    /// keyspace and window the restored schedule installs. Their temporary files drop here; no
-    /// checkpoint namespace is published.
+    /// Validates the conversion installation runs for every archived deduplicator keyspace, window and
+    /// inferencer state the restored schedule installs. They are only counted here, and no checkpoint
+    /// namespace is published.
     async fn validate_branch_states(
         &self,
         domain: &PlannedDomain,
@@ -798,6 +777,8 @@ impl SessionServiceImpl {
         room: &ConversionRoom,
         scheduled: Option<&ScheduledDomain>,
     ) -> Result<(), Report<RestoreRefusal>> {
+        let executor = self.inner.runtime.executor();
+        let staging = self.inner.runtime.snapshot_staging();
         let mut lifecycles = Vec::new();
         for archived in archive.states_for(&domain.source) {
             if let DescribedRuntimeState::BranchLifecycle { lifecycle, .. } = archived {
@@ -814,16 +795,18 @@ impl SessionServiceImpl {
                 DescribedRuntimeState::Inferencer {
                     descriptor, values, ..
                 } => {
-                    super::inferencer::prepare_inferencer_checkpoint(
-                        &self.inner.runtime,
+                    let conversion = InferencerConversion::of(
+                        executor,
                         archive,
                         descriptor,
                         values,
                         scheduled,
                         &lifecycles,
                     )
-                    .await
                     .change_context_lazy(|| refusal(&descriptor.entity))?;
+                    check(staging, &conversion)
+                        .await
+                        .change_context_lazy(|| refusal(&descriptor.entity))?;
                 }
                 DescribedRuntimeState::Deduplicator {
                     descriptor, groups, ..
@@ -852,19 +835,16 @@ impl SessionServiceImpl {
                     if deduplicator_skip_reason(descriptor, lifecycles.iter().copied()).is_some() {
                         continue;
                     }
-                    super::branch_state::prepare_deduplicator_checkpoint(
-                        &self.inner.runtime,
+                    let conversion = KeyspaceConversion {
                         archive,
                         room,
                         descriptor,
                         groups,
                         key_schema,
-                        super::branch_state::RestoreAdmissionPolicy::new(
-                            &self.inner.operational.control_plane,
-                        ),
-                    )
-                    .await
-                    .change_context_lazy(|| refusal(&descriptor.entity))?;
+                    };
+                    check(staging, &conversion)
+                        .await
+                        .change_context_lazy(|| refusal(&descriptor.entity))?;
                 }
                 DescribedRuntimeState::Window {
                     descriptor, groups, ..
@@ -890,18 +870,12 @@ impl SessionServiceImpl {
                     {
                         continue;
                     }
-                    super::branch_state::prepare_window_checkpoint(
-                        &self.inner.runtime,
-                        archive,
-                        descriptor,
-                        groups,
-                        window,
-                        super::branch_state::RestoreAdmissionPolicy::new(
-                            &self.inner.operational.control_plane,
-                        ),
-                    )
-                    .await
-                    .change_context_lazy(|| refusal(&descriptor.entity))?;
+                    let conversion =
+                        WindowStateConversion::of(executor, archive, descriptor, groups, window)
+                            .change_context_lazy(|| refusal(&descriptor.entity))?;
+                    check(staging, &conversion)
+                        .await
+                        .change_context_lazy(|| refusal(&descriptor.entity))?;
                 }
                 DescribedRuntimeState::Wasm { .. }
                 | DescribedRuntimeState::KafkaOffsets { .. }

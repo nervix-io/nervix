@@ -624,8 +624,7 @@ use lookup_hash_map::{
     compile_lookup_hash_map_calls, rewrite_lookup_hash_map_program,
 };
 pub(crate) use materialized_snapshot::{
-    MaterializedGeneration, MaterializedGenerationRecord, materialized_columns_frame,
-    materialized_container_header, materialized_identity_section,
+    IdentitySection, MaterializedGeneration, MaterializedGenerationRecord, SealedContainer,
 };
 use materialized_snapshot::{
     RelayContainerSource, RestoredMaterializedSnapshot, SealedContainerLayout, SealedGroupLayout,
@@ -746,7 +745,8 @@ use scheduled_node::{
 pub(in crate::runtime) use shared_clients::SharedClientError;
 use snapshot_staging::{SnapshotStagingLimits, StagingAttempt};
 pub(crate) use snapshot_staging::{
-    EncodedPart, SnapshotStaging, SnapshotStagingError, StagedArtifact, StagedArtifactReader,
+    CountedOutput, EncodedPart, EncodingDestination, InOrder, LateParts, LatePartsOutput,
+    MeasuredOutput, Measuring, PieceOutput, SnapshotStaging, SnapshotStagingError, StagedArtifact,
     StagedAssembly, StagedAssemblyBuilder, StagedAssemblyReader, StagedDestination,
     StagedSnapshotWriter, StagedVolume, StagedVolumeWriter, StagingClaim, StagingNeed,
     StagingReservation, VolumePart,
