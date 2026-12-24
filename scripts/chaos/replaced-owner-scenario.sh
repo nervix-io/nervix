@@ -68,39 +68,13 @@ replaced_owner_let_replica_follow() {
     sleep "${replaced_owner_follow_seconds}"
 }
 
-# A node named node-N runs in the Compose service nervix-N.
-replaced_owner_host() {
-    printf 'nervix-%s\n' "${1#node-}"
-}
-
-# Prints the nodes whose metrics, as capture_all_metrics recorded them into DIR, count a live branch
-# of the parametrizer: only the owner of its partition does.
-replaced_owner_partition_nodes() {
-    local dir="$1"
-    local node branches
-    for node in "${node_names[@]}"; do
-        branches="$(metric_value "${dir}/metrics-$(replaced_owner_host "${node}").txt" nervix_branches \
-            "domain=\"${branch_saves_domain}\"" "parametrizer=\"${branch_saves_parametrizer}\"")"
-        if [[ -n "${branches}" && "${branches}" != 0 ]]; then
-            printf '%s\n' "${node}"
-        fi
-    done
-}
-
-# True once exactly one node owns the partition, by every node's metrics recorded into DIR now.
-replaced_owner_partition_owned() {
-    local dir="$1"
-    capture_all_metrics "${dir}" || return 1
-    [[ "$(replaced_owner_partition_nodes "${dir}" | wc -l)" -eq 1 ]]
-}
-
 # Gives every node its part: the owner of the partition is the former owner.
 replaced_owner_choose_nodes() {
     local case_dir="$1"
     wait_for 'the owner of the partition' "${replaced_owner_placement_bound}" \
-        replaced_owner_partition_owned "${case_dir}/metrics-first" \
+        branch_saves_partition_owned "${case_dir}/metrics-first" \
         || recovery_fail observation 'no single node counts the live branch of the parametrizer'
-    replaced_owner_former="$(replaced_owner_partition_nodes "${case_dir}/metrics-first")"
+    replaced_owner_former="$(branch_saves_partition_nodes "${case_dir}/metrics-first")"
     local others=()
     local node
     for node in "${node_names[@]}"; do
@@ -110,20 +84,10 @@ replaced_owner_choose_nodes() {
         || recovery_fail observation "the cluster has ${#others[@]} nodes beside the owner of the partition"
     replaced_owner_new="${others[0]}"
     replaced_owner_steady="${others[1]}"
-    cli_host="$(replaced_owner_host "${replaced_owner_steady}")"
+    cli_host="$(branch_saves_host "${replaced_owner_steady}")"
     jq -n --arg former "${replaced_owner_former}" --arg new "${replaced_owner_new}" \
         --arg steady "${replaced_owner_steady}" \
         '{former_owner: $former, new_owner: $new, steady_node: $steady}' >"${case_dir}/nodes.json"
-}
-
-# Moves the graph nodes NODES names onto NODE. The case directory keeps the answer as STEP.
-replaced_owner_relocate() {
-    local step="$1"
-    local node="$2"
-    local nodes="$3"
-    branch_saves_cli "RELOCATE ${nodes} ONTO NODE ${node} IGNORE PREFERENCES;" \
-        >"${replaced_owner_dir}/${step}.txt" 2>&1 \
-        || recovery_fail product "the RELOCATE of ${nodes} was refused; see replaced-owner/${step}.txt"
 }
 
 # True when DESCRIBE reports that OWNER runs the window and, when REPLICAS is named, that exactly
@@ -144,11 +108,13 @@ replaced_owner_place() {
     branch_saves_phase 'place the graph'
     failure_category=product
     replaced_owner_choose_nodes "${case_dir}"
-    replaced_owner_relocate place-intake "${replaced_owner_steady}" \
+    branch_saves_relocate "${case_dir}" place-intake "${replaced_owner_steady}" \
         'INGESTOR replaced_ack, RELAY replaced_input, EMITTER replaced_totals_out'
     # A planned move keeps the node it left as the first replica.
-    replaced_owner_relocate place-copy "${replaced_owner_new}" "WINDOW PROCESSOR ${branch_saves_window}"
-    replaced_owner_relocate place-window "${replaced_owner_former}" "WINDOW PROCESSOR ${branch_saves_window}"
+    branch_saves_relocate "${case_dir}" place-copy "${replaced_owner_new}" \
+        "WINDOW PROCESSOR ${branch_saves_window}"
+    branch_saves_relocate "${case_dir}" place-window "${replaced_owner_former}" \
+        "WINDOW PROCESSOR ${branch_saves_window}"
     wait_for "the window on ${replaced_owner_former}, copied to ${replaced_owner_new}" \
         "${replaced_owner_placement_bound}" replaced_owner_window_on "${case_dir}/placed-window.txt" \
         "${replaced_owner_former}" "${replaced_owner_new}" \
@@ -164,7 +130,7 @@ replaced_owner_batches() {
     local dir="$1"
     local received
     capture_all_metrics "${dir}" || return 1
-    received="$(metric_value "${dir}/metrics-$(replaced_owner_host "${replaced_owner_former}").txt" \
+    received="$(metric_value "${dir}/metrics-$(branch_saves_host "${replaced_owner_former}").txt" \
         nervix_batches_total "domain=\"${branch_saves_domain}\"" 'target_kind="WINDOW_PROCESSOR"' \
         "target=\"${branch_saves_window}\"" 'direction="received"' 'peer="replaced_input"')" || return 1
     printf '%s\n' "${received:-0}"
@@ -180,7 +146,7 @@ replaced_owner_leads() {
     local dir="$3"
     [[ "${before}" =~ ^[0-9]+$ && "${after}" =~ ^[0-9]+$ ]] || return 1
     ((after - before == replaced_owner_ahead)) || return 1
-    [[ "$(replaced_owner_partition_nodes "${dir}")" == "${replaced_owner_former}" ]]
+    [[ "$(branch_saves_partition_nodes "${dir}")" == "${replaced_owner_former}" ]]
 }
 
 # Puts the former owner's list of branches ahead of every list the new owner will save, and lets the
@@ -215,14 +181,14 @@ replaced_owner_replace() {
     local pause_dir="${case_dir}/pause"
     mkdir -p "${pause_dir}/settled"
     branch_saves_phase 'pause the owner'
-    node_fault_pause "${pause_dir}" "$(replaced_owner_host "${replaced_owner_former}")" \
+    node_fault_pause "${pause_dir}" "$(branch_saves_host "${replaced_owner_former}")" \
         "${replaced_owner_pause_seconds}" '' replaced_owner_while_paused
     branch_saves_phase 'the former owner returns'
     wait_for 'the cluster with its former owner' "${replaced_owner_return_bound}" \
         cluster_settled_and_connected "${pause_dir}/settled" \
         || recovery_fail product 'the cluster did not settle once the former owner resumed'
     # Reading every node's status leaves the CLI on another node.
-    cli_host="$(replaced_owner_host "${replaced_owner_steady}")"
+    cli_host="$(branch_saves_host "${replaced_owner_steady}")"
     wait_for "the window on ${replaced_owner_new}, copied to ${replaced_owner_former}" \
         "${replaced_owner_return_bound}" replaced_owner_window_on "${case_dir}/returned-window.txt" \
         "${replaced_owner_new}" "${replaced_owner_former}" \
@@ -240,7 +206,10 @@ replaced_owner_while_lost() {
     branch_saves_observe "${replaced_owner_dir}" taken-over
     branch_saves_complete "${replaced_owner_dir}" 14
     branch_saves_observe "${replaced_owner_dir}" completed
-    replaced_owner_verify "${replaced_owner_dir}"
+    branch_saves_phase verdict
+    failure_category=observation
+    branch_saves_judge_readings "${replaced_owner_dir}"
+    failure_category=product
 }
 
 # Kills the new owner, and starts it again once the run is judged, so the run can end on a whole
@@ -250,29 +219,13 @@ replaced_owner_lose() {
     local loss_dir="${case_dir}/loss"
     mkdir -p "${loss_dir}/settled"
     branch_saves_phase 'lose the new owner'
-    node_fault_kill "${loss_dir}" "$(replaced_owner_host "${replaced_owner_new}")" \
+    node_fault_kill "${loss_dir}" "$(branch_saves_host "${replaced_owner_new}")" \
         "${replaced_owner_outage_seconds}" '' replaced_owner_while_lost
     branch_saves_phase 'the new owner starts again'
     wait_for 'the whole cluster' "${replaced_owner_return_bound}" \
         cluster_settled_and_connected "${loss_dir}/settled" \
         || recovery_fail product 'the cluster did not settle once the new owner started again'
     node_fault_check_events "${loss_dir}"
-}
-
-# Judges the run into CASE_DIR/verdict.json and records each symptom as a finding.
-replaced_owner_verify() {
-    local case_dir="$1"
-    branch_saves_phase verdict
-    failure_category=observation
-    branch_saves_read_ledgers "${case_dir}" "${script_dir}/window-readings-expected.jq"
-    jq -nc --slurpfile accepted "${case_dir}/accepted.ndjson" --slurpfile totals "${case_dir}/totals.ndjson" \
-        -f "${script_dir}/window-readings-lost.jq" >"${case_dir}/lost.json" \
-        || recovery_fail observation 'the readings the window passed over could not be read'
-    jq -n --slurpfile totals "${case_dir}/totals.json" --slurpfile lost "${case_dir}/lost.json" \
-        -f "${script_dir}/verify-replaced-owner.jq" >"${case_dir}/verdict.json" \
-        || recovery_fail observation 'could not judge the replaced-owner evidence'
-    branch_saves_report "${case_dir}"
-    failure_category=product
 }
 
 run_replaced_owner() {
