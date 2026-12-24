@@ -306,7 +306,7 @@ fn a_key_that_moved_while_the_nodes_answered_is_left_to_its_new_partition() {
     ));
     for key in [&acme, &beta] {
         let (released, _) = owner.release(key);
-        assert!(matches!(released, PartitionClaimOutcome::Released(_)));
+        assert!(matches!(released, PartitionClaimOutcome::Released { .. }));
     }
 
     let round = asked(&quiet, [NodeWork::UNKNOWN; 2]);
