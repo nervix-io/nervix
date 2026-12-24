@@ -6137,9 +6137,9 @@ test-chaos-returning-branch:
 test-chaos-drained-expiry:
     exec bash scripts/chaos/tests/drained-expiry-self-test.sh
 
-# Run the moved-branch option checks, its record generator, its expected results, the readings it
-# names as lost, the moves it waits for and its strict verdict without the other external harness
-# checks.
+# Run the moved-branch option checks, its record generator, its placement, its expected results, the
+# readings it names as lost, the moves it waits for, the branches it names as having come back and
+# its strict verdict without the other external harness checks.
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
