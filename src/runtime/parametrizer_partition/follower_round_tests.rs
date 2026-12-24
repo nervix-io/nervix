@@ -297,16 +297,32 @@ impl FollowerNews for Way<'_> {
     }
 }
 
-/// The table at `version` as the owner's node serves it to a follower.
+/// The table of the owner's node as a follower builds it from the pages that node serves. They do
+/// not say how a branch came into the view of the owner's node.
+pub(super) fn served_table(home: &ParametrizerPartitionService) -> BranchTableView {
+    let view = home.view.load_full();
+    let mut entries = Vec::with_capacity(view.branches.len());
+    for (key, entry) in &view.branches {
+        entries.push(BranchTableEntryWire {
+            key: BranchKey::to_remote_key(&Some(key.clone())),
+            incarnation: entry.incarnation,
+            draining: entry.draining,
+        });
+    }
+    BranchTableView::replace_from_wire(owning(), view.version, entries)
+        .assured("a branch these tests place has a valid key")
+}
+
+/// The same table for a follower that was told to read it at `version`.
 pub(super) fn complete_table(
     home: &ParametrizerPartitionService,
     version: u64,
 ) -> error_stack::Result<BranchTableView, BranchOwnershipError> {
-    let view = home.view.load_full();
-    if view.version != version {
+    let table = served_table(home);
+    if table.version != version {
         return Err(Report::new(BranchOwnershipError::Unavailable));
     }
-    Ok((*view).clone())
+    Ok(table)
 }
 
 /// The service of a node that installed the partition: the owner's when it holds one, and otherwise
@@ -416,7 +432,7 @@ impl Partition {
                 runs_graphs,
             }) => self.follower(FOLLOWING[follower]).restart(runs_graphs),
             Some(Event::FollowerReads { follower }) => {
-                let table = self.nodes.home.view.load_full();
+                let table = served_table(&self.nodes.home);
                 let follower = self.follower(FOLLOWING[follower]);
                 if follower.runs_graphs {
                     let question = follower.service.confirmation.begin_question();
@@ -780,7 +796,7 @@ fn a_follower_that_runs_its_first_graphs_gets_the_table_with_the_next_change() {
 
         partition.follower("node-3").restart(true);
         if reads_by_itself {
-            let table = partition.nodes.home.view.load_full();
+            let table = served_table(&partition.nodes.home);
             let service = partition.follower("node-3").service.clone();
             service.take_read_table(&table, service.confirmation.begin_question());
         }

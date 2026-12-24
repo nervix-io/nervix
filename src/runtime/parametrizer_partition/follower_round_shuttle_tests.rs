@@ -50,7 +50,7 @@ use super::{
         prior_claims::PriorClaim,
         tests::{at, tenant},
     },
-    tests::{Stored, Table, complete_table, node, owner_from, owning, service},
+    tests::{Stored, Table, complete_table, node, owner_from, owning, served_table, service},
     *,
 };
 
@@ -97,6 +97,15 @@ impl Nodes {
         left
     }
 
+    /// Resolves once the owner's node and the follower's reach each other.
+    async fn until_within_reach(&self) {
+        self.follower_in_reach
+            .subscribe()
+            .wait_for(|within_reach| *within_reach)
+            .await
+            .assured("these nodes keep the sending side");
+    }
+
     fn left(&self) {
         if let Some(leaving) = self.leaving.lock().take() {
             leaving
@@ -141,11 +150,12 @@ impl Nodes {
         self.read_table().await;
     }
 
-    /// The follower's node reads the owner's table by itself, for a branch it lacks. The owner can
-    /// go on to its next decision while that table is on its way.
+    /// The follower's node reads the owner's table by itself, for a branch it lacks, once it reaches
+    /// the owner. The owner can go on to its next decision while that table is on its way.
     async fn read_table(&self) {
+        self.until_within_reach().await;
         let question = self.follower.confirmation.begin_question();
-        let table = self.home.view.load_full();
+        let table = served_table(&self.home);
         nervix_primitives::task::yield_now().await;
         self.follower.take_read_table(&table, question);
     }
@@ -236,8 +246,18 @@ impl Way {
             .assured("a follower within reach answers whatever it hears");
     }
 
-    /// The follower's node asks the owner whether its table is still the owner's.
+    /// The owner takes another record of `beta`, whose round still passes the follower over. The
+    /// follower's node comes back, and the owner places the branch of `gamma`.
+    async fn place_as_the_follower_returns(&self) {
+        self.place_beside_others("beta", 3).await;
+        self.nodes.follower_in_reach.send_replace(true);
+        self.place_beside_others("gamma", 4).await;
+    }
+
+    /// The follower's node asks the owner whether its table is still the owner's, once it reaches
+    /// the owner.
     async fn ask(&self) -> TableAnswer {
+        self.nodes.until_within_reach().await;
         let held = self.nodes.follower.held_table();
         let mut guard = self.nodes.home.owner.lock().await;
         let owner = guard.as_mut().assured(OWNER_STAYS);
@@ -416,12 +436,13 @@ fn shuttle_a_follower_that_returns_during_a_round_is_never_left_behind() {
 }
 
 /// Two units on the follower's node restored branches, and ask about the table before they go by
-/// it. They can share a question, while the owner goes on to its next decisions. Neither goes by a
-/// table that lacks what the owner had decided by the time the unit asked.
+/// it. They can share a question. The node comes back while they ask, and the owner goes on to its
+/// next decisions. What brings the node the branch it missed is the owner's answer or the round of
+/// a decision, whichever comes first. Neither unit goes by a table that lacks what the owner had
+/// decided by the time the unit asked.
 fn questions_beside_the_owners_decisions() {
     shuttle::future::block_on(async {
         let nodes = follower_that_missed_a_branch().await;
-        nodes.follower_in_reach.send_replace(true);
         let mut units = Vec::new();
         for _ in 0..2 {
             units.push(nervix_primitives::task::spawn({
@@ -448,9 +469,8 @@ fn questions_beside_the_owners_decisions() {
         let way = Way {
             nodes: nodes.clone(),
         };
-        for (name, accepted_at) in [("gamma", 3), ("delta", 4)] {
-            way.place_beside_others(name, accepted_at).await;
-        }
+        way.place_as_the_follower_returns().await;
+        way.place_beside_others("delta", 5).await;
         for unit in units {
             unit.await.assured(MODEL_TASK_JOINS);
         }
@@ -557,12 +577,12 @@ fn shuttle_a_unit_never_takes_a_key_that_comes_in_as_it_restores_for_a_claimed_o
 }
 
 /// A unit restores from a lifecycle that names `beta`, which it claimed before. Its node missed that
-/// the partition had taken the key over, and it reads the table by itself while the owner goes on.
-/// Whatever reaches the node first, the unit never learns that it cannot have claimed the key.
+/// the partition had taken the key over. It comes back while the unit restores, and reads the table
+/// by itself while the owner goes on. Whatever reaches the node first, the unit never learns that it
+/// cannot have claimed the key.
 fn a_restore_on_a_node_that_missed_the_takeover() {
     shuttle::future::block_on(async {
         let nodes = follower_that_missed_a_branch().await;
-        nodes.follower_in_reach.send_replace(true);
         let restoring = nervix_primitives::task::spawn(
             Way {
                 nodes: nodes.clone(),
@@ -576,7 +596,7 @@ fn a_restore_on_a_node_that_missed_the_takeover() {
         let way = Way {
             nodes: nodes.clone(),
         };
-        way.place_beside_others("gamma", 3).await;
+        way.place_as_the_follower_returns().await;
         let restored = restoring.await.assured(MODEL_TASK_JOINS);
         reading.await.assured(MODEL_TASK_JOINS);
 
