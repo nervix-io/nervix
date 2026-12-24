@@ -7,7 +7,8 @@
 //!   channel, with its own acknowledgement. A single row no part can make smaller fails with an
 //!   error that names the node whose limit it met, and gives its position back. A refusal for size
 //!   leads to parts even when an earlier send of the batch failed before it asked anybody. When the
-//!   earlier send reached the receiver, the parts wait until that attempt is decided.
+//!   earlier send reached the receiver and its answer was lost, the sender first learns what became
+//!   of it: rows the receiver admitted are not sent again, and the parts of others follow behind it.
 //! - **Depends on.** Production relay slicing and remote dispatch over authenticated loopback
 //!   transports, and the runtime test fixtures.
 //! - **Must not know.** Relay graphs, placement or connector behavior.
@@ -35,7 +36,9 @@ use nervix_models::{
     RemoteRuntimeValue, Unit,
 };
 use nervix_primitives::{
-    sync::StdArc,
+    net::{TcpListener, TcpStream},
+    sync::{StdArc, watch},
+    task::{AbortOnDropHandle, JoinSet, spawn},
     time::{sleep, timeout},
 };
 use ubyte::ByteUnit;
@@ -660,13 +663,69 @@ async fn a_batch_too_large_after_a_send_that_asked_nobody_arrives_in_parts() {
     nodes.stop().await;
 }
 
-/// A send that breaks after its receiver granted it leaves an attempt there, and only the receiver
-/// knows what became of it. When the receiver's committed bounds turn out too small for the batch
-/// meanwhile, the sender first learns how that attempt ended. The attempt's position stays with the
-/// rows it was granted for, so the parts take the positions behind it.
-#[cfg(feature = "testing")]
-#[nervix_primitives::test]
-async fn a_batch_too_large_after_a_send_that_broke_at_its_receiver_arrives_in_parts() {
+/// The network between a sender and one node. It passes everything on until it is cut, which loses
+/// what is on its way. The connections made after that pass again.
+struct Network {
+    entry: SocketAddr,
+    cuts: watch::Sender<u64>,
+    _passing: AbortOnDropHandle<()>,
+}
+
+impl Network {
+    async fn to(node: SocketAddr) -> Self {
+        let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("loopback has a free port");
+        let entry = listener
+            .local_addr()
+            .expect("a bound listener has an address");
+        let cuts = watch::Sender::new(0);
+        let cut_connections = cuts.clone();
+        let passing = spawn(async move {
+            let mut connections = JoinSet::new();
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let (mut near, _) = listener
+                    .accept()
+                    .await
+                    .expect("a loopback listener accepts connections");
+                let mut cut = cut_connections.subscribe();
+                connections.spawn(async move {
+                    let connection = async {
+                        let mut far = TcpStream::connect(node).await?;
+                        tokio::io::copy_bidirectional(&mut near, &mut far).await
+                    };
+                    nervix_primitives::select! {
+                        biased;
+                        _ = cut.changed() => {}
+                        _ = connection => {}
+                    }
+                });
+            }
+        });
+        Self {
+            entry,
+            cuts,
+            _passing: AbortOnDropHandle::new(passing),
+        }
+    }
+
+    fn cut(&self) {
+        self.cuts.send_modify(|cuts| *cuts += 1);
+    }
+}
+
+/// What the receiving node's application did with a batch by the time the batch's sender asks.
+#[derive(Debug, Clone, Copy)]
+enum Application {
+    Admitted,
+    Undecided,
+}
+
+/// Delivers [`ROWS`] rows whose body reaches the receiver while the receiver's answer to it is
+/// lost. Before the batch is sent again, the receiver's committed record names a bound that only
+/// half of the batch fits.
+async fn deliver_while_the_answer_is_lost(application: Application) -> Delivered {
     let mut nodes = TwoNodes::connect(
         Executor::default(),
         TransportOptions::default(),
@@ -674,6 +733,10 @@ async fn a_batch_too_large_after_a_send_that_broke_at_its_receiver_arrives_in_pa
     )
     .await;
     let node = nodes.receiver.node_id().clone();
+    let network = Network::to(nodes.receiver.local_addr()).await;
+    nodes
+        .sender
+        .register_outbound_target(node.clone(), NodeEndpoint::from(network.entry));
 
     let delivered = {
         let batch = numbered_rows(ROWS);
@@ -684,9 +747,6 @@ async fn a_batch_too_large_after_a_send_that_broke_at_its_receiver_arrives_in_pa
             .await;
         let whole_bytes: u64 = payload.batch_ipc.len().arch_into();
         let deadline = nodes.dispatcher.delivery_deadline(payload.ack_timing);
-        nodes
-            .sender
-            .interrupt_next_relay_body_for_test(payload.domain.clone());
         let mut sending = pin!(nodes.dispatcher.dispatch_sliced_relay_payload(
             &node,
             payload,
@@ -695,32 +755,74 @@ async fn a_batch_too_large_after_a_send_that_broke_at_its_receiver_arrives_in_pa
             deadline,
             None,
         ));
-        // The body breaks within one poll of the delivery, which then waits before it sends again.
-        // This is polled right behind the delivery, so it sees the break before that wait is over.
-        let broken = std::future::poll_fn(|_| {
-            if nodes.sender.interrupted_relay_bodies_for_test() == 0 {
-                return std::task::Poll::Pending;
-            }
-            std::task::Poll::Ready(())
-        });
-        timeout(HANG_GUARD, async {
+        let whole = timeout(HANG_GUARD, async {
             nervix_primitives::select! {
                 biased;
-                ended = &mut sending => panic!("a broken send is sent again: {ended:?}"),
-                () = broken => {}
+                received = nodes.received.recv() => received,
+                ended = &mut sending => panic!("no batch ends undecided: {ended:?}"),
             }
         })
         .await
-        .expect("the batch's body breaks after its grant");
+        .expect("the batch reaches the receiver")
+        .expect("the receiver runs until the test stops it");
 
-        // The receiver's committed record now names a bound that half of the batch fits.
+        // The receiver answers a body once its application has it, so the answer is on its way.
+        network.cut();
         nodes.commit_batch_bound(whole_bytes * 3 / 4);
 
+        let mut parts = Vec::new();
+        let undecided = match application {
+            Application::Admitted => {
+                admit(&nodes.receiver, whole, &mut parts).await;
+                None
+            }
+            Application::Undecided => Some(whole),
+        };
         let arriving = while_outcomes_arrive(&nodes.runtime, &mut nodes.outcomes, sending);
-        delivered_to(&nodes.receiver, &mut nodes.received, arriving).await
+        let delivered = delivered_to(&nodes.receiver, &mut nodes.received, arriving).await;
+        parts.extend(delivered.parts);
+        if let Some(whole) = undecided {
+            let admission = whole
+                .relay_admission
+                .expect("a relay batch arrives with its admission");
+            assert_eq!(
+                admission.admit(),
+                RelayAdmissionDecision::Cancelled,
+                "the batch's own attempt ended before any part was sent"
+            );
+        }
+        Delivered {
+            outcome: delivered.outcome,
+            parts,
+        }
     };
+
+    let counters = nodes.sender.snapshot().counters;
+    let lost_answers: u64 = counters.stream_resets[PoolClass::Relay.index()]
+        .iter()
+        .sum();
+    assert_eq!(lost_answers, 1, "only the whole batch's answer was lost");
+    nodes.stop().await;
+    delivered
+}
+
+/// The answer to a batch can be lost after the receiver admitted the batch. When the receiver's
+/// committed bounds turn out too small for the batch meanwhile, the sender first asks what became
+/// of it, and sends no row a second time.
+#[nervix_primitives::test]
+async fn a_batch_too_large_after_its_admission_was_not_heard_of_is_not_sent_again() {
+    let delivered = deliver_while_the_answer_is_lost(Application::Admitted).await;
+
+    delivered.outcome.expect("the receiver admitted the batch");
+    assert_every_row_arrived_once(&delivered.parts, 0, ROWS, &vec![None; ROWS]);
+}
+
+/// While the receiver has not decided about such a batch, the sender's question ends the attempt.
+/// Its position stays with the rows it was granted for, so the parts take the positions behind it.
+#[nervix_primitives::test]
+async fn a_batch_too_large_after_a_send_that_ended_undecided_arrives_in_parts() {
+    let delivered = deliver_while_the_answer_is_lost(Application::Undecided).await;
 
     delivered.outcome.expect("the receiver admits every part");
     assert_every_row_arrived_once(&delivered.parts, 1, ROWS / 2, &vec![None; ROWS]);
-    nodes.stop().await;
 }
