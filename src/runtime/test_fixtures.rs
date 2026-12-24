@@ -913,12 +913,18 @@ pub(super) fn publish_state_identity(
     kind: ModelKind,
     identifier: impl Into<ModelName>,
 ) {
+    let node = nervix_models::DomainNodeRef::node_in(domain.clone(), kind, identifier.into());
+    publish_unit_state_identity(runtime, DomainNodeUnitRef::single(node));
+}
+
+/// The same for `unit`, one of the units its node runs as.
+pub(super) fn publish_unit_state_identity(runtime: &super::Runtime, unit: DomainNodeUnitRef) {
     let mut wasm_state_generations = None;
-    if kind == ModelKind::WasmProcessor {
+    if unit.entity.kind() == ModelKind::WasmProcessor {
         wasm_state_generations = Some(nervix_models::WasmStateGenerations::first());
     }
-    runtime.publish_state_assignment(
-        nervix_models::DomainNodeRef::node_in(domain.clone(), kind, identifier.into()),
+    runtime.publish_unit_state_assignment(
+        unit,
         ScheduledStateAssignment {
             checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: super::ScheduledStateIdentity {
