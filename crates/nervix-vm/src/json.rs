@@ -864,22 +864,7 @@ impl ValueColumn {
             Self::Int32(values) => values.push(integer_value!(node, place, target, i32)),
             Self::UInt64(values) => values.push(integer_value!(node, place, target, u64)),
             Self::Int64(values) => values.push(integer_value!(node, place, target, i64)),
-            Self::Float32(values) => {
-                let value = match node {
-                    TapeEntry::Static(StaticNode::I64(value)) => (*value).approx_into::<f32>(),
-                    TapeEntry::Static(StaticNode::U64(value)) => (*value).approx_into::<f32>(),
-                    TapeEntry::Static(StaticNode::F64(value)) => (*value).approx_into::<f32>(),
-                    node => return Err(Self::mismatch(node, target, place)),
-                };
-                // A finite JSON number beyond the F32 range rounds to an infinity.
-                if value.is_infinite() {
-                    return Err(ValueDefect::OutOfRange {
-                        place,
-                        target: target.clone(),
-                    });
-                }
-                values.push(value);
-            }
+            Self::Float32(values) => values.push(Self::read_f32(node, target, place)?),
             Self::Float64(values) => {
                 let value = match node {
                     TapeEntry::Static(StaticNode::I64(value)) => (*value).approx_into::<f64>(),
@@ -932,6 +917,27 @@ impl ValueColumn {
             }
         }
         Ok(())
+    }
+
+    fn read_f32(
+        node: &TapeEntry<'_>,
+        target: &Arc<JsonTarget>,
+        place: JsonPlace,
+    ) -> Result<f32, ValueDefect> {
+        let value = match node {
+            TapeEntry::Static(StaticNode::I64(value)) => (*value).approx_into::<f32>(),
+            TapeEntry::Static(StaticNode::U64(value)) => (*value).approx_into::<f32>(),
+            TapeEntry::Static(StaticNode::F64(value)) => (*value).approx_into::<f32>(),
+            node => return Err(Self::mismatch(node, target, place)),
+        };
+        // A finite JSON number beyond the F32 range rounds to an infinity.
+        if value.is_infinite() {
+            return Err(ValueDefect::OutOfRange {
+                place,
+                target: target.clone(),
+            });
+        }
+        Ok(value)
     }
 
     /// Appends the `len` elements of the array at tape index `array`, each read as `target`.
