@@ -975,7 +975,7 @@ nkeys = "0.4.5"
 # Maintained NKey format APIs without a signing or random backend; nkeys remains the independent
 # test-only SDK. Production signing stays with Nervix's cryptography owner.
 cc = "1"
-nkeys-codec = { package = "nkeys", git = "https://github.com/nervix-io/nkeys.git", rev = "248dc49a1a8d4ebc47504358cc011f5c26583dfe", default-features = false }
+nkeys-codec = { package = "nkeys", git = "https://github.com/nervix-io/nkeys.git", rev = "5383bd2c596a4de806c11138a18ff72d34a24995", default-features = false }
 rb-sys = { version = "0.9.124", default-features = false }
 rb-sys-env = "0.2.3"
 tonic = { version = "0.14.10", features = [
