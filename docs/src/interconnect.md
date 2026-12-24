@@ -3374,13 +3374,14 @@ changes the answer. Two things a node does can, and each is a handoff release:
   counts that as a change too.
 
 Each run of a node counts each of the two, from zero on. A count advances once whoever asks again
-finds the change: the released units are free, or the new service is in its place. A waiting node
-asks for a count with one typed `handoff_releases` request, in the management class and its shared
-subquota, which names the node that counts and the release, and carries the count the waiting node
-holds, or none. The asked node answers with the count as soon as that differs, so the first question
-is answered at once and the next one is held until the node does it again. Whatever a run held ended
-with that run, so a count names its run by the node's incarnation. The counts of two runs always
-differ, and a node that runs again answers at once, whether or not either run did anything.
+finds the change: the released units are free, the new service is in its place, or the partitions
+have left the count change. A waiting node asks for a count with one typed `handoff_releases`
+request, in the management class and its shared subquota, which names the node that counts and the
+release, and carries the count the waiting node holds, or none. The asked node answers with the
+count as soon as that differs, so the first question is answered at once and the next one is held
+until the node does it again. Whatever a run held ended with that run, so a count names its run by
+the node's incarnation. The counts of two runs always differ, and a node that runs again answers at
+once, whether or not either run did anything.
 
 The node that counts need not be the one that is asked. When a partition cannot claim a key because
 the owner that holds the key rests, only the claiming partition's node had to reach the node of that

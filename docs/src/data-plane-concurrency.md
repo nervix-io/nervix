@@ -2504,7 +2504,7 @@ resting partition was asked for a key that another one claims, the asker follows
 claiming partition as well, which counts the changes of its partition services. Only that node asks
 for the key, and it can install the next owner later than the asker's node does. When the partition
 count change ends there, it asks for the key no more, and counts that too. Either way it has to
-reach the node whose owner rests, because every node learns of a new branch before its place is
+reach the node whose owner rests, because every live node learns of a new branch before its place is
 answered. So it is the one that tells the asker of the holds released there. The asker itself needs
 a connection to the node it asked and to no other.
 
@@ -2516,9 +2516,10 @@ To watch another node the asker needs that node's first answer. It waits for thi
 a question that was refused although it watched everything before. So the next question needs the
 same node, and whatever sends that question elsewhere, such as the partition's next owner, ends the
 wait. The wait therefore depends on no connection that the next question can do without. A question
-that is already on its way stays with the node it was sent to. When the connection to that node
-breaks, the question waits until it returns. When a node it follows has left the cluster, the asker
-takes the refusal like any other: it reports it and asks again at its retry cadence.
+that finds no connection to its node waits for one. When the connection breaks before the answer
+arrives, the question fails, and the asker asks again at its retry cadence, whichever owner its node
+names by then. When a node it follows has left the cluster, the asker takes the refusal like any
+other: it reports it and asks again at that cadence.
 
 A node that stops goes on installing the committed schedule and ending the holds of planned moves
 until everything it runs rests, so what waits for a move on it goes on as it does on any node
@@ -3510,11 +3511,11 @@ of the registry for a planned move or a backup, takes the turn before the owner,
 meets a half-done claim of that partition. A maintenance pass keeps the turn for all its keys. It
 ends after the key in hand once its node begins a quiesced backup's copy, which needs the turn. An
 installation that leaves the partition with its owner takes the owner alone. So does a node that
-puts back what a failed schedule changed of such a partition: its branch limit, its idle lifetime
-and the nodes that follow its table. Neither waits for the answer of another partition. A claim
-under way can wait for that answer as long as the other partition's node cannot be reached, and the
-rest of the schedule, other domains included, would wait for that node too. The claim ends in the
-same owner, which it reads anew at each step.
+puts back the branch limit and the idle lifetime that a failed schedule set on such a partition.
+Neither waits for the answer of another partition. A claim under way can wait for that answer as
+long as the other partition's node cannot be reached, and the rest of the schedule, other domains
+included, would wait for that node too. The claim ends in the same owner, which it reads anew at
+each step.
 
 The claiming partition asks the owner that its node's service of the other partition names, as every
 question about that partition does. A node installs these services before the domain's execution and

@@ -149,8 +149,8 @@ impl HandoffReleases {
     }
 
     /// Counts `release` once more and wakes whoever waits for it. Whoever did it calls this once a
-    /// waiter that looks again finds the change: the units a hold kept are free, or the service has
-    /// taken its place.
+    /// waiter that looks again finds the change: the units a hold kept are free, the service has
+    /// taken its place, or the partitions have left their count change.
     pub(in crate::runtime) fn announce(&self, release: HandoffRelease) {
         self.count_of(release).send_modify(|released| {
             *released = released
