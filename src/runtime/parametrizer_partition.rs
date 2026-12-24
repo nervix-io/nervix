@@ -23,6 +23,8 @@ mod lifecycle_offers;
 mod maintenance;
 #[cfg(test)]
 mod named_branch_tests;
+#[cfg(test)]
+mod paused_takeover_tests;
 mod publication;
 mod requests;
 mod transition;
@@ -232,6 +234,15 @@ pub(super) struct PlacedBranch {
 struct ReleasedFromPartition {
     holder: Unit,
     branch: ReleasedBranch,
+}
+
+/// What the partition a key was taken over from did about forgetting it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormerPartitionForget {
+    /// It forgot the key.
+    Confirmed,
+    /// It keeps the key for now and was not asked: this node's capture holds the domain.
+    Withheld,
 }
 
 impl ParametrizerPartition {
@@ -1906,6 +1917,10 @@ impl Runtime {
 
     /// Asks `holder` to forget `key`, which this partition took over from it, and then withdraws
     /// the owner's mark that the holder still has to.
+    ///
+    /// While this node's capture holds the domain, the holder keeps the key for its own capture. It
+    /// is not asked then, and the owner keeps its mark, so its maintenance asks after the pause.
+    /// Nothing waits here for that: this node's capture of the partition needs the caller's `turn`.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1919,7 +1934,10 @@ impl Runtime {
         _turn: &MutexGuard<'_, ()>,
         key: &BranchKey,
         holder: Unit,
-    ) -> error_stack::Result<(), PartitionClaimError> {
+    ) -> error_stack::Result<FormerPartitionForget, PartitionClaimError> {
+        if self.is_domain_held_for_capture(&service.subject.domain) {
+            return Ok(FormerPartitionForget::Withheld);
+        }
         let claim = service.claim_from(holder);
         self.request_partition_step(&claim, key, PartitionClaimStep::Forget)
             .await?;
@@ -1929,7 +1947,7 @@ impl Runtime {
         {
             entry.pending_forget = None;
         }
-        Ok(())
+        Ok(FormerPartitionForget::Confirmed)
     }
 
     /// Takes `key` over from the partition that may still hold it outside its place, so that this
