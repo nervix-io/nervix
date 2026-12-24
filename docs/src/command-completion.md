@@ -299,7 +299,7 @@ they hold.
 A required incarnation whose record, held report or query reply shows that it failed to prepare the
 barrier's runtime revision, or a later one, and has not prepared it since, ends a prepared or ready
 barrier at once with that node and its reason, instead of leaving it to the deadline. The command
-answers with them; the node keeps retrying, and a later success replaces the failure in its record.
+answers with them, and a later success of the node replaces the failure in its record.
 An authoritative barrier reads no runtime failure. The HTTPS listener barrier of a VHOST change reads
 each incarnation's latest listener installation instead: one made for the barrier's revision, or a
 later one, completes the incarnation when it installed and ends the barrier at once with that node
@@ -382,6 +382,26 @@ sequenceDiagram
 The barrier targets the command's authoritative revision and required effect. Later changes in an
 unrelated domain do not move that target. Local observations never repair state as a side effect;
 recovery and application owners perform repair before declaring readiness.
+
+### Waiting for another node's part
+
+Every node also applies each committed revision in the background, and that application waits at the
+same two barriers. Suppose one of three nodes cannot swap a processor. The other two have prepared
+the revision, and their preparation barrier ends with the first node's failure. They did their part,
+so starting over would change nothing.
+
+Such a node waits instead, with no deadline and no retry timer. It follows the same records through
+every failure they report, and goes on with the revision once all live nodes prepared it, or made it
+ready if this node already did. It waits the same way after a barrier that ended at its deadline. An
+election or a change of the live nodes makes the wait look again, and ends it only when nothing is
+left to wait for. A newer commit ends the wait too, because the node then applies the newer
+revision. The node that failed keeps retrying on its own reconciliation cadence, so the change
+completes on every node as soon as one of its attempts succeeds.
+
+A node that cannot build the revision's Models into a graph retries nothing, because only [the next
+change](./control-plane.md#the-registry-view) can help it, and that change ends the others' wait as
+well. If it runs no graph at all, it [has no part](#all-live-node-barriers) of the revision, and no
+node waits for it.
 
 ## Transactions
 

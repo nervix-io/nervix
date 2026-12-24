@@ -5,7 +5,8 @@
 //!
 //! - **Owns.** The barriers for a fixed revision over every live node or over named live nodes:
 //!   authoritative visibility, runtime preparation and readiness, and HTTPS listener installation;
-//!   which of their failures a wait for a committed change waits out, and the rounds it runs them in.
+//!   which of their failures a wait for a committed change waits out, and the rounds it runs them in;
+//!   the wait of a node that did its part of a runtime revision for the others to do theirs.
 //! - **Depends on.** Consensus for the committed revision, cluster availability, and the
 //!   incarnation-bound application progress each node records, reports and answers queries for.
 //! - **Must not know.** Session transports, Plexus syntax, data-plane tasks, or payloads.
@@ -484,8 +485,9 @@ enum RevisionWait<'a> {
     ReportIncomplete {
         pending_nodes: &'a mut Vec<ClusterNodeName>,
     },
-    /// Observes readiness for a session's availability notice, through application failures.
-    UntilReady,
+    /// Waits through the failures the participants report, until each of them did the revision
+    /// or left.
+    ThroughFailures,
 }
 
 /// What the records a barrier followed answered about its revision: the incarnations that did it,
@@ -569,7 +571,7 @@ impl<T: RecordTarget> RevisionTarget<'_, T> {
             }
         }
 
-        if let RevisionWait::UntilReady = wait {
+        if let RevisionWait::ThroughFailures = wait {
             return Ok(pending);
         }
         // A bounded request reports why a pending participant cannot do the revision. A participant
@@ -663,14 +665,41 @@ impl<L: ObservedLeadership, A: ObservedAvailability> BarrierNode<'_, L, A> {
     /// Waits for every live participant to make `revision` or a newer revision ready. A failed
     /// participant stays pending until its progress advances or it leaves the live set.
     pub(in crate::application) async fn wait_until_runtime_revision_ready(self, revision: u64) {
+        self.wait_through_failures(revision, ApplicationRevisionPhase::RuntimeReady)
+            .await;
+    }
+
+    /// Waits until this node can go on with `revision` after one of its runtime barriers ended
+    /// because another node failed the revision or had not done it by the deadline. This node did
+    /// its part before that barrier, so applying the revision again gets no further before every
+    /// live node made it ready, when this node already did, or else prepared it.
+    pub(in crate::application) async fn wait_until_runtime_revision_can_advance(
+        self,
+        revision: u64,
+    ) {
+        let ready = ApplicationRevisionPhase::RuntimeReady;
+        let phase = if ready.is_complete(&self.progress.local(), revision) {
+            ready
+        } else {
+            ApplicationRevisionPhase::RuntimePrepared
+        };
+        self.wait_through_failures(revision, phase).await;
+    }
+
+    /// Waits for every live participant to reach `revision` or a newer revision in `phase`,
+    /// however many failures they report before.
+    async fn wait_through_failures(self, revision: u64, phase: ApplicationRevisionPhase) {
         let target = RevisionTarget {
             revision,
-            reads: ApplicationRevisionPhase::RuntimeReady,
+            reads: phase,
             participants: ApplicationRevisionParticipants::EveryLiveNode,
         };
-        self.wait(target, RevisionWait::UntilReady)
+        self.wait(target, RevisionWait::ThroughFailures)
             .await
-            .assured("the readiness watch returns only once every live participant is ready");
+            .assured(
+                "a wait through failures reports none, so it returns only once every live \
+                 participant did the revision",
+            );
     }
 
     /// Follows the participants' records to the target's revision. A bounded request records its

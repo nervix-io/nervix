@@ -357,14 +357,18 @@ installation began it, therefore always ends the domain's tasks, writes its fina
 completes the node's report of the stop. The waits of an application, for the turn and for the
 cluster's preparation and readiness, are what its bound and its caller can end.
 
-One background supervisor follows both committed schedule and domain changes. If installation fails,
-it reports the complete error chain and retries on the admission loop's half-second cadence even
-when neither committed value changes. A new schedule or domain update wakes it sooner. Each attempt
-reads the current coherent state through the same admission and installation sequence; it does not
-replay a captured failed revision or issue another configuration command. Successful installation
-waits for the next committed update without periodic application. The callback retains its local
-parameter-notice observation across awaits and announces each installed revision once, after
-successful application. Shutdown ends a pending retry wait.
+One background supervisor follows both committed schedule and domain changes. If installation fails
+on this node, it reports the complete error chain and retries on the admission loop's half-second
+cadence even when neither committed value changes. If this node installed the revision and another
+node did not, the supervisor starts no attempt until the other node's progress lets one succeed
+([Waiting for another node's part](./command-completion.md#waiting-for-another-nodes-part)). A new
+schedule or domain update wakes it sooner in both cases. A revision whose Models do not build into a
+graph has no retry at all: only [the next change](./control-plane.md#the-registry-view) starts
+another attempt. Each attempt reads the current coherent state through the same admission and
+installation sequence; it does not replay a captured failed revision or issue another configuration
+command. Successful installation waits for the next committed update without periodic application.
+The callback retains its local parameter-notice observation across awaits and announces each
+installed revision once, after successful application. Shutdown ends a pending retry wait.
 
 Forced-recovery preparation subscribes to domain installation before checking for its execution,
 and takes the runtime's application sequence while selecting that execution. This waits for a

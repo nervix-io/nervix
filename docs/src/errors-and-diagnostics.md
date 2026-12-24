@@ -2270,9 +2270,14 @@ domain context and never selects a fallback configuration.
 The background runtime-installation supervisor logs a failed application's complete typed report and
 retries on the admission loop's half-second cadence, or sooner when the committed schedule or domain
 state changes. It reads current admitted state on each attempt and retains the last successful
-schedule as its predecessor. A repeated failure remains visible; retry does not turn it into a
-successful command outcome, change its classification, or require a new configuration command.
-Successful installation ends the retry cadence, and shutdown ends a pending retry wait.
+schedule as its predecessor. A repeated failure is logged again only when its text changes; retry
+does not turn it into a successful command outcome, change its classification, or require a new
+configuration command. Successful installation ends the retry cadence, and shutdown ends a pending
+retry wait. Two failures are not retried on this cadence. An application that failed because another
+node did not do its part is logged once, and the supervisor
+[waits for the other node's part](./command-completion.md#waiting-for-another-nodes-part). A
+revision whose Models do not build into a graph
+[waits for the next change](./control-plane.md#the-registry-view).
 
 Resource planning checks the committed lookup key and codec, generator materialized source,
 output parametrization and route construction, and WASM guest-state generation before runtime
@@ -2606,9 +2611,7 @@ runtime revision, with `RegistryError::CommittedDomain`, naming the domain, and 
 failure beneath it. The node keeps no view of a revision it could not build and tries again when
 the next change commits, so the failure never leaves a partly built view behind. It logs the failure
 when the domain or the reason changes, at `error` while it runs no graph and at `warn` while it
-keeps an earlier view, and `SHOW CLUSTER STATUS` on that node shows both. Every other failed
-installation is tried again after `--control-plane-runtime-state-retry-interval`, and logged when
-its text changes.
+keeps an earlier view, and `SHOW CLUSTER STATUS` on that node shows both.
 
 Emitter inspection reads its Model and referenced codec from one registry view, the view of one
 admitted revision; a missing codec is `MissingReference`. Inspection never substitutes a default
