@@ -58,8 +58,8 @@ missed_move_look_seconds="${CHAOS_STATE_SNAPSHOT_INTERVAL%s}"
 missed_move_settle_bound=120
 missed_move_moves_bound=60
 missed_move_lost_bound=60
-# The cut outlasts the deployed 15-second unavailability timeout, and holds until the late branches
-# have moved.
+# The cut outlasts the deployment's 10-second unavailability timeout, and holds until the late
+# branches have moved.
 missed_move_away_seconds=16
 # The nodes' parts, set by missed_move_choose_nodes, the moment the change began, and the run's case
 # directory, which the steps held inside the cut read.

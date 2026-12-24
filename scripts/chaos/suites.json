@@ -988,6 +988,13 @@
           "run": ["moved-branch", "--nodes", "3", "--fault", "holder-crash"]
         },
         {
+          "id": "missed-move",
+          "shard": 2,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the new partitions that asked a former one to forget a branch while the node with the branch's state was out of reach",
+          "run": ["missed-move"]
+        },
+        {
           "id": "replaced-state",
           "shard": 13,
           "budget_minutes": 12,

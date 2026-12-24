@@ -1708,3 +1708,177 @@ Feature: Changing a running parametrizer's partition count
       | cluster_size |
       | 1            |
       | 3            |
+
+  # xi, beta, lambda and kappa move from partitions 0 to 3 into 4 to 7. The leader runs the partitions
+  # they leave, a second node the ones the change adds, and only the third node may run the windows.
+  # The leader goes on hearing both others, so no unit moves to another node while the second one has
+  # lost the third. chi, zeta, tau and omega are new, and each belongs to another added partition.
+  # Their windows show that the third node knows the branches of all eight partitions, so it ends a
+  # window whose branch none of them names. The added partitions take the moved keys over without a
+  # record of them.
+  Scenario: Windows go on when their node misses which partitions took their keys over
+    Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
+    And branch expiration scan interval is configured as "100ms"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And the active domain is "{{domain}}"
+    Then the current leader node is saved as placeholder "former"
+    And a node other than placeholder "former" is saved as placeholder "added"
+    And a node other than placeholders "former" and "added" is saved as placeholder "windows"
+    And node "{{former}}" eventually reports interconnect to "{{added}}" as "connected"
+    And node "{{former}}" eventually reports interconnect to "{{windows}}" as "connected"
+    And node "{{added}}" eventually reports interconnect to "{{windows}}" as "connected"
+    When these Plexus commands are executed on the leader node
+      """
+      CORDON NODE {{added}};
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA metric ( tenant STRING, value I32 );
+      CREATE WIRE JSON SCHEMA metric_wire MODE STRICT ( tenant string, value integer );
+      CREATE WIRE JSON CODEC metric_codec FROM WIRE SCHEMA metric_wire TO SCHEMA metric;
+      CREATE SCHEMA summary (
+        tenant STRING,
+        samples I64,
+        first_value I32 OPTIONAL,
+        last_value I32 OPTIONAL
+      );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 30m PARTITIONS 4 MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY metrics SCHEMA metric PARAMETRIZED BY by_tenant;
+      CREATE RELAY summaries SCHEMA summary PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge missed-move-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT metric_ingress ON edge PATH '/metrics';
+      CREATE HTTP ENDPOINT INGESTOR metric_ingestor FROM metric_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING metric_codec
+        TO metrics INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WINDOW PROCESSOR pair_window FROM metrics
+        WIDTH 2 MESSAGES
+        STEP 2 MESSAGES
+        PARAMETRIZED BY by_tenant
+        TO summaries
+          SET tenant = FIRST(input.tenant), samples = COUNT(input.value),
+              first_value = FIRST(input.value), last_value = LAST(input.value);
+      CREATE PLACEMENT windows_alone FOR pair_window
+        REQUIRE NODES WHERE node.name = '{{windows}}';
+      CREATE PLACEMENT relays_elsewhere FOR metrics, summaries
+        REQUIRE NODES WHERE node.name IN ('{{former}}', '{{added}}');
+      START;
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"xi","value":10}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"beta","value":11}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"lambda","value":12}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"kappa","value":13}
+      """
+    Given client "reader" is connected to node "{{former}}"
+    Then within "30s" client "reader" sees window "pair_window" hold 4 rows
+    Given the takeovers of moved keys by parametrizer "by_tenant" are held back
+    When these Plexus commands are executed on the leader node
+      """
+      UNCORDON NODE {{added}};
+      CORDON NODE {{former}};
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      CREATE SUBSCRIPTION summaries_seen TO summaries;
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"chi","value":20}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"zeta","value":21}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"tau","value":22}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"omega","value":23}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"chi","value":80}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"zeta","value":81}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"tau","value":82}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"omega","value":83}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"chi" | "samples":2 | "first_value":20 | "last_value":80
+      "tenant":"zeta" | "samples":2 | "first_value":21 | "last_value":81
+      "tenant":"tau" | "samples":2 | "first_value":22 | "last_value":82
+      "tenant":"omega" | "samples":2 | "first_value":23 | "last_value":83
+      """
+    And within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{former}}" contains
+      """
+      parametrizer by_tenant partition 0: owner={{former}} held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 1: owner={{former}} held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 2: owner={{former}} held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 3: owner={{former}} held=1 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 4: owner={{added}} held=0 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 5: owner={{added}} held=0 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 6: owner={{added}} held=0 claiming=0 waiting=0 claimed=0
+      parametrizer by_tenant partition 7: owner={{added}} held=0 claiming=0 waiting=0 claimed=0
+      """
+    When application health probes from node "{{added}}" to node "{{windows}}" fail
+    And gossip exchanges involving node "{{windows}}" are blocked with a "30s" send delay
+    Then within "60s" node "{{added}}" omits node "{{windows}}" from its live interconnect targets
+    When the takeovers of moved keys by parametrizer "by_tenant" go on
+    Then within "30s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{former}}" contains
+      """
+      parametrizer by_tenant partition 4: owner={{added}} held=0 claiming=0 waiting=0 claimed=1
+      parametrizer by_tenant partition 5: owner={{added}} held=0 claiming=0 waiting=0 claimed=1
+      parametrizer by_tenant partition 6: owner={{added}} held=0 claiming=0 waiting=0 claimed=1
+      parametrizer by_tenant partition 7: owner={{added}} held=0 claiming=0 waiting=0 claimed=1
+      """
+    When gossip exchanges involving node "{{windows}}" are restored
+    And application health probes from node "{{added}}" to node "{{windows}}" are restored
+    Then node "{{added}}" eventually reports interconnect to "{{windows}}" as "connected"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION summaries_after_return TO summaries;
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"xi","value":70}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"beta","value":71}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"lambda","value":72}
+      """
+    And http payload is posted to node "{{former}}" with host "missed-move-{{test_id}}.example.com" path "/metrics"
+      """
+      {"tenant":"kappa","value":73}
+      """
+    Then within "30s" the relay subscription receives payloads containing all fragments
+      """
+      "tenant":"xi" | "samples":2 | "first_value":10 | "last_value":70
+      "tenant":"beta" | "samples":2 | "first_value":11 | "last_value":71
+      "tenant":"lambda" | "samples":2 | "first_value":12 | "last_value":72
+      "tenant":"kappa" | "samples":2 | "first_value":13 | "last_value":73
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "{{former}}" reports no partition transition
