@@ -3234,7 +3234,7 @@ dependencies = [
 [[package]]
 name = "curl-sys"
 version = "0.4.91+curl-8.22.0"
-source = "git+https://github.com/nervix-io/curl-rust.git?rev=d4680bb841c388f15aeeca44279673f4ccb2b8b6#d4680bb841c388f15aeeca44279673f4ccb2b8b6"
+source = "git+https://github.com/nervix-io/curl-rust.git?rev=690a4e49cc2f2a4b4aa662455afe945d846e42c9#690a4e49cc2f2a4b4aa662455afe945d846e42c9"
 dependencies = [
  "cc",
  "libc",

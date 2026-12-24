@@ -1059,8 +1059,9 @@ hyper-util = { git = "https://github.com/nervix-io/hyper-util.git", rev = "f9360
 rustls = { git = "https://github.com/nervix-io/rustls.git", rev = "3a454c70e431a25b88cd117e8f7458fb74f7e0b3" }
 # curl-sys 0.4.91 defines the obsolete HAVE_POLL_FINE for bundled libcurl 8.22.
 # Its select() fallback rejects sockets at descriptor 1024 and above, so Kafka
-# OIDC token requests can fail before sending. Pin the same release with poll().
-curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "d4680bb841c388f15aeeca44279673f4ccb2b8b6" }
+# OIDC token requests can fail before sending. Pin the poll() fix from the fork's
+# maintained main branch. Qualify updates with ordinary and FIPS Kafka sign-in.
+curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "690a4e49cc2f2a4b4aa662455afe945d846e42c9" }
 # The alpha.33 heartbeat worker stopped waiting after one heartbeat interval, discarding follower
 # answers that still arrived inside the leader lease. Keep its response wait aligned with that lease.
 openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac5345475d6f00d219ad55bea39b7f40a87d" }
