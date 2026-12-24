@@ -402,7 +402,13 @@ impl WireCase {
                 delivery.sequence,
             )),
             RelayPayloadKind::SubscriptionFanout => RelayPayloadRoute::SubscriptionFanout,
-            RelayPayloadKind::Ingress => RelayPayloadRoute::Ingress,
+            RelayPayloadKind::Ingress => RelayPayloadRoute::Ingress {
+                installed_by: if arbitrary.entropy().flag() {
+                    Some(arbitrary.entropy().any_u64())
+                } else {
+                    None
+                },
+            },
         };
         let payload = RelayPayload {
             ack_timing,

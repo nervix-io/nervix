@@ -53,6 +53,11 @@ tier = "cluster"
 
 [[test]]
 host = "python"
+identity = "cluster/test_inspection.py::test_cluster_status_names_the_node_and_the_graphs_it_loaded"
+tier = "cluster"
+
+[[test]]
+host = "python"
 identity = "cluster/test_inspection.py::test_state_memory_is_the_state_line_of_the_node_that_holds_it"
 tier = "cluster"
 
@@ -78,12 +83,22 @@ tier = "cluster"
 
 [[test]]
 host = "ruby"
+identity = "RubySuite::InspectionTest#test_cluster_status_names_the_node_and_the_graphs_it_loaded"
+tier = "cluster"
+
+[[test]]
+host = "ruby"
 identity = "RubySuite::InspectionTest#test_state_memory_is_the_state_line_of_the_node_that_holds_it"
 tier = "cluster"
 
 [[test]]
 host = "java"
 identity = "io.nervix.client.suite.InspectionTests#nodePreviewRetainsCommittedFacts"
+tier = "cluster"
+
+[[test]]
+host = "java"
+identity = "io.nervix.client.suite.InspectionTests#clusterStatusNamesTheNodeAndTheGraphsItLoaded"
 tier = "cluster"
 
 [[test]]
@@ -98,12 +113,22 @@ tier = "cluster"
 
 [[test]]
 host = "c"
+identity = "test_cluster_status_names_the_node_and_the_graphs_it_loaded"
+tier = "cluster"
+
+[[test]]
+host = "c"
 identity = "test_state_memory_is_the_state_line_of_the_node_that_holds_it"
 tier = "cluster"
 
 [[test]]
 host = "cpp"
 identity = "test_node_preview_retains_committed_facts"
+tier = "cluster"
+
+[[test]]
+host = "cpp"
+identity = "test_cluster_status_names_the_node_and_the_graphs_it_loaded"
 tier = "cluster"
 
 [[test]]

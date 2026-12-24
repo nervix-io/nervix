@@ -531,9 +531,9 @@ connection, retry and deadline limits.
 - For Kafka ingestor control-call deadlines and bounded execution, follow `Ingestors` → `Client
   Deadlines`. Keep `socket.timeout.ms` distinct from the consumer-group commit caller deadline;
   an unanswered commit is retained before another can start.
-- Kafka `OFFSET BY DOMAIN` commits and start-point resets wait up to the native checkpoint bulk
-  operation's thirty-second budget for all assigned state replicas. A missing acknowledgement
-  follows the ingestor's existing rejection and retry policy; this mode remains at least once.
+- Kafka `OFFSET BY DOMAIN` commits and start-point resets wait until the assigned state replicas
+  have acknowledged the position, with no deadline of their own. A slow or unreachable replica
+  delays the ingestor's next read and never fails the commit; this mode remains at least once.
 - A Kafka `OFFSET BY CONSUMER GROUP` ingestor in an `ACK` mode waits for the broker to answer each
   batch's commit before it reports progress, one round trip per batch, so prefer `ACK PARALLEL`
   where throughput matters. A refused or unanswered commit is the ingestor's transient status and
@@ -977,6 +977,11 @@ Choose checks relevant to the configured graph:
   [the membership status contract](https://docs.nervix.io/consensus-storage-and-replication.html#follower-catch-up-and-learner-promotion)
   when deciding whether an observed voter list has converged; a joint configuration's union is
   insufficient.
+- Its `[graphs]` section says which revision's graphs the answering node has loaded.
+  `loaded_revision=none` means that this node runs no graph, for example after an upgrade to a
+  version that refuses a stored one; `[warnings]` then names the domain and the reason. Ask the node
+  in question itself. [The Registry View](../../../../docs/src/control-plane.md#the-registry-view)
+  says what the other nodes do meanwhile and what repairs it.
 - For the public identity that `DESCRIBE CLUSTER;` reports, read
   [Permanent Cluster Identity](../../../../docs/src/node-settings.md#permanent-cluster-identity).
   Read [What A Restore Recreates](../../../../docs/src/backup-and-restore.md#what-a-restore-recreates)

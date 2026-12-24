@@ -17,7 +17,9 @@ use nervix_interconnect::{
     ConnectionDirection, RelayDelivery, RelayGrantRefusal, RelayMessagePosition, RelayPayloadRoute,
     TransportOptions,
 };
-use nervix_models::{NodeEndpoint, ParseAsType, RemoteAckRegistration, RemoteAckTiming, Unit};
+use nervix_models::{
+    HeldMemoryHolder, NodeEndpoint, ParseAsType, RemoteAckRegistration, RemoteAckTiming, Unit,
+};
 use nervix_primitives::{
     sync::StdArc,
     time::{Instant, timeout},
@@ -153,6 +155,17 @@ impl LoopbackDispatcher {
         self.executor().memory(MemoryClass::Relay).available_bytes()
     }
 
+    /// What the node shows its deliveries hold: their encoded bodies.
+    fn held_by_deliveries(&self) -> u64 {
+        let report = self.executor().held_memory().report();
+        for line in report.lines {
+            if line.holder == HeldMemoryHolder::Deliveries {
+                return line.bytes;
+            }
+        }
+        panic!("the node shows what its deliveries hold");
+    }
+
     /// What a delivery of `rows` to `node` along a fresh channel holds once prepared on an idle
     /// budget, reporting the acknowledgements of `acks` rows when given.
     async fn measure(
@@ -262,7 +275,7 @@ async fn a_delivery_takes_its_body_records_and_question_in_one_charge_while_it_h
     )
     .await
     .expect("a delivery that fits takes its charge at once");
-    let held = fixture.reserved();
+    let held_bodies = fixture.held_by_deliveries();
     let (second_acks, second_completions): (Vec<_>, Vec<_>) =
         (0..batch_rows).map(|_| AckSet::root()).unzip();
     let mut second = Box::pin(prepare(
@@ -275,10 +288,12 @@ async fn a_delivery_takes_its_body_records_and_question_in_one_charge_while_it_h
         timeout(WAITING, second.as_mut()).await.is_err(),
         "the second delivery waits for its charge"
     );
+    // A queued charge takes what the class frees as part of itself, but the delivery has encoded
+    // and stored nothing while it waits.
     assert_eq!(
-        fixture.reserved(),
-        held,
-        "the waiting delivery holds nothing of the relay class: no body, no records"
+        fixture.held_by_deliveries(),
+        held_bodies,
+        "the waiting delivery holds no encoded body"
     );
 
     drop(first);

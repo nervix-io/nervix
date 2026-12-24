@@ -1,6 +1,6 @@
 //! The inputs completion's owner tests and Shuttle checks give the production owners in place of
 //! consensus and gossip: a leadership a test publishes, an availability view that does not change
-//! and one whose nodes a test lets leave, and the node whose barriers read them.
+//! and one whose nodes a test lets leave or start again, and the node whose barriers read them.
 //!
 //! Layer: test harness.
 //!
@@ -35,7 +35,7 @@ use super::{
 pub(in crate::application) const REVISION: u64 = 7;
 
 #[cfg(feature = "shuttle")]
-pub(super) const MODEL_THREAD_JOINS: &str =
+pub(in crate::application) const MODEL_THREAD_JOINS: &str =
     "Shuttle fails the whole execution when a model thread panics, so no join observes one";
 
 /// A barrier's deadline far beyond the test. Shuttle expires it only when a check's clock does.
@@ -154,7 +154,7 @@ pub(in crate::application) struct ModelLeadership {
 }
 
 impl ModelLeadership {
-    pub(super) fn new(tenure: Option<LeaderTenure>) -> Self {
+    pub(in crate::application) fn new(tenure: Option<LeaderTenure>) -> Self {
         let (tenure, _) = watch::channel(tenure);
         Self {
             tenure: Arc::new(tenure),
@@ -224,7 +224,7 @@ impl AvailabilityWatch for StillAvailability {
     }
 }
 
-/// A model node's availability view whose live incarnations a test lets leave.
+/// A model node's availability view whose live incarnations a test lets leave or start again.
 pub(in crate::application) struct ChangingAvailability {
     live: watch::Sender<BTreeSet<ClusterNodeIdentity>>,
 }
@@ -238,6 +238,18 @@ impl ChangingAvailability {
     /// Publishes that `identity` is no longer live.
     pub(in crate::application) fn leave(&self, identity: &ClusterNodeIdentity) {
         self.live.send_if_modified(|live| live.remove(identity));
+    }
+
+    /// Publishes that `next` runs in the place of `previous`.
+    pub(in crate::application) fn replace(
+        &self,
+        previous: &ClusterNodeIdentity,
+        next: ClusterNodeIdentity,
+    ) {
+        self.live.send_modify(|live| {
+            live.remove(previous);
+            live.insert(next);
+        });
     }
 }
 
