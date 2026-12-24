@@ -1948,17 +1948,16 @@ impl<'a, C: ParameterColumn<'a>> MappedMySqlColumns<C> {
 
 /// The ordinary insert uses the original native encoders. An insert with mapped decimals uses
 /// the decimal-aware encoders and verifies the remote destinations.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the emitter maps each batch and encodes each row during publishing"
+    )
+)]
 trait ParameterColumn<'a>: Sized + Send + Sync {
     const CHECK_DECIMAL_COLUMNS: bool;
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "Arrow supplies the mapped column at the MySQL binding boundary")
-    )]
     fn map(array: &'a ArrayRef) -> Option<Self>;
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the typed mapped column supplies one MySQL driver parameter")
-    )]
     fn value(&self, row: usize) -> Value;
 }
 

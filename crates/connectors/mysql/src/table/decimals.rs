@@ -36,6 +36,10 @@ pub(super) enum DecimalColumn<'a> {
 }
 
 impl<'a> DecimalColumn<'a> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "Arrow supplies the typed array for a mapped decimal column")
+    )]
     pub(super) fn new(array: &'a dyn Array) -> Option<Self> {
         let typed = array.as_any();
         if let Some(values) = typed.downcast_ref::<Decimal128Array>() {
@@ -231,6 +235,10 @@ const COLUMN_DIGITS_SQL: &str = "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, NUM
                                  DATABASE()) AND TABLE_NAME = ?";
 
 impl MySqlTableEmitter {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the MySQL driver reads the destination catalog rows")
+    )]
     pub(super) async fn decimal_destinations(
         &self,
         connection: &mut impl Queryable,

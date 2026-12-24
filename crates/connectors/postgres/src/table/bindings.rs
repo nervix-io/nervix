@@ -366,6 +366,10 @@ impl ColumnSlice<'_> {
         }
     }
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "Arrow supplies the null and decimal type of the bound element")
+    )]
     fn check_element(
         array: &dyn Array,
         row: usize,
