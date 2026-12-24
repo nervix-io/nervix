@@ -162,6 +162,11 @@ impl Observer {
 }
 
 impl ProtocolReceiver {
+    /// Answers another node's read once this node leads and a quorum confirms it.
+    ///
+    /// The asking node can know of an election before this node sees it, and it withdraws its
+    /// request once it sees the tenure it asked end. So this node holds the request until it can
+    /// answer or its Raft stops, and never refuses it for what it sees of the leadership itself.
     pub(super) async fn runtime_admission_read(
         &self,
     ) -> Result<ReadLogId<TypeConfig>, Report<RuntimeAdmissionReadError>> {
@@ -169,12 +174,26 @@ impl ProtocolReceiver {
             inner: self.inner.clone(),
         };
         let mut topology = observer.subscribe_topology();
-        let tenure = match observer.current_leader_tenure() {
-            Some(tenure) if tenure.leader_id() == observer.local_node_id() => tenure,
-            _ => return Err(Report::new(RuntimeAdmissionReadError::LeadershipChanged)),
-        };
-        observer
-            .confirm_runtime_admission_read(&tenure, &mut topology)
-            .await
+        let mut refused = None;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let Some(tenure) = topology
+                .next_tenure_of(observer.local_node_id(), refused.as_ref())
+                .await
+            else {
+                return Err(Report::new(RuntimeAdmissionReadError::RaftStopped));
+            };
+            let error = match observer
+                .confirm_runtime_admission_read(&tenure, &mut topology)
+                .await
+            {
+                Ok(boundary) => return Ok(boundary),
+                Err(error) => error,
+            };
+            let RuntimeAdmissionReadError::LeadershipChanged = error.current_context() else {
+                return Err(error);
+            };
+            refused = Some(tenure);
+        }
     }
 }
