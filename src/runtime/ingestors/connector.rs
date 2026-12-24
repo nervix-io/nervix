@@ -90,7 +90,6 @@ use read::{
 
 #[path = "connector_rate_limit.rs"]
 mod rate_limit;
-use rate_limit::PayloadAdmission;
 
 #[path = "connector_poll.rs"]
 mod poll;
@@ -1642,14 +1641,14 @@ async fn unless_cut<T>(
 
 impl RuntimeIngestorHost {
     /// Takes in a batch as [`IngestorLoopServices::intake_unacknowledged`] does, each payload once
-    /// the unit's allowance admits it.
+    /// the unit's allowance admits it. An excess payload is refused before decoding.
     async fn admit_and_take_in_unacknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        mut maintenance: Option<&mut dyn IngestorReadHold>,
+        maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
         self.pause_before_intake_if_armed().await;
-        let mut in_hand = self.count_in_hand();
+        let in_hand = self.count_in_hand();
         let costs = match &self.allowance {
             Some(allowance) => {
                 let run = ProgramRun {
@@ -1671,45 +1670,11 @@ impl RuntimeIngestorHost {
         let mut run = Vec::with_capacity(messages.len());
         for (message, cost) in messages.into_iter().zip(costs) {
             nervix_primitives::task::consume_budget().await;
-            let charges = match Self::payload_charges(cost, &message.metadata) {
-                Ok(charges) => charges,
-                Err(rejection) => {
-                    self.reject_rate_limited(&rejection, &message, AckSet::empty())
-                        .await;
-                    continue;
-                }
-            };
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                match self.admit_payload(&charges, &message.metadata)? {
-                    PayloadAdmission::Admitted => {
-                        run.push(message);
-                        break;
-                    }
-                    PayloadAdmission::Rejected(rejection) => {
-                        self.reject_rate_limited(&rejection, &message, AckSet::empty())
-                            .await;
-                        break;
-                    }
-                    PayloadAdmission::HoldUntil(until) => {
-                        // What the allowance admitted goes on before the hold, so a payload never
-                        // waits for the allowance of the payloads behind it.
-                        if run.is_empty() {
-                            drop(in_hand);
-                        } else {
-                            self.take_in_unacknowledged(
-                                std::mem::take(&mut run),
-                                reborrow_maintenance(&mut maintenance),
-                                in_hand,
-                            )
-                            .await?;
-                        }
-                        // No drain waits for a payload the allowance holds back.
-                        self.hold_intake(until, reborrow_maintenance(&mut maintenance))
-                            .await?;
-                        in_hand = self.count_in_hand();
-                    }
-                }
+            if let Some(rejection) = self.admit_payload(cost, &message.metadata)? {
+                self.reject_rate_limited(&rejection, &message, AckSet::empty())
+                    .await;
+            } else {
+                run.push(message);
             }
         }
         if run.is_empty() {
@@ -1719,14 +1684,14 @@ impl RuntimeIngestorHost {
     }
 
     /// Takes in a batch as [`IngestorLoopServices::intake_acknowledged`] does, each payload once
-    /// the unit's allowance admits it.
+    /// the unit's allowance admits it. An excess payload is refused before decoding.
     async fn admit_and_take_in_acknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        mut maintenance: Option<&mut dyn IngestorReadHold>,
+        maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
         self.pause_before_intake_if_armed().await;
-        let mut in_hand = self.count_in_hand();
+        let in_hand = self.count_in_hand();
         let costs = match &self.allowance {
             Some(allowance) => {
                 let run = ProgramRun {
@@ -1750,48 +1715,11 @@ impl RuntimeIngestorHost {
         let mut run = Vec::with_capacity(messages.len());
         for (message, cost) in messages.into_iter().zip(costs) {
             nervix_primitives::task::consume_budget().await;
-            let charges = match Self::payload_charges(cost, &message.metadata) {
-                Ok(charges) => charges,
-                Err(rejection) => {
-                    self.reject_acknowledged(&rejection, &message, &mut acknowledgement)
-                        .await;
-                    continue;
-                }
-            };
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                match self.admit_payload(&charges, &message.metadata)? {
-                    PayloadAdmission::Admitted => {
-                        run.push(message);
-                        break;
-                    }
-                    PayloadAdmission::Rejected(rejection) => {
-                        self.reject_acknowledged(&rejection, &message, &mut acknowledgement)
-                            .await;
-                        break;
-                    }
-                    PayloadAdmission::HoldUntil(until) => {
-                        // What the allowance admitted is dispatched before the hold, and its roots
-                        // join the batch's acknowledgement, which arms its ACK TIMEOUT only once
-                        // the last payload was admitted and taken in.
-                        if run.is_empty() {
-                            drop(in_hand);
-                        } else {
-                            let taken = self
-                                .take_in_acknowledged(
-                                    std::mem::take(&mut run),
-                                    reborrow_maintenance(&mut maintenance),
-                                    in_hand,
-                                )
-                                .await?;
-                            join_run(&mut acknowledgement, taken);
-                        }
-                        // No drain waits for a payload the allowance holds back.
-                        self.hold_intake(until, reborrow_maintenance(&mut maintenance))
-                            .await?;
-                        in_hand = self.count_in_hand();
-                    }
-                }
+            if let Some(rejection) = self.admit_payload(cost, &message.metadata)? {
+                self.reject_acknowledged(&rejection, &message, &mut acknowledgement)
+                    .await;
+            } else {
+                run.push(message);
             }
         }
         if !run.is_empty() {

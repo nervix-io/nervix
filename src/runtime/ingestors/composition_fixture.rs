@@ -15,7 +15,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::marker::PhantomData;
+use std::{convert::Infallible, marker::PhantomData};
 
 use nervix_connector::{IngestorAckPolicy, IngestorConnector, IngestorHost, ParsedRetryPolicy};
 use nervix_connector_fake::{
@@ -23,9 +23,11 @@ use nervix_connector_fake::{
 };
 use nervix_models::{
     CodecJaqFormat, CodecJaqTransformations, CodecWireFormat, CreateClientZeroMq, CreateCodec,
-    DomainClockPeriod, IngestQuiesceMode, IngestQuiesceOverflow, ProcessorOutputs,
-    ResolvedCodecWireFormat, ZeroMqIngestMode, ZeroMqIngestor, ZeroMqPullIngestor,
+    DomainClockPeriod, IngestQuiesceMode, IngestQuiesceOverflow, IngestorPayloadField,
+    ProcessorOutputs, RateLimitHandling, ResolvedCodecWireFormat, ZeroMqIngestMode, ZeroMqIngestor,
+    ZeroMqPullIngestor,
 };
+use nervix_rate_limit::Quota;
 
 #[cfg(feature = "shuttle")]
 use super::super::domain_stop::StopTeardown;
@@ -42,6 +44,7 @@ use super::{
     },
     domain_offsets::{KeptOffsets, UnitDomainOffsets},
 };
+use crate::registry::{RateLimitCharge, RateLimitClausePlan};
 
 /// The one field of the relay the fixture's ingestor feeds.
 const FIELDS: &[(&str, ParseAsType)] = &[("value", ParseAsType::I64)];
@@ -228,11 +231,32 @@ pub(super) fn payload(value: u64) -> Vec<u8> {
     format!(r#"{{"value":{value}}}"#).into_bytes()
 }
 
+/// Gives a broker host a measured allowance whose refill cannot admit a second payload during a
+/// test.
+pub(super) fn byte_allowance(burst: usize) -> Arc<BoundRateLimit> {
+    let quota = Quota::new(1, Duration::from_secs(3_600), burst.arch_into())
+        .assured("the fixture declares a small positive burst and a one-hour rate period");
+    let clause = RateLimitClausePlan {
+        quota,
+        charge: RateLimitCharge::PayloadFact(IngestorPayloadField::Bytes),
+    };
+    let Ok(bound) = BoundRateLimit::bind(
+        &[clause],
+        RateLimitHandling::Hold,
+        None,
+        |_measure| -> Result<CompiledProgramWithMaterializedInterest, Infallible> {
+            panic!("a clause that charges the payload's bytes runs no program")
+        },
+    );
+    Arc::new(bound)
+}
+
 /// A node with one installed domain, whose planned ingestor `source` decodes JSON payloads into
 /// rows its one route hands to a channel.
 pub(super) struct ComposingNode {
     pub(super) runtime: Runtime,
     pub(super) domain: DomainName,
+    pub(super) rate_limit: Option<Arc<BoundRateLimit>>,
     plan: Arc<IngestorStartPlan>,
     routes: Arc<BoundIngestorRoutes>,
     codec: Arc<CompiledCodec>,
@@ -356,6 +380,7 @@ impl ComposingNode {
         Self {
             runtime,
             domain,
+            rate_limit: None,
             plan,
             routes,
             codec,
@@ -683,7 +708,7 @@ impl ComposingNode {
                 retry,
                 nervix_connector::RetryBackoffSettings::default(),
             ),
-            rate_limit: None,
+            rate_limit: self.rate_limit.clone(),
             connector_host,
         };
         let host = RuntimeIngestorHost::new(spec, self.codec.clone());
