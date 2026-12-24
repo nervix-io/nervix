@@ -756,6 +756,15 @@ impl Outcome {
     }
 
     #[getter]
+    fn state_change(&self) -> PyResult<Option<crate::state_change::StateChangeReport>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .state_change()
+                .map(crate::state_change::StateChangeReport::new)
+        })
+    }
+
+    #[getter]
     fn cluster_status(&self) -> PyResult<Option<crate::cluster_status::ClusterStatus>> {
         crate::errors::guarded_value(None, || {
             self.outcome

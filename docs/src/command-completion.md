@@ -209,6 +209,10 @@ waits for the selected guest-state generation to be durable and its replacement 
 Retrying an admitted reference resumes or reads the original outcome; an expired reference cannot
 start another destructive reset. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
 
+`DELETE ... STATE` is no part of a transaction and records no outcome. A client that lost the reply
+and sends the statement again runs it again, on the rows that match then. See [Ending A Change
+Early](./state-inspection.md#ending-a-change-early).
+
 ## Application progress
 
 Each node owns one record bound to its full process incarnation. Its four phases record the newest

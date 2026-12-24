@@ -265,6 +265,13 @@ func commandLines(head string, outcome *session.CommandOutcome) ([]string, error
 		}
 		lines = append(lines, stopped...)
 	}
+	if report := outcome.StateChange(nil); report != nil {
+		changed, err := stateChangeLines(report)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, changed...)
+	}
 	if status := outcome.ClusterStatus(nil); status != nil {
 		answered, err := clusterStatusLines(status)
 		if err != nil {
@@ -521,6 +528,83 @@ func stopReportLines(report *session.StopReport) ([]string, error) {
 		}
 	}
 	return lines, nil
+}
+
+// partitionChangeText renders how a statement's change of one partition ended.
+func partitionChangeText(change *session.PartitionStateChange) (string, error) {
+	switch change.OutcomeType() {
+	case session.PartitionChangeOutcomePartitionChangeApplied:
+		return "applied", nil
+	case session.PartitionChangeOutcomePartitionChangeCancelled:
+		cancelled := new(session.PartitionChangeCancelled)
+		if err := union(change.Outcome, cancelled); err != nil {
+			return "", err
+		}
+		if cancelled.Cause() == nil {
+			return "", errors.New("a cancelled partition lacks its cause")
+		}
+		return "cancelled cause=" + session.EnumNamesStateChangeCancellation[*cancelled.Cause()], nil
+	case session.PartitionChangeOutcomePartitionChangeFailed:
+		failed := new(session.PartitionChangeFailed)
+		if err := union(change.Outcome, failed); err != nil {
+			return "", err
+		}
+		if failed.Failure() == nil {
+			return "", errors.New("a failed partition lacks its reason")
+		}
+		return "failed failure=" + session.EnumNamesStateChangeFailure[*failed.Failure()], nil
+	default:
+		return "", fmt.Errorf("undeclared partition change outcome %d", change.OutcomeType())
+	}
+}
+
+// stateChangeLines renders what a statement changed in a state table, by unit, and the branches it
+// failed on.
+func stateChangeLines(report *session.StateChangeReport) ([]string, error) {
+	entity, err := entityText(report.Entity(nil))
+	if err != nil {
+		return nil, err
+	}
+	if report.Operation() == nil {
+		return nil, errors.New("a state change lacks its operation")
+	}
+	lines := []string{fmt.Sprintf("STATE_CHANGE entity=%s table=%s operation=%s",
+		entity, report.StateTable(), session.EnumNamesStateChangeOperation[*report.Operation()])}
+	for index := 0; index < report.PartitionsLength(); index++ {
+		change := new(session.PartitionStateChange)
+		if !report.Partitions(change, index) {
+			return nil, errors.New("a state change lacks a partition")
+		}
+		placement, err := statePlacement(change.UnitType(), change.Unit)
+		if err != nil {
+			return nil, err
+		}
+		outcome, err := partitionChangeText(change)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, fmt.Sprintf("STATE_CHANGE_UNIT placement=%s branches_examined=%d branches_changed=%d rows_changed=%d rows_in_flight=%d outcome=%s",
+			placement, change.BranchesExamined(), change.BranchesChanged(), change.RowsChanged(), change.RowsInFlight(), outcome))
+	}
+	for index := 0; index < report.FailedBranchesLength(); index++ {
+		failed := new(session.FailedBranchChange)
+		if !report.FailedBranches(failed, index) || failed.Failure() == nil {
+			return nil, errors.New("a failed branch lacks its reason")
+		}
+		placement, err := statePlacement(failed.UnitType(), failed.Unit)
+		if err != nil {
+			return nil, err
+		}
+		branch := "unparametrized"
+		if fingerprint := failed.Branch(nil); fingerprint != nil {
+			if branch, err = branchFingerprint(fingerprint); err != nil {
+				return nil, err
+			}
+		}
+		lines = append(lines, fmt.Sprintf("STATE_CHANGE_FAILED placement=%s branch=%s failure=%s",
+			placement, branch, session.EnumNamesStateChangeFailure[*failed.Failure()]))
+	}
+	return append(lines, fmt.Sprintf("STATE_CHANGE_NOT_SHOWN branches=%d", report.FailedBranchesNotShown())), nil
 }
 
 // uploadLines renders one frame of a resource upload stream.
@@ -1635,10 +1719,10 @@ func optionalNumber[T uint32 | uint64](value *T) string {
 	return fmt.Sprintf("%d", *value)
 }
 
-// wasmFingerprint renders a branch fingerprint, which must be exactly 32 bytes.
-func wasmFingerprint(fingerprint *session.Fingerprint) (string, error) {
+// branchFingerprint renders a branch fingerprint, which must be exactly 32 bytes.
+func branchFingerprint(fingerprint *session.Fingerprint) (string, error) {
 	if fingerprint == nil || fingerprint.BytesLength() != 32 {
-		return "", errors.New("a WASM branch is not a 32-byte fingerprint")
+		return "", errors.New("a branch is not a 32-byte fingerprint")
 	}
 	return hex.EncodeToString(fingerprint.BytesBytes()), nil
 }
@@ -1950,7 +2034,7 @@ func wasmUnitLines(state *session.WasmUnitStateFacts) ([]string, error) {
 			if err := union(reset.Scope, value); err != nil {
 				return nil, err
 			}
-			branch, err := wasmFingerprint(value.Branch(nil))
+			branch, err := branchFingerprint(value.Branch(nil))
 			if err != nil {
 				return nil, err
 			}
@@ -1973,7 +2057,7 @@ func wasmBranchLines(entry *session.WasmBranchStateFacts) ([]string, error) {
 	var lines []string
 	branch := "unparametrized"
 	if fingerprint := entry.Branch(nil); fingerprint != nil {
-		rendered, err := wasmFingerprint(fingerprint)
+		rendered, err := branchFingerprint(fingerprint)
 		if err != nil {
 			return nil, err
 		}

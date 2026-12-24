@@ -54,6 +54,7 @@ mod field_descriptors;
 mod inspections;
 mod notices;
 mod properties;
+mod state_change;
 
 const ROWS: i32 = 1;
 const BRANCH_KEY: i32 = 2;
@@ -1105,6 +1106,7 @@ fn command_outcome(disposition: CommandDisposition, subscription: bool) -> Comma
         restore: None,
         drop_report: None,
         stop_report: None,
+        state_change: None,
         cluster_status: None,
     }
 }

@@ -135,6 +135,30 @@ public final class Properties {
         }
         return text.toString();
     }
+    /** Every fact of an outcome's state change report, read through the public records, in document order. */
+    public static String stateChange(Nervix.Outcome outcome) {
+        Nervix.StateChangeReport changed;
+        try (outcome) {
+            changed = outcome.stateChange();
+        }
+        if (changed == null) return "unchanged\n";
+        var text = new StringBuilder();
+        text.append("changed ").append(changed.entityKind()).append(' ').append(changed.entity()).append(' ').append(changed.table()).append(' ').append(changed.operation().code()).append('\n');
+        for (var change : changed.partitions()) {
+            text.append("partition ").append(change.partition());
+            for (long count : new long[] {change.branchesExamined(), change.branchesChanged(), change.rowsChanged(), change.rowsInFlight()}) {
+                text.append(' ').append(Long.toUnsignedString(count));
+            }
+            text.append(' ').append(change.outcome().code());
+            text.append(' ').append(change.cancellation() == null ? null : change.cancellation().code());
+            text.append(' ').append(change.failure() == null ? null : change.failure().code()).append('\n');
+        }
+        for (var failed : changed.failedBranches()) {
+            var branch = failed.branch() == null ? null : java.util.HexFormat.of().formatHex(failed.branch());
+            text.append("failed ").append(failed.partition()).append(' ').append(branch).append(' ').append(failed.failure().code()).append('\n');
+        }
+        return text.append("not shown ").append(Long.toUnsignedString(changed.failedBranchesNotShown())).append('\n').toString();
+    }
     /** A cluster status of a node that runs no graph and of one that does, read after their outcomes closed. */
     public static void clusterStatus(Nervix.Outcome refusing, Nervix.Outcome running) {
         Nervix.ClusterStatus status;

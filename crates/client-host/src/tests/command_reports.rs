@@ -21,7 +21,7 @@ use crate::{
     StopReport,
 };
 
-fn completed() -> CommandOutcome {
+pub(super) fn completed() -> CommandOutcome {
     CommandOutcome {
         execution_reference: None,
         origin: None,
@@ -44,18 +44,19 @@ fn completed() -> CommandOutcome {
         restore: None,
         drop_report: None,
         stop_report: None,
+        state_change: None,
         cluster_status: None,
     }
 }
 
 /// The kind a view names as `phrase`.
-fn model_kind(phrase: &str) -> ModelKind {
+pub(super) fn model_kind(phrase: &str) -> ModelKind {
     ModelKind::iter()
         .find(|kind| kind.keyword_phrase() == phrase)
         .assured("a view names a kind by its keywords")
 }
 
-fn model_name(name: &str) -> ModelName {
+pub(super) fn model_name(name: &str) -> ModelName {
     ModelName::parse(name).assured("a view names an entity by its valid name")
 }
 

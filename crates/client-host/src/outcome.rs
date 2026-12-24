@@ -146,6 +146,16 @@ impl Outcome {
             .map(crate::StopReport::new)
     }
 
+    /// What the command changed in a state table, retained independently of this outcome. Present
+    /// also when the statement was cancelled or failed on part of the table. `None` for every
+    /// other command.
+    pub fn state_change(&self) -> Option<crate::StateChangeReport> {
+        self.outcome
+            .state_change
+            .as_deref()
+            .map(crate::StateChangeReport::new)
+    }
+
     /// What a cluster status says of the node that answered it, retained independently of this
     /// outcome. `None` for every other command.
     pub fn cluster_status(&self) -> Option<crate::ClusterStatus> {

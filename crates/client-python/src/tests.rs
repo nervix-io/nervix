@@ -17,6 +17,8 @@ mod command_reports;
 #[path = "inspection_tests.rs"]
 mod inspection;
 mod server;
+#[path = "state_change_tests.rs"]
+mod state_change;
 
 use std::{
     ffi::CStr,

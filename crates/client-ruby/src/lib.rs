@@ -34,6 +34,7 @@ mod node_inspection;
 mod notices;
 mod schema;
 mod sessions;
+mod state_change;
 mod subscriptions;
 mod value_object;
 mod values;
@@ -53,6 +54,7 @@ pub fn register(ruby: &Ruby) -> Result<(), Error> {
     entity_labels::register(ruby, client)?;
     node_inspection::register(ruby, client)?;
     command_reports::register(ruby, client)?;
+    state_change::register(ruby, client)?;
     cluster_status::register(ruby, client)?;
     subscriptions::register(ruby, client)?;
     clocks::register(ruby, client)?;

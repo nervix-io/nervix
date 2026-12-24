@@ -646,6 +646,7 @@ fn subscription_outcome(
         restore: None,
         drop_report: None,
         stop_report: None,
+        state_change: None,
         cluster_status: None,
     }
 }
