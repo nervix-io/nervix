@@ -35,15 +35,15 @@ use crate::registry::{
     graph_loop::find_graph_loop,
     placement::PlacementAnalysis,
     relay_edges::RelayEdgeSite,
-    storage::StoredModelRecord,
+    unit_placement::UnitDeclarations,
     validation::{
         connector::{
             effective_emitter_filter_map_schema, effective_ingestor_output_filter_map_schema,
-            ensure_ingestor_timestamp_source, ensure_signaling_protocol_is_valid,
-            validate_direct_value_mappings, validate_emitter_batch_container,
-            validate_emitter_client, validate_emitter_envelope_expressions,
-            validate_emitter_publishing_contract, validate_endpoint_paths,
-            validate_http_emitter_client, validate_http_request_head,
+            ensure_http_poll_is_valid, ensure_ingestor_timestamp_source,
+            ensure_signaling_protocol_is_valid, validate_direct_value_mappings,
+            validate_emitter_batch_container, validate_emitter_client,
+            validate_emitter_envelope_expressions, validate_emitter_publishing_contract,
+            validate_endpoint_paths, validate_http_emitter_client, validate_http_request_head,
             validate_iceberg_client_pairing, validate_ingestor_client,
             validate_ingestor_filter_where_for_internal_schemas,
             validate_ingestor_rate_limit_measures, validate_ingestor_source,
@@ -57,16 +57,17 @@ use crate::registry::{
         message_error::validate_model_error_arms,
         parametrization::{
             add_route_parametrizer_edges, ensure_route_parametrization,
-            infer_stream_parametrizations, model_parametrization, relay_branch_schema,
-            relay_parametrizer, resolve_parametrization, validate_parametrizer_model,
-            validate_processing_parametrizations,
+            infer_stream_parametrizations, model_parametrization, parametrizer_model,
+            relay_branch_schema, relay_parametrizer, resolve_parametrization,
+            validate_parametrizer_model, validate_processing_parametrizations,
         },
         processor::{
             InferencerRegistrySchema as _, effective_processor_output_filter_map_schema,
             ensure_correlation_timeout_relay, ensure_deduplicator_key_compiles,
             ensure_inferencer_input_mappings, ensure_processor_output_flush_policies,
             ensure_processor_output_relays, ensure_processor_output_schemas,
-            ensure_wasm_processor_output_schemas, ensure_window_processor_output_schemas,
+            ensure_reorderer_key_compiles, ensure_wasm_processor_output_schemas,
+            ensure_wasm_processor_schemas_carry_no_decimal, ensure_window_processor_output_schemas,
             parse_window_bound_duration, processor_input_schemas, validate_correlator,
             validate_correlator_input_sides_do_not_overlap, validate_correlator_output,
             validate_filter_where_for_internal_schemas, validate_from_where_for_internal_schemas,
@@ -85,34 +86,6 @@ use crate::registry::{
         },
     },
 };
-#[derive(Debug, Clone)]
-pub(in crate::registry) struct RegistryState {
-    pub(in crate::registry) domains: HashMap<DomainName, DomainState>,
-}
-
-impl RegistryState {
-    pub(in crate::registry) fn from_records(
-        records: Vec<StoredModelRecord>,
-    ) -> Result<Self, Report<RegistryError>> {
-        let mut grouped = HashMap::<DomainName, ModelIndex>::new();
-
-        for record in records {
-            grouped
-                .entry(record.domain)
-                .or_default()
-                .insert(record.model);
-        }
-
-        let mut domains = HashMap::new();
-        for (domain, models) in grouped {
-            let state = DomainState::build(&domain, &models)?;
-            domains.insert(domain, state);
-        }
-
-        Ok(Self { domains })
-    }
-}
-
 /// `models` in node order, the one order every check of a domain reads them in.
 ///
 /// A check reports the first problem it finds. Reading the Models in this order makes that problem a
@@ -161,19 +134,36 @@ impl DomainState {
                     })
                     .transpose()?,
             };
+            let ingestor_units = match model {
+                Model::Ingestor(ingestor) => Some(super::ingestor_units::IngestorUnits::decide(
+                    domain, ingestor, models,
+                )?),
+                _ => None,
+            };
+            let emitter_units = match model {
+                Model::Emitter(emitter) => Some(super::emitter_units::EmitterUnits::decide(
+                    domain, emitter, models,
+                )?),
+                _ => None,
+            };
+            let declarations = UnitDeclarations {
+                kind: key.kind,
+                parametrization: resolved_parametrization.as_ref(),
+                ingestor_units: ingestor_units.as_ref(),
+                emitter_units: emitter_units.as_ref(),
+            };
+            let partitions = declarations
+                .parametrizer()
+                .map(|parametrizer| {
+                    parametrizer_model(domain, &key.identifier, models, parametrizer)
+                        .map(|declaration| declaration.partitions)
+                })
+                .transpose()?;
+            let declared_units = declarations.declared_units(partitions);
             let node = ActiveNode {
-                ingestor_units: match model {
-                    Model::Ingestor(ingestor) => Some(
-                        super::ingestor_units::IngestorUnits::decide(domain, ingestor, models)?,
-                    ),
-                    _ => None,
-                },
-                emitter_units: match model {
-                    Model::Emitter(emitter) => Some(super::emitter_units::EmitterUnits::decide(
-                        domain, emitter, models,
-                    )?),
-                    _ => None,
-                },
+                ingestor_units,
+                emitter_units,
+                declared_units,
                 identifier: key.identifier.clone(),
                 kind: key.kind,
                 config: Arc::new(model.clone()),
@@ -330,6 +320,23 @@ impl DomainState {
                             reason: "UDF arity must be between 1 and 8".to_string(),
                         }));
                     }
+                    // No column bridge reads or writes a DECIMAL, so the signature is refused
+                    // before the UDF compiles.
+                    for argument in &udf.arguments {
+                        if argument.ty.holds_decimal() {
+                            return Err(Report::new(RegistryError::UdfDecimalArgument {
+                                domain: domain.clone(),
+                                udf: identifier.clone(),
+                                argument: argument.name.clone(),
+                            }));
+                        }
+                    }
+                    if udf.returns.ty.holds_decimal() {
+                        return Err(Report::new(RegistryError::UdfDecimalReturn {
+                            domain: domain.clone(),
+                            udf: identifier.clone(),
+                        }));
+                    }
                 }
                 Model::ClientPrometheus(client) => {
                     if !client
@@ -438,6 +445,19 @@ impl DomainState {
                         &indices,
                         &processor.output_routes,
                     )?;
+                    // The state schema lays out the carried record, so altering it revalidates the
+                    // inferencer and its fingerprint names the record's layout.
+                    if let Some(state) = &processor.state {
+                        let schema = expect_kind(
+                            domain,
+                            identifier,
+                            models,
+                            &indices,
+                            &state.schema,
+                            ModelKind::Schema,
+                        )?;
+                        graph.add_edge(schema, source, EdgeKind::RequiredBy);
+                    }
 
                     let input_schemas = processor_input_schemas(
                         validation,
@@ -508,6 +528,13 @@ impl DomainState {
                         &indices,
                         &processor.from,
                         "wasm processor input",
+                    )?;
+                    ensure_wasm_processor_schemas_carry_no_decimal(
+                        domain,
+                        identifier,
+                        models,
+                        processor,
+                        &input_schemas,
                     )?;
                     let first_input_relay = processor_first_input_relay(
                         domain,
@@ -653,23 +680,13 @@ impl DomainState {
                                         Model::ClientHttp(http_client),
                                     ) = (&input.source, client_model)
                                     {
-                                        polled.validate_headers(http_client).change_context_lazy(
-                                            || RegistryError::InvalidHttpRequestHeaders {
-                                                domain: domain.clone(),
-                                                ingestor: identifier.clone(),
-                                            },
+                                        ensure_http_poll_is_valid(
+                                            domain,
+                                            identifier,
+                                            polled,
+                                            http_client,
+                                            codec_model,
                                         )?;
-                                        // Validated against the client and codec this ingestor
-                                        // reads through now, so changing either is refused too
-                                        // when it leaves the pair unable to read its answers.
-                                        polled
-                                            .validate_answer_reading(http_client, codec_model)
-                                            .change_context_lazy(|| {
-                                                RegistryError::InvalidHttpRequestAnswers {
-                                                    domain: domain.clone(),
-                                                    ingestor: identifier.clone(),
-                                                }
-                                            })?;
                                     }
                                     graph.add_edge(client_node, source, EdgeKind::RequiredBy);
                                 }
@@ -1152,6 +1169,22 @@ impl DomainState {
                         &indices,
                         &reorderer.from,
                         "reorderer input",
+                    )?;
+                    let key_schema = expect_kind(
+                        domain,
+                        identifier,
+                        models,
+                        &indices,
+                        &reorderer.order_by.schema,
+                        ModelKind::Schema,
+                    )?;
+                    graph.add_edge(key_schema, source, EdgeKind::RequiredBy);
+                    ensure_reorderer_key_compiles(
+                        domain,
+                        identifier,
+                        models,
+                        reorderer,
+                        &input_schemas,
                     )?;
                     let first_input_relay = processor_first_input_relay(
                         domain,

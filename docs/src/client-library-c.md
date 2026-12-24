@@ -6,7 +6,7 @@ The Nervix C ABI runs the [Rust Client Library](client-library.md) in your proce
 programs use the same session, execution recovery, subscriptions, clocks, server notices and client
 endpoints as other Nervix clients. Include `nervix_client.h` and link the shared binding. The
 [Client Implementation Manual](client-implementation-manual.md#using-the-c-abi) gives
-the normative B-1 to B-17 host rules.
+the normative B-1 to B-18 host rules.
 
 Every example below comes from the C11 or C++17 application suite under
 `tests/client_conformance/{c,cpp}/suite`. The common cases compile and execute in both languages;
@@ -86,8 +86,10 @@ C++ transfers the returned handle into its typed owner; the aliases are shown in
 
 Prepare a durable logical command once. If a wait ends as cancelled, expired or uncertain, retain
 that `nx_execution` and execute it again to learn the command's outcome (B-1). A new execution is a
-new logical command. Inspect `nx_outcome_disposition` as well as the call's error: a successful call
-can return a failed command with diagnostics. Execution references are borrowed UTF-8 bytes.
+new logical command. A `DELETE ... STATE` keeps no outcome, and executing it again deletes again:
+see [Read What A State Change Did](#read-what-a-state-change-did). Inspect `nx_outcome_disposition`
+as well as the call's error: a successful call can return a failed command with diagnostics.
+Execution references are borrowed UTF-8 bytes.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:execute}}
@@ -134,6 +136,19 @@ handle with a typed deleter.
 {{#include ../../tests/client_conformance/c/suite/contract.h:node_inspection}}
 ```
 
+### Read The Cluster Status
+
+`nx_outcome_cluster_status` retains an `nx_cluster_status` after `SHOW CLUSTER STATUS`; every other
+outcome fails with `NX_ERROR_INVALID_ARGUMENT`. It describes the node that answered.
+`nx_cluster_status_loaded_revision` returns false while that node has loaded no committed graph
+since it started and runs none. `nx_cluster_status_refused_graphs` returns true while a newer
+revision does not build on it, and gives that revision, the domain and the reason. Names and JSON
+borrow the status, which outlives the outcome and is released with `nx_cluster_status_free`.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:cluster_status}}
+```
+
 ### Read Drop And Stop Reports
 
 `nx_outcome_drop_report` retains an `nx_drop_report` after a `DROP`, or the `COMMIT` of a transaction,
@@ -161,20 +176,54 @@ C++ can own both handles with a typed deleter.
 {{#include ../../tests/client_conformance/c/suite/contract.h:stop_report}}
 ```
 
+### Read What A State Change Did
+
+`nx_outcome_state_change` retains an `nx_state_change_report` after a `DELETE ... STATE <table>` that
+began, also when it was cancelled or failed on part of the table; every other outcome fails with
+`NX_ERROR_INVALID_ARGUMENT`. The disposition is `NX_DISPOSITION_COMPLETED` only when every partition
+was changed as asked; otherwise it is `NX_DISPOSITION_FAILED`, and what the report counts as changed
+stays changed. `nx_state_change_report_partition` reads one partition's number, which is absent for a
+graph node that runs as one unit, how many branches the statement examined and changed, how many rows
+it changed, and how many it left alone because a message that brought them is still in flight.
+`nx_state_change_report_partition_outcome` reads how that partition ended, with the
+`nx_state_change_cancellation` or the `nx_state_change_failure` behind it. The failed branch accessors
+name at most a hundred branches by fingerprint, each with its failure, and
+`nx_state_change_report_failed_branches_not_shown` counts the others ([Changing
+State](state-inspection.md#changing-state)). Every out-parameter of the indexed accessors may be null,
+and an index outside its list returns false. Texts and fingerprints borrow the report, which outlives
+the outcome and is released with `nx_state_change_report_free`. C++ can own it with a typed deleter.
+
+An `nx_cancel` ends only your wait. The statement goes on, and the session's next command waits
+behind it, until it is done, its `CANCEL AFTER` passes or the session is released. The cluster keeps
+no outcome of it: executing the same `nx_execution` again deletes the rows that match then, and a
+`SHOW` with the same condition lists what is left. A statement that meets a stopped domain or a
+partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where that must end.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:state_change}}
+```
+
 ### Read Materialized State
 
-`SHOW RELAY <relay> MATERIALIZED STATE` returns its typed result with the command's outcome.
-`DESCRIBE LICENSE;` uses the same result for cluster scope. Its JSON has
-`"scope": "cluster_license"`, and its `summary`, `capabilities` and `transitions` sections hold one
-summary row, one row per catalog capability, and one row per condition under a committed licensing
-transition. Each fact is a typed column of its section, under the names
-[Cluster Licensing](node-settings.md#cluster-licensing) lists. `SHOW OPERATIONS;` uses it too, with
-`"scope": "cluster_operations"` and the `operations` and `waits` sections
-[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
+`SHOW RELAY <relay> MATERIALIZED STATE record [WHERE <condition>]` and the five stateful processor
+`SHOW ... STATE <table> [WHERE <condition>]` statements return a flat `StateTablePage` inside the
+command outcome's `nx_inspection` handle. `nx_inspection_table` reports the table name, returned
+row count, column count, frame count, and optional continuation; `nx_inspection_table_column`
+reports each column's scope (`NX_INSPECTION_COLUMN_PARTITION`, `BRANCH`, `STATE`, or
+`ORDERING_KEY`), field name, and display name (`partition`, `branch.<field>`, `state.<column>`,
+`ordering_key.<field>`, the fields of the key a reorderer's held row is ordered by);
+`nx_inspection_table_schema` returns an owned flat schema; and `nx_inspection_table_row_frame`
+borrows each verified `NXRB` Row batch frame. `nx_inspection_rejection_detail` reads any refusal
+detail string (such as offered table names for `UNKNOWN_TABLE` or column names for
+`UNKNOWN_COLUMN`).
+
+`DESCRIBE LICENSE;`, `SHOW OPERATIONS;` and `SHOW WASM PROCESSOR <processor> STATE` continue to use
+the unit/section `StateInspectionPage` form on the same `nx_inspection` handle. `DESCRIBE LICENSE;`
+has `"scope": "cluster_license"` and `summary`, `capabilities` and `transitions` sections;
+`SHOW OPERATIONS;` has `"scope": "cluster_operations"` and `operations` and `waits` sections.
 `nx_outcome_inspection` retains that result as an `nx_inspection` you own: it outlives the outcome
 and is released with `nx_inspection_free`. `nx_inspection_counts` reads the branches, rows and bytes
-of the complete selected cut, and returns false for a refused read, whose outcome is a failed
-disposition that still carries the inspection and its reason. `nx_inspection_json` borrows one
+of a page result, and returns false for a table or refused read. `nx_inspection_json` borrows one
 lossless JSON document of the whole result, `nx_inspection_schema` returns an owned schema for one
 section of a unit, and `nx_inspection_row_frame` borrows one verified `NXRB` Row batch frame of that
 section. Borrowed bytes stay valid until the inspection is released, and an index outside the result
@@ -182,11 +231,12 @@ fails with `NX_ERROR_INVALID_ARGUMENT`. [Reading Typed Materialized
 State](client-implementation-manual.md#reading-typed-materialized-state) states what a client must
 preserve.
 
-`SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
-identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
-`tensor_2` and subsequent sections carry input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values. The whole values cell is redacted when any input or branch-key field is sensitive.
-See [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
+`SHOW INFERENCER <name> STATE <table>` reads `header` (branch publication and persistence/replica
+progress) or `state` (one row per branch with one column per field of the inferencer's state
+schema, typed as the schema declares it, with bit-exact `F32` values) as flat tables through the
+same `nx_inspection_table*` accessors. A field declared sensitive is a redacted cell, and every
+field's cell is redacted when any input or branch-key field is sensitive. See
+[Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
 `SHOW WASM PROCESSOR <processor> STATE` returns the same inspection handle. Its units have no
 sections; the JSON document carries the processor's pinned module as `wasm_binding` and each unit's
@@ -226,6 +276,25 @@ signed length of time, over their whole ranges.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:columns}}
+```
+
+A `DECIMAL` (`NX_TYPE_DECIMAL`) is copied as its unscaled integer, the number times ten to its
+scale, in native byte order: 16 bytes per cell for a precision up to 38 and 32 above it.
+`nx_schema_field_level_decimal` reads the precision and scale of a decimal level, and fails with
+`NX_ERROR_TYPE` for a level that holds none.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_digits}}
+```
+
+C has no exact decimal type, so the binding writes a decimal's canonical text with
+`nx_decimal_text`, every digit of its scale written and no exponent, and reads text back into
+unscaled words with `nx_decimal_words`, exactly: text with a digit the scale would lose, or more
+digits than the precision holds, is refused rather than rounded. A null text buffer asks
+`nx_decimal_text` for the text's length.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_text_and_words}}
 ```
 
 An interrupted event names a subscription gap: rows between sessions are unavailable. A restoration
@@ -470,10 +539,27 @@ column.
 {{#include ../../tests/client_conformance/c/suite/contract.h:build_submit}}
 ```
 
+A `DECIMAL` field names its digits, so it is described with `nx_fields_add_decimal`, or
+`nx_fields_element_decimal` inside a list, and never as a bare `NX_TYPE_DECIMAL` level. Its column
+takes unscaled words in native byte order, which `nx_decimal_words` writes from text, and
+`nx_batch_builder_finish` refuses a value with more digits than its field holds with
+`NX_ERROR_INVALID_ARGUMENT`, before anything is sent. In an IPC stream a decimal is an Arrow
+`Decimal128` column up to 38 digits and a `Decimal256` column above.
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_fields}}
+```
+
+```c
+{{#include ../../tests/client_conformance/c/suite/contract.h:decimal_column}}
+```
+
 A submission owns credit until its outcome is taken with `nx_producer_rejoin` or released with
 `nx_producer_release`. Cancelling a rejoin leaves that submission pending; use its original
 identity to wait again. Inspect Completed, NotAdmitted, ProcessingFailed and OutcomeUnknown as
-different classes, with their typed causes (B-14).
+different classes, with their typed causes (B-14). A submission that was not sent when its session
+ended stays with its producer, which reopens the session for it without another call and sends it
+there.
 
 ```c
 {{#include ../../tests/client_conformance/c/suite/contract.h:pending_rejoin}}
@@ -529,6 +615,14 @@ The [Execute Plexus](#execute-plexus) example checks cancellation and the execut
 [Publish](#publish-through-a-client-ingestor) and [Consume](#consume-a-client-emitter) examples
 check endpoint and settlement results. No exception crosses the C ABI. C++ callers can turn an
 error into an application exception after copying its message and releasing its owner.
+
+`NX_ERROR_FATAL` reports a defect in the Nervix client, never an outcome of the call: it poisoned
+the session the call was made on, so every later call on that session, and on what was opened on
+it, that can fail returns it too. A function that returns a plain value, such as a count, a flag, a
+kind or a handle, has no failure to return: after such a defect it returns 0, false, NULL or a
+fixed kind, and the next call on the session that can fail returns `NX_ERROR_FATAL`. The library
+never ends the process and never unwinds into it; release what you hold, and stop the process
+([Fatal Client Errors](./client-host-bindings.md#fatal-client-errors)).
 
 ## Threads, Cancellation And Deadlines
 

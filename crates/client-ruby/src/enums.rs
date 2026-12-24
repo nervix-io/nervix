@@ -67,6 +67,29 @@ host_enum! { StopCutReason from StopCutReason {
     SessionEnded = 3 as "SESSION_ENDED",
 } }
 
+host_enum! { StateChangeOperation from StateChangeOperation {
+    Delete = 1 as "DELETE",
+} }
+
+host_enum! { PartitionChangeOutcome from PartitionChangeOutcome {
+    Applied = 1 as "APPLIED",
+    Cancelled = 2 as "CANCELLED",
+    Failed = 3 as "FAILED",
+} }
+
+host_enum! { StateChangeCancellation from StateChangeCancellation {
+    Requested = 1 as "REQUESTED",
+    LimitPassed = 2 as "LIMIT_PASSED",
+    TargetChanged = 3 as "TARGET_CHANGED",
+} }
+
+host_enum! { StateChangeFailure from StateChangeFailure {
+    ConditionFailed = 1 as "CONDITION_FAILED",
+    RowsTooLarge = 2 as "ROWS_TOO_LARGE",
+    Interrupted = 3 as "INTERRUPTED",
+    Refused = 4 as "REFUSED",
+} }
+
 host_enum! { InspectionRejection from InspectionRejection {
     UnknownEntity = 1 as "UNKNOWN_ENTITY",
     NotMaterialized = 2 as "NOT_MATERIALIZED",
@@ -77,6 +100,15 @@ host_enum! { InspectionRejection from InspectionRejection {
     NotReady = 7 as "NOT_READY",
     Deadline = 8 as "DEADLINE",
     ReplyTooLarge = 9 as "REPLY_TOO_LARGE",
+    UnknownTable = 10 as "UNKNOWN_TABLE",
+    UnknownColumn = 11 as "UNKNOWN_COLUMN",
+    InvalidCondition = 12 as "INVALID_CONDITION",
+} }
+host_enum! { InspectionColumnScope from InspectionColumnScope {
+    Partition = 1 as "PARTITION",
+    Branch = 2 as "BRANCH",
+    State = 3 as "STATE",
+    OrderingKey = 4 as "ORDERING_KEY",
 } }
 host_enum! { InspectionStage from InspectionStage {
     Live = 1 as "LIVE",
@@ -102,6 +134,7 @@ InvalidArgument = 1 as "INVALID_ARGUMENT",
         Closed = 11 as "CLOSED",
         Interrupted = 12 as "INTERRUPTED",
         ReopenRequired = 13 as "REOPEN_REQUIRED",
+        Fatal = 14 as "FATAL",
 } }
 
 host_enum! { Disposition from Disposition {
@@ -181,6 +214,7 @@ U8 = 1 as "U8",
         FixedList = 15 as "FIXED_LIST",
         List = 16 as "LIST",
         Duration = 17 as "DURATION",
+        Decimal = 18 as "DECIMAL",
 } }
 
 host_enum! { Part from Part {
@@ -381,12 +415,17 @@ fn register_reports(module: RModule) -> Result<(), Error> {
     StopEnding::register(module)?;
     StopCutKind::register(module)?;
     StopCutReason::register(module)?;
+    StateChangeOperation::register(module)?;
+    PartitionChangeOutcome::register(module)?;
+    StateChangeCancellation::register(module)?;
+    StateChangeFailure::register(module)?;
     Ok(())
 }
 
 fn register_inspection(module: RModule) -> Result<(), Error> {
     EntityLabelViewKind::register(module)?;
     InspectionRejection::register(module)?;
+    InspectionColumnScope::register(module)?;
     InspectionStage::register(module)?;
     InspectionUnitKind::register(module)?;
     Ok(())

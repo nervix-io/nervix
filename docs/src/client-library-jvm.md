@@ -87,6 +87,8 @@ UTF-8 byte offsets, so convert them before indexing a Java string containing non
 A cancelled or expired wait does not prove that the command had no effect. Keep its prepared
 `Execution` and execute that object again to recover the same operation. A new execution reference
 could apply the statement again. The exception's `executionReference()` identifies the operation.
+A `DELETE ... STATE` keeps no outcome, and executing it again deletes again: see [Read What A State
+Change Did](#read-what-a-state-change-did).
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:recover_execution}}
@@ -131,6 +133,19 @@ node, each live node's held memory and the committed record data. Close the hand
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:node_inspection}}
 ```
 
+### Read The Cluster Status
+
+`outcome.clusterStatus()` returns a `ClusterStatus` record after `SHOW CLUSTER STATUS`, and `null`
+otherwise. It describes the `node()` that answered. `loadedRevision()` is `null` while that node has
+loaded no committed graph since it started and runs none. `refused()` is a `RefusedGraphs` record
+while a newer revision does not build on the node, with its `revision()`, the `domain()` and the
+`reason()`. `json()` is one lossless document of the same facts. The records are copies, so they
+outlive the outcome, and a revision keeps unsigned bits.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:cluster_status}}
+```
+
 ### Read Drop And Stop Reports
 
 `outcome.dropReport()` returns a `DropReport` record after a `DROP`, or the `COMMIT` of a transaction,
@@ -155,36 +170,65 @@ Reports](client-session-protocol.md#drop-and-stop-reports)).
 {{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:stop_report}}
 ```
 
+### Read What A State Change Did
+
+`outcome.stateChange()` returns a `StateChangeReport` record after a `DELETE ... STATE <table>` that
+began, also when it was cancelled or failed on part of the table, and `null` otherwise. The
+disposition is `COMPLETED` only when every partition was changed as asked; otherwise it is `FAILED`,
+and what the report counts as changed stays changed. Each `PartitionStateChange` has its
+`partition()`, or `null` for a graph node that runs as one unit, how many branches the statement
+examined and changed, how many rows it changed, how many it left alone because a message that brought
+them is still in flight, and its `outcome()` with the `cancellation()` or the `failure()` behind it.
+`failedBranches()` names at most a hundred branches by fingerprint, each with its
+`StateChangeFailure`, and `failedBranchesNotShown()` counts the others ([Changing
+State](state-inspection.md#changing-state)). The records are copies, so they outlive the outcome, and
+their counts keep unsigned bits. `FailedBranchChange` compares its fingerprint array by identity, as
+Java records do.
+
+A token or a deadline ends only your wait. The statement goes on, and the session's next command
+waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed. The cluster
+keeps no outcome of it: executing the same `Execution` again deletes the rows that match then, and a
+`SHOW` with the same condition lists what is left. A statement that meets a stopped domain or a
+partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where that must end.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:state_change}}
+```
+
 ### Inspect Materialized State
 
-`Outcome.stateInspection()` returns an independently retained inspection, or `null` when the
-command returned no inspection. Check `rejection()` against `InspectionRejection` before using
-page fields. A refusal has no counts or units; a successful empty page has zero counts.
-`json()` preserves the complete typed envelope.
+`Outcome.stateInspection()` returns an independently retained `Nervix.Inspection`, or `null` when
+the command returned no inspection. Check `rejection()` against `Nervix.InspectionRejection` (and
+optional `rejectionDetail()`, which lists offered tables on `UNKNOWN_TABLE` or columns on
+`UNKNOWN_COLUMN`) before reading result fields. A refusal has `table() == null`, `counts() == null`,
+and no units. `json()` preserves the complete typed envelope.
 
-`DESCRIBE LICENSE;` uses this envelope for cluster scope: `entityKind()` is `"LICENSE"`, while
+`SHOW ... STATE <table> [WHERE <condition>]` for materialized relays, deduplicators, reorderers,
+correlators, window processors and inferencers returns a `Nervix.InspectionTable` in
+`inspection.table()` (`name()`, `rows()`, `columns()` with `InspectionColumnScope` / `name()` /
+`displayName()`, flat `schema()`, `frames()`, and optional `continuation()`). Unfiltered totals and
+resident memory stay in `DESCRIBE`.
+
+`DESCRIBE LICENSE;` and `SHOW OPERATIONS;` use the unit/section page view (`counts()`, `units()`,
+`sections()`) on the same envelope. For `DESCRIBE LICENSE;`, `entityKind()` is `"LICENSE"`, while
 `domain()` and `entityName()` are `null`. Its unit's `summary`, `capabilities` and `transitions`
-sections describe the answering node's committed policy: one summary row, one row per catalog
-capability, and one row per condition under a committed licensing transition. Each fact is a typed
-column of its section, under the names [Cluster Licensing](node-settings.md#cluster-licensing)
-lists. The command also works without selecting a domain.
+sections describe the answering node's committed policy; `SHOW OPERATIONS;` uses `entityKind()`
+`"OPERATIONS"` with `operations` and `waits` sections.
 
-`SHOW OPERATIONS;` uses it too, with `entityKind()` `"OPERATIONS"`: its `operations` section has one row per request that
-still waits and its `waits` section one per entity an operation waits for, as
-[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
+`SHOW INFERENCER <name> STATE <table>` returns `header` (publication and persistence/replica
+progress) or `state` (one row per branch with one column per field of the inferencer's state
+schema, typed as the schema declares it, with bit-exact `F32` values) as flat tables in
+`inspection.table()`. A field declared sensitive is a redacted cell, and every field's cell is
+redacted when any input or branch-key field is sensitive. See
+[Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
-`SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
-identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
-`tensor_2` and subsequent sections carry input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values. The whole values cell is redacted when any input or branch-key field is sensitive.
-See [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
+For page results, `counts()` cover the selected cut, units carry their own counts, owner, ordered
+replicas, captured origin, `InspectionUnitKind` and `index()`, `InspectionStage` distinguishes live
+and stored state, and sections expose schemas, omitted rows and positional watermark columns.
+Resume an opaque `continuation()` with `AFTER` and the same table and `WHERE` condition (or
+selector for WASM); `STALE_CONTINUATION` requires a new read.
 
-Complete `counts()` cover the selected cut. Units carry their own counts, owner, ordered
-replicas, captured origin, `InspectionUnitKind` and `index()`. `InspectionStage` distinguishes live and stored
-state. Sections expose schemas, omitted rows and positional watermark columns. Resume the opaque
-`continuation()` with `AFTER` and the same selection; `STALE_CONTINUATION` requires a new read.
-
-Each `InspectionFrame` retains one verified Row frame and schema. Inspection, unit, section, frame and schema handles close independently. A frame's read-only `ByteBuffer` and derived slices keep their native lease after every parent handle closes, including the frame itself.
+Each `InspectionFrame` retains one verified Row frame and schema. Inspection, table, unit, section, frame and schema handles close independently. A frame's read-only `ByteBuffer` and derived slices keep their native lease after every parent handle closes, including the frame itself.
 These are exact session Row/Cell bytes, including types, nulls and redaction; they are not Arrow IPC.
 
 Counts, origin coordinates and unit indices preserve unsigned 64-bit values in Java `long` bits;
@@ -192,6 +236,16 @@ use `Long.toUnsignedString` when displaying them.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:inspection}}
+```
+
+A reorderer's `pending` table ends with the key each held row is ordered by, in columns of scope
+`InspectionColumnScope.ORDERING_KEY`. Their `displayName()` is `ordering_key.<field>`, and each
+keeps its key schema's field name even when the held row has a field of the same name, which stays
+`state.<field>`. A `WHERE` condition reads them the same way. See
+[Inspect Held Rows](processors.md#inspect-held-rows).
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/InspectionTests.java:ordering_key}}
 ```
 
 
@@ -223,6 +277,15 @@ at a time, with offsets into the next level.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:read_rows}}
+```
+
+A `DECIMAL` field's level names its `Digits`, the precision and scale. `Event.decimals` and
+`Batch.decimals` read a decimal column as `java.math.BigDecimal` values, each exactly its number with
+every digit of its scale, `19.99` with scale 2 for a `DECIMAL<10, 2>`, and `null` for a null or
+withheld cell. `fixed` copies the unscaled integers, 16 bytes each up to 38 digits and 32 above.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:read_decimals}}
 ```
 
 An `INTERRUPTED` event reports a session gap; the client restores its desired subscription in the
@@ -363,7 +426,17 @@ attachment, ACK window and retry policy. The fields fixture in the suite declare
 
 Build a batch by copying whole column levels through `BatchBuilder`, or import canonical IPC with
 `Batch.fromIpc`. A `DURATION` field is `FieldType.DURATION`, and `BatchBuilder.fixed` takes its
-signed nanoseconds as native-order bytes. Submitting a batch returns an identity. `pending()` lists
+signed nanoseconds as native-order bytes. A `DECIMAL` field is described with `Fields.addDecimal`,
+or `elementDecimal` inside a list, and its column takes each value's unscaled integer, the number
+times ten to its scale, as native-order bytes of its `Digits.width()`: 16 up to 38 digits and 32
+above. `finish` refuses a value with more digits than its field holds with an
+`InvalidArgumentException`, before anything is sent.
+
+```java
+{{#include ../../tests/client_conformance/java/suite/boundary/BoundaryTests.java:decimal_columns}}
+```
+
+Submitting a batch returns an identity. `pending()` lists
 the identities still held and includes an outcome once it is known. `submitIpc` submits bytes
 produced by other Arrow tooling.
 
@@ -391,7 +464,9 @@ cancelled before another identity is accepted.
 
 Admission can be suspended during quiescence. A session gap restores a producer only while its
 domain generation and contract match. `REOPEN_REQUIRED` requires an explicit new open; inspect
-`reopen()` for the reason. The client does not replay an unknown batch on its own.
+`reopen()` for the reason. The client does not replay an unknown batch on its own. A batch it had
+not sent when the session ended stays with its producer: the client reopens the session for it
+without another call and sends it there.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/RecoveryTests.java:reopen}}
@@ -462,6 +537,11 @@ the complete reported cause; do not parse it to choose recovery.
 | `EventOverflowException`, `ProtocolException` | Handle the overflow or invalid server data without inventing missing values. |
 | `ClosedException` | Obtain a live handle before calling it. |
 | `ConsumerInterruptedException`, `ReopenRequiredException` | Restore the desired attachment or explicitly open one with the current contract. |
+| `FatalException` | A defect in the Nervix client poisoned the session: every call on it, and on what was opened on it, throws `FatalException`. Close what you hold, and stop the application. |
+
+A fatal exception is never expected. The library never ends the JVM for one: another session keeps
+working, and the application can clean up before it stops ([Fatal Client
+Errors](./client-host-bindings.md#fatal-client-errors)).
 
 ## Threads, Cancellation And Deadlines
 
@@ -510,7 +590,8 @@ Unsigned 64-bit identities, counts, offsets and waits retain their bits in `long
 ## Arrow Interop
 
 The library exchanges canonical Arrow IPC bytes. `Batch.fromIpc` validates the exact Arrow schema,
-in which a `DURATION` field is `Duration(Nanosecond)`, one batch and row count; `ipc` copies a
+in which a `DURATION` field is `Duration(Nanosecond)` and a `DECIMAL<p, s>` a `Decimal128(p, s)`
+up to 38 digits or a `Decimal256(p, s)` above, one batch and row count; `ipc` copies a
 stream and `ipcBuffer` exposes a retained direct view. Arrow Java is an optional application
 dependency and is not required to load the client jar. The suite round-trips through the client's
 own reader without an Arrow Java dependency.

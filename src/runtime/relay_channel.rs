@@ -86,7 +86,8 @@ struct RelayDispatchGateEngagement {
 /// what it accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum RelayDispatchGateHold {
-    /// Producers wait; an owner's fan-out and a routed delivery go on with the current routes.
+    /// Producers wait; an owner's fan-out, a routed delivery and a batch another node delivered to
+    /// the owner here go on with the current routes.
     Producers,
     /// Producers, an owner's fan-out and a routed delivery all wait, so the routes they read
     /// can change.
@@ -1109,6 +1110,29 @@ pub(crate) struct RelayReceiver<T> {
     fanout: Arc<RelayFanout<T>>,
 }
 
+/// The backlog of one consumer of a relay, for a drain that waits for this consumer and for no
+/// other reader of the same relay. It keeps the consumer's queue, so whoever holds it lets it go
+/// before the consumer leaves the fan-out.
+pub(in crate::runtime) struct RelayConsumerBacklog<T> {
+    consumer: Arc<RelayConsumerQueue<T>>,
+}
+
+impl<T> RelayConsumerBacklog<T> {
+    /// The batches admitted to the consumer and not yet taken by it.
+    pub(in crate::runtime) fn len(&self) -> usize {
+        self.consumer.admitted.load(Ordering::Acquire)
+    }
+}
+
+impl<T> std::fmt::Debug for RelayConsumerBacklog<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RelayConsumerBacklog")
+            .field("batches", &self.len())
+            .finish()
+    }
+}
+
 /// What [`RelayReceiver::try_recv`] found without waiting.
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::runtime) enum RelayTryRecv<T> {
@@ -1819,6 +1843,13 @@ impl<T> RelayReceiver<T> {
     /// Batches delivered to this receiver and not yet taken.
     pub(in crate::runtime) fn len(&self) -> usize {
         self.consumer.batches.len()
+    }
+
+    /// This consumer's backlog, for the drain of the graph node that reads it.
+    pub(in crate::runtime) fn backlog(&self) -> RelayConsumerBacklog<T> {
+        RelayConsumerBacklog {
+            consumer: self.consumer.clone(),
+        }
     }
 
     fn take(&self) -> Result<T, PopError> {

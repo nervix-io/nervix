@@ -27,28 +27,93 @@ One live branch can hold the following at each graph node that belongs to the br
 - open window state retained by `WIDTH` and advanced by `STEP`;
 - reorderer and correlator buffers retained within `MAX TIME`;
 - for WASM processors, an isolated store, the guest's linear memory and one pointer per slot of its
-  table, bounded by `MAX MEMORY` and `MAX TABLE ELEMENTS` and charged to the node's `state_read`
-  pool for as long as the branch's guest lives
-  ([Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node));
-- for inferencers, the branch's own ONNX session: the model's weights and the graph ONNX Runtime
-  optimized from them, loaded on the branch's first admitted batch and held until the branch ends.
-  An inferencer declared `WORKING MEMORY RETAINED` also keeps, per branch, up to the largest
-  working memory any of its model runs needed; `WORKING MEMORY RELEASED` keeps none between runs.
-  See [Working memory](processors.md#working-memory).
+  table, bounded by `MAX MEMORY` and `MAX TABLE ELEMENTS`, charged to the node's `state_read`
+  pool and counted in its held memory for as long as the branch's guest lives
+  ([Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node)), and the guest's
+  newest save, of at most 64 MiB, with the previous one beside it while that one is still being
+  written to disk ([The Save](wasm-state.md#the-save));
+- for inferencers, nothing of the model's own: a node loads one ONNX session of each model, which
+  every branch on the node that runs the model runs, and holds it until the last of those branches
+  ends. An inferencer declared `WORKING MEMORY RETAINED` keeps its runs' working memory in that
+  session's pool, which every branch running the session shares, grows with what its runs at once
+  take and never shrinks; `WORKING MEMORY RELEASED` keeps none between runs. See
+  [Working memory](processors.md#working-memory) and
+  [What A Model Session Holds](#what-a-model-session-holds).
 
 `FLUSH EACH` has a configured byte boundary. `FLUSH IMMEDIATE` has no size boundary; its pending
 depth depends on arrivals during the system-owned 100 µs window. See the
 [authoritative flush rule and tuning guidance](plexus-overview.md).
 
-For deduplicators, reorderers, correlators, windows, materialized relays and inferencer state
-tensors, the node's `state` holder includes resident state and its in-memory publications.
-Keep the total and the per-step figures in view together. If a window and a correlator both
-retain a row from one 8 MiB input buffer, each shows 8 MiB shared and the total includes 8 MiB
+For deduplicators, reorderers, correlators, windows, materialized relays, inferencer state tensors
+and the saves of WASM guests, the node's `state` holder includes resident state and its in-memory
+publications. Keep the total and the per-step figures in view together. If a window and a correlator
+both retain a row from one 8 MiB input buffer, each shows 8 MiB shared and the total includes 8 MiB
 once. The buffer stays in the total while an older publication still holds it. State stored in
 the embedded database sits outside the held-memory total.
 
 WASM code compilation is shared while mutable guest state is not. See
 [Module Sharing And Branch Memory](wasm-processor-guests.md#module-sharing-and-branch-memory).
+
+### What A Model Session Holds
+
+A node loads each model once: one ONNX Runtime session of it, which every branch on the node runs
+that pins the same file of the same resource version, of every inferencer that does. ONNX Runtime
+runs the session for several branches at once, each run with its own inputs, outputs and temporary
+tensors, so a branch's runs and the state it carries stay its own. Inferencers that keep different
+working memory configure their sessions apart, so a node that runs one model both ways loads it
+twice. The first branch on a node that needs the model loads the session on its first admitted
+batch; a branch that needs it while that load runs waits for it, and every later branch runs the
+loaded session without loading anything. The session lives as long as a branch that runs it, and
+goes with the last of them: with its branch, when a rebind replaces the model, or when the domain
+stops.
+
+`DESCRIBE INFERENCER` reports, for each execution unit:
+
+- `sessions:` how many sessions its branches run, each once;
+- `session bytes:` what those sessions hold. A session that several inferencers or units on a node
+  run shows in each of them, and once in the node's held memory;
+- `run bytes:` the working memory of its runs in progress.
+
+`nervix_inferencer_sessions`, `nervix_inferencer_session_bytes` and `nervix_inferencer_run_bytes`
+give the same figures to Prometheus.
+
+The bytes of a session have two parts, each measured where its memory is allocated:
+
+- **The loaded model.** The weights, the packed copies ONNX Runtime makes of some of them, and the
+  graph and kernels it optimized. ONNX Runtime does not report this, so Nervix measures it: a session
+  loads on one thread, and the process allocator counts what that thread took and kept.
+- **Retained working memory.** Under `WORKING MEMORY RETAINED`, what the session's pool has taken
+  since the load, as ONNX Runtime reports the pool. The pool keeps every run's working memory for
+  the runs after it, whichever branch's they are, and never gives memory back, so the figure only
+  grows while the session lives. Nervix reads it once a branch's runs have taken another 1 MiB, so
+  the figure lags the pool by no more than that for each branch that runs the session.
+
+The pool also holds the state tensors the session's runs return to the branches that carry `STATE`.
+`session bytes:` includes them, `state bytes:` reports them too, and the node's held memory counts
+them once, in the session. ONNX Runtime keeps the pool for as long as one of those tensors lives, a
+checkpoint's included, and so does the node's `sessions` line.
+
+`run bytes:` is the working memory a run is admitted with, for as long as the run lasts.
+
+The size of a model's file does not tell what its session holds. A matrix that the model both
+multiplies by and reads rows from is held twice, packed and as stored. Weights kept in a file beside
+the `.onnx` file are not in its size, and a session holds a copy only of those that ONNX Runtime
+packs or rewrites. Load the model in one branch and read its figure.
+
+The figure leaves out:
+
+- the tensors a run computes while it runs, unless the session retains them;
+- weights kept in a file beside the `.onnx` file that ONNX Runtime reads as they are stored, such as
+  an embedding table. It maps that file instead of copying it, and the operating system can take
+  its pages back when memory runs short;
+- the pool's own index, about 3% of the memory the pool took;
+- scratch memory a data-path thread keeps for itself after it ran certain quantized models, tens of
+  kilobytes for each thread.
+
+The figures cover host memory, where every session runs. `nervix_jemalloc_allocated_bytes` includes
+them, and so does the node's held memory: the `sessions` and `runs` lines of
+`nervix_held_memory_by_holder_bytes`, `DESCRIBE CLUSTER` and `SHOW NODES`, each counted once in the
+total. Counting these figures makes nothing wait and refuses nothing.
 
 UDF-bearing expressions, JAQ transformations, inferencer model runs and the render of a WASM guest's
 state run behind the node's data-path semaphore, which has one permit for each CPU by default, so a
@@ -100,24 +165,25 @@ for concurrent backup and restore work, allow that buffer for each encoding job 
 checkpoint or tensor working memory. Persisted checkpoint segments are 64 KiB. The staging and
 installation charges are detailed in [Backup And Restore Architecture](backup-and-restore-architecture.md).
 
-An ONNX binding inspection reserves one bulk chunk (`--execution-bulk-chunk-bytes`, at most
-64 KiB by default) from the bulk budget for sequential native-image preparation. That buffer is
-read and released behind the control semaphore, with cancellation checked between reads. Its
-thirty-second deadline includes waiting for that memory, for a control permit, image preparation and the native session's build, metadata extraction and release. ONNX
-Runtime's own heap remains outside this buffer charge; the inspection's session keeps no working
-memory, since it never runs the model. Only an absolute `ORT_DYLIB_PATH` naming a
-regular file receives the read hint; other library discovery and load failures remain the external
-loader's responsibility. Kernel I/O and native calls cannot be preempted by dropping their awaiter;
-a running job retains its charge until it returns and checks cancellation between bounded reads.
+An ONNX binding inspection is admitted with a bulk admission token behind the control semaphore.
+Its thirty-second deadline includes waiting for that admission, for a control permit, and the
+native session's build, metadata extraction and release. ONNX Runtime's own heap remains outside
+the executor's charges; the inspection's session keeps no working memory, since it never runs the
+model. The inspection uses the ONNX Runtime the node loaded at startup and reads no library: at
+startup, the ONNX Runtime probe reads an `ORT_DYLIB_PATH` that names an absolute path to a regular
+file once, sequentially, through one bulk chunk (`--execution-bulk-chunk-bytes`, at most 64 KiB by
+default) charged to the bulk budget, before it opens the library. Native calls cannot be preempted
+by dropping their awaiter; a running job retains its charge until it returns.
 
-What an inferencer's charges cover: loading a branch's session behind the data-path semaphore is
+What an inferencer's charges cover: loading a model's session behind the data-path semaphore is
 charged only an admission token of the bulk memory class, and each model run is charged its working set from the relay pool, the mapped
-input, the native copy the model reads, its public outputs and any carried state. The model each
-session holds stays outside every executor budget for as long as its branch lives, once for each
-branch, and so do the intermediate tensors a run computes. `WORKING MEMORY RELEASED` frees
-those when the run ends; `WORKING MEMORY RETAINED` keeps up to the largest run's for the branch's
-next run. Size node memory for the models and retained working memory of the branches a node runs,
-beyond the executor ceilings below.
+input, the native copy the model reads, its public outputs and any carried state. The session a
+node loads of a model stays outside every executor budget for as long as a branch runs it, once on
+the node however many branches run it, and so do the intermediate tensors a run computes.
+`WORKING MEMORY RELEASED` frees those when the run ends; `WORKING MEMORY RETAINED` keeps them in
+the session's pool for the next run of any branch. Size node memory for the models a node runs and
+their retained working memory, beyond the executor ceilings below. [What A Model Session Holds](#what-a-model-session-holds) says
+where to read both.
 
 Each semaphore has its own admission count. A job that finds every permit held waits for one, in
 the order it asked, and nothing bounds how many jobs wait. Held permits and a full memory class are
@@ -152,10 +218,12 @@ the wait.
 The relay budget also carries the acknowledgement watches a relay owner keeps for rows another node
 delivered with acknowledgements: 1 KiB per row until the owner reports that row's outcome, and
 4 KiB per delivery. A delivery of 8 MiB of 164-byte rows therefore needs about 51 MiB of watches
-beside the 56 MiB its grant reserves for its body and decoding until the body is decoded, when it
-keeps only its body and decoded columns. When rows arrive faster than the owner reports
-them, their watches fill the budget and the owner holds further deliveries back until reported
-rows return their share. Sustained remote delivery with acknowledgements is then bounded by how
+beside the 56 MiB for its body and decoding. Its grant reserves both as one charge, and once the
+body is decoded the delivery keeps only its body, its decoded columns and its watches. When rows
+arrive faster than the owner reports
+them, their watches fill the budget and the owner grants further deliveries only as reported
+rows return their share. A delivery that needs more than the whole budget arrives in parts that
+fit it. Sustained remote delivery with acknowledgements is then bounded by how
 fast acknowledgements return to the sending node, not by the budget's size, and an ingestor that sends
 there waits instead of failing. A grant reserves the largest decoded batch and the scratch room
 whatever the body's size, so the budget grants about three deliveries at once. A grant waits for
@@ -267,7 +335,8 @@ The claim does not itself resize executor pools or memory budgets.
 - `MAX BRANCHES <n> EVICT LRU` trades branch coverage against a hard branch-population ceiling.
   Eviction drops the least recently used branch and its suspended or buffered branch-local work.
   Rows an emitter already holds are not branch-local work: they are delivered whatever happens to
-  their branch.
+  their branch. Nor are the batches an ingestor's or reingestor's entry point is still handing to
+  the branch's root relay: the entry point ends the branch once those deliveries complete.
   The ceiling is the parametrizer's total: each partition owner applies its partition's share, so
   `PARTITIONS 4 MAX BRANCHES 2000` holds at most 2000 live branches, 500 in each partition, and
   adding partitions divides the same total rather than raising it. Partitions start empty. A
@@ -325,6 +394,26 @@ The claim does not itself resize executor pools or memory budgets.
   bulk budget only once the whole budget is free. Each node publishes what its pools and budgets
   are actually holding; see the [interconnection metrics](metrics-and-observability.md) for the
   series to size against.
+- A batch of very many small rows goes to another cluster node in parts. Before a node sends a
+  batch, it describes every row to the receiver in one message: when the row was ingested and where
+  its acknowledgement goes. That takes at least 48 bytes a row, and each of the two nodes limits the
+  message to its own `--execution-relay-encoded-bytes`. With the defaults, a node with 1 GiB of memory
+  describes about 233,000 rows in one message, and a node with 3 GiB or more about 699,000. A row's
+  entry also repeats a sending node's name of more than 8 characters; with names of 30 characters
+  the nodes describe about 143,000 and 430,000 rows. A batch with more rows than either node
+  describes at once, such as 8 MiB of 8-byte values, needs no other setting: every row still arrives
+  once and in order, and each part costs one more request and answer. The parts go one after another
+  and share the batch's one `REMOTE_RELAY_TOTAL_TIMEOUT`, five minutes by default. The receiver
+  holds 1 KiB for every row until it has reported the row's outcome, so one with little relay memory
+  takes the parts only as fast as it reports their rows. Leave time for that when you lower the
+  parameter.
+- The node that sends a batch also limits its rows. It keeps a record of about 100 bytes for each
+  row until the receiver has reported the row's outcome, and the records of one whole batch must fit
+  its relay memory, one sixteenth of the node's memory by default. With 1 GiB that is about 600,000
+  rows. The rows of an ingestor in `MODE NO ACK` need a record too; rows handed to a `DETACHED`
+  consumer, and those it passes on, need none. A batch with more rows than that never leaves the
+  node: an ingestor in `MODE NO ACK` loses it, and an acknowledged source sends it again in vain.
+  Give a route that can collect so many rows a smaller `MAX BATCH SIZE`.
 - Stateful `MAX TIME`, `WIDTH`, and `STEP` trade history and aggregation coverage against retained
   entries, open windows, and buffered rows.
 - Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not
@@ -350,7 +439,8 @@ defaults.
 
 - `nervix_held_memory_bytes` is how much memory a node's graphs hold, in motion and at rest: the
   number the node's memory limit will apply to. `nervix_held_memory_by_holder_bytes` breaks it down
-  by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up.
+  by kind of holder, so a sustained `relays` or `waiting_for_room` line shows where data piles up,
+  and the `sessions`, `runs` and `guests` lines show what inferencers and WASM guests hold.
   The lines overlap where holders share a batch and need not add up to the total.
   The `ingest` figure includes owned Syslog frame storage, whole HTTP and Prometheus response
   bodies and the credits of the batches client producers send. The `emitters` figure includes OTLP
@@ -362,10 +452,14 @@ defaults.
   Private bytes identify the state structures and allocations each step owns. Shared bytes
   identify how much input the step keeps alive.
 - `nervix_jemalloc_allocated_bytes`, `nervix_jemalloc_active_bytes`, and
-  `nervix_jemalloc_resident_bytes` show process-memory pressure from every workload on the node
-  except ONNX Runtime, which allocates its sessions' models and working memory through the C
-  library's allocator, outside jemalloc. On a node that runs inferencers, also watch the process's
-  resident memory as the operating system reports it.
+  `nervix_jemalloc_resident_bytes` show process-memory pressure from every workload on the node. The
+  server's C libraries allocate through the same allocator, so the models ONNX Runtime loads are in
+  these figures, and the memory-pressure watermarks compare against a total that holds them. Memory
+  the process maps itself, such as a WASM guest's linear memory and thread stacks, is not.
+- `nervix_inferencer_session_bytes`, `nervix_inferencer_run_bytes` and
+  `nervix_inferencer_sessions` show how much of that memory the sessions each inferencer's branches
+  run and its runs in progress take, and how many sessions they run. See
+  [What A Model Session Holds](#what-a-model-session-holds).
 - `nervix_branches` counts live branches per domain, parametrizer, and physical node.
 - `nervix_branch_evictions_total` shows LRU pressure and TTL churn through its `reason` label.
 - Sustained high `nervix_relay_buffer_len` percentiles show downstream backpressure at the relay

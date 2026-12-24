@@ -1,0 +1,291 @@
+//! What the owner of a parametrizer partition knows of the tables its followers hold, and the round
+//! that brings them to its own.
+//!
+//! Layer: data plane.
+//!
+//! - **Owns.** The table revision each follower last confirmed, which followers run no graph and
+//!   need no table, what a follower is told next, and the round that tells every follower within
+//!   reach.
+//! - **Depends on.** The owner's table revisions, and a carrier that knows whom it reaches, stores
+//!   the registry and takes one message to a follower.
+//! - **Must not know.** Branch keys, eviction, the transport or how a follower applies a change.
+
+#![cfg_attr(
+    nervix_lint,
+    nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
+)]
+
+use std::{collections::BTreeMap, future::Future};
+
+use super::*;
+
+/// What a partition's owner knows of the table on one follower's node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FollowerTable {
+    /// The follower confirmed no table of this owner, or did not answer the owner's latest news.
+    Unconfirmed,
+    /// The follower confirmed the table at this revision.
+    Confirmed(u64),
+    /// The follower's node runs no graph, as it answered the owner's latest news. It runs no part
+    /// of any branch, so it needs no table until it runs graphs.
+    WithoutGraphs,
+}
+
+impl FollowerTable {
+    /// Whether `change` alone can be enough for the follower. It is for one that confirmed the
+    /// revision before it. One that ran no graph may have started since and read the owner's table
+    /// by itself, and the change asks it so without the whole table.
+    fn may_lack_only(self, change: &BranchTablePublication) -> bool {
+        match self {
+            Self::Unconfirmed => false,
+            Self::Confirmed(version) => version == change.follows,
+            Self::WithoutGraphs => true,
+        }
+    }
+}
+
+/// What the owner of one partition knows of the tables its followers hold.
+///
+/// Only a follower's own answer says what it holds. News that was cut short or refused leaves the
+/// follower without a confirmed table, and news that was never sent leaves it at a revision the
+/// owner's table has moved past. So the owner finds it behind afterwards, and knows that the next
+/// change alone would leave out what the follower missed.
+#[derive(Debug)]
+pub(super) struct PartitionFollowers {
+    tables: BTreeMap<ClusterNodeName, FollowerTable>,
+}
+
+impl PartitionFollowers {
+    /// The followers on `nodes`. None of them has confirmed a table of this owner yet.
+    pub(super) fn new(nodes: impl IntoIterator<Item = ClusterNodeName>) -> Self {
+        Self {
+            tables: nodes
+                .into_iter()
+                .map(|node| (node, FollowerTable::Unconfirmed))
+                .collect(),
+        }
+    }
+
+    /// Follow a newly applied schedule that keeps this owner. `nodes` join the followers the owner
+    /// already has, the entry points that enrolled themselves among them. Any follower may have
+    /// installed the partition anew with that schedule, or run its first graphs since, so each one
+    /// gets the complete table again.
+    pub(super) fn reschedule(&mut self, nodes: &[ClusterNodeName]) {
+        for table in self.tables.values_mut() {
+            *table = FollowerTable::Unconfirmed;
+        }
+        for node in nodes {
+            self.tables
+                .entry(node.clone())
+                .or_insert(FollowerTable::Unconfirmed);
+        }
+    }
+
+    /// Add the entry point on `node`, which asks for a branch, to the followers. A node that asks
+    /// runs graphs, whatever it answered before. Returns whether it was not a follower that runs
+    /// graphs until now.
+    pub(super) fn enroll(&mut self, node: &ClusterNodeName) -> bool {
+        match self.tables.get(node) {
+            Some(FollowerTable::Unconfirmed | FollowerTable::Confirmed(_)) => false,
+            Some(FollowerTable::WithoutGraphs) | None => {
+                self.tables.insert(node.clone(), FollowerTable::Unconfirmed);
+                true
+            }
+        }
+    }
+
+    /// The followers that have not confirmed the table at `version`, the ones without graphs among
+    /// them.
+    fn behind(&self, version: u64) -> Vec<ClusterNodeName> {
+        self.tables
+            .iter()
+            .filter(|(_, table)| **table != FollowerTable::Confirmed(version))
+            .map(|(follower, _)| follower.clone())
+            .collect()
+    }
+
+    /// Takes what the owner knew of the table on `follower` before it tells it something. Nothing
+    /// is known of it from then on until the follower answers, so a round that ends in between
+    /// leaves it behind.
+    fn question(&mut self, follower: &ClusterNodeName) -> FollowerTable {
+        self.tables
+            .insert(follower.clone(), FollowerTable::Unconfirmed)
+            .unwrap_or(FollowerTable::Unconfirmed)
+    }
+
+    fn answered(&mut self, follower: ClusterNodeName, table: FollowerTable) {
+        self.tables.insert(follower, table);
+    }
+}
+
+/// How the news of a partition's owner leaves its node.
+pub(super) trait FollowerNews {
+    /// Whether `follower` is within reach now.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "an owner asks for a follower that is behind before it answers a place or an \
+                      activity report"
+        )
+    )]
+    fn reaches(&self, follower: &ClusterNodeName) -> bool;
+
+    /// Store the registry `owner` decides from, if it changed since it was stored last.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the registry is stored before a follower that missed a change gets the \
+                      complete table"
+        )
+    )]
+    fn store(&self, owner: &mut ParametrizerPartition) -> Result<(), RemoteOperationFailure>;
+
+    /// Take `news` to `follower`. Returns the table the follower holds afterwards.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "each branch-table revision is sent to a follower once, and again only as \
+                      the complete table after the follower missed it"
+        )
+    )]
+    fn tell(
+        &self,
+        follower: &ClusterNodeName,
+        news: BranchPublicationRequest,
+    ) -> impl Future<Output = Result<HeldBranchTable, BranchExchangeRefusal>> + Send;
+}
+
+impl ParametrizerPartition {
+    /// Whether every follower `news` reaches holds this owner's table, or ran no graph when it was
+    /// told last.
+    pub(super) fn followers_are_current(&self, news: &impl FollowerNews) -> bool {
+        self.followers.tables.iter().all(|(follower, table)| {
+            let current = match table {
+                FollowerTable::Unconfirmed => false,
+                FollowerTable::Confirmed(version) => *version == self.table.version,
+                FollowerTable::WithoutGraphs => true,
+            };
+            current || !news.reaches(follower)
+        })
+    }
+
+    /// Whether a follower `news` reaches ran no graph when it was told last.
+    pub(super) fn reaches_followers_without_graphs(&self, news: &impl FollowerNews) -> bool {
+        self.followers.tables.iter().any(|(follower, table)| {
+            *table == FollowerTable::WithoutGraphs && news.reaches(follower)
+        })
+    }
+
+    /// Bring every follower `news` reaches to this owner's table, and return once each of them
+    /// confirmed it, or answered that it runs no graph.
+    ///
+    /// `change` is the decision that made the table what it is now. A follower that confirmed the
+    /// revision before it gets that change alone. Any other follower that is behind gets the
+    /// complete table, because it missed something. A follower out of reach is passed over and
+    /// stays behind, so a later round brings it the complete table.
+    ///
+    /// A follower that runs no graph is passed over too, as one whose node is down. It hears of
+    /// every change all the same, so the first one after it started brings it the owner's table.
+    ///
+    /// One follower's failure does not keep the news from the others. The first failure is returned
+    /// after all of them were told, and the followers that failed stay behind.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "one round tells the followers of a changed branch-table revision, or of one \
+                      they missed"
+        )
+    )]
+    pub(super) async fn tell_followers(
+        &mut self,
+        change: Option<&BranchTablePublication>,
+        news: &impl FollowerNews,
+    ) -> Result<(), RemoteOperationFailure> {
+        // The caller holds this owner until the round ends, so the table stays the same.
+        let version = self.table.version;
+        let mut failure = None;
+        for follower in self.followers.behind(version) {
+            nervix_primitives::task::consume_budget().await;
+            if !news.reaches(&follower) {
+                continue;
+            }
+            let known = self.followers.question(&follower);
+            if let Some(change) = change
+                && known.may_lack_only(change)
+            {
+                let told = news
+                    .tell(&follower, BranchPublicationRequest::Publish(change.clone()))
+                    .await;
+                match told {
+                    Ok(held) if held.version == Some(version) => {
+                        self.followers
+                            .answered(follower, FollowerTable::Confirmed(version));
+                        continue;
+                    }
+                    // The follower lost the table it had confirmed, as when its node restarted, or
+                    // runs its first graphs since it was told last. The change is not enough.
+                    Ok(_) => {}
+                    Err(BranchExchangeRefusal::RunsNoGraph) => {
+                        self.followers
+                            .answered(follower, FollowerTable::WithoutGraphs);
+                        continue;
+                    }
+                    Err(BranchExchangeRefusal::Operation(error)) => {
+                        failure.get_or_insert(error);
+                        continue;
+                    }
+                }
+            }
+            // The complete table can show a removal that could not be stored when it was decided.
+            // A follower drops that branch's state for good, so the registry is stored first. A
+            // registry that cannot be stored holds the complete table back from every follower.
+            news.store(self)?;
+            let told = news
+                .tell(
+                    &follower,
+                    BranchPublicationRequest::ReplaceTable {
+                        subject: self.subject.clone(),
+                        version,
+                    },
+                )
+                .await;
+            match told {
+                Ok(held) if held.version == Some(version) => {
+                    self.followers
+                        .answered(follower, FollowerTable::Confirmed(version));
+                }
+                Ok(_) => {
+                    failure.get_or_insert_with(|| {
+                        RemoteOperationFailure::failed(
+                            subject_failure(&self.subject),
+                            "a follower holds another table revision than the one it was sent",
+                        )
+                    });
+                }
+                Err(BranchExchangeRefusal::RunsNoGraph) => {
+                    self.followers
+                        .answered(follower, FollowerTable::WithoutGraphs);
+                }
+                Err(BranchExchangeRefusal::Operation(error)) => {
+                    failure.get_or_insert(error);
+                }
+            }
+        }
+        match failure {
+            Some(failure) => Err(failure),
+            None => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "follower_round_tests.rs"]
+mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[path = "follower_round_shuttle_tests.rs"]
+mod shuttle_tests;

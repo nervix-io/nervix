@@ -3,7 +3,7 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Fresh guest initialization, the prepared reset residue held by a processor
-//!   supervisor, and durable initial checkpoints for a newly published state generation.
+//!   supervisor, and the first save of each fresh guest in a newly published state generation.
 //! - **Depends on.** Planned processor templates, branch runtimes, guest execution, and replicated
 //!   WASM state.
 //! - **Must not know.** Plexus text, consensus mutations, administrative protocols, or scheduling
@@ -67,10 +67,10 @@ pub(crate) enum WasmStateResetRuntimeError {
     )]
     FreshInitialization { processor: ModelName },
     #[error(
-        "failed to persist the initial reset checkpoint of WASM processor '{}'",
+        "failed to start a branch of WASM processor '{}' from its fresh guest state",
         .processor.as_str()
     )]
-    InitialCheckpoint { processor: ModelName },
+    FreshBranch { processor: ModelName },
     #[error(
         "failed to restore WASM processor '{}' after its reset was aborted",
         .processor.as_str()
@@ -115,18 +115,27 @@ impl WasmStateResetPreparation {
     }
 }
 
+/// One branch a reset took out of its unit and has not started again.
 pub(super) struct PreparedWasmStateResetBranch {
     pub(super) key: Option<BranchKey>,
+    /// The incarnation the branch keeps. A reset gives a branch a fresh guest, not a new lifetime,
+    /// and the partition that decided this one ends a branch that runs under any other. Absent when
+    /// neither the unit nor a partition named one.
+    pub(super) incarnation: Option<u64>,
+    /// The first state of the branch's fresh guest. Absent when no fresh guest came up, and once a
+    /// commit made it the branch's newest save.
     pub(super) initial_state: Option<Vec<u8>>,
+    /// What the branch the reset stopped handed over, from which an aborted reset restarts it.
     pub(super) previous: Option<ProcessorBranchHandoff>,
-    pub(super) activated: bool,
 }
 
 pub(super) struct PreparedWasmStateReset {
     pub(super) request: CommandExecutionReference,
     pub(super) scope: WasmStateResetScope,
     pub(super) published: bool,
-    pub(super) branches: Vec<PreparedWasmStateResetBranch>,
+    /// The branches whose fresh guests have not started, in the order the reset reached them. The
+    /// commit takes each one out as it starts it, so a reset applied again starts none twice.
+    pub(super) unstarted: VecDeque<PreparedWasmStateResetBranch>,
 }
 
 impl PreparedWasmStateReset {
@@ -136,6 +145,12 @@ impl PreparedWasmStateReset {
         scope: WasmStateResetScope,
     ) -> bool {
         &self.request == request && self.scope == scope
+    }
+
+    /// Whether the reset keeps branches out of their unit, which a lifecycle taken now would leave
+    /// out too.
+    pub(super) fn keeps_branches_out(&self) -> bool {
+        !self.unstarted.is_empty()
     }
 }
 
@@ -147,8 +162,8 @@ impl BranchTemplate {
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "state-generation replacement constructs a fresh guest before checkpoint \
-                      publication"
+            reason = "state-generation replacement constructs a fresh guest before the new \
+                      generation is published"
         )
     )]
     pub(super) async fn prepare_fresh_wasm_state(
@@ -442,29 +457,62 @@ impl Runtime {
         Ok(())
     }
 
-    /// Make a fresh snapshot the first committed checkpoint of the selected branch's currently
-    /// published generation. This uses the same local durability and replica-confirmation boundary
-    /// as an ordinary callback checkpoint.
+    /// Make the first state of `branch`'s fresh guest the branch's newest save in the currently
+    /// published generation, unless an earlier commit of the reset did.
+    ///
+    /// The save counts at once, as the one after any callback does. A reset whose owner is lost
+    /// before the first copy starts the new lifetime empty again, which is the same state.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "one replacement state generation installs and commits its initial checkpoint"
+            reason = "one replacement state generation installs its first save"
         )
     )]
-    pub(super) async fn commit_wasm_state_reset_checkpoint(
+    pub(super) fn save_fresh_wasm_state(
+        &self,
+        domain: &DomainName,
+        processor: &ModelName,
+        unit: Unit,
+        branch: &mut PreparedWasmStateResetBranch,
+    ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
+        let Some(bytes) = branch.initial_state.take() else {
+            return Ok(());
+        };
+        match self.fresh_wasm_state(domain, processor, unit, branch.key.clone()) {
+            Ok(state) => {
+                let _publication = self.backup_publication(domain);
+                state.save(bytes);
+                Ok(())
+            }
+            Err(error) => {
+                branch.initial_state = Some(bytes);
+                Err(error)
+            }
+        }
+    }
+
+    /// The state of the branch `key` in the currently published generation, in the history in which
+    /// this node's own run forms its state. The node must still own the unit.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "one replacement state generation installs its first save"
+        )
+    )]
+    fn fresh_wasm_state(
         &self,
         domain: &DomainName,
         processor: &ModelName,
         unit: Unit,
         key: Option<BranchKey>,
-        bytes: Vec<u8>,
-    ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
-        let failed = || WasmStateResetRuntimeError::InitialCheckpoint {
+    ) -> error_stack::Result<Arc<ReplicatedWasmProcessorState>, WasmStateResetRuntimeError> {
+        let failed = || WasmStateResetRuntimeError::FreshBranch {
             processor: processor.clone(),
         };
         let placement = self
-            .state_placement_for_unit(
+            .run_state_placement_for_unit(
                 domain,
                 RuntimeStateKind::WasmProcessor,
                 ModelKind::WasmProcessor,
@@ -476,19 +524,8 @@ impl Runtime {
         let state = self
             .replicated_wasm_processor_state(placement)
             .change_context_lazy(failed)?;
-        let boundary = self
-            .wasm_checkpoint_boundary(&state)
+        self.check_wasm_state_authority(&state)
             .change_context_lazy(failed)?;
-        let captured = state.capture(bytes, boundary);
-        let durable = self
-            .persist_wasm_checkpoint(&state, captured)
-            .await
-            .change_context_lazy(failed)?;
-        let completed = self
-            .confirm_wasm_checkpoint(&state, durable)
-            .await
-            .change_context_lazy(failed)?;
-        state.commit(completed);
-        Ok(())
+        Ok(state)
     }
 }

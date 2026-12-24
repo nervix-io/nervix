@@ -50,6 +50,7 @@ mod audit;
 mod branches;
 mod contracts;
 mod errors;
+mod panics;
 mod timers;
 mod tunables;
 
@@ -124,7 +125,7 @@ struct AcquisitionPass {
     report: Arc<Mutex<CompilerReport>>,
 }
 
-impl_lint_pass!(AcquisitionPass => [SYNC_ACQUISITION, LIFECYCLE_CALL, UNKNOWN_EFFECT, INVALID_CONTRACT, errors::BARE_ERROR_SIGNATURE, errors::DISCARDED_OUTCOME, errors::BARE_PANIC, errors::REPLACED_ERROR, errors::PARTIAL_REPORT_FIELD, architecture::MODEL_IN_DATA_PLANE, architecture::PARSER_DEPENDENCY, architecture::CONNECTOR_DEPENDENCY, architecture::CLUSTER_AWAIT, architecture::NODE_IDENTITY, architecture::INSTALLED_STATE, architecture::STATE_CONTRACT, architecture::UNDECLARED_HOST_SERVICE, api::CLAMPED_ARITHMETIC, api::COMBINATOR_CONTROL_FLOW, branches::BRANCH_INVERSION, tunables::HIDDEN_TUNABLE, timers::UNDECLARED_TIMER]);
+impl_lint_pass!(AcquisitionPass => [SYNC_ACQUISITION, LIFECYCLE_CALL, UNKNOWN_EFFECT, INVALID_CONTRACT, errors::BARE_ERROR_SIGNATURE, errors::DISCARDED_OUTCOME, errors::BARE_PANIC, errors::REPLACED_ERROR, errors::PARTIAL_REPORT_FIELD, panics::CAUGHT_PANIC, architecture::MODEL_IN_DATA_PLANE, architecture::PARSER_DEPENDENCY, architecture::CONNECTOR_DEPENDENCY, architecture::CLUSTER_AWAIT, architecture::NODE_IDENTITY, architecture::INSTALLED_STATE, architecture::STATE_CONTRACT, architecture::UNDECLARED_HOST_SERVICE, api::CLAMPED_ARITHMETIC, api::COMBINATOR_CONTROL_FLOW, branches::BRANCH_INVERSION, tunables::HIDDEN_TUNABLE, timers::UNDECLARED_TIMER]);
 
 /// Why a span has no authored source location.
 enum Exclusion {
@@ -713,6 +714,7 @@ impl<'tcx> LateLintPass<'tcx> for AcquisitionPass {
         if self.authored(cx, expression.span) {
             self.architecture.expression(cx, expression, &mut self.flow);
             self.errors.expression(cx, expression, &mut self.flow);
+            panics::expression(cx, expression, &mut self.flow);
             api::expression(cx, expression, &mut self.flow);
             tunables::expression(cx, expression, &mut self.flow);
             self.record_timer(cx, expression);
@@ -911,6 +913,7 @@ impl Callbacks for Analysis {
                 errors::BARE_PANIC,
                 errors::REPLACED_ERROR,
                 errors::PARTIAL_REPORT_FIELD,
+                panics::CAUGHT_PANIC,
                 architecture::MODEL_IN_DATA_PLANE,
                 architecture::PARSER_DEPENDENCY,
                 architecture::CONNECTOR_DEPENDENCY,
@@ -1069,6 +1072,7 @@ fn main() -> anyhow::Result<()> {
                 "-Wnervix::bare_panic",
                 "-Wnervix::replaced_error",
                 "-Wnervix::partial_report_field",
+                "-Wnervix::caught_panic",
                 "-Wnervix::model_in_data_plane",
                 "-Wnervix::parser_dependency",
                 "-Wnervix::connector_dependency",

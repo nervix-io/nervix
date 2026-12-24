@@ -46,7 +46,7 @@ impl Runtime {
 
         let branch_entries = if scheduled.keeps(OwnershipStateComponent::BranchLifecycle) {
             let placement = self
-                .state_placement_for_unit(
+                .owner_state_placement_for_unit(
                     domain,
                     RuntimeStateKind::BranchLru,
                     scheduled.kind(),
@@ -96,7 +96,7 @@ impl Runtime {
         for (component, state) in Self::global_recovery_state_components(&scheduled) {
             nervix_primitives::task::consume_budget().await;
             let placement = self
-                .state_placement_for_unit(
+                .owner_state_placement_for_unit(
                     domain,
                     state,
                     scheduled.kind(),
@@ -130,7 +130,7 @@ impl Runtime {
             for entry in entries {
                 nervix_primitives::task::consume_budget().await;
                 let placement = self
-                    .state_placement_for_unit(
+                    .owner_state_placement_for_unit(
                         domain,
                         state,
                         scheduled.kind(),
@@ -331,9 +331,19 @@ impl Runtime {
                     .await
                     .change_context(OwnershipHandoffError::Persistence)?
                     .change_context(OwnershipHandoffError::Persistence)?;
-                Ok(PersistedRuntimeStateEntry { lsm: 0, payload })
+                Ok(PersistedRuntimeStateEntry {
+                    lineage: placement.checkpoint_lineage.current(),
+                    lsm: 0,
+                    payload,
+                })
+            }
+            RuntimeStateKind::Reorderer => {
+                ReplicatedReordererState::empty_snapshot(placement, &self.inner.executor)
+                    .await
+                    .change_context(OwnershipHandoffError::Persistence)
             }
             RuntimeStateKind::WasmProcessor => Ok(PersistedRuntimeStateEntry {
+                lineage: placement.checkpoint_lineage.current(),
                 lsm: 0,
                 payload: Vec::new(),
             }),
@@ -363,7 +373,7 @@ impl Runtime {
         match self.capture_local_recovery_checkpoint(placement).await {
             Ok(Some(source)) => candidates.push(RecoveryCandidate {
                 source: None,
-                descriptor: self.describe_checkpoint_source(&source).await,
+                descriptor: source.describe().await,
             }),
             Ok(None) => {}
             Err(_) => reset_cause = OwnershipStateResetCause::InvalidCheckpoint,
@@ -408,21 +418,21 @@ impl Runtime {
             });
         }
         drop(requests);
-        // The newest revision comes first, and among the copies of one revision this node's own,
-        // which needs no transfer.
+        // The newest committed history and then its local revision come first; among equal copies
+        // this node's own needs no transfer.
         candidates.sort_by(|left, right| {
-            let newer = right.descriptor.lsm.cmp(&left.descriptor.lsm);
+            let newer = right.descriptor.revision().cmp(&left.descriptor.revision());
             newer.then(left.source.is_some().cmp(&right.source.is_some()))
         });
         let mut remaining = candidates.as_slice();
         while let Some(newest) = remaining.first() {
             nervix_primitives::task::consume_budget().await;
-            let revision = newest.descriptor.lsm;
+            let revision = newest.descriptor.revision();
             let length = newest.descriptor.length;
             let digest = newest.descriptor.digest;
             let copies = remaining
                 .iter()
-                .take_while(|candidate| candidate.descriptor.lsm == revision)
+                .take_while(|candidate| candidate.descriptor.revision() == revision)
                 .count();
             let (same_revision, older) = remaining.split_at(copies);
             remaining = older;
@@ -449,7 +459,8 @@ impl Runtime {
                     kind = placement.kind.as_str(),
                     name = placement.identifier.as_str(),
                     state = ?placement.state,
-                    lsm = revision,
+                    lineage = revision.lineage.raft_index(),
+                    lsm = revision.lsm,
                     "selected surviving checkpoint for forced ownership recovery"
                 );
                 return Ok(ForcedRecoveryCheckpoint {
@@ -471,10 +482,29 @@ impl Runtime {
         &self,
         placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
-        let published = self.capture_state_checkpoint(placement, None).await?;
-        if published.is_some() || placement.state.kind() != RuntimeStateKind::BranchLru {
-            return Ok(published);
+        // A survivor can have published state newer than its periodic disk snapshot. Capture it
+        // through the route's own placement so an old live route keeps its actual history when
+        // recovery asks about the same physical state under a newer owner history.
+        if let Some(route) = self.inner.state_replication_routing.resolve(placement)
+            && let Some(state) = route.state()
+        {
+            state.offer_newest();
+            let published = self
+                .answer_state_sync_request(
+                    StateReplicationRequest {
+                        placement: route.placement().clone(),
+                        state: Some(state),
+                        owner: true,
+                    },
+                    None,
+                )
+                .await?;
+            if published.is_some() {
+                return Ok(published);
+            }
         }
+        // A restarted replica may publish its empty lifecycle handle before loading the durable
+        // copy. The store also retains a real former-owner copy if its live route has ended.
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
@@ -551,6 +581,7 @@ impl Runtime {
             .as_ref()
             .ok_or_else(|| Report::new(failure()))?;
         let metadata = CheckpointMetadata {
+            lineage: descriptor.lineage,
             lsm: descriptor.lsm,
             length: descriptor.length,
             digest: descriptor.digest,
@@ -568,7 +599,10 @@ impl Runtime {
         let Some(source) = selected else {
             return Err(Report::new(failure()));
         };
-        if source.metadata.lsm != descriptor.lsm || source.metadata.digest != descriptor.digest {
+        if source.metadata.revision() != descriptor.revision()
+            || source.metadata.digest != descriptor.digest
+            || source.metadata.length != descriptor.length
+        {
             return Err(Report::new(failure()));
         }
         let receiver = self

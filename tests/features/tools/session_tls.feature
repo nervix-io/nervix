@@ -20,7 +20,7 @@ Feature: Operator-provisioned session TLS
       | 1            |
       | 3            |
 
-  Scenario Outline: Native TLS replacement takes effect after restart on <cluster_size> nodes
+  Scenario Outline: Native TLS replacement takes effect when the node reloads its files, and stays after a restart, on <cluster_size> nodes
     Given client grpc transport is configured with mode "https"
     And cluster peers are addressed by "DNS names"
     And a <cluster_size> node nervix cluster is started
@@ -31,6 +31,10 @@ Feature: Operator-provisioned session TLS
     Then the native listener on node "node-1" presents the operator certificate "node-2"
     When the native TLS files on node "node-1" are replaced with certificate "node-3"
     Then the native listener on node "node-1" presents the operator certificate "node-2"
+    When node "node-1" is asked to reload its files
+    Then node "node-1"'s file reload changed its "client session certificate"
+    And the native listener on node "node-1" presents the operator certificate "node-3"
+    And the Rust client lists domain "{{domain}}" through native listener "node-1"
     When node "node-1" is stopped
     And node "node-1" is started
     Then the native listener on node "node-1" presents the operator certificate "node-3"

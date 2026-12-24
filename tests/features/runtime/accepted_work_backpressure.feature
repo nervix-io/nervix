@@ -300,7 +300,8 @@ Feature: Accepted work waits for internal CPU room
       CREATE IF NOT EXISTS SCHEMA unique_events_key (id STRING);
       CREATE DEDUPLICATOR unique_events FROM accepted DEDUPLICATE ON SCHEMA unique_events_key INHERIT id MAX TIME 5m
         PARAMETRIZED BY tenants TO unique_events INHERIT ALL FLUSH IMMEDIATE;
-      CREATE REORDERER ordered_events FROM unique_events BY input.value MAX TIME 1ms
+      CREATE SCHEMA ordered_events_key ( value I64 );
+      CREATE REORDERER ordered_events FROM unique_events BY SCHEMA ordered_events_key INHERIT value MAX TIME 1ms
         PARAMETRIZED BY tenants TO ordered_events INHERIT ALL FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR windows FROM ordered_events WIDTH 2 MESSAGES STEP 1 MESSAGES
         PARAMETRIZED BY tenants
@@ -416,10 +417,11 @@ Feature: Accepted work waits for internal CPU room
         ON ANY ERROR DROP
         TO features INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA running_state ( total <state_type> );
       CREATE INFERENCER running FROM features
         USING RESOURCE inference VERSION 1 FILE 'models/running_sum.onnx' WORKING MEMORY RELEASED
-        INPUTS {'features' <tensor_type>[2] = input.vector}
-        STATE {'state_in' FROM 'state_out' <tensor_type>[2] INITIAL ZEROS}
+        INPUTS {'features' <tensor_type>[2] = input.vector, 'state_in' <tensor_type>[2] = state.total }
+        STATE SCHEMA running_state INITIALIZE { total = ZEROS } SAVE { total = 'state_out' <tensor_type>[2] }
         OUTPUT SCHEMA {'score' <tensor_type>[1]}
         PARAMETRIZED BY tenants TO scored SET score = score FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION output TO scored;
@@ -465,9 +467,9 @@ Feature: Accepted work waits for internal CPU room
     And the active session observes no server error containing "running" within "100ms"
 
     Examples:
-      | cluster_size | input_type    | output_type   | tensor_type       |
-      | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
-      | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> |
+      | cluster_size | input_type    | output_type   | tensor_type       | state_type    |
+      | 1            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
+      | 3            | ARRAY<F32, 2> | ARRAY<F32, 1> | DENSE TENSOR<F32> | ARRAY<F32, 2> |
 
   @accepted_wasm_checkpoint
   Scenario Outline: A WASM guest keeps interleaved branch checkpoints through full data-path room

@@ -20,7 +20,8 @@ use fjall::Database;
 use nervix_execution::{CapacityWaits, Executor, MemoryClass};
 use nervix_models::{
     DiscardedWorkKind, DomainName, DomainNodeRef, DomainNodeUnitRef, EmitterName, GeneratorName,
-    ModelKind, NodeRef, ParseAsType, ReingestorName, RelayName, SchemaFingerprint, Timestamp,
+    ModelKind, NodeRef, ParseAsType, ReingestorName, RelayName, SchemaFingerprint, StopEnding,
+    StopRequestId, Timestamp,
 };
 use nervix_primitives::{
     sync::{StdArc, mpsc, oneshot, watch},
@@ -243,6 +244,38 @@ async fn reingestor_tasks_that_take_long_to_stop_are_waited_for_together_until_t
     );
 }
 
+/// A domain told to stop only once another one has ended would run on until then, taking in what
+/// other nodes send it.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_stopping_runtime_tells_every_domain_to_stop_before_it_waits_for_any() {
+    let runtime = Runtime::default();
+    let finished = Arc::new(nervix_primitives::sync::atomic::AtomicU32::new(0));
+    for index in 0..SLOW_TASKS {
+        let domain = domain(&format!("domain_{index}"));
+        let mut execution = idle_execution(&domain);
+        let generator = named::<GeneratorName>("produce");
+        execution.generator_tasks.insert(
+            NodeUnitRef::new(NodeRef::new(ModelKind::Generator, &generator), Unit::SINGLE),
+            GeneratorTask::standing_for(slow_task(execution.shutdown.subscribe(), &finished)),
+        );
+        runtime.inner.executions.insert(domain, execution);
+    }
+    let started = Instant::now();
+
+    runtime.shutdown().await;
+
+    assert_eq!(
+        started.elapsed(),
+        SLOW_STOP,
+        "{SLOW_TASKS} domains whose generators end slowly end together"
+    );
+    assert_eq!(
+        finished.load(nervix_primitives::sync::atomic::Ordering::Acquire),
+        SLOW_TASKS,
+        "every domain's generator finished the work in its hands"
+    );
+}
+
 #[nervix_primitives::test(start_paused = true)]
 async fn an_enforced_stop_ends_tasks_that_would_never_end_at_once() {
     let mut tasks = Vec::new();
@@ -284,6 +317,7 @@ async fn ingestor_units_that_take_long_to_stop_are_waited_for_together_until_the
             ),
             IngestorRuntime {
                 shutdown: StdArc::new(shutdown),
+                cut: CancellationToken::new(),
                 parametrized: Vec::new(),
                 tasks: vec![slow_task(stopping, &finished)],
                 endpoint_intake: None,
@@ -307,6 +341,128 @@ async fn ingestor_units_that_take_long_to_stop_are_waited_for_together_until_the
         SLOW_TASKS,
         "every ingestor unit finished the work in its hands"
     );
+}
+
+/// What a source had in hand when its unit was stopped, and what ended it.
+#[derive(Debug, PartialEq, Eq)]
+enum SourceEnding {
+    /// The work finished on its own.
+    Finished,
+    /// The unit's cut ended it. The source reads its stop signal then.
+    Cut { stop_signaled: bool },
+}
+
+/// Registers a unit of the ingestor `source` of `domain` whose source has work in hand that takes
+/// `SLOW_STOP` from now unless the unit's cut ends it, and returns how that work ended.
+fn run_source_with_work_in_hand(
+    runtime: &Runtime,
+    domain: &DomainName,
+) -> oneshot::Receiver<SourceEnding> {
+    let (shutdown, stopping) = watch::channel(false);
+    let cut = CancellationToken::new();
+    let (ended, ending) = oneshot::channel();
+    let in_hand = cut.clone();
+    let source = nervix_primitives::task::spawn(async move {
+        let finished = in_hand
+            .run_until_cancelled(nervix_primitives::time::sleep(SLOW_STOP))
+            .await;
+        let ending = match finished {
+            Some(()) => SourceEnding::Finished,
+            None => SourceEnding::Cut {
+                stop_signaled: *stopping.borrow(),
+            },
+        };
+        ended
+            .send(ending)
+            .expect("the check reads how the work ended");
+    });
+    runtime.inner.ingestors.insert(
+        DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(
+                domain.clone(),
+                ModelKind::Ingestor,
+                named::<IngestorName>("source"),
+            ),
+            Unit::SINGLE,
+        ),
+        IngestorRuntime {
+            shutdown: StdArc::new(shutdown),
+            cut,
+            parametrized: Vec::new(),
+            tasks: vec![source],
+            endpoint_intake: None,
+            domain_offsets: None,
+        },
+    );
+    ending
+}
+
+/// An enforced stop ends what a source has in hand at once, and signals the source's stop first: a
+/// source whose work the cut ends finds its stop behind it and ends, rather than going on to the
+/// next work.
+#[nervix_primitives::test(start_paused = true)]
+async fn an_enforced_stop_cuts_what_a_source_has_in_hand_behind_its_stop() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    let ending = run_source_with_work_in_hand(&runtime, &domain);
+    end_test_domain_stop(
+        &runtime,
+        &domain,
+        StopEnding::Enforced {
+            by: StopRequestId::Licensing,
+        },
+    );
+    let started = Instant::now();
+
+    runtime
+        .stop_domain_ingestors(&domain, RouteStop::Now, runtime.graceful_task_stop())
+        .await;
+
+    assert_eq!(
+        started.elapsed(),
+        Duration::ZERO,
+        "an enforced stop waits for no work a source has in hand"
+    );
+    assert_eq!(
+        ending.await,
+        Ok(SourceEnding::Cut {
+            stop_signaled: true
+        })
+    );
+}
+
+/// Only an enforced stop of the domain cuts what a source has in hand. A stop whose drain
+/// completed, the stop of one unit in a domain that runs on, as a move or an alteration makes it,
+/// and a node's terminal teardown, which ends the unit's routes at once, all let it finish.
+#[nervix_primitives::test(start_paused = true)]
+async fn no_other_stop_cuts_what_a_source_has_in_hand() {
+    for (completed_stop, route_stop) in [
+        (true, RouteStop::Finish),
+        (false, RouteStop::Finish),
+        (false, RouteStop::Now),
+    ] {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        install_unpaced_test_domain(&runtime, &domain);
+        let ending = run_source_with_work_in_hand(&runtime, &domain);
+        if completed_stop {
+            end_test_domain_stop(&runtime, &domain, StopEnding::Completed);
+        }
+        let started = Instant::now();
+
+        runtime
+            .stop_domain_ingestors(&domain, route_stop, runtime.graceful_task_stop())
+            .await;
+
+        assert_eq!(
+            started.elapsed(),
+            SLOW_STOP,
+            "the stop waits for the work the source has in hand: completed stop {completed_stop}, \
+             routes {route_stop:?}"
+        );
+        assert_eq!(ending.await, Ok(SourceEnding::Finished));
+    }
 }
 
 /// A dropped reingestor's task that ended before the drop, such as one whose domain clock failed
@@ -588,6 +744,7 @@ impl PublishedWindow {
         )
         .expect("the runtime opens its state store");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain("default"),
             state: RuntimeState::WindowProcessor {
                 schema: SchemaFingerprint::from_digest([8; 32]),
@@ -662,7 +819,7 @@ async fn end_branch_at_once(window: &PublishedWindow) {
         .spawn_published_branch_state_snapshot_task(
             &branch_stop,
             PublishedBranchState::WindowProcessor(window.state.clone()),
-            snapshot_requests,
+            Some(snapshot_requests),
             (),
         )
         .expect("a persisting runtime starts a snapshot task");
@@ -803,7 +960,7 @@ async fn a_stopping_runtime_has_the_snapshot_task_of_a_silent_branch_write_and_e
         .spawn_published_branch_state_snapshot_task(
             &branch_stop,
             PublishedBranchState::WindowProcessor(window.state.clone()),
-            snapshot_requests,
+            Some(snapshot_requests),
             (),
         )
         .expect("a persisting runtime starts a snapshot task");
@@ -885,7 +1042,7 @@ async fn a_stopping_domain_does_not_wait_for_another_domains_snapshot_task() {
         .spawn_published_branch_state_snapshot_task(
             &branch_stop,
             PublishedBranchState::WindowProcessor(window.state.clone()),
-            snapshot_requests,
+            Some(snapshot_requests),
             (),
         )
         .expect("a persisting runtime starts a snapshot task");
@@ -956,6 +1113,7 @@ impl AppliedRelay {
         let runtime = Runtime::with_persistence(Some(database), Duration::from_secs(3_600))
             .expect("the runtime opens its state store");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain("default"),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([9; 32]),
@@ -1024,8 +1182,8 @@ async fn a_stopping_domain_waits_however_long_it_takes_for_a_materialized_relays
             Unit::SINGLE,
         ),
         PlacementTasks {
-            replication: Vec::new(),
             checkpoints: vec![writer],
+            ..PlacementTasks::default()
         },
     );
     let holders = hold_bulk_memory(checkpoints.runtime.executor());
@@ -1102,6 +1260,7 @@ fn relay_state_task_applying_as_it_stops(
         task,
         unit,
         commands,
+        change_turn: crate::runtime::state_change::ChangeTurn::default(),
     }
 }
 
@@ -1146,8 +1305,8 @@ async fn a_stopping_domain_writes_a_materialized_relays_last_checkpoint_once_its
             Unit::SINGLE,
         ),
         PlacementTasks {
-            replication: Vec::new(),
             checkpoints: vec![writer],
+            ..PlacementTasks::default()
         },
     );
 

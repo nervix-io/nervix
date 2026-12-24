@@ -4,8 +4,8 @@ WASM processors are native WebAssembly modules loaded by Wasmtime. They do not u
 
 Rust guests use the [Rust WASM Guest SDK](./wasm-guest-sdk.md) rather than implementing this ABI by hand. This chapter is the authoritative wire contract that the SDK implements and that guests in other languages implement directly.
 
-[WASM State And Recovery](./wasm-state.md) is the architecture reference for how Nervix makes guest
-state durable, fences its lifetimes, replaces them, and recovers them after a failure.
+[WASM State And Recovery](./wasm-state.md) is the architecture reference for how Nervix keeps and
+copies guest state, fences its lifetimes, replaces them, and recovers them after a failure.
 
 See [Choosing An Extension Tier](filter-map-functions.md#choosing-an-extension-tier) when deciding
 between builtins, operator-trusted Roto UDFs, and a WASM processor.
@@ -84,7 +84,7 @@ whether or not it has written those pages, and one pointer for each slot of its 
 initial sizes when the guest is created, and for every later `memory.grow` and `table.grow` before
 Wasmtime performs it. The guest keeps the charge for as long as it lives and gives it back when its
 branch ends, through `TTL`, eviction at `MAX BRANCHES` or removal, and when Nervix discards the
-instance, after a trap, a reset or a replaced processor.
+instance, after a failed callback or save, a reset or a replaced processor.
 
 When the pool has no room for a guest's charge, the guest waits for it: a new guest before it is
 created, and a growing guest inside the call that grows. A callback that waits has made nothing
@@ -100,12 +100,21 @@ waits. A guest whose linear memory and table together would exceed the whole poo
 charged, so it fails at once instead of waiting, as a [guest failure](#guest-failures) the processor's
 own error arms handle, and Nervix discards that branch's instance.
 
+What every guest is charged counts in its node's held memory too, on the `guests` line of
+`nervix_held_memory_by_holder_bytes`, `DESCRIBE CLUSTER` and `SHOW NODES`, from its creation until it
+ends, at whatever size it grows to. `DESCRIBE WASM PROCESSOR` reports, for each execution unit, how
+many guests of the unit's branches live on their owner (`guests:`) and what their linear memory and
+tables are charged together (`guest bytes:`), read when the command asks that owner. A guest that
+grows its memory or table shows the growth there as soon as the growth is charged, and its figures
+go with it when its branch ends or Nervix discards it. The scratch guests below count on the node's
+`guests` line while they live and in no unit's figures.
+
 The scratch guests Nervix creates only to discard them are charged too, each from a share of
 state-read memory it takes before anything else, so none waits for state-read room while it holds
 other memory:
 
-- A state inspection's render takes its share before its data-path permit, for the checkpoint, the
-  module's initial memory and table, and room for the checkpoint in the guest's own memory.
+- A state inspection's render takes its share before its data-path permit, for the save it restores,
+  the module's initial memory and table, and room for the save in the guest's own memory.
 - The guest a planned ownership move or a forced recovery restores at the destination, to prove each
   checkpoint restores, takes its share before it reads the checkpoint back from the store. The share
   holds the module's initial memory and table and the checkpoint.
@@ -113,10 +122,10 @@ other memory:
 A scratch guest that grows past its share runs again within a larger one.
 
 Fuel, memory or table exhaustion is a `LIMIT` [guest failure](#guest-failures), which the
-processor's own error arms handle. Nervix discards that branch's trapped guest instance; later work
-instantiates a replacement from the branch's committed
-[checkpoint](#checkpoints-and-acknowledgements). Other branches
-are independent and continue running. There is no separate WASM wall-clock timeout clause.
+processor's own error arms handle. Nervix discards that branch's guest instance, as after every
+failed callback; later work instantiates a replacement from the branch's [newest
+save](#saves-and-acknowledgements). Other branches are independent and continue running. There is no
+separate WASM wall-clock timeout clause.
 
 Every guest call runs on a stack of its own: the node's `--wasm-stack-bytes` for the guest's frames,
 plus a fixed 1.5 MiB for the host functions the guest calls. A guest that recurses past
@@ -140,17 +149,21 @@ writes before its first `TO`, with operation `wasm`:
 | --- | --- |
 | A trap, including a Wasmtime call failure, or a callback that leaves the guest in its error state through the [global-error channel](#batch-envelope) | `INTERNAL` |
 | `MAX FUEL`, `MAX MEMORY` or `MAX TABLE ELEMENTS` exhausted | `LIMIT` |
-| Output the host refuses when it [validates a callback's output](#checkpoints-and-acknowledgements) | `INTERNAL` |
+| Output the host refuses when it [validates a callback's output](#saves-and-acknowledgements) | `INTERNAL` |
 | A guest instance that cannot be created, such as an initialization or restore the guest refuses | `INTERNAL` |
 
 The failure is offered once for each input the guest held, with that input readable as `input`;
 when the guest instance cannot be created, it is offered once for each message of the batch that
 was to be handed to it. The arms run as a route's arms do: what they send goes to a relay with the
-processor's exact parametrizer, and an input whose arm ends normally is acknowledged once the
-checkpoint that completes the callback has completed. An input whose arm rethrows, or that no arm
-handles, is reported and not acknowledged. A guest's declared message error for one input is not a
-guest failure: it goes to the error arms of the route the guest names. A failure to save, persist or
-replicate guest state is a [checkpoint failure](#when-a-checkpoint-fails), which no arm handles.
+processor's exact parametrizer, and an input whose arm ends normally is acknowledged at once. An
+input whose arm rethrows, or that no arm handles, is reported and not acknowledged. A guest's
+declared message error for one input is not a guest failure: it goes to the error arms of the route
+the guest names. A guest that cannot save its state is a [failed save](#when-a-save-fails), which no
+arm handles.
+
+Nervix discards the instance of a failed callback and saves nothing of it, so whatever the callback
+changed, whole or half done, goes with the instance. The branch's next input starts a new instance
+from the newest save, the state after the last callback that succeeded.
 
 ## WebAssembly Features
 
@@ -346,7 +359,10 @@ ProcessorType { kind: Vec, element: ProcessorType }
 Treat nanosecond integers as a boundary format and convert them to your guest's
 typed timestamp or duration representation immediately after decoding. A guest returns a
 `DURATION` the same way, as a `Duration(Nanosecond)` column, and may declare one in a section of its
-[state description](#state-description).
+[state description](#state-description). The protocol has no `DECIMAL` type yet, so a WASM processor
+whose input or output schema holds one, alone or as a list element, is refused when it is created,
+naming the field: `WASM processor 'scorer' in domain 'trading' cannot pass DECIMAL field 'price'
+to its guest: a WASM guest does not read or write a DECIMAL`.
 
 Treat this as configuration for the branch. Store what you need in guest state; reject it only when the processor cannot run correctly.
 
@@ -497,7 +513,15 @@ nervix_global_error_len() -> i32
 nervix_clear_global_error() -> i32
 ```
 
-If any of these exports exists, all three must exist. After host calls into the guest (`nervix_init`, `nervix_process_batch`, `nervix_on_timeout`, `nervix_flush`, and emit reads), and after a negative result from `nervix_dump_state`, `nervix_load_state`, `nervix_describe_state`, or an emit read, it checks `nervix_global_error_len()`. A positive length means `nervix_global_error_ptr()` points at UTF-8 error bytes. The host reads the bytes, calls `nervix_clear_global_error()`, and reports them as the reason for the failure. Failures of initialization, restore, input processing, timeout callbacks, quiesce flush, and output validation are [guest failures](#guest-failures), which the processor's own error arms handle; a failure to save, persist, or replicate guest state is always reported. Wasmtime call failures and traps are guest failures too.
+If any of these exports exists, all three must exist. After host calls into the guest
+(`nervix_init`, `nervix_process_batch`, `nervix_on_timeout`, `nervix_flush`, and emit reads), and
+after a negative result from `nervix_dump_state`, `nervix_load_state`, `nervix_describe_state`, or
+an emit read, it checks `nervix_global_error_len()`. A positive length means
+`nervix_global_error_ptr()` points at UTF-8 error bytes. The host reads the bytes, calls
+`nervix_clear_global_error()`, and reports them as the reason for the failure. Failures of
+initialization, restore, input processing, timeout callbacks, quiesce flush, and output validation
+are [guest failures](#guest-failures), which the processor's own error arms handle; a failure to
+save guest state is always reported. Wasmtime call failures and traps are guest failures too.
 
 The guest decides lineage; the host performs the actual ACK/NACK operation. Tokens are host-local hot-path capabilities. They are valid only while the current host instance is alive, and they are never persisted.
 
@@ -548,20 +572,20 @@ or fallback path. Rebuild every guest for this FlatBuffers contract.
 
 ## State
 
-Use branch-local guest state for the durable computation state a recreated instance needs to
+Use branch-local guest state for the computation state a recreated instance needs to
 continue: counters, aggregates, open windows, or whatever else the guest derives from the input it
 has already accepted.
 
-Nervix saves guest state through `nervix_dump_state` at the end of every guest callback, as the
-checkpoint described below, and when it checkpoints a branch for an ownership handoff. It restores
-the committed checkpoint through `nervix_load_state`, after `nervix_init`, when the branch
+Nervix saves guest state through `nervix_dump_state` at the end of every guest callback that
+succeeds, as [Saves And Acknowledgements](#saves-and-acknowledgements) describes, and once more when
+it freezes a branch for an ownership handoff. It keeps the newest save in the node's memory and
+restores it through `nervix_load_state`, after `nervix_init`, when the branch
 is recreated.
 
 A save that fails — a negative `nervix_dump_state` code, a trap, or an exhausted limit — is reported
-as a `state snapshot` failure and fails the checkpoint. Nervix never replaces the committed
-checkpoint with the result of a failed save, so a recreated instance restores the last checkpoint
-that completed. A save is bounded by the host's 64 MiB guest buffer limit; a larger state fails the
-save the same way.
+as a `state snapshot` failure. Nervix never replaces the newest save with the result of a failed
+one, so a recreated instance restores the last save that succeeded. A save is bounded by the host's
+64 MiB guest buffer limit; a larger state fails the save the same way.
 
 Guest state holds computation state only. Everything an instance uses to execute belongs to that
 instance and is never saved:
@@ -570,7 +594,7 @@ instance and is never saved:
   references;
 - output groups the guest has not emitted yet;
 - timeout handles, which the host issues per instance;
-- error state the guest latched after a failed callback.
+- error state the guest latched.
 
 A recreated instance therefore starts without buffered input, pending output, error state, or
 pending timeouts. A guest releases buffered input from `nervix_flush` before a handoff, and a guest
@@ -583,8 +607,9 @@ change if the domain type, branch key, and input and output schemas match. Guest
 snapshot format decide whether a domain name change is valid for their application state.
 
 A branch evicted for its `TTL` or the branch limit stops without a quiesce flush, but its
-checkpoint stays: when the same branch key appears again, its new instance restores the last
-checkpoint that branch committed.
+state stays with its owner: when the same branch key appears again on that node, its new instance
+restores the newest save that branch made. A node that has taken the processor over since starts the
+key with a fresh guest.
 
 A zero-length `nervix_dump_state` result saves no state at all: the next instance is initialized
 without a `nervix_load_state` call. A guest whose computation state can be empty therefore wraps it
@@ -641,26 +666,27 @@ that currently exist only as stored checkpoints, so a later appearance cannot re
 state.
 
 The owner first stops selected live instances at their callback boundary, initializes fresh guests
-without calling `nervix_load_state`, and captures each fresh `nervix_dump_state` result. No durable
-identity has changed yet; an initialization failure restores the stopped instances. The control
+without calling `nervix_load_state`, and keeps what each fresh `nervix_dump_state` returned. No
+lifetime has changed yet; an initialization failure restores the stopped instances. The control
 plane then publishes the new generation as `Publishing`. From that point, the old checkpoints are
-unreachable and the operation cannot roll back. The owner durably publishes the selected branch
-lifecycle, writes the first checkpoint of each fresh guest, and waits for the assigned replicas
-before the schedule becomes `Ready` and input resumes.
+unreachable and the operation cannot roll back. The owner makes each fresh guest's state the first
+save of the new lifetime and starts the selected branches; then the schedule becomes `Ready` and
+input resumes. Nothing in this waits for a replica or a disk. An owner lost before the first copy
+leaves the new lifetime empty, and the next owner starts it with a fresh guest, which is the same
+state.
 
 Accepted input drains before the stop boundary, and its buffered output and acknowledgements are
 finalized once. Work still suspended on materialized state is discarded and negatively acknowledged.
 Timeout handles and remaining guest-local capabilities are not copied into the fresh lifetime. A
 pre-publication failure reports an ordinary reset failure with the old lifetime still usable. A
 post-publication failure reports a committed but unusable reset; retrying the same stable request
-reference resumes its initial checkpoints without advancing the generation again. Restart, owner
-failover, and an offline replica follow the same published generation, and no stale former owner can
-make an older checkpoint current.
+reference starts the branches that have not started yet, without advancing the generation again.
+Restart, owner failover, and an offline replica follow the same published generation, and no stale
+former owner can make an older checkpoint current.
 
-A checkpoint of an instance whose generation or ownership has already moved on is refused before
-anything is saved, persisted or replicated, and is reported as a `state authority check` failure.
-Checkpoints are written to the node's state store in ordinary blocking calls, never on the worker
-that runs the guest.
+A save of an instance whose generation or ownership has already moved on is refused before the guest
+is asked for it, and is reported as a `state authority check` failure. Saves are written to the
+node's state store in ordinary blocking calls, never on the worker that runs the guest.
 
 ACK tokens are separate from guest state. They are host-local hot-path runtime capabilities and are
 not persisted or replicated. If ACK state is lost with a processor owner, the upstream ingestor
@@ -673,12 +699,11 @@ A guest asks for the state lifetime of the branch it runs in to be replaced by c
 callback returns and never calls back into the guest to do it. The request selects nothing: it is
 scoped to the calling branch and to the generation that branch is running in, so a guest can never
 name another processor, domain, branch, or generation. Every accepted request is routed through the
-same coordinated reset described above, so it has the same durability, replica, fencing and
-recovery guarantees as an operator's. `DESCRIBE WASM PROCESSOR` and
-`SHOW WASM PROCESSOR <processor> STATE` report it with the reason `GUEST` and its request
-reference, which begins with `wasm-guest-reset.`.
+same coordinated reset described above, so it has the same fencing and recovery guarantees as an
+operator's. `DESCRIBE WASM PROCESSOR` and `SHOW WASM PROCESSOR <processor> STATE` report it with the
+reason `GUEST` and its request reference, which begins with `wasm-guest-reset.`.
 
-Only the callbacks that end with a [checkpoint](#checkpoints-and-acknowledgements) own uncommitted
+Only the callbacks that end with a [save](#saves-and-acknowledgements) own uncommitted
 effects a reset can discard, so only those admit a request: an input batch, a timeout callback, and
 a quiesce flush. Every other operation, including initialization, saving, and restoring, refuses
 the request and schedules nothing.
@@ -688,23 +713,23 @@ An accepted request is terminal for the callback that made it:
 - Output that callback emitted is discarded and never dispatched.
 - Every input the branch holds, including input the guest still buffers, is negatively
   acknowledged, so an ingestor with acknowledgements redelivers it into the new lifetime.
-- No checkpoint follows, because the state that callback would save is the state the reset
+- No save follows, because the state that callback would save is the state the reset
   discards.
 - The instance is dropped with its pending timeouts, and the branch accepts nothing more until the
-  new lifetime is durable. It then resumes through a fresh instance restored from that lifetime's
-  initial checkpoint, which the failed callback can never observe.
-- Effects earlier callbacks published stand, because their checkpoints completed; their
+  new lifetime is ready. It then resumes through a fresh instance restored from that lifetime's
+  first save, which the callback that asked can never observe.
+- Effects earlier callbacks published stand, because their state was saved; their
   acknowledgements settle exactly once.
 
 A callback that asks and then fails is still asking, and asking repeatedly — several times in one
 callback, or from several callbacks of one lifetime — replaces that lifetime exactly once and
 initializes one fresh guest. Acceptance says only that the host took the request; it is never proof
-that a new lifetime became durable. A reset that fails is reported as a runtime error naming the
+that a new lifetime began. A reset that fails is reported as a runtime error naming the
 processor and domain, the branch keeps the lifetime the reset could not replace, and the guest asks
 again from its next callback.
 
-Clearing the guest's own fields is an ordinary application-state mutation that the next checkpoint
-saves, and needs none of this.
+Clearing the guest's own fields is an ordinary application-state mutation that the next save holds,
+and needs none of this.
 
 ### Recovering A Rejected Snapshot
 
@@ -745,12 +770,12 @@ guest gave, and what the attempt achieved. `SHOW WASM PROCESSOR <processor> STAT
 recovery of that branch's entry, and `DESCRIBE WASM PROCESSOR` counts each unit's recoveries by
 outcome beside the `rejected state policy` the processor declares.
 
-### Checkpoints And Acknowledgements
+### Saves And Acknowledgements
 
-Every guest callback that runs — an input batch, a timeout callback, and a quiesce flush that emits
-output — ends with a checkpoint of the guest instance it leaves behind, and Nervix acknowledges an
-input as successful only after the checkpoint that covers it has completed. A branch handles one
-callback at a time, in this order:
+Every guest callback that succeeds — an input batch, a timeout callback, and a quiesce flush that
+emits output — ends with a save of the guest instance it leaves behind, and Nervix acknowledges an
+input as successful only once the state that reflects it is saved in the node's memory. A branch
+handles one callback at a time, in this order:
 
 1. Nervix runs the callback with its execution snapshot and reads every output group the guest
    emits.
@@ -759,80 +784,78 @@ callback at a time, in this order:
 3. It dispatches the output rows to their relays, negatively acknowledges the `nacked` inputs, and
    offers `message_errors` to the route's error arms. It holds back the success
    of every other input the callback decided: inputs carried into output rows, `acked` inputs,
-   handled message errors, and inputs the processor's own arms handle after a failed callback.
-   Output reaches downstream nodes, and can reach emitters, while its checkpoint is still on
-   its way; only the acknowledgement waits. Until the checkpoint ends, Nervix reports the inputs it
-   holds back alive to their ingestor, so an ingestor's `ACK TIMEOUT` shorter than the checkpoint does
-   not deliver them again.
-4. It saves the guest with `nervix_dump_state`. The saved state is **captured** and stamped with the
-   branch's next revision.
-5. It writes that revision to the node's stable storage and waits until the storage is
-   synchronized. The state is then **locally durable**. Checkpoints taken by different branches at
-   the same time share one synchronization.
-6. When the committed schedule assigns the processor replicas, every replica fetches the revision,
-   writes it to its own stable storage, synchronizes it, and only then acknowledges it. Nervix
-   waits until every assigned replica has, and the state is then **replica-confirmed**. A processor
-   with no assigned replica, which is always the case with a replica count of `0`, completes its
-   checkpoints on local storage alone.
-7. It commits the checkpoint, which becomes the state a recreated instance restores, and releases
-   the held acknowledgements. An input's acknowledgement then succeeds as soon as every delivery the
-   callback made for it has succeeded as well.
-8. Only then does the branch run its next callback.
+   and handled message errors.
+4. It saves the guest with `nervix_dump_state`. The bytes the guest returned become the branch's
+   **newest save** under the branch's next revision, which is what a recreated instance restores.
+   While the guest saves, Nervix reports the inputs it holds back alive to their ingestor, so an
+   ingestor's `ACK TIMEOUT` shorter than the save does not deliver them again.
+5. It releases the held acknowledgements. An input's acknowledgement then succeeds as soon as every
+   delivery the callback made for it has succeeded as well.
+6. Only then does the branch run its next callback.
+
+Nothing here waits for a disk or for another node. The copies of the newest save follow on their
+own, as those of a window or a deduplicator do. Nervix offers the newest save to the processor's
+replicas at most once per `--runtime-state-publication-interval`, one second by default. It writes
+the newest save to the owner's disk every `RUNTIME_STATE_SNAPSHOT_INTERVAL`, thirty seconds by
+default, before it describes a save to a replica, and once more when the branch stops. A slow
+disk, or a replica that is slow, failing or gone, therefore holds up no input and refuses none, and
+its copy catches up once it can be made. `SHOW CLUSTER STATUS` lists the replicas the schedule
+assigns. [Recovery, Replay And Duplicates](#recovery-replay-and-duplicates) says what the time
+between two copies means when an owner is lost.
 
 Declare the optional input mode after `FROM` and its optional `COLLECT FOR`, before
 `USING RESOURCE`; see [Shared Input And Parametrization Contracts](processors.md#shared-input-and-parametrization-contracts).
 Only an `ATTACHED` processor, the default, holds its ingestor's acknowledgements this way. A
 `DETACHED` processor receives its input after relay fan-out has acknowledged it upstream, so no
-ingestor acknowledgement waits for its checkpoints, although its guest state is checkpointed the same
+ingestor acknowledgement waits for its callbacks, although its guest state is saved the same
 way.
 
-The replicas a checkpoint waits for are the ones the committed schedule assigns when it is captured,
-and `SHOW CLUSTER STATUS` lists them. While it waits, the checkpoint follows the schedule: a replica
-the schedule replaces is replaced in the wait as well. It never completes with fewer replicas than it
-was captured for, and never after the branch's state generation or owner has moved on. A later
-checkpoint uses the replicas assigned when it is captured.
+Branches are independent: one branch whose guest takes long to save delays no other branch's
+callbacks. A branch's newest save stays in its owner's memory beside the guest's own memory, and
+counts on the `state` line of the node's held memory.
 
-The whole checkpoint, from the save to the last replica's acknowledgement, must complete within ten
-seconds. Branches are independent: one branch waiting for its checkpoint delays no other branch's
-callbacks.
+### When A Save Fails
 
-### When A Checkpoint Fails
-
-A checkpoint fails when the guest cannot save (`state snapshot`), when this node cannot write or
-synchronize it (`local state persistence`), when an assigned replica does not hold it within the
-deadline or the schedule assigns fewer replicas than it was captured for (`state replication`), and
-when the branch's state generation or ownership has moved on (`state authority check`). Each
-failure is reported as a runtime error at its [stage](#failure-diagnostics), whatever the
-processor's error arms, and then:
+A save fails when the guest cannot save (`state snapshot`), and when the branch's state generation
+or ownership has moved on (`state authority check`). Each failure is reported as a runtime error at
+its [stage](#failure-diagnostics), whatever the processor's error arms, and then:
 
 - Every input the callback decided, and every input the guest still buffers, is negatively
   acknowledged. An ingestor with acknowledgements redelivers them.
-- The committed checkpoint stays where it was.
-- The guest instance is discarded with the state nothing committed, together with its buffered
+- The newest save stays the one before it.
+- The guest instance is discarded with the state it could not save, together with its buffered
   input, pending output and timeouts. The branch never continues from that state: its next input
-  instantiates the guest again from the committed checkpoint.
+  instantiates the guest again from the newest save.
+
+A copy that comes late is not a failed save. While the disk is slow, or a replica is slow, failing
+or gone, the branch goes on from the newest save in memory: no input is refused, no instance is
+discarded, and the copy catches up once it can be made.
+
+A write or a synchronization that the node's database itself fails is not a failed save either. It
+is a [local database failure](shutdown.md#local-database-failures): the node exits at once, as for
+every other kind of state, and the branch's next owner continues from the newest copy it holds, as
+after a crash. An ingestor with acknowledgements redelivers the inputs the node had not answered.
 
 `SHOW WASM PROCESSOR <processor> STATE` reads each unit's scheduled binding and state lifetime at
-the unit's owner, beside a read-only sample of that owner's current checkpoints, and
+the unit's owner, beside a read-only sample of that owner's newest saves and their copies, and
 `DESCRIBE WASM PROCESSOR` prints the same unit summaries without branch entries. The reset reports
 its `PUBLISHING` or `READY` phase, reason, scope, selected generation and request reference. `PUBLISHING` remains fenced even if its initiating command has
-returned an error; `READY` means the new initial checkpoint reached its durability boundary and
-the schedule admitted the new lifetime. Reset readiness reports `RESETTING` while the selected
-checkpoint is unfinished, `AWAITING_USABLE_EXECUTION` when a selected single-branch checkpoint is
-confirmed but its scope is still fenced, and `READY` when the ready schedule is published. An
+returned an error; `READY` means the selected branches started with fresh guests whose first state
+is saved in the owner's memory, and the schedule admitted the new lifetime. Reset readiness reports
+`RESETTING` while that first save is missing, `AWAITING_USABLE_EXECUTION` when a selected single
+branch has saved but its scope is still fenced, and `READY` when the ready schedule is published. An
 all-branches reset remains `RESETTING` until ready publication because a sample of currently
-materialized branches cannot establish that every selected branch completed. Rejected-state recovery
+materialized branches cannot establish that every selected branch started. Rejected-state recovery
 entries retain the refused generation, the original guest rejection class, the request and the
 attempt's outcome, including a failed fresh initialization.
 
-For each selected branch with a current checkpoint, the state read gives its generation, committed
-and latest revision, checkpoint stage, and required and confirmed replica counts. `CAPTURED` has not reached local
-storage, `LOCALLY_DURABLE` reached it but has not completed the replica boundary, and
-`REPLICA_CONFIRMED` completed its boundary. A restored checkpoint whose earlier replica boundary
-cannot be reconstructed reports replica counts as unknown rather than claiming confirmation.
-`FAILED` leaves the previous committed revision current until another checkpoint succeeds. When
-the failure occurred before capture, the latest revision and replica counts are absent because no
-new checkpoint exists. Branch
+For each selected branch that runs in its unit, the state read gives its generation, its published
+and persisted revision, the replicated revision of each assigned replica, and whether its latest
+save failed. The published revision is the newest save in the owner's memory, and is absent while
+the branch has saved nothing. The persisted revision is the newest save on the owner's disk. A
+replicated revision is the newest save that replica reported holding, and is absent until it has
+reported one to this owner. Copies that trail the published revision hold nothing up. A failed
+latest save leaves the published revision at the save before it until the guest saves again. Branch
 identities are fixed-size opaque fingerprints; guest bytes and branch field values never enter the
 inspection. Counts cover every selected branch, and the branch entries are paged with `LIMIT` and
 `AFTER` like every state read, so no entry is cut from a reply without a continuation that resumes
@@ -841,58 +864,58 @@ rendering. A processor the committed schedule does not hold is refused rather th
 invented runtime progress; see
 [Read guest-state facts from Plexus](processors.md#read-guest-state-facts-from-plexus).
 
-A failed synchronization of a node's stable storage is not retried. The operating system may have
-dropped the writes it could not flush, and the database refuses to synchronize again, so every later
-checkpoint on that node fails until the node restarts.
-
 ### Recovery, Replay And Duplicates
 
-A checkpoint is not a transaction that spans the guest, its output and external emitters. It guarantees
+A save is not a transaction that spans the guest, its output and external emitters. It guarantees
 exactly one thing: once an ingestor has received a successful acknowledgement for an input, the guest
-state that reflects the input is on the stable storage of the branch's owner and of every replica the
-checkpoint was confirmed by. What that means differs for guest state, for the ingestor, and for emitters.
+state that reflects the input is saved in the memory of the branch's owner, and every later instance
+on that owner continues from it. What that means differs for guest state, for the ingestor, and for
+emitters.
 
-- **Guest state.** A restarted node restores each branch from the newest checkpoint on its own
-  storage. After an owner is lost, [forced recovery](#state-generations) continues each branch from
-  the newest surviving checkpoint of its generation when the new owner prepares the recovery, and
-  with replicas, a replica holds every checkpoint whose acknowledgements were released. Without
-  replicas, only the owner's own storage holds a branch's checkpoints, so recovering without that
+- **Guest state.** A graceful stop, a restart, a planned move and a backup carry on every branch's
+  newest save. After a crash, the restarted node continues each branch from the newest save it
+  wrote, normally at most one `RUNTIME_STATE_SNAPSHOT_INTERVAL` old. After an owner is lost, [forced
+  recovery](#state-generations) continues each branch from the newest copy of its generation that
+  reached a surviving node, normally about one publication interval old. The changes after that copy
+  are lost, and because their inputs were acknowledged, no ingestor sends them again. An input the
+  guest acknowledged without output, as an aggregate does, is only in its state and is lost with it.
+  Without replicas, only the owner's own storage holds a branch's copies, so recovering without that
   node resets the branch.
-- **Ingestor replay.** An input whose acknowledgement is withheld — its checkpoint failed, its node
-  stopped first, or the guest still buffers it — is redelivered by an ingestor with acknowledgements
-  and lost by one without. Only the branch's live instance can decide an input its guest holds, so
-  when the branch ends — it is evicted, stopped, handed to another node, rebuilt or replaced — every
-  input its guest still holds is answered as not processed at once, naming the processor and the
-  branch, and such an ingestor sends it again without waiting for anything else to let go of it. The
-  state the branch continues from can already reflect a redelivered
-  input: a guest counts buffered input as it accepts it, a checkpoint that failed at its replicas
-  stays on the owner's storage, and a replica can hold a checkpoint whose acknowledgement it sent too
-  late. A guest therefore applies a redelivered input again unless it recognizes the input itself.
-- **External delivery.** Output is dispatched before its checkpoint completes, so an emitter can emit
+- **Ingestor replay.** An input whose acknowledgement is withheld — its callback or its save failed,
+  its node stopped first, or the guest still buffers it — is redelivered by an ingestor with
+  acknowledgements and lost by one without. Only the branch's live instance can decide an input its
+  guest holds, so when the branch ends — it is evicted, stopped, handed to another node, rebuilt or
+  replaced — every input its guest still holds is answered as not processed at once, naming the
+  processor and the branch, and such an ingestor sends it again without waiting for anything else to
+  let go of it. The state the branch continues from can already reflect a redelivered input: a guest
+  counts buffered input as it accepts it, and a copy can be made before the acknowledgement of its
+  inputs reaches their source. A guest therefore applies a redelivered input again unless it
+  recognizes the input itself.
+- **External delivery.** Output is dispatched before the guest saves, so an emitter can emit
   output whose input is later negatively acknowledged and redelivered, and the redelivered input
   produces that output again. Delivery through a WASM processor is at least once; see
   [ACK Semantics And Effective Delivery](emitters.md#ack-semantics-and-effective-delivery).
 
-Where the checkpoint of the last callback had got to when its owner stopped decides which state the
-branch continues from. In every window the callback's output may already have been dispatched, and
-its inputs were not acknowledged, so an ingestor with acknowledgements redelivers them:
+How far the last callback had got when its owner was lost decides which state the branch continues
+from and whether the callback's inputs come again. In every case its output may already have been
+dispatched:
 
-| The owner stopped | The branch continues from | A redelivered input |
+| The owner was lost | The branch continues from | The callback's inputs |
 | --- | --- | --- |
-| After dispatching output, before the guest saved | The previous checkpoint | Is applied once more to state that never reflected it, and can emit its output again |
-| After the save was captured, before it reached stable storage | The previous checkpoint | Is applied once more to state that never reflected it, and can emit its output again |
-| After it reached the owner's stable storage, before every replica confirmed it | On restart, this checkpoint; after owner loss, whichever of the two checkpoints the promoted replica holds | Is applied again to state that may already reflect it |
-| After every replica confirmed it, before the acknowledgements were released | This checkpoint, on restart and after owner loss | Is applied again to state that already reflects it |
+| After dispatching output, before the guest saved | The newest copy, which does not reflect them | Not acknowledged. An ingestor with acknowledgements redelivers them, and each is applied to state that never reflected it and can emit its output again |
+| After the save, before the acknowledgements were released | The same | The same |
+| After the release, before the save was copied | The newest copy, which does not reflect them | Acknowledged and not redelivered, so their changes are lost |
+| After the save was copied | That copy: the disk's on a restart, a replica's after an owner loss | Acknowledged. One whose acknowledgement did not reach its source any more is redelivered and applied again to state that already reflects it |
 
 An ingestor that keeps redelivering an input while no owner accepts it can deliver it to the recovered
 branch more than once, so the number of times a redelivered input is applied is not fixed. An ingestor
-without acknowledgements delivers nothing again, and the input is lost in the first two windows.
+without acknowledgements delivers nothing again, so it loses the input in the first two cases too.
 [Failure At Each Boundary](./wasm-state.md#failure-at-each-boundary) extends this account to the
 control plane's authority boundaries.
 
-A branch holds back the acknowledgements of one callback at a time, until that callback's
-checkpoint commits, however long its replicas take to confirm it. A node's save at shutdown waits
-for that checkpoint as work in motion; see [Shutdown And Restart](./wasm-state.md#shutdown-and-restart).
+A branch holds back the acknowledgements of one callback at a time, until its guest has saved. A
+node's save at shutdown waits for that callback as work in motion; see [Shutdown And
+Restart](./wasm-state.md#shutdown-and-restart).
 
 ## State Description
 
@@ -908,12 +931,12 @@ at most 128 ASCII letters, digits, `-`, `_`, `~` and `.`, reported in lower case
 Nervix calls the export only to answer `SHOW WASM PROCESSOR <processor> STATE`, never on the
 instance that processes input. For each branch entry the read returns, the owner of the branch
 creates a scratch instance from the pinned module, initializes it with the branch's `BranchInit`,
-restores the branch's committed checkpoint with `nervix_load_state`, calls `nervix_describe_state`,
+restores the branch's newest save with `nervix_load_state`, calls `nervix_describe_state`,
 and discards the instance. The scratch instance runs under the processor's `MAX FUEL`,
 `MAX MEMORY` and `MAX TABLE ELEMENTS`, the host's guest buffer limit and the read's deadline, behind
 the node's data-path semaphore.
 It requests no timeouts that are ever delivered, and `nervix_request_state_reset` is refused there.
-The description reflects the committed checkpoint, which lags the live instance by at most the
+The description reflects the newest save, which lags the live instance by at most the
 callback in progress. [State Inspection](./state-inspection.md#the-guests-description) describes
 the read that carries it.
 
@@ -924,7 +947,7 @@ value. A separate permission to read guest-state values will come later.
 
 A render that fails reports the `state description` stage, or the stage of the operation that failed
 before it, in the branch's entry of the inspection, in the [diagnostic shape](#failure-diagnostics).
-It never latches the live instance, fails a checkpoint, reaches the processor's error arms or
+It never latches the live instance, fails a save, reaches the processor's error arms or
 reaches a session as a runtime error. A failure before the guest's initialization, such as the
 node's data-path semaphore or state-read memory refusing the render, is the `instantiation` stage.
 These are `state description` failures:
@@ -974,16 +997,16 @@ nervix_flush()
 
 Emit every buffered output group during this call; the host drains them with `nervix_read_emit()`
 exactly as it does after a timeout, and a flush that emitted output is completed by a
-[checkpoint](#checkpoints-and-acknowledgements) like any other callback. A flush that emits nothing
-decides no input, so no checkpoint follows it. A guest that keeps input past `nervix_flush` leaves
+[save](#saves-and-acknowledgements) like any other callback. A flush that emits nothing decides no
+input, so no save follows it. A guest that keeps input past `nervix_flush` leaves
 it unacknowledged until the branch resumes; a branch that ends instead answers that input as not
 processed, and an ingestor with acknowledgements sends it again. A guest that buffers between calls
 must therefore release that buffer here instead of waiting for more input or for its next timeout. A
 guest that never buffers can return success without emitting.
 
 This is what lets a WASM processor participate in `ENTITY_PAUSE` like every other stateful node:
-the host pauses intake at the relay gate, asks the guest to flush, checkpoints it, and restores that
-checkpoint into the replacement instance.
+the host pauses intake at the relay gate, asks the guest to flush, saves it, and restores that save
+into the replacement instance.
 
 ## Rust SDK
 
@@ -1140,7 +1163,7 @@ key, or `unparametrized`. The fingerprint is the one `SHOW WASM PROCESSOR <proce
 the branch's entry by, and a diagnostic never contains the key's field values, which the branch
 schema may declare `SENSITIVE`. `<export>` names the
 guest export whose call failed, or the export that runs the failed operation. `<revision>` appears
-when the failure involves saved state: the revision being restored or the revision being persisted.
+when the failed operation was restoring saved state, and is the revision of that save.
 `<cause>` is the complete chain of failures below the stage, ending with the guest's own reason when
 it put one on the global-error channel. A module that fails to compile is reported without a branch
 or export. Diagnostics never contain guest payloads or saved state bytes, and a diagnostic raised on
@@ -1160,9 +1183,7 @@ another node reaches the session unchanged.
 | `output emission` | An emitted envelope the host cannot decode, or output that fails validation. |
 | `state snapshot` | `nervix_dump_state`. Nervix keeps the state saved last. |
 | `state description` | `nervix_describe_state` on the scratch instance a state inspection renders, or a description the host cannot read. Reported in the branch's entry of the inspection only. |
-| `local state persistence` | Writing the checkpoint to the node's stable storage and synchronizing it. |
-| `state replication` | Waiting for every assigned replica to hold the checkpoint on its stable storage, or the schedule assigning fewer replicas than the checkpoint was captured for. |
-| `state authority check` | The state's authority refused it: a replica or peer that is not the state's authority, or this node after the branch's state generation or ownership moved on. |
+| `state authority check` | This node no longer holds the state: the branch's state generation or ownership moved on, so the guest is not asked to save, or not restored. |
 
 For example, the branch keyed by tenant `alpha` whose guest rejects its saved counters after an
 instance was recreated is reported as:

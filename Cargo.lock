@@ -261,7 +261,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1384d3fe1eecb464229fcf6eebb72306591c56bf27b373561489458a7c73027d"
 dependencies = [
  "futures",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wasm-bindgen-futures",
 ]
 
@@ -302,7 +302,7 @@ dependencies = [
  "snap",
  "strum 0.27.2",
  "strum_macros 0.27.2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "uuid",
  "zstd",
 ]
@@ -327,7 +327,7 @@ dependencies = [
  "serde_bytes",
  "serde_json",
  "strum 0.28.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "uuid",
 ]
 
@@ -583,7 +583,7 @@ dependencies = [
  "nom 7.1.3",
  "num-traits",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
 ]
 
@@ -731,7 +731,7 @@ dependencies = [
  "serde_nanos",
  "serde_repr",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "tokio-rustls",
@@ -1032,9 +1032,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-kms"
-version = "1.137.0"
+version = "1.139.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16e101694d94c30d74974de7f2a1e3776cd06355f7f12007234a2809bae8d250"
+checksum = "a853fe8316be61801bec744557ccbed7d5ccdf3b1480eef6f1b9dd5a7b3d74fd"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1055,9 +1055,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sqs"
-version = "1.126.0"
+version = "1.127.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "59ca57592368c30afbe020baf4c577f9a65a757f30da8d099144af09e877cadc"
+checksum = "0ced610da2510274788e63c3ca8abe553d4c8020282118180a9913c43c8ad0ac"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1078,9 +1078,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sso"
-version = "1.126.0"
+version = "1.127.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "82671b3f4e9108a4528ff2d5ef8d4f035335866ca4c80788b683591840bbc0ba"
+checksum = "374d029e3b7c30663fe27968871bba5671d9ea84719c735101fe9b5b0a8249c7"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1101,9 +1101,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-ssooidc"
-version = "1.128.0"
+version = "1.129.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a09803cdc7ba08fedfa215e77a6e70a0366ad43727c757c199cb5f8a08126385"
+checksum = "413c3a69840342e7aa5e04969b801c58a6604aa273231ecca59d9b995df8c622"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1124,9 +1124,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sdk-sts"
-version = "1.134.0"
+version = "1.135.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7dd4e2ecf80cca5a6d51ce42e870c8d4ae81e9d4c3b0f9c96ec57b3e051c1e42"
+checksum = "f6aca9804537241bed34e22aad1c3ee3f8f5235c404ffd3ab21b3745c272b302"
 dependencies = [
  "arc-swap",
  "aws-credential-types",
@@ -1150,9 +1150,9 @@ dependencies = [
 
 [[package]]
 name = "aws-sigv4"
-version = "1.7.1"
+version = "1.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc0965153de30a2a1e07b331cc1b2007cb420dafbdf94ce92dd2faf9d18e8e5b"
+checksum = "61efaa25dde309361451c100d785fc8c5b432db28438f445f4ebc895c879ea1d"
 dependencies = [
  "aws-credential-types",
  "aws-smithy-http",
@@ -1182,9 +1182,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-http"
-version = "0.64.3"
+version = "0.64.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "19af609dd5edf8b056cd0bb001c706c8b3b1458055328b334ec13d7f46f6aaa8"
+checksum = "eb4d561afc9a2adcbf92fdfe5c823f0acc9aa5f7e0c70deeb4dd1fa65588cfc9"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
@@ -1202,9 +1202,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-http-client"
-version = "1.6.1"
+version = "1.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a7b46c5fa96f88f139d254e2a9f9c5c335761964b62a5c05fc6b004fc333632"
+checksum = "087059617393da9bbf78c561b5b4e5af94d2707d24cff99e9874e5e3fd59e3ca"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api",
@@ -1226,9 +1226,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-json"
-version = "0.65.2"
+version = "0.65.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "caaaa5586fea705e8a3991d099a1af2c460bae77421f56c8c3416361de8de983"
+checksum = "2f6eea8f14984a6ce307ad23ccf5264bbdb9f0d372bb2280fbc95b77efae0c72"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-schema",
@@ -1237,9 +1237,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-observability"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a416257d7b1b0f32a517a470a8c1dd354d8c4aa697ccab81a11a1e6cfb7418e3"
+checksum = "554e7b7e1181c8d8042ffde98dd316ca6a49a53abdd5c3e6b14ae528fecfa90f"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
@@ -1261,9 +1261,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime"
-version = "1.17.1"
+version = "1.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a0aa448e497e9ca19e484e9625861669e3ab69b783d74e6899948f8cecf3936"
+checksum = "b33b3f1538b755fbba5df590e4c5ac1e06b8217cb50bc7d8e887a0ff3464c864"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-http",
@@ -1284,9 +1284,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-runtime-api"
-version = "1.23.0"
+version = "1.23.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "621798e52e307bd2496e53042ef6958fa58889dccb4486288159b1d0fa85e8e8"
+checksum = "224f2e3029773af6118a427bb8a560a7ffce7f8aa6cf20f839f79b899a193bcb"
 dependencies = [
  "aws-smithy-async",
  "aws-smithy-runtime-api-macros",
@@ -1312,9 +1312,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-schema"
-version = "1.3.1"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fa04e2ad7d65d4237a6d9e72f8339d0c175b9ddb26231947baf732ce4b4c1cb2"
+checksum = "eeacc8b7928a6348cfc65e3897cc9e292722a8527292dc48370f5d64982a3bde"
 dependencies = [
  "aws-smithy-runtime-api",
  "aws-smithy-types",
@@ -1323,9 +1323,9 @@ dependencies = [
 
 [[package]]
 name = "aws-smithy-types"
-version = "1.10.0"
+version = "1.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f4f15a68c087d4e2337db70fe46101cf578ed2e61944cbd76d51d90ef5ede759"
+checksum = "e52212b541faf7ffe306b121fa33c34e4f5043cb61ce9e185d0af5a7c7bf3505"
 dependencies = [
  "base64-simd",
  "bytes",
@@ -1473,9 +1473,9 @@ dependencies = [
 
 [[package]]
 name = "backoff-series"
-version = "0.1.1"
+version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b143524c9d0b6c3e8e80542a0a17e1e472ccfd5a3d3696bd6ad2b18248d3350"
+checksum = "82aaef27c80771248947706e00ad1b161700b4b9c150f8de177fd669c98440bb"
 
 [[package]]
 name = "backon"
@@ -1496,9 +1496,9 @@ checksum = "d27c3610c36aee21ce8ac510e6224498de4228ad772a171ed65643a24693a5a8"
 
 [[package]]
 name = "base2histogram"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d74d05707c315a6c0601b1089186476cf11ee5fe8d6e035ea43c44ae1a0215cd"
+checksum = "5ccfb7ad702381f5efc47ea5572dca0d00cf9b608fc4bf6bedf2c0c06cd7c3b5"
 
 [[package]]
 name = "base64"
@@ -1836,7 +1836,7 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "serde_urlencoded",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "tokio-stream",
@@ -1872,7 +1872,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shlex 2.0.1",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2407,7 +2407,7 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "twox-hash",
@@ -2431,7 +2431,7 @@ version = "0.1.4"
 source = "git+https://github.com/nervix-io/clickhouse-rs.git?rev=e5a3c5b9c37a1aa90b3c04cd3463b0fc7f7adc84#e5a3c5b9c37a1aa90b3c04cd3463b0fc7f7adc84"
 dependencies = [
  "bytes",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2443,7 +2443,7 @@ dependencies = [
  "half",
  "num-bigint",
  "num-traits",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
  "uuid",
  "zeekstd",
@@ -2451,9 +2451,9 @@ dependencies = [
 
 [[package]]
 name = "clipboard-win"
-version = "5.5.0"
+version = "5.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b76efc7832e7f5d7c01ab24ca5cd8041a47dd58e2f6054bfb53a815a2b4bf6f"
+checksum = "6972a9d60fcd316c19fb3fd476a164a844692b6941f705552e4787a66217f44c"
 dependencies = [
  "error-code",
 ]
@@ -2491,7 +2491,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2502,7 +2502,7 @@ checksum = "a9dbbdc4b4d349732bc6690de10a9de952bd39ba6a065c586e26600b6b0b91f5"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3262,7 +3262,7 @@ dependencies = [
 [[package]]
 name = "curl-sys"
 version = "0.4.91+curl-8.22.0"
-source = "git+https://github.com/nervix-io/curl-rust.git?rev=d4680bb841c388f15aeeca44279673f4ccb2b8b6#d4680bb841c388f15aeeca44279673f4ccb2b8b6"
+source = "git+https://github.com/nervix-io/curl-rust.git?rev=69a4fd7a6f55208f6fe14eae254a9b4560ce14d2#69a4fd7a6f55208f6fe14eae254a9b4560ce14d2"
 dependencies = [
  "cc",
  "libc",
@@ -3498,7 +3498,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -3732,9 +3732,9 @@ dependencies = [
 
 [[package]]
 name = "display-more"
-version = "0.2.7"
+version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00f2a9f14c274f4514d5f1590da31c8a74659f557df982361d036cb3432f89a1"
+checksum = "034daeda877a020bd1c9a51d1897820e8193d5331593806996fb33155ff07d4d"
 
 [[package]]
 name = "displaydoc"
@@ -4072,9 +4072,9 @@ dependencies = [
 
 [[package]]
 name = "fearless_simd"
-version = "1.3.0"
+version = "1.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
+checksum = "f01f72121f35ff82c86494a151be666e9f76c6614e4b30a98db901247630d908"
 
 [[package]]
 name = "ferroid"
@@ -4125,7 +4125,7 @@ checksum = "5905ec755cc8386d7928353e4d356d2be3e89e81e5ca01fe630a1ca4d08dc175"
 [[package]]
 name = "fjall"
 version = "3.1.10"
-source = "git+https://github.com/glebpom/fjall.git?rev=f2fad4eeb774943c0ed03af6f1db0319b6af7db5#f2fad4eeb774943c0ed03af6f1db0319b6af7db5"
+source = "git+https://github.com/nervix-io/fjall.git?rev=1c15795950cec32a130ac4fdf5a4c56469491d2b#1c15795950cec32a130ac4fdf5a4c56469491d2b"
 dependencies = [
  "byteorder-lite",
  "byteview",
@@ -4472,7 +4472,7 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "textwrap",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "typed-builder 0.23.2",
 ]
 
@@ -4554,7 +4554,7 @@ dependencies = [
  "pin-project",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -4849,7 +4849,7 @@ dependencies = [
  "ipnet",
  "jni",
  "rand 0.10.5",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tinyvec",
  "tokio",
  "tracing",
@@ -4874,7 +4874,7 @@ dependencies = [
  "once_cell",
  "rand 0.9.5",
  "ring",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tinyvec",
  "tokio",
  "tracing",
@@ -4895,7 +4895,7 @@ dependencies = [
  "prefix-trie",
  "rand 0.10.5",
  "ring",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tinyvec",
  "tracing",
  "url",
@@ -4917,7 +4917,7 @@ dependencies = [
  "rand 0.9.5",
  "resolv-conf",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
 ]
@@ -4943,7 +4943,7 @@ dependencies = [
  "resolv-conf",
  "smallvec",
  "system-configuration",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
 ]
@@ -5547,26 +5547,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a257582fdcde896fd96463bf2d40eefea0580021c0712a0e2b028b60b47a837a"
 
 [[package]]
-name = "inotify"
-version = "0.11.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cc00ea907cab49550b7da656f80ebb97be1b997d931fbcd28d39734e17ce592"
-dependencies = [
- "bitflags 2.13.2",
- "inotify-sys",
- "libc",
-]
-
-[[package]]
-name = "inotify-sys"
-version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c033f80b2c113cdf91ab7a33faa9cbc014726dcad99880c8609af2a370edf37d"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "inout"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5605,9 +5585,9 @@ checksum = "4275b20e6057cd7733fd8df8a5a31701e4fe44497dad0f3fa0e1c4fb971506be"
 
 [[package]]
 name = "inventory"
-version = "0.3.27"
+version = "0.3.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5e1441be27a32db5bbd5cc938e6f105fb6b3b89a00b89640c85faed43d1287fe"
+checksum = "64ad5fe91052651781b7204eb3fcdd0fe98b3b4142309d1490e84ca7876b9387"
 dependencies = [
  "rustversion",
 ]
@@ -5890,7 +5870,7 @@ dependencies = [
  "libloading 0.8.9",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "windows-link 0.100.0",
 ]
 
@@ -5987,26 +5967,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a4933f3f57a8e9d9da04db23fb153356ecaf00cbd14aee46279c33dc80925c37"
 
 [[package]]
-name = "kqueue"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d763e5b24120b4ddf50de6c92308156765aabfbbccebf401da7cff2d70a41ea"
-dependencies = [
- "kqueue-sys",
- "libc",
-]
-
-[[package]]
-name = "kqueue-sys"
-version = "1.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07293a4e297ac234359b510362495713f75ea345d5307140414f20c69ffeb087"
-dependencies = [
- "bitflags 2.13.2",
- "libc",
-]
-
-[[package]]
 name = "lapin"
 version = "4.13.0"
 source = "git+https://github.com/nervix-io/lapin.git?rev=f2dbeb4bb4759c86a4a6d782739852a7417febc0#f2dbeb4bb4759c86a4a6d782739852a7417febc0"
@@ -6068,7 +6028,7 @@ dependencies = [
  "server_fn",
  "slotmap",
  "tachys",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "throw_error",
  "typed-builder 0.23.2",
  "typed-builder-macro 0.23.2",
@@ -6087,7 +6047,7 @@ dependencies = [
  "config",
  "regex",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "typed-builder 0.23.2",
 ]
 
@@ -6226,9 +6186,9 @@ dependencies = [
 
 [[package]]
 name = "libc"
-version = "0.2.191"
+version = "0.2.192"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
 name = "libloading"
@@ -6771,7 +6731,7 @@ dependencies = [
 [[package]]
 name = "mio"
 version = "1.2.4"
-source = "git+https://github.com/glebpom/mio.git?rev=2d7c39e458c66c958c95a0f261c5ee4f452f3cbc#2d7c39e458c66c958c95a0f261c5ee4f452f3cbc"
+source = "git+https://github.com/nervix-io/mio.git?rev=2d7c39e458c66c958c95a0f261c5ee4f452f3cbc#2d7c39e458c66c958c95a0f261c5ee4f452f3cbc"
 dependencies = [
  "libc",
  "log",
@@ -6853,7 +6813,7 @@ dependencies = [
  "stringprep",
  "strsim",
  "take_mut",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -6880,7 +6840,7 @@ version = "0.34.0"
 source = "git+https://github.com/nervix-io/rumqtt.git?rev=18e14b6c80ce3550dbb244febff438f77ae04e60#18e14b6c80ce3550dbb244febff438f77ae04e60"
 dependencies = [
  "bytes",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -6953,7 +6913,7 @@ dependencies = [
  "quote",
  "syn 2.0.119",
  "termcolor",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -6978,7 +6938,7 @@ dependencies = [
  "rustls",
  "serde",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -7010,7 +6970,7 @@ dependencies = [
  "serde_json",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "uuid",
 ]
 
@@ -7076,7 +7036,7 @@ dependencies = [
  "rstest",
  "strum 0.28.0",
  "tar",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "uuid",
 ]
 
@@ -7107,7 +7067,7 @@ dependencies = [
  "sync_wrapper",
  "tempfile",
  "testcontainers",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "toml",
  "upon",
@@ -7120,7 +7080,7 @@ version = "0.1.0-dev"
 dependencies = [
  "bolero",
  "meticulous",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -7173,7 +7133,7 @@ dependencies = [
  "serde_json",
  "strum 0.28.0",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "url",
 ]
@@ -7194,8 +7154,10 @@ dependencies = [
  "bytes",
  "error-stack",
  "flatbuffers",
+ "futures-util",
  "h2",
  "http-body",
+ "hyper",
  "hyper-util",
  "indexmap 2.15.0",
  "meticulous",
@@ -7215,10 +7177,11 @@ dependencies = [
  "strum 0.28.0",
  "tar",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
+ "tokio-util",
  "tonic",
  "tower-service",
  "tracing",
@@ -7285,7 +7248,7 @@ dependencies = [
  "nervix-client-host",
  "nervix-models",
  "nervix-primitives",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "url",
 ]
 
@@ -7350,7 +7313,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strum 0.28.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio-tungstenite 0.24.0",
  "tonic",
  "url",
@@ -7377,7 +7340,7 @@ dependencies = [
  "ryu",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -7415,7 +7378,7 @@ dependencies = [
  "shuttle",
  "strum 0.28.0",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -7451,7 +7414,7 @@ dependencies = [
  "nervix-test-environment",
  "serde",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
 ]
@@ -7470,13 +7433,14 @@ dependencies = [
  "nervix-models",
  "nervix-primitives",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "nervix-connector-http"
 version = "0.1.0-dev"
 dependencies = [
+ "arch-into",
  "async-trait",
  "base64 0.23.1",
  "bolero",
@@ -7487,10 +7451,13 @@ dependencies = [
  "hyper",
  "hyper-util",
  "meticulous",
+ "nervix-arbitrary",
  "nervix-connector",
  "nervix-connector-fake",
  "nervix-crypto",
  "nervix-dns",
+ "nervix-execution",
+ "nervix-jaq",
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
@@ -7498,8 +7465,9 @@ dependencies = [
  "reqwest 0.13.5",
  "rustls",
  "rustls-pki-types",
+ "serde_json",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "url",
@@ -7543,7 +7511,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "typetag",
@@ -7561,6 +7529,7 @@ dependencies = [
  "bolero",
  "criterion",
  "error-stack",
+ "futures-util",
  "humantime",
  "meticulous",
  "nervix-connector",
@@ -7572,8 +7541,9 @@ dependencies = [
  "nervix-recovery",
  "rdkafka",
  "shuttle",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -7597,7 +7567,7 @@ dependencies = [
  "rcgen 0.13.2",
  "strum 0.28.0",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -7626,7 +7596,7 @@ dependencies = [
  "rumqttc-next",
  "shuttle",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
 ]
@@ -7648,11 +7618,14 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-execution",
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
  "serde_json",
- "thiserror 2.0.21",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
  "tracing",
  "url",
 ]
@@ -7679,10 +7652,11 @@ dependencies = [
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
- "nkeys 0.4.5 (git+https://github.com/nervix-io/nkeys.git?rev=248dc49a1a8d4ebc47504358cc011f5c26583dfe)",
+ "nkeys 0.4.5 (git+https://github.com/nervix-io/nkeys.git?rev=5383bd2c596a4de806c11138a18ff72d34a24995)",
  "nkeys 0.6.0",
  "serde_json",
- "thiserror 2.0.21",
+ "tempfile",
+ "thiserror 2.0.24",
  "tokio",
  "zeroize",
 ]
@@ -7714,7 +7688,7 @@ dependencies = [
  "prost 0.14.6",
  "reqwest 0.13.5",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tonic",
  "tonic-types",
@@ -7735,12 +7709,17 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-execution",
  "nervix-models",
  "nervix-primitives",
  "nervix-test-environment",
+ "rustls-pki-types",
  "sqlx",
- "thiserror 2.0.21",
+ "tempfile",
+ "thiserror 2.0.24",
+ "tokio",
  "tracing",
+ "tracing-subscriber",
  "url",
 ]
 
@@ -7760,7 +7739,7 @@ dependencies = [
  "reqwest 0.13.5",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "url",
 ]
@@ -7784,7 +7763,7 @@ dependencies = [
  "nervix-recovery",
  "pulsar",
  "rustls",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio-util",
  "tracing",
  "url",
@@ -7817,7 +7796,7 @@ dependencies = [
  "shuttle",
  "socket2",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
@@ -7852,7 +7831,7 @@ dependencies = [
  "rustls-pki-types",
  "shuttle",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "url",
@@ -7874,7 +7853,7 @@ dependencies = [
  "reqwest 0.13.5",
  "sentry-types",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "url",
  "uuid",
@@ -7905,10 +7884,9 @@ dependencies = [
  "nervix-test-environment",
  "rcgen 0.13.2",
  "rustls",
- "rustls-pki-types",
  "shuttle",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
 ]
 
@@ -7939,7 +7917,7 @@ dependencies = [
  "shuttle",
  "strum 0.28.0",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -7973,7 +7951,7 @@ dependencies = [
  "serde_json",
  "shuttle",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite 0.24.0",
@@ -7992,7 +7970,7 @@ dependencies = [
  "nervix-connector-fake",
  "nervix-models",
  "nervix-primitives",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "zeromq",
 ]
@@ -8034,7 +8012,7 @@ dependencies = [
  "storekey",
  "strum 0.28.0",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "ubyte",
@@ -8054,6 +8032,7 @@ dependencies = [
  "error-stack",
  "faster-hex",
  "jsonwebtoken",
+ "libc",
  "meticulous",
  "nervix-crypto-policy",
  "nervix-primitives",
@@ -8061,7 +8040,8 @@ dependencies = [
  "rustls",
  "serde",
  "sha2 0.11.3",
- "thiserror 2.0.21",
+ "signal-hook 0.4.6",
+ "thiserror 2.0.24",
  "zeroize",
 ]
 
@@ -8076,7 +8056,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strum 0.28.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -8088,7 +8068,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strum 0.28.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -8108,7 +8088,20 @@ dependencies = [
  "rkyv",
  "signal-hook 0.4.6",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
+]
+
+[[package]]
+name = "nervix-decimal"
+version = "0.1.0-dev"
+dependencies = [
+ "arrow-buffer",
+ "arrow-data",
+ "arrow-schema",
+ "bigdecimal",
+ "bolero",
+ "meticulous",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -8136,7 +8129,7 @@ dependencies = [
  "rustls",
  "strum 0.28.0",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tower-service",
  "tracing",
@@ -8151,7 +8144,7 @@ dependencies = [
  "error-stack",
  "jiff 1.1.1",
  "meticulous",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -8160,13 +8153,14 @@ version = "0.1.0-dev"
 dependencies = [
  "arch-into",
  "error-stack",
+ "futures-util",
  "meticulous",
  "nervix-model-harness",
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
  "shuttle",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "ubyte",
 ]
 
@@ -8210,6 +8204,7 @@ dependencies = [
  "nervix-models",
  "nervix-primitives",
  "nervix-recovery",
+ "nervix-relay-slicing",
  "percent-encoding",
  "rcgen 0.13.2",
  "rkyv",
@@ -8221,7 +8216,7 @@ dependencies = [
  "sorted-vec",
  "strum 0.28.0",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "tracing",
@@ -8236,6 +8231,7 @@ name = "nervix-jaq"
 version = "0.1.0-dev"
 dependencies = [
  "arch-into",
+ "bigdecimal",
  "bolero",
  "bytes",
  "ciborium",
@@ -8250,7 +8246,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strum 0.28.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -8268,7 +8264,7 @@ dependencies = [
  "nervix-primitives",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "url",
  "uuid",
  "zeroize",
@@ -8298,7 +8294,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio-rustls",
  "url",
  "uuid",
@@ -8310,7 +8306,7 @@ version = "0.1.0-dev"
 dependencies = [
  "rkyv",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -8345,6 +8341,7 @@ dependencies = [
  "nervix-approx-into",
  "nervix-arbitrary",
  "nervix-crypto-policy",
+ "nervix-decimal",
  "nervix-licensing-vocabulary",
  "nervix-primitives",
  "nervix-simd-kernels",
@@ -8357,7 +8354,7 @@ dependencies = [
  "serde_json",
  "sorted-vec",
  "strum 0.28.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "toml",
  "ubyte",
  "url",
@@ -8385,7 +8382,7 @@ dependencies = [
  "serde_json",
  "strum 0.28.0",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
 ]
 
@@ -8414,7 +8411,7 @@ dependencies = [
  "serde_json",
  "sorted-vec",
  "strum 0.28.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "ubyte",
 ]
 
@@ -8434,7 +8431,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -8449,6 +8446,7 @@ dependencies = [
  "error-stack",
  "futures-channel",
  "futures-util",
+ "libc",
  "loom",
  "meticulous",
  "nervix-primitives-macros",
@@ -8461,7 +8459,7 @@ dependencies = [
  "shuttle-tokio-stream",
  "shuttle-tokio-util",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -8488,7 +8486,7 @@ dependencies = [
  "nervix-expiry-map",
  "nervix-model-harness",
  "nervix-primitives",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -8512,6 +8510,19 @@ dependencies = [
  "nervix-model-harness",
  "nervix-primitives",
 ]
+
+[[package]]
+name = "nervix-relay-slicing"
+version = "0.1.0-dev"
+dependencies = [
+ "bolero",
+ "meticulous",
+ "nervix-models",
+]
+
+[[package]]
+name = "nervix-revision-installation"
+version = "0.1.0-dev"
 
 [[package]]
 name = "nervix-roto"
@@ -8538,7 +8549,7 @@ dependencies = [
  "nervix-vm",
  "regex",
  "roto",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "uuid",
 ]
 
@@ -8634,7 +8645,7 @@ dependencies = [
  "sqlx",
  "strum 0.28.0",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tikv-jemalloc-ctl",
  "tokio",
  "tokio-rustls",
@@ -8672,6 +8683,7 @@ dependencies = [
  "async-trait",
  "base64 0.23.1",
  "base64-simd",
+ "bigdecimal",
  "blake3",
  "bolero",
  "bytes",
@@ -8754,6 +8766,8 @@ dependencies = [
  "nervix-primitives",
  "nervix-rate-limit",
  "nervix-recovery",
+ "nervix-relay-slicing",
+ "nervix-revision-installation",
  "nervix-roto",
  "nervix-simd-kernels",
  "nervix-storage-keys",
@@ -8764,7 +8778,6 @@ dependencies = [
  "nervix-wasm-protocol",
  "nix 0.32.0",
  "nonzero_ext",
- "notify",
  "num-rational",
  "nvml-wrapper",
  "opentelemetry",
@@ -8797,7 +8810,7 @@ dependencies = [
  "syslog_rfc5424",
  "tar",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tikv-jemalloc-ctl",
  "tikv-jemallocator",
  "tokio",
@@ -8809,7 +8822,7 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
- "typed-builder 0.24.0",
+ "typed-builder 0.24.1",
  "ubyte",
  "upon",
  "url",
@@ -8833,7 +8846,7 @@ dependencies = [
  "nervix-approx-into",
  "nervix-primitives",
  "simdutf8",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -8863,6 +8876,7 @@ dependencies = [
  "nervix-recovery",
  "nervix-test-environment",
  "nervix-tls",
+ "rcgen 0.13.2",
  "reqwest 0.13.5",
  "rustls",
  "rustls-pki-types",
@@ -8870,7 +8884,7 @@ dependencies = [
  "serde_json",
  "strum 0.28.0",
  "tempfile",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tonic",
  "tower-http 0.7.1",
@@ -8909,7 +8923,7 @@ dependencies = [
  "strum 0.28.0",
  "tempfile",
  "testcontainers",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "tonic",
@@ -8927,6 +8941,7 @@ dependencies = [
  "nervix-model-harness",
  "nervix-primitives",
  "rustls",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -8950,6 +8965,7 @@ dependencies = [
  "error-stack",
  "faster-hex",
  "fastrand",
+ "hifijson",
  "indexmap 2.15.0",
  "itoa",
  "jiff 1.1.1",
@@ -8973,7 +8989,7 @@ dependencies = [
  "simd-json",
  "sorted-vec",
  "strum 0.28.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "unicode-normalization",
  "url",
@@ -9003,7 +9019,7 @@ dependencies = [
  "nervix-wasm-protocol",
  "nonzero_ext",
  "strum 0.28.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wasmtime",
  "wat",
 ]
@@ -9018,7 +9034,7 @@ dependencies = [
  "flatc-rust",
  "meticulous",
  "nervix-arbitrary",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -9034,7 +9050,7 @@ dependencies = [
  "meticulous",
  "nervix-arbitrary",
  "nervix-wasm-protocol",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -9063,7 +9079,7 @@ dependencies = [
  "nervix-primitives",
  "nervix-recovery",
  "strum 0.28.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "ubyte",
  "url",
  "uuid",
@@ -9129,7 +9145,7 @@ dependencies = [
 [[package]]
 name = "nkeys"
 version = "0.4.5"
-source = "git+https://github.com/nervix-io/nkeys.git?rev=248dc49a1a8d4ebc47504358cc011f5c26583dfe#248dc49a1a8d4ebc47504358cc011f5c26583dfe"
+source = "git+https://github.com/nervix-io/nkeys.git?rev=5383bd2c596a4de806c11138a18ff72d34a24995#5383bd2c596a4de806c11138a18ff72d34a24995"
 dependencies = [
  "data-encoding",
  "log",
@@ -9186,35 +9202,6 @@ name = "nonzero_ext"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "38bf9645c8b145698bb0b18a4637dcacbc421ea49bef2317e4fd8065a387cf21"
-
-[[package]]
-name = "notify"
-version = "9.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5482d5bd11b91a337521980e5d52fe115bdccfb4c217099daaf0abd69159dc4e"
-dependencies = [
- "bitflags 2.13.2",
- "inotify",
- "kqueue",
- "libc",
- "log",
- "mio",
- "notify-types",
- "objc2-core-foundation",
- "objc2-core-services",
- "walkdir",
- "windows-sys 0.61.2",
- "xxhash-rust",
-]
-
-[[package]]
-name = "notify-types"
-version = "2.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cbd044e85df3d939d8e32a1c35a3b737c7d0a4eeb7acd737bd207644e00f4e5f"
-dependencies = [
- "bitflags 2.13.2",
-]
 
 [[package]]
 name = "ntapi"
@@ -9416,16 +9403,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-core-services"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "583300ad934cba24ff5292aee751ecc070f7ca6b39a574cc21b7b5e588e06a0b"
-dependencies = [
- "libc",
- "objc2-core-foundation",
-]
-
-[[package]]
 name = "objc2-encode"
 version = "4.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9489,7 +9466,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed0423ff9973dea4d6bd075934fdda86ebb8c05bdf9d6b0507067d4a1226371d"
 dependencies = [
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -9716,7 +9693,7 @@ dependencies = [
 [[package]]
 name = "openraft"
 version = "0.10.0-alpha.33"
-source = "git+https://github.com/nervix-io/openraft.git?rev=1fa0ac5345475d6f00d219ad55bea39b7f40a87d#1fa0ac5345475d6f00d219ad55bea39b7f40a87d"
+source = "git+https://github.com/nervix-io/openraft.git?rev=de36a3fbdaa8025efa9c3690e9cf0036aaa1dd37#de36a3fbdaa8025efa9c3690e9cf0036aaa1dd37"
 dependencies = [
  "anyerror",
  "backoff-series",
@@ -9733,7 +9710,7 @@ dependencies = [
  "peel-off",
  "rand 0.10.5",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "validit",
 ]
@@ -9791,7 +9768,7 @@ dependencies = [
  "futures-sink",
  "js-sys",
  "pin-project-lite",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -9820,7 +9797,7 @@ dependencies = [
  "opentelemetry",
  "percent-encoding",
  "rand 0.9.5",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -9884,8 +9861,7 @@ dependencies = [
 [[package]]
 name = "ort"
 version = "2.0.0-rc.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "37c87aa7a90b7ff3e0fe36cccd475df8d67f15f07f4d6c370c4b38464232813c"
+source = "git+https://github.com/pykeio/ort.git?rev=bb62cfd0ae37077e1617a7a2ad27ea56e3e9afd5#bb62cfd0ae37077e1617a7a2ad27ea56e3e9afd5"
 dependencies = [
  "libloading 0.9.1",
  "ndarray",
@@ -9897,8 +9873,7 @@ dependencies = [
 [[package]]
 name = "ort-sys"
 version = "2.0.0-rc.15"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d22b0417f1838db5a3ac0b3f98dfe39f6fb73624aa0a27c6bbb5040b9c7db2b"
+source = "git+https://github.com/pykeio/ort.git?rev=bb62cfd0ae37077e1617a7a2ad27ea56e3e9afd5#bb62cfd0ae37077e1617a7a2ad27ea56e3e9afd5"
 dependencies = [
  "glob",
 ]
@@ -9958,7 +9933,7 @@ dependencies = [
  "rc2",
  "sha1 0.10.7",
  "sha2 0.10.9",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "x509-parser",
 ]
 
@@ -10327,7 +10302,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tar",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-tungstenite 0.30.0",
  "tracing",
@@ -10544,7 +10519,7 @@ dependencies = [
  "memchr",
  "parking_lot 0.12.5",
  "protobuf",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -10678,7 +10653,7 @@ dependencies = [
  "prost-reflect",
  "prost-types 0.14.6",
  "protox-parse",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -10690,7 +10665,7 @@ dependencies = [
  "logos",
  "miette",
  "prost-types 0.14.6",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -10902,7 +10877,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "web-time",
@@ -10925,7 +10900,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tinyvec",
  "tracing",
  "web-time",
@@ -11230,7 +11205,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#1141471d7bdd0dfe1e4b18aa97698e2280f7b73e"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?rev=e8d56381fbdb0c310da7981fa5c9bb7e6774a35a#e8d56381fbdb0c310da7981fa5c9bb7e6774a35a"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -11247,7 +11222,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#1141471d7bdd0dfe1e4b18aa97698e2280f7b73e"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?rev=e8d56381fbdb0c310da7981fa5c9bb7e6774a35a#e8d56381fbdb0c310da7981fa5c9bb7e6774a35a"
 dependencies = [
  "aws-lc-fips-sys",
  "aws-lc-sys",
@@ -11280,7 +11255,7 @@ dependencies = [
  "send_wrapper",
  "serde",
  "slotmap",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "web-sys",
 ]
 
@@ -11364,7 +11339,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -11726,7 +11701,7 @@ dependencies = [
 [[package]]
 name = "rkyv"
 version = "0.8.18"
-source = "git+https://github.com/glebpom/rkyv.git?rev=868fa9c3c268560ad3459ddb95e271c7167bc097#868fa9c3c268560ad3459ddb95e271c7167bc097"
+source = "git+https://github.com/nervix-io/rkyv.git?rev=868fa9c3c268560ad3459ddb95e271c7167bc097#868fa9c3c268560ad3459ddb95e271c7167bc097"
 dependencies = [
  "bytecheck",
  "bytes",
@@ -11744,7 +11719,7 @@ dependencies = [
 [[package]]
 name = "rkyv_derive"
 version = "0.8.18"
-source = "git+https://github.com/glebpom/rkyv.git?rev=868fa9c3c268560ad3459ddb95e271c7167bc097#868fa9c3c268560ad3459ddb95e271c7167bc097"
+source = "git+https://github.com/nervix-io/rkyv.git?rev=868fa9c3c268560ad3459ddb95e271c7167bc097#868fa9c3c268560ad3459ddb95e271c7167bc097"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -11817,13 +11792,13 @@ dependencies = [
 
 [[package]]
 name = "rpassword"
-version = "7.5.5"
+version = "8.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fa2c5d9304b618df61ff17f3d3485c6e1854a3d94902a49abbb8d43dfbe0464"
+checksum = "31faf93cc417e2ac862450bc241c6ec2453ad2e35cf3a6721e5fd5617ef6de8f"
 dependencies = [
  "libc",
  "rtoolbox",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -11887,14 +11862,14 @@ dependencies = [
  "proc-macro2-diagnostics 0.11.0",
  "quote",
  "syn 3.0.10",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
 name = "rtoolbox"
-version = "0.0.6"
+version = "0.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a1efe12a1469752d0e6ff5ebec0b6ef4924cc5c4c71046b0ec730040535819d"
+checksum = "7166875aabc88ac462caab8975ae8ff94c01b918f155865ff1f86a654333a7b3"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -11909,7 +11884,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
 ]
@@ -11938,7 +11913,7 @@ dependencies = [
  "rustls-native-certs",
  "rustls-pki-types",
  "rustls-webpki",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -12019,15 +11994,15 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -12209,7 +12184,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "554aa12c59a0030f9b96ef955b83d07932371bbec0da172b6fac351da64b5c7e"
 dependencies = [
  "arraydeque",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -12347,7 +12322,7 @@ dependencies = [
  "rand 0.10.5",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
  "url",
  "uuid",
@@ -12472,7 +12447,7 @@ checksum = "f3faaf9e727533a19351a43cc5a8de957372163c7d35cc48c90b75cdda13c352"
 dependencies = [
  "percent-encoding",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -12565,7 +12540,7 @@ dependencies = [
  "serde_json",
  "serde_qs",
  "server_fn_macro_default",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "throw_error",
  "url",
  "wasm-bindgen",
@@ -13007,9 +12982,9 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "siphasher"
-version = "1.0.5"
+version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54b968a05db2b6e4775083dace666558c5ebb5fce602385006c48dfe8d68454e"
+checksum = "cec46f711611ccc34f2e73b2c8a1ae785dc993c84467a374c7f9f70cc30acfb5"
 
 [[package]]
 name = "slab"
@@ -13028,9 +13003,9 @@ dependencies = [
 
 [[package]]
 name = "smallvec"
-version = "1.16.6"
+version = "1.16.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3244542535d5de959d90ec55d1b5ff0fd2bb7b1310223907d5f11932847f7b59"
+checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 dependencies = [
  "serde",
 ]
@@ -13153,7 +13128,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-stream",
  "tracing",
@@ -13222,7 +13197,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "sqlx-core",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -13257,7 +13232,7 @@ dependencies = [
  "smallvec",
  "sqlx-core",
  "stringprep",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "whoami",
 ]
@@ -13282,7 +13257,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "sqlx-core",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tracing",
  "url",
 ]
@@ -13538,7 +13513,7 @@ version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "128925b60d8c5ab4fb7f7e47cb6696f1952f753f3120e240b53acc7484b9a373"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
 ]
 
@@ -13734,7 +13709,7 @@ dependencies = [
  "serde_json",
  "serde_with",
  "tar",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -13763,11 +13738,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.24",
 ]
 
 [[package]]
@@ -13783,9 +13758,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -14378,7 +14353,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "sha1 0.10.7",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -14396,7 +14371,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "sha1 0.11.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -14458,11 +14433,11 @@ dependencies = [
 
 [[package]]
 name = "typed-builder"
-version = "0.24.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "141038ce12f2a949c5272e841828f21de9033ad0016b72c8543c0e0e066a67b8"
+checksum = "5e6619d85bf6e929bd602f18127b6101df6f9aa6d03104d4d2a74da6ebfd649c"
 dependencies = [
- "typed-builder-macro 0.24.0",
+ "typed-builder-macro 0.24.1",
 ]
 
 [[package]]
@@ -14500,9 +14475,9 @@ dependencies = [
 
 [[package]]
 name = "typed-builder-macro"
-version = "0.24.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eab989f9f1753d8988eb697cff80ab58dae2d28a0dfd27cfc9b5fbad8023b01"
+checksum = "b6bcdf80cc87e234c4bfd68f577af7c0fa6950ce70545e58c9a9dee6d694a203"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -14791,15 +14766,26 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
-version = "1.29.3"
+version = "1.30.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
+checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
  "rand 0.10.5",
  "serde_core",
+ "uuid-rng-internal",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "uuid-rng-internal"
+version = "1.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d90d96a7f8195eef73b28dbfe2934da0b4c8b605407bf8c6abd58d7e00ed68cb"
+dependencies = [
+ "getrandom 0.4.4",
+ "rand 0.10.5",
 ]
 
 [[package]]
@@ -15175,7 +15161,7 @@ dependencies = [
  "pulley-interpreter",
  "smallvec",
  "target-lexicon",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "wasmparser 0.258.3",
  "wasmtime-environ",
  "wasmtime-internal-core",
@@ -15774,7 +15760,7 @@ dependencies = [
  "nom 7.1.3",
  "oid-registry",
  "rusticata-macros",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
 ]
 
@@ -15867,7 +15853,7 @@ dependencies = [
  "seahash",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.24",
  "time",
  "tokio",
  "url",
@@ -15879,7 +15865,7 @@ version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8feb00c783a66abad34c225271e18b59ac7d09f6f294a90c8643262a2c49d2c1"
 dependencies = [
- "zstd-safe 8.4.0",
+ "zstd-safe 8.5.0",
 ]
 
 [[package]]
@@ -16006,9 +15992,9 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "9.10.0"
+version = "9.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9fffaf455379727f22cc7e9c3cbb53957829e61d7d92d8462d626e7f9114d304"
+checksum = "2818a6b0a5ec71ca380f55ac6af397b26bfdb8e3764115e2e628245e096a6611"
 dependencies = [
  "constant_time_eq",
  "crc32fast",
@@ -16068,18 +16054,18 @@ dependencies = [
 
 [[package]]
 name = "zstd-safe"
-version = "8.4.0"
+version = "8.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9b09bddd92c53b91833f4df03e0ea07e02d8367cfcd15a3b9acda94fc273f793"
+checksum = "0f95732a2aa71ff534f91aeeab9563307c63f6cf74e84c6dac899e6bcdec8fcc"
 dependencies = [
  "zstd-sys",
 ]
 
 [[package]]
 name = "zstd-sys"
-version = "2.2.0+zstd.1.6.0"
+version = "2.2.1+zstd.1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3f4089cda6dda4dc43c43dd9f8964140064fd2f752f3da46c3a483c3c175160"
+checksum = "f2942abde77c8e89708627091e1001f664c8f50e4979ca99d0d30a4ee5f40127"
 dependencies = [
  "cc",
  "pkg-config",

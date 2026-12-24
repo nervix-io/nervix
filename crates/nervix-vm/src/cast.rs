@@ -119,9 +119,8 @@ impl CastTarget {
         }
     }
 
-    /// How a conditional arm executes the cast of a value held in a register of type `value`: a
-    /// cast that reads or writes text, of a scalar or of every element of a list, parses or
-    /// formats each selected row, and every other cast converts the whole batch.
+    /// How a conditional arm executes the cast of a value held in a register of type `value`.
+    /// List elements follow the same rule as their scalar conversion.
     pub(crate) fn arm_execution(&self, value: RegisterType) -> ArmExecution {
         match self {
             Self::Scalar(target) => cast_arm_execution(value, *target),
@@ -154,6 +153,8 @@ pub(crate) enum CastRefusal {
     /// A `DURATION` and a value of another type, which no conversion joins.
     #[error("a DURATION converts to no other type, and no other type converts to a DURATION")]
     Duration,
+    #[error("DECIMAL cannot convert directly to or from BOOL or DATETIME")]
+    DecimalBooleanDatetime,
     /// A list converted to a scalar type, `STRING` included.
     #[error("an ARRAY or VEC value converts only to an ARRAY or VEC type")]
     ListToScalar,
@@ -200,6 +201,18 @@ impl ConversionKind {
         }
         if value_register == RegisterType::Duration || target_register == RegisterType::Duration {
             return Err(CastRefusal::Duration);
+        }
+        if matches!(
+            (value_register, target_register),
+            (
+                RegisterType::Decimal(_),
+                RegisterType::Boolean | RegisterType::Datetime
+            ) | (
+                RegisterType::Boolean | RegisterType::Datetime,
+                RegisterType::Decimal(_)
+            )
+        ) {
+            return Err(CastRefusal::DecimalBooleanDatetime);
         }
         let value_is_number = value.is_numeric();
         let target_is_number = target.is_numeric();

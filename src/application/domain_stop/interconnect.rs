@@ -1,76 +1,80 @@
-//! A node's answers to the leader's stop drain and stop report requests.
+//! A node's answers to the questions of the leader's stop owner: the steps of a stop's drain, and
+//! the report of what its teardown cut.
 //!
 //! Layer: control plane.
-//! - **Owns.** Accepting the stop's requests only from the current leader, and answering them
-//!   from this node's runtime.
-//! - **Depends on.** The stop wire contracts, consensus leadership and the runtime's stop view and
-//!   cut ledger.
-//! - **Must not know.** How the stop's owner decides from the views.
+//! - **Owns.** Taking the stop's questions only from a coordinator this node sees leading, and
+//!   answering them from this node's runtime as each step asks.
+//! - **Depends on.** The stop's question contracts, consensus leadership and the runtime's stop
+//!   steps and cut ledger.
+//! - **Must not know.** How the drain exchange carries the questions, or how the stop's owner
+//!   decides from the views.
 
-use error_stack::Report;
 use nervix_interconnect::{
-    HandlerRegistrationError, RemoteOperationFailure, RemoteOperationSubject, Transport,
-    domain_stop::{StopDrainRequest, StopDrainStatus, StopReportAnswer, StopReportRequest},
+    RemoteOperationFailure,
+    domain_stop::{StopDrainStatus, StopDrainStep, StopReportAnswer},
 };
 use nervix_models::{ClusterNodeName, DomainName};
 
-use crate::application::session_service::SessionServiceImpl;
+use crate::{application::session_service::SessionServiceImpl, runtime::Runtime};
 
-fn not_from_the_leader(domain: &DomainName) -> RemoteOperationFailure {
-    RemoteOperationFailure::failed(
-        RemoteOperationSubject::domain(domain),
-        "the stop's owner is not the current leader".to_string(),
-    )
+/// Takes the `step` of `domain`'s stop drain on the node that runs `runtime`, announcing each new
+/// view to `progress`, and returns the view the step settled on.
+///
+/// The settling step comes after every node confirmed that nothing moves on it. An acknowledgement
+/// one of them sent before that has left the sender's count once this node queued it, and shows in
+/// no count here until this node applied it. So the step first waits for `applied`, which ends
+/// once this node applied everything its peers were told had arrived, and only then reads.
+pub(super) async fn take_drain_step(
+    runtime: &Runtime,
+    applied: impl Future<Output = ()>,
+    domain: &DomainName,
+    step: StopDrainStep,
+    progress: impl FnMut(StopDrainStatus),
+) -> StopDrainStatus {
+    match step {
+        StopDrainStep::Release => match runtime.release_stopping_domain(domain, progress).await {},
+        StopDrainStep::Confirm => runtime.confirm_stopping_domain(domain),
+        StopDrainStep::Settle => {
+            applied.await;
+            runtime.settle_stopping_domain(domain, progress).await
+        }
+    }
 }
 
 impl SessionServiceImpl {
-    pub(in crate::application) fn register_domain_stop_handlers(
+    /// Holds the `step` of `domain`'s stop drain that `coordinator` asks, once this node sees it
+    /// leading, announcing each new view to `progress`, and answers once the step settles. The
+    /// release step stands, so it answers only when its node stops observing the leadership.
+    ///
+    /// A node that has not applied the stopping record yet still runs its intake, so its view
+    /// reports its ingestors as admitting and the drain cannot rest on its work.
+    pub(in crate::application) async fn answer_stop_drain(
         &self,
-        interconnect: &Transport,
-    ) -> Result<(), Report<HandlerRegistrationError>> {
-        let drain = self.clone();
-        interconnect.register_handler::<StopDrainRequest, _, _>(move |context, request| {
-            let service = drain.clone();
-            let peer = context.peer_node_id().clone();
-            async move { service.handle_stop_drain_request(&peer, request).await }
-        })?;
-        let report = self.clone();
-        interconnect.register_handler::<StopReportRequest, _, _>(move |context, request| {
-            let service = report.clone();
-            let peer = context.peer_node_id().clone();
-            async move { service.handle_stop_report_request(&peer, request).await }
-        })?;
-        Ok(())
-    }
-
-    /// Takes the drain step the leader asks and reports the stopping domain as this node reads
-    /// it. A node that has not applied the stopping record yet still runs its intake, and reports
-    /// its ingestors as admitting, so the drain cannot rest on its work.
-    pub(super) async fn handle_stop_drain_request(
-        &self,
-        peer: &ClusterNodeName,
-        request: StopDrainRequest,
+        coordinator: &ClusterNodeName,
+        domain: &DomainName,
+        step: StopDrainStep,
+        progress: impl FnMut(StopDrainStatus),
     ) -> Result<StopDrainStatus, RemoteOperationFailure> {
-        if self.inner.consensus.current_leader().await.as_ref() != Some(peer) {
-            return Err(not_from_the_leader(&request.domain));
-        }
-        Ok(self
-            .inner
-            .runtime
-            .stop_drain_status(&request.domain, request.action))
+        self.wait_for_leading_coordinator(coordinator, domain)
+            .await?;
+        let applied = self.inner.interconnect.wait_until_incoming_applied();
+        Ok(take_drain_step(&self.inner.runtime, applied, domain, step, progress).await)
     }
 
-    pub(super) async fn handle_stop_report_request(
+    /// Answers what this node's teardown cut for the stop that ended `domain` at `start_version`,
+    /// once this node sees `coordinator` leading and the teardown ended.
+    pub(in crate::application) async fn answer_stop_report(
         &self,
-        peer: &ClusterNodeName,
-        request: StopReportRequest,
+        coordinator: &ClusterNodeName,
+        domain: &DomainName,
+        start_version: u64,
     ) -> Result<StopReportAnswer, RemoteOperationFailure> {
-        if self.inner.consensus.current_leader().await.as_ref() != Some(peer) {
-            return Err(not_from_the_leader(&request.domain));
-        }
+        self.wait_for_leading_coordinator(coordinator, domain)
+            .await?;
         Ok(self
             .inner
             .runtime
-            .stop_report(&request.domain, request.start_version))
+            .stop_report_once_torn_down(domain, start_version)
+            .await)
     }
 }

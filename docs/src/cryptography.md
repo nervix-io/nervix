@@ -52,7 +52,9 @@ algorithm identities: exact names, IANA identifiers, alias membership and bounde
 selections. Models, settings and the browser console share those typed identities without a
 native TLS or runtime dependency. `nervix-tls`, in `crates/tls`, is the engine that publishes a
 node's committed outward algorithm pair and caches the connection configurations new connections
-capture; it takes every provider from `nervix-crypto`.
+capture; it takes every provider from `nervix-crypto`. It also reads the PEM text of TLS files with
+the maintained parser and says what is wrong with one by the [kind of its
+damage](./errors-and-diagnostics.md#tls-files), never by what it holds.
 
 No other Nervix crate implements cryptography or builds or installs a provider. [The
 check](#the-check-and-the-count) refuses an authored use of another implementation anywhere in
@@ -264,9 +266,11 @@ facts; private cluster keys never enter its Row sections.
 does not depend on which digest byte differs; the width is public.
 
 The boundary's random fill returns only a complete value. AWS-LC's `RAND_bytes` contract aborts
-if sufficient entropy cannot be obtained, and otherwise returns success; it provides no partial,
-default or deterministic substitute. The transport still accepts an environment-owned entropy
-callback for deterministic simulation, without changing the production cryptographic generator.
+if sufficient entropy cannot be obtained and otherwise returns success. An unexpected error
+returned to Rust takes the immediate process exit path. A controlled exit uses status `1`,
+including before the runtime starts. An abort in the provider keeps the operating system's
+termination signal. The transport's deterministic simulation callback belongs to the simulation
+and production draws from AWS-LC. [AWS-LC random generator contract](https://aws.github.io/aws-lc/rand.h.html)
 
 ## Password Credentials
 
@@ -377,6 +381,11 @@ pinned to immutable commits. The published `nkeys` signer remains an independent
 interoperability oracle and scenario fixture, outside the release product graph. This arrangement
 adds no non-AWS-LC cryptography edge. Seed decoding clears both its intermediate record and its
 returned bytes; neither the codec nor credentials parser includes secret values in refusals.
+
+Review codec updates in the organization's NKey fork and merge them into `nervix-integration`.
+When updating the upstream version, merge the chosen release into that branch. Run the
+format-only and default/XKey test suites, then update the immutable Nervix pin and lockfile
+together. [Maintained NKey branch](https://github.com/nervix-io/nkeys/tree/nervix-integration)
 
 The signing operation lives in `nervix_crypto::ed25519`.
 `crates/connectors/nats/src/client/authentication.rs` owns wire decoding and maps the boundary's
@@ -513,6 +522,15 @@ credential, and its transport and the vault connection use the Nervix outbound T
 The wrapped document's binding authenticates the exact vault key version and tenant. The
 offline CLI never uses the key identifier in a document as a network destination.
 
+HashiCorp Vault Transit wrapping uses the provisioned `aes256-gcm96` key at that service: Transit's
+`datakey/plaintext` operation generates a fresh metadata secret, and `encrypt` and `decrypt` wrap and
+open an existing one, so the secret travels to the configured Vault address over TLS. That HTTPS
+client takes the Nervix outbound TLS policy and trusts only the certificate authorities of the
+provider's declared CA file. The request body and answer that carry the secret, and the token, are
+held in buffers that never grow and are cleared when dropped; the copies the HTTP and TLS stack makes
+are outside that reach. The wrapped document's binding authenticates the key's mount and namespace,
+and a document never names a network destination.
+
 Google Cloud KMS wrapping uses `GOOGLE_SYMMETRIC_ENCRYPTION` at that service. Nervix generates the
 metadata secret through AWS-LC and sends it to the configured Cloud KMS endpoint over TLS within the
 outward policy. The workload's token comes from its metadata server over that server's link-local
@@ -552,6 +570,7 @@ preserves their digest bytes, ordering, prefixes and stored representations.
 | `crates/client-core/src/restore.rs` and `crates/web-console/src/backup_dialog/restore_stream.rs`: `measure_archive` | Bind a restore attempt to the operator-selected file's bytes. The digest does not authenticate the file or authorize a restore. |
 | `src/resource.rs`: archive staging, bundle construction, extraction and manifest checksums | Identify immutable content and detect mismatched copies. The authenticated user and committed catalog own the upload; the interconnect authenticates replicas. Archives and manifests are not signed. |
 | `src/runtime/snapshot_staging.rs` and `snapshot_staging/encoding.rs` | Identify and measure an immutable staged artifact for its selected checkpoint or archive section. Staging ownership and the selected descriptor determine where it belongs. |
+| `src/runtime/reorderer_state/fixture.rs`: `ReordererCopy::into_bytes` | Check in tests that a staged copy of held rows reads back as the bytes its artifact recorded. The fixture owns both sides. |
 | `src/runtime/state_checkpoint_transfer.rs` | Compare fetched bytes with the exact descriptor selected over the authenticated interconnect. Peer and placement admission are independent. |
 | `src/runtime/state_store.rs` and `src/runtime/state_store/{generation,checkpoint_reader,checkpoint_stream,copies,backup}.rs` | Check segmented checkpoint consistency against node-owned metadata during reading, publication, receipt and restore, and name each chunk set by its digest so two copies of one revision never share chunks. The database and installation authority select the generation, and the authenticated interconnect delivers a received copy's description; the digest does not authenticate an adversarially rewritten store. |
 | `crates/models/src/schema_fingerprint.rs` and `src/registry/graph.rs` | Identify schema-dependent state and domain-start generations. Configuration admission and schema validation happen independently. |
@@ -582,7 +601,8 @@ mismatched transfer bodies inside authenticated node requests. The existing chec
 owner computes and verifies them under bounded execution and memory admission.
 
 The inferencer model identity in `src/registry/execution_revision.rs` uses the boundary's SHA-256
-over the resource, pinned version, file and ordered `STATE` declarations. This is a non-security
+over the resource, pinned version, file, state declaration (`STATE SCHEMA`, `INITIALIZE` and
+`SAVE`) and the `INPUTS` bindings that read state. This is a non-security
 cache and placement identity; it neither authenticates model contents nor authorizes a resource.
 The vocabulary carries only the resulting `InferencerModelFingerprint` bytes.
 
@@ -997,11 +1017,12 @@ stopped the operation before its effect. For a non-security or unreachable opera
 call path or build and configuration evidence that justifies the classification. A checksum
 with a documented non-security purpose needs no approved-service indication.
 
-For the optional ONNX engine, exercise the CPU provider and the CUDA provider where the image
-ships it. Observe the native dependencies the providers load as well as the main model library.
-The FIPS server refuses a configured replacement path before it opens the library. A successful
-run must still identify the actual packaged bytes and the provider libraries from the image
-identified by its digest. Mounted replacements for image files fall outside the reviewed
+For the ONNX engine, which every server loads at startup whether or not it runs an inferencer,
+exercise the CPU provider and the CUDA provider where the image ships it. Observe the native
+dependencies the providers load as well as the main model library; the server loads all of them
+before it serves, and none afterwards. The FIPS server refuses a configured replacement path before
+it opens the library, and so refuses to start. A successful run must still identify the actual
+packaged bytes and the provider libraries from the image identified by its digest. Mounted replacements for image files fall outside the reviewed
 deployment. See [Detected node properties](node-settings.md#detected-properties).
 
 The official engine also carries its own HTTPS client, a static libcurl with mbedTLS, for its
@@ -1022,6 +1043,10 @@ an approved service or an exercised refusal before it can take effect.
 For offline Azure metadata provisioning, exercise the vault and Microsoft Entra HTTPS
 connections from the packaged CLI and record the negotiated TLS parameters. The deployment
 qualifies the configured Azure Key Vault service and key for its RSA-OAEP-256 operations.
+
+For offline Vault metadata provisioning, exercise the Vault HTTPS connection from the packaged CLI
+and record the negotiated TLS parameters. The deployment qualifies the configured Vault server and
+its Transit key for its `aes256-gcm96` operations.
 
 For offline AWS KMS metadata provisioning, the deployment qualifies the configured AWS KMS endpoint
 and key, the credential sources the SDK's default chain reaches and the SDK's request signing, as

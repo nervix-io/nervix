@@ -43,6 +43,10 @@ pub enum FailureKind {
     Closed = 11,
     Interrupted = 12,
     ReopenRequired = 13,
+    /// A panic in the Nervix client poisoned the session, or failed a call on a value that belongs
+    /// to none: a defect in the client, never an outcome of the call. Every later call on the
+    /// session fails with it. Stop the process.
+    Fatal = 14,
 }
 
 /// A failed call, as a host reads it.
@@ -92,6 +96,17 @@ impl Failure {
 
     pub fn deadline() -> Self {
         Self::new(FailureKind::Deadline, "the call's deadline passed")
+    }
+
+    /// The failure a panic in the client's own code in `work` gives a call.
+    pub fn fatal(work: &str) -> Self {
+        Self::new(
+            FailureKind::Fatal,
+            format!(
+                "a defect in the Nervix client ended this session in {work}; the session cannot \
+                 be used again, and the process should stop"
+            ),
+        )
     }
 
     /// Names the command the failure concerns, so a host can recover its outcome.
@@ -179,6 +194,7 @@ impl Failure {
             | ClientError::ReplyKindMismatch { .. }
             | ClientError::UploadIdentityMismatch { .. } => FailureKind::Protocol,
             ClientError::SessionClosed => FailureKind::Closed,
+            ClientError::Fatal { .. } => FailureKind::Fatal,
             ClientError::ConsumerSessionUnavailable => FailureKind::Connect,
             ClientError::BackupDownload { .. } => {
                 let download = report.downcast_ref::<BackupDownloadError>().assured(
@@ -206,6 +222,7 @@ impl Failure {
             | ProducerError::TooManyRows { .. }
             | ProducerError::Encode => FailureKind::InvalidArgument,
             ProducerError::SessionUnavailable => FailureKind::Connect,
+            ProducerError::Fatal => FailureKind::Fatal,
         }
     }
 
@@ -398,6 +415,26 @@ mod call_cancellation_tests {
             "the cancellation stays in the reported chain: {}",
             admitted.message()
         );
+    }
+
+    /// A producer whose session a panic poisoned refuses a new batch. The host sees the kind every
+    /// other call on that session fails with, and the message names the work that panicked.
+    #[test]
+    fn a_batch_refused_by_a_poisoned_session_is_a_fatal_failure() {
+        let failure = Failure::from(
+            Report::new(ClientError::Fatal {
+                work: "a producer's delivery",
+            })
+            .change_context(ProducerError::Fatal),
+        );
+        assert_eq!(failure.kind(), FailureKind::Fatal);
+        assert!(
+            failure.message().contains("a producer's delivery"),
+            "the message names the work: {}",
+            failure.message()
+        );
+        assert_eq!(failure.execution_reference(), None);
+        assert_eq!(failure.open_refusal(), None);
     }
 
     #[test]

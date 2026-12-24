@@ -11,7 +11,7 @@
 
 use std::{ptr, slice};
 
-use nervix_client_host::{Failure, FieldType, Part};
+use nervix_client_host::{Failure, FieldType, Part, SessionBoundary};
 use nervix_primitives::sync::Arc;
 
 /// Reads a field type a host passed as an `nx_type`.
@@ -215,3 +215,140 @@ pub(crate) fn outcome(result: Result<(), Failure>) -> *mut Failure {
         Err(failure) => into_handle(failure),
     }
 }
+
+/// What a panic in a call of this library names in the fatal failure.
+const CALL: &str = "a call of the C binding";
+
+/// Runs one fallible call of the C ABI under the client boundary: a call on a poisoned session
+/// fails, and a panic in the call fails it with the fatal failure, poisoning `session` when the
+/// call has one. A panic never crosses into the host.
+pub(crate) fn guarded(
+    session: Option<SessionBoundary>,
+    call: impl FnOnce() -> *mut Failure,
+) -> *mut Failure {
+    let entered = nervix_client_host::enter(
+        session.as_ref(),
+        CALL,
+        |fatal| fatal,
+        || Ok::<_, Failure>(call()),
+    );
+    match entered {
+        Ok(failure) => failure,
+        Err(fatal) => outcome(Err(fatal)),
+    }
+}
+
+/// Runs one call of the C ABI that has no failure to report under the client boundary: a panic in
+/// the call returns the type's neutral value and poisons `session`, so the next call on it that
+/// can fail reports the fatal failure.
+pub(crate) fn guarded_value<T: Neutral>(
+    session: Option<SessionBoundary>,
+    call: impl FnOnce() -> T,
+) -> T {
+    nervix_client_host::enter_infallible(session.as_ref(), CALL, T::neutral(), call)
+}
+
+/// The session a call on `handle` is made on, when the handle is a live session or something
+/// opened on one, and nothing for a null handle.
+///
+/// # Safety
+///
+/// A non-null `handle` is live, as the header requires of the call.
+pub(crate) unsafe fn boundary_of<T: OnSession>(handle: *const T) -> Option<SessionBoundary> {
+    // SAFETY: the caller upholds this function's contract.
+    unsafe { handle.as_ref() }.map(OnSession::boundary)
+}
+
+/// A handle opened on a session, whose calls a panic poisons the session of.
+pub(crate) trait OnSession {
+    fn boundary(&self) -> SessionBoundary;
+}
+
+impl OnSession for nervix_client_host::Session {
+    fn boundary(&self) -> SessionBoundary {
+        nervix_client_host::Session::boundary(self)
+    }
+}
+
+impl OnSession for nervix_client_host::Producer {
+    fn boundary(&self) -> SessionBoundary {
+        nervix_client_host::Producer::boundary(self)
+    }
+}
+
+impl OnSession for nervix_client_host::Consumer {
+    fn boundary(&self) -> SessionBoundary {
+        nervix_client_host::Consumer::boundary(self)
+    }
+}
+
+impl OnSession for nervix_client_host::Delivery {
+    fn boundary(&self) -> SessionBoundary {
+        nervix_client_host::Delivery::boundary(self)
+    }
+}
+
+/// The value a call with no failure to report returns after a panic. Each is the most cautious
+/// reading of its kind: nothing, closed, unknown, interrupted, suspended or failed.
+pub(crate) trait Neutral {
+    fn neutral() -> Self;
+}
+
+impl Neutral for () {
+    fn neutral() -> Self {}
+}
+
+impl Neutral for bool {
+    fn neutral() -> Self {
+        false
+    }
+}
+
+macro_rules! neutral_zero {
+    ($($kind:ty),*) => {
+        $(impl Neutral for $kind {
+            fn neutral() -> Self {
+                0
+            }
+        })*
+    };
+}
+neutral_zero!(u32, u64, i64, usize);
+
+impl<T> Neutral for *mut T {
+    fn neutral() -> Self {
+        ptr::null_mut()
+    }
+}
+
+impl<T> Neutral for *const T {
+    fn neutral() -> Self {
+        ptr::null()
+    }
+}
+
+macro_rules! neutral_kind {
+    ($($kind:ident => $variant:ident),* $(,)?) => {
+        $(impl Neutral for nervix_client_host::$kind {
+            fn neutral() -> Self {
+                Self::$variant
+            }
+        })*
+    };
+}
+neutral_kind!(
+    FailureKind => Fatal,
+    EndpointState => Closed,
+    SubmissionResult => OutcomeUnknown,
+    StopEnding => Completed,
+    NoticeLevel => Error,
+    NoticeKind => Runtime,
+    EventKind => Interrupted,
+    EntityLabelViewKind => Committed,
+    Disposition => OutcomeUnknown,
+    CompletionStatus => LookupFailed,
+    ClockState => Stopped,
+    ClockEventKind => Interrupted,
+    Admission => Suspended,
+    StateChangeOperation => Delete,
+);

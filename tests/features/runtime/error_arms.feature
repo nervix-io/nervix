@@ -188,8 +188,8 @@ Feature: Error arms
       | junction     | 3            | PARAMETRIZED BY by_tenant | CREATE JUNCTION handling FROM readings PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                                                |
       | deduplicator | 1            | PARAMETRIZED BY by_tenant | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON SCHEMA handling_key INHERIT id MAX TIME 10m PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor |
       | deduplicator | 3            | PARAMETRIZED BY by_tenant | CREATE DEDUPLICATOR handling FROM readings DEDUPLICATE ON SCHEMA handling_key INHERIT id MAX TIME 10m PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor |
-      | reorderer    | 1            | PARAMETRIZED BY by_tenant | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                    |
-      | reorderer    | 3            | PARAMETRIZED BY by_tenant | CREATE REORDERER handling FROM readings BY input.id MAX TIME 100ms PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor                                    |
+      | reorderer    | 1            | PARAMETRIZED BY by_tenant | CREATE REORDERER handling FROM readings BY SCHEMA handling_key INHERIT id MAX TIME 100ms PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor              |
+      | reorderer    | 3            | PARAMETRIZED BY by_tenant | CREATE REORDERER handling FROM readings BY SCHEMA handling_key INHERIT id MAX TIME 100ms PARAMETRIZED BY by_tenant TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor              |
       | reingestor   | 1            | UNPARAMETRIZED            | CREATE REINGESTOR handling FROM readings TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor UNPARAMETRIZED                                                                         |
       | reingestor   | 3            | UNPARAMETRIZED            | CREATE REINGESTOR handling FROM readings TO ratios INHERIT tenant, id SET ratio = 10 / input.divisor UNPARAMETRIZED                                                                         |
 
@@ -1101,7 +1101,7 @@ Feature: Error arms
         FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR rolling_readings FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES PARAMETRIZED BY by_tenant
-        TO ratios SET ratio = 100 / SUM(input.value)
+        TO ratios SET ratio = 100 / SUM::< I64 >(input.value)
           ON EVALUATION ERROR RETHROW
         TO totals SET total = SUM(input.value);
       CREATE SUBSCRIPTION watch_totals TO totals;
@@ -1188,7 +1188,7 @@ Feature: Error arms
         TO readings INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE WINDOW PROCESSOR ratio_window FROM readings
         WIDTH 2 MESSAGES STEP 1 MESSAGES UNPARAMETRIZED
-        TO ratios SET total = SUM(input.value), ratio = 100 / SUM(input.value)
+        TO ratios SET total = SUM(input.value), ratio = 100 / SUM::< I64 >(input.value)
           <arm>;
       CREATE SUBSCRIPTION watch_ratios TO ratios;
       START;

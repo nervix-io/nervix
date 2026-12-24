@@ -53,9 +53,20 @@ Feature: Web console visual emitter creation
     And selector ".create-emitter-request-headers > div:nth-of-type(2) .create-emitter-request-header-name" is filled with "authorization"
     And selector ".create-emitter-request-headers > div:nth-of-type(2) .create-emitter-request-header-value" is filled with "secret.visual_token"
     And selector ".create-emitter-request-headers > div:nth-of-type(2) .create-emitter-request-header-secret" is clicked
+    Then selector ".create-emitter-response-arms .create-response-arm-statuses" exists
+    When selector ".create-emitter-response-arms .create-response-arms-add" is clicked
+    And selector ".create-emitter-response-arms > div:nth-of-type(2) .create-response-arm-statuses" is filled with "409, 422"
+    And selector ".create-emitter-response-arms > div:nth-of-type(2) [data-outcome='REFUSED']" is clicked
+    And selector ".create-emitter-response-arms .create-response-any [data-outcome='REFUSED']" is clicked
+    And selector ".create-emitter-option-choices [data-choice='WHERE JAQ']" is clicked
+    Then selector ".create-emitter-response-arms .create-response-body-format [data-format='JSON'].active" exists
+    When selector ".create-emitter-response-arms .create-response-body-format [data-format='YAML']" is clicked
+    And selector ".create-emitter-response-arms .create-response-body-size" is filled with "64KiB"
+    And selector ".create-emitter-response-arms > div:nth-of-type(2) .create-response-arm-matcher" is filled with ".duplicate"
+    And selector ".create-emitter-response-arms > div:nth-of-type(2) .create-response-arm-code" is filled with ".code"
     And selector ".create-emitter-flush [data-flush='immediate']" is clicked
     Then selector ".create-preview" contains "CREATE HTTP REQUEST EMITTER visual_http_output"
-    And selector ".create-preview" contains "TO visual_api METHOD 'POST' PATH '/visual' HEADERS { 'x-visual' = 'created visually', 'authorization' = CLIENT SECRET 'secret.visual_token' }"
+    And selector ".create-preview" contains "TO visual_api METHOD 'POST' PATH '/visual' HEADERS { 'x-visual' = 'created visually', 'authorization' = CLIENT SECRET 'secret.visual_token' } RESPONSE FORMAT YAML MAX RESPONSE SIZE 64KiB ON RESPONSE 2xx OK ON RESPONSE 409, 422 WHERE JAQ '.duplicate' REFUSED CODE JAQ '.code' ON RESPONSE ANY REFUSED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked
@@ -461,6 +472,8 @@ Feature: Web console visual emitter creation
     When selector ".create-emitter-input [data-value='visual_input']" is clicked
     And selector ".create-emitter-method" is filled with "POST"
     And selector ".create-emitter-path" is filled with "/visual"
+    # A new form retries every answer that is not a success; this service's 422 is a refusal.
+    And selector ".create-emitter-response-arms .create-response-any [data-outcome='REFUSED']" is clicked
     And selector ".create-emitter-publishing [data-mode='ACK']" is clicked
     And selector ".create-emitter-retry-backoff" is filled with "100ms"
     And selector ".create-emitter-retry-max" is filled with "1s"
@@ -485,6 +498,7 @@ Feature: Web console visual emitter creation
     Then selector ".create-preview" contains "CREATE HTTP REQUEST EMITTER visual_http_output"
     And selector ".create-preview" contains "ON REFUSED ERROR WHERE error.operation = 'publish' SEND TO visual_errors SET reason = error.message"
     And selector ".create-preview" contains "ON ANY ERROR LOG RETHROW"
+    And selector ".create-preview" contains "ON RESPONSE 2xx OK ON RESPONSE ANY REFUSED"
     When selector ".create-submit" is clicked
     Then selector ".create-status" contains "Completed"
     When selector ".create-close" is clicked

@@ -22,16 +22,20 @@ use error_stack::Report;
 use nervix_models::{
     ChangeDependencies, ClusterNodeIncarnation, ClusterNodeName, ClusterParameterRecord,
     CommittedNodeRecord, DomainName, DomainPlacement, DomainSchedule, DomainState, DomainStatus,
-    DomainWrites, EntityLabels, ModelKind, ModelsWrite, NodeRef, NodeUnitRef, PlacementGroup,
-    RecordGeneration, ResourceName, ScheduledDomain, ScheduledNode, UnitWrite,
+    DomainWrites, EntityLabels, HostnameClaim, ModelKind, ModelsWrite, NodeRef, NodeUnitRef,
+    PlacementGroup, RecordGeneration, ResourceName, ScheduledDomain, ScheduledNode, UnitWrite,
+    VhostName,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     ConsensusConflict, DomainResourcePlanningInputs, ScheduleTopologyInputs, StateMachineData,
-    schedule_records::ScheduleRecords,
+    hostname_owners::vhosts_of, schedule_records::ScheduleRecords,
 };
+
+mod domain_records;
+pub use domain_records::DomainRecords;
 
 /// The generation of every record a captured schedule was read from.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -84,6 +88,14 @@ impl DomainPlanningInputs {
     /// The domain's Models.
     pub fn schedule(&self) -> Option<&DomainSchedule> {
         Some(&self.scheduled.as_deref()?.schedule)
+    }
+
+    /// The Models the domain's committed schedule holds, empty for a domain without one.
+    pub fn committed_models(&self) -> nervix_models::ModelIndex {
+        match self.schedule() {
+            Some(schedule) => schedule.models(),
+            None => nervix_models::ModelIndex::new(),
+        }
     }
 
     /// Where the domain's units run.
@@ -341,6 +353,23 @@ pub enum DomainReadConflict {
     },
     #[error("domain '{}' cluster parameters changed", .0.as_str())]
     Parameters(DomainName),
+    /// A vhost of the change claims a hostname that a vhost of another domain began to serve after
+    /// the change was planned.
+    #[error(
+        "vhost '{}' in domain '{}' claims hostname '{hostname}', which vhost '{}' in domain '{}' \
+         now serves",
+        .vhost.as_str(),
+        .domain.as_str(),
+        .owner_vhost.as_str(),
+        .owner_domain.as_str()
+    )]
+    Hostname {
+        domain: DomainName,
+        vhost: VhostName,
+        hostname: String,
+        owner_domain: DomainName,
+        owner_vhost: VhostName,
+    },
 }
 
 /// One change of a domain's schedule: what it depends on and what it writes.
@@ -972,13 +1001,47 @@ impl StateMachineData {
                 }));
             }
         }
-        match self.schedule.after(domain, &change.writes) {
+        if let Some(claim) = self.hostname_claim(change) {
+            return Err(Report::new(ConsensusConflict::DomainReads {
+                cause: DomainReadConflict::Hostname {
+                    domain: domain.clone(),
+                    vhost: claim.vhost,
+                    hostname: claim.hostname,
+                    owner_domain: claim.owner.domain,
+                    owner_vhost: claim.owner.vhost,
+                },
+            }));
+        }
+        let raft_revision = match &self.last_applied_log_id {
+            Some(log_id) => log_id.index,
+            None => 0,
+        };
+        match self.schedule.after(domain, &change.writes, raft_revision) {
             Ok(schedule) => Ok(schedule),
             Err(error) => {
                 let cause = error.current_context().clone();
                 Err(error.change_context(ConsensusConflict::DomainWrites { cause }))
             }
         }
+    }
+
+    /// The first hostname `change` gives the vhosts of its domain while a vhost of another domain
+    /// serves it. A hostname the domain served before is no claim, and a change that writes no vhost
+    /// reads no other domain.
+    fn hostname_claim(&self, change: &DomainChange) -> Option<HostnameClaim> {
+        let ModelsWrite::Replace(after) = &change.writes.models else {
+            return None;
+        };
+        // Models without a vhost claim no hostname, and read no other domain.
+        vhosts_of(after).next()?;
+        let domain = change.domain();
+        let before = self
+            .schedule
+            .schedule(domain)
+            .into_iter()
+            .flat_map(vhosts_of);
+        self.hostname_owners_beside(domain)
+            .first_claim(before, vhosts_of(after))
     }
 
     /// Makes `change`, or none of it.

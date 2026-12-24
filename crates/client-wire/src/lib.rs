@@ -33,8 +33,11 @@ use generated::nervix::session as wire;
 
 mod backup;
 mod choice;
+mod cluster_status;
+pub use cluster_status::cluster_status_json;
 mod codec;
 mod command;
+mod command_reads;
 mod command_reports;
 mod common;
 mod consumer;
@@ -63,6 +66,7 @@ mod row_batch;
 mod row_text;
 mod server;
 mod session_opened;
+mod state_change;
 mod state_inspection;
 mod state_rows;
 mod subscription;
@@ -139,8 +143,8 @@ pub use restore::{
     RestoreUploadFailure,
 };
 pub use row::{
-    CellView, CellWriter, CellsView, EmptyBranchKey, RowBatchView, RowConformanceError,
-    RowLocation, RowParametrization, RowSchema,
+    CellView, CellWriter, CellsView, DecimalCellView, EmptyBranchKey, RowBatchView,
+    RowConformanceError, RowLocation, RowParametrization, RowSchema,
 };
 pub use server::{Reply, ReplyBody, ReplyBodyKind, ReplyDelivery, ServerEvent, ServerMessage};
 pub use session_opened::{SessionOpened, SessionOpeningError, SessionPacing};

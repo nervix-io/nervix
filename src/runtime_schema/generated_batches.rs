@@ -69,8 +69,10 @@ pub(crate) enum GeneratedDomain {
     /// has no JSON spelling; a `DURATION` travels under a rule that carries every value exactly.
     Json,
     /// Every value an Arrow batch of a codec's schema holds, a `DURATION` under a rule that
-    /// carries every value exactly. The schemaful `CBOR` codec promises to preserve each of them.
+    /// carries every value exactly. Transformations in the common codec domain admit no decimal.
     Codec,
+    /// The values of a `CBOR` wire schema, including scalar decimals.
+    Cbor,
     /// The values the schemaful `AVRO` codec promises to preserve. A field holds only a type an
     /// Avro wire type binds, at every list depth, and a field name is an Avro name.
     Avro,
@@ -78,10 +80,12 @@ pub(crate) enum GeneratedDomain {
 
 impl GeneratedDomain {
     /// Whether a schema field in this domain may declare `ty`. An Avro item binds an element as a
-    /// field of its type would, so the Avro domain admits a list only of what a field may hold.
+    /// field of its type would. CBOR's bare arrays cannot declare decimal elements.
     fn admits_field_type(self, ty: &ParseAsType) -> bool {
         match self {
-            Self::Arrow | Self::Json | Self::Codec => true,
+            Self::Arrow | Self::Json => true,
+            Self::Codec => !ty.holds_decimal(),
+            Self::Cbor => !ty.holds_decimal() || matches!(ty, ParseAsType::Decimal(_)),
             Self::Avro => matches!(
                 ty.innermost_element(),
                 ParseAsType::Bool
@@ -93,6 +97,7 @@ impl GeneratedDomain {
                     | ParseAsType::Datetime
                     | ParseAsType::Duration
                     | ParseAsType::Bytes
+                    | ParseAsType::Decimal(_)
             ),
         }
     }
@@ -100,7 +105,7 @@ impl GeneratedDomain {
     /// Whether a float in this domain may hold a non-finite bit pattern.
     fn admits_non_finite_floats(self) -> bool {
         match self {
-            Self::Arrow | Self::Codec | Self::Avro => true,
+            Self::Arrow | Self::Codec | Self::Cbor | Self::Avro => true,
             Self::Json => false,
         }
     }
@@ -134,7 +139,9 @@ impl GeneratedDomain {
     /// rule; an Avro field holds an Avro name.
     fn field_name(self, arbitrary: &mut Arbitrary<'_>, fields: &[SchemaField]) -> FieldName {
         let drawn = match self {
-            Self::Arrow | Self::Json | Self::Codec => arbitrary.rule_name::<FieldName>(),
+            Self::Arrow | Self::Json | Self::Codec | Self::Cbor => {
+                arbitrary.rule_name::<FieldName>()
+            }
             Self::Avro => arbitrary.name::<FieldName>(),
         };
         let taken = fields.iter().any(|field| field.name == drawn);
@@ -152,16 +159,15 @@ impl GeneratedDomain {
 
     /// A top-level field type of this domain.
     fn field_type(self, arbitrary: &mut Arbitrary<'_>) -> ParseAsType {
-        let ty = generated_type(arbitrary.entropy(), DEPTH);
+        let ty = generated_type(arbitrary, DEPTH);
         if self.admits_field_type(&ty) {
             return ty;
         }
         self.codec_bound(ty)
     }
 
-    /// `ty` with its innermost element replaced by a type this codec domain binds: in the Avro
-    /// domain a narrow or unsigned integer by the signed integer an Avro `int` or `long` binds,
-    /// since Avro declares neither at any depth.
+    /// `ty` with its unsupported type replaced by one this domain can carry. Decimals become
+    /// `I64`. Avro binds narrow or unsigned integers through the corresponding signed width.
     fn codec_bound(self, ty: ParseAsType) -> ParseAsType {
         match ty {
             ParseAsType::Array { element, len } => ParseAsType::Array {
@@ -177,6 +183,7 @@ impl GeneratedDomain {
                 ParseAsType::I32
             }
             ParseAsType::U32 | ParseAsType::U64 if self == Self::Avro => ParseAsType::I64,
+            ParseAsType::Decimal(_) => ParseAsType::I64,
             bound => bound,
         }
     }
@@ -287,6 +294,33 @@ impl GeneratedDomain {
             }
             ParseAsType::Duration => {
                 primitive!(DurationNanosecondArray, signed::<i64>(arbitrary.entropy()))
+            }
+            ParseAsType::Decimal(decimal) => {
+                let mut values = Vec::with_capacity(slots.len());
+                for slot in slots {
+                    let present = slot.holds_value(arbitrary.entropy());
+                    values.push(if present {
+                        Some(arbitrary.decimal_value(*decimal).unscaled())
+                    } else {
+                        None
+                    });
+                }
+                match decimal.width() {
+                    nervix_models::DecimalWidth::Bits128 => {
+                        let narrow = values
+                            .into_iter()
+                            .map(|value| value.map(|value| value.as_i128()))
+                            .collect::<Vec<_>>();
+                        StdArc::new(
+                            arrow_array::Decimal128Array::from(narrow)
+                                .with_data_type(decimal.arrow_data_type()),
+                        )
+                    }
+                    nervix_models::DecimalWidth::Bits256 => StdArc::new(
+                        arrow_array::Decimal256Array::from(values)
+                            .with_data_type(decimal.arrow_data_type()),
+                    ),
+                }
             }
             ParseAsType::Array { element, len } => {
                 self.fixed_list(arbitrary, ty, element, *len, slots)
@@ -497,26 +531,29 @@ impl Slot {
 
 /// A schema type of at most `depth` collection levels whose fixed-size lists hold one to
 /// [`ARRAY_LENGTH`] elements, so its values stay small. Above depth zero half the draws are
-/// collections, so lists nested in lists are common.
-fn generated_type(entropy: &mut Entropy<'_>, depth: u8) -> ParseAsType {
-    let scalars = ParseAsType::scalar_variants();
-    let kind = if depth == 0 { 2 } else { entropy.byte() % 4 };
+/// collections, so lists nested in lists are common. A scalar is of any kind, a `DECIMAL` of drawn
+/// digits included.
+fn generated_type(arbitrary: &mut Arbitrary<'_>, depth: u8) -> ParseAsType {
+    let kind = if depth == 0 {
+        2
+    } else {
+        arbitrary.entropy().byte() % 4
+    };
     if kind >= 2 {
-        let count = std::num::NonZeroUsize::new(scalars.len()).assured("scalar types exist");
-        return scalars[entropy.index(count)].clone();
+        return arbitrary.scalar_type();
     }
     let below = depth
         .checked_sub(1)
         .verified("a collection is offered only above depth zero");
     if kind == 0 {
         return ParseAsType::Vec {
-            element: Box::new(generated_type(entropy, below)),
+            element: Box::new(generated_type(arbitrary, below)),
         };
     }
-    let length = entropy.between(1..=u64::from(ARRAY_LENGTH));
+    let length = arbitrary.entropy().between(1..=u64::from(ARRAY_LENGTH));
     let length = u32::try_from(length).verified("the length is at most the array bound");
     ParseAsType::Array {
-        element: Box::new(generated_type(entropy, below)),
+        element: Box::new(generated_type(arbitrary, below)),
         len: NonZeroU32::new(length).verified("the length is at least one"),
     }
 }
@@ -783,8 +820,8 @@ impl Damage {
 }
 
 /// One value as a reader of the batch sees it. Floats keep their bits, so every NaN payload and
-/// signed zero is compared; a datetime keeps its Unix nanoseconds and a duration its signed count
-/// of nanoseconds.
+/// signed zero is compared; a datetime keeps its Unix nanoseconds, a duration its signed count of
+/// nanoseconds and a decimal its unscaled integer, whose column type gives its digits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LogicalValue {
     U8(u8),
@@ -802,6 +839,7 @@ pub(crate) enum LogicalValue {
     Bytes(Vec<u8>),
     Datetime(i64),
     Duration(i64),
+    Decimal(nervix_models::i256),
     Array(Vec<Option<LogicalValue>>),
     Vec(Vec<Option<LogicalValue>>),
 }
@@ -841,6 +879,14 @@ impl LogicalValue {
             }
             DataType::Duration(_) => {
                 scalar!(DurationNanosecondArray, |a, r| Self::Duration(a.value(r)))
+            }
+            DataType::Decimal128(_, _) => scalar!(arrow_array::Decimal128Array, |a, r| {
+                Self::Decimal(nervix_models::i256::from_i128(a.value(r)))
+            }),
+            DataType::Decimal256(_, _) => {
+                scalar!(arrow_array::Decimal256Array, |a, r| Self::Decimal(
+                    a.value(r)
+                ))
             }
             DataType::FixedSizeList(_, _) => {
                 let list = array

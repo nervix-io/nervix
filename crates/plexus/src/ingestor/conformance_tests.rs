@@ -45,6 +45,7 @@ fn every_declared_ingestor_entity_accepts_the_common_metadata_tail() {
 }
 
 /// One ingestor statement of an entity, rendered from what its entity declares.
+#[derive(Clone)]
 struct Generated {
     kind: IngestorEntityKind,
     declared: IngestorEntityCapabilities,
@@ -140,6 +141,29 @@ impl Generated {
             words.push(foreign.to_owned());
         }
         words.join(" ")
+    }
+
+    /// The statement up to the instancing form its `INSTANCES` option introduces.
+    fn through_instances(&self) -> String {
+        const CUT: &str = "INSTANCES __completion__";
+        let mut completing = Self {
+            written: Some((OptionDeclaration::INSTANCES.keywords, CUT.to_owned())),
+            ..self.clone()
+        };
+        completing.omitted = None;
+        let through = completing.through_options();
+        let Some(position) = through.find(CUT) else {
+            panic!("{} writes its INSTANCES option: {through}", self.kind);
+        };
+        through[..position + "INSTANCES ".len()].to_owned()
+    }
+
+    /// This statement, writing its `INSTANCES` option as `instances`, such as `INSTANCES 2`.
+    fn writing_instances(&self, instances: &str) -> Self {
+        Self {
+            written: Some((OptionDeclaration::INSTANCES.keywords, instances.to_owned())),
+            ..self.clone()
+        }
     }
 
     /// The statement up to the delivery mode `MODE` introduces.
@@ -301,6 +325,31 @@ fn every_choosing_of_delivery_options(declared: &IngestorEntityCapabilities) -> 
             options.insert(requirement.option);
         }
     }
+    every_choosing_of(declared, options)
+}
+
+/// Every combination of choices a statement of the entity can write for the options its
+/// instancing forms require, and one combination of no choices for an entity whose forms require
+/// none.
+fn every_choosing_of_instancing_options(declared: &IngestorEntityCapabilities) -> Vec<Chosen> {
+    let mut options = BTreeSet::new();
+    let partitioned = declared
+        .instancing
+        .requires(IngestorInstances::PerTransportPartition);
+    for requirement in partitioned
+        .iter()
+        .chain(declared.instancing.competing_requires())
+    {
+        options.insert(requirement.option);
+    }
+    every_choosing_of(declared, options)
+}
+
+/// Every combination of the choices the entity declares for the options opened by `options`.
+fn every_choosing_of(
+    declared: &IngestorEntityCapabilities,
+    options: BTreeSet<&'static str>,
+) -> Vec<Chosen> {
     let mut choosings = vec![Chosen::new()];
     for keywords in options {
         let Some(option) = declared.option(keywords) else {
@@ -734,11 +783,16 @@ fn completion_offers_a_rate_limit_after_exactly_the_modes_that_can_honor_one() {
 }
 
 /// `INSTANCES` offers the transport-partition form only where the entity's transport keeps
-/// partitions. Every other instance-capable entity offers and accepts a count only, and the grammar
-/// refuses the transport-partition form there before the registry sees the statement.
+/// partitions, and there only beside the choices the entity declares the form requires. It offers a
+/// count beside the choices the entity declares a count above one requires, and wherever it would
+/// offer nothing else, since one instance needs no choice. Every other instance-capable entity
+/// offers and accepts a count only, and the grammar refuses the transport-partition form there
+/// before the registry sees the statement. Beside choices that leave a form's requirement unmet
+/// the grammar refuses the form naming the requirement, which is the vocabulary's own refusal, and
+/// it reads one instance beside every choice.
 #[test]
 fn instances_offer_a_partition_form_only_where_the_transport_has_partitions() {
-    const CUT: &str = "INSTANCES __completion__";
+    let competing = IngestorInstances::Count(nonzero_ext::nonzero!(2u64));
     for kind in IngestorEntityKind::all() {
         let declared = kind.capabilities();
         if declared
@@ -747,35 +801,56 @@ fn instances_offer_a_partition_form_only_where_the_transport_has_partitions() {
         {
             continue;
         }
-        let follows_transport =
-            declared.instancing == IngestorInstancingCapability::PerTransportPartition;
-
-        let mut completing = Generated::of(kind);
-        completing.written = Some((OptionDeclaration::INSTANCES.keywords, CUT.to_owned()));
-        let through = completing.through_options();
-        let Some(position) = through.find(CUT) else {
-            panic!("{kind} writes its INSTANCES option: {through}");
-        };
-        let prefix = &through[..position + "INSTANCES ".len()];
-        if follows_transport {
-            assert_offers_exactly(prefix, &["PER TRANSPORT PARTITION", "instance_count"]);
-        } else {
-            assert_offers_exactly(prefix, &["instance_count"]);
+        if !matches!(
+            declared.instancing,
+            IngestorInstancingCapability::PerTransportPartition { .. }
+        ) {
+            let completing = Generated::of(kind);
+            assert_offers_exactly(&completing.through_instances(), &["instance_count"]);
+            completing
+                .writing_instances("INSTANCES PER TRANSPORT PARTITION")
+                .assert_refused("`INSTANCES PER TRANSPORT PARTITION`");
+            continue;
         }
-
-        let mut statement = Generated::of(kind);
-        statement.written = Some((
-            OptionDeclaration::INSTANCES.keywords,
-            "INSTANCES PER TRANSPORT PARTITION".to_owned(),
-        ));
-        if follows_transport {
-            assert_eq!(
-                statement.parse().input.instances(),
-                Some(IngestorInstances::PerTransportPartition),
-                "{kind} reads `INSTANCES PER TRANSPORT PARTITION`"
-            );
-        } else {
-            statement.assert_refused("`INSTANCES PER TRANSPORT PARTITION`");
+        for chosen in every_choosing_of_instancing_options(&declared) {
+            let unmet_beside_chosen = |instances| {
+                declared.unmet_instancing(kind, instances, &|option| chosen.get(option).copied())
+            };
+            let partitioned_unmet = unmet_beside_chosen(IngestorInstances::PerTransportPartition);
+            let competing_unmet = unmet_beside_chosen(competing);
+            let generated = Generated {
+                chosen,
+                ..Generated::of(kind)
+            };
+            let mut offered = Vec::new();
+            if partitioned_unmet.is_none() {
+                offered.push("PER TRANSPORT PARTITION");
+            }
+            if competing_unmet.is_none() || partitioned_unmet.is_some() {
+                offered.push("instance_count");
+            }
+            assert_offers_exactly(&generated.through_instances(), &offered);
+            for (written, instances, unmet) in [
+                (
+                    "INSTANCES PER TRANSPORT PARTITION",
+                    IngestorInstances::PerTransportPartition,
+                    partitioned_unmet,
+                ),
+                ("INSTANCES 2", competing, competing_unmet),
+                ("INSTANCES 1", IngestorInstances::ONE, None),
+            ] {
+                let statement = generated.writing_instances(written);
+                if let Some(unmet) = unmet {
+                    statement.assert_refused_with(&unmet.to_string());
+                    continue;
+                }
+                assert_eq!(
+                    statement.parse().input.instances(),
+                    Some(instances),
+                    "{kind} reads `{written}`: {}",
+                    statement.text()
+                );
+            }
         }
     }
 }

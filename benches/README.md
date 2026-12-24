@@ -351,13 +351,36 @@ revisions, build both before timing and alternate their executables on one host,
 as a Criterion baseline and comparing the second against it. `bench-smoke` runs each body once and
 checks that the processor passed rows on.
 
+### Units with state per batch
+
+`just bench-state-units` measures what a whole unit whose rows a `DELETE ... STATE` can remove
+spends on each batch while no statement runs on it, through its production tasks. A deduplicator
+runs with its supervisor and its branch task: every row brings a key it has not seen, which it
+remembers for ten milliseconds, and passes on. A materialized relay runs with its state task: every
+row replaces the one record it keeps. Both take 1, 16 and 256 rows per batch from the relay that
+feeds them, and a sample ends once the unit has finished its last batch. Compare two revisions as
+for the branch tasks above. `bench-smoke` runs each body once, and the benchmark checks after each
+case that the deduplicator passed every row on and that the relay keeps the newest one.
+
+### Binding a branch to its model's session
+
+`just bench-inferencer inferencer_session_load` measures what a branch's first batch waits for
+while the branch binds to its node's session of the model: `first` binds the first branch of
+`table_score.onnx`, whose model holds a 4 MiB table, on a node that holds no session of it, so the
+branch loads the session; `later` binds a branch while another branch keeps the node's session of
+the model loaded, so the branch runs that session and loads nothing. Each sample ends the branch it
+bound, and a first load's session goes with it. To compare two revisions, build both before timing
+and alternate their executables on one host, saving the first as a Criterion baseline and comparing
+the second against it. `bench-smoke` binds each case once.
+
 ### Carried inference state on one and three nodes
 
 Run `just bench-inferencer-state-cluster` on an otherwise idle host. It uses the scenario runner's
 development build and a fresh loopback cluster for each of four cases. All four load the same
-`running_sum.onnx` model and run it once per message. With `STATE`, Nervix passes the successor
-tensor to the next call. Without `STATE`, Plexus supplies a zero tensor on each call and binds the
-successor as an ordinary output.
+`running_sum.onnx` model and run it once per message. With carried state, the model reads the
+named field `total` of `STATE SCHEMA running_state` through `state.total` and Nervix passes the
+output `SAVE` names to the next call. Without it, Plexus supplies a zero tensor on each call and
+binds the successor as an ordinary output.
 The two relays and the inferencer share the HTTP intake's node in every case.
 
 Each case warms up with 200 acknowledged HTTP requests, then times 2,000 requests with up to eight
@@ -365,6 +388,24 @@ in flight. `INFERENCE_BENCHMARK` reports acknowledged rows per second and neares
 and p99 request latency in milliseconds. Any refusal fails the run. A final untimed request checks
 that the model processed all inputs with the expected score. Use timings from passing cases and
 compare the two modes at the same cluster size and on the same host.
+
+### Guest callbacks on one and three nodes
+
+Run `just bench-wasm-state-cluster` on an otherwise idle host. It uses the scenario runner's
+development build and a fresh loopback cluster for each of six cases: a guest that saves 4 bytes
+and one that saves 4 MiB, each without a replica on one and on three nodes and with one replica on
+three. The guest counts the messages of each branch, the host saves its state after every callback,
+and the HTTP intake answers a request once the callback that read it has completed. The two relays
+and the processor share the intake's node in every case.
+
+Each case is timed twice after 80 warmup requests: with one branch, which measures one callback, and
+with eight branches side by side, which measures how fast one node works through the callbacks of
+several branches. Every branch gets its next request once the previous one was answered.
+`GUEST_BENCHMARK` reports acknowledged rows per second and nearest-rank p50, p95 and p99 request
+latency in milliseconds. Any refusal fails the run, and the output relay's row count checks that
+the guest counted every message once. To compare two revisions, build both scenario binaries before
+timing and alternate them on one host with `just test-scenarios-binary <binary> --input
+benches/wasm-state.feature --concurrency 1 --retry 0`.
 
 ### Expression VM function workbench
 

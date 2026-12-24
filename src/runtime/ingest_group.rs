@@ -289,6 +289,10 @@ pub(super) struct RequestIntake {
     pub(super) parametrized_senders: HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
     pub(super) metrics: MessageMetricsHandle,
     pub(super) quiesce: Arc<IngestorQuiesceControl>,
+    /// The work the ingestor's execution unit holds. A request its quiesce lets in counts among it
+    /// from before that decision until its rows are in the graph, so a drain, an ownership handoff
+    /// and a graceful stop wait for it.
+    pub(super) work: Arc<NodeQuiesceCounters>,
 }
 
 impl RequestIntake {
@@ -901,6 +905,10 @@ pub(super) struct IngestRouteCollector {
     input_refused: bool,
     /// How this collector reports its groups to the node's held memory, when it does.
     held: Option<IngestHeld>,
+    /// Counts the open group as work its unit admitted, for as long as it holds rows an ingestor
+    /// host left here. Their transport may present none of them again, so a drain waits until a
+    /// flush handed them to their routes.
+    counted: Option<NodeQuiesceWorkGuard>,
 }
 
 impl IngestRouteCollector {
@@ -927,6 +935,7 @@ impl IngestRouteCollector {
             flush_at: None,
             input_refused: false,
             held: None,
+            counted: None,
         }
     }
 
@@ -945,6 +954,16 @@ impl IngestRouteCollector {
 
     pub(super) fn input_refused(&self) -> bool {
         self.input_refused
+    }
+
+    /// Leaves `in_hand`, the count of the input an ingestor host just took in, with the open group
+    /// until the flush that hands the group's rows to their routes. The group counts once, however
+    /// many intakes filled it, so the count of input that joined a counted group, or that left no
+    /// row here, ends now.
+    pub(super) fn count_until_flushed(&mut self, in_hand: NodeQuiesceWorkGuard) {
+        if self.counted.is_none() && !self.is_empty() {
+            self.counted = Some(in_hand);
+        }
     }
 
     /// Decodes one payload of a schemaful codec into the open group's record builder, as the one
@@ -1592,19 +1611,22 @@ impl Runtime {
         )
     )]
     /// Hands `batch` to the owner of the unit of `relay` its key lands in: this node's owner buffer
-    /// of that unit when this node owns it, and otherwise a delivery to the unit's owner.
+    /// of that unit when this node owns it, and otherwise a delivery to the unit's owner. `entry`
+    /// says how it passes the relay's gates on either way: a producer's batch as a producer, and a
+    /// batch another node delivered to the relay's owner here as what the relay already accepted.
     ///
-    /// A route change can move the unit while a delivery to its former owner has not reached that
-    /// owner. The rows no owner admitted then follow the unit to its owner on the new route once
-    /// that route is in force: the next delivery waits at the unit's dispatch gate, which the change
-    /// holds until it has installed the route. Each further delivery follows another such change,
-    /// so the rows go round at most once per route change that happens while they travel.
+    /// A route change can move the unit before its former owner admits a delivery to it. The rows
+    /// no owner admitted then follow the unit to its owner on the new route once that route is in
+    /// force: the next delivery waits at the unit's dispatch gate, which the change holds until it
+    /// has installed the route. Each further delivery follows another such change, so the rows go
+    /// round at most once per route change that happens while they travel.
     pub(in crate::runtime) async fn ingest_stream_boundary_message(
         &self,
         domain: &DomainName,
         relay: &RelayName,
         services: &RelayBoundaryServices,
         batch: &RelayRecordBatch,
+        entry: OwnerEntry,
     ) -> RelayDispatchResult {
         // A producer on another node sent this batch before it applied the drop that removed the
         // relay, with every producer and consumer of it: the batch counts as done.
@@ -1630,11 +1652,20 @@ impl Runtime {
                 None => batch,
             };
             if self.owns_relay_unit(services, unit) {
-                return services.enqueue_owner_batch(pending, unit).await;
+                return services.enqueue_owner_batch_as(pending, unit, entry).await;
             }
-            let delivery = services
-                .dispatch_to_owner(domain, relay, pending, unit)
-                .await;
+            let delivery = match entry {
+                OwnerEntry::Produced => {
+                    services
+                        .dispatch_to_owner(domain, relay, pending, unit)
+                        .await
+                }
+                OwnerEntry::Accepted => {
+                    services
+                        .forward_accepted_to_owner(domain, relay, pending, unit)
+                        .await
+                }
+            };
             match delivery {
                 OwnerDelivery::Admitted => return Ok(()),
                 OwnerDelivery::Failed(rejection) => return Err(rejection),
@@ -1655,7 +1686,28 @@ impl Runtime {
     /// need to stop rather than continue collecting. A caller that only continues is therefore
     /// right to discard it, and discarding it loses no report. Such a caller names
     /// [`INGEST_FLUSH_FAILURES_ARE_HANDLED`] as its reason.
+    ///
+    /// The group counts as work its unit admitted until its entrypoints hold every row it routed.
+    /// A flush that leaves rows in the group leaves their count with them.
     pub(in crate::runtime) async fn flush_ingest_collector(
+        &self,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+        parametrized_senders: &HashMap<RelayName, mpsc::Sender<EntrypointInput>>,
+        collector: &mut IngestRouteCollector,
+    ) -> error_stack::Result<(), IngestGroupError> {
+        let flushed = self
+            .hand_on_open_group(domain, ingestor, parametrized_senders, collector)
+            .await;
+        if collector.is_empty() {
+            collector.counted = None;
+        }
+        flushed
+    }
+
+    /// Executes the open group and forwards what it routed, as [`Self::flush_ingest_collector`]
+    /// describes.
+    async fn hand_on_open_group(
         &self,
         domain: &DomainName,
         ingestor: &IngestorName,
@@ -1665,6 +1717,7 @@ impl Runtime {
         if collector.is_empty() {
             return Ok(());
         }
+        let mut first_error = None;
         let routing =
             collector
                 .routing_snapshot(self, domain)
@@ -1680,11 +1733,20 @@ impl Runtime {
                     requested_ingestor: ingestor.clone(),
                 }));
             }
-            self.execute_ingest_group(&routing, &context, rows, collector)
-                .await?;
+            // The rows routed before a failure still go on. Taking the group ended its idle close,
+            // so no later flush would be due for them.
+            if let Err(error) = self
+                .execute_ingest_group(&routing, &context, rows, collector)
+                .await
+            {
+                first_error = Some(error);
+            }
         }
         if collector.is_empty() {
-            return Ok(());
+            return match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
         }
         let groups = collector.drain_groups();
         if routing.passive_only {
@@ -1701,10 +1763,9 @@ impl Runtime {
                     &error,
                 );
             }
-            return Err(error);
+            return Err(first_error.unwrap_or(error));
         }
 
-        let mut first_error = None;
         for RoutedGroup { relay, messages } in groups {
             nervix_primitives::task::consume_budget().await;
             let acks = messages
@@ -2433,7 +2494,8 @@ impl Runtime {
 
 impl RequestIntake {
     /// Runs one validated client batch through its ingestor as one ingest group, then forwards
-    /// the routed rows to their branch entrypoints.
+    /// the routed rows to their branch entrypoints. The caller counts the batch among the
+    /// ingestor's work while this runs.
     ///
     /// Like [`Runtime::flush_ingest_collector`], every failure after the rows entered the group is
     /// reported as the ingestor's batch failure or handled by its error arms before it is
@@ -2456,6 +2518,12 @@ impl RequestIntake {
             acks.ack_success();
             return Ok(());
         }
+        #[cfg(feature = "testing")]
+        runtime
+            .inner
+            .fault_injection
+            .pause_ingestor_dispatch_if_armed(&self.context.domain, &self.context.ingestor)
+            .await;
         let fields = ClientBatchMetadata {
             user,
             payload_bytes,

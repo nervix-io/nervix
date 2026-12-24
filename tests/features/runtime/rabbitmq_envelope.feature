@@ -93,7 +93,7 @@ Feature: RabbitMQ emitter properties follow the declared envelope
       """
     When these Plexus commands are executed on the leader node
       """
-      ALTER RABBITMQ <entity> EMITTER outgoing SET PERSISTENT, SET TIMESTAMP from_unix('second', 0), SET PROPERTIES { 'priority' = CAST::< U8 >(9) };
+      ALTER RABBITMQ <entity> EMITTER outgoing SET PERSISTENT, SET TIMESTAMP from_unix('second', 0), SET PROPERTIES { 'priority' = 9 };
       """
     And http payload is posted to host "envelope-{{test_id}}.example.com" path "/events"
       """
@@ -181,8 +181,8 @@ Feature: RabbitMQ emitter properties follow the declared envelope
 
     Examples:
       | cluster_size | property     | value     | type   |
-      | 1            | priority     | 7         | U8     |
-      | 3            | priority     | 7         | U8     |
+      | 1            | priority     | input.seq | U8     |
+      | 3            | priority     | input.seq | U8     |
       | 1            | content_type | input.seq | STRING |
       | 3            | content_type | input.seq | STRING |
 

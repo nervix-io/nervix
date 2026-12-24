@@ -11,7 +11,7 @@ use std::{
 use meticulous::ResultExt as _;
 use tokio::io::{AsyncReadExt as _, AsyncWrite};
 
-use super::{ArchiveReader, UploadArchive};
+use super::{ARCHIVE_BUFFER_BYTES, UploadArchive, UploadFile};
 
 #[nervix_primitives::test]
 async fn cancelling_an_archive_write_releases_its_writer() {
@@ -28,10 +28,10 @@ async fn cancelling_an_archive_write_releases_its_writer() {
         .assured("the production archive writer has begun writing its header");
 
     writing.abort();
-    let ended = writing.await.expect_err("the archive write was cancelled");
-    assert!(
-        ended.is_cancelled(),
-        "cancellation must stay cancellation: {ended}"
+    assert_eq!(
+        writing.await.err(),
+        Some(nervix_primitives::task::Cancelled),
+        "cancellation must stay cancellation"
     );
     let mut remainder = Vec::new();
     reader
@@ -121,6 +121,75 @@ async fn a_file_that_disappears_during_archiving_returns_its_io_failure() {
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
 }
 
+/// The files the archive takes in and the archive itself cross in buffers, and neither a file nor an
+/// entry ends where a buffer does.
+#[nervix_primitives::test]
+async fn files_larger_than_the_buffers_are_archived_whole() {
+    let directory = tempfile::tempdir().assured("the test can create a directory");
+    let files = [
+        ("a", ARCHIVE_BUFFER_BYTES / 2),
+        ("b", 2 * ARCHIVE_BUFFER_BYTES + 77),
+        ("c", ARCHIVE_BUFFER_BYTES),
+        ("d", 0),
+        ("e", 1),
+    ]
+    .map(|(name, length)| {
+        let first = name.as_bytes()[0];
+        let contents: Vec<u8> = (first..=u8::MAX).cycle().take(length).collect();
+        std::fs::write(directory.path().join(name), &contents)
+            .assured("the test can create its resource file");
+        (PathBuf::from(name), contents)
+    });
+
+    let archive = UploadArchive::build(directory.path())
+        .await
+        .assured("the directory can be archived");
+
+    let bytes = std::fs::read(&archive.path).assured("the completed archive is readable");
+    let mut decoded = tar::Archive::new(bytes.as_slice());
+    let mut archived = Vec::new();
+    for entry in decoded
+        .entries()
+        .assured("the independent decoder accepts the archive")
+    {
+        let mut entry = entry.assured("every archive entry is complete");
+        let path = entry.path().assured("the entry path is valid").into_owned();
+        let mut contents = Vec::new();
+        entry
+            .read_to_end(&mut contents)
+            .assured("the entry holds all its bytes");
+        archived.push((path, contents));
+    }
+    assert!(
+        archived == files,
+        "the archive holds every file whole and in order"
+    );
+}
+
+/// A write is reported by the write after it, or by the shutdown when none follows.
+#[cfg(target_os = "linux")]
+#[nervix_primitives::test]
+async fn an_archive_on_a_full_disk_keeps_the_disks_failure() {
+    let directory = tempfile::tempdir().assured("the test can create a directory");
+    std::fs::write(
+        directory.path().join("model.bin"),
+        vec![7; 3 * ARCHIVE_BUFFER_BYTES],
+    )
+    .assured("the test can create a resource of several buffers");
+    let small = tempfile::tempdir().assured("the test can create a directory");
+    std::fs::write(small.path().join("model.bin"), [7])
+        .assured("the test can create a resource of less than a buffer");
+    for resource in [&directory, &small] {
+        let full = UploadFile::create(PathBuf::from("/dev/full"))
+            .await
+            .assured("the device that takes no byte opens");
+        let error = UploadArchive::write(resource.path(), full.into_writer())
+            .await
+            .expect_err("the device takes no byte of the archive");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    }
+}
+
 #[nervix_primitives::test]
 async fn each_attempt_reads_the_whole_archive_in_order_in_buffer_sized_chunks() {
     let directory = tempfile::tempdir().assured("the test can create a directory");
@@ -129,17 +198,17 @@ async fn each_attempt_reads_the_whole_archive_in_order_in_buffer_sized_chunks() 
     let contents: Vec<u8> = (0..=u8::MAX).cycle().take(3 * 1024 + 512).collect();
     std::fs::write(&path, &contents).assured("the test can write its archive");
     for _attempt in 0..2 {
-        let mut reader = ArchiveReader::open(path.clone())
+        let mut archive = UploadFile::open(path.clone())
             .await
             .assured("the archive an attempt streams opens");
         let mut buffer = vec![0_u8; 1024];
         let mut streamed = Vec::new();
         loop {
-            let read = reader
+            let read = archive
                 .read(buffer)
                 .await
                 .assured("every read of the archive succeeds");
-            reader = read.reader;
+            archive = read.file;
             buffer = read.buffer;
             if read.filled == 0 {
                 break;
@@ -157,7 +226,7 @@ async fn each_attempt_reads_the_whole_archive_in_order_in_buffer_sized_chunks() 
 #[nervix_primitives::test]
 async fn an_archive_that_is_gone_fails_the_attempt_with_its_io_failure() {
     let directory = tempfile::tempdir().assured("the test can create a directory");
-    match ArchiveReader::open(directory.path().join("missing.tar")).await {
+    match UploadFile::open(directory.path().join("missing.tar")).await {
         Ok(_) => panic!("an archive that does not exist cannot be opened"),
         Err(error) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
     }

@@ -17,9 +17,10 @@ use error_stack::Report;
 use meticulous::ResultExt;
 use nervix_models::{
     CorrelationTimeoutAction, CreateCorrelator, CreateDeduplicator, CreateGenerator,
-    CreateInferencer, CreateLookup, CreateSchema, CreateWindowProcessor, DomainName, Expression,
-    FieldName, FlushPolicy, ModelIndex, ModelKind, ModelName, NodeRef, ProcessorOutput,
-    ProcessorOutputs, RelayName, RouteConstruction, SchemaField, SchemaName, parse_duration_text,
+    CreateInferencer, CreateLookup, CreateReorderer, CreateSchema, CreateWindowProcessor,
+    DomainName, Expression, FieldName, FlushPolicy, ModelIndex, ModelKind, ModelName, NodeRef,
+    ProcessorOutput, ProcessorOutputs, RelayName, RouteConstruction, SchemaField, SchemaName,
+    parse_duration_text,
 };
 use nervix_vm::{
     CompileBinding, CompileOptions, DeclaredResult, OutputMode, SemanticScopePolicy,
@@ -32,13 +33,13 @@ use nervix_vm::{
 };
 use petgraph::prelude::NodeIndex;
 
-mod deduplicator_key;
+mod processor_key;
 mod sketch;
 
-use deduplicator_key::validate_deduplicator_key;
+use processor_key::validate_processor_key;
 
 use crate::registry::{
-    error::RegistryError,
+    error::{KeyedProcessorKind, RegistryError},
     graph::expect_kind,
     validation::{
         expression::{
@@ -248,6 +249,41 @@ pub(in crate::registry) fn ensure_window_processor_output_schemas(
             &route,
             &sketch_demands,
         )?;
+    }
+    Ok(())
+}
+
+/// Refuses a WASM processor whose input or output relay schema holds a `DECIMAL`, alone or as the
+/// element of a list, naming the first such field: the guest receives every one of those schemas,
+/// and its protocol has no `DECIMAL` type.
+pub(in crate::registry) fn ensure_wasm_processor_schemas_carry_no_decimal(
+    domain: &DomainName,
+    identifier: &ModelName,
+    models: &ModelIndex,
+    processor: &nervix_models::CreateWasmProcessor,
+    input_schemas: &[(&RelayName, &CreateSchema)],
+) -> Result<(), Report<RegistryError>> {
+    let refusal = |field: &SchemaField| {
+        Report::new(RegistryError::WasmDecimalField {
+            domain: domain.clone(),
+            processor: identifier.clone(),
+            field: field.name.clone(),
+        })
+    };
+    for (_, schema) in input_schemas {
+        for field in &schema.fields {
+            if field.ty.holds_decimal() {
+                return Err(refusal(field));
+            }
+        }
+    }
+    for output in processor.output_routes.outputs() {
+        let schema = schema_for_ack_model(domain, identifier, models, &output.relay)?;
+        for field in &schema.fields {
+            if field.ty.holds_decimal() {
+                return Err(refusal(field));
+            }
+        }
     }
     Ok(())
 }
@@ -1092,8 +1128,39 @@ pub(in crate::registry) fn ensure_deduplicator_key_compiles(
             reason: "deduplicator input requires at least one input relay".to_string(),
         }));
     };
-    validate_deduplicator_key(domain, identifier, models, deduplicator, primary_schema)?;
+    validate_processor_key(
+        domain,
+        identifier,
+        models,
+        KeyedProcessorKind::Deduplicator,
+        &deduplicator.deduplicate_on,
+        primary_schema,
+    )?;
     Ok(())
+}
+
+pub(in crate::registry) fn ensure_reorderer_key_compiles(
+    domain: &DomainName,
+    identifier: &ModelName,
+    models: &ModelIndex,
+    reorderer: &CreateReorderer,
+    input_schemas: &[(&RelayName, &CreateSchema)],
+) -> Result<(), Report<RegistryError>> {
+    let Some((_primary_relay, primary_schema)) = input_schemas.first() else {
+        return Err(Report::new(RegistryError::InvalidModel {
+            domain: domain.as_str().to_string(),
+            identifier: identifier.as_str().to_string(),
+            reason: "reorderer input requires at least one input relay".to_string(),
+        }));
+    };
+    validate_processor_key(
+        domain,
+        identifier,
+        models,
+        KeyedProcessorKind::Reorderer,
+        &reorderer.order_by,
+        primary_schema,
+    )
 }
 
 pub(in crate::registry) fn validate_correlator(
@@ -1443,11 +1510,24 @@ pub(in crate::registry) fn ensure_inferencer_input_mappings(
             reason: "inferencer requires at least one input relay".to_string(),
         }));
     };
-    let mut sensitive = false;
+    // A model output derives from every value the model reads, a carried state field declared
+    // sensitive included.
+    let mut sensitive = match &processor.state {
+        Some(state) => {
+            let schema =
+                super::schema::expect_schema_model(domain, identifier, models, &state.schema)?;
+            schema.fields.iter().any(|field| field.sensitive)
+        }
+        None => false,
+    };
     for mapping in &processor.inputs {
+        // A state field reaches the model whole and is validated with the state declaration.
+        let Some(expression) = mapping.expression() else {
+            continue;
+        };
         let expected_type = mapping.schema.message_type().arrow_data_type();
         let value = lower_assignment_value(
-            &mapping.expression,
+            expression,
             SemanticScopePolicy::read_write("input", "input"),
             DeclaredResult::Type(&expected_type),
         )

@@ -31,7 +31,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Executor CPU semaphore permits, memory ceilings, runtime threads and pressure thresholds | `Node Settings` → `Execution Capabilities`, then `Capacity Planning` |
 | Native client-session gRPC server addresses, TLS files and connection limits | `Client Session Protocol` → `Transports, Endpoints, And Authentication`, then `Node Settings` → `Listener Bounds` |
 | Administrative durability, storage errors, and recovery of uncertain commits | `Control Plane` → `Durability and recovery` |
-| Preparing or moving the secret used for private lookups, including Azure Key Vault wrapping | `Storage Keys` → `Protecting The Metadata Secret` |
+| Preparing or moving the secret used for private lookups, including HashiCorp Vault Transit and Azure Key Vault wrapping | `Storage Keys` → `Protecting The Metadata Secret` |
 | Internal/wire schemas, schema evolution, codecs, JAQ, Protobuf, and type mapping | `Schemas And Codecs` and `Control Plane` |
 | Expressions, operators, casts, built-in functions, window aggregates, and approximate sketches | `Expression Functions` |
 | Trusted Roto user-defined expression functions | `User-Defined Functions` |
@@ -39,6 +39,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Parametrization, branch keys and boundaries | Follow `Relay` → `Parametrization` in the selected documentation version |
 | Relay capacity, TTL and materialized state | `Relay` |
 | Resources, uploads, mounts, and TLS files | `Resources` |
+| Nervix node shutdown after a vital service fails, the server's fatal timeout and Kubernetes overrides | `Shutdown And Recovery` → `Fatal Shutdown`, then `Kubernetes Operator` → `Shutdown And Grace Periods` |
 | Syslog wire schema, codec fields, UDP/TCP/TLS framing and frame limits, buffer bounds, per-direction client keys, listener quiesce and collector delivery | `Common` → `Syslog`, then `Ingestors` → `Syslog`, `Emitters` → `Syslog` and `Connector Capabilities` |
 | Ingestor transports, delivery modes, headers, and routes | `Ingestors` |
 | HTTP polling requests and client secrets, responses, failed polls, the response bound, and the `HTTP CLIENT` keys, redirects and proxy both directions share | `Ingestors` → `HTTP REQUEST`, then `Emitters` → `HTTP client transport` |
@@ -67,6 +68,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Configuration backups, their archives, bounded waits and exact-reference recovery, `DESCRIBE BACKUP`, and `RESTORE` | `Backup And Restore`; cut timeout phases and their elapsed measurements: `Backup And Restore Architecture` → `Observability` |
 | Metrics and runtime inspection | `Metrics And Observability` |
 | Reading the state a running graph holds with `SHOW ... STATE`: selectors, paging, typed rows, sensitivity and refusals | `Relay` → `Inspect Materialized State`, then the inspected kind's `Runtime Nodes` section |
+| Making a deduplicator forget keys or a relay drop records while the graph runs, with `DELETE ... STATE` | `Runtime Nodes` → `Delete Remembered Keys`, `Relay` → `Delete Materialized Records` |
 | Transport attempts, endpoint outcomes, acknowledgements and retries in `/metrics` and `DESCRIBE` | [Connector Interaction Metrics](../../../../docs/src/metrics-and-observability.md#connector-interaction-metrics) |
 | Labels on Models, domains, logical resources and users: bounded metadata, staged inspection and execution continuity | `Entity Labels` |
 | Emitter record outcomes, retries, acquisition, pool waits, finish outcomes and current failure | `Metrics And Observability` → `Emitter outcomes and lifecycle` |
@@ -87,7 +89,7 @@ inspection, read [Transaction Quiescence And Impact Inspection](https://docs.ner
 directly. It is an architecture chapter and is outside the curated Plexus index.
 
 For how a `SHOW ... STATE` read is answered (owner routing, read origins, complete counts,
-continuation fences, refusals, bounds and sensitivity), read
+continuation fences, refusals, bounds and sensitivity) and how a `DELETE ... STATE` runs, read
 [State Inspection](https://docs.nervix.io/state-inspection.html) directly. It is an architecture
 chapter and is outside the curated Plexus index.
 
@@ -209,10 +211,10 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 | Accept typed batches an application publishes and apply the initial parametrization | `CLIENT PRODUCER INGESTOR ... FROM SCHEMA` |
 | Filter, transform, or fan out records without changing branch identity | `JUNCTION` |
 | Suppress repeated keys for a time bound, and no longer than their branch lives | `DEDUPLICATOR` with `DEDUPLICATE ON SCHEMA <schema>` and a key construction |
-| Order records by expressions within a time bound | `REORDERER` |
+| Order records by a named key within a time bound | `REORDERER` with `BY SCHEMA <schema>` and a key construction |
 | Produce width/step aggregates | `WINDOW PROCESSOR` |
 | Run an ONNX model | `INFERENCER`; read `Runtime Nodes` → `Execution` for when the model runs and how a `BATCH` model takes its batch from `COLLECT FOR` |
-| Carry ONNX state between rows of each branch | `INFERENCER`; read `Runtime Nodes` → `State tensors` for the fixed-shape, initialization and reset contract |
+| Carry ONNX state between rows of each branch | `INFERENCER` with `STATE SCHEMA`, `INITIALIZE` and `SAVE`; read `Runtime Nodes` → `Carried state` for the schema, initialization, port binding and reset contract |
 | Run custom guest processing | `WASM PROCESSOR` |
 | Reuse trusted batch-column logic inside expressions | `UDF` |
 | Match records from left and right relay sets | `CORRELATOR` |
@@ -226,7 +228,7 @@ inputs. Keep placeholders obvious and list provisioning that must happen outside
 For deduplication, define the identifying fields in an internal schema. `INHERIT` copies matching
 fields and `SET` computes or renames them in written order. The remembered key is separate from
 the branch key that places the record. Use `SHOW DEDUPLICATOR ... STATE` to read the typed fields
-and first-seen time.
+and first-seen time, and `DELETE DEDUPLICATOR ... STATE` to let a record through again.
 
 Use materialized relay dependencies when a node needs the latest record from another compatible
 relay. Do not use them to scan across branches.
@@ -265,7 +267,8 @@ connection, retry and deadline limits.
 - Every referenced name is declared in the active domain before use.
 - A corridor rule has non-empty `FROM` and `TO` sets of existing schedulable runtime nodes; a
   domain-wide rule covers every eligible hop without endpoint pins. Every relay participates,
-  materialized or not. Read `Placement Policies` for path-gated coverage, hop classes and exact-unit
+  materialized or not. A route from error arms to an error relay is no hop, so no rule covers it
+  and no corridor runs through it. Read `Placement Policies` for path-gated coverage, hop classes and exact-unit
   relocation. Validate the winning policy on every hop, allow a valid empty corridor, and use
   lower `RANK` numbers for stronger claims. Colocation joins corresponding units, never all
   partitions merely because they belong to the same runtime node.
@@ -289,14 +292,17 @@ connection, retry and deadline limits.
   WIRE <format> SCHEMA <wire_schema> MODE STRICT|LOOSE`. SYSLOG is a predefined singleton wire
   schema selected by a `SYSLOG CODEC` head; it has no name or model lifecycle.
 - JSON wire fields use exactly `string`, `number`, `integer`, `boolean`, or `array`; CBOR fields
-  `integer`, `float`, `boolean`, `text`, `bytes`, or `array`, where `bytes` carries native CBOR byte
-  strings; AVRO fields `boolean`, `int`, `long`, `float`, `double`, `string`, `bytes`, or
-  `array<item>`. `DATETIME` binds a JSON or AVRO `string` or a CBOR `text` with `ENCODE field AS
+  `integer`, `float`, `boolean`, `text`, `bytes`, `array`, or `decimal`, where `bytes` carries native
+  CBOR byte strings; AVRO fields `boolean`, `int`, `long`, `float`, `double`, `string`, `bytes`,
+  `decimal<p, s>`, or `array<item>`. `DATETIME` binds a JSON or AVRO `string` or a CBOR `text` with `ENCODE field AS
   RFC3339`, and of the integer types AVRO `int` and `long` bind only `I32` and `I64`. A `DURATION`
   binds a text field with `ENCODE field AS ISO8601`, or an integer or float field (AVRO `long` or
   `double`, never `int` or `float`) with `NANOS`, `MICROS`, `MILLIS` or `SECONDS`, the last three
   with an optional `ROUND`, `CEIL` or `FLOOR`. A JAQ or protobuf codec sees a `DURATION` as ISO 8601
-  text.
+  text. An AVRO `decimal<p, s>` binds the same precision and scale as the internal decimal,
+  including as an array item. A CBOR `decimal` binds a scalar decimal field and carries a native
+  decimal fraction whose exact value must fit that field. See
+  [Decimal Wire Fields](../../../../docs/src/schemas-and-codecs.md#decimal-wire-fields).
 - AVRO arrays declare their item type, `array<item>`, nested exactly as deep as the internal
   `ARRAY`/`VEC` layers, and the item binds the innermost element as a scalar field would. JSON and
   CBOR arrays stay bare; a `DATETIME` element in any format, a `BYTES` element carried as text and
@@ -525,9 +531,9 @@ connection, retry and deadline limits.
 - For Kafka ingestor control-call deadlines and bounded execution, follow `Ingestors` → `Client
   Deadlines`. Keep `socket.timeout.ms` distinct from the consumer-group commit caller deadline;
   an unanswered commit is retained before another can start.
-- Kafka `OFFSET BY DOMAIN` commits and start-point resets wait up to the native checkpoint bulk
-  operation's thirty-second budget for all assigned state replicas. A missing acknowledgement
-  follows the ingestor's existing rejection and retry policy; this mode remains at least once.
+- Kafka `OFFSET BY DOMAIN` commits and start-point resets wait until the assigned state replicas
+  have acknowledged the position, with no deadline of their own. A slow or unreachable replica
+  delays the ingestor's next read and never fails the commit; this mode remains at least once.
 - A Kafka `OFFSET BY CONSUMER GROUP` ingestor in an `ACK` mode waits for the broker to answer each
   batch's commit before it reports progress, one round trip per batch, so prefer `ACK PARALLEL`
   where throughput matters. A refused or unanswered commit is the ingestor's transient status and
@@ -778,13 +784,19 @@ connection, retry and deadline limits.
   `ON REJECTED STATE RESET` and thereby spends that lifetime's single recovery attempt. Owner loss
   without a surviving checkpoint of the current state generation, or whose recovery the new owner
   cannot prepare, resets the affected branches; a returning former owner or stale replica never
-  restores the state of a replaced generation. Treat a WASM processor's input
-  acknowledgement as released only after the guest-state checkpoint covering it reached the owner's
-  stable storage and every replica the schedule assigns, unless the processor is `DETACHED`, whose
-  input relay fan-out acknowledges upstream; a failed checkpoint negatively
-  acknowledges its inputs and recreates the guest from the last completed checkpoint. Output is
-  dispatched before its checkpoint completes, so a redelivered input can emit again: the path stays
-  at least once, and a guest that must not double-count redelivered input has to recognize it.
+  restores the state of a replaced generation. A WASM processor acknowledges an input
+  once the callback's deliveries succeeded and the guest's state is saved in the owner's memory,
+  unless the processor is `DETACHED`, whose input relay fan-out acknowledges upstream. It waits for
+  no disk and no replica, as a window or a deduplicator does: the copy to the replicas follows
+  within about one `--runtime-state-publication-interval`, one second by default, and the disk
+  write within one `RUNTIME_STATE_SNAPSHOT_INTERVAL`, thirty seconds by default. A planned stop,
+  restart, move or backup loses no state. Losing the owner loses the changes since the last copy,
+  and a process crash without a replica those since the last disk write, although their sources
+  were answered and send nothing again; say so when a user picks the replica count or the interval
+  of a processor that must not lose state. A failed callback, a failed save included, negatively
+  acknowledges its inputs, and the guest continues from its newest save. Output leaves before that
+  save, so a redelivered input can emit again: the path stays at least once, and a guest that must
+  not double-count redelivered input has to recognize it.
 - Paced ingestors declare their timestamp source.
 - External sensitive values use the required explicit leakage operation.
 - Transactions queue only the bound domain's replicated configuration statements. Commit progress
@@ -829,12 +841,22 @@ Choose checks relevant to the configured graph:
   one owner line per partition of a partitioned relay;
   `DESCRIBE RELAY <relay> WHERE (...);` is owner-authoritative for branch state and names
   the key's partition and its owner.
-- `SHOW RELAY <relay> MATERIALIZED STATE;` inspects materialized data and placement, masking
-  `SENSITIVE` payload fields and branch-key fields on both the owner and other nodes.
-- `SHOW WASM PROCESSOR <processor> STATE;` reads guest-state lifetimes, resets, recoveries and
-  every selected branch's checkpoint at each unit's owner, with the same selection and paging
-  clauses, and the guest's own description of each committed checkpoint: section names, fields,
-  types and row counts, never a value, because guest state is always sensitive.
+- `SHOW RELAY <relay> MATERIALIZED STATE record [WHERE <condition>] [LIMIT <n> [AFTER '<token>']] [FORMAT TEXT|JSON];`
+  and `SHOW <DEDUPLICATOR|REORDERER|CORRELATOR|WINDOW PROCESSOR|INFERENCER> <name> STATE <table> [WHERE <condition>] ...;`
+  inspect one flat state table (`record`, `keys`, `pending`, `left`/`right`, `rows`/`header`/`accumulators`,
+  `header`/`state`) with optional `WHERE` filtering over `partition` (`U32`), `branch.<field>`,
+  and `state.<column>`, masking `SENSITIVE` payload fields and branch-key fields in returned rows.
+  `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED`, and `FOR BRANCH KEY` apply only to `SHOW WASM PROCESSOR`
+  and `RESET WASM PROCESSOR`.
+- `DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];` and
+  `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`
+  remove the rows the same condition lists in a `SHOW`. Check the reply per partition, and run the
+  `SHOW` again to see what a cancelled or failed statement left.
+- `SHOW WASM PROCESSOR <processor> STATE;` reads guest-state lifetimes, resets, recoveries and, at
+  each unit's owner, how far every selected branch's newest save has been copied to the owner's disk
+  and to each replica, with the same selection and paging clauses, and the guest's own description
+  of that save: section names, fields, types and row counts, never a value, because guest state is
+  always sensitive.
 - `DESCRIBE INGESTOR`, `DESCRIBE JUNCTION`, other processor-specific `DESCRIBE` commands, and
   `DESCRIBE EMITTER` inspect runtime state and edge metrics. `SHOW INGESTORS;` lists every ingestor
   with the connector and entity it reads (`from=<CONNECTOR> <ENTITY>`), its owner and state, and a
@@ -870,8 +892,14 @@ Choose checks relevant to the configured graph:
   Materialized capture also refuses insufficient overlapping bulk memory; release competing bulk
   work and send a fresh backup rather than extending `TIMEOUT`. Read the backup chapter's capacity
   failures before sizing or retrying a capture.
-  `WITHOUT PAUSE` reads published checkpoints while execution continues; `WITHOUT STATE` captures
-  only configuration. `DESCRIBE BACKUP '<file>';` verifies one offline in `nervix-cli` and inventories
+  `WITHOUT PAUSE` reads the state each branch published last, a WASM guest's newest save included,
+  while execution continues, and reads the domain again when a statement, a move or a failover
+  changed it meanwhile. A domain that keeps changing for the cluster's `DOMAIN_DRAIN_TIMEOUT`, 30
+  seconds by default, fails such a backup, which names the last change; send it once the changes are
+  done, or send a normal backup. While a partition count changes, an archive taken `WITHOUT PAUSE`
+  can lack a branch that is on its way between two nodes. A normal backup holds it.
+  `WITHOUT STATE` captures only configuration.
+  `DESCRIBE BACKUP '<file>';` verifies one offline in `nervix-cli` and inventories
   its state, domains, users, and resource versions. Treat an archive as a secret. Kafka offset and
   branch lifecycle sections stream within the 32 MiB bulk budget up to the 64 MiB record limit;
   their conversion is charged to the node's `restore_metadata` grant, sized below.
@@ -962,6 +990,11 @@ Choose checks relevant to the configured graph:
   [the membership status contract](https://docs.nervix.io/consensus-storage-and-replication.html#follower-catch-up-and-learner-promotion)
   when deciding whether an observed voter list has converged; a joint configuration's union is
   insufficient.
+- Its `[graphs]` section says which revision's graphs the answering node has loaded.
+  `loaded_revision=none` means that this node runs no graph, for example after an upgrade to a
+  version that refuses a stored one; `[warnings]` then names the domain and the reason. Ask the node
+  in question itself. [The Registry View](../../../../docs/src/control-plane.md#the-registry-view)
+  says what the other nodes do meanwhile and what repairs it.
 - For the public identity that `DESCRIBE CLUSTER;` reports, read
   [Permanent Cluster Identity](../../../../docs/src/node-settings.md#permanent-cluster-identity).
   Read [What A Restore Recreates](../../../../docs/src/backup-and-restore.md#what-a-restore-recreates)
@@ -976,7 +1009,9 @@ Choose checks relevant to the configured graph:
   [Node Settings](https://docs.nervix.io/node-settings.html) directly for the rules, which is
   outside the curated Plexus index.
 - `SHOW OPERATIONS;` lists every operation that waits with no time limit, such as a `STOP`, with the
-  id `CANCEL '<id>';` and `ENFORCE '<id>';` end it by.
+  id `CANCEL '<id>';` and `ENFORCE '<id>';` end it by. A `DELETE ... STATE` that waits is not listed:
+  Ctrl-C in the CLI, the end of its session or its `CANCEL AFTER <duration>` ends it. Write one when
+  a host library or the web console sends the statement, which cannot end it otherwise.
 - `SHOW TRANSACTIONS;` checks open/committing progress and retained commit, revert, failure, or
   expiry outcomes.
 - Recover an interrupted command under its original execution reference. A transaction's state

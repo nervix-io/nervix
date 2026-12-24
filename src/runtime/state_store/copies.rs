@@ -18,6 +18,7 @@
 
 use std::num::NonZeroUsize;
 
+use nervix_models::LocalDatabaseOperation;
 use nervix_primitives::collections::{DashMap, dash_map::Entry};
 
 use super::{generation::*, *};
@@ -122,7 +123,10 @@ impl ReplacedChunkBytes {
     }
 }
 
-/// One hold on a chunk set, released when the last clone of its copy is dropped.
+/// One hold on a chunk set, released when the last clone of its copy is dropped. A write of its
+/// chunks keeps a clone until it landed: a caller that leaves takes back only a write that waits
+/// for a storage thread, and one that already runs would otherwise land after the set was
+/// reclaimed.
 #[derive(Debug)]
 struct CopyHold {
     holds: Arc<CopyHolds>,
@@ -168,17 +172,27 @@ impl HeldCopy {
     }
 }
 
-/// Write `payload` as the chunks that follow `prefix`, one bounded write each. Nothing selects
-/// them until a header names them, and every write lands in the database's one journal before
-/// that header, so a header that survives a crash finds its chunks.
+/// Write `payload` as the chunks that follow `prefix`, one bounded write each, with `check` before
+/// each one. Nothing selects them until a header names them, and every write lands in the
+/// database's one journal before that header, so a header that survives a crash finds its chunks.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the admitted storage caller supplies the check of one bounded chunk write; \
+                  local callbacks remain analyzed"
+    )
+)]
 pub(super) fn write_chunks(
+    failures: &StoreFailures,
     chunks: &Keyspace,
     prefix: &[u8],
     payload: &[u8],
+    check: &mut impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
 ) -> error_stack::Result<(), RuntimePersistenceError> {
     let mut offset = 0_u64;
     for chunk in payload.chunks(RESTORE_STATE_CHUNK_BYTES) {
-        write_chunk(chunks, prefix, offset, chunk)?;
+        check()?;
+        write_chunk(failures, chunks, prefix, offset, chunk)?;
         offset = offset
             .checked_add(u64::try_from(chunk.len()).verified("one chunk fits u64"))
             .ok_or(RuntimePersistenceError::InvalidCheckpointChunks)?;
@@ -189,6 +203,7 @@ pub(super) fn write_chunks(
 /// Copy the chunk set `metadata` names from under the placement key `from` to under `to`, one
 /// chunk at a time, reading through `view`.
 pub(super) fn copy_chunks(
+    failures: &StoreFailures,
     view: &fjall::Snapshot,
     chunks: &Keyspace,
     from: &[u8],
@@ -200,6 +215,7 @@ pub(super) fn copy_chunks(
     for item in view.prefix(chunks, &source) {
         let (key, bytes) = item
             .into_inner()
+            .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
             .change_context(RuntimePersistenceError::ReadValue)?;
         let Some(offset) = key.strip_prefix(source.as_slice()) else {
             return Err(Report::new(
@@ -210,12 +226,14 @@ pub(super) fn copy_chunks(
         copied.extend_from_slice(offset);
         chunks
             .insert(copied, bytes)
+            .stop_on_failure(failures, LocalDatabaseOperation::Write)
             .change_context(RuntimePersistenceError::WriteValue)?;
     }
     Ok(())
 }
 
 fn write_chunk(
+    failures: &StoreFailures,
     chunks: &Keyspace,
     prefix: &[u8],
     offset: u64,
@@ -225,6 +243,7 @@ fn write_chunk(
     key.extend_from_slice(&offset.to_be_bytes());
     chunks
         .insert(key, chunk)
+        .stop_on_failure(failures, LocalDatabaseOperation::Write)
         .change_context(RuntimePersistenceError::WriteValue)
 }
 
@@ -238,11 +257,7 @@ impl LatestSnapshotWriter {
         metadata: CheckpointMetadata,
     ) -> error_stack::Result<(HeldCopy, Vec<u8>), RuntimePersistenceError> {
         self.with_installation(|| {
-            let namespace = backup::active_namespace(
-                &self.db.snapshot(),
-                &self.restore_publications,
-                &placement.domain,
-            )?;
+            let namespace = self.active_namespace(&self.db.snapshot(), &placement.domain)?;
             let held = self.hold_in(namespace, placement, metadata)?;
             let prefix = held.hold.address.clone();
             Ok((held, prefix))
@@ -258,8 +273,7 @@ impl LatestSnapshotWriter {
     ) -> error_stack::Result<Option<HeldCopy>, RuntimePersistenceError> {
         self.with_installation(|| {
             let view = self.db.snapshot();
-            let namespace =
-                backup::active_namespace(&view, &self.restore_publications, &placement.domain)?;
+            let namespace = self.active_namespace(&view, &placement.domain)?;
             let selected = self.selected(&view, &namespace.key(placement)?)?;
             if selected.chunks != Some(metadata) {
                 return Ok(None);
@@ -300,9 +314,7 @@ impl LatestSnapshotWriter {
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
         self.with_installation(|| {
             let view = self.db.snapshot();
-            if backup::active_namespace(&view, &self.restore_publications, &placement.domain)?
-                != copy.namespace
-            {
+            if self.active_namespace(&view, &placement.domain)? != copy.namespace {
                 return match when {
                     CopySelection::Replace => {
                         Err(Report::new(RuntimePersistenceError::StalePreparedCopies))
@@ -313,14 +325,16 @@ impl LatestSnapshotWriter {
             let key = copy.namespace.key(placement)?;
             let current = self.selected(&view, &key)?;
             if matches!(when, CopySelection::Newer)
-                && current.lsm.is_some_and(|lsm| lsm >= copy.lsm())
+                && current
+                    .revision
+                    .is_some_and(|revision| revision >= copy.metadata.revision())
             {
                 return Ok(false);
             }
             self.select_header(
                 &key,
                 current,
-                copy.lsm(),
+                copy.metadata.revision(),
                 StoredCheckpoint::Segmented(copy.metadata).encode()?,
                 Some(copy.metadata),
             )?;
@@ -395,7 +409,7 @@ impl RuntimeStateStore {
             pending: Vec::new(),
             written: 0,
             hasher: Box::new(blake3::Hasher::new()),
-            _charge: charge,
+            charge,
         })
     }
 
@@ -411,6 +425,7 @@ impl RuntimeStateStore {
         charge: Reservation,
     ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
         let metadata = CheckpointMetadata {
+            lineage: entry.lineage,
             lsm: entry.lsm,
             length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
             digest: *blake3::hash(&entry.payload).as_bytes(),
@@ -421,7 +436,13 @@ impl RuntimeStateStore {
             .executor
             .run_blocking(charge, move |_charge, _cancellation| {
                 let (held, prefix) = writer.hold_copy(&owned, metadata)?;
-                write_chunks(&writer.checkpoint_chunks, &prefix, &entry.payload)?;
+                write_chunks(
+                    &writer.failures,
+                    &writer.checkpoint_chunks,
+                    &prefix,
+                    &entry.payload,
+                    &mut || Ok(()),
+                )?;
                 Ok::<_, Report<RuntimePersistenceError>>(held)
             })
             .await
@@ -440,13 +461,20 @@ impl RuntimeStateStore {
         entry: &PersistedRuntimeStateEntry,
     ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
         let metadata = CheckpointMetadata {
+            lineage: entry.lineage,
             lsm: entry.lsm,
             length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
             digest: *blake3::hash(&entry.payload).as_bytes(),
         };
         let writer = self.latest_snapshot_writer();
         let (held, prefix) = writer.hold_copy(placement, metadata)?;
-        write_chunks(&self.checkpoint_chunks, &prefix, &entry.payload)?;
+        write_chunks(
+            &self.failures,
+            &self.checkpoint_chunks,
+            &prefix,
+            &entry.payload,
+            &mut || Ok(()),
+        )?;
         Ok(held)
     }
 
@@ -463,6 +491,7 @@ impl RuntimeStateStore {
             self.checkpoint_chunks.clone(),
             &key,
             copy.metadata,
+            self.failures.clone(),
         ))
     }
 
@@ -503,7 +532,7 @@ impl RuntimeStateStore {
     {
         let capacity = usize::try_from(metadata.length)
             .map_err(|_| Report::new(RuntimePersistenceError::InvalidCheckpointChunks))?;
-        let lsm = metadata.lsm;
+        let revision = metadata.revision();
         self.executor
             .run_blocking(charge, move |charge, _cancellation| {
                 let mut payload = Vec::new();
@@ -513,7 +542,11 @@ impl RuntimeStateStore {
                 std::io::Read::read_to_end(&mut reader, &mut payload)
                     .change_context(RuntimePersistenceError::InvalidCheckpointChunks)?;
                 Ok::<_, Report<RuntimePersistenceError>>((
-                    PersistedRuntimeStateEntry { lsm, payload },
+                    PersistedRuntimeStateEntry {
+                        lineage: revision.lineage,
+                        lsm: revision.lsm,
+                        payload,
+                    },
                     charge,
                 ))
             })
@@ -547,6 +580,36 @@ impl RuntimeStateStore {
         }
         Ok(selected)
     }
+
+    /// Store `snapshot`, a received copy of `placement` that fits one chunk, whole as the
+    /// placement's checkpoint as `when` says, and return once that is on stable storage. `charge`
+    /// covers the copy until it is written. Returns whether it was stored.
+    async fn store_whole_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+        snapshot: PersistedRuntimeStateEntry,
+        charge: Reservation,
+        when: CopySelection,
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        let writer = self.latest_snapshot_writer();
+        let placement = placement.clone();
+        let stored = self
+            .executor
+            .run_blocking(charge, move |_charge, _cancellation| match when {
+                CopySelection::Newer => writer
+                    .install_replica_if_newer(&placement, snapshot)
+                    .map(|installed| installed.is_some()),
+                CopySelection::Replace => writer
+                    .replace_latest_snapshot(&placement, &snapshot)
+                    .map(|()| true),
+            })
+            .await
+            .change_context(RuntimePersistenceError::StorageExecution)??;
+        if stored {
+            self.synchronize().await?;
+        }
+        Ok(stored)
+    }
 }
 
 /// A copy being received, at most one chunk of which is in memory at a time.
@@ -561,7 +624,7 @@ pub(in crate::runtime) struct CopyReceiver {
     /// Non-security BLAKE3: checks the received bytes against the copy's description.
     hasher: Box<blake3::Hasher>,
     /// Covers `pending`.
-    _charge: Reservation,
+    charge: Reservation,
 }
 
 impl CopyReceiver {
@@ -618,14 +681,17 @@ impl CopyReceiver {
         let chunk = std::mem::take(&mut self.pending);
         let length = u64::try_from(chunk.len()).verified("one chunk fits u64");
         let chunks = self.store.checkpoint_chunks.clone();
+        let held = self.held.clone();
         let prefix = self.prefix.clone();
         let offset = self.written;
         let executor = self.store.executor.clone();
+        let failures = self.store.failures.clone();
         let mut chunk = executor
             .run_blocking(
                 executor.charge_nothing(MemoryClass::Bulk),
                 move |_charge, _cancellation| {
-                    write_chunk(&chunks, &prefix, offset, &chunk).map(|()| chunk)
+                    let _held = held;
+                    write_chunk(&failures, &chunks, &prefix, offset, &chunk).map(|()| chunk)
                 },
             )
             .await
@@ -670,7 +736,7 @@ impl CopyReceiver {
             held: self.held,
             prefix: self.prefix,
             whole,
-            _charge: self._charge,
+            charge: self.charge,
         })
     }
 }
@@ -687,6 +753,10 @@ pub(in crate::runtime) enum CopyReceiveError {
 }
 
 /// A received copy whose length and digest match its description, still held.
+///
+/// It keeps the charge of its receive until its last bytes are written. Whatever it becomes waits
+/// for memory of the same class to synchronize the store, and a copy that waited while it still held
+/// some could stand in line behind a request that waits for exactly that.
 pub(in crate::runtime) struct ReceivedCopy {
     store: Arc<RuntimeStateStore>,
     placement: RuntimeStatePlacement,
@@ -694,7 +764,8 @@ pub(in crate::runtime) struct ReceivedCopy {
     prefix: Vec<u8>,
     /// The whole copy, when it fits one chunk and was never written.
     whole: Option<Vec<u8>>,
-    _charge: Reservation,
+    /// Covers `whole`.
+    charge: Reservation,
 }
 
 impl std::fmt::Debug for ReceivedCopy {
@@ -718,24 +789,11 @@ impl ReceivedCopy {
     /// stored whole.
     pub(in crate::runtime) async fn install_if_newer(
         self,
-    ) -> error_stack::Result<Option<u64>, RuntimePersistenceError> {
-        let lsm = self.held.lsm();
-        let installed = match self.whole {
-            Some(payload) => self
-                .store
-                .persist_replica_snapshot_if_newer(
-                    &self.placement,
-                    PersistedRuntimeStateEntry { lsm, payload },
-                )
-                .await?
-                .is_some(),
-            None => {
-                self.store
-                    .select_held_copy(&self.placement, &self.held, CopySelection::Newer)
-                    .await?
-            }
-        };
-        Ok(installed.then_some(lsm))
+    ) -> error_stack::Result<Option<nervix_models::CheckpointRevision>, RuntimePersistenceError>
+    {
+        let revision = self.held.metadata.revision();
+        let installed = self.install(CopySelection::Newer).await?;
+        Ok(installed.then_some(revision))
     }
 
     /// Select the copy as its placement's checkpoint whatever revision the placement held before,
@@ -744,21 +802,40 @@ impl ReceivedCopy {
     pub(in crate::runtime) async fn install_replacing(
         self,
     ) -> error_stack::Result<(), RuntimePersistenceError> {
-        let lsm = self.held.lsm();
-        match self.whole {
+        self.install(CopySelection::Replace).await.map(|_| ())
+    }
+
+    /// Select the copy as its placement's checkpoint as `when` says, and return once that is on
+    /// stable storage. Returns whether it was selected.
+    async fn install(
+        self,
+        when: CopySelection,
+    ) -> error_stack::Result<bool, RuntimePersistenceError> {
+        let Self {
+            store,
+            placement,
+            held,
+            prefix: _,
+            whole,
+            charge,
+        } = self;
+        match whole {
             Some(payload) => {
-                self.store
-                    .install_moved_snapshot(
-                        &self.placement,
-                        PersistedRuntimeStateEntry { lsm, payload },
-                    )
+                let revision = held.metadata.revision();
+                let snapshot = PersistedRuntimeStateEntry {
+                    lineage: revision.lineage,
+                    lsm: revision.lsm,
+                    payload,
+                };
+                store
+                    .store_whole_copy(&placement, snapshot, charge, when)
                     .await
             }
-            None => self
-                .store
-                .select_held_copy(&self.placement, &self.held, CopySelection::Replace)
-                .await
-                .map(|_| ()),
+            None => {
+                // Every byte of the copy is written.
+                drop(charge);
+                store.select_held_copy(&placement, &held, when).await
+            }
         }
     }
 
@@ -767,20 +844,33 @@ impl ReceivedCopy {
     pub(in crate::runtime) async fn into_held(
         self,
     ) -> error_stack::Result<HeldCopy, RuntimePersistenceError> {
-        if let Some(payload) = self.whole {
-            let chunks = self.store.checkpoint_chunks.clone();
-            let prefix = self.prefix.clone();
-            self.store
-                .executor
-                .run_blocking(
-                    self.store.executor.charge_nothing(MemoryClass::Bulk),
-                    move |_charge, _cancellation| write_chunks(&chunks, &prefix, &payload),
-                )
-                .await
-                .change_context(RuntimePersistenceError::StorageExecution)??;
+        let Self {
+            store,
+            placement: _,
+            held,
+            prefix,
+            whole,
+            charge,
+        } = self;
+        match whole {
+            Some(payload) => {
+                let chunks = store.checkpoint_chunks.clone();
+                let failures = store.failures.clone();
+                let written = held.clone();
+                store
+                    .executor
+                    .run_blocking(charge, move |_charge, _cancellation| {
+                        let _written = written;
+                        write_chunks(&failures, &chunks, &prefix, &payload, &mut || Ok(()))
+                    })
+                    .await
+                    .change_context(RuntimePersistenceError::StorageExecution)??;
+            }
+            // Every byte of the copy is written.
+            None => drop(charge),
         }
-        self.store.synchronize().await?;
-        Ok(self.held)
+        store.synchronize().await?;
+        Ok(held)
     }
 }
 
@@ -806,6 +896,7 @@ mod tests {
                 db,
                 Executor::default(),
                 RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
             )
             .assured("the state store opens"),
         )
@@ -813,6 +904,7 @@ mod tests {
 
     fn placement() -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("testing").assured("the domain name is valid"),
             state: RuntimeState::Deduplicator {
                 schema: SchemaFingerprint::from_digest([3; 32]),
@@ -826,6 +918,7 @@ mod tests {
 
     fn metadata(lsm: u64, payload: &[u8]) -> CheckpointMetadata {
         CheckpointMetadata {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm,
             length: u64::try_from(payload.len()).assured("the payload length fits"),
             digest: *blake3::hash(payload).as_bytes(),
@@ -885,13 +978,17 @@ mod tests {
                 .install_if_newer()
                 .await
                 .assured("the copy installs"),
-            Some(4)
+            Some(nervix_models::CheckpointRevision::new(
+                nervix_models::CheckpointLineage::new(0),
+                4,
+            ))
         );
         assert_eq!(
             store
                 .latest_snapshot(&placement)
                 .assured("the installed checkpoint reads"),
             Some(PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 4,
                 payload: bytes,
             })
@@ -928,6 +1025,7 @@ mod tests {
                 .latest_snapshot(&placement)
                 .assured("the previous checkpoint reads"),
             Some(PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 1,
                 payload: b"previous".to_vec(),
             })
@@ -986,6 +1084,163 @@ mod tests {
         );
     }
 
+    /// A receive that ends while a storage thread writes one of its chunks leaves that write
+    /// running. The copy stays held until the chunk landed, so what reclaims the released copy
+    /// finds it. Each receive ends a little later after its write began than the one before.
+    #[test]
+    #[cfg(not(feature = "shuttle"))]
+    fn a_receive_that_ends_in_a_write_leaves_no_chunk_behind() {
+        // The one storage thread runs its jobs one after another, so a job that ran shows that the
+        // write before it has ended.
+        let runtime = nervix_primitives::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .assured("the test runtime opens");
+        runtime.block_on(async {
+            let directory = tempfile::tempdir().assured("the test directory opens");
+            let store = store(directory.path());
+            let placement = placement();
+            let bytes = payload(1, 1);
+            let mut released = store.staging_signals().subscribe();
+            let mut ended_in_a_write = 0_u32;
+            for step in 0..100 {
+                let mut receiver =
+                    RuntimeStateStore::receive_copy(&store, &placement, metadata(step, &bytes))
+                        .await
+                        .assured("the receive begins");
+                let written_for = std::time::Duration::from_micros(2 * step);
+                {
+                    let chunk = &bytes[..RESTORE_STATE_CHUNK_BYTES];
+                    let mut write = std::pin::pin!(receiver.write(chunk));
+                    match futures_util::poll!(write.as_mut()) {
+                        std::task::Poll::Pending => {
+                            ended_in_a_write += 1;
+                            let began = nervix_primitives::time::Instant::now();
+                            while began.elapsed() < written_for {
+                                std::hint::spin_loop();
+                            }
+                        }
+                        // The storage thread was done before this looked, so this receive ends
+                        // behind its write.
+                        std::task::Poll::Ready(written) => {
+                            written.assured("the chunk is written");
+                        }
+                    }
+                }
+                drop(receiver);
+                released
+                    .changed()
+                    .await
+                    .assured("the store keeps its signals");
+                let ended = store.staging_signals().take().released;
+                store
+                    .reclaim_released_copies(&ended, || Ok(()))
+                    .assured("the released copy is reclaimed");
+                store
+                    .executor
+                    .run_blocking(
+                        store.executor.charge_nothing(MemoryClass::Bulk),
+                        |_charge, _cancellation| (),
+                    )
+                    .await
+                    .assured("the storage thread runs the next job");
+                assert_eq!(
+                    chunk_keys(&store),
+                    0,
+                    "a chunk landed after its copy was reclaimed, in a receive that ended \
+                     {written_for:?} after its write began"
+                );
+            }
+            assert!(
+                ended_in_a_write > 0,
+                "every write ended before its receive did"
+            );
+        });
+    }
+
+    /// What becomes of a received copy.
+    #[derive(Debug, Clone, Copy)]
+    enum CopyEnd {
+        Held,
+        InstalledIfNewer,
+        InstalledReplacing,
+    }
+
+    impl CopyEnd {
+        async fn of(self, received: ReceivedCopy) {
+            match self {
+                Self::Held => {
+                    let held = received.into_held().await.assured("the copy is held");
+                    drop(held);
+                }
+                Self::InstalledIfNewer => {
+                    let installed = received
+                        .install_if_newer()
+                        .await
+                        .assured("the copy installs");
+                    assert!(installed.is_some(), "the placement held no checkpoint");
+                }
+                Self::InstalledReplacing => received
+                    .install_replacing()
+                    .await
+                    .assured("the copy installs"),
+            }
+        }
+    }
+
+    /// A copy synchronizes the store as it ends, which takes memory of the class its receive was
+    /// charged to, behind every request that already waits for the class. One for the whole class
+    /// is served only once the copy gave its own charge back, so a copy that kept it would wait for
+    /// ever. The paused clock reaches the limit as soon as nothing can go on.
+    #[nervix_primitives::test(start_paused = true)]
+    async fn a_received_copy_ends_behind_a_request_for_all_the_memory_it_holds_some_of() {
+        for end in [
+            CopyEnd::Held,
+            CopyEnd::InstalledIfNewer,
+            CopyEnd::InstalledReplacing,
+        ] {
+            for (stored, bytes) in [("whole", payload(0, 513)), ("in pieces", payload(2, 513))] {
+                let directory = tempfile::tempdir().assured("the test directory opens");
+                let store = store(directory.path());
+                let placement = placement();
+                let mut receiver =
+                    RuntimeStateStore::receive_copy(&store, &placement, metadata(4, &bytes))
+                        .await
+                        .assured("the receive begins");
+                receiver.write(&bytes).await.assured("every byte arrives");
+                let received = receiver
+                    .finish()
+                    .await
+                    .assured("the complete copy verifies");
+                let executor = store.executor.clone();
+                let request = nervix_primitives::task::spawn(async move {
+                    let all = executor.snapshot().bulk_memory.capacity_bytes;
+                    drop(
+                        executor
+                            .reserve(MemoryClass::Bulk, all)
+                            .await
+                            .assured("the class can hold all of itself"),
+                    );
+                });
+                nervix_primitives::task::yield_now().await;
+                assert!(!request.is_finished(), "the copy holds some of the class");
+
+                let ended = nervix_primitives::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    end.of(received),
+                )
+                .await;
+
+                assert!(
+                    ended.is_ok(),
+                    "a copy stored {stored} waits for ever before it is {end:?}"
+                );
+                request.await.assured("the request is served");
+            }
+        }
+    }
+
     /// Selecting a newer checkpoint in pieces removes the chunks of the one it replaces, unless a
     /// preparation still holds them.
     #[nervix_primitives::test]
@@ -1002,6 +1257,7 @@ mod tests {
             .write_held_copy(
                 &placement,
                 PersistedRuntimeStateEntry {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 1,
                     payload: first.clone(),
                 },
@@ -1032,6 +1288,7 @@ mod tests {
                 .latest_snapshot(&placement)
                 .assured("the third checkpoint reads"),
             Some(PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 3,
                 payload: third,
             })

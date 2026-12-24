@@ -1,10 +1,11 @@
-//! Direct evidence for the one inference session a branch owns.
+//! Direct evidence for a branch's use of its node's inference session.
 //!
 //! Layer: test harness.
-//! Owns: the data-path permits and waiting admission of model loads and runs, session retention
-//! across abandoned waits, the definition changes that make a branch load its model again, row
-//! refusal and state atomicity, batched grouping and arrival order, chunking by working set, and
-//! the projection of native diagnostics.
+//! Owns: the data-path permits and waiting admission of model loads and runs, the one session a
+//! node loads of a model for every branch and its count, retention of a branch's use across
+//! abandoned waits, the definition changes that make a branch bind its model again, row refusal and
+//! state atomicity, batched grouping and arrival order, chunking by working set, and the projection
+//! of native diagnostics.
 //! Depends on: the production session owner and the generated ONNX fixtures.
 //! Must not know: graph scheduling, routes or registry implementation.
 
@@ -21,8 +22,9 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use arrow_array::{Array as _, FixedSizeListArray, Float32Array, ListArray};
 use nervix_execution::{ExecutionConfig, Executor};
 use nervix_models::{
-    Expression, InferencerStateInitial, InferencerTensorDimension, InferencerTensorElementType,
-    InferencerTensorRepresentation, InferencerTensorSchema, Literal,
+    Expression, HeldMemoryHolder, InferencerStateInitial, InferencerTensorDimension,
+    InferencerTensorElementType, InferencerTensorRepresentation, InferencerTensorSchema, Literal,
+    ResourceId,
 };
 use ordered_float::OrderedFloat;
 
@@ -49,8 +51,8 @@ fn fixed(size: u32) -> InferencerTensorDimension {
     InferencerTensorDimension::Fixed(NonZeroU32::new(size).expect("test axes are positive"))
 }
 
-fn port(name: &str, dimensions: Vec<InferencerTensorDimension>) -> InferencerTensorMapping {
-    InferencerTensorMapping {
+fn port(name: &str, dimensions: Vec<InferencerTensorDimension>) -> InferencerMessageInputPlan {
+    InferencerMessageInputPlan {
         tensor: name.to_owned(),
         schema: dense(dimensions),
         expression: Expression::Literal(Literal::Null),
@@ -69,6 +71,29 @@ fn model(file: &str) -> std::path::PathBuf {
         .join("tests/fixtures/onnx")
         .join(file)
 }
+
+/// The identity a branch loads `file` under: one file of one resource version.
+fn identity(file: &str) -> ModelIdentity {
+    ModelIdentity {
+        resource: ResourceId::new(
+            "inference".parse().assured("the test domain is valid"),
+            "models".parse().assured("the test resource is valid"),
+            1,
+        ),
+        file: file.to_owned(),
+    }
+}
+
+/// What the node holds on `holder`'s line now.
+fn held(executor: &Executor, holder: HeldMemoryHolder) -> u64 {
+    executor
+        .held_memory()
+        .report()
+        .bytes_of(holder)
+        .assured("the report has a line for every holder")
+}
+
+const MIB: u64 = 1024 * 1024;
 
 fn f32s(values: &[f32]) -> RuntimeValue {
     RuntimeValue::Array(
@@ -125,11 +150,33 @@ fn output_values(batch: &RuntimeRecordBatch, column: usize, row: usize) -> Vec<f
 
 async fn prepared(
     executor: &Executor,
-    inputs: Vec<InferencerTensorMapping>,
+    inputs: Vec<InferencerMessageInputPlan>,
     outputs: Vec<InferencerTensorDeclaration>,
     mode: InferencerExecutionMode,
     state: Option<&InferencerStatePlan>,
 ) -> Arc<PreparedInference> {
+    prepared_keeping(
+        executor,
+        inputs,
+        outputs,
+        mode,
+        state,
+        nervix_models::InferencerWorkingMemory::Released,
+    )
+    .await
+}
+
+/// A definition whose session keeps `working_memory`.
+async fn prepared_keeping(
+    executor: &Executor,
+    inputs: Vec<InferencerMessageInputPlan>,
+    outputs: Vec<InferencerTensorDeclaration>,
+    mode: InferencerExecutionMode,
+    state: Option<&InferencerStatePlan>,
+    working_memory: nervix_models::InferencerWorkingMemory,
+) -> Arc<PreparedInference> {
+    // The test stands for a node that loaded ONNX Runtime when it started.
+    crate::runtime::loaded_onnx_environment();
     Arc::new(
         PreparedInference::prepare(
             executor,
@@ -137,7 +184,7 @@ async fn prepared(
                 inputs: &inputs,
                 outputs: &outputs,
                 mode,
-                working_memory: nervix_models::InferencerWorkingMemory::Released,
+                working_memory,
                 state,
                 udfs: None,
                 vm_settings: nervix_vm::VmSettings::default(),
@@ -151,6 +198,8 @@ async fn prepared(
 fn running_state() -> InferencerStatePlan {
     InferencerStatePlan {
         bindings: vec![InferencerStatePortPlan {
+            field: nervix_models::FieldName::parse("total").assured("a fixture field"),
+            sensitive: false,
             input: "state_in".to_owned(),
             output: "state_out".to_owned(),
             schema: dense(vec![fixed(2)]),
@@ -164,6 +213,7 @@ fn running_state() -> InferencerStatePlan {
 /// An unpublished, unreplicated publication for one unparametrized test inferencer.
 fn publication() -> Arc<ReplicatedInferencerState> {
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: nervix_models::DomainName::parse("inference").assured("a valid domain"),
         state: RuntimeState::Inferencer {
             schema: nervix_models::SchemaFingerprint::from_digest([7; 32]),
@@ -211,9 +261,17 @@ async fn checked_running(executor: &Executor) -> (Arc<PreparedInference>, Infere
         1024,
         state_metrics(),
     );
-    let mut session = InferenceSession::new(Some(carried));
+    let models = LoadedModels::new(executor.held_memory());
+    let model_identity = identity("checked_running_sum.onnx");
+    let mut session = InferenceSession::new(Some(carried), state_metrics());
     session
-        .load(executor, &model("checked_running_sum.onnx"), &prepared)
+        .load(
+            executor,
+            &models,
+            &model_identity,
+            &model("checked_running_sum.onnx"),
+            &prepared,
+        )
         .await
         .expect("the checked running sum loads");
     (prepared, session)
@@ -248,9 +306,17 @@ async fn a_model_loads_and_runs_behind_the_data_path_semaphore() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let models = LoadedModels::new(executor.held_memory());
+    let model_identity = identity("matrix_identity.onnx");
+    let mut session = InferenceSession::new(None, state_metrics());
     session
-        .load(&executor, &model("matrix_identity.onnx"), &prepared)
+        .load(
+            &executor,
+            &models,
+            &model_identity,
+            &model("matrix_identity.onnx"),
+            &prepared,
+        )
         .await
         .expect("the identity model loads");
     assert_eq!(executor.snapshot().data_path.completed, 1);
@@ -285,6 +351,7 @@ async fn identity_keeping(
     executor: &Executor,
     working_memory: nervix_models::InferencerWorkingMemory,
 ) -> PreparedInference {
+    crate::runtime::loaded_onnx_environment();
     let matrix = vec![fixed(2), fixed(3)];
     PreparedInference::prepare(
         executor,
@@ -330,9 +397,17 @@ async fn one_admitted_job_runs_every_message_of_a_batch_one_at_a_time() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let models = LoadedModels::new(executor.held_memory());
+    let model_identity = identity("simple_score.onnx");
+    let mut session = InferenceSession::new(None, state_metrics());
     session
-        .load(&executor, &model("simple_score.onnx"), &prepared)
+        .load(
+            &executor,
+            &models,
+            &model_identity,
+            &model("simple_score.onnx"),
+            &prepared,
+        )
         .await
         .expect("the per-message model loads");
     let loaded = executor
@@ -372,9 +447,17 @@ async fn an_accepted_run_waits_for_a_data_path_permit_and_keeps_its_rows() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let models = LoadedModels::new(executor.held_memory());
+    let model_identity = identity("simple_score.onnx");
+    let mut session = InferenceSession::new(None, state_metrics());
     session
-        .load(&executor, &model("simple_score.onnx"), &prepared)
+        .load(
+            &executor,
+            &models,
+            &model_identity,
+            &model("simple_score.onnx"),
+            &prepared,
+        )
         .await
         .expect("the per-message model loads");
     let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
@@ -402,11 +485,14 @@ async fn the_first_batch_waits_for_a_data_path_permit_to_load_its_session() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let models = LoadedModels::new(executor.held_memory());
+    let model_identity = identity("simple_score.onnx");
+    let mut session = InferenceSession::new(None, state_metrics());
     let path = model("simple_score.onnx");
     let filled = FilledCpuPlace::fill(&executor, CpuSemaphore::DataPath).await;
     {
-        let mut loading = std::pin::pin!(session.load(&executor, &path, &prepared));
+        let mut loading =
+            std::pin::pin!(session.load(&executor, &models, &model_identity, &path, &prepared));
         while executor
             .snapshot()
             .semaphore(CpuSemaphore::DataPath)
@@ -426,6 +512,290 @@ async fn the_first_batch_waits_for_a_data_path_permit_to_load_its_session() {
             .assured("the retained batch's session loads once a permit frees");
     }
     assert!(!session.needs_load());
+}
+
+/// The table model's definition, scoring two features.
+async fn table_scoring(executor: &Executor) -> Arc<PreparedInference> {
+    prepared(
+        executor,
+        vec![port("features", vec![fixed(2)])],
+        vec![output("score", vec![fixed(1)])],
+        InferencerExecutionMode::PerMessage,
+        None,
+    )
+    .await
+}
+
+/// Every branch of one model on a node runs the node's one session of it: the first branch loads
+/// it, a later one binds to it without a load, the session counts once on the node's line for
+/// sessions and once in the unit's figures, and it leaves with the last branch that runs it.
+#[nervix_primitives::test]
+async fn branches_of_one_model_run_the_nodes_one_session_of_it_and_count_it_once() {
+    let executor = Executor::default();
+    let prepared = table_scoring(&executor).await;
+    let models = LoadedModels::new(executor.held_memory());
+    let unit = state_metrics();
+    let model_identity = identity("table_score.onnx");
+    let path = model("table_score.onnx");
+    let mut first = InferenceSession::new(None, unit.clone());
+    first
+        .load(&executor, &models, &model_identity, &path, &prepared)
+        .await
+        .assured("the table model loads");
+    // The fixture's 4 MiB table, with the session's graph and kernels.
+    let session = held(&executor, HeldMemoryHolder::Sessions);
+    assert!(
+        (4 * MIB..5 * MIB).contains(&session),
+        "the session holds {session} bytes"
+    );
+    let loads = executor
+        .snapshot()
+        .semaphore(CpuSemaphore::DataPath)
+        .completed;
+    let mut second = InferenceSession::new(None, unit.clone());
+    second
+        .load(&executor, &models, &model_identity, &path, &prepared)
+        .await
+        .assured("a second branch binds to the table model's session");
+    assert_eq!(
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .completed,
+        loads,
+        "a later branch loads nothing"
+    );
+    assert_eq!(held(&executor, HeldMemoryHolder::Sessions), session);
+    let totals = unit.session_totals();
+    assert_eq!((totals.sessions, totals.bytes), (1, session));
+    for branch in [&mut first, &mut second] {
+        let run = branch
+            .run(&executor, &prepared, &features(&[[3.0, 30.0]]))
+            .await;
+        assert_eq!(run.accepted, vec![0]);
+        let outputs = run.outputs.assured("the accepted message has outputs");
+        assert_eq!(output_values(&outputs, 0, 0), vec![66.0]);
+    }
+    drop(first);
+    assert_eq!(held(&executor, HeldMemoryHolder::Sessions), session);
+    assert_eq!(unit.session_totals().bytes, session);
+    drop(second);
+    assert_eq!(held(&executor, HeldMemoryHolder::Sessions), 0);
+    let totals = unit.session_totals();
+    assert_eq!((totals.sessions, totals.bytes), (0, 0));
+}
+
+/// Two first branches of a model at once load it once: the second waits for the first's load and
+/// then runs the session it left.
+#[nervix_primitives::test]
+async fn concurrent_first_branches_of_a_model_load_it_once() {
+    let executor = Executor::default();
+    let prepared = table_scoring(&executor).await;
+    let models = LoadedModels::new(executor.held_memory());
+    let unit = state_metrics();
+    let model_identity = identity("table_score.onnx");
+    let path = model("table_score.onnx");
+    let mut first = InferenceSession::new(None, unit.clone());
+    let mut second = InferenceSession::new(None, unit.clone());
+    let (one, two) = futures_util::join!(
+        first.load(&executor, &models, &model_identity, &path, &prepared),
+        second.load(&executor, &models, &model_identity, &path, &prepared),
+    );
+    one.assured("the first branch loads the session");
+    two.assured("the second branch binds to it");
+    assert_eq!(
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .completed,
+        1,
+        "one load serves both branches"
+    );
+    let session = held(&executor, HeldMemoryHolder::Sessions);
+    assert!(
+        (4 * MIB..5 * MIB).contains(&session),
+        "one session holds {session} bytes"
+    );
+    assert_eq!(unit.session_totals().sessions, 1);
+    assert_eq!(unit.session_totals().bytes, session);
+}
+
+/// A model whose branches keep different working memory has a session for each, since ONNX Runtime
+/// configures the two apart.
+#[nervix_primitives::test]
+async fn branches_that_keep_different_working_memory_run_sessions_of_their_own() {
+    let executor = Executor::default();
+    let released = table_scoring(&executor).await;
+    let retained = prepared_keeping(
+        &executor,
+        vec![port("features", vec![fixed(2)])],
+        vec![output("score", vec![fixed(1)])],
+        InferencerExecutionMode::PerMessage,
+        None,
+        nervix_models::InferencerWorkingMemory::Retained,
+    )
+    .await;
+    let models = LoadedModels::new(executor.held_memory());
+    let unit = state_metrics();
+    let model_identity = identity("table_score.onnx");
+    let path = model("table_score.onnx");
+    let mut first = InferenceSession::new(None, unit.clone());
+    first
+        .load(&executor, &models, &model_identity, &path, &released)
+        .await
+        .assured("the released session loads");
+    let mut second = InferenceSession::new(None, unit.clone());
+    second
+        .load(&executor, &models, &model_identity, &path, &retained)
+        .await
+        .assured("the retained session loads");
+    assert_eq!(
+        executor
+            .snapshot()
+            .semaphore(CpuSemaphore::DataPath)
+            .completed,
+        2
+    );
+    let sessions = held(&executor, HeldMemoryHolder::Sessions);
+    assert!(
+        (8 * MIB..10 * MIB).contains(&sessions),
+        "two sessions hold {sessions} bytes"
+    );
+    assert_eq!(unit.session_totals().sessions, 2);
+}
+
+/// Branches run their node's one session of a model at the same time, each on a data-path permit of
+/// its own, and each gets its own answers. The session keeps its working memory, so each branch's
+/// job reads its pool as it ends, in whatever order, and the count settles on what the pool took.
+#[nervix_primitives::test]
+async fn branches_run_their_one_session_at_the_same_time() {
+    let executor = Executor::default();
+    let prepared = prepared_keeping(
+        &executor,
+        vec![port("features", vec![fixed(2)])],
+        vec![output("score", vec![fixed(1)])],
+        InferencerExecutionMode::PerMessage,
+        None,
+        nervix_models::InferencerWorkingMemory::Retained,
+    )
+    .await;
+    let models = LoadedModels::new(executor.held_memory());
+    let unit = state_metrics();
+    let model_identity = identity("table_score.onnx");
+    let path = model("table_score.onnx");
+    let mut branches = Vec::new();
+    for _ in 0..4 {
+        let mut branch = InferenceSession::new(None, unit.clone());
+        branch
+            .load(&executor, &models, &model_identity, &path, &prepared)
+            .await
+            .assured("each branch binds to the table model's session");
+        branches.push(branch);
+    }
+    let batches: Vec<_> = (0..4_u8)
+        .map(|branch| {
+            let feature = f32::from(branch);
+            features(&[[feature, 10.0 * feature], [feature + 1.0, 0.0]])
+        })
+        .collect();
+    let mut runs = Vec::new();
+    for (branch, batch) in branches.iter_mut().zip(&batches) {
+        runs.push(branch.run(&executor, &prepared, batch));
+    }
+    let runs = futures_util::future::join_all(runs).await;
+    for (index, run) in runs.into_iter().enumerate() {
+        let feature = f32::from(u8::try_from(index).assured("four branches"));
+        assert_eq!(run.accepted, vec![0, 1]);
+        let outputs = run.outputs.assured("the accepted messages have outputs");
+        assert_eq!(
+            output_values(&outputs, 0, 0),
+            vec![2.0 * (feature + 10.0 * feature)]
+        );
+        assert_eq!(output_values(&outputs, 0, 1), vec![2.0 * (feature + 1.0)]);
+    }
+    let session = held(&executor, HeldMemoryHolder::Sessions);
+    assert!(
+        session >= 4 * MIB + 4 * MIB,
+        "the session holds the table and at least one run's matrix: {session} bytes"
+    );
+    assert_eq!(unit.session_totals().bytes, session);
+}
+
+/// The state a session that keeps its working memory returns to a branch lives in the session's
+/// pool, which counts it in the node's total: the branch's state counts on the state line alone,
+/// so the total counts the tensors once.
+#[nervix_primitives::test]
+async fn a_retained_sessions_carried_state_counts_once_in_the_nodes_total() {
+    let executor = Executor::default();
+    let state = running_state();
+    let prepared = prepared_keeping(
+        &executor,
+        vec![port("features", vec![fixed(2)])],
+        vec![output("score", vec![fixed(1)])],
+        InferencerExecutionMode::PerMessage,
+        Some(&state),
+        nervix_models::InferencerWorkingMemory::Retained,
+    )
+    .await;
+    let carried = CarriedState::restore(
+        publication(),
+        prepared
+            .state
+            .as_ref()
+            .verified("the definition carries STATE"),
+        1,
+        1024,
+        state_metrics(),
+    );
+    let models = LoadedModels::new(executor.held_memory());
+    let mut session = InferenceSession::new(Some(carried), state_metrics());
+    session
+        .load(
+            &executor,
+            &models,
+            &identity("checked_running_sum.onnx"),
+            &model("checked_running_sum.onnx"),
+            &prepared,
+        )
+        .await
+        .assured("the checked running sum loads");
+    let run = session
+        .run(&executor, &prepared, &features(&[[1.0, 2.0]]))
+        .await;
+    assert!(run.advanced, "the accepted message advanced the state");
+    assert_eq!(held(&executor, HeldMemoryHolder::State), 8);
+    assert_eq!(
+        executor.held_memory().report().total_bytes,
+        held(&executor, HeldMemoryHolder::Sessions),
+        "the total counts the session, whose pool holds the state, and nothing beside it"
+    );
+}
+
+/// A load that fails leaves no session behind, so the next branch of the model loads it afresh and
+/// fails on its own rather than waiting for a session that never comes.
+#[nervix_primitives::test]
+async fn a_failed_first_load_leaves_no_session_behind() {
+    let executor = Executor::default();
+    let prepared = table_scoring(&executor).await;
+    let models = LoadedModels::new(executor.held_memory());
+    let model_identity = identity("not_a_model.txt");
+    let path = model("not_a_model.txt");
+    let mut first = InferenceSession::new(None, state_metrics());
+    let failed = first
+        .load(&executor, &models, &model_identity, &path, &prepared)
+        .await;
+    assert!(failed.is_err(), "a file that is no model fails to load");
+    assert_eq!(held(&executor, HeldMemoryHolder::Sessions), 0);
+    let mut again = InferenceSession::new(None, state_metrics());
+    let failed = again
+        .load(&executor, &models, &model_identity, &path, &prepared)
+        .await;
+    assert!(
+        failed.is_err(),
+        "the next branch loads the file again and fails on its own"
+    );
+    assert_eq!(held(&executor, HeldMemoryHolder::Sessions), 0);
+    assert!(first.needs_load() && again.needs_load());
 }
 
 #[nervix_primitives::test]
@@ -472,9 +842,17 @@ async fn without_state_a_refused_message_fails_alone() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let models = LoadedModels::new(executor.held_memory());
+    let model_identity = identity("checked_running_sum.onnx");
+    let mut session = InferenceSession::new(None, state_metrics());
     session
-        .load(&executor, &model("checked_running_sum.onnx"), &prepared)
+        .load(
+            &executor,
+            &models,
+            &model_identity,
+            &model("checked_running_sum.onnx"),
+            &prepared,
+        )
         .await
         .expect("the checked running sum loads with ordinary state ports");
     let rows = [[1.0, 10.0], [2.0, 100.0], [1.0, 30.0]]
@@ -510,9 +888,17 @@ async fn a_batched_run_groups_messages_by_shape_and_keeps_their_arrival_order() 
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let models = LoadedModels::new(executor.held_memory());
+    let model_identity = identity("dynamic_batch_score.onnx");
+    let mut session = InferenceSession::new(None, state_metrics());
     session
-        .load(&executor, &model("dynamic_batch_score.onnx"), &prepared)
+        .load(
+            &executor,
+            &models,
+            &model_identity,
+            &model("dynamic_batch_score.onnx"),
+            &prepared,
+        )
         .await
         .expect("the dynamic batch model loads");
     let batch = mapped(vec![
@@ -572,9 +958,17 @@ async fn a_batched_call_the_model_refuses_fails_its_messages_together() {
         None,
     )
     .await;
-    let mut session = InferenceSession::new(None);
+    let models = LoadedModels::new(executor.held_memory());
+    let model_identity = identity("dynamic_batch_score.onnx");
+    let mut session = InferenceSession::new(None, state_metrics());
     session
-        .load(&executor, &model("dynamic_batch_score.onnx"), &prepared)
+        .load(
+            &executor,
+            &models,
+            &model_identity,
+            &model("dynamic_batch_score.onnx"),
+            &prepared,
+        )
         .await
         .expect("the dynamic batch model loads");
     // Two steps cannot be added to three, so the model refuses the second group's call.
@@ -889,7 +1283,7 @@ async fn abandoning_a_wait_for_a_held_permit_keeps_the_branch_session_and_its_st
 #[nervix_primitives::test]
 async fn a_native_refusal_reaches_the_log_without_tensor_values() {
     let executor = Executor::default();
-    let (prepared, session) = checked_running(&executor).await;
+    let (prepared, mut session) = checked_running(&executor).await;
     let logs = crate::captured_logs::CapturedLogs::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(logs.clone())
@@ -904,8 +1298,11 @@ async fn a_native_refusal_reaches_the_log_without_tensor_values() {
         .carried()
         .verified("the session carries STATE")
         .generation();
+    let bound = session
+        .bound
+        .take()
+        .verified("the checked running sum loaded its session");
     drop(session);
-    let path = model("checked_running_sum.onnx");
     let batch = features(&[[314159.0, 10.0]]);
     let limit = executor.limits().relay_decoded_bytes.as_u64();
     let charge = executor
@@ -917,8 +1314,6 @@ async fn a_native_refusal_reaches_the_log_without_tensor_values() {
             charge,
             move |_charge, cancellation| {
                 tracing::dispatcher::with_default(&dispatch, || {
-                    let mut bound = BoundSession::load(&path, &definition, cancellation)
-                        .expect("the production owner loads the diagnostic fixture");
                     bound.run_messages(
                         &definition,
                         Some(&*generation),

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Sourced by the degraded-links and mixed-instability scenarios after partition-scenario.sh. Owns
+# Sourced by the degraded-links, mixed-instability, relocated-chain and stopped-confirmations
+# scenarios after partition-scenario.sh. Owns
 # degrading one directed node link with Pumba netem: the qualified profiles, measuring the link with
 # ICMP and with a transfer its receiver counts, installing one owned netem configuration on the sender
 # after every node interface proved default, and healing it through the injector's SIGTERM. A failed

@@ -3,8 +3,8 @@
 //! Outside the layer order: a harness test crate.
 //!
 //! - **Owns.** Registration of the focused node-liveness, readiness-history, node-startup,
-//!   node-stop, phase-deadline, status-request, port-pool, node-bound address, process-cluster
-//!   convergence, cluster-teardown, scenario-phase, suite-watchdog, Redis-client, HTTP-receiver,
+//!   node-stop, phase-deadline, status-request, port-pool, node-bound address, mock Kafka cluster,
+//!   process-cluster convergence, cluster-teardown, scenario-phase, suite-watchdog, Redis-client, HTTP-receiver,
 //!   Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, materialized-state diagnostic, gRPC-receiver, NATS-observer, runner-lag,
 //!   runner-offload, Syslog TLS sender, server-executable, stallable-TCP-proxy, unaccepted-address,
 //!   process-observation, thread-stack, process-program, process-report, WebSocket close-reply, console-connection and WebSocket peer regressions
@@ -21,7 +21,7 @@
 //!   the step a running scenario publishes, and the run slots each scenario suite takes from the
 //!   CPUs the sizing owner grants it.
 //! - **Depends on.** The node-liveness, node-startup, node-stop, phase-deadline, status-request,
-//!   port-pool, node-bound address, process-cluster convergence, cluster-teardown, scenario-phase,
+//!   port-pool, node-bound address, mock Kafka cluster, process-cluster convergence, cluster-teardown, scenario-phase,
 //!   suite-watchdog, Redis-client, HTTP-receiver, Iceberg-catalog-gate, SQS-answer-script, backup phase, snapshot receive memory, gRPC-receiver,
 //!   NATS-observer, runner-lag, runner-offload, Syslog TLS sender, server-executable, stallable-TCP-proxy,
 //!   unaccepted-address, process-observation, thread-stack, process-program, process-report, WebSocket close-reply,
@@ -74,6 +74,10 @@ mod byte_pace_tests;
 mod paced_connection;
 #[path = "common/cluster/paced_connection_tests.rs"]
 mod paced_connection_tests;
+#[path = "common/cluster/paced_upstream.rs"]
+mod paced_upstream;
+#[path = "common/cluster/paced_upstream_tests.rs"]
+mod paced_upstream_tests;
 
 #[path = "common/backup_phase.rs"]
 mod backup_phase;
@@ -95,12 +99,18 @@ mod generator_cadence;
 mod generator_cadence_tests;
 #[path = "common/grpc_receiver.rs"]
 mod grpc_receiver;
+#[path = "common/harness_join.rs"]
+mod harness_join;
 #[path = "common/http_receiver.rs"]
 mod http_receiver;
 #[path = "common/iceberg_catalog_gate.rs"]
 mod iceberg_catalog_gate;
 #[path = "common/iceberg_catalog_gate_tests.rs"]
 mod iceberg_catalog_gate_tests;
+#[path = "common/kafka_mock_cluster.rs"]
+mod kafka_mock_cluster;
+#[path = "common/kafka_mock_cluster_tests.rs"]
+mod kafka_mock_cluster_tests;
 #[path = "common/materialized_state_diagnostics.rs"]
 mod materialized_state_diagnostics;
 #[path = "common/materialized_state_diagnostics_tests.rs"]
@@ -304,7 +314,8 @@ mod tests {
         },
         phase_deadline::{BeforeDeadline, PhaseDeadline},
         port_pool::{
-            PORT_DRAW_LIMIT, PortPoolError, next_port, next_ports, release_test_ports, reserve,
+            PORT_DRAW_LIMIT, PortClaim, PortPoolError, next_port, next_ports, release_test_ports,
+            reserve,
         },
         process_cluster_convergence::{
             ClusterConvergence, ConvergenceError, Divergence, PeerReachability,
@@ -2103,6 +2114,8 @@ mod tests {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
+            cluster_status: None,
         }
     }
 
@@ -2351,7 +2364,7 @@ mod tests {
         assert!(matches!(
             inspect_terminal(&mut cancelled).await,
             NodeTaskState::Terminal(outcome)
-                if matches!(outcome.as_ref(), NodeTaskTerminalOutcome::Cancellation(_))
+                if matches!(outcome.as_ref(), NodeTaskTerminalOutcome::Cancellation)
         ));
     }
 
@@ -4823,7 +4836,7 @@ mod tests {
             },
             LaunchBehavior::ApplicationError(AppError::BindHttpListenAddress),
             LaunchBehavior::ListenError {
-                application: AppError::OpenRegistry,
+                application: AppError::OpenNodeDatabase,
                 kind: io::ErrorKind::AddrInUse,
             },
             LaunchBehavior::ListenError {
@@ -5015,7 +5028,7 @@ mod tests {
     async fn an_application_error_ends_the_startup_without_another_launch() {
         let mut node = StandInStartupNode::new(
             "node-registry",
-            [LaunchBehavior::ApplicationError(AppError::OpenRegistry)],
+            [LaunchBehavior::ApplicationError(AppError::OpenNodeDatabase)],
         );
 
         let error = node
@@ -5028,7 +5041,11 @@ mod tests {
         assert_eq!(attempt_retries(exhausted), vec![StartupRetry::Terminal]);
         assert_eq!(node.launches, 1);
         assert_eq!(node.ports_moved, 0);
-        assert!(error.to_string().contains("failed to open registry"));
+        assert!(
+            error
+                .to_string()
+                .contains("failed to open the node database")
+        );
     }
 
     #[nervix_primitives::test(start_paused = true)]
@@ -5103,7 +5120,7 @@ mod tests {
             "node-initialization-failure",
             [
                 LaunchBehavior::NeverReadyThenFails {
-                    error: AppError::OpenRegistry,
+                    error: AppError::OpenNodeDatabase,
                 },
                 LaunchBehavior::Ready,
             ],
@@ -5129,7 +5146,10 @@ mod tests {
         let NodeTaskTerminalOutcome::ApplicationError(cause) = outcome.as_ref() else {
             panic!("the joined task retains its application error");
         };
-        assert!(matches!(cause.current_context(), AppError::OpenRegistry));
+        assert!(matches!(
+            cause.current_context(),
+            AppError::OpenNodeDatabase
+        ));
     }
 
     #[nervix_primitives::test(start_paused = true)]
@@ -5301,7 +5321,7 @@ mod tests {
     /// Ports the port-pool regressions draw. Nothing binds them, and they sit below the ephemeral
     /// range, so they cannot collide with the loopback ports the stand-in nodes above take from
     /// the operating system. Each regression draws its own so they can run side by side.
-    const POOL_REGRESSION_PORTS: [u16; 6] = [1_024, 1_025, 1_026, 1_027, 1_028, 1_029];
+    const POOL_REGRESSION_PORTS: [u16; 7] = [1_024, 1_025, 1_026, 1_027, 1_028, 1_029, 1_030];
 
     /// The draw limit as a number of draws a regression counts.
     fn draw_limit() -> usize {
@@ -5424,6 +5444,34 @@ mod tests {
             vec![extra]
         );
         release_test_ports(&[extra]);
+    }
+
+    #[test]
+    fn a_claimed_port_is_held_until_its_claim_is_dropped() {
+        let [_, _, _, _, _, claimed, ..] = POOL_REGRESSION_PORTS;
+        let claim = PortClaim::of(claimed);
+        assert!(claim.is_some(), "a port nothing holds is claimed at once");
+
+        // The refused claim leaves the port with the one that holds it.
+        assert!(PortClaim::of(claimed).is_none());
+        assert!(
+            matches!(
+                reserve(1, || Ok(claimed)),
+                Err(PortPoolError::Exhausted { .. })
+            ),
+            "a claimed port cannot be drawn"
+        );
+
+        drop(claim);
+        assert_eq!(
+            reserve(1, || Ok(claimed)).assured("a port whose claim is gone is drawn again"),
+            vec![claimed]
+        );
+        assert!(
+            PortClaim::of(claimed).is_none(),
+            "a drawn port cannot be claimed"
+        );
+        release_test_ports(&[claimed]);
     }
 
     #[test]
@@ -6801,6 +6849,33 @@ mod http_receiver_tests {
         assert!(!receiver.stop().await.was_forced());
     }
 
+    /// A generated part holds exactly the bytes its clause counts, more than one generated chunk
+    /// included, and stays between the parts written around it.
+    #[nervix_primitives::test]
+    async fn a_generated_part_is_as_long_as_its_clause_counts() {
+        let receiver = start(ReceiverTransport::Plain).await;
+        receiver.script(script(
+            "respond 200; part head:; part bytes 100000; part :tail",
+        ));
+        let response = reqwest::Client::new()
+            .get(format!("{}/generated-part", receiver.origin()))
+            .send()
+            .await
+            .assured("the receiver answers");
+        assert_eq!(response.content_length(), Some(100_010));
+        let body = nervix_primitives::time::timeout(WITHIN, response.bytes())
+            .await
+            .assured("the whole body arrives")
+            .assured("the body ends with its declared length");
+        let generated = body
+            .strip_prefix(b"head:")
+            .assured("the first part leads the body")
+            .strip_suffix(b":tail")
+            .assured("the last part ends the body");
+        assert_eq!(generated.len(), 100_000);
+        assert!(!receiver.stop().await.was_forced());
+    }
+
     #[nervix_primitives::test]
     async fn requests_awaiting_a_response_are_counted_until_their_final_head_begins() {
         let concurrent = start(ReceiverTransport::Plain).await;
@@ -7229,6 +7304,7 @@ mod http_receiver_tests {
             "respond 204; header X-A: b; body text; interim 100; after 250ms; extra headers 129",
             "respond 200; stall body",
             "respond 200; part {\"a\":1}\\n; pause 100ms; hold body; part {\"a\":2}\\n; stall body",
+            "respond 200; part bytes 67108864; hold body; part done",
             "respond 200; body bytes 67108864",
             "respond 200; gzip body bytes 67108864",
             "respond 429; retry after date in 3s",
@@ -7251,8 +7327,11 @@ mod http_receiver_tests {
             ("respond 200; extra headers many", "Count"),
             ("respond 200; body bytes 67108865", "BodySize"),
             ("respond 200; gzip body bytes 67108865", "BodySize"),
+            ("respond 200; part bytes 67108865", "BodySize"),
+            ("respond 200; part bytes many", "Count"),
             ("respond 200; teapot", "UnknownClause"),
             ("respond 200; body whole; part more", "MixedBody"),
+            ("respond 200; body whole; part bytes 3", "MixedBody"),
             ("respond 200; body bytes 3; hold body", "MixedBody"),
             ("respond 200; gzip body bytes 3; part more", "MixedBody"),
             ("respond 200; pause soon", "Duration"),

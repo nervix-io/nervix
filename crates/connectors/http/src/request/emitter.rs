@@ -4,19 +4,17 @@
 //!
 //! - **Owns.** One bounded physical HTTP exchange at a time; the request head its plan fixes, with
 //!   each declared client secret rendered when it opens; the connection each request travels: DNS
-//!   and address attempts within its budget, TLS with the HTTP versions it offers, and the
-//!   declared proxy's tunnel; the exact request it hands hyper, that head with the body the host
-//!   prepared, which hyper speaks as HTTP/1.1, or HTTP/2 where TLS negotiates it, over that
-//!   connection; how one attempt's timeout is divided between its requests and, within each,
-//!   between its lookup, its address attempts and its exchange; the redirects its client follows;
-//!   one outcome for each request; the retry delay a retryable response asks for; and the
-//!   description of a failed attempt, which names its cause and never its target, a header value,
-//!   a body or a proxy credential.
-//! - **Depends on.** The connector contract, including the emitter host's DNS, outward TLS and
-//!   client-places services and its actual-UTC read; shared client TLS and proxy settings; the
-//!   client transport and declared headers both entities share; the node DNS resolver and its
-//!   operation budget; vocabulary request fields; Tokio I/O and rustls for connections; and
-//!   Hyper, which alone speaks HTTP.
+//!   and address attempts within its budget, TLS with the HTTP versions it offers, and the declared
+//!   proxy's tunnel; the exact request it hands hyper over that connection; how one attempt's
+//!   timeout is divided between its requests, and within each between its lookup, its address
+//!   attempts and its exchange; the redirects its client follows; the body of a final response, read
+//!   whole within the statement's bound only when the arms test it; one outcome for each request;
+//!   the retry delay a retryable response asks for; and the description of a failed attempt: its
+//!   cause and the response's code, never its target, a header value, a body or a credential.
+//! - **Depends on.** The emitter contract with its host's DNS, outward TLS, client-places, executor
+//!   and actual-UTC services; the TLS and proxy settings, client transport, declared headers and
+//!   response arms both entities share; the node resolver and its operation budget; vocabulary
+//!   request fields; Tokio I/O and rustls for connections; and Hyper, which alone speaks HTTP.
 //! - **Must not know.** How bodies were prepared, runtime batches, relays, branches,
 //!   acknowledgements, registry state or when the host retries.
 
@@ -35,10 +33,12 @@
     nervix_lint,
     nervix::host_services(
         dns,
+        executor,
         pool,
         tls_policy,
         reason = "the HTTP request emitter dials through its node's resolver under the node's \
-                  outward TLS policy"
+                  outward TLS policy, runs its response arms' programs on the node's bounded \
+                  executor and reports the response bodies it holds for them"
     )
 )]
 
@@ -60,25 +60,31 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use error_stack::{Report, ResultExt as _};
 use http::{
-    HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Uri,
+    HeaderMap, HeaderValue, Method, Request, Response, Uri,
     header::{ACCEPT, CONNECTION, CONTENT_LENGTH, HOST, PROXY_AUTHORIZATION},
 };
-use http_body_util::Full;
-use hyper::client::conn::{http1, http2};
+use http_body_util::{BodyExt as _, Full};
+use hyper::{
+    body::{Body as _, Frame, Incoming},
+    client::conn::{http1, http2},
+};
 use hyper_util::rt::TokioIo;
 use meticulous::OptionExt as _;
 #[cfg(test)]
 use nervix_connector::HttpRequestEmitter as _;
 use nervix_connector::{
-    ClientPlaces, DeclaredProxy, EmitterFinish, EmitterFinishResult, EmitterHost,
-    EmitterHttpRequest, EmitterLifecycle, EmitterOpenError, EmitterRecordId, EmitterStartResult,
-    EmitterWriteError, Http2Windows, HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome,
-    PooledClientLease, RustlsClientConfigProvider, physical_time::actual_utc_now,
+    BodyChunk, BoundedBody, ClientPlaces, ConfiguredDeadline, DeclaredProxy, EmitterFinish,
+    EmitterFinishResult, EmitterHost, EmitterHttpRequest, EmitterLifecycle, EmitterOpenError,
+    EmitterRecordId, EmitterStartResult, EmitterWriteError, EmitterWriteResult, HeldLine,
+    Http2Windows, HttpClientConfig, OutwardTlsPolicy, PerRecordOutcome, PooledClientLease,
+    RustlsClientConfigProvider, physical_time::actual_utc_now,
 };
 use nervix_dns::{AddressAttempt, DnsResolver, LookupShare, OperationBudget};
+use nervix_execution::Executor;
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ExternalErrorCode, HttpHeaderLimits, HttpMethod,
-    HttpRequestHeader, HttpTarget,
+    ClientConfigEntry, ExternalErrorCode, HTTP_MAX_RESPONSE_SIZE_CLAUSE,
+    HTTP_RESPONSE_FORMAT_CLAUSE, HttpHeaderLimits, HttpMethod, HttpRequestHeader,
+    HttpResponseOutcome, HttpResponseRules, HttpTarget, PayloadSizeLimit,
 };
 use nervix_primitives::{
     net::TcpStream,
@@ -93,13 +99,13 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 use url::{Host, Position, Url};
 
-use self::response::{Disposition, FinalResponse};
+use self::response::FinalResponse;
 use super::{
+    HTTP, NEXT_BODY_BYTES,
+    arms::{BodyTest, ByStatus, ResponseArms, Verdict},
     headers::declared_headers,
     transport::{ClientTransport, RedirectAnswer, Redirects},
 };
-
-const HTTP_EMITTER: &str = "HTTP";
 
 /// How many times its name lookup's share goes into what a request has of its attempt's
 /// `timeout_ms`: the fixed share the HTTP REQUEST declaration publishes, so whatever the name
@@ -124,14 +130,17 @@ const HTTP2_PROTOCOL: &[u8] = b"h2";
 /// The ALPN identifier of HTTP/1.1.
 const HTTP1_PROTOCOL: &[u8] = b"http/1.1";
 
-/// What the emitter opens with, from its typed plan: its client's resolved settings and the head
-/// every request sends.
+/// What the emitter opens with, from its typed plan: its client's resolved settings, the head
+/// every request sends and the statement's arms that say what each answer means.
 ///
 /// The node-owned resolver every request resolves its endpoint or proxy through, and the outward
 /// TLS policy its handshakes take, reach the emitter through its host handle.
 pub struct HttpRequestEmitterConfig {
     pub config: Vec<ClientConfigEntry>,
     pub head: HttpRequestHead,
+    /// The statement's `ON RESPONSE` arms, which give every answer its outcome, with how those that
+    /// test a body read it.
+    pub responses: HttpResponseRules,
     /// The cluster's application-header bounds when the emitter opens, which the declared headers
     /// keep to once their client secrets are rendered.
     pub header_limits: HttpHeaderLimits,
@@ -164,7 +173,7 @@ impl SentHead {
     ) -> EmitterStartResult<Self> {
         let headers = declared_headers(&head.headers, config, limits).change_context(
             EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             },
         )?;
         Ok(Self {
@@ -176,10 +185,16 @@ impl SentHead {
 }
 
 /// Each publish call sends its requests sequentially, each with the one head the emitter opened. A
-/// fresh connection serves one request; dropping it after final headers means no incomplete
-/// response body can be reused.
+/// fresh connection serves one request; dropping it after the final headers, or after the body
+/// where the statement's arms test it, means no incomplete response body can be reused.
 pub struct HttpRequestEmitter {
     head: SentHead,
+    /// What each answer means, as the statement's arms say.
+    arms: ResponseArms,
+    /// How long the body of an answer the arms test may stay silent, where the client says.
+    idle: Option<ConfiguredDeadline>,
+    /// The figure that counts the one such body the emitter holds at a time.
+    buffer_memory: Option<HeldLine>,
     dns: DnsResolver,
     places: Option<PooledClientLease<ClientPlaces>>,
     /// TLS to an endpoint, offering HTTP/2 and HTTP/1.1.
@@ -244,10 +259,106 @@ where
     }
 }
 
+/// The code an answer gives the failure it caused: its final status, and the service's own code
+/// where the arm that decided took one from the body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnswerCode {
+    status: u16,
+    service: Option<ExternalErrorCode>,
+}
+
+impl AnswerCode {
+    /// The code as `error.external_code` holds it: the service's own, or else the status.
+    fn external(&self) -> Option<ExternalErrorCode> {
+        match &self.service {
+            Some(code) => Some(code.clone()),
+            None => status_code(self.status),
+        }
+    }
+}
+
+/// `status 429`, or `status 200 and code 'ratelimited'`. The service wrote the code, so a character
+/// a status line cannot show is escaped.
+impl std::fmt::Display for AnswerCode {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "status {}", self.status)?;
+        match &self.service {
+            Some(code) => write!(formatter, " and code '{}'", code.as_str().escape_debug()),
+            None => Ok(()),
+        }
+    }
+}
+
+/// One request of an attempt: where it was sent, and how many redirects led there, which decide
+/// whether its answer is followed.
+#[derive(Debug, Clone, Copy)]
+struct RequestTurn<'a> {
+    url: &'a Url,
+    followed: usize,
+}
+
+/// How one request of an attempt was answered.
+enum Answered<'a> {
+    /// By a redirect its client follows to this URL. None of its body was read.
+    Redirected(Url),
+    /// By the attempt's final answer.
+    Finally(FinalAnswer<'a>),
+}
+
+/// The final answer of an attempt, whose exchange has ended.
+struct FinalAnswer<'a> {
+    head: FinalResponse,
+    judged_by: JudgedBy<'a>,
+}
+
+/// What the statement's arms judge a final answer by.
+enum JudgedBy<'a> {
+    /// Its status, which gave it this outcome. None of its body was read.
+    Status(HttpResponseOutcome),
+    /// Its body, read whole.
+    Body {
+        test: BodyTest<'a>,
+        body: BoundedBody,
+    },
+    /// Its body, which is larger than the statement lets the arms read. None of it is kept.
+    OversizedBody { limit: PayloadSizeLimit },
+}
+
+/// The driver of one exchange's connection, which performs the connection's I/O whenever the
+/// exchange waits for anything on it.
+struct Driven<'a, D> {
+    /// Present until the connection ends.
+    driver: Option<std::pin::Pin<&'a mut D>>,
+}
+
+impl<D: Future<Output = hyper::Result<()>>> Driven<'_, D> {
+    /// What `awaited` resolves with, while the driver performs the connection's I/O. A connection
+    /// can end in the same step that delivers what is awaited, which then waits in hyper's channel,
+    /// and one that ended without it has already settled it with the reason; either way the awaited
+    /// future's own outcome is the answer, and it is ready once the driver has ended.
+    async fn while_awaiting<T>(&mut self, awaited: impl Future<Output = T>) -> T {
+        let mut awaited = std::pin::pin!(awaited);
+        if let Some(driver) = &mut self.driver {
+            nervix_primitives::select! {
+                biased;
+                outcome = &mut awaited => return outcome,
+                ended = driver.as_mut() => {
+                    ended.discarded("hyper settles the request, or the rest of its response, with the reason its connection ended");
+                }
+            }
+            self.driver = None;
+        }
+        awaited.await
+    }
+}
+
 #[derive(Debug, Error)]
 enum HttpAttemptError {
     #[error("HTTP request timed out before complete final response headers")]
     Timeout,
+    /// The attempt ran out of its `timeout_ms` while it read the body of an answer the arms test.
+    #[error("HTTP request timed out before its complete response body")]
+    BodyTimeout,
     #[error("HTTP DNS resolution failed")]
     Dns,
     #[error("HTTP connection failed")]
@@ -263,10 +374,19 @@ enum HttpAttemptError {
     /// A prepared field HTTP's own types refuse, which the vocabulary's rules already exclude.
     #[error("HTTP request field could not be sent")]
     Field,
-    #[error("HTTP endpoint answered with authentication or authorization status {status}")]
-    Authentication { status: u16 },
-    #[error("HTTP endpoint answered with retryable status {status}")]
-    RetryableStatus { status: u16 },
+    /// The body of an answer the arms test broke off, or fell silent for the client's
+    /// `idle_timeout_ms`.
+    #[error("HTTP response body could not be read")]
+    Body,
+    /// The arms could not be run on an answer's body, for a reason of the node's own.
+    #[error("HTTP response could not be judged")]
+    Judgement,
+    /// An answer the statement's `ON RESPONSE` arms call a misconfiguration.
+    #[error("HTTP endpoint answered with misconfigured {code}")]
+    Misconfigured { code: AnswerCode },
+    /// An answer the arms have the request tried again for.
+    #[error("HTTP endpoint answered with retryable {code}")]
+    Retryable { code: AnswerCode },
     /// The client's declared proxy was not reached: its lookup, its connection or its TLS failed,
     /// as the cause beneath states.
     #[error("HTTP proxy could not be reached")]
@@ -279,13 +399,15 @@ enum HttpAttemptError {
 }
 
 impl HttpAttemptError {
-    /// The status the endpoint or the proxy answered the attempt with, where one answered.
-    fn status(&self) -> Option<u16> {
+    /// The code the endpoint or the proxy answered the attempt with, where one answered.
+    fn external_code(&self) -> Option<ExternalErrorCode> {
         match self {
-            Self::Authentication { status }
-            | Self::RetryableStatus { status }
-            | Self::TunnelRefused { status } => Some(*status),
+            Self::Misconfigured { code } | Self::Retryable { code } => code.external(),
+            Self::TunnelRefused { status } => status_code(*status),
             Self::Timeout
+            | Self::BodyTimeout
+            | Self::Body
+            | Self::Judgement
             | Self::Dns
             | Self::Connection
             | Self::Tls
@@ -316,47 +438,56 @@ impl HttpRequestEmitter {
         // A node without its resolver cannot open the emitter at all, so that is reported before
         // anything its configuration says.
         let dns = host.dns().change_context(EmitterOpenError::Initialize {
-            connector: HTTP_EMITTER,
+            connector: HTTP.keyword(),
         })?;
         let tls_policy = host.tls_policy();
-        let mut emitter = Self::prepare_client(config, dns, &tls_policy)?;
+        let mut emitter = Self::prepare_client(config, dns, &tls_policy, host.executor())?;
         emitter.places = host.client_places();
+        emitter.buffer_memory = host.held_buffer_line();
         Ok(emitter)
     }
 
-    /// The emitter `config` declares: its client transport, its proxy, its TLS settings and the
-    /// head its requests send, read locally without contacting the endpoint. Its requests resolve
-    /// through `dns`, its node's resolver, and its handshakes take `tls_policy`, its node's
-    /// outward TLS policy.
+    /// The emitter `config` declares: its client transport, its proxy, its TLS settings, the head
+    /// its requests send and the arms that judge their answers, read locally without contacting the
+    /// endpoint. Its requests resolve through `dns`, its node's resolver, its handshakes take
+    /// `tls_policy`, its node's outward TLS policy, and its arms run their programs through
+    /// `executor`, its node's bounded executor.
     fn prepare_client(
         config: HttpRequestEmitterConfig,
         dns: DnsResolver,
         tls_policy: &OutwardTlsPolicy,
+        executor: Executor,
     ) -> EmitterStartResult<Self> {
         let head = SentHead::open(config.head, &config.config, config.header_limits)?;
-        let transport = ClientTransport::declared(&config.config).change_context(
+        let arms = ResponseArms::open(config.responses, None, executor).change_context(
             EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             },
         )?;
-        let proxy = HttpClientConfig::new(
-            &config.config,
-            ConnectorKind::Http.keyword(),
-            &dns,
-            tls_policy,
-        )
-        .proxy()
-        .change_context(EmitterOpenError::InvalidConfiguration {
-            connector: HTTP_EMITTER,
-        })?;
-        let http2_windows = Http2Windows::read(&config.config, ConnectorKind::Http.keyword())
+        let transport = ClientTransport::declared(&config.config).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: HTTP.keyword(),
+            },
+        )?;
+        let idle = ConfiguredDeadline::idle(&config.config).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: HTTP.keyword(),
+            },
+        )?;
+        let proxy = HttpClientConfig::new(&config.config, HTTP.keyword(), &dns, tls_policy)
+            .proxy()
             .change_context(EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             })?;
+        let http2_windows = Http2Windows::read(&config.config, HTTP.keyword()).change_context(
+            EmitterOpenError::InvalidConfiguration {
+                connector: HTTP.keyword(),
+            },
+        )?;
         let tls = RustlsClientConfigProvider::new(&config.config, tls_policy)
             .build_with_default_roots()
             .change_context(EmitterOpenError::InvalidConfiguration {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             })?;
         // rustls requires a standard Arc. An endpoint's TLS chooses the HTTP version among those
         // offered; a proxy's carries HTTP/1.1, which tunnels and forwarded requests speak.
@@ -366,6 +497,9 @@ impl HttpRequestEmitter {
         proxy_tls.alpn_protocols = vec![HTTP1_PROTOCOL.to_vec()];
         Ok(Self {
             head,
+            arms,
+            idle,
+            buffer_memory: None,
             dns,
             places: None,
             endpoint_tls: StdArc::new(endpoint_tls),
@@ -388,7 +522,7 @@ impl HttpRequestEmitter {
     /// One attempt: the request, and every redirect its client follows, which sends the same
     /// request again to the redirect's `Location`. They share the attempt's one physical
     /// `timeout_ms`, so each request has what is left of it when it starts.
-    async fn send(&self, request: &EmitterHttpRequest) -> HttpAttemptResult<FinalResponse> {
+    async fn send(&self, request: &EmitterHttpRequest) -> HttpAttemptResult<FinalAnswer<'_>> {
         let _place = match &self.places {
             Some(lease) => Some(lease.checkout(lease.client().acquire()).await),
             None => None,
@@ -398,16 +532,13 @@ impl HttpRequestEmitter {
         let mut followed = 0_usize;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let response = self.send_once(&url, request, attempt.remaining()).await?;
-            let answer = RedirectAnswer {
+            let turn = RequestTurn {
                 url: &url,
-                method: self.head.method.as_str(),
                 followed,
-                status: response.status().code(),
-                location: response.location(),
             };
-            let Some(next) = self.redirects.next(&answer) else {
-                return Ok(response);
+            let next = match self.send_once(turn, request, attempt.remaining()).await? {
+                Answered::Redirected(next) => next,
+                Answered::Finally(answer) => return Ok(answer),
             };
             url = Cow::Owned(next);
             followed = followed
@@ -416,11 +547,12 @@ impl HttpRequestEmitter {
         }
     }
 
-    /// One request of an attempt, to `url`, within `available`: its DNS, connection, the proxy's TLS
-    /// and tunnel, TLS, the exchange and its complete final headers. One budget divides
-    /// `available`: the lookup of the endpoint's host, or the declared proxy's, takes at most its
-    /// share, each resolved address an equal share of what is left when its attempt starts, and
-    /// the rest whatever remains once an address accepts.
+    /// One request of an attempt, at its `turn`, within `available`: its DNS, connection, the
+    /// proxy's TLS and tunnel, TLS, the exchange, its complete final headers and, for an answer the
+    /// statement's arms test the body of, that whole body. One budget divides `available`: the
+    /// lookup of the endpoint's host, or the declared proxy's, takes at most its share, each
+    /// resolved address an equal share of what is left when its attempt starts, and the rest
+    /// whatever remains once an address accepts.
     ///
     /// Each failure keeps its cause beneath the attempt's own: the resolver's lookup failure, the
     /// socket or TLS error, the share an address ran out of, or hyper's error, beneath the proxy's
@@ -428,20 +560,22 @@ impl HttpRequestEmitter {
     /// the request.
     async fn send_once(
         &self,
-        url: &Url,
+        turn: RequestTurn<'_>,
         request: &EmitterHttpRequest,
         available: Duration,
-    ) -> HttpAttemptResult<FinalResponse> {
+    ) -> HttpAttemptResult<Answered<'_>> {
         let budget = OperationBudget::start(available, Self::lookup_share(available));
+        // Set once the exchange waits only for the body, so a timeout names what it waited for.
+        let mut reads_body = false;
         let exchanged = match &self.proxy {
             None => {
-                let connection = self.connect(url, &budget).await?;
+                let connection = self.connect(turn.url, &budget).await?;
                 nervix_primitives::declare_timer!(
                     deadline,
                     "Bounds the wait by the operation's deadline",
                     nervix_primitives::time::timeout(
                         budget.remaining(),
-                        self.exchange_directly(connection, url, request),
+                        self.exchange_directly(connection, turn, request, &mut reads_body),
                     )
                 )
                 .await
@@ -456,7 +590,7 @@ impl HttpRequestEmitter {
                     "Bounds the wait by the operation's deadline",
                     nervix_primitives::time::timeout(
                         budget.remaining(),
-                        self.exchange_through(proxy, connection, url, request),
+                        self.exchange_through(proxy, connection, turn, request, &mut reads_body),
                     )
                 )
                 .await
@@ -464,6 +598,7 @@ impl HttpRequestEmitter {
         };
         match exchanged {
             Ok(result) => result,
+            Err(_) if reads_body => Err(Report::new(HttpAttemptError::BodyTimeout)),
             Err(_) => Err(Report::new(HttpAttemptError::Timeout)),
         }
     }
@@ -472,9 +607,11 @@ impl HttpRequestEmitter {
     async fn exchange_directly(
         &self,
         connection: TcpStream,
-        url: &Url,
+        turn: RequestTurn<'_>,
         request: &EmitterHttpRequest,
-    ) -> HttpAttemptResult<FinalResponse> {
+        reads_body: &mut bool,
+    ) -> HttpAttemptResult<Answered<'_>> {
+        let url = turn.url;
         let established = Self::secure(Box::new(connection), url, &self.endpoint_tls).await?;
         let prepared = Self::http_request(
             &self.head,
@@ -483,7 +620,7 @@ impl HttpRequestEmitter {
             established.version,
             RequestForm::Direct,
         )?;
-        Self::exchange(established, prepared, self.http2_windows).await
+        self.exchange(established, prepared, turn, reads_body).await
     }
 
     /// TLS for an `https` proxy; then, for an `https` target, a tunnel through the proxy, TLS for
@@ -493,9 +630,11 @@ impl HttpRequestEmitter {
         &self,
         proxy: &DeclaredProxy,
         connection: TcpStream,
-        url: &Url,
+        turn: RequestTurn<'_>,
         request: &EmitterHttpRequest,
-    ) -> HttpAttemptResult<FinalResponse> {
+        reads_body: &mut bool,
+    ) -> HttpAttemptResult<Answered<'_>> {
+        let url = turn.url;
         let to_proxy = Self::secure(Box::new(connection), proxy.address(), &self.proxy_tls)
             .await
             .change_context(HttpAttemptError::Proxy)?;
@@ -509,7 +648,7 @@ impl HttpRequestEmitter {
                 established.version,
                 RequestForm::Direct,
             )?;
-            return Self::exchange(established, prepared, self.http2_windows).await;
+            return self.exchange(established, prepared, turn, reads_body).await;
         }
         let form = RequestForm::Forwarded {
             authorization: proxy.authorization(),
@@ -521,70 +660,143 @@ impl HttpRequestEmitter {
             to_proxy.version,
             form,
         )?;
-        Self::exchange(to_proxy, prepared, self.http2_windows).await
+        self.exchange(to_proxy, prepared, turn, reads_body).await
     }
 
-    /// Sends `request` over `connection` with hyper and returns its complete final head. hyper
-    /// drives the connection only until that head arrives; the connection is then dropped with the
-    /// response, so its body is neither awaited nor read and the connection is never reused. Over
-    /// HTTP/2 the tasks hyper started for the exchange end with it, whether it returns or its
-    /// timeout drops it.
+    /// Sends `request` over `connection` with hyper and returns how it was answered at `turn`.
+    /// hyper drives the connection until the complete final head arrives, and until the whole body
+    /// does where the statement's arms test it; the connection is then dropped with the response,
+    /// so no other body is awaited or read and the connection is never reused. Over HTTP/2 the
+    /// tasks hyper started for the exchange end with it, whether it returns or its timeout drops it.
     async fn exchange(
+        &self,
         connection: Established,
         request: Request<Full<Bytes>>,
-        windows: Http2Windows,
-    ) -> HttpAttemptResult<FinalResponse> {
+        turn: RequestTurn<'_>,
+        reads_body: &mut bool,
+    ) -> HttpAttemptResult<Answered<'_>> {
         let io = TokioIo::new(connection.stream);
         match connection.version {
             HttpVersion::Http1 => {
                 let (mut sender, driver) = http1::handshake(io)
                     .await
                     .map_err(|error| Report::new(error).change_context(HttpAttemptError::Send))?;
-                Self::final_head(sender.send_request(request), driver).await
+                self.answered(sender.send_request(request), driver, turn, reads_body)
+                    .await
             }
             HttpVersion::Http2 => {
                 let tasks = ConnectionTasks::default();
                 let _ends_tasks_with_exchange = tasks.exchange.clone().drop_guard();
                 let (mut sender, driver) = http2::Builder::new(tasks)
-                    .initial_stream_window_size(windows.stream)
-                    .initial_connection_window_size(windows.connection)
+                    .initial_stream_window_size(self.http2_windows.stream)
+                    .initial_connection_window_size(self.http2_windows.connection)
                     .handshake(io)
                     .await
                     .map_err(|error| Report::new(error).change_context(HttpAttemptError::Send))?;
-                Self::final_head(sender.send_request(request), driver).await
+                self.answered(sender.send_request(request), driver, turn, reads_body)
+                    .await
             }
         }
     }
 
-    /// The final head `sent` resolves with, while `driver` performs the connection's I/O.
-    async fn final_head<B>(
-        sent: impl Future<Output = hyper::Result<Response<B>>>,
+    /// How the request `sent` sends was answered at `turn`, while `driver` performs the
+    /// connection's I/O: a redirect its client follows, or the final answer, with its whole body
+    /// where the statement's arms test it. A redirect is followed whatever the arms say of its
+    /// status, so its body is never read.
+    async fn answered(
+        &self,
+        sent: impl Future<Output = hyper::Result<Response<Incoming>>>,
         driver: impl Future<Output = hyper::Result<()>>,
-    ) -> HttpAttemptResult<FinalResponse> {
-        let answered = Self::answered(sent, driver).await;
-        let response = answered
-            .map_err(|error| Report::new(error).change_context(HttpAttemptError::Response))?;
-        FinalResponse::read(&response, actual_utc_now()).change_context(HttpAttemptError::Response)
-    }
-
-    /// What `sent` resolves with, while `driver` performs the connection's I/O. A connection can
-    /// end in the same step that delivers its response's head, which then waits in hyper's channel,
-    /// and one that ended without it has already settled the request with the reason; either way
-    /// the request's own outcome is the answer, and it is ready once the driver has ended.
-    async fn answered<T>(
-        sent: impl Future<Output = hyper::Result<T>>,
-        driver: impl Future<Output = hyper::Result<()>>,
-    ) -> hyper::Result<T> {
-        let mut sent = std::pin::pin!(sent);
+        turn: RequestTurn<'_>,
+        reads_body: &mut bool,
+    ) -> HttpAttemptResult<Answered<'_>> {
         let driver = std::pin::pin!(driver);
-        nervix_primitives::select! {
-            biased;
-            answered = &mut sent => answered,
-            ended = driver => {
-                ended.discarded("hyper settles the request with the reason its connection ended");
-                (&mut sent).await
+        let mut connection = Driven {
+            driver: Some(driver),
+        };
+        let response = connection
+            .while_awaiting(sent)
+            .await
+            .map_err(|error| Report::new(error).change_context(HttpAttemptError::Response))?;
+        let head = FinalResponse::read(&response, actual_utc_now())
+            .change_context(HttpAttemptError::Response)?;
+        let status = head.status().code();
+        let redirect = self.redirects.next(&RedirectAnswer {
+            url: turn.url,
+            method: self.head.method.as_str(),
+            followed: turn.followed,
+            status,
+            location: head.location(),
+        });
+        if let Some(next) = redirect {
+            return Ok(Answered::Redirected(next));
+        }
+        let judged_by = match self.arms.by_status(status) {
+            ByStatus::Decided(outcome) => JudgedBy::Status(outcome),
+            ByStatus::Undecided(test) => {
+                *reads_body = true;
+                let limit = test.reading().limit;
+                let body = self.whole_body(response.into_body(), limit);
+                match connection.while_awaiting(body).await? {
+                    Some(body) => JudgedBy::Body { test, body },
+                    None => JudgedBy::OversizedBody { limit },
+                }
+            }
+        };
+        Ok(Answered::Finally(FinalAnswer { head, judged_by }))
+    }
+
+    /// All of `body`, its allocation counted on the emitter's held-memory line, or `None` where it
+    /// is larger than `limit`: one that announces more is not read at all, and one that carries more
+    /// than it announced, or announces nothing, is read no further than the bytes that take it past
+    /// the bound.
+    async fn whole_body(
+        &self,
+        mut body: Incoming,
+        limit: PayloadSizeLimit,
+    ) -> HttpAttemptResult<Option<BoundedBody>> {
+        let limit_bytes = limit.bytes().get();
+        if body.size_hint().lower() > limit_bytes {
+            return Ok(None);
+        }
+        let mut whole = BoundedBody::empty(limit_bytes, self.buffer_memory.as_ref());
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let Some(frame) = self.next_frame(&mut body).await? else {
+                return Ok(Some(whole));
+            };
+            // A frame of trailers carries nothing of the body.
+            let Ok(chunk) = frame.into_data() else {
+                continue;
+            };
+            match whole.take(&chunk) {
+                BodyChunk::Taken => {}
+                BodyChunk::PastBound => return Ok(None),
             }
         }
+    }
+
+    /// The next frame of `body`, or `None` at its end, waited for at most the client's
+    /// `idle_timeout_ms`, where it sets one.
+    async fn next_frame(&self, body: &mut Incoming) -> HttpAttemptResult<Option<Frame<Bytes>>> {
+        let next = match self.idle {
+            None => body.frame().await,
+            Some(idle) => {
+                let waited = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    nervix_primitives::time::timeout(idle.bound(), body.frame())
+                )
+                .await;
+                let Ok(next) = waited else {
+                    return Err(Report::new(idle.elapsed(NEXT_BODY_BYTES))
+                        .change_context(HttpAttemptError::Body));
+                };
+                next
+            }
+        };
+        next.transpose()
+            .map_err(|error| Report::new(error).change_context(HttpAttemptError::Body))
     }
 
     /// Asks the proxy on `connection` for a tunnel to `url`'s host and port with a `CONNECT`
@@ -750,7 +962,7 @@ impl HttpRequestEmitter {
     fn server_name(url: &Url) -> HttpAttemptResult<ServerName<'static>> {
         match url.host() {
             Some(Host::Domain(domain)) => ServerName::try_from(domain.to_owned())
-                .map_err(|_| Report::new(HttpAttemptError::Destination)),
+                .map_err(|error| Report::new(error).change_context(HttpAttemptError::Destination)),
             Some(Host::Ipv4(address)) => Ok(ServerName::from(address)),
             Some(Host::Ipv6(address)) => Ok(ServerName::from(address)),
             None => Err(Report::new(HttpAttemptError::Destination)),
@@ -821,20 +1033,21 @@ impl HttpRequestEmitter {
     }
 
     /// The failure of an attempt, described by the attempt's own error and every cause beneath
-    /// it, such as `HTTP endpoint answered with retryable status 503` or
+    /// it, such as `HTTP endpoint answered with retryable status 503`,
+    /// `HTTP endpoint answered with retryable status 200 and code 'ratelimited'` or
     /// `HTTP TLS handshake failed: invalid peer certificate: UnknownIssuer`.
     ///
     /// The emitter reports the description as its transient error while the request stays
     /// pending. Neither the attempt's errors nor their causes carry the target, a header value, a
     /// body or the proxy's credentials, so the description names none of them.
     ///
-    /// A failure the endpoint or the proxy answered with a status keeps that status, so a request
-    /// the emitter gives up on names it as `error.external_code`.
+    /// A failure the endpoint or the proxy answered keeps the answer's code, its status or the
+    /// service's own, so a request the emitter gives up on names it as `error.external_code`.
     fn publish_error(error: Report<HttpAttemptError>) -> Report<EmitterWriteError> {
         Self::write_failure(
             error,
             EmitterWriteError::Publish {
-                connector: HTTP_EMITTER,
+                connector: HTTP.keyword(),
             },
         )
     }
@@ -844,10 +1057,7 @@ impl HttpRequestEmitter {
         context: EmitterWriteError,
     ) -> Report<EmitterWriteError> {
         let description = format!("{error:#}");
-        let code = match error.current_context().status() {
-            Some(status) => status_code(status),
-            None => None,
-        };
+        let code = error.current_context().external_code();
         let mut failure = error.change_context(context);
         if let Some(code) = code {
             failure = failure.attach(code);
@@ -855,15 +1065,12 @@ impl HttpRequestEmitter {
         failure.attach_printable(description)
     }
 
-    /// The failure of an attempt whose endpoint answered with a status to retry, carrying the
-    /// back-off hint the response's one valid `Retry-After` states, measured from its arrival. The
-    /// host honours it within the emitter's retry policy.
-    fn retryable_status_error(
-        error: HttpAttemptError,
-        response: &FinalResponse,
-    ) -> Report<EmitterWriteError> {
-        let failure = Self::publish_error(Report::new(error));
-        match response.backoff_hint() {
+    /// The failure of an attempt whose answer, of `code`, asks for the request to be tried again,
+    /// carrying the back-off hint the one valid `Retry-After` of its `head` states, measured from
+    /// its arrival. The host honours it within the emitter's retry policy.
+    fn retryable(code: AnswerCode, head: &FinalResponse) -> Report<EmitterWriteError> {
+        let failure = Self::publish_error(Report::new(HttpAttemptError::Retryable { code }));
+        match head.backoff_hint() {
             Some(hint) => failure.attach(hint),
             None => failure,
         }
@@ -873,6 +1080,89 @@ impl HttpRequestEmitter {
 impl HttpRequestEmitter {
     pub const KIND: nervix_models::EmitterEntityKind =
         nervix_models::EmitterEntityKind::Http(nervix_models::HttpEmitterEntity::Request);
+
+    /// Settles `request` in `outcome` as the statement's arms judge its final `answer`: delivered,
+    /// or rejected with the answer's code. An answer that settles nothing is the failure the request
+    /// stays pending with.
+    ///
+    /// An answer whose body the arms test but cannot read rejects the request too: the endpoint did
+    /// answer, but nothing says whether the request succeeded, and sending it again could deliver
+    /// its record twice.
+    async fn settle(
+        request: &EmitterHttpRequest,
+        answer: FinalAnswer<'_>,
+        outcome: &mut PerRecordOutcome<EmitterRecordId>,
+    ) -> EmitterWriteResult<()> {
+        let FinalAnswer { head, judged_by } = answer;
+        let status = head.status().code();
+        let verdict = match judged_by {
+            JudgedBy::Status(outcome) => Verdict::by_status(outcome),
+            JudgedBy::OversizedBody { limit } => {
+                outcome.reject(request.answered_over_limit(
+                    format!(
+                        "HTTP endpoint answered with status {status} and a body above \
+                         {HTTP_MAX_RESPONSE_SIZE_CLAUSE} {limit}"
+                    ),
+                    status_code(status),
+                ));
+                return Ok(());
+            }
+            JudgedBy::Body { test, body } => {
+                let judged = match test.judge(body).await {
+                    Ok(judged) => judged,
+                    Err(error) => {
+                        return Err(Self::publish_error(
+                            error.change_context(HttpAttemptError::Judgement),
+                        ));
+                    }
+                };
+                match judged.verdict {
+                    Ok(verdict) => verdict,
+                    Err(unreadable) => {
+                        let format = test.reading().format;
+                        outcome.reject(request.answered_unreadably(
+                            format!(
+                                "HTTP endpoint answered with status {status} and a body \
+                                 {HTTP_RESPONSE_FORMAT_CLAUSE} {format} cannot read: \
+                                 {unreadable:#}"
+                            ),
+                            status_code(status),
+                        ));
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        let code = AnswerCode {
+            status,
+            service: verdict.code,
+        };
+        // A delivered or refused record is final, so its `Retry-After` is never read.
+        match verdict.outcome {
+            HttpResponseOutcome::Ok => outcome.deliver(request.id),
+            HttpResponseOutcome::Refused => outcome.reject(request.rejected(
+                format!("HTTP endpoint answered with status {status}"),
+                code.external(),
+            )),
+            HttpResponseOutcome::RefusedAsDestinationLimit => {
+                outcome.reject(request.over_destination_limit(
+                    format!("HTTP endpoint answered with status {status}"),
+                    code.external(),
+                ));
+            }
+            HttpResponseOutcome::Misconfigured => {
+                // A wrong setup is tried again on the retry policy alone, whatever the endpoint asks.
+                return Err(Self::write_failure(
+                    Report::new(HttpAttemptError::Misconfigured { code }),
+                    EmitterWriteError::Misconfigured {
+                        connector: HTTP.keyword(),
+                    },
+                ));
+            }
+            HttpResponseOutcome::Retry => return Err(Self::retryable(code, &head)),
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -881,8 +1171,8 @@ impl EmitterLifecycle for HttpRequestEmitter {
         Self::KIND
     }
 
-    /// Each request's response headers arrive before the publish returns, so the client holds
-    /// nothing.
+    /// Each request's response arrives, as far as the statement's arms read it, before the publish
+    /// returns, so the client holds nothing.
     async fn finish(&mut self, _deadline: Instant) -> EmitterFinishResult {
         Ok(EmitterFinish::NothingHeld)
     }
@@ -897,57 +1187,13 @@ impl nervix_connector::HttpRequestEmitter for HttpRequestEmitter {
         let mut outcome = PerRecordOutcome::with_capacity(requests.len());
         for request in requests {
             nervix_primitives::task::consume_budget().await;
-            let response = match self.send(&request).await {
-                Ok(response) => response,
-                Err(error) => {
-                    outcome.fail(Self::publish_error(error));
-                    return outcome;
-                }
+            let settled = match self.send(&request).await {
+                Ok(answer) => Self::settle(&request, answer, &mut outcome).await,
+                Err(error) => Err(Self::publish_error(error)),
             };
-            let status = response.status();
-            // A delivered or rejected record is final, so its `Retry-After` is never read.
-            match status.disposition() {
-                Disposition::Delivered => outcome.deliver(request.id),
-                Disposition::Rejected => {
-                    let message = format!("HTTP endpoint answered with status {}", status.code());
-                    let code = status_code(status.code());
-                    // 413 Content Too Large: the endpoint refuses a request larger than it takes.
-                    outcome.reject(if status.code() == StatusCode::PAYLOAD_TOO_LARGE.as_u16() {
-                        request.over_destination_limit(message, code)
-                    } else {
-                        request.rejected(message, code)
-                    });
-                }
-                Disposition::AuthenticationFailure => {
-                    outcome.fail(Self::retryable_status_error(
-                        HttpAttemptError::Authentication {
-                            status: status.code(),
-                        },
-                        &response,
-                    ));
-                    return outcome;
-                }
-                Disposition::Misconfigured => {
-                    let error = Report::new(HttpAttemptError::Authentication {
-                        status: status.code(),
-                    });
-                    outcome.fail(Self::write_failure(
-                        error,
-                        EmitterWriteError::Misconfigured {
-                            connector: HTTP_EMITTER,
-                        },
-                    ));
-                    return outcome;
-                }
-                Disposition::RetryableFailure => {
-                    outcome.fail(Self::retryable_status_error(
-                        HttpAttemptError::RetryableStatus {
-                            status: status.code(),
-                        },
-                        &response,
-                    ));
-                    return outcome;
-                }
+            if let Err(failure) = settled {
+                outcome.fail(failure);
+                return outcome;
             }
         }
         outcome

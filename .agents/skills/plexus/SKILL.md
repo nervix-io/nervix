@@ -131,9 +131,9 @@ Deduplicator state shows the fields of the named key schema in schema order. The
 first-seen time, named `seen_at` or its first free numbered suffix when a key field already uses it.
 For inspections while partitions change, also read [Relay → Changing the partition count](../../../docs/src/relay.md#changing-the-partition-count)
 before interpreting a key's partition or retrying a raced inspection.
-For carried inference tensors, read [Runtime Nodes → Inspect Carried Inference State](../../../docs/src/processors.md#inspect-carried-inference-state)
-before selecting branches, paging STATE entries, interpreting checkpoint progress or deciding
-whether tensor values are visible. Use the shared typed inspection surface in native clients.
+For carried inference state, read [Runtime Nodes → Inspect Carried Inference State](../../../docs/src/processors.md#inspect-carried-inference-state)
+before selecting branches, paging `state` rows, interpreting checkpoint progress or deciding
+whether a state field's values are visible. Use the shared typed inspection surface in native clients.
 
 For sequence preparation, follow the
 [Generators walkthrough](../../../docs/src/quickstart-generators.md#shape-a-sequence-for-a-matrix).
@@ -239,18 +239,34 @@ reference lookup, placement members, contextual create actions, and transaction 
 Creation Coverage section for which form creates each statement.
 
 For materialized relay inspection, read [Relay → Inspect Materialized State](../../../docs/src/relay.md#inspect-materialized-state)
-for selector, LIMIT/AFTER and FORMAT clause order, typed rows, sensitivity and stale continuations.
-Use `DESCRIBE RELAY <relay>` for per-unit branch, row and byte counts.
-Before explaining a refusal, a count or a continuation of any `SHOW ... STATE` read, read
+for required table name (`record`), `WHERE` filtering over `partition` (`U32`), `branch.<field>`,
+and `state.<column>`, `LIMIT/AFTER` and `FORMAT` clause order, typed flat-table rows, sensitivity
+and stale continuations. Use `DESCRIBE RELAY <relay>` for per-unit branch, row, byte and resident
+memory counts.
+Before explaining a refusal (including `unknown_table`, `unknown_column`, `invalid_condition`), a
+count or a continuation of any `SHOW ... STATE` read, read
 [State Inspection](../../../docs/src/state-inspection.md) for how the read is answered. A
 continuation is sealed: pass it back verbatim, never decode or build one, and expect
 `stale_continuation` after `ROTATE CONTINUATION SECRET;`, which [State Inspection →
 Continuations](../../../docs/src/state-inspection.md#continuations) describes.
-For the rows a reorderer holds or a correlator's pending records, read
-[Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows) and
-[Inspect Pending Records](../../../docs/src/processors.md#inspect-pending-records); they take the
-same clauses and envelope. Read the CLI chapter for one-shot JSON output; programs consume
-`CommandOutcome.state` directly.
+For stateful processor tables (`keys`, `pending`, `left`/`right`, `rows`/`header`/`accumulators`,
+`header`/`state`), read [Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows)
+and sibling inspection sections; all six non-WASM statements use `STATE <table> [WHERE <condition>]`
+and reject `FOR` clauses (only `SHOW WASM PROCESSOR` and `RESET WASM PROCESSOR` use `FOR`). A
+reorderer's `pending` table carries each row's key as `ordering_key.<field>` columns, under the key
+schema's exact field names, beside the row's own `state.<column>` columns even when the names
+coincide, and `WHERE` reads them the same way. Read the CLI chapter for one-shot JSON output;
+programs consume `CommandOutcome.state` directly.
+
+To remove wrong rows from a running graph, use `DELETE DEDUPLICATOR <name> STATE keys [WHERE
+<condition>] [CANCEL AFTER <duration>];` or `DELETE RELAY <name> MATERIALIZED STATE record ...;`. Run
+the `SHOW` with the same condition first, because without `WHERE` every row of every branch goes. No
+other state table accepts a change. Send the statement outside a transaction. Read [Processors →
+Delete Remembered Keys](../../../docs/src/processors.md#delete-remembered-keys), [Relay → Delete
+Materialized Records](../../../docs/src/relay.md#delete-materialized-records) and [State Inspection →
+Changing State](../../../docs/src/state-inspection.md#changing-state) for partial results, lost
+owners, alterations during the statement and what consumers do without a record. Programs read
+`CommandOutcome.state_change`, which is present on a failed command too.
 
 For Model, domain, logical resource and user metadata, read [Entity Labels](../../../docs/src/entity-labels.md)
 for supported targets, limits, staged resource and Model reads, and administrative admission.
@@ -285,7 +301,8 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
   processors and generators. Its owner is internal and has no public placement line.
   Check `DESCRIBE PARAMETRIZER` before another recount. During a repartition, it shows each owner's
   progress as it answers and finishes with the totals. Ctrl-C stops the read. Decide an ingestor's
-  `INSTANCES` too: a count of competing readers, or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
+  `INSTANCES` too: a count of competing readers (above one, a Pulsar subscription needs
+  `TYPE SHARED` or `KEY_SHARED`), or, on Kafka `OFFSET BY DOMAIN` and Pulsar only,
   `PER TRANSPORT PARTITION`, which deals the topic's partitions among one reader per parametrizer
   partition. NATS, RabbitMQ, SQS, MQTT and Redis have no transport partitions: `NATS SUBJECT`,
   `RABBITMQ QUEUE`, `SQS QUEUE` and `MQTT TOPIC` take a count, while `REDIS PUBSUB` and
@@ -307,15 +324,24 @@ the graph; otherwise use conspicuous placeholders and state the assumptions.
 - Every `CREATE INFERENCER` needs `WORKING MEMORY RELEASED` or `WORKING MEMORY RETAINED` right after
   `FILE`; there is no default. Read `Runtime Nodes` → `Inferencer` → `Working memory` before
   choosing: prefer `RELEASED`, and choose `RETAINED` only for a measured model of many small
-  operations, since it keeps working memory per branch that no budget counts.
-- For inference with model-carried state, read `Runtime Nodes` → `Inferencer` → `State tensors`
-  and `Shutdown And Recovery` → `What Survives` before choosing port bindings, initialization,
-  branch isolation or recovery guarantees, and `Inferencer State And Recovery` → `Guarantees And
-  Limits` before promising what a restart, an owner loss or a handoff keeps. Check the
+  operations, since it keeps working memory that no budget limits. A node loads each model once, in
+  one session every branch on it runs: `DESCRIBE INFERENCER <name>;` reports `sessions`,
+  `session bytes` and `run bytes`, and `Capacity Planning` → `What A Model Session Holds` says what
+  they cover.
+- For inference with model-carried state, read `Runtime Nodes` → `Inferencer` → `Carried state`
+  and `Shutdown And Recovery` → `What Survives` before choosing the state schema, `INITIALIZE`
+  values, `state.<field>` input bindings, `SAVE` outputs, branch isolation or recovery guarantees.
+  Name the state with an internal schema of required `F32` or fixed-size `ARRAY` of `F32` fields;
+  `INITIALIZE` and `SAVE` each set every field exactly once, a `state.<field>` binding is a whole
+  `INPUTS` value, and a `SAVE` output is a quoted model port with its tensor type, never an
+  expression, never listed in `OUTPUT SCHEMA` and never readable by routes. Change the state schema
+  and its inferencer together in one transaction. Read `Inferencer State And Recovery` →
+  `Guarantees And Limits` before promising what a restart, an owner loss or a handoff keeps. Check the
   snapshot-section bound and branch retention; distinguish a completed graceful stop from recovery
   of the last periodic snapshot.
-  Use `DESCRIBE INFERENCER <name>;` to check the pinned model, tensor declarations, static bytes
-  per branch and per-unit state progress. Read `Metrics And Observability` → `Inferencer state`
+  Use `DESCRIBE INFERENCER <name>;` to check the pinned model, tensor declarations, each state
+  field's initialization, reading input and saved output, static bytes per branch and per-unit
+  state progress. Read `Metrics And Observability` → `Inferencer state`
   before interpreting state bytes, initialization counters or branch-local revision summaries.
 - Placement: latency-critical or heavy corridors, colocation enforcement, rule precedence,
   whether ordinary scheduler heuristics should remain neutral, and the cluster nodes, by tag or
@@ -330,7 +356,9 @@ For endpoint declarations, read `Ingestors` → `HTTP ENDPOINT And WEBSOCKETS EN
 delivery modes, their quiesce sets, request/frame metadata and upgrade-header reads. Require an
 explicit response window and reject-only quiesce with `MODE ACK`; its absolute response deadline
 does not restart on progress. The configuring reference routes the status, signaling and retry
-contracts.
+contracts. A hostname belongs to one domain: a VHOST that names a hostname another domain's
+VHOST serves is refused, so give each domain its own hostnames. A dropped VHOST's hostname is free
+for another domain once the statement or transaction that dropped it has finished.
 For Kafka domain offsets, retain the documented native checkpoint quorum budget and at-least-once
 retry boundary when explaining ingestor recovery.
 For intake parallelism, read [Ingestors → Instancing](../../../docs/src/ingestors.md#instancing).
@@ -423,14 +451,14 @@ Build configuration in dependency order:
 8. Commit the graph, inspect it, and start the active domain only when prerequisites exist.
 
 For backup recovery, `RESTORE ... FROM '<file>' RESUME` (CLI `--resume`) installs compatible
-materialized relay rows, deduplicator keys, windows and inferencer tensors on owners and replicas,
+materialized relay rows, deduplicator keys, windows and inferencer state on owners and replicas,
 then makes the domain running at its archived start generation and latest start point. Paced recovery retains the
 wall/logical mapping and time rate verbatim and projects downtime under a newly selected clock
 authority. The default restore leaves the domain stopped; a normal `START` advances the generation
 and clears materialized state while preserving compatible WASM state, source offsets, branch
-lifecycle, deduplicator keys, windows and inferencer tensors. For model-carried state and either
+lifecycle, deduplicator keys, windows and inferencer state. For model-carried state and either
 `WITHOUT STATE` option, read `Backup And Restore` → `Archive Format` and `Runtime Nodes` →
-`Inferencer` → `State tensors` before promising recovery. `RESUME` precedes the user policy and
+`Inferencer` → `Carried state` before promising recovery. `RESUME` precedes the user policy and
 `DRY RUN`; the dry run reports the planned status and generation. Read
 [Backup And Restore](https://docs.nervix.io/backup-and-restore.html) for format and memory limits.
 
@@ -456,8 +484,8 @@ statement must select that same domain. Transactions and commit progress are rep
 resumable, but their content is deliberately limited to that domain's model mutations, domain
 configuration/lifecycle, `CREATE RESOURCE`, and `RESET WASM PROCESSOR ... STATE`. Keep
 `CREATE DOMAIN`, `CREATE USER`, other read-only statements, subscriptions, `USE`,
-`ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, resource uploads, backups, restores, and node
-administration outside the transaction. Plan restore capacity for independently admitted archive
+`ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, resource uploads, backups, restores,
+and node administration outside the transaction. Plan restore capacity for independently admitted archive
 metadata and streamed checkpoint I/O, following the backup guidance in `references/configuring-nervix.md`.
 Size node memory for every execution pool, including active snapshots and optional retained materialized-source reads;
 the default startup requirement is 2,787 MiB, including both database caches but not their memtables, which need
@@ -539,9 +567,11 @@ changes pause the domain; structural junction, emitter/client/codec/collect/publ
 instance or attachment changes, ingestor,
 emitter source-predicate, and relay materialized-state changes gate and drain only affected
 entities. Changing emitter `FROM` membership pauses the domain because it changes topology.
-Deduplicator key and reorderer ordering changes also use entity pause; their `MAX TIME` changes are
-dynamic. `DROP <kind> <name>` names the kind phrase of the entity's `CREATE` head without its
-connector (`WINDOW PROCESSOR`, `WASM PROCESSOR`, `HASH MAP`, `SIGNALING PROTOCOL`, `EMITTER`, …).
+Deduplicator key and reorderer key changes also use entity pause; a reorderer releases the rows it
+holds in the old key's order first, and an edit of its key schema's fields, a domain pause,
+releases them during the pause's drain. Their `MAX TIME` changes are dynamic. `DROP <kind> <name>`
+names the kind phrase of the entity's `CREATE` head without its connector (`WINDOW PROCESSOR`,
+`WASM PROCESSOR`, `HASH MAP`, `SIGNALING PROTOCOL`, `EMITTER`, …).
 A drop is immediate and dynamic: it waits for nothing the entity holds, discards it, counts the
 entity's share of each held message as done and reports what was discarded; warn that it is not a
 graceful stop. Write an ingestor's `ALTER` under the stored ingestor's own head, such as
@@ -625,8 +655,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   that has an `ON INGESTION` program, an answer is decoded value by value as it arrives, its
   messages move on before it ends, `MAX BODY SIZE` limits each value rather than the answer, and a
   larger or malformed value is a decode rejection at its position. Such an ingestor's client must
-  set `idle_timeout_ms`, which bounds each silence of the answer while `timeout_ms` ends at its
-  head, and its programs cannot read `payload.bytes`. Read the
+  set `idle_timeout_ms` in `CONFIG`, which bounds each silence of the answer while `timeout_ms` ends
+  at its head, and its programs cannot read `payload.bytes`. An ingestor whose `ON RESPONSE` arms test
+  the body with `WHERE JAQ` reads every answer whole instead, with any codec. Read the
   [HTTP REQUEST ingestor contract](../../../docs/src/ingestors.md#http-request) for its
   declaration, header model and failures.
 - For RABBITMQ QUEUE, `metadata.timestamp` reads the AMQP timestamp as whole seconds. A publisher
@@ -681,12 +712,25 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   codec, client, guest and UDF, and the edges that refuse it: database, Iceberg and OTEL `VALUES`,
   header writes, envelope expressions and properties, and inferencer tensors. A clause duration such
   as `FLUSH EACH 100ms` is not a `DURATION` value and reads more spellings.
+- Declare an exact amount such as a price or rate as `DECIMAL<p, s>`, with `p` total digits from 1
+  to 76 and `s` fractional digits. Each pair is its own type. A client ingestor can supply it in an
+  Arrow decimal column. Use JSON `number` for a decimal field and `array` for a list of decimals.
+  `JSON_VALUE` and `TRY_JSON_VALUE` can read a decimal from the original JSON digits. AVRO and CBOR
+  wire codecs carry decimals in their native forms.
+  Use `PARSE::<DECIMAL<10, 2>>('19.99')` for an exact constant in a filter or an `IN` set.
+  For ClickHouse, MongoDB and Iceberg `VALUES`, check the destination's precision and scale for
+  each decimal field and each decimal list element.
+  [Decimal comparisons and supported boundaries](../../../docs/src/schemas-and-codecs.md#decimals) ·
+  [Decimal column rules](../../../docs/src/emitters.md#decimal-columns)
 - For every expression, read `Expression Functions`: `Where Expressions Run` for the functions each
   context allows, `Function Properties` and `Errors` for optional results, sensitivity, and where a
   failure goes, then the section of each operator and function the expression uses. Check that:
-  - literals are `I64` and `F64`, so a narrower operand's literal is cast (`input.count > CAST::<U32>(5)`),
-    a float is one word (`2.5`, never `2 .5`), and there is no exponent, `DATETIME`, or `BYTES`
-    literal;
+  - a number literal takes the type of the field it fills or of the value beside it
+    (`input.count > 5`), so cast one only where [nothing supplies a
+    type](../../../docs/src/filter-map-functions.md#types-of-number-literals), such as on its own in
+    an emitter's `VALUES`. An integer literal is never a float (`input.ratio > 1.0`, not `1`), a
+    float is one word (`2.5`, never `2 .5`), and there is no exponent, `DATETIME`, `BYTES`, or
+    `DECIMAL` literal; a decimal compares only with another decimal, of any digits;
   - a `DURATION` literal is one or more parts, each a number with its unit `ns`, `us`, `ms`, `s`,
     `m`, `h` or `d` written right after it (`30s`, `1h 30m`); months, years, weeks and spellings
     such as `min` are refused, and a cast converts a duration to and from no other type;
@@ -695,34 +739,41 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     a whole number only through `duration_floor`, `duration_ceil` or `duration_round` and a number
     a duration only through `to_duration`, each with a full unit name (`'second'`), and a result
     outside its type fails the message;
-  - write `NOT (a > b)` to negate a comparison and `CAST::<I8>(-128)` to convert a negative value;
-  - `CAST` changes a type and `PARSE` reads text. Their `TRY_` forms yield null on conversion
-    failure. Omit `::<TYPE>` only for the full value or conditional result of a declared assignment.
-    Both are strict: a value converts only when nothing is lost, so round a fraction with
-    `floor`, `ceil`, `trunc` or `round` before casting it to an integer, cast only `0` or `1` to
-    `BOOL`, and expect a float out of range, untrimmed text and `t`/`yes` booleans to fail. The error
-    shows the value unless the operand reads a sensitive field.
-    See [Conversions](../../../docs/src/filter-map-functions.md#conversions);
+  - write `NOT (a > b)` to negate a comparison;
+  - `CAST` changes the type of a value, `PARSE` reads text, and `JSON_VALUE` reads one value of a
+    JSON document. Their `TRY_` forms yield null on failure. Leave out `::<TYPE>` on them, and on
+    `SUM`, `AVG`, `sum`, and `mean`, only where the call is the full value or a conditional result
+    of a declared assignment, and write it everywhere else (`SUM::<I64>(input.small) > 1000`);
+  - choose the whole number with `floor`, `ceil`, `trunc` or `round` before casting a float with a
+    fraction to an integer, and trim text before `PARSE`. Casts from floats to decimals round to
+    the field's scale, with halves away from zero. Decimal `PARSE` and decimal-to-decimal casts
+    require an exact fit.
+    Read [Conversions](../../../docs/src/filter-map-functions.md#conversions) for every
+    pair, what fails and what an error shows, [JSON
+    Documents](../../../docs/src/filter-map-functions.md#json-documents) for the reads and [Result
+    Types Of Totals](../../../docs/src/filter-map-functions.md#result-types-of-totals) for the types
+    a total can return;
   - a field, call, or `SET`/`INHERIT` target named like a reserved word (`end`, `from`, `in`, `all`,
     `null`, ...) is written between backticks where it stands bare (`` `end` = input.end ``), while
     `input.end` and `udf::case(...)` need none; a statement keyword such as `to`, `on`, or `by` is an
     ordinary name;
   - `AND`, `OR`, and `coalesce` evaluate every operand, so only an `IF` or `CASE` arm shields an
     operand that can fail, such as a division by a field that can be zero;
-  - an optional result (`TRY_CAST`, `TRY_PARSE`, JSON extraction, `nullif`, `LOOKUP_HASH_MAP`, `regexp_substr`,
-    `regexp_extract`, URL components, list `first`/`last`/`nth`/`sum`/`min`/`max`/`mean`, the
-    `list_` statistics, sample window statistics, `CASE` without `ELSE`) reaches a required field
-    only through `coalesce`;
+  - an optional result (`TRY_CAST`, `TRY_PARSE`, JSON extraction, `nullif`, `LOOKUP_HASH_MAP`,
+    `regexp_substr`, `regexp_extract`, URL components, list
+    `first`/`last`/`nth`/`sum`/`min`/`max`/`mean`, the `list_` statistics, sample window statistics,
+    `CASE` without `ELSE`) reaches a required field only through `coalesce`;
   - every route whose functions can fail has an `ON EVALUATION ERROR` arm, or one that covers it,
     which also receives a failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail
-    stay out of deduplication keys, reorderer `BY`, `CORRELATE WHERE`, inferencer `INPUTS`, and a
+    stay out of deduplication and reorderer keys, `CORRELATE WHERE`, inferencer `INPUTS`, and a
     reingestor's `PARAMETRIZED BY ... SET`, which have no error route;
   - equality and membership return required `BOOL`. Two `NULL` values compare equal, a simple
     `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
     operand's exact type. See [Comparison And Equality](../../../docs/src/filter-map-functions.md#comparison-and-equality);
   - string positions count from 1 while `nth`, `list_range`, and JSON path indexes count from 0;
-  - check the full target list type and its nesting depth against the operand. Use [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions
-    and failure handling;
+  - check the full target list type and its nesting depth against the operand. Use
+    [Lists](../../../docs/src/filter-map-functions.md#lists) for accepted conversions and failure
+    handling;
   - before shaping an inferencer input or reading a nested list, read `Expression Functions` →
     `Array And Vector Functions` and `Processors` → `Inferencer`; check the fixed shape and literal
     dimensions rather than treating a change of axes as an element-type conversion;
@@ -758,6 +809,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `Codecs` → `Duration Rules`.
   An AVRO array names its item type (`array<long>`, `array<array<double>>`); a JSON or CBOR
   `array` is bare. A list field's `ENCODE` rule governs its innermost elements: read `List Fields`.
+  An AVRO wire decimal names the same digits as its internal field, for example `decimal<10, 2>`
+  or `array<decimal<10, 2>>`. A CBOR wire `decimal` names a native decimal fraction in a scalar
+  field. Both bindings are direct. Read [Decimal Wire Fields](../../../docs/src/schemas-and-codecs.md#decimal-wire-fields).
   Read `Value Fidelity` before relying on non-finite floats.
 - For every JAQ-backed codec, use `WITH JAQ TRANSFORMATIONS` and declare `ON INGESTION`,
   `ON EMITTING`, or both in that order. At least one direction is required.
@@ -771,7 +825,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   do: they keep only what they send, and an acknowledged ingestor commits past it once that is
   accepted. To keep the bytes, write an ingestor arm before the first `TO`, such as
   `ON CODEC ERROR SEND TO undecodable SET body = error.payload`, into an optional `SENSITIVE`
-  `BYTES` field; never read `input` in an arm whose class covers `CODEC`. Read `Ingestors` →
+  `BYTES` field; never read `input` in an arm whose class covers `CODEC`, nor, on a polling
+  `HTTP REQUEST` ingestor, in one whose class covers `REFUSED` or `DESTINATION LIMIT` while an
+  `ON RESPONSE` arm refuses an answer as that, or `LIMIT` while the arms test a body. Read `Ingestors` →
   `Errors Before The Routes` before relying on a broker's redelivery or dead-lettering for malformed
   payloads.
 - Unfolding runs behind the node's data-path semaphore, shared with UDF calls and model runs, and
@@ -794,16 +850,26 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `FAIL JAQ` written before `ON CONNECT` applies throughout the handshake.
 - Preserve written operation order in schema, relay, junction, deduplicator, reorderer, emitter,
   ingestor, reingestor, generator, and placement ALTER statements.
-  Include every dependent wire, internal, codec, and node mutation required for the candidate graph
-  to validate in the same transaction. Statement order between different entities does not decide
-  whether that graph is accepted; read `Transaction Quiescence And Impact Inspection` → `From
-  Accepted Operations To Execution Steps`.
+  Keep dependent wire, internal, codec, and graph-node edits in one model run. A model run is a
+  group of consecutive model changes. Nervix applies them in written order and checks the graph
+  the entire run leaves. If a resource or reset step separates model runs, check the resulting
+  graph of each run on its own. See [Accepted Operations To Execution Steps](../../../docs/src/transaction-quiescence.md#from-accepted-operations-to-execution-steps).
 - Declare a deduplicator key with `DEDUPLICATE ON SCHEMA <schema>` followed by `INHERIT`, ordered
   `SET` assignments, or both. Use the schema's field names and exact types. Use a field list or
   `INHERIT ALL EXCEPT` when the key includes only part of the input. Bare right-hand names and
   `input.field` read the original record. `output.field` reads a key field initialized earlier.
   A change to the key definition, including a field rename, clears its history after the pause.
   Use `SET LABELS` for changes to the schema's descriptive labels.
+- Choose a reorderer's `MAX TIME` and `FLUSH` knowing what happens to the rows it holds. When its
+  node is lost, they continue from the newest copy on a replica, about one publication interval old.
+  A planned `STOP`, move, repartition or replacement cuts them instead, and a `MODE NO ACK` source
+  does not send them again. Read `Runtime Nodes` → `Reorderer` → `Held Rows When A Node Is Lost`
+  before promising recovery.
+- Declare a reorderer key with `BY SCHEMA <schema>` followed by `INHERIT`, ordered `SET`
+  assignments, or both, under the same construction rules. Rows sort by the schema's field order,
+  whatever order the construction writes them in; nulls first, lists element by element with a
+  proper prefix first, and equal keys in arrival order. A change to the key, including an edit of the
+  key schema's fields, releases the held rows under the old key before the new one applies.
 - Treat JSON, CBOR, and AVRO wire schemas as distinct entity kinds. Their names may coincide, so
   creation, alteration and addressing must select the exact format. For codec reference syntax,
   follow `Schemas And Codecs` → `Codecs`; its head supplies the wire format.
@@ -835,7 +901,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `REQUIRE COLOCATION` only for a hard same-cluster-node constraint; `PREFER COLOCATION` and
   `SUGGEST SEPARATION` are soft, `NEUTRAL` leaves scheduler heuristics active, and no hard
   separation policy exists. Lower `RANK` values are stronger, unranked rules are the weakest rule
-  tier, and equal-rank different-policy claims conflict.
+  tier, and equal-rank different-policy claims conflict. A route from error arms to an error relay
+  is no placement hop: no rule covers it, a domain-wide rule included, and no corridor runs through
+  it. A hop's class follows from the declarations alone, so `PARTITIONS INHERITED` counts as
+  several partitions before and after its count is observed.
 - For partitioned processors and generators, read [Processors → Partitioned processing](../../../docs/src/processors.md#partitioned-processing)
   and [Placement Policies](../../../docs/src/placement.md). Verify the owner and replicas of every
   unit with `SHOW CLUSTER STATUS` or the node's `DESCRIBE`; size branch retention and buffering for
@@ -951,14 +1020,44 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   ZeroMQ PULL ingestor reads none of these keys; a RabbitMQ client's deadline also covers the AMQP
   handshake and opening the entity's channel, and its `timeout_ms` bounds the round trip that ends
   a `NO ACK` write. A NATS client's `timeout_ms` bounds a Core NATS write through socket flush
-  and the full release of a JetStream pull during suspension or close. A Syslog emitter's client
+  and the full release of a JetStream pull during suspension or close. Set it only on a client that
+  `NATS SUBJECT` emitters or `NATS STREAM` ingestors use, because `NATS SUBJECT` ingestors and
+  `NATS STREAM` emitters refuse a client that sets it. A Syslog emitter's client
   bounds each frame write by `timeout_ms`. A TLS Syslog listener's client bounds each accepted
   handshake by `connect_timeout_ms`, 30 seconds without it. A TCP or TLS listener's client may close
-  idle connections with `idle_timeout_ms`. An `HTTP` client needs `idle_timeout_ms` exactly when an
-  `HTTP REQUEST` ingestor reads its answers value by value. Put each key only on a client whose direction performs the
-  wait it bounds. Read `Ingestors` or
+  idle connections with `idle_timeout_ms`. An `HTTP` client needs `idle_timeout_ms`, written in its
+  `CONFIG`, exactly when an `HTTP REQUEST` ingestor reads its answers value by value; for every other
+  poll, and for an emitter whose arms test the body, it is optional and ends a silent body before
+  `timeout_ms` does. Put each key only on a client whose direction performs the wait it bounds. Read `Ingestors` or
   `Emitters` → `Client Deadlines`, and `Connector Capabilities` for each entity's waits and what
   bounds them.
+- An `HTTP REQUEST` emitter or polling ingestor always says what each answer means with ordered
+  `ON RESPONSE` arms, written after `HEADERS` (after `MAX BODY SIZE` on the ingestor) and ending
+  with `ON RESPONSE ANY <outcome>`; there is no built-in status table. An arm names exact statuses
+  or whole hundreds (`409`, `4xx`, comma-separated) and one outcome: `OK`, `RETRY`,
+  `MISCONFIGURED`, `REFUSED` or `REFUSED AS DESTINATION LIMIT`. The first arm naming a status
+  decides, so put an exact status before its hundred; an arm an earlier one already covers is
+  refused. For example `ON RESPONSE 2xx, 409 OK ON RESPONSE 404 MISCONFIGURED ON RESPONSE 408,
+  429, 5xx RETRY ON RESPONSE ANY REFUSED`. A refused emitter record or refused poll is a `refused`
+  (or `destination_limit`) error with the status as `error.external_code`; a poll's refusal reaches
+  the ingestor's own error arms with operation `poll` and the body as `error.payload`. A connection
+  or TLS failure never reaches the arms and stays transient. `ALTER … SET ON RESPONSE …` restates
+  the whole list; see [Emitters](../../../docs/src/emitters.md#http-response-arms) and
+  [HTTP Poll Responses](../../../docs/src/ingestors.md#http-poll-responses).
+- For a service that answers `200` and reports a failure in the body, write `RESPONSE FORMAT JSON`
+  (or `YAML`, `TOML`, `XML`, `CBOR`, `RAW`) before the arms, followed by `MAX RESPONSE SIZE <bytes>` on an
+  emitter, never on an ingestor, whose `MAX BODY SIZE` already bounds the body. Then give an arm a
+  condition: `ON RESPONSE 200 WHERE JAQ '.ok == false' REFUSED CODE JAQ '.error'`. The first arm that
+  names the status and whose matcher yields neither `null` nor `false` decides; a matcher that fails
+  does not match. Put the arm with the condition before the plain arm for the same status, such as
+  `ON RESPONSE 2xx OK`, which takes what the condition leaves. `ANY` takes no condition. `CODE JAQ`
+  replaces the status in `error.external_code` with a string or number of at most 128 bytes; it needs
+  a condition and is refused on `OK`. Have it select the service's code, never a value of the record.
+  A body above the bound is a `limit` error and one not in the format a `codec` error, with operation
+  `publish` on an emitter and `poll` on an ingestor. `SET RESPONSE FORMAT … ON RESPONSE …` restates the
+  clauses and the arms together; see
+  [HTTP response bodies](../../../docs/src/emitters.md#http-response-bodies) and
+  [HTTP Poll Response Bodies](../../../docs/src/ingestors.md#http-poll-response-bodies).
 - For HTTP polling, keep a credential out of the statement: `SHOW CREATE` prints a `HEADERS` literal.
   Declare a `secret.<name>` key on the `HTTP` client and write
   `'authorization' = CLIENT SECRET 'secret.<name>'`; see
@@ -975,8 +1074,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   and the producer's `queue.buffering.max.kbytes`. Lower them on a node that runs many such
   entities; each entity's manual lists its buffers and the key that bounds each one.
 - For an HTTP emitter, write `CREATE HTTP REQUEST EMITTER <name> FROM <relay> TO <client> METHOD
-  '<method>' PATH '<path>' [HEADERS { … }] MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>`
-  followed by exactly one of `ENCODE USING <codec>` or `WITHOUT BODY`. `METHOD` and `PATH` are
+  '<method>' PATH '<path>' [HEADERS { … }] [RESPONSE FORMAT <format> MAX RESPONSE SIZE <bytes>]
+  ON RESPONSE <statuses> [WHERE JAQ '<matcher>'] <outcome> [CODE JAQ '<program>'] … ON RESPONSE ANY
+  <outcome> MODE ACK RETRY POLICY BACKOFF <duration> MAX <duration>` followed by exactly one of
+  `ENCODE USING <codec>` or `WITHOUT BODY`. `METHOD` and `PATH` are
   string literals and `HEADERS` has the polling ingestor's form, so the statement fixes the head of
   every request and a record supplies only the body: send different paths through separate emitters
   with their own `WHERE`. Do not add an ACK window, `ACK TIMEOUT`, `NO ACK`, `BATCH` or
@@ -1096,8 +1197,9 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   failover, forced recovery, move, alteration, drain, stop or backup sends held rows early.
 - Use delivery-mode `MAX <n>` with `ACK PARALLEL` or an endpoint's `ACK`; an ingestor's `NO ACK`
   and an emitter's `NO ACK` have no in-flight ACK window and never accept `MAX`.
-- `STOP` is graceful and has no time limit: it stops intake and waits for the work in motion,
-  cutting and reporting only held work whose kind cannot be saved yet. Add `ENFORCE AFTER <duration>`
+- `STOP` is graceful and has no time limit: it stops intake and waits for the work in motion, the
+  acknowledgements on their way back to their sources included, cutting and reporting only held work
+  whose kind cannot be saved yet. Add `ENFORCE AFTER <duration>`
   when a stop must end by a time, or `CANCEL AFTER <duration>` to call the request off; never both.
   A `STOP` on a stopping domain joins its stop. `Domains And Time` → `Stopping A Domain` has the
   contract.
@@ -1196,11 +1298,13 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   See the reset section in `Runtime Nodes` and `Command Completion` before suggesting it.
 - To inspect WASM guest-state progress, use
   `SHOW WASM PROCESSOR <processor> STATE [FOR ...] [LIMIT <n> [AFTER '<continuation>']] [FORMAT TEXT|JSONL];`.
-  Read each unit's reset phase, generation and readiness beside every selected branch's checkpoint
-  revision, stage and replica counts and the guest's description of that checkpoint, whose values
-  are always withheld; follow a returned continuation with `AFTER` to page the rest.
-  `DESCRIBE WASM PROCESSOR <processor>;` prints only the binding and per-unit summary counts. See
-  `Runtime Nodes` and `WASM Processor Guests` for the meaning of each stage.
+  Read each unit's reset phase, generation and readiness. For every selected branch, read the
+  revision of the guest's newest save in the owner's memory, the one on the owner's disk, the one
+  each replica holds, and the guest's description of its newest save, whose values are always
+  withheld; follow a returned continuation with `AFTER` to page the rest. Copies that trail the
+  published revision hold no message up. `DESCRIBE WASM PROCESSOR <processor>;` prints only the
+  binding and each unit's summary of those counts and revisions. See `Runtime Nodes` and
+  `WASM Processor Guests` for the meaning of each revision.
 - Write error arms as `ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]` after a route's
   `FLUSH`, or an emitter's, or once before a node's first `TO` for the node's own failures before
   any route (codec, `RATE LIMIT`, admission, `FILTER WHERE`, keys, `CORRELATE WHERE`, window
@@ -1276,6 +1380,10 @@ unsatisfied.
 
 Before returning the configuration, trace every reference to its declaration and check schema,
 branch, construction, flush, error, sensitivity, transaction, and external-provisioning contracts.
+Check every resulting graph for loops. Follow ordinary routes, materialized state reads,
+correlation timeouts, and `SEND TO` from both a route's error arm and a graph node's own error arm.
+For example, sending a junction's failed row to the relay that feeds it would create a loop.
+See [Processors](../../../docs/src/processors.md#shared-input-and-parametrization-contracts).
 Check that every streaming or batching emitter whose entity can break a transfer partway, in its
 mode and over its client's transport, states `ON LOST IN FLIGHT`, and that no other emitter does.
 If the public docs do not establish a requested capability, say it is not documented as supported

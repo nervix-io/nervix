@@ -197,7 +197,7 @@ ALTER DEDUPLICATOR <name>
   [, ...];
 
 ALTER REORDERER <name>
-  SET BY <expr> [, <expr> ...] |
+  SET BY SCHEMA <schema> [INHERIT ...] [SET <field> = <expr> [, ...]] |
   SET MAX TIME <duration> |
   ADD|DROP|ALTER FROM ... |
   SET|DROP COLLECT ... |
@@ -379,10 +379,10 @@ Every inferencer runs its model once for each admitted batch, before any route, 
 time or, when its tensors declare `BATCH`, one call per group of equally shaped messages; see
 [Execution](processors.md#execution). Every `CREATE INFERENCER` states its working memory right
 after `FILE`, `WORKING MEMORY RELEASED` or `WORKING MEMORY RETAINED`, with no default; see
-[Working memory](processors.md#working-memory). `CREATE INFERENCER` may declare model-carried
-`STATE` between `INPUTS` and `OUTPUT SCHEMA`. The [Inferencer](processors.md#state-tensors) section defines its
-port pairs, fixed tensor shapes, initial expressions, per-branch invocation order and reset
-behavior.
+[Working memory](processors.md#working-memory). `CREATE INFERENCER` may name model-carried
+state with `STATE SCHEMA` between `INPUTS` and `OUTPUT SCHEMA`. The
+[Inferencer](processors.md#carried-state) section defines its schema fields, `INITIALIZE` values,
+`state.<field>` inputs, `SAVE` outputs, per-branch invocation order and reset behavior.
 
 Named placement rules claim directed corridors or use `DOMAIN WIDE` to cover every eligible hop.
 Ordinary rank precedence selects each hop's policy, and validation checks that policy against its
@@ -424,7 +424,10 @@ is refused at once and the transaction keeps what it holds, so run them after `C
 A statement that waits with no time limit, such as `STOP`, is ended by its id from any session:
 `CANCEL '<id>';` calls it off and `ENFORCE '<id>';` forces it through. `SHOW OPERATIONS;` lists every
 operation that waits, with its id and what it waits for. See [Ending A Waiting Operation By
-Hand](domains-and-time.md#ending-a-waiting-operation-by-hand).
+Hand](domains-and-time.md#ending-a-waiting-operation-by-hand). A `DELETE ... STATE` can wait too, but
+it has no id: it ends with Ctrl-C in the command line client, with the session that sent it, or after
+the `CANCEL AFTER <duration>` it was written with ([Ending A Change
+Early](state-inspection.md#ending-a-change-early)).
 `SHOW TRANSACTIONS;` and `DESCRIBE TRANSACTION` run separately beside an attached
 transaction without entering its queue or changing its binding. Use `SHOW TRANSACTIONS;`
 to inspect live transactions and retained outcomes. See
@@ -661,8 +664,8 @@ of Plexus.
 
 Supported expression surface:
 
-- [literals](filter-map-functions.md#literals): `I64` integers, `F64` floats, `BOOL`, `STRING`,
-  `DURATION`, and `NULL`
+- [literals](filter-map-functions.md#literals): integers and floats, which take their type from
+  their place, `BOOL`, `STRING`, `DURATION`, and `NULL`
 - identifiers: field references from the current row
 - arithmetic: `+`, `-`, `*`, `/`, `%`
 - [equality](filter-map-functions.md#comparison-and-equality): `=`, `!=`, `IS DISTINCT FROM`,
@@ -678,9 +681,9 @@ Supported expression surface:
 - `CAST` converts a value and `PARSE` reads a value from text. Their `TRY_` forms yield a typed
   null on conversion failure. See [Conversions](filter-map-functions.md#conversions).
 - [JSON extraction](filter-map-functions.md#json-documents) from `STRING` values holding JSON:
-  `JSON_VALUE(doc, '$.path' AS TYPE)`, which fails a message whose document or value does not read
-  as `TYPE`, `TRY_JSON_VALUE(doc, '$.path' AS TYPE)`, which yields a typed null for it instead, and
-  `JSON_EXISTS(doc, '$.path')`; `TYPE` may be a scalar, `VEC<...>`, or `ARRAY<..., n>` type
+  `JSON_VALUE(doc, '$.path')`, which fails a message whose document or value does not read as its
+  type, `TRY_JSON_VALUE(doc, '$.path')`, which yields a typed null for it instead, and
+  `JSON_EXISTS(doc, '$.path')`. It reads a scalar, `VEC<...>`, or `ARRAY<..., n>` type
 
 [Expression Functions](filter-map-functions.md) owns the semantics of every form above, including
 conditional typing, the [reserved words](filter-map-functions.md#reserved-words), and the rules for
@@ -691,12 +694,15 @@ Expression types match the full Nervix internal schema type set:
 - integers: `U8`, `I8`, `U16`, `I16`, `U32`, `I32`, `U64`, `I64`
 - floating point: `F32`, `F64`
 - other scalars: `BOOL`, `STRING`, `BYTES`, `DATETIME`, `DURATION`
+- exact decimal numbers: `DECIMAL<p, s>`, which take [comparisons and the functions of any
+  type](schemas-and-codecs.md#decimals)
 - lists: `ARRAY<...>` and `VEC<...>`
 
-A conversion that is the whole value assigned to a declared field can use the field's type. For
-example, `SET code = PARSE(input.code_text)` reads a value of the type declared for `code`.
-Elsewhere, write a type in the function's type argument, as in `PARSE::<U8>(input.code_text)`.
-[Conversions](filter-map-functions.md#conversions) lists the accepted spellings and pairs.
+A conversion or a JSON read that is the whole value assigned to a declared field takes the field's
+type. For example, `SET code = PARSE(input.code_text)` reads a value of the type declared for
+`code`. Elsewhere, write the type after the function's name, as in `PARSE::<U8>(input.code_text)`.
+[Conversions](filter-map-functions.md#conversions) owns the rule and lists the accepted spellings
+and pairs.
 The duration functions below convert a duration to or from counts of its units.
 
 Supported built-ins include string, null-handling, numeric, regex, and contextual functions such as:
@@ -836,8 +842,9 @@ ON REJECTED ERROR LOG RETHROW
 The `error` scope holds `reference`, `class`, `node`, `node_kind`, `external_code`, `message`,
 `operation`, `operation_index`, `fields`, `occurred_at` and `payload`. `error.payload` is an
 optional `SENSITIVE` `BYTES` value: the bytes a transport payload's codec refused (the value that
-failed, for a payload read value by value) or of a payload its `RATE LIMIT` refused, which only an
-ingestor's own arms receive, and null otherwise.
+failed, for a payload read value by value), those of a payload its `RATE LIMIT` refused, or the body
+of an HTTP poll's answer its `ON RESPONSE` arms refuse or cannot read, which only an ingestor's own
+arms receive, and null otherwise.
 
 The `SET` of a `SEND TO` sets every required field of the error relay's schema, and a statement that
 leaves one unset is refused. The first arm, from top to bottom, whose class covers the error and
@@ -864,7 +871,10 @@ outcome, [errors before the routes](processors.md#errors-before-the-routes) and
 An ingestor's own arms also receive the decode rejection that replaces every payload its codec
 refuses, and the rejection of a payload its `RATE LIMIT` refuses. Such a payload is consumed
 whatever the arms do, rather than presented again; the arms keep only what they send. See
-[Errors Before The Routes](ingestors.md#errors-before-the-routes). A WASM processor's own arms
+[Errors Before The Routes](ingestors.md#errors-before-the-routes). The own arms of a polling
+`HTTP REQUEST` ingestor also receive the error of each answer its `ON RESPONSE` arms
+[refuse](ingestors.md#http-poll-responses) or [cannot read](ingestors.md#http-poll-response-bodies).
+A WASM processor's own arms
 receive its guest failures, once for each input the guest held; see
 [Guest Failures](wasm-processor-guests.md#guest-failures). A failure that names no row, such as an
 emitter's batch failure, reaches no arm: it is always reported, and the work it held is refused.
@@ -1024,6 +1034,10 @@ CREATE [IF NOT EXISTS] VHOST <name> <hostname>, ...
   [WITH TLS <resource> VERSION <n> | LATEST];
 ```
 
+A hostname belongs to the one domain whose VHOST serves it: a VHOST that names a hostname a VHOST of
+another domain serves is refused until that VHOST is dropped. See
+[Ingestors](./ingestors.md#http-endpoint-and-websockets-endpoint).
+
 Every resource binding names its version: `WITH TLS` on a VHOST, `USING RESOURCE` on a protobuf
 codec, protobuf signaling protocol, inferencer, or WASM processor, `FROM RESOURCE` on a hash map,
 and `MOUNT` on a client. `VERSION <n>` binds that completed version. `VERSION LATEST` binds the
@@ -1084,13 +1098,13 @@ Show commands:
 SHOW CREATE <kind> <name>;
 SHOW CREATE PARAMETRIZER by_tenant;
 SHOW PLACEMENTS;
-SHOW RELAY <name> MATERIALIZED STATE [<state clauses>];
-SHOW DEDUPLICATOR <name> STATE [<state clauses>];
-SHOW REORDERER <name> STATE [<state clauses>];
-SHOW CORRELATOR <name> STATE [<state clauses>];
-SHOW WINDOW PROCESSOR <name> STATE [<state clauses>];
-SHOW INFERENCER <name> STATE [<state clauses>];
-SHOW WASM PROCESSOR <name> STATE [<state clauses>];
+SHOW RELAY <name> MATERIALIZED STATE <table> [<state table clauses>];
+SHOW DEDUPLICATOR <name> STATE <table> [<state table clauses>];
+SHOW REORDERER <name> STATE <table> [<state table clauses>];
+SHOW CORRELATOR <name> STATE <table> [<state table clauses>];
+SHOW WINDOW PROCESSOR <name> STATE <table> [<state table clauses>];
+SHOW INFERENCER <name> STATE <table> [<state table clauses>];
+SHOW WASM PROCESSOR <name> STATE [<wasm state clauses>];
 SHOW CLUSTER STATUS;
 SHOW NODES [WHERE <expression>] [FORMAT TEXT | JSON];
 DESCRIBE CLUSTER;
@@ -1105,9 +1119,12 @@ RELOCATE <selection> ONTO NODE <node_id>
   [FOR <kind> <name> FOLLOW PREFERENCES | IGNORE PREFERENCES ...];
 ```
 
-`<state clauses>` are, in this order, an optional selector, `FOR ALL BRANCHES`, `FOR UNPARAMETRIZED` or
-`FOR BRANCH KEY { <field> = <literal>, ... }`, an optional `LIMIT <n> [AFTER '<continuation>']` and
-an optional `FORMAT TEXT | JSON`. Every state read returns one typed envelope; see
+`<state table clauses>` are, in this order, an optional `WHERE <condition>` over `partition`,
+`branch.<field>`, `state.<column>` and, on a reorderer's `pending` table, `ordering_key.<field>`, an
+optional `LIMIT <n> [AFTER '<continuation>']` and an
+optional `FORMAT TEXT | JSON`. `<wasm state clauses>` keep the optional `FOR ALL BRANCHES`,
+`FOR UNPARAMETRIZED` or `FOR BRANCH KEY { <field> = <literal>, ... }` selector, `LIMIT` and
+`FORMAT TEXT | JSONL`. Every state read returns one typed envelope; see
 [Inspect Materialized State](relay.md#inspect-materialized-state) for the clauses and
 [State Inspection](state-inspection.md) for how a read is answered. The continuation a read returns
 is sealed with a secret only the cluster keeps, so a client passes it back without reading or
@@ -1118,6 +1135,22 @@ domain, outside domain transactions; continuations issued before it are refused 
 
 A relocation `<selection>` is a kind-qualified list, `<kind> <name>[, ...]`, or a directed corridor,
 `FROM <kind> <name>[, ...] TO <kind> <name>[, ...]`.
+
+State statements, which change rows a running graph keeps:
+
+```plexus,ignore
+DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];
+DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];
+```
+
+The condition is that of `<state table clauses>`, so a `SHOW` with the same condition lists beforehand
+the rows that will go, and without `WHERE` every row of every branch goes. The graph keeps running,
+and the reply reports each partition by itself. `CANCEL AFTER <duration>` ends the statement early and
+leaves the work it did in place. The statement runs on any node and outside a transaction, and any
+other state table refuses it. See [Delete Remembered
+Keys](processors.md#delete-remembered-keys), [Delete Materialized
+Records](relay.md#delete-materialized-records) and [Changing
+State](state-inspection.md#changing-state).
 
 For a wire schema, `<kind>` is the exact multi-word kind: `WIRE JSON SCHEMA`, `WIRE CBOR SCHEMA`,
 or `WIRE AVRO SCHEMA`. The same exact kind is required by `DROP`.
@@ -1148,16 +1181,21 @@ an emitter buffered, retried or staged, rows a reorderer holds, records a correl
 partner, `REQUIRED WAIT` messages, payloads an ingestor retained, and messages a relay or a
 processor took in and had not passed on. The entity's share of each such message is released as
 done, as it is for a message that arrives after the drop: a source whose message the relay's other
-consumers delivered hears it acknowledged, and no error record is written. A processor's branch that
+consumers delivered hears it acknowledged, and no error record is written. That covers the batch an
+emitter or a reingestor is working on: its wait for required state, for one of its programs to run
+or for one of its error arms ends at the drop, and each message of the batch that has no outcome yet
+is released and counted like the rest. A processor's branch that
 is running a batch, a tick or a flush when the drop arrives throws that work away where it waits,
 without finishing it: whatever the work already passed on stays passed on, as does a window's
 confirmation of each row it already admitted, and the processor's share of each other message the
 work was handling, the batch's own and any row the work had taken out of what the branch holds, is
 refused rather than released, so a source that redelivers sends that message again and the relay's
-other consumers may receive it twice. The entity's stored state is removed on every node, a node
-that applies the drop later included, so an entity created later under the same name starts empty.
-Parametrizers, signaling protocols and the other kinds that run nowhere by themselves remove no
-runtime.
+other consumers may receive it twice. A branch reads the state a `REQUIRED WAIT` message waits for
+again from time to time, and the message still waits while it does: a drop that arrives then
+releases and counts it like every other waiting message. The entity's stored state is removed on
+every node, a node that applies the drop later included, so an entity created later under the same
+name starts empty. Parametrizers, signaling protocols and the other kinds that run nowhere by
+themselves remove no runtime.
 
 A model run that only drops entities pauses, drains and rebuilds nothing, and every other entity
 keeps running (see [Transaction Quiescence And Impact

@@ -127,8 +127,10 @@ under a later generation, both as `domain stopped`; a producer never carries bat
 generation into the next.
 
 The internal pause used while altering a running model does not establish a generation. It keeps
-the mapping and authority active while ingestion and generators are withheld, so logical time and
-already-armed deadlines continue through the quiesce cycle.
+the mapping and authority active while new intake and generators are withheld, so logical time and
+already-armed deadlines continue through the quiesce cycle. Work an ingestor took in before its
+quiesce engaged takes its ingestion time from that running mapping as it reaches the graph; the
+clock never refuses it.
 
 ## Authority Selection And Reconciliation
 
@@ -138,7 +140,10 @@ available node incarnations and current Raft voters. Effective availability reta
 incarnation through a gossip loss while its latest application-health observation remains within
 the node-unavailability interval and has not marked it unavailable. If that observation becomes
 stale, the node follows gossip's liveness verdict. Duplicate observations for one node name
-collapse to the newest incarnation.
+collapse to the newest incarnation. A candidate that
+[runs no graph](control-plane.md#a-node-that-runs-no-graph) holds no domain whose clock it could
+produce, so it is left out while another candidate runs graphs, and the leader reconciles again when
+a node starts or stops running none.
 
 Changing the committed node-unavailability interval wakes existing authority-reconciliation and
 clock-installation waits. They reevaluate availability and their next health transition using the
@@ -159,12 +164,15 @@ node incarnation causes the leader to select and commit another eligible incarna
 eligible, the authority becomes unassigned and the paced clock is unavailable for execution until
 an owner is committed again; the mapping itself remains replicated.
 
-A reconciliation proposal that does not commit is proposed again 200 milliseconds later, for as
-long as the node remains leader, without waiting for another change in domain state, Raft topology
-or availability. A newly elected leader refuses writes until a quorum acknowledges its leadership,
-so the first proposal it makes on taking over can be refused. When the lost authority also held
-consensus leadership, the survivors first elect a leader, and that leader's reconciliation commits
-the replacement on a later attempt rather than when some unrelated state next changes.
+A reconciliation proposal that Raft refuses is proposed again when what refused it changes, never
+on a timer. A leader whose lease is unconfirmed proposes again once a majority confirms its lease
+in the same term. A leader that loses its term leaves the move to the node that leads next. A full
+log waits for the store to reclaim room, and a domain held for a mutation waits for the hold's
+release. A newly elected leader refuses writes until a quorum acknowledges its leadership, so the
+first proposal it makes on taking over can be refused, and it proposes again once its lease is
+confirmed. When the lost authority also held consensus leadership, the survivors first elect a
+leader, and that leader's reconciliation commits the replacement once it can write rather than
+when some unrelated state next changes.
 
 Application-health probes finish their bounded attempts despite concurrent gossip updates. This
 allows continuous failures to exclude a stopped authority even after its advertised endpoint has
@@ -334,13 +342,14 @@ handles bound to its domain and lifecycle generation. Control-plane synchronizat
 installation change into that allocation by atomically replacing the complete installation, then
 notifies logical waiters. This makes a lifecycle change visible to every existing handle and gives
 logical waiters one notification source to observe. The same immutable publication contains its
-pause state, lifecycle generation and last start point. Ingest groups read pause/admission and time
-from one publication. Kafka domain-offset polls and filtered subscriptions retain the lifecycle
-allocation; a subscription reads its current installed generation even when it opened before
-START. Generators, processors and materialized relay tasks retain their generation-bound clock. These
-reads do not resolve the runtime's domain or execution registry again. A paused paced domain keeps
-its installed mapping while publishing pause, and a later generation still invalidates a clock
-bound to its predecessor.
+pause state, lifecycle generation and last start point, and whether this node has begun to capture
+the paused domain for a backup. Ingest groups read admission and time from one publication, and a
+pause refuses neither: each ingestor's quiesce holds its new intake. Kafka domain-offset polls and
+filtered subscriptions retain the lifecycle allocation; a subscription reads its current installed
+generation even when it opened before START. Generators, processors and materialized relay tasks
+retain their generation-bound clock. These reads do not resolve the runtime's domain or execution
+registry again. A paused paced domain keeps its installed mapping while publishing pause, and a later
+generation still invalidates a clock bound to its predecessor.
 
 Kafka domain offsets retain the generation in which an explicit start was applied. Resuming an
 instance in that generation uses its recorded positions; a partition without one uses the original
@@ -349,8 +358,14 @@ state travels with native checkpoints and backups, independently of clock author
 [Kafka ingestion](./ingestors.md#kafka) owns its acknowledgement and recovery contract.
 
 A pause-only publication does not notify installation observers when it keeps the installed
-mapping unchanged; intake sees pause through the lifecycle publication while execution keeps its
-existing logical waiters and mapping.
+mapping unchanged; generators see pause through the lifecycle publication, and ingestors through
+their quiesce, while execution keeps its existing logical waiters and mapping.
+
+The mark of a backup's capture can be set only on a paused publication, and every other replacement
+keeps it as long as the pause state, the generation and the start point stay the same. So it ends
+with the pause. Its end has a notification of its own, for the units that [keep forgets
+back](./data-plane-concurrency.md#a-quiesced-backup-keeps-the-forgets-back) during the capture. The
+logical waiters and the installation observers are not woken by the mark or by its end.
 
 The local installation states have explicit meanings:
 
@@ -743,8 +758,8 @@ The monotonic timer is an implementation mechanism for waiting; the due predicat
 domain's logical coordinate. Lifecycle changes are checked after every wake. Cancellation is a
 separate typed outcome rather than a clock read.
 
-Reset coordination and its initial checkpoint wait on the physical, monotonic clock, with no
-deadline of their own. They do not wait for, pause, or re-anchor logical time. A reset that fails before generation
+Reset coordination waits on the physical, monotonic clock, with no deadline of its own. It does not
+wait for, pause, or re-anchor logical time. A reset that fails before generation
 publication restores the old branch with its existing logical deadlines. After generation
 publication, recovery completes the fresh lifetime and never recreates the old instance or its
 timers.

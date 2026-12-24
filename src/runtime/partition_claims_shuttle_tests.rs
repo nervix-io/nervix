@@ -242,3 +242,61 @@ fn arrivals_racing_the_catalog_read_and_the_claim() {
 fn shuttle_a_claimed_key_runs_its_input_once_in_arrival_order_after_its_state_installs() {
     check_interleavings(arrivals_racing_the_catalog_read_and_the_claim);
 }
+
+/// A claim step that fails because the topology changed under it waits for the domain's next
+/// installed revision, with no timer. Whether the revision is installed before the step reads,
+/// while it reads or after it failed, the step is taken again and succeeds.
+fn a_failed_step_and_the_revision_that_ends_its_failure() {
+    use error_stack::Report;
+    use nervix_models::{DomainName, ModelKind, ModelName, NodeRef};
+    use nervix_primitives::sync::{
+        Arc, CancellationToken,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use super::PartitionClaimError;
+
+    shuttle::future::block_on(async {
+        let runtime = crate::runtime::Runtime::default();
+        let domain = DomainName::parse("claims").assured("the model domain name is valid");
+        crate::runtime::install_unpaced_test_domain(&runtime, &domain);
+        let entity = NodeRef::new(
+            ModelKind::Deduplicator,
+            ModelName::parse("distinct").assured("the model entity name is valid"),
+        );
+        let installed = Arc::new(AtomicBool::new(false));
+        let announcer = nervix_primitives::task::spawn({
+            let runtime = runtime.clone();
+            let domain = domain.clone();
+            let installed = installed.clone();
+            async move {
+                installed.store(true, Ordering::SeqCst);
+                runtime.announce_installed_revision(&domain);
+            }
+        });
+        let ended = CancellationToken::new();
+        let taken = runtime
+            .until_partition_step(&domain, &entity, &ended, || {
+                let installed = installed.clone();
+                let entity = entity.clone();
+                async move {
+                    if installed.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err(Report::new(PartitionClaimError::TopologyChanged { entity }))
+                    }
+                }
+            })
+            .await;
+        assert!(
+            matches!(taken, Some(Ok(()))),
+            "the revision that ends the step's failure takes it again"
+        );
+        announcer.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
+#[test]
+fn shuttle_a_claim_step_waits_for_the_revision_that_ends_its_failure() {
+    check_interleavings(a_failed_step_and_the_revision_that_ends_its_failure);
+}

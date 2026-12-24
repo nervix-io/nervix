@@ -14,7 +14,122 @@
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
-use crate::{BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, Unit};
+use crate::{
+    BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, FieldName, ModelKind, SchemaField,
+    StateTable, Unit,
+};
+
+/// The word that names the scope of a reorderer's ordering key fields: a statement reads them as
+/// `ordering_key.<field>`, and a state table's column of the scope displays so.
+pub const ORDERING_KEY_SCOPE: &str = "ordering_key";
+
+/// Which scope one column of a flat state table belongs to.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+    strum::AsRefStr,
+)]
+#[strum(serialize_all = "snake_case")]
+#[serde(rename_all = "snake_case")]
+pub enum StateTableColumnScope {
+    Partition,
+    Branch,
+    State,
+    /// A field of the key a reorderer orders its held rows by, under the key schema's exact name,
+    /// which a `state` column of the same row may share.
+    OrderingKey,
+}
+
+/// One typed column of a flat state table reply, pairing its scope with its unmodified field
+/// declaration.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct StateTableColumn {
+    pub scope: StateTableColumnScope,
+    pub field: SchemaField,
+}
+
+impl StateTableColumn {
+    /// The column's user-facing name: `partition`, `branch.<field>`, `state.<column>` or
+    /// `ordering_key.<field>`.
+    pub fn display_name(&self) -> String {
+        match self.scope {
+            StateTableColumnScope::Partition => "partition".to_string(),
+            StateTableColumnScope::Branch => format!("branch.{}", self.field.name),
+            StateTableColumnScope::State => format!("state.{}", self.field.name),
+            StateTableColumnScope::OrderingKey => {
+                format!("{ORDERING_KEY_SCOPE}.{}", self.field.name)
+            }
+        }
+    }
+
+    /// The `partition` column carried by every parametrized state table.
+    pub fn partition() -> Self {
+        use meticulous::ResultExt as _;
+        Self {
+            scope: StateTableColumnScope::Partition,
+            field: SchemaField {
+                name: FieldName::try_from("partition")
+                    .assured("partition satisfies the field name contract"),
+                ty: crate::ParseAsType::U32,
+                optional: false,
+                sensitive: false,
+            },
+        }
+    }
+}
+
+/// A typed refusal of a state inspection, optionally naming non-sensitive schema facts such as
+/// offered table or column names or a condition compile error.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "the inspection protocol returns a fixed typed read refusal with an optional \
+                  detail; internal causes are reported where the response is constructed"
+    )
+)]
+pub struct StateInspectionRefusal {
+    pub reason: StateInspectionRejection,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl StateInspectionRefusal {
+    pub const fn new(reason: StateInspectionRejection) -> Self {
+        Self {
+            reason,
+            detail: None,
+        }
+    }
+
+    pub fn with_detail(reason: StateInspectionRejection, detail: impl Into<String>) -> Self {
+        let detail = detail.into();
+        Self {
+            reason,
+            detail: (!detail.is_empty()).then_some(detail),
+        }
+    }
+}
+
+impl From<StateInspectionRejection> for StateInspectionRefusal {
+    fn from(reason: StateInspectionRejection) -> Self {
+        Self::new(reason)
+    }
+}
 
 /// `ROTATE CONTINUATION SECRET`: replaces the secret the cluster seals every state inspection
 /// continuation with, so a continuation issued before it no longer opens.
@@ -197,6 +312,9 @@ pub enum StateInspectionStage {
 pub enum StateInspectionRejection {
     UnknownEntity,
     NotMaterialized,
+    UnknownTable,
+    UnknownColumn,
+    InvalidCondition,
     InvalidSelection,
     InvalidLimit,
     StaleContinuation,
@@ -206,19 +324,21 @@ pub enum StateInspectionRejection {
     ReplyTooLarge,
 }
 
-/// Typed sections of the current stateful processor kinds, including metadata and inference tensors.
+/// Typed sections of the current stateful processor kinds, including metadata and an inferencer's
+/// carried state.
 #[derive(
     Debug,
     Clone,
     Copy,
     PartialEq,
     Eq,
+    Hash,
     Serialize,
     Deserialize,
     Archive,
     RkyvSerialize,
     RkyvDeserialize,
-    strum::AsRefStr,
+    strum::IntoStaticStr,
 )]
 #[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
@@ -230,8 +350,8 @@ pub enum ProcessorStateSection {
     Rows,
     Header,
     Accumulators,
-    /// One declared inferencer STATE entry, in declaration order from zero.
-    Tensor(u32),
+    /// The record an inferencer carries for each branch: one column per field of its state schema.
+    State,
 }
 
 impl ProcessorStateSection {
@@ -245,26 +365,27 @@ impl ProcessorStateSection {
         )
     )]
     pub const FIXED_SECTION_COUNT: usize = 3;
-    /// Stable section names do not collide with arbitrary model port names.
-    pub fn name(self) -> String {
-        use meticulous::OptionExt as _;
-        match self {
-            Self::Tensor(index) => {
-                let ordinal = u64::from(index)
-                    .checked_add(1)
-                    .assured("a u32 tensor index plus one fits u64");
-                format!("tensor_{ordinal}")
-            }
-            _ => self.as_ref().to_string(),
+
+    /// The section's stable name, which is also the name of the state table a statement reads it as.
+    pub fn name(self) -> &'static str {
+        self.into()
+    }
+
+    /// Resolves `table` to the section of `kind`, or `None` when `kind` offers no such table.
+    pub fn from_table_name(kind: ModelKind, table: &str) -> Option<Self> {
+        match kind.state_table(table)? {
+            StateTable::Section(section) => Some(section),
+            StateTable::Record => None,
         }
     }
 
-    /// Fixed processor layouts have at most three sections. Tensor layouts have their header
-    /// first and one section per declared entry, so their index is addressed directly even for
-    /// a large model. The identity check also rejects malformed peer section identifiers.
+    /// Every processor layout has at most three sections, so a section is found among the first
+    /// three. The identity check also rejects malformed peer section identifiers.
     pub fn index_in<T>(self, sections: &[T], identity: impl Fn(&T) -> Self) -> Option<usize> {
+        if sections.len() == 1 {
+            return (identity(&sections[0]) == self).then_some(0);
+        }
         let index = match self {
-            Self::Tensor(index) => usize::try_from(index).ok()?.checked_add(1)?,
             Self::Header
                 if sections
                     .first()
@@ -285,9 +406,14 @@ impl ProcessorStateSection {
         }
     }
 
-    /// The schemas of native inference observations; tensor values inherit the sensitivity of
-    /// every input and branch-key field, while shape, port names and lifecycle facts are public.
-    pub fn inferencer_fields(self, sensitive: bool) -> Vec<crate::SchemaField> {
+    /// The schemas of native inference observations. The `state` section has the fields of the
+    /// inferencer's state schema, `state_fields`; each is sensitive when the schema declares it so
+    /// or when any input or branch-key field is, `sensitive`. Lifecycle facts are public.
+    pub fn inferencer_fields(
+        self,
+        state_fields: &[crate::SchemaField],
+        sensitive: bool,
+    ) -> Vec<crate::SchemaField> {
         use crate::ParseAsType;
         match self {
             Self::Header => vec![
@@ -300,28 +426,15 @@ impl ProcessorStateSection {
                 metadata_field("replica_count", ParseAsType::U64, false),
                 metadata_field("stage", ParseAsType::String, false),
             ],
-            Self::Tensor(_) => {
-                let mut values = metadata_field(
-                    "values",
-                    ParseAsType::Vec {
-                        element: Box::new(ParseAsType::F32),
-                    },
-                    false,
-                );
-                values.sensitive = sensitive;
-                vec![
-                    metadata_field("input", ParseAsType::String, false),
-                    metadata_field("output", ParseAsType::String, false),
-                    metadata_field(
-                        "shape",
-                        ParseAsType::Vec {
-                            element: Box::new(ParseAsType::U64),
-                        },
-                        false,
-                    ),
-                    values,
-                ]
-            }
+            Self::State => state_fields
+                .iter()
+                .map(|field| crate::SchemaField {
+                    name: field.name.clone(),
+                    ty: field.ty.clone(),
+                    optional: false,
+                    sensitive: field.sensitive || sensitive,
+                })
+                .collect(),
             _ => Vec::new(),
         }
     }
@@ -349,12 +462,9 @@ impl ProcessorStateSection {
                 metadata_field("kind", ParseAsType::String, false),
                 metadata_field("count", ParseAsType::U64, false),
             ],
-            Self::Pending
-            | Self::Left
-            | Self::Right
-            | Self::Keys
-            | Self::Rows
-            | Self::Tensor(_) => Vec::new(),
+            Self::Pending | Self::Left | Self::Right | Self::Keys | Self::Rows | Self::State => {
+                Vec::new()
+            }
         }
     }
 }
@@ -411,4 +521,31 @@ pub enum StateInspectionPosition {
         branch: Option<BranchKeyFingerprint>,
         offset: u64,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_single_table_section_resolves_to_slot_zero() {
+        let single_state = [ProcessorStateSection::State];
+        assert_eq!(
+            ProcessorStateSection::State.index_in(&single_state, |s| *s),
+            Some(0)
+        );
+        assert_eq!(
+            ProcessorStateSection::Header.index_in(&single_state, |s| *s),
+            None
+        );
+        let both = [ProcessorStateSection::Header, ProcessorStateSection::State];
+        assert_eq!(
+            ProcessorStateSection::Header.index_in(&both, |s| *s),
+            Some(0)
+        );
+        assert_eq!(
+            ProcessorStateSection::State.index_in(&both, |s| *s),
+            Some(1)
+        );
+    }
 }

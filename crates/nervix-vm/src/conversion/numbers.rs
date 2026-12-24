@@ -18,7 +18,7 @@
     )
 )]
 
-use std::num::NonZeroUsize;
+use std::{fmt::Write as _, num::NonZeroUsize};
 
 use arrow_array::{
     Array, ArrowPrimitiveType, BooleanArray, PrimitiveArray, TimestampNanosecondArray,
@@ -28,10 +28,12 @@ use arrow_array::{
     },
 };
 use arrow_buffer::{BooleanBuffer, NullBuffer, ScalarBuffer};
+use meticulous::ResultExt as _;
 use nervix_approx_into::{ApproxInto as _, CheckedApproxFrom};
+use nervix_models::DecimalValue;
 
 use super::{
-    ConversionDefect, Converted, Disclosure, ShownInstant, ShownNumber, text, unsupported,
+    ConversionDefect, Converted, Disclosure, ShownInstant, ShownNumber, decimal, text, unsupported,
 };
 use crate::{
     batch::TypedArray,
@@ -226,6 +228,9 @@ where
         ),
         RegisterType::Datetime => integer_to_instant(values),
         RegisterType::Utf8 => Converted::unfailed(text::write_integers(values, rows_per_value)?),
+        RegisterType::Decimal(target) => decimal::cast_to(values, target, |value, digits| {
+            DecimalValue::from_integer(value.into(), digits).ok()
+        }),
         RegisterType::Binary | RegisterType::Duration | RegisterType::Generic => {
             return Err(unsupported(values.data_type().clone(), target));
         }
@@ -283,6 +288,17 @@ where
             utc_instants(checked)
         }
         RegisterType::Utf8 => Converted::unfailed(text::write_floats(values, rows_per_value)?),
+        RegisterType::Decimal(target) => {
+            let mut written = String::new();
+            decimal::cast_to(values, target, |value, digits| {
+                if !value.widened().is_finite() {
+                    return None;
+                }
+                written.clear();
+                write!(written, "{value}").assured("writing into a String succeeds");
+                DecimalValue::read_round_half_away(&written, digits).ok()
+            })
+        }
         RegisterType::Binary | RegisterType::Duration | RegisterType::Generic => {
             return Err(unsupported(values.data_type().clone(), target));
         }
@@ -312,6 +328,7 @@ pub(super) fn from_boolean(
         | RegisterType::Datetime
         | RegisterType::Binary
         | RegisterType::Duration
+        | RegisterType::Decimal(_)
         | RegisterType::Generic => {
             return Err(unsupported(values.data_type().clone(), target));
         }
@@ -346,6 +363,7 @@ pub(super) fn from_instant(
         | RegisterType::Datetime
         | RegisterType::Binary
         | RegisterType::Duration
+        | RegisterType::Decimal(_)
         | RegisterType::Generic => {
             return Err(unsupported(values.data_type().clone(), target));
         }
@@ -374,7 +392,10 @@ pub(super) fn float_defect<N: SourceFloat>(
     let number = disclosure.show(|| value.shown());
     let needs_whole_number = !matches!(
         target,
-        RegisterType::Float32 | RegisterType::Float64 | RegisterType::Boolean
+        RegisterType::Float32
+            | RegisterType::Float64
+            | RegisterType::Boolean
+            | RegisterType::Decimal(_)
     );
     // A NaN or an infinity is not finite, so it fails as a value the target cannot hold.
     let fraction = value.widened().is_finite() && !value.is_whole();

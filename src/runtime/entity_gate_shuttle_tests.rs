@@ -15,28 +15,39 @@
 // Unmodeled atomics are not Shuttle scheduling points, so each record below changes in the same
 // scheduling step as the operation it records. The counters under test are Shuttle's atomics, so a
 // check reads them while another task is between two of its own adjustments.
-use std::time::Duration;
+use std::{num::NonZeroUsize, time::Duration};
 
 use ahash::RandomState;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_interconnect::{EntityDrainRequest, EntityGatePurpose};
+use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose};
 use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_models::{
-    ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
-    EntityGateTargets, ModelKind, ModelName, NodeRef, NodeUnitRef, RelayName, Unit,
+    AckMode, ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
+    EntityGateTargets, ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType, RelayName, Unit,
 };
 use nervix_primitives::{
     collections::DashMap,
-    sync::{Arc, StdArc, oneshot},
+    sync::{Arc, StdArc, mpsc, oneshot},
     time::Instant,
     unmodeled::sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use nonzero_ext::nonzero;
 
 use super::{
-    BranchQuiesceDepths, BranchQuiesceGauges, DomainAlterations, EntityAlterHold, EntityGateHold,
-    EntityGateOperation, EntityGateOperationError, EntityGateScope, NodeQuiesceCounters,
+    super::relay_boundary::RelayConsumerFanout, AckRootTracker, AckSet, BranchQuiesceDepths,
+    BranchQuiesceGauges, DomainAlterations, EntityAlterHold, EntityGateHold, EntityGateOperation,
+    EntityGateOperationError, EntityGateScope, NodeQuiesceCounters, NodeQuiesceInputs,
     NodeQuiesceWorkGuard, OutputBufferQuiesceGauge, OwnershipHandoffFreezeState,
-    OwnershipHandoffFreezeWatch, RelayDispatchGate, RelayDispatchGateLease, Runtime,
+    OwnershipHandoffFreezeWatch, RelayBoundaryFanout, RelayDispatchGate, RelayDispatchGateLease,
+    RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayRecordBatch, RelayRuntimeFanIn, Runtime,
+    RuntimeValue, test_runtime_row, test_schema,
+};
+use crate::runtime::{
+    DomainRoutingSnapshot,
+    handoff_releases::HandoffReleases,
+    test_fixtures::{
+        install_test_domain_execution, quiesce_test_batch, test_event_relays, test_junction,
+    },
 };
 
 const RANDOM_ITERATIONS: usize = 1_000;
@@ -854,17 +865,10 @@ fn shuttle_a_failed_engagement_wakes_every_waiter_with_its_failure() {
 
 /// Waits the way a branch task does: register for the next change, then read the freeze.
 ///
-/// A release that notified before it lifted the freeze would wake this loop into a reread that
+/// A release that notified before it lifted the freeze would wake this wait into a reread that
 /// still sees the entity frozen, and the wait it registers next has nothing left to wake it.
 async fn wait_until_thawed(watch: Arc<OwnershipHandoffFreezeWatch>) {
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let freeze = watch.observe();
-        if !freeze.is_frozen() {
-            return;
-        }
-        freeze.changed().await;
-    }
+    watch.thawed().await;
 }
 
 fn releasing_an_ownership_handoff_wakes_every_frozen_waiter(deadline: Instant) {
@@ -900,12 +904,9 @@ fn releasing_an_ownership_handoff_wakes_every_frozen_waiter(deadline: Instant) {
         let releasing_domain = domain.clone();
         let released_gate = gate.clone();
         let release = nervix_primitives::task::spawn(async move {
-            let ingestors = DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0));
-            let ingestor_quiescence = DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0));
             Runtime::release_entity_alter_hold(
-                &ingestors,
-                &ingestor_quiescence,
                 &releasing_entities,
+                &HandoffReleases::default(),
                 &releasing_domain,
                 EntityAlterHold {
                     coordination: coordination(),
@@ -976,12 +977,9 @@ fn observing_an_ownership_handoff_freeze_never_misses_its_release() {
         let waiter = nervix_primitives::task::spawn(wait_until_thawed(watch));
         let releasing_entities = frozen_entities.clone();
         let release = nervix_primitives::task::spawn(async move {
-            let ingestors = DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0));
-            let ingestor_quiescence = DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0));
             Runtime::release_entity_alter_hold(
-                &ingestors,
-                &ingestor_quiescence,
                 &releasing_entities,
+                &HandoffReleases::default(),
                 &domain,
                 EntityAlterHold {
                     coordination: coordination(),
@@ -1039,7 +1037,13 @@ fn handoff_freeze_follows_admitted_route_flush(deadline: Instant) {
                 .is_drained()
         );
         assert!(!freeze.observe().is_frozen());
-        let request = held_ownership_drain(&runtime, &domain, targets, deadline);
+        let request = held_drain(
+            &runtime,
+            &domain,
+            targets,
+            EntityGatePurpose::OwnershipHandoff,
+            deadline,
+        );
         let held = runtime
             .entity_drain(&request)
             .assured("the observation names the held gate");
@@ -1086,14 +1090,487 @@ fn shuttle_an_ownership_handoff_freezes_only_after_admitted_route_flush_complete
     explore(move || handoff_freeze_follows_admitted_route_flush(deadline));
 }
 
-fn held_ownership_drain(
+/// Two moved junctions, `first` feeding `second` through the relay `between`, which their move's hold
+/// leaves open.
+struct MovedPair {
+    runtime: Runtime,
+    domain: DomainName,
+    sending: Arc<NodeQuiesceCounters>,
+    taking: Arc<NodeQuiesceCounters>,
+    sender_freeze: OwnershipHandoffFreezeWatch,
+    reader_freeze: OwnershipHandoffFreezeWatch,
+    between: RelayBoundaryFanout,
+    registered: NodeQuiesceInputs,
+    input: RelayRuntimeFanIn,
+    targets: EntityGateTargets,
+}
+
+impl MovedPair {
+    fn new() -> Self {
+        let runtime = Runtime::default();
+        let domain = DomainName::parse("default").assured("valid domain");
+        let [first, second] = ["first", "second"].map(|name| {
+            NodeRef::new(
+                ModelKind::Junction,
+                ModelName::parse(name).assured("valid junction"),
+            )
+        });
+        let relay = RelayName::parse("between").assured("valid relay");
+        let mut nodes = test_event_relays(&["incoming", "between", "result"]);
+        nodes.push(test_junction("first", "incoming", "between"));
+        nodes.push(test_junction("second", "between", "result"));
+        install_test_domain_execution(&runtime, &domain, nodes, DomainRoutingSnapshot::default());
+        let between = RelayBoundaryFanout::direct_with_capacity(nonzero!(1_usize));
+        runtime.inner.relay_boundary_fanouts.insert(
+            DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, relay.clone()),
+            between.clone(),
+        );
+        let input =
+            RelayRuntimeFanIn::new(between.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        let taking = runtime.node_quiesce_counters(&domain, second.clone());
+        Self {
+            sending: runtime.node_quiesce_counters(&domain, first.clone()),
+            registered: NodeQuiesceInputs::register(taking.clone(), vec![(relay, input.backlog())]),
+            taking,
+            sender_freeze: OwnershipHandoffFreezeWatch::new(
+                &runtime,
+                first.clone().in_domain(&domain),
+            ),
+            reader_freeze: OwnershipHandoffFreezeWatch::new(
+                &runtime,
+                second.clone().in_domain(&domain),
+            ),
+            targets: EntityGateTargets::Units(
+                [first, second]
+                    .map(|node| NodeUnitRef::new(node, Unit::SINGLE))
+                    .to_vec(),
+            ),
+            runtime,
+            domain,
+            between,
+            input,
+        }
+    }
+}
+
+/// Hands the batch `between` admitted on to the junction that reads it, as the relay's owner does.
+async fn hand_on_between(between: RelayBoundaryFanout) {
+    let completion = RelayOwnerBatchCompletion::new(between.transit().clone());
+    between
+        .consumers()
+        .runtime_consumer_broadcast_for_mode(AckMode::Attached)
+        .broadcast(quiesce_test_batch())
+        .await
+        .assured("the one reader of the relay has room for one batch");
+    drop(completion);
+}
+
+/// A batch passes from one moved junction through the relay the move leaves open to the next moved
+/// junction. The relay, the second junction's queue and its work each count it before the one before
+/// lets it go, so whichever of them holds it while the hold reads, the hold sees it: the second
+/// junction has taken the batch in before its freeze, which would keep it waiting there for good.
+fn a_batch_passing_between_moved_junctions_is_taken_in_before_the_freeze(deadline: Instant) {
+    shuttle::future::block_on(async {
+        let MovedPair {
+            runtime,
+            domain,
+            sending,
+            taking,
+            sender_freeze: _,
+            reader_freeze,
+            between,
+            registered,
+            mut input,
+            targets,
+        } = MovedPair::new();
+        sending.admit(1);
+        let request = held_drain(
+            &runtime,
+            &domain,
+            targets,
+            EntityGatePurpose::OwnershipHandoff,
+            deadline,
+        );
+        let held = runtime
+            .entity_drain(&request)
+            .assured("the question names the held gate");
+
+        let (to_relay, in_relay) = oneshot::channel();
+        let transit = between.transit().clone();
+        let sender = nervix_primitives::task::spawn(async move {
+            RelayOwnerAdmission::new(transit).accept();
+            to_relay.send(()).assured("the relay's owner waits for it");
+            sending.withdraw_admitted(1);
+        });
+        let owner = nervix_primitives::task::spawn(async move {
+            in_relay.await.assured("the first junction sends one batch");
+            hand_on_between(between).await;
+        });
+        let taken = StdArc::new(AtomicBool::new(false));
+        let took = taken.clone();
+        let reader = nervix_primitives::task::spawn(async move {
+            let received =
+                std::future::poll_fn(|cx| input.poll_recv_with_quiesce(cx, Some(&taking))).await;
+            let (_batch, work) = received.assured("the relay hands one batch on");
+            assert!(
+                !reader_freeze.observe().is_frozen(),
+                "a junction frozen before its batch arrived never takes it in"
+            );
+            // This records the intake without contributing a modeled ordering or wakeup.
+            took.store(true, Ordering::SeqCst);
+            drop(work);
+            (registered, input)
+        });
+        let status = runtime
+            .drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {})
+            .await
+            .assured("the hold drains once the batch was taken in");
+        assert!(status.is_drained());
+        assert!(
+            taken.load(Ordering::SeqCst),
+            "the hold drained while a batch was still on its way to a moved junction"
+        );
+        sender.await.assured(CHECK_TASK_JOINS);
+        owner.await.assured(CHECK_TASK_JOINS);
+        drop(reader.await.assured(CHECK_TASK_JOINS));
+    });
+}
+
+#[test]
+fn shuttle_a_batch_passing_between_moved_junctions_is_taken_in_before_the_freeze() {
+    let deadline = far_future_deadline(Instant::now());
+    explore(move || {
+        a_batch_passing_between_moved_junctions_is_taken_in_before_the_freeze(deadline);
+    });
+}
+
+/// A timer of the first moved junction falls due while the hold settles, and what it releases goes
+/// on to the second one. Either the first junction sees its freeze and leaves the timer to its next
+/// owner, or the hold sees the timer's work and settles only once the second junction has taken the
+/// batch in. A frozen junction takes nothing in, so a hold that kept it frozen would wait for good.
+fn a_timer_racing_the_freeze_leaves_no_batch_at_a_frozen_junction(deadline: Instant) {
+    shuttle::future::block_on(async {
+        let MovedPair {
+            runtime,
+            domain,
+            sending,
+            taking,
+            sender_freeze,
+            reader_freeze,
+            between,
+            registered,
+            mut input,
+            targets,
+        } = MovedPair::new();
+        let request = held_drain(
+            &runtime,
+            &domain,
+            targets,
+            EntityGatePurpose::OwnershipHandoff,
+            deadline,
+        );
+        let held = runtime
+            .entity_drain(&request)
+            .assured("the question names the held gate");
+
+        let (to_relay, in_relay) = oneshot::channel();
+        let transit = between.transit().clone();
+        let timer = nervix_primitives::task::spawn(async move {
+            let Some(work) = sender_freeze.begin_own_work(&sending) else {
+                return;
+            };
+            RelayOwnerAdmission::new(transit).accept();
+            to_relay.send(()).assured("the relay's owner waits for it");
+            drop(work);
+        });
+        let released = StdArc::new(AtomicBool::new(false));
+        let releasing = released.clone();
+        let owner = nervix_primitives::task::spawn(async move {
+            if in_relay.await.is_ok() {
+                releasing.store(true, Ordering::SeqCst);
+                hand_on_between(between).await;
+            }
+        });
+        let taken = StdArc::new(AtomicBool::new(false));
+        let took = taken.clone();
+        let reader = nervix_primitives::task::spawn(async move {
+            let _registered = registered;
+            loop {
+                let freeze = reader_freeze.observe();
+                if freeze.is_frozen() {
+                    freeze.changed().await;
+                    continue;
+                }
+                let received =
+                    std::future::poll_fn(|cx| input.poll_recv_with_quiesce(cx, Some(&taking)));
+                let Some((_batch, work)) = received.await else {
+                    return;
+                };
+                took.store(true, Ordering::SeqCst);
+                drop(work);
+            }
+        });
+        let status = runtime
+            .drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {})
+            .await
+            .assured("the hold settles whichever comes first");
+        assert!(status.is_drained());
+        timer.await.assured(CHECK_TASK_JOINS);
+        owner.await.assured(CHECK_TASK_JOINS);
+        assert_eq!(
+            taken.load(Ordering::SeqCst),
+            released.load(Ordering::SeqCst),
+            "the second junction froze before it took in what the timer released"
+        );
+        reader.abort();
+        match reader.await {
+            Ok(_) | Err(nervix_primitives::task::Cancelled) => {}
+        }
+    });
+}
+
+/// Batches an ingestor hands its route while its node drains the hold of its move or change.
+const HANDED_ON_BATCHES: usize = 2;
+/// A planned move, whose drain waits for no parked work, and an alteration, whose drain waits for
+/// it too. Each drain reads the node's work from another count.
+const FLUSHING_PURPOSES: [EntityGatePurpose; 2] = [
+    EntityGatePurpose::OwnershipHandoff,
+    EntityGatePurpose::ModelAlteration,
+];
+
+/// A held gate flushes every batch its ingestor hands to a route, wherever the handing on falls
+/// against the route's flush and the drain's registration, reads and waits, so no batch rests in the
+/// route and the drain ends. The batch moves from what the ingestor counts to what the route counts,
+/// which changes no count the drain reads.
+fn a_drain_flushes_every_batch_handed_to_a_route(purpose: EntityGatePurpose, deadline: Instant) {
+    shuttle::future::block_on(async {
+        let runtime = Runtime::default();
+        let domain = DomainName::parse("default").assured("valid domain");
+        let entity = NodeRef::new(
+            ModelKind::Ingestor,
+            ModelName::parse("source").assured("valid source"),
+        );
+        let targets =
+            EntityGateTargets::Units(vec![NodeUnitRef::new(entity.clone(), Unit::SINGLE)]);
+        let counters = runtime.node_quiesce_counters(&domain, entity);
+        let mut flushes = runtime.force_flush_participant(&domain, counters.clone());
+        let mut dispatching = Vec::with_capacity(HANDED_ON_BATCHES);
+        for _ in 0..HANDED_ON_BATCHES {
+            dispatching.push(NodeQuiesceWorkGuard::begin(counters.clone()));
+        }
+        let request = held_drain(&runtime, &domain, targets, purpose, deadline);
+        let held = runtime
+            .entity_drain(&request)
+            .assured("the observation names the held gate");
+
+        let ingestor = nervix_primitives::task::spawn(async move {
+            let mut route = OutputBufferQuiesceGauge::new(counters);
+            let mut buffered = 0_usize;
+            while buffered != 0 || !dispatching.is_empty() {
+                nervix_primitives::task::consume_budget().await;
+                nervix_primitives::select! {
+                    flush = flushes.changed() => {
+                        let flush = flush.assured("the coordinator stays open while the check runs");
+                        route.remove_batches(buffered);
+                        buffered = 0;
+                        flush.complete();
+                    }
+                    () = nervix_primitives::task::yield_now(), if !dispatching.is_empty() => {
+                        route.add_batch();
+                        buffered += 1;
+                        drop(dispatching.pop());
+                    }
+                }
+            }
+            (flushes, route)
+        });
+        let draining = runtime.clone();
+        let drain = nervix_primitives::task::spawn(async move {
+            draining
+                .drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {})
+                .await
+        });
+        // A batch no flush is asked for would rest in the route, and this join would never return.
+        let (mut flushes, route) = ingestor.await.assured(CHECK_TASK_JOINS);
+        let finishing = nervix_primitives::task::spawn(async move {
+            while let Ok(flush) = flushes.changed().await {
+                nervix_primitives::task::consume_budget().await;
+                flush.complete();
+            }
+        });
+        let drained = drain
+            .await
+            .assured(CHECK_TASK_JOINS)
+            .assured("nothing ends the hold while the check runs");
+        assert!(drained.is_drained());
+        finishing.abort();
+        drop(route);
+    });
+}
+
+#[test]
+fn shuttle_a_held_gate_flushes_every_batch_handed_to_a_route_around_its_flush() {
+    let deadline = far_future_deadline(Instant::now());
+    for purpose in FLUSHING_PURPOSES {
+        explore(move || a_drain_flushes_every_batch_handed_to_a_route(purpose, deadline));
+    }
+}
+
+/// Records a relay hands a moved graph node while the node's cluster node drains the hold.
+const TAKEN_IN_RECORDS: usize = 2;
+
+/// A held gate flushes every record its graph node takes in from a relay, wherever the taking in
+/// falls against the node's flush and the drain's registration, reads and waits, so every
+/// acknowledgement the moved ingestor waits for arrives and the drain ends. As in a WASM processor,
+/// one task takes the batches in and hands them to the one that keeps them and takes part in the
+/// flushes, and no count shows a record once it is kept.
+fn a_drain_flushes_every_record_a_graph_node_takes_in(
+    purpose: EntityGatePurpose,
+    deadline: Instant,
+) {
+    shuttle::future::block_on(async {
+        let runtime = Runtime::default();
+        let domain = DomainName::parse("default").assured("valid domain");
+        let source = NodeRef::new(
+            ModelKind::Ingestor,
+            ModelName::parse("source").assured("valid source"),
+        );
+        let guest = NodeRef::new(
+            ModelKind::WasmProcessor,
+            ModelName::parse("guest").assured("valid guest"),
+        );
+        let targets = EntityGateTargets::Units(vec![
+            NodeUnitRef::new(source.clone(), Unit::SINGLE),
+            NodeUnitRef::new(guest.clone(), Unit::SINGLE),
+        ]);
+        let roots = Arc::new(AckRootTracker::default());
+        runtime.inner.in_flight_by_ingestor.insert(
+            DomainNodeUnitRef::new(source.in_domain(&domain), Unit::SINGLE),
+            roots.clone(),
+        );
+        let counters = runtime.node_quiesce_counters(&domain, guest);
+        let mut flushes = runtime.force_flush_participant(&domain, counters.clone());
+        let relay = RelayConsumerFanout::with_capacity(NonZeroUsize::MIN);
+        let mut input =
+            RelayRuntimeFanIn::new(relay.runtime_consumer_receiver_for_mode(AckMode::Attached));
+        let mut records = Vec::with_capacity(TAKEN_IN_RECORDS);
+        let mut completions = Vec::with_capacity(TAKEN_IN_RECORDS);
+        for value in 0..TAKEN_IN_RECORDS {
+            let (acks, completion) = AckSet::tracked_root(roots.clone());
+            let row = [(
+                "id".to_string(),
+                RuntimeValue::I64(value.try_into().assured("the check hands over two records")),
+            )];
+            let schema = test_schema(&[("id", ParseAsType::I64)]);
+            let record = RelayRecordBatch::single(schema, None, test_runtime_row(row), acks);
+            records.push(record.assured("a one-field row matches its one-field schema"));
+            completions.push(completion);
+        }
+        let request = held_drain(&runtime, &domain, targets, purpose, deadline);
+        let held = runtime
+            .entity_drain(&request)
+            .assured("the observation names the held gate");
+
+        let handing_over = nervix_primitives::task::spawn(async move {
+            for record in records {
+                nervix_primitives::task::consume_budget().await;
+                relay
+                    .attached_runtime_consumers
+                    .broadcast(record)
+                    .await
+                    .assured("the node keeps reading the relay while the check runs");
+            }
+            relay
+        });
+        let (taken, mut keeping) = mpsc::channel(1);
+        let taking_in = nervix_primitives::task::spawn(async move {
+            for _ in 0..TAKEN_IN_RECORDS {
+                nervix_primitives::task::consume_budget().await;
+                let batch =
+                    std::future::poll_fn(|cx| input.poll_recv_with_quiesce(cx, Some(&counters)));
+                let batch = batch
+                    .await
+                    .assured("the relay stays open while the check runs");
+                taken
+                    .send(batch)
+                    .await
+                    .assured("the guest takes batches until it delivered every record");
+            }
+            input
+        });
+        let guest = nervix_primitives::task::spawn(async move {
+            let mut kept = Vec::with_capacity(TAKEN_IN_RECORDS);
+            let mut delivered = 0_usize;
+            while delivered < TAKEN_IN_RECORDS {
+                nervix_primitives::task::consume_budget().await;
+                nervix_primitives::select! {
+                    Some((batch, in_hand)) = keeping.recv() => {
+                        kept.push(batch.merged_acks());
+                        drop(in_hand);
+                    }
+                    flush = flushes.changed() => {
+                        let flush = flush.assured("the coordinator stays open while the check runs");
+                        delivered += kept.len();
+                        for acks in kept.drain(..) {
+                            acks.ack_success();
+                        }
+                        flush.complete();
+                    }
+                }
+            }
+            flushes
+        });
+        let draining = runtime.clone();
+        let drain = nervix_primitives::task::spawn(async move {
+            draining
+                .drain_held_entity_gate(held, |_, _, _| Ok(()), |_| {})
+                .await
+        });
+        // A record no flush is asked for would rest in the guest, and this join would never return.
+        let mut flushes = guest.await.assured(CHECK_TASK_JOINS);
+        let finishing = nervix_primitives::task::spawn(async move {
+            while let Ok(flush) = flushes.changed().await {
+                nervix_primitives::task::consume_budget().await;
+                flush.complete();
+            }
+        });
+        let drained = drain
+            .await
+            .assured(CHECK_TASK_JOINS)
+            .assured("nothing ends the hold while the check runs");
+        assert!(drained.is_drained());
+        finishing.abort();
+        drop(handing_over.await.assured(CHECK_TASK_JOINS));
+        drop(taking_in.await.assured(CHECK_TASK_JOINS));
+        drop(completions);
+    });
+}
+
+#[test]
+fn shuttle_a_timer_racing_the_freeze_leaves_no_batch_at_a_frozen_junction() {
+    let deadline = far_future_deadline(Instant::now());
+    explore(move || {
+        a_timer_racing_the_freeze_leaves_no_batch_at_a_frozen_junction(deadline);
+    });
+}
+
+#[test]
+fn shuttle_a_held_gate_flushes_every_record_its_graph_node_takes_in_around_its_flush() {
+    let deadline = far_future_deadline(Instant::now());
+    for purpose in FLUSHING_PURPOSES {
+        explore(move || a_drain_flushes_every_record_a_graph_node_takes_in(purpose, deadline));
+    }
+}
+
+/// The question a coordinator asks about the hold of `targets` that `runtime` keeps for `purpose`.
+pub(in crate::runtime) fn held_drain(
     runtime: &Runtime,
     domain: &DomainName,
     targets: EntityGateTargets,
+    purpose: EntityGatePurpose,
     deadline: Instant,
 ) -> EntityDrainRequest {
     let coordination = coordination();
-    let purpose = EntityGatePurpose::OwnershipHandoff;
     let operation = Arc::new(EntityGateOperation::new(
         EntityGateScope::new(domain, &[], &targets, purpose),
         deadline,
@@ -1113,8 +1590,10 @@ fn held_ownership_drain(
         .entity_gate_holds
         .insert(coordination.clone(), operation);
     EntityDrainRequest {
-        coordination,
+        coordination: coordination.clone(),
+        gate: coordination,
         domain: domain.clone(),
+        step: EntityDrainStep::Settle,
     }
 }
 
@@ -1132,7 +1611,13 @@ fn shuttle_a_released_entity_drain_leaves_no_capture_freeze() {
             let targets =
                 EntityGateTargets::Units(vec![NodeUnitRef::new(entity.clone(), Unit::SINGLE)]);
             let freeze = OwnershipHandoffFreezeWatch::new(&runtime, entity.in_domain(&domain));
-            let request = held_ownership_drain(&runtime, &domain, targets, deadline);
+            let request = held_drain(
+                &runtime,
+                &domain,
+                targets,
+                EntityGatePurpose::OwnershipHandoff,
+                deadline,
+            );
             let held = runtime
                 .entity_drain(&request)
                 .assured("the observation names the held gate");
@@ -1194,6 +1679,47 @@ fn taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused(anchor
             "a hold that ended is never taken up again"
         );
     });
+}
+
+fn waiting_for_a_holds_end_never_misses_it(anchor: Instant) {
+    shuttle::future::block_on(async {
+        let domain = DomainName::parse("default").assured("the check names a valid domain");
+        let relay = RelayName::parse("events").assured("the check names a valid relay");
+        let operation = Arc::new(EntityGateOperation::new(
+            scope(&domain, &relay),
+            far_future_deadline(anchor),
+        ));
+        assert!(operation.take_up(), "a running hold is taken up");
+        let waiters = [operation.clone(), operation.clone()].map(|operation| {
+            nervix_primitives::task::spawn(async move { operation.wait_until_ended().await })
+        });
+        let release = nervix_primitives::task::spawn({
+            let operation = operation.clone();
+            async move {
+                operation.begin_end();
+                operation.end_lease();
+            }
+        });
+
+        release.await.assured(CHECK_TASK_JOINS);
+        for waiter in waiters {
+            waiter.await.assured(CHECK_TASK_JOINS);
+        }
+        assert!(
+            !operation.lease_runs_at(anchor),
+            "every waiter woke because the hold ended"
+        );
+    });
+}
+
+/// A wait for the end of a hold registers for that end before it reads the hold, so the end wakes
+/// every waiter, whether it comes before a waiter reads, between its read and its wait, or after.
+/// A preparation for the leader's move waits this way for the hold a former coordinator left over
+/// the unit it prepares.
+#[test]
+fn shuttle_a_wait_for_the_end_of_a_hold_registers_before_its_read() {
+    let anchor = Instant::now();
+    explore(move || waiting_for_a_holds_end_never_misses_it(anchor));
 }
 
 /// Taking up a hold as its deadline ends it either keeps the hold past the deadline or finds it

@@ -284,15 +284,25 @@ configuration and leader tenure that requested them. A delayed result cannot rep
 configuration or a successor leader's decision. Publication changes the affected entities while the
 rest of the domain continues running.
 
+After Nervix accepts a transaction's plan, a topic update waits while the transaction still has a
+step to commit in that domain. This also applies to a standalone statement, which uses a transaction
+internally. Once the last step commits, the leader can observe and publish the new layout while the
+servers _apply_ the committed change. The units the statement moved still activate with the state
+they took during the [planned handoff](execution-plans.md#placement-resources-and-recovery). A
+publication that rearranges a reader's units has its own handoff. If another handoff still holds
+those units, the publication [fails](#a-publication-that-fails), and the leader publishes the
+topology once the other handoff has let them go.
+
 Before readers change, Nervix drains admitted work, including pending key claims, and transfers
 committed offsets into the new reader layout. Intake resumes after the affected owners install the
 new schedule. Kafka observation follows the leader's `control-plane-kafka-partition-watch-interval`
 and Pulsar observation `connector-partition-topology-poll-interval`: the broker cannot announce a
-topic's transport partitions, so its watcher asks on that cadence, and it retries on the same cadence a broker
-that does not answer and a publication that failed. The leader starts a topic's watcher, and a node
-that stops leading stops its watchers, as the committed schedule or the leadership announces it,
-with no cadence of their own. A watcher ends by itself only when one of them changes or the node
-stops; a watcher that crashed is not started again.
+topic's transport partitions, so its watcher asks on that cadence, and asks a broker that does not
+answer again on the same cadence. A publication that failed is tried again on no cadence, as
+[A Publication That Fails](#a-publication-that-fails) describes. The leader starts a topic's
+watcher, and a node that stops leading stops its watchers, as the committed schedule or the
+leadership announces it, with no cadence of their own. A watcher ends by itself only when one of
+them changes or the node stops; a watcher that crashed is not started again.
 
 The transfer is a planned ownership handoff of the reader's units. When a reader with
 `INSTANCES PER TRANSPORT PARTITION` grows from twelve units to sixteen, each of the sixteen new
@@ -300,8 +310,7 @@ units receives its share of the committed offsets of all twelve old units. Nervi
 unit once and prepares the new units at the same time, and each preparation reads its old units at
 the same time. The transfer therefore takes about as long as its slowest chain of requests, not the
 sum of every unit's requests. The whole transfer must finish within the entity gate deadline
-(`ENTITY_GATE_DEADLINE`). If it does not, the publication fails, the readers continue on the
-previous layout, and the leader publishes the topology again at its next observation.
+(`ENTITY_GATE_DEADLINE`). If it does not, the publication [fails](#a-publication-that-fails).
 
 Every source unit must supply the checkpoints its current schedule requires. An offset table
 without any committed positions is a valid checkpoint. A unit suspended by a count mismatch
@@ -333,6 +342,89 @@ installed intake counts together with state. Restore installs that captured topo
 discovery, including when a broker is temporarily unavailable. This keeps retained keys and native
 Kafka offsets addressable until a fresh observation is committed.
 
+### A Publication That Fails
+
+Every try to publish a topology pauses the readers it changes, on every node, until the new layout
+is committed or the try has failed. After a failed try the readers continue on the previous layout.
+Another try is worth its pause only if it can end differently, so the leader keeps no retry timer.
+How a try failed decides what starts the next one:
+
+| What happened | What starts the next try |
+| --- | --- |
+| Something the publication depends on changed during the try or after it | The change, at once |
+| Another commit in the domain overtook the try and changed nothing the publication depends on, such as an edit of a label | The next look at the topics |
+| The new layout cannot be planned, or a node that hands units over or takes them over is unavailable. The leader finds this before it pauses a reader | A change |
+| The try paused the readers and then failed: the drain or the transfer ran out of time, another handoff still held the units, or the commit was refused | A rehearsal that fits the deadline, or a change |
+| The try after that rehearsal failed too | A change |
+
+A publication depends on the partitions of the topics, the domain's schedule and what its graph
+nodes execute, the cluster parameters, the nodes and their runs, which of those [run no
+graph](./control-plane.md#a-node-that-runs-no-graph), and the leadership.
+
+A _rehearsal_ goes through what the failed try waited for while every reader keeps running:
+
+1. On each node, the graph nodes a try would pause finish the work they hold when they are asked. If
+   another handoff still holds one of them, or one the node is to take over, the node first waits
+   until that handoff lets it go.
+2. The nodes then do what the transfer would ask of their disks, in the transfer's own order. They
+   read the saved state of the units and write as often in a row as the transfer would, and have
+   each write on stable storage before the next one. They keep nothing of what they write.
+
+The leader measures how long each of the two parts takes across all nodes. The rehearsal fits when
+each part ends within the entity gate deadline and the leader can commit. Otherwise it starts over.
+
+For example, topic `orders` grows from twelve to sixteen partitions while the disk of one node is
+slow from 10:00 to 11:00. The try at 10:00 runs out of its 30 seconds, and the readers continue with
+twelve partitions. Until 11:00 every rehearsal takes longer than 30 seconds, and no reader is
+paused. Once the disk is fast again, a rehearsal fits, and the next try publishes the sixteen
+partitions.
+
+On the leader, `DESCRIBE PARAMETRIZER` shows the committed layout. With `PARTITIONS INHERITED`
+in this example, it reports `partitions: 12` and `external partitions: 12` with the same
+`partition epoch` while publication waits. After the leader commits the new layout, both counts
+show `16` and the epoch advances. With `PARTITIONS n INHERITED`, `partitions` stays at the declared
+group count. Check `external partitions` and `partition epoch` to confirm that the new layout was
+committed.
+
+At most two tries therefore pause the readers for the same inputs, however long the failure lasts.
+Only another commit in the domain that overtakes a try can add one. A try ends with the leadership
+of the node that makes it, and the next leader starts with a first try of its own. Each failed try
+is reported once, as `partition topology could not be published for domain '…'` with its cause, and
+the leader's log names what the next try waits for. After the second one the new transport
+partitions stay unread until something the publication depends on changes. An operator who has
+repaired the cause can start the next try by setting another `ENTITY_GATE_DEADLINE`.
+
+A reader can feed several inherited parametrizers, such as two of the same key with different
+`TTL`s, and the leader watches its topics for each of them. When such a topic grows, each of these
+watchers has the same units to hand over, so they take turns. One of them publishes, and the others
+wait until it has ended and then find their topology published. If it fails, each of them makes
+tries of its own, up to two for each parametrizer.
+
+A rehearsal tests what can be tested without pausing a reader:
+
+- It does not measure the network between the nodes, the closing of the gates, how fast a node takes
+  in large state that another node owns today, or the work of dividing large state among new
+  instances and merging it there. If one of these is the slow part, a rehearsal can fit too early,
+  and the leader stops after the second failed try.
+- The readers go on during a rehearsal, so a newer record can release an older one that a try would
+  wait for in vain: one a correlator keeps until its partner arrives, or one a WASM guest keeps back
+  when it is asked to flush. A rehearsal then fits although no try can succeed. For a correlator,
+  set `ENTITY_GATE_DEADLINE` above its `MAX TIME`, which also starts the next try.
+- It follows the records an ingestor read by their acknowledgements. Records read in `MODE NO ACK`
+  have none, so it follows them through the relays, buffers and emitters that hold them, and it can
+  miss a batch that a graph node has already taken from its relay. In every mode it misses a batch
+  that an ingestor has read and is still taking in, which a try waits for.
+- A copy that fails instead of being slow, such as one a node lacks the memory for, ends its part at
+  once. The next try then fails for the same cause and reports it. A node whose disk refuses a read
+  or a write [stops at once](./shutdown.md#local-database-failures), in a rehearsal as at any other
+  time, and the loss of its run is a change.
+- While a rehearsal runs, the graph nodes it asks deliver the rows they buffer early, for at most
+  one deadline in each round, and each round reads the saved state again.
+- A node whose health probes keep failing and recovering changes an input each time, and each change
+  allows a try.
+- A node that stopped answering counts as available until `NODE_UNAVAILABILITY_TIMEOUT` has passed
+  and its loss is recorded. A try that needs it before then pauses the readers and fails.
+
 ## Instances
 
 Ingestors and emitters are the edges of a parametrized subgraph, so a parametrizer never divides
@@ -351,7 +443,8 @@ Each ingestor entity declares how it may run, and the
   the same subject, queue or topic.
 - **Per transport partition.** `KAFKA TOPIC` and `PULSAR TOPIC` accept `INSTANCES <n>` and also
   `INSTANCES PER TRANSPORT PARTITION`. Kafka requires `OFFSET BY DOMAIN` for it; Pulsar accepts it
-  with every subscription type.
+  with every subscription type, and a fixed count above one only with `TYPE SHARED` or
+  `KEY_SHARED`.
 
 `INSTANCES <n>` schedules instances `0` through `n - 1` as independent units, and the scheduler
 spreads them over the eligible nodes. Which instance reads a record depends on the transport, not
@@ -431,13 +524,25 @@ the two sides correspond:
 | --- | --- | --- |
 | `identity` | Unit for unit: both sides single, two graph nodes of one parametrizer, an ingestor's `INSTANCES PER TRANSPORT PARTITION` instances and the relays it constructs, or an input relay and an emitter's `INSTANCES PER PARTITION` instances. | All four. |
 | `fiber` | A declared mapping from a relay to an emitter: every partition to a single emitter, or partition `p` to instance `p mod n`. | All four, applied to each fiber. |
-| `single↔many` | One side has one unit and the other several, with no declared mapping, such as a partitioned relay that a reingestor reads. | `NEUTRAL` and `SUGGEST SEPARATION`. |
+| `single↔many` | One side has one unit and the other several, with no declared mapping, such as a relay of several partitions that a reingestor reads. | `NEUTRAL` and `SUGGEST SEPARATION`. |
 | `data-dependent` | The unit a record reaches depends on its data or on competing readers: an ingestor or reingestor writing a relay of several units, except the identity case above. | `NEUTRAL` only. |
 
 A rule is validated hop by hop on the policy that wins rank resolution, and a refusal names the
 hop and its class. Every change to the graph classifies every rule again against the candidate
 graph, including changes to a partition count, to instancing, to parametrization and to routes, and
 a change that would leave a rule inapplicable is refused.
+
+The class depends on the declarations alone, never on a count Nervix observes. `PARTITIONS
+INHERITED` counts as several partitions before the first observation and under every observed
+count, one included, and `PARTITIONS n INHERITED` counts as its `n`. A relay of an inherited
+parametrizer feeding a single emitter is therefore a fiber from the moment the rule is created, and
+observing the transport partitions, or a change to their number, never makes a committed rule
+inapplicable.
+
+A route from a graph node's error arms to its error relay is no placement hop: no rule covers it
+and no corridor runs through it, so a rule never places an error relay with the graph node whose
+errors it receives. [Path-gated coverage](placement.md#understanding-path-gated-coverage) lists the
+relationships placement follows.
 
 A domain has no default placement. `CREATE PLACEMENT <name> DOMAIN WIDE <policy> [RANK <n>]` covers
 every eligible hop, with the same rank precedence and the same hop validation as a corridor, so a
@@ -471,57 +576,86 @@ Keys then move one at a time, when they are needed:
   a **transition**. A unit the previous count scheduled and the new one does not stays scheduled as
   a **holding unit**, which takes no input.
 - Every unit that keeps state per key publishes its **key catalog**: the keys it holds that the
-  current count places in another unit, the keys it claimed in the epoch, the claims it has in
-  flight and the keys whose input waits in it. Claimants read catalogs page by page;
-  `DESCRIBE PARAMETRIZER` and the leader read only their counts.
-- A **claim** moves one key's state from the unit that holds it to the unit the current count
-  places it in, the first time that unit receives one of the key's records. The record waits, and
-  so do the key's later records, while the holder drains the key's pending work, checkpoints its
-  state and releases it. The claimant installs the state, runs the waiting records in arrival order
-  and only then tells the holder to forget the key. Release and forget can be repeated, so a failure
-  of either side loses nothing.
+  current count places in another unit, a key it gave away included until it has saved that, the
+  keys it claimed in the epoch, the claims it has in flight and the keys whose input waits in it.
+  Claimants read catalogs page by page; `DESCRIBE PARAMETRIZER` and the leader read only their
+  counts.
+- A **claim** moves one key's state from the unit that holds it to the unit the current count places
+  it in, the first time that unit receives one of the key's records. The record waits, and so do the
+  key's later records, while the holder drains the key's pending work, checkpoints its state and
+  releases it. The claimant installs the state and saves its own list of branches with the key in
+  it. Then it runs the waiting records in arrival order and tells the holder to forget the key.
+  Until that save the holder's copy is the one a crash goes back to, and after it the claimant's is,
+  so a server of either side that crashes and starts again loses nothing. The holder confirms that
+  it forgot the key only once it has saved that as well, so its server never comes back with an
+  outdated copy that nobody asks for any more. The copies other nodes keep for the holder go with
+  its next regular save, as when any other branch ends, and not with the save the confirmation waits
+  for. A holder that is itself being moved to another node forgets no key until that move is over.
+  Release and forget can be repeated. A forget that comes late leaves a key that an older record
+  has brought back to its former unit since.
+- A backup that pauses the domain can be made at any moment of the change and does not wait for it.
+  From the moment a node copies its state for the backup until the domain runs again, the node begins
+  to take over only keys that a record needs, and leaves every key it takes over in its former unit
+  as well. So [each key is in at least one
+  copy](backup-and-restore-architecture.md#keys-that-move-during-the-cut). The change goes on at once
+  when the domain runs again.
 - A materialized relay's unit claims every row its catalog names as soon as it starts, since a row
   is read far more often than it is written.
 - A record that `REQUIRED WAIT` held in the old partition when its key moved is refused, and its
   source sends it again to the new partition.
-- A key that never reappears expires by its TTL in the unit that holds it.
+- A key that never reappears expires by its TTL, and its state leaves the unit that holds it. An
+  inherited key counts as pending until a record shows which partition its publisher now places it
+  in, so an idle one lets the change finish when it expires. It expires no earlier than one TTL after
+  the change reached its partition or that partition last started again, and not while other keys are
+  still being claimed from there, since a record of it may be on its way to its new partition.
 - An inherited key is found by its origin and epoch. Holding units stay scheduled across later
   topology changes, and a claim takes the newest copy of the key.
 
-The state that moves with a key is its deduplicator keys, its window, its WASM guest state, the
-declared state of its inferencer and its materialized row. A parametrizer none of whose graph
-nodes keeps such state has nothing to move: its new count applies at once, with no transition.
+What moves with a key is its branch's lifetime, its deduplicator keys, its window, its WASM guest
+state, the declared state of its inferencer and its materialized row. The parametrizer's own
+partitions hold the lifetimes, so every count change begins a transition, even when no graph node
+keeps state per key.
 
 Once no unit holds or claims a key outside its partition, the leader retires the transition: the
-holding units end and `previous partitions` disappears from `DESCRIBE PARAMETRIZER`. Until then a
-further count change is refused, so every key has exactly one unit that may hold it outside its
-partition. [Changing the partition count](relay.md#changing-the-partition-count) shows the commands
-and the progress report, and
+holding units end and `previous partitions` disappears from `DESCRIBE PARAMETRIZER`. Every partition
+then works as it did before the change, and a new key is placed without asking any other. Until then
+a further count change is refused, so a direct parametrizer's key has exactly one unit that may hold
+it outside its partition. [Changing the partition count](relay.md#changing-the-partition-count)
+shows the commands and the progress report, and
 [Partition transitions and key claims](data-plane-concurrency.md#partition-transitions-and-key-claims)
 gives the protocol and its bounds.
 
 ## Guarantees And Failures
 
 - **One owner.** Each unit has one primary owner at a time, and each key has one partition at a
-  time. During a repartition exactly one unit may hold a key outside its partition.
+  time. During a repartition exactly one unit may hold a direct parametrizer's key outside its
+  partition. An inherited key can lie in several, and a claim takes its newest copy.
 - **Order.** One key's records pass through one owner on each relay and one emitter instance, in
   order, with the publishing exceptions [Emitter instances](emitters.md#emitter-instances) lists.
   Records of different partitions have no order between them.
 - **Planned moves.** A drain, a colocation consolidation, `RELOCATE`, a count change and a topology
   change drain admitted work before an owner changes, and lose nothing.
+- **Restarts while keys move.** A server that crashes and starts again on its node brings back every
+  key its partitions have taken over, and none whose deletion they have confirmed. So the change
+  still finishes once the remaining keys have moved.
 - **Owner loss.** Failover moves only the lost node's units, each with its hard group. Every other
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
   processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's
   buffered batches and relay metrics are not replicated and are lost with the owner; a source that
-  acknowledges sends those records again.
+  acknowledges sends those records again. A key that has just moved in a repartition is exposed for
+  a moment: its new unit's replicas fetch its state after the unit it left has given its copy up, so
+  a new owner whose node is lost for good before that [loses the key's
+  state](https://app.clickup.com/t/1k5v1m7944m).
 - **Disagreeing sources.** Co-producing topics whose counts disagree suspend their readers, which
   keep their offsets and lifecycles until the counts agree.
-- **Failed publications.** A topology publication that cannot finish its offset transfer within the
-  entity gate deadline fails, and the readers continue on the previous layout.
+- **Failed publications.** A topology publication that fails leaves the readers running on the
+  previous layout. For each parametrizer at most two tries pause them for the same inputs, however
+  long the failure lasts. See [A Publication That Fails](#a-publication-that-fails).
 - **Backup and restore.** A restore places each direct key in the partition its fingerprint selects
   under the restored count and begins the first partition epoch with no keys pending. An inherited
   parametrizer restores its captured topology and epochs, and each key's origin places its state.
-  See [Backup And Restore](backup-and-restore.md).
+  A quiesced backup holds every branch and its state, also while the count changes. See [Backup And
+  Restore](backup-and-restore.md).
 
 ## Limits
 

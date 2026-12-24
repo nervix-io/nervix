@@ -457,10 +457,11 @@ Feature: Bounded execution and transient memory
       CREATE RELAY polled_events SCHEMA polled_event UNPARAMETRIZED;
       CREATE HTTP CLIENT polled_http CONFIG {
         'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-        'timeout_ms' = 5000
-      } INGESTOR { 'idle_timeout_ms' = 5000 };
+        'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000
+      };
       CREATE HTTP REQUEST INGESTOR polled_ingestor
-        FROM polled_http METHOD 'GET' EVERY 1s
+        FROM polled_http METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
         TO polled_events INHERIT ALL UNPARAMETRIZED
         FLUSH IMMEDIATE;
@@ -696,7 +697,8 @@ Feature: Bounded execution and transient memory
       | 3            |
 
   # A graceful STOP lets the work an ingestor already took finish. A payload waiting for a data-path
-  # permit is such work, so the stop waits for it rather than cutting it.
+  # permit is such work, so the stop waits for it rather than cutting it. The stop begins once the
+  # payload is seen waiting, and the permits come back once the stop is seen waiting for the payload.
   @unacknowledged_unfolding_holds_stop
   Scenario Outline: A graceful STOP waits for a payload that waits for a data-path permit
     Given unacknowledged source "kafka" is running
@@ -715,13 +717,225 @@ Feature: Bounded execution and transient memory
       """
       ready: true
       """
+    And the last command output owner is saved as placeholder "payload_owner"
     When the unacknowledged source "kafka" delivers the payload of user 42
-    Then the relay subscription does not receive a payload within "3s"
+    # The ingestor read the payload and holds its 14 bytes undecoded, since decoding needs a permit.
+    Then node "{{payload_owner}}" observability metric "nervix_ingestor_read_payloads_total" with labels eventually equals 1
+      """
+      domain="{{domain}}"
+      ingestor="unacknowledged_source"
+      """
+    And node "{{payload_owner}}" eventually reports held memory "ingest" between 14 and 14 bytes
+    And within "30s" a data-path job waits for a place on node "{{payload_owner}}"
     When these Plexus commands begin executing in the background
       """
       STOP;
       """
-    Then the background Plexus execution is still running after "3s"
+    Then within "30s" DESCRIBE DOMAIN on the leader node contains
+      """
+      ingestor 'unacknowledged_source': work a node has in hand or still releases (1)
+      """
+    And the background Plexus execution is still running after "3s"
+    When data-path execution is released on every node
+    Then the background Plexus execution succeeds
+    And within "30s" the relay subscription receives a payload
+      """
+      "user_id":42
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # What an ingestor took stays work in motion until a route holds its rows, so a STOP also waits for
+  # rows that are decoded and on no route yet. No row runs inline in the outlines below, so a route's
+  # program waits for a data-path permit however few rows it has. The rows hold more than the 14 bytes
+  # of their payload, which shows that they are past decoding when the stop begins.
+  @unacknowledged_rows_hold_stop
+  Scenario Outline: A graceful STOP waits for a decoded Kafka row that waits for a data-path permit on its way to its route
+    Given node-1 starts with vm-inline-row-limit = 0
+    And node-2 starts with vm-inline-row-limit = 0
+    And node-3 starts with vm-inline-row-limit = 0
+    And Kafka is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "decoded_rows_{{test_id}}" exists with 1 partitions
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA decoded_event ( user_id I64 );
+      CREATE WIRE JSON SCHEMA decoded_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC decoded_codec FROM WIRE SCHEMA decoded_wire TO SCHEMA decoded_event;
+      CREATE RELAY decoded_events SCHEMA decoded_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT decoded_client CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR decoded_source
+        FROM decoded_client TOPIC 'decoded_rows_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'decoded_rows_{{test_id}}' START AT EARLIEST
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING decoded_codec
+        TO decoded_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION decoded_subscription TO decoded_events;
+      """
+    And data-path execution is saturated on every node
+    And these Plexus commands are executed
+      """
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "decoded_source" on the leader node contains
+      """
+      ready: true
+      """
+    And the last command output owner is saved as placeholder "rows_owner"
+    When Kafka message is published to topic "decoded_rows_{{test_id}}"
+      """
+      {"user_id":42}
+      """
+    Then within "30s" a data-path job waits for a place on node "{{rows_owner}}"
+    And node "{{rows_owner}}" eventually reports held memory "ingest" between 15 and 64 bytes
+    When these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then within "30s" DESCRIBE DOMAIN on the leader node contains
+      """
+      ingestor 'decoded_source': work a node has in hand or still releases (1)
+      """
+    And the background Plexus execution is still running after "3s"
+    When data-path execution is released on every node
+    Then the background Plexus execution succeeds
+    And within "30s" the relay subscription receives a payload
+      """
+      "user_id":42
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @unacknowledged_rows_hold_stop
+  Scenario Outline: A graceful STOP waits for the decoded row of an HTTP poll that waits for a data-path permit on its way to its route
+    Given node-1 starts with vm-inline-row-limit = 0
+    And node-2 starts with vm-inline-row-limit = 0
+    And node-3 starts with vm-inline-row-limit = 0
+    And the HTTP mock server is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA polled_event ( user_id I64 );
+      CREATE WIRE JSON SCHEMA polled_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC polled_codec FROM WIRE SCHEMA polled_wire TO SCHEMA polled_event;
+      CREATE RELAY polled_events SCHEMA polled_event UNPARAMETRIZED;
+      CREATE HTTP CLIENT polled_http CONFIG {
+        'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
+        'timeout_ms' = 5000,
+        'idle_timeout_ms' = 5000
+      };
+      CREATE HTTP REQUEST INGESTOR polled_source
+        FROM polled_http METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
+        MODE NO ACK ON QUIESCE SUSPEND DECODE USING polled_codec
+        TO polled_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION polled_subscription TO polled_events;
+      """
+    When data-path execution is saturated on every node
+    And these Plexus commands are executed
+      """
+      START;
+      DESCRIBE INGESTOR polled_source;
+      """
+    Then the last command output owner is saved as placeholder "rows_owner"
+    And the HTTP mock eventually answers a poll with its payload
+    And within "30s" a data-path job waits for a place on node "{{rows_owner}}"
+    And node "{{rows_owner}}" eventually reports held memory "ingest" between 15 and 64 bytes
+    When these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then within "30s" DESCRIBE DOMAIN on the leader node contains
+      """
+      ingestor 'polled_source': work a node has in hand or still releases (1)
+      """
+    And the background Plexus execution is still running after "3s"
+    When data-path execution is released on every node
+    Then the background Plexus execution succeeds
+    And within "30s" the relay subscription receives a payload
+      """
+      "user_id":42
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  @unacknowledged_rows_hold_stop
+  Scenario Outline: A graceful STOP waits for the row of a payload a pause retained, which waits for a data-path permit on its way to its route
+    Given node-1 starts with vm-inline-row-limit = 0
+    And node-2 starts with vm-inline-row-limit = 0
+    And node-3 starts with vm-inline-row-limit = 0
+    And NATS is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA retained_event ( user_id I64 );
+      CREATE WIRE JSON SCHEMA retained_wire MODE STRICT ( user_id integer );
+      CREATE WIRE JSON CODEC retained_codec FROM WIRE SCHEMA retained_wire TO SCHEMA retained_event;
+      CREATE WIRE JSON CODEC delivery_codec FROM WIRE SCHEMA retained_wire TO SCHEMA retained_event;
+      CREATE RELAY retained_events SCHEMA retained_event UNPARAMETRIZED;
+      CREATE NATS CLIENT retained_client CONFIG {
+        'addr' = '{{nats_addr}}', 'max_message_size' = 1048576
+      };
+      CREATE NATS SUBJECT INGESTOR retained_source
+        FROM retained_client SUBJECT 'retained_rows_{{test_id}}'
+        QUEUE GROUP 'retained_rows_{{test_id}}' INSTANCES 1 MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP OLDEST DECODE USING retained_codec
+        TO retained_events INHERIT ALL UNPARAMETRIZED
+        FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION retained_subscription TO retained_events;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "retained_source" on the leader node contains
+      """
+      ready: true
+      """
+    And the last command output owner is saved as placeholder "rows_owner"
+    Given the entity gate for domain "{{domain}}" pauses after engagement
+    When these Plexus commands begin executing in the background
+      """
+      ALTER NATS SUBJECT INGESTOR retained_source SET DECODE USING delivery_codec;
+      """
+    Then the entity gate pause for domain "{{domain}}" is reached
+    And within "10s" node "{{rows_owner}}" eventually reports describe ingestor "retained_source" as "status: quiesced"
+    When One NATS message is published to subject "retained_rows_{{test_id}}"
+      """
+      {"user_id":42}
+      """
+    Then within "10s" node "{{rows_owner}}" eventually reports describe ingestor "retained_source" as "nervix_ingestor_quiesce_buffered_records: 1"
+    When data-path execution is saturated on every node
+    And the entity gate pause for domain "{{domain}}" is released
+    # The replayed payload leaves the pause buffer once its row is decoded.
+    Then the background Plexus execution succeeds
+    And within "30s" a data-path job waits for a place on node "{{rows_owner}}"
+    And within "10s" node "{{rows_owner}}" eventually reports describe ingestor "retained_source" as "nervix_ingestor_quiesce_buffered_records: 0"
+    And node "{{rows_owner}}" eventually reports held memory "ingest" between 15 and 64 bytes
+    When these Plexus commands begin executing in the background
+      """
+      STOP;
+      """
+    Then within "30s" DESCRIBE DOMAIN on the leader node contains
+      """
+      ingestor 'retained_source': work a node has in hand or still releases (1)
+      """
+    And the background Plexus execution is still running after "3s"
     When data-path execution is released on every node
     Then the background Plexus execution succeeds
     And within "30s" the relay subscription receives a payload

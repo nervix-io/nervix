@@ -70,6 +70,7 @@ macro_rules! cancel {
 
 mod batches;
 mod clocks;
+mod cluster_status;
 mod command_reports;
 mod completion;
 mod endpoints;
@@ -79,6 +80,7 @@ mod inspection;
 mod node_inspection;
 mod notices;
 mod sessions;
+mod state_change;
 
 use jni::sys::jlong;
 
@@ -89,7 +91,12 @@ fn retain<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jlong, crate::error::Error> {
-    Ok(value!(handle).duplicate()?.into_handle())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(value!(handle).duplicate()?.into_handle()),
+    )
 }
 
 native!(release(handle: long) -> ());
@@ -99,11 +106,18 @@ fn release<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<(), crate::error::Error> {
-    // SAFETY: State removes its handle under its monitor after the last admitted call,
-    // exactly once. A lease owns a separate allocation, so releasing either never races
-    // its borrows, including a close reentered during JNI marshalling.
-    unsafe { handles::Value::release(handle)? };
-    Ok(())
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || {
+            // SAFETY: State removes its handle under its monitor after the last admitted call,
+            // exactly once. A lease owns a separate allocation, so releasing either never races
+            // its borrows, including a close reentered during JNI marshalling.
+            unsafe { handles::Value::release(handle)? };
+            Ok(())
+        },
+    )
 }
 
 native!(execution_reference(handle: long) -> JString);
@@ -113,7 +127,12 @@ fn execution_reference<'local>(
     _class: jni::objects::JClass<'local>,
     handle: jlong,
 ) -> Result<jni::objects::JString<'local>, crate::error::Error> {
-    Ok(env.new_string(value!(handle).execution()?.reference())?)
+    crate::error::guarded(
+        // SAFETY: the native call's contract keeps the handle's allocation alive, and
+        // the lookup's borrow ends before the call borrows it.
+        unsafe { crate::handles::Value::boundary_of(handle) },
+        || Ok(env.new_string(value!(handle).execution()?.reference())?),
+    )
 }
 
 #[cfg(all(test, feature = "jvm-tests"))]

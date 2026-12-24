@@ -44,6 +44,11 @@ Feature: Process termination signals
       };
       CREATE HTTP REQUEST EMITTER held_output FROM held_events
         TO stalled_api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -67,7 +72,7 @@ Feature: Process termination signals
       | SIGINT  | SIGTERM | 143    |
       | SIGTERM | SIGINT  | 130    |
 
-  Scenario: A server process that cannot register termination signal handlers refuses to start
+  Scenario: A server process that cannot register its signal handlers refuses to start
     Given a nervix-server process is started with an open file limit of 4
     Then the server process exits with status 1
-    And the server process log contains "failed to register termination signal handlers"
+    And the server process log contains "failed to register process signal handlers"

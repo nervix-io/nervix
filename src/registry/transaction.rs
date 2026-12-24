@@ -21,18 +21,18 @@ use nervix_models::{
     CommandExecutionReference, ConfigurationImpact, ConfigurationTransition, DomainName,
     DomainSchedule, DomainState as ControlDomainState, DomainStatus, DynamicModelUpdate,
     EntityLabelLimits, EntityLabelTarget, EntityLabels, ExecutionStepImpactReport,
-    ForceFlushImpact, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind, ImpactEffects,
-    ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness, ImpactReportError,
-    ImpactTopology, ImpactTopologyEdge, ModelChangeAspect, ModelIndex, MutateEntityLabels, NodeRef,
-    NodeUnitRef, OperationImpactReason, OperationImpactReport, OwnershipMoveImpact,
-    ParametrizerName, ParametrizerPartitions, PauseRequirement, PlannedExecutionStepImpact,
-    QuiesceLevel, QuiesceSubgraph, RebuildImpact, RebuildReason, RequestedResourceVersion,
-    ResetWasmState, ResolvedParametrizerPartitions, ResourceBindingImpact, ResourceCatalogAction,
-    ResourceCatalogImpact, ResourceName, ResourceUploads, ResourceVersionResolutionError,
-    ScheduledDomain, StateBranchSelectionError, StateResetImpact, Statement,
-    TransactionCommitPlanStep, TransactionCommitStepKind, TransactionImpactReport,
-    TransactionOperation, TransactionOperationNumber, TransactionOperationRange,
-    TransactionPosition,
+    ForceFlushImpact, HostnameOwners, ImpactAttribution, ImpactDiagnostic, ImpactDiagnosticKind,
+    ImpactEffects, ImpactNodeCoverage, ImpactPlanningBasis, ImpactReportCompleteness,
+    ImpactReportError, ImpactTopology, ImpactTopologyEdge, ModelChangeAspect, ModelIndex,
+    MutateEntityLabels, NodeRef, NodeUnitRef, OperationImpactReason, OperationImpactReport,
+    OwnershipMoveImpact, ParametrizerName, ParametrizerPartitions, PauseRequirement,
+    PlannedExecutionStepImpact, QuiesceLevel, QuiesceSubgraph, RebuildImpact, RebuildReason,
+    RequestedResourceVersion, ResetWasmState, ResolvedParametrizerPartitions,
+    ResourceBindingImpact, ResourceCatalogAction, ResourceCatalogImpact, ResourceName,
+    ResourceUploads, ResourceVersionResolutionError, ScheduledDomain, StateBranchSelectionError,
+    StateResetImpact, Statement, TransactionCommitPlanStep, TransactionCommitStepKind,
+    TransactionImpactReport, TransactionOperation, TransactionOperationNumber,
+    TransactionOperationRange, TransactionPosition,
 };
 use thiserror::Error;
 
@@ -63,6 +63,9 @@ pub(crate) struct TransactionPlanningSnapshot {
     pub(crate) schedule: Option<ScheduledDomain>,
     pub(crate) basis: ImpactPlanningBasis,
     pub(crate) operation_references: Vec<CommandExecutionReference>,
+    /// The hostnames the vhosts of every other domain serve, read with the domain's Models, which a
+    /// vhost of the transaction may not claim.
+    pub(crate) hostname_owners: HostnameOwners,
 }
 
 /// The schedule decision supplied to the ordered planner from the same captured topology inputs.
@@ -327,6 +330,7 @@ struct ModelRunPlan {
 
 struct ModelRunPlanningInput<'a> {
     parameters: &'a nervix_models::ClusterParameterValues,
+    hostname_owners: &'a HostnameOwners,
     domain: &'a DomainName,
     domain_state: &'a ControlDomainState,
     resources: &'a BTreeMap<ResourceName, EntityLabels>,
@@ -430,14 +434,9 @@ impl Registry {
                 ownership_gate,
             } => {
                 let schedule = writes.applied_to(expected_schedule.as_ref());
-                let operation_count = step.impact.operations().operation_count().get();
-                let planned = Self::restore_transaction_model_plan(
-                    domain,
-                    current_models,
-                    &transitions,
-                    operation_count,
-                )
-                .change_context(TransactionPlanningError::ModelPreflight { operation })?;
+                let planned =
+                    Self::restore_transaction_model_plan(domain, current_models, &transitions)
+                        .change_context(TransactionPlanningError::ModelPreflight { operation })?;
                 PlannedTransactionStepKind::Models {
                     plan: Box::new(PlannedModelTransactionStep {
                         planned: Some(planned),
@@ -531,6 +530,7 @@ impl Registry {
         let resource_uploads = snapshot.resource_uploads;
         let mut current_schedule = snapshot.schedule;
         let operation_references = snapshot.operation_references;
+        let hostname_owners = snapshot.hostname_owners;
         let mut operations = Vec::with_capacity(statements.len());
         let mut steps = Vec::new();
         let mut operation_offset = 0usize;
@@ -559,6 +559,7 @@ impl Registry {
                     .verified("the model run bounds were found in this statement slice");
                 let input = ModelRunPlanningInput {
                     parameters: &parameters,
+                    hostname_owners: &hostname_owners,
                     domain: &domain,
                     domain_state: &domain_state,
                     resources: &resources,
@@ -777,6 +778,7 @@ impl Registry {
     {
         let ModelRunPlanningInput {
             parameters,
+            hostname_owners,
             domain,
             domain_state,
             resources,
@@ -907,6 +909,7 @@ impl Registry {
             domain,
             base_models.clone(),
             parameters,
+            hostname_owners,
             &mutations,
             allow_incomplete,
         )

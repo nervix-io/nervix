@@ -176,10 +176,7 @@ async fn open_console_through_resettable_endpoint(
 #[when("the next web console session frames are held")]
 async fn hold_next_console_session(world: &mut ScenarioWorld) {
     browser_page(world)
-        .evaluate::<(), ()>(
-            "() => window.__nervixInitialSession.holdNext()",
-            None::<&()>,
-        )
+        .evaluate::<()>("() => window.__nervixInitialSession.holdNext()", ())
         .await
         .assured("the browser arms one bounded replacement-session frame gate");
 }
@@ -187,10 +184,7 @@ async fn hold_next_console_session(world: &mut ScenarioWorld) {
 #[when("the next web console session requests are held")]
 async fn hold_next_console_session_requests(world: &mut ScenarioWorld) {
     browser_page(world)
-        .evaluate::<(), ()>(
-            "() => window.__nervixSessionRequests.holdNext()",
-            None::<&()>,
-        )
+        .evaluate::<()>("() => window.__nervixSessionRequests.holdNext()", ())
         .await
         .assured("the browser arms one bounded outgoing session request gate");
 }
@@ -209,10 +203,7 @@ async fn replacement_session_requests_are_held(world: &mut ScenarioWorld) {
 #[when("the held replacement web console session requests are released")]
 async fn release_console_session_requests(world: &mut ScenarioWorld) {
     let released = browser_page(world)
-        .evaluate::<(), usize>(
-            "() => window.__nervixSessionRequests.release()",
-            None::<&()>,
-        )
+        .evaluate::<usize>("() => window.__nervixSessionRequests.release()", ())
         .await
         .assured("the bounded request gate releases every request in send order");
     assert!(released > 0, "the gate held an actual public request");
@@ -257,7 +248,7 @@ async fn when_web_console_opens_with_held_initial_session(world: &mut ScenarioWo
 #[when("the held replacement web console session frames are released")]
 async fn when_web_console_session_is_released(world: &mut ScenarioWorld) {
     let released = browser_page(world)
-        .evaluate::<(), usize>("() => window.__nervixInitialSession.release()", None::<&()>)
+        .evaluate::<usize>("() => window.__nervixInitialSession.release()", ())
         .await
         .assured("the bounded session gate releases every frame in receive order");
     assert!(released > 0, "the gate must hold an actual session frame");
@@ -289,7 +280,7 @@ pub(super) fn browser_page(world: &ScenarioWorld) -> &playwright_rs::Page {
 }
 
 async fn read_record(page: &playwright_rs::Page) -> ConsoleConnectionRecord {
-    page.evaluate::<(), ConsoleConnectionRecord>(READ_RECORD, None::<&()>)
+    page.evaluate::<ConsoleConnectionRecord>(READ_RECORD, ())
         .await
         .assured("every console page starts with the connection recorder")
 }
@@ -337,21 +328,19 @@ async fn clock_attachments_are_reported_by_session(
     }
 }
 
+/// What a page says about itself when its scenario failed. Its connections tell how its session went.
+/// A console that never started made none, so the page also tells how old it is, which of its files
+/// arrived and when, and the errors it raised. A file still on its way has no entry. Files are named
+/// by their path, since the page's own query carries its credentials.
+const READ_FAILED_PAGE: &str = include_str!("failed_page.js");
+
 pub(super) async fn record_browser_state(world: &ScenarioWorld) {
     let Some(page) = world.browser_page.as_ref() else {
         return;
     };
     let state = nervix_primitives::time::timeout(
         super::WEB_CONSOLE_ASSERTION_TIMEOUT,
-        page.evaluate::<(), serde_json::Value>(
-            "() => { const prompt = document.querySelector('.prompt-row'); return {connections: \
-             window.__nervixConsoleConnections.record(), held_frames: \
-             window.__nervixInitialSession.pending(), prompt: {text: prompt?.textContent, \
-             visible: !!prompt?.getClientRects().length, disabled: \
-             prompt?.querySelector('input')?.disabled}, terminal: \
-             document.querySelector('.terminal')?.textContent}; }",
-            None::<&()>,
-        ),
+        page.evaluate::<serde_json::Value>(READ_FAILED_PAGE, ()),
     )
     .await;
     match state {
@@ -436,7 +425,7 @@ async fn lose_connection(world: &ScenarioWorld, purpose: &str, path: &str) {
     loop {
         nervix_primitives::task::consume_budget().await;
         let lost = page
-            .evaluate::<&str, bool>(LOSE_CONNECTION, Some(&path))
+            .evaluate::<bool>(LOSE_CONNECTION, path)
             .await
             .assured("every console page starts with the connection recorder");
         if lost {

@@ -161,24 +161,12 @@ pub(in crate::runtime) enum RuntimeVmCompileError {
         node: ModelName,
         part: MessageErrorProgramPart,
     },
-    #[error("{target} requires at least one input relay")]
-    MissingKeyProjectionInput { target: KeyProjectionTarget },
     #[error("{target} is invalid")]
     InvalidKeyProjection { target: KeyProjectionTarget },
-    #[error("{target} type inference failed")]
-    InferKeyProjection { target: KeyProjectionTarget },
-    #[error("{target} inferred {actual} key fields for {expected} expressions")]
-    KeyProjectionFieldCountMismatch {
-        target: KeyProjectionTarget,
-        expected: usize,
-        actual: usize,
-    },
     #[error("{target} compile failed")]
     CompileKeyProjection { target: KeyProjectionTarget },
     #[error("constant expression is invalid")]
     InvalidConstantExpression,
-    #[error("constant expression type inference failed")]
-    InferConstantExpression,
     #[error("constant expression compile failed")]
     CompileConstantExpression,
     #[error("failed to build the constant expression input batch")]
@@ -187,11 +175,16 @@ pub(in crate::runtime) enum RuntimeVmCompileError {
     ExecuteConstantExpression,
     #[error("constant expression did not produce exactly one row")]
     ConstantExpressionRowCount,
+    #[error("constant expression recorded {} at {span}", .code.as_str())]
+    ConstantExpressionFailed {
+        code: nervix_vm::ErrorCode,
+        span: VmSpan,
+    },
     #[error("failed to read field '{field}' from the constant expression output")]
     ReadConstantOutput { field: FieldName },
     #[error("constant expression produced NULL")]
     NullConstantExpression,
-    #[error("reorderer '{processor}' requires at least one BY expression")]
+    #[error("reorderer '{processor}' requires a key schema with at least one field")]
     MissingReordererOrder { processor: ModelName },
     #[error("filter for '{node}' is invalid")]
     InvalidFilter { node: ModelName },
@@ -1622,97 +1615,11 @@ pub(super) fn compile_emitter_filter_map_part(
     })
 }
 
-fn compile_order_projection(
-    processor: &ModelName,
-    input_relays: &[RelayName],
-    expressions: &[nervix_models::Expression],
-    input_schema: StdArc<arrow_schema::Schema>,
-    udfs: Option<&UdfExecutor>,
-    vm_settings: nervix_vm::VmSettings,
-) -> RuntimeVmCompileResult<CompiledKeyProjection> {
-    let target = KeyProjectionTarget {
-        kind: KeyProjectionKind::Reorderer,
-        processor: processor.clone(),
-    };
-    if input_relays.is_empty() {
-        return Err(Report::new(
-            RuntimeVmCompileError::MissingKeyProjectionInput { target },
-        ));
-    }
-    let assignments = expressions
-        .iter()
-        .enumerate()
-        .map(|(index, expression)| {
-            Ok(nervix_models::Assignment {
-                target: nervix_models::AssignmentTarget::bare(
-                    FieldName::parse(&format!("key_{index}")).assured(
-                        "key targets contain a fixed alphabet and at most one usize of digits",
-                    ),
-                ),
-                value: expression.clone(),
-            })
-        })
-        .collect::<RuntimeVmCompileResult<Vec<_>>>()?;
-    let parsed = lower_route_construction(
-        &RouteConstruction {
-            assignments,
-            ..RouteConstruction::default()
-        },
-        SemanticScopePolicy::read_write("input", "input"),
-    )
-    .change_context(RuntimeVmCompileError::InvalidKeyProjection {
-        target: target.clone(),
-    })?;
-    let bindings = vec![VmCompileBinding::writable("input", input_schema.clone())];
-    let signatures = runtime_udf_signatures(udfs);
-    let key_types =
-        infer_vm_set_expr_types_for_bindings_with_udfs(&parsed, bindings.clone(), signatures)
-            .change_context(RuntimeVmCompileError::InferKeyProjection {
-                target: target.clone(),
-            })?;
-    if key_types.len() != expressions.len() {
-        return Err(Report::new(
-            RuntimeVmCompileError::KeyProjectionFieldCountMismatch {
-                target,
-                expected: expressions.len(),
-                actual: key_types.len(),
-            },
-        ));
-    }
-    let output_schema = StdArc::new(arrow_schema::Schema::new(
-        key_types
-            .into_iter()
-            .map(|inferred| {
-                arrow_schema::Field::new(inferred.field, inferred.data_type, inferred.nullable)
-            })
-            .collect::<Vec<_>>(),
-    ));
-    let part_errors = KeyPartErrors {
-        target: target.clone(),
-        sites: key_part_error_sites(&parsed, target.kind.error_operation(), 0)?,
-    };
-    let program = compile_vm_program_with_options_for_bindings_with_sensitivity(
-        &parsed,
-        output_schema,
-        VmSchemaSensitivity::default(),
-        bindings,
-        runtime_udf_compile_options(
-            udfs,
-            VmCompileOptions {
-                settings: vm_settings,
-                output_mode: VmOutputMode::ExplicitOnly,
-                ..VmCompileOptions::default()
-            },
-        ),
-    )
-    .change_context(RuntimeVmCompileError::CompileKeyProjection { target })?;
-    Ok(CompiledKeyProjection {
-        program,
-        part_errors,
-    })
-}
-
+/// Compiles the named key `kind`'s processor constructs from each row of `input_schema`: the
+/// program writes every field of the key schema, and each written assignment reports its own
+/// position when it cannot be computed for a row.
 pub(super) fn compile_named_key_projection(
+    kind: KeyProjectionKind,
     processor: &ModelName,
     key: &crate::registry::ProcessorKeyPlan,
     input_schema: &CompiledSchema,
@@ -1720,7 +1627,7 @@ pub(super) fn compile_named_key_projection(
     settings: nervix_vm::VmSettings,
 ) -> RuntimeVmCompileResult<CompiledKeyProjection> {
     let target = KeyProjectionTarget {
-        kind: KeyProjectionKind::Deduplicator,
+        kind,
         processor: processor.clone(),
     };
     let schema = crate::runtime_schema::compile_schema(key.schema.as_ref());
@@ -1770,26 +1677,26 @@ pub(super) fn compile_named_key_projection(
 
 const CONSTANT_OUTPUT_NAMESPACE: &str = "constant";
 
-pub(super) fn lower_constant_expression_vm(
-    expression: &nervix_models::Expression,
-    target: DeclaredResult<'_>,
-) -> RuntimeVmCompileResult<SpannedExpr> {
-    lower_assignment_value(
-        expression,
-        SemanticScopePolicy::read_write("input", CONSTANT_OUTPUT_NAMESPACE),
-        target,
-    )
-    .change_context(RuntimeVmCompileError::InvalidConstantExpression)
-}
-
+/// Evaluates `expression`, which reads no field, as the value of a field of the type `declared`.
+///
+/// The program is compiled against that type, as it was when the statement was applied, so a
+/// literal has the type it was accepted with. A value that comes out null is `None`, for the caller
+/// to hold against its field. A value whose operation fails is an error, never a null.
 pub(super) async fn evaluate_constant_expression_vm(
     executor: &Executor,
-    value: SpannedExpr,
+    expression: &nervix_models::Expression,
+    declared: &ArrowDataType,
     udfs: Option<&UdfExecutor>,
     execution_now: Timestamp,
     vm_settings: nervix_vm::VmSettings,
-) -> RuntimeVmCompileResult<RuntimeValue> {
+) -> RuntimeVmCompileResult<Option<RuntimeValue>> {
     const OUTPUT_FIELD: &str = "value";
+    let value = lower_assignment_value(
+        expression,
+        SemanticScopePolicy::read_write("input", CONSTANT_OUTPUT_NAMESPACE),
+        DeclaredResult::Type(declared),
+    )
+    .change_context(RuntimeVmCompileError::InvalidConstantExpression)?;
     let parsed = Program::single_assignment(
         FieldRef {
             relay: CONSTANT_OUTPUT_NAMESPACE.to_owned(),
@@ -1797,25 +1704,11 @@ pub(super) async fn evaluate_constant_expression_vm(
         },
         value,
     );
-    let empty_schema = StdArc::new(arrow_schema::Schema::empty());
-    let infer_bindings = vec![
-        VmCompileBinding::readonly("input", empty_schema.clone()),
-        VmCompileBinding::writeonly(CONSTANT_OUTPUT_NAMESPACE, empty_schema),
-    ];
-    let inferred = infer_vm_set_expr_types_for_bindings_with_udfs(
-        &parsed,
-        infer_bindings,
-        runtime_udf_signatures(udfs),
-    )
-    .change_context(RuntimeVmCompileError::InferConstantExpression)?;
-    let output_schema = StdArc::new(arrow_schema::Schema::new(
-        inferred
-            .into_iter()
-            .map(|inferred| {
-                arrow_schema::Field::new(inferred.field, inferred.data_type, inferred.nullable)
-            })
-            .collect::<Vec<_>>(),
-    ));
+    let output_schema = StdArc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+        OUTPUT_FIELD,
+        declared.clone(),
+        true,
+    )]));
     let bindings = vec![
         VmCompileBinding::readonly("input", StdArc::new(arrow_schema::Schema::empty())),
         VmCompileBinding::writeonly(CONSTANT_OUTPUT_NAMESPACE, output_schema.clone()),
@@ -1864,34 +1757,37 @@ pub(super) async fn evaluate_constant_expression_vm(
             RuntimeVmCompileError::ConstantExpressionRowCount,
         ));
     }
-    let output_field = FieldName::parse(OUTPUT_FIELD)
-        .assured("value is a language-defined constant output field name");
-    vm_output_value(&result.batch, 0, OUTPUT_FIELD)
-        .map_err(|reason| {
-            Report::new(RuntimeVmCompileError::ReadConstantOutput {
-                field: output_field,
-            })
-            .attach_printable(reason)
-        })?
-        .ok_or_else(|| Report::new(RuntimeVmCompileError::NullConstantExpression))
+    if let Some(side_error) = result.batch.errors().row(0).first() {
+        return Err(Report::new(
+            RuntimeVmCompileError::ConstantExpressionFailed {
+                code: side_error.code(),
+                span: side_error.span,
+            },
+        ));
+    }
+    vm_output_value(&result.batch, 0, OUTPUT_FIELD).change_context_lazy(|| {
+        RuntimeVmCompileError::ReadConstantOutput {
+            field: FieldName::parse(OUTPUT_FIELD)
+                .assured("value is a language-defined constant output field name"),
+        }
+    })
 }
 
 pub(super) fn compile_reorderer_program(
     processor: &ModelName,
-    input_relays: &[RelayName],
-    order_by: &[nervix_models::Expression],
-    input_schema: StdArc<arrow_schema::Schema>,
+    order_by: &crate::registry::ProcessorKeyPlan,
+    input_schema: &CompiledSchema,
     udfs: Option<&UdfExecutor>,
     vm_settings: nervix_vm::VmSettings,
 ) -> RuntimeVmCompileResult<CompiledReordererProgram> {
-    if order_by.is_empty() {
+    if order_by.schema.fields.is_empty() {
         return Err(Report::new(RuntimeVmCompileError::MissingReordererOrder {
             processor: processor.clone(),
         }));
     }
-    let compiled = compile_order_projection(
+    let compiled = compile_named_key_projection(
+        KeyProjectionKind::Reorderer,
         processor,
-        input_relays,
         order_by,
         input_schema,
         udfs,
@@ -1899,7 +1795,7 @@ pub(super) fn compile_reorderer_program(
     )?;
     Ok(CompiledReordererProgram {
         key_column_offset: 0,
-        key_count: order_by.len(),
+        key_count: order_by.schema.fields.len(),
         program: Arc::new(compiled.program),
         part_errors: compiled.part_errors,
     })
@@ -2229,29 +2125,7 @@ mod tests {
 
     #[test]
     fn key_projection_errors_carry_the_processor_kind_and_name() {
-        let processor = named::<ModelName>("ordered_messages");
-        let expressions = [expression("missing")];
         let input = test_schema(&[("value", nervix_models::ParseAsType::I64)]);
-        let error = compile_order_projection(
-            &processor,
-            &[],
-            &expressions,
-            input.arrow_schema(),
-            None,
-            nervix_vm::VmSettings::default(),
-        )
-        .expect_err("the reorderer requires an input relay");
-        let RuntimeVmCompileError::MissingKeyProjectionInput { target } = error.current_context()
-        else {
-            panic!("unexpected VM compile error: {error:#}");
-        };
-        assert_eq!(target.processor, processor);
-        assert_eq!(
-            error.to_string(),
-            "reorderer 'ordered_messages' BY requires at least one input relay"
-        );
-
-        let processor = named::<ModelName>("unique_messages");
         let key = test_key_plan(
             "SET key_value = input.missing",
             &[OptionalTestField {
@@ -2260,19 +2134,36 @@ mod tests {
                 optional: false,
             }],
         );
-        let error = compile_named_key_projection(
-            &processor,
-            &key,
-            &input,
-            None,
-            nervix_vm::VmSettings::default(),
-        )
-        .expect_err("an unknown key field must be rejected");
-        let RuntimeVmCompileError::InvalidKeyProjection { target } = error.current_context() else {
-            panic!("unexpected VM compile error: {error:#}");
-        };
-        assert!(matches!(target.kind, KeyProjectionKind::Deduplicator));
-        assert_eq!(target.processor, processor);
+        for (kind, processor, message) in [
+            (
+                KeyProjectionKind::Deduplicator,
+                "unique_messages",
+                "deduplicator 'unique_messages' DEDUPLICATE ON is invalid",
+            ),
+            (
+                KeyProjectionKind::Reorderer,
+                "ordered_messages",
+                "reorderer 'ordered_messages' BY is invalid",
+            ),
+        ] {
+            let processor = named::<ModelName>(processor);
+            let error = compile_named_key_projection(
+                kind,
+                &processor,
+                &key,
+                &input,
+                None,
+                nervix_vm::VmSettings::default(),
+            )
+            .expect_err("an unknown input field must be rejected");
+            let RuntimeVmCompileError::InvalidKeyProjection { target } = error.current_context()
+            else {
+                panic!("unexpected VM compile error: {error:#}");
+            };
+            assert_eq!(target.kind.clause(), kind.clause());
+            assert_eq!(target.processor, processor);
+            assert_eq!(error.to_string(), message);
+        }
     }
 
     #[test]
@@ -2299,6 +2190,7 @@ mod tests {
             ],
         );
         let compiled = compile_named_key_projection(
+            KeyProjectionKind::Deduplicator,
             &named("deduplicated"),
             &key,
             &input,
@@ -2335,13 +2227,12 @@ mod tests {
         let processor = named::<ModelName>("ordered_messages");
         let error = compile_reorderer_program(
             &processor,
-            &[],
-            &[],
-            StdArc::new(arrow_schema::Schema::empty()),
+            &test_key_plan("INHERIT ALL", &[]),
+            &test_schema(&[("value", ParseAsType::I64)]),
             None,
             nervix_vm::VmSettings::default(),
         )
-        .expect_err("a reorderer must declare at least one order expression");
+        .expect_err("a reorderer's key schema declares at least one field");
         let RuntimeVmCompileError::MissingReordererOrder {
             processor: actual_processor,
         } = error.current_context()

@@ -34,6 +34,7 @@ export NERVIX_CLIENT_C_TEST_ARTIFACTS := cargo_target_dir + "/client-conformance
 export NERVIX_CLIENT_CONFORMANCE_DIR := env("NERVIX_CLIENT_CONFORMANCE_DIR", cargo_target_dir + "/client-conformance")
 turmoil_failures := cargo_target_dir + "/turmoil-failures"
 coverage_tools_dir := cargo_target_dir + "/llvm-cov-tools"
+scenario_playwright_driver_dir := cargo_target_dir + "/llvm-cov-target/playwright-driver"
 explicit_recipe_jobs := num_jobs() || ""
 build_parallelism := quote(env("NERVIX_PARALLELISM_PYTHON", "python3")) + " " + quote(justfile_directory() / "scripts/build_parallelism.py")
 validation_step := build_parallelism + " step"
@@ -46,21 +47,34 @@ test_runner := build_parallelism + " runner"
 help:
     just --list
 
-# Build the pinned Kani driver with the configured compiler wrapper intact.
-install-kani:
+# Build the pinned Kani driver with the configured compiler wrapper intact. The sizing owner sizes
+# each Cargo invocation from the machine right before it starts, the verifier's own build included.
+install-kani: (run-with-jobs "install-kani-targets" "")
+
+[private]
+install-kani-targets:
     bash tools/kani/install.sh
 
 # Validate proof registrations without running the solver.
 validate-kani:
     {{ validation_step }} validate-kani -- python3 scripts/kani_runner.py validate
 
-# Verify the selected proof and retain typed evidence and the raw log under target/.
-test-kani filter="":
+# Verify the selected proof and retain typed evidence and the raw log under target/. The sizing
+# owner sizes each Cargo invocation from the machine right before it starts, including the builds
+# the verifier starts for each proof. The proofs run one at a time.
+test-kani filter="": (run-with-jobs "test-kani-targets" "" filter)
+
+[private]
+test-kani-targets filter="":
     python3 scripts/kani_runner.py test {{ quote(filter) }}
 
 # Verify every registered proof after the proof packages' unit tests, and also keep the run's
-# record at the given path, as the `kani` CI job does.
-test-kani-inventory record:
+# record at the given path, as the `kani` CI job does. The sizing owner sizes each Cargo invocation
+# from the machine right before it starts, and grants the unit tests their threads.
+test-kani-inventory record: (run-with-jobs "test-kani-inventory-targets" "" record)
+
+[private]
+test-kani-inventory-targets record:
     python3 scripts/kani_runner.py test --owner-tests --record {{ quote(record) }}
 
 # Judge a run record: every registered proof discovered and verified on the given revision of a
@@ -120,8 +134,8 @@ prepare-bolero-shard-targets shard: bolero-deps
 fuzz-plan count="3":
     python3 -m scripts.bolero plan {{ quote(count) }}
 
-# The registry and window properties share this declared server library and feature set.
-prepare-archive-counts-fuzz: (prepare-bolero "registry-archived-models")
+# The window count properties share this declared server library and feature set.
+prepare-archive-counts-fuzz: (prepare-bolero "runtime-window-archived-counts")
 
 # Run all registered properties with bounded randomized cases and source-adjacent corpus replay.
 # Native snapshot properties load the CPU runtime in their test process.
@@ -477,6 +491,14 @@ test-window-collection-recovery *args: build-deps build-plexus-format build-test
 # Measure the same focused recovery paths without building unrelated host bindings.
 coverage-window-collection-recovery output *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo llvm-cov --package nervix-scenarios --test scenarios --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- --input {{ quote(justfile_directory() / "tests/features/cluster/window_collection_recovery{,}.feature") }} {{ quote(args) }}
+# Native panics in real server processes: a panic in a detached task, a CPU or blocking job, the
+# main thread or an ordinary stop ends the process with one record and a failure status.
+test-native-panic *args: build-deps build-test-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/native_panic.feature {{ quote(args) }}
+
 # Node record cases: tags, detected properties and the record's lifecycle on in-process nodes,
 # and the refused start of one server process.
 test-node-record *args: build-deps build-test-cli
@@ -484,6 +506,15 @@ test-node-record *args: build-deps build-test-cli
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/node_record.feature {{ quote(args) }}
+
+# The native libraries a node loads before it serves: a node without ONNX Runtime refuses to start,
+# a FIPS server refuses a replacement library, and a ready server process's dynamic loader opens
+# no library while the node runs an inferencer.
+test-native-libraries *args: build-deps build-test-cli
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input tests/features/cluster/native_libraries.feature {{ quote(args) }}
 
 # Payloads that wait for a data-path permit instead of being refused: every ingestor
 # family, the transports kept connected meanwhile, and the planned stop that waits for them.
@@ -738,12 +769,12 @@ test-kafka-sign-in-high-fd: build-deps build-plexus-format build-test-cli build-
     python3 scripts/test_kafka_sign_in_high_fd.py
 
 # Exercise the WASM engine settings and guest limits through their server owners: the command
-# line, DESCRIBE CLUSTER, DESCRIBE WASM PROCESSOR, the registry's archived Models and the runtime.
+# line, DESCRIBE CLUSTER, DESCRIBE WASM PROCESSOR and the runtime.
 test-wasm-engine-owners *args: build-deps
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo test --package nervix-server --features testing --lib -- application::cli:: application::cluster_description application::describe_output registry::storage runtime::runtime_settings runtime::wasm {{ args }}
+    cargo test --package nervix-server --features testing --lib -- application::cli:: application::cluster_description application::describe_output runtime::runtime_settings runtime::wasm {{ args }}
 
 # Exercise TLS seeds and their command-line round trip through the production settings owner.
 test-outward-tls-seeds *args: build-deps
@@ -2251,7 +2282,9 @@ test-loom-qualification-targets shard="1/1": build-web-console
 # each invocation runs and leaves ignored, and the suite fails when a registered test did not run or
 # ran ignored, when an invariant ran unregistered, and when an invocation executed no test. Each
 # invocation's output stays under target/turmoil-suite.
-test-turmoil budget_seconds="480":
+# The thirty-minute suite bound covers all committed cases, including successful owner-transition
+# paths across the whole-node cases; each case keeps its own shorter simulation and wall bounds.
+test-turmoil budget_seconds="1800":
     #!/usr/bin/env bash
     set -euo pipefail
     python3 -m unittest --quiet scripts.tests.test_libtest_accounting
@@ -3374,6 +3407,7 @@ test-scenarios-coverage-binaries: test-scenarios-coverage-suite build-plexus-for
 test-scenarios-coverage-suite:
     eval "$(cargo llvm-cov show-env --sh 2>/dev/null)" && \
         CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/llvm-cov-target") }} \
+        PLAYWRIGHT_DRIVER_CACHE_DIR={{ quote(scenario_playwright_driver_dir) }} \
         cargo test --no-run --package nervix-scenarios --test scenarios
 
 # Run the scenario suite from the binaries `test-scenarios-coverage-build` left, and write the
@@ -3388,6 +3422,7 @@ test-scenarios-coverage-run: install-paced-simulation-python (install-client-pyt
     export NERVIX_PACED_SIMULATION_PYTHON={{ quote(cargo_target_dir + "/paced-simulation/python/bin/python") }}
     export NERVIX_CLIENT_LIBRARY={{ quote(cargo_target_dir + "/llvm-cov-target/debug/libnervix_client_ffi.so") }}
     export NERVIX_CLIENT_CONFORMANCE_DIR={{ quote(cargo_target_dir + "/client-conformance") }}
+    export PLAYWRIGHT_DRIVER_CACHE_DIR={{ quote(scenario_playwright_driver_dir) }}
     source <(CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/llvm-cov-target") }} cargo llvm-cov show-env --sh 2>/dev/null)
     just cargo_target_dir={{ quote(cargo_target_dir) }} test-client-python-api-run
     collection_dir="$(mktemp -d {{ quote(cargo_target_dir + "/paced-simulation-coverage.XXXXXX") }})"
@@ -3932,8 +3967,6 @@ coverage-archive-counts output="target/archive-counts.lcov": tests-deps
     cargo llvm-cov --no-report --package nervix-interconnect --lib
     cargo llvm-cov --no-report --package nervix-plexus --lib -- bolero_
     cargo llvm-cov --no-report --features testing --package nervix-server --lib -- \
-        registry::storage::tests
-    cargo llvm-cov --no-report --features testing --package nervix-server --lib -- \
         runtime::window_state::tests
     cargo llvm-cov --no-report --package nervix-scenarios --test scenarios -- \
         --input tests/features/runtime/session_subscription_options.feature \
@@ -3948,13 +3981,11 @@ coverage-archive-counts-tests-append output="target/archive-counts-tests.lcov":
     cargo llvm-cov --no-report --package nervix-consensus --lib
     cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }}
 
-# Retain the current package profiles while collecting both server archive owners.
+# Retain the current package profiles while collecting the server's window archive owner.
 coverage-archive-counts-server-append output="target/archive-counts.lcov": download-onnxruntime
     #!/usr/bin/env bash
     set -euo pipefail
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
-    cargo llvm-cov --no-clean --features testing --package nervix-server --lib -- \
-        registry::storage::tests
     cargo llvm-cov --no-clean --features testing --package nervix-server --lib -- \
         runtime::window_state::tests
     cargo llvm-cov report --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} \
@@ -4347,6 +4378,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
     cargo bench --profile dev --package nervix-server --bench state_replication --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench processor_branches --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench state_units --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_sketches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_collection --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_row_admission --features benchmarks -- --test
@@ -4374,8 +4406,8 @@ bench-admitted-work-executable executable *args:
     {{ quote(executable) }} {{ quote(args) }}
 
 # Measure one inferencer branch admitting a batch, from INPUTS through the model to its route's
-# dispatch: one message at a time, batched, and with STATE. Extra arguments are forwarded to
-# Criterion.
+# dispatch: one message at a time, batched, with STATE, and one message at a time in a session that
+# retains its working memory. Extra arguments are forwarded to Criterion.
 bench-inferencer *args: build-web-console download-onnxruntime generate-test-onnx
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo bench --package nervix-server --bench inferencer --features benchmarks -- {{ args }}
 
@@ -4384,6 +4416,12 @@ bench-inferencer *args: build-web-console download-onnxruntime generate-test-onn
 # otherwise idle host (benches/README.md), which another case beside it would distort.
 bench-inferencer-state-cluster: build-deps
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "benches/inferencer-state.feature") }} --concurrency 1 --retry 0 --suite-budget 15m
+
+# Time the callbacks of a WASM guest that keeps small and large state, with no replica and with one.
+# Its timed cases run one at a time, a test contract: each measures throughput and latency on an
+# otherwise idle host (benches/README.md), which another case beside it would distort.
+bench-wasm-state-cluster: build-deps
+    ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "benches/wasm-state.feature") }} --concurrency 1 --retry 0 --suite-budget 15m
 
 # Measure retained full emitter flushes; every iteration checks the delivered-row count.
 bench-emitter-flush *args: build-web-console
@@ -4444,6 +4482,12 @@ bench-relay-interaction *args: build-web-console
 # match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
+
+# Measure what a whole unit whose state a statement can change spends on each batch while no
+# statement runs on it: a deduplicator and a materialized relay, at 1, 16 and 256 rows. Extra
+# arguments are forwarded to Criterion.
+bench-state-units *args: build-web-console
+    cargo bench --package nervix-server --bench state_units --features benchmarks -- {{ args }}
 
 # Build the SIMD kernel crate's optimized unit-test binary for the x86-64-v3 payload the Docker
 # image ships, in its own target directory, so the generated instructions of each dispatch level can
@@ -4509,8 +4553,9 @@ client-wire-tls-cost output_dir="target/client-wire-tls-cost": build-web-console
         --retry 0
 
 # Measure runtime-state replication on the owner and on a replica: a Kafka offset commit its one
-# replica acknowledges, and the branch lifecycle check a replica makes before it installs each
-# branch checkpoint, for lifecycles of 16, 128 and 1,024 branches.
+# replica acknowledges, the branch lifecycle check a replica makes before it installs each branch
+# checkpoint, for lifecycles of 16, 128 and 1,024 branches, and a materialized relay unit's update
+# path, for a newer row of a branch it holds and for a branch's first row and its removal.
 bench-state-replication *args: build-web-console
     cargo bench --package nervix-server --bench state_replication --features benchmarks -- {{ args }}
 
@@ -4739,7 +4784,7 @@ clippy_language_packages_1 := ["nervix-plexus", "nervix-plexus-format", "nervix-
 
 clippy_language_packages_2 := ["nervix-benchmark", "nervix-cli", "nervix-client-ffi", "nervix-client-host", "nervix-client-jvm", "nervix-client-python", "nervix-client-ruby"]
 
-clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery"]
+clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-decimal", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery", "nervix-relay-slicing", "nervix-revision-installation"]
 
 clippy_foundation_packages_2 := [
     "nervix-arbitrary",
@@ -5028,7 +5073,7 @@ test-ratchet-audit *args:
 typed-ratchet-source-build:
     #!/usr/bin/env bash
     set -euo pipefail
-    source_toolchain="1.100"
+    source_toolchain={{ quote(rust_toolchain_version) }}
     if [[ -n "${NERVIX_NATIVE_COVERAGE_ATTEMPT:-}" ]]; then
         source_toolchain={{ quote(nightly_toolchain) }}
         export RUSTFLAGS={{ quote(nightly_rustflags) }}
@@ -5131,12 +5176,12 @@ test-typed-ratchet-docs:
 
 # Current API examples compile alongside their compile_fail counterparts on the product toolchain.
 test-typed-ratchet-product-docs:
-    cargo +1.100 test --package nervix-models --doc SettingDefinition
-    cargo +1.100 test --package nervix-primitives --doc expect_lint
-    cargo +1.100 test --package nervix-vm --doc FunctionInjector
-    cargo +1.100 test --package nervix-dns --doc DnsLookupReport
-    cargo +1.100 test --package nervix-recovery --doc Discarded
-    RUSTUP_TOOLCHAIN=1.100 just test-runtime-state-capabilities
+    cargo +{{ rust_toolchain_version }} test --package nervix-models --doc SettingDefinition
+    cargo +{{ rust_toolchain_version }} test --package nervix-primitives --doc expect_lint
+    cargo +{{ rust_toolchain_version }} test --package nervix-vm --doc FunctionInjector
+    cargo +{{ rust_toolchain_version }} test --package nervix-dns --doc DnsLookupReport
+    cargo +{{ rust_toolchain_version }} test --package nervix-recovery --doc Discarded
+    RUSTUP_TOOLCHAIN={{ rust_toolchain_version }} just test-runtime-state-capabilities
 
 qualify-typed-ratchet-cache: typed-ratchet-build
     #!/usr/bin/env bash
@@ -5161,12 +5206,12 @@ test-ratchet-runner *args:
 
 # Focused local tooling counters for patch review; the existing native producer collects CI.
 coverage-ratchet-runner *args:
-    CARGO_TARGET_DIR={{ cargo_target_dir }}/typed-ratchet/coverage cargo +1.100 llvm-cov test --manifest-path tools/nervix-lint/Cargo.toml --package nervix-ratchet --lib --test wrapper --test audit --test applicability --no-report -- {{ args }}
+    CARGO_TARGET_DIR={{ cargo_target_dir }}/typed-ratchet/coverage cargo +{{ rust_toolchain_version }} llvm-cov test --manifest-path tools/nervix-lint/Cargo.toml --package nervix-ratchet --lib --test wrapper --test audit --test applicability --no-report -- {{ args }}
     just coverage-ratchet-report-owner
 
 [private]
 coverage-ratchet-report-owner:
-    CARGO_TARGET_DIR={{ cargo_target_dir }}/typed-ratchet/coverage cargo +1.100 llvm-cov test --manifest-path tools/nervix-lint/Cargo.toml --package nervix-lint-report --lib --no-clean --no-default-ignore-filename-regex --lcov --output-path lcov-workspace.info
+    CARGO_TARGET_DIR={{ cargo_target_dir }}/typed-ratchet/coverage cargo +{{ rust_toolchain_version }} llvm-cov test --manifest-path tools/nervix-lint/Cargo.toml --package nervix-lint-report --lib --no-clean --no-default-ignore-filename-regex --lcov --output-path lcov-workspace.info
     # Cached objects name the isolated tooling workspace by its compiler source root.
     sed -i {{ quote("s|^SF:/src/|SF:" + justfile_directory() + "/tools/nervix-lint/|") }} lcov-workspace.info
     pwd -P > coverage-source-root.txt
@@ -5175,7 +5220,7 @@ coverage-ratchet-report-owner:
 ratchet-tests selection *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    runner_toolchain="1.100"
+    runner_toolchain={{ quote(rust_toolchain_version) }}
     if [[ -n "${NERVIX_NATIVE_COVERAGE_ATTEMPT:-}" ]]; then
         runner_toolchain={{ quote(nightly_toolchain) }}
         export RUSTFLAGS={{ quote(nightly_rustflags) }}
@@ -5201,7 +5246,7 @@ prepare-ratchet-contracts mode="ordinary": typed-ratchet-build
 build-ratchet-runner:
     #!/usr/bin/env bash
     set -euo pipefail
-    runner_toolchain="1.100"
+    runner_toolchain={{ quote(rust_toolchain_version) }}
     if [[ -n "${NERVIX_NATIVE_COVERAGE_ATTEMPT:-}" ]]; then
         runner_toolchain={{ quote(nightly_toolchain) }}
         export RUSTFLAGS={{ quote(nightly_rustflags) }}
@@ -5233,7 +5278,7 @@ coverage-typed-ratchet-python: typed-ratchet-source-build install-cargo-crap tes
     set -euo pipefail
     coverage=(uvx --from coverage==7.11.0 coverage)
     export COVERAGE_FILE="{{ cargo_target_dir }}/typed-ratchet/python.coverage"
-    "${coverage[@]}" run --branch --source=scripts.rust_source,scripts.check_typed_errors,scripts.check_clock_boundaries,scripts.native_coverage,scripts.bolero,scripts.bolero_rustc,scripts.bolero_coverage,scripts.build_web_console,scripts.build_parallelism,scripts.tests.test_bolero,scripts.tests.test_bolero_coverage -m unittest scripts.tests.test_validation_entrypoint scripts.tests.test_build_parallelism scripts.tests.test_check_typed_errors scripts.tests.test_clock_boundaries scripts.tests.test_native_coverage scripts.tests.test_bolero scripts.tests.test_bolero_coverage
+    "${coverage[@]}" run --branch --source=scripts.rust_source,scripts.check_typed_errors,scripts.check_panic_boundaries,scripts.check_clock_boundaries,scripts.native_coverage,scripts.bolero,scripts.bolero_rustc,scripts.bolero_coverage,scripts.build_web_console,scripts.build_parallelism,scripts.tests.test_bolero,scripts.tests.test_bolero_coverage -m unittest scripts.tests.test_validation_entrypoint scripts.tests.test_build_parallelism scripts.tests.test_check_typed_errors scripts.tests.test_check_panic_boundaries scripts.tests.test_clock_boundaries scripts.tests.test_native_coverage scripts.tests.test_bolero scripts.tests.test_bolero_coverage
     "${coverage[@]}" lcov -o "{{ cargo_target_dir }}/typed-ratchet/python.lcov"
     "${coverage[@]}" report
 
@@ -5241,7 +5286,7 @@ coverage-typed-ratchet-python: typed-ratchet-source-build install-cargo-crap tes
 validate jobs=explicit_recipe_jobs: (run-with-jobs "validate-targets" jobs)
 
 [private]
-validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies validate-parallelism ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module validate-kani
+validate-targets: fmt lint-targets validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-panic-boundaries validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies validate-parallelism ratchet validate-deloxide-applicability test-go-ci-tool validate-fips-module validate-kani
 
 # Check each connector as a consumer root. Cargo tree limits feature unification to that root;
 # the full workspace build alone can hide a missing resolver feature in a leaf connector.
@@ -5370,7 +5415,7 @@ validate-ci-shard-1: validate-ci-shard-1-checks
 validate-ci-shard-2: validate-ci-shard-2-checks ratchet validate-deloxide-applicability
 
 [private, parallel]
-validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies validate-parallelism test-go-ci-tool validate-fips-module validate-kani
+validate-ci-shard-1-checks: fmt-check validate-ci-shard-1-lints validate-skill validate-client-suites validate-plexus-docs validate-connector-capabilities validate-connector-matrix validate-clock-boundaries validate-typed-errors validate-panic-boundaries validate-primitive-boundary validate-execution-mode-dependencies validate-execution-mode-conflicts validate-dns-dependencies validate-parallelism test-go-ci-tool validate-fips-module validate-kani
 
 [private, parallel]
 validate-ci-shard-2-checks: validate-ci-shard-2-lints typed-ratchet-build typed-ratchet-source-build install-cargo-crap
@@ -5543,6 +5588,11 @@ coverage-parallelism-runner:
 # baseline to raise: any occurrence fails and names the rule.
 validate-typed-errors:
     {{ validation_step }} validate-typed-errors -- python3 -m scripts.check_typed_errors
+
+# A panic ends the process where it starts: no catch, rethrow or hook outside a declared panic
+# boundary, read from the source so inactive `cfg` code and macro bodies are checked as well.
+validate-panic-boundaries:
+    {{ validation_step }} validate-panic-boundaries -- python3 -m scripts.check_panic_boundaries
 
 # Install the product toolchain rust-toolchain.toml declares and the nightly with every component a
 # recipe uses: the analysis driver's compiler crates, the formatter, Clippy, Miri and the LLVM tools.
@@ -6065,6 +6115,16 @@ test-chaos-correlator-comparison:
 test-chaos-graceful-stop:
     exec bash scripts/chaos/tests/graceful-stop-self-test.sh
 
+# Run the stopped-intake option checks, its fixture generator and its verdict without the other external
+# harness checks.
+test-chaos-stopped-intake:
+    exec bash scripts/chaos/tests/stopped-intake-self-test.sh
+
+# Run the stopped-poll option checks, its answer generator, its Prometheus server and its verdict
+# without the other external harness checks.
+test-chaos-stopped-poll:
+    exec bash scripts/chaos/tests/stopped-poll-self-test.sh
+
 # Run the key-failures option checks, its fixture generator and its strict verdict with expected
 # failures without the other external harness checks.
 test-chaos-key-failures:
@@ -6079,6 +6139,150 @@ test-chaos-window-terminal:
 # verdict without the other external harness checks.
 test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
+
+# Run the moved-branch option checks, its record generator, its placement, its expected results, the
+# readings it names as lost, the moves it waits for, the branches it names as having come back and
+# its strict verdict without the other external harness checks.
+test-chaos-moved-branch:
+    exec bash scripts/chaos/tests/moved-branch-self-test.sh
+
+# Run the wasm-replica-loss option checks, its record generator, what it reads from a placement and
+# from its bursts, and its strict verdict without the other external harness checks.
+test-chaos-wasm-replica-loss:
+    exec bash scripts/chaos/tests/wasm-replica-loss-self-test.sh
+
+# Run the wasm-reset-owner-loss option checks, its rounds, the resets it asks for, how it recognizes
+# the server that took over, and its strict verdict without the other external harness checks.
+test-chaos-wasm-reset-owner-loss:
+    exec bash scripts/chaos/tests/wasm-reset-owner-loss-self-test.sh
+
+# Run the replaced-owner option checks, its record generator, the parts it gives the nodes, the lead
+# it requires of the former owner, its expected results and its strict verdict without the other
+# external harness checks.
+test-chaos-replaced-owner:
+    exec bash scripts/chaos/tests/replaced-owner-self-test.sh
+
+# Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
+# statements that place its graph and replace every state, its expected results and its strict verdict
+# without the other external harness checks.
+test-chaos-replaced-state:
+    exec bash scripts/chaos/tests/replaced-state-self-test.sh
+
+# Run the held-rows option checks, its burst generator and its strict verdict over the output of both
+# sources without the other external harness checks.
+test-chaos-held-rows:
+    exec bash scripts/chaos/tests/held-rows-self-test.sh
+
+# Run the relocated-chain option checks, its burst generator, its expected results, the readings it
+# names as lost and its strict verdict without the other external harness checks.
+test-chaos-relocated-chain:
+    exec bash scripts/chaos/tests/relocated-chain-self-test.sh
+
+# Run the credential-renewal option checks, its in-place file replacement, its certificate probe
+# against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
+# symptomatic and unjudgeable evidence, without the other external harness checks or Docker.
+test-chaos-credential-renewal:
+    exec bash scripts/chaos/tests/credential-renewal-self-test.sh
+
+# Run the database-failure option checks, its deployment overlays and its verdict without the other
+# external harness checks; rendering the overlays needs the Compose plugin but no daemon.
+test-chaos-database-failure:
+    exec bash scripts/chaos/tests/database-failure-self-test.sh
+
+# Check the per-node volume mounts and the evidence required to prove a fatal file write.
+test-chaos-node-file-failure:
+    exec bash scripts/chaos/tests/node-file-failure-self-test.sh
+
+# Run the observed-handoff option checks, its record generator and its verdict without the other
+# external harness checks.
+test-chaos-observed-handoff:
+    exec bash scripts/chaos/tests/observed-handoff-self-test.sh
+
+# Run the moved-partition option checks, its record generator, how it reads a drain's answer and its
+# strict verdict without the other external harness checks.
+test-chaos-moved-partition:
+    exec bash scripts/chaos/tests/moved-partition-self-test.sh
+
+# Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
+# reads and its strict verdict without the other external harness checks.
+test-chaos-traded-keys:
+    exec bash scripts/chaos/tests/traded-keys-self-test.sh
+
+# Run the new-keys option checks, the keys its late customers bring, how it reads what a drain moved,
+# the steps it records and its strict verdict without the other external harness checks.
+test-chaos-new-keys:
+    exec bash scripts/chaos/tests/new-keys-self-test.sh
+
+# Run the backup-moving-keys option checks, its record generator and expected orders, the placement
+# it relies on, the end of the change it reads and its strict verdict without the other external
+# harness checks.
+test-chaos-backup-moving-keys:
+    exec bash scripts/chaos/tests/backup-moving-keys-self-test.sh
+
+# Run the paused-endpoint option checks, its record generator, its client's posts mode and its verdict
+# without the other external harness checks.
+test-chaos-paused-endpoint:
+    exec bash scripts/chaos/tests/paused-endpoint-self-test.sh
+
+# Run the stopped-requests option checks, its record generator, its reading of a run's answers and its
+# verdict without the other external harness checks.
+test-chaos-stopped-requests:
+    exec bash scripts/chaos/tests/stopped-requests-self-test.sh
+
+# Run the stopped-confirmations option checks, its record generator, when it takes a round's records to
+# rest in the emitter, its reading of statements and positions and its verdict without the other
+# external harness checks.
+test-chaos-stopped-confirmations:
+    exec bash scripts/chaos/tests/stopped-confirmations-self-test.sh
+
+# Run the iceberg-commit-drop option checks, its record generator, its summaries of the endpoint's
+# answers and the drop's answer, its verdict, its Iceberg catalog client against a stub catalog and
+# the argument rules of its storage stall, without the other external harness checks or Docker.
+test-chaos-iceberg-commit-drop:
+    exec bash scripts/chaos/tests/iceberg-commit-drop-self-test.sh
+
+# Run the paused-subscriber option checks, its record generator, its client and transcript, the proof
+# that gossip gave the frozen node up and its strict verdict without the other external harness
+# checks.
+test-chaos-paused-subscriber:
+    exec bash scripts/chaos/tests/paused-subscriber-self-test.sh
+
+# Run the state-defaults option checks, its expected results and its strict verdict without the other
+# external harness checks.
+test-chaos-state-defaults:
+    exec bash scripts/chaos/tests/state-defaults-self-test.sh
+
+# Run the slow-replica option checks, its overlay, its expected results, its readings of the graph's
+# placement, the checkpoints and the hold, its strict verdict and the size rule of its storage
+# without the other external harness checks. Rendering the overlay needs the Docker CLI but no daemon.
+test-chaos-slow-replica:
+    exec bash scripts/chaos/tests/slow-replica-self-test.sh
+
+# Run the kept-connections option checks, its record generator, its statements, its client's
+# connections mode and its verdict without the other external harness checks.
+test-chaos-kept-connections:
+    exec bash scripts/chaos/tests/kept-connections-self-test.sh
+
+# Run the kept-records option checks, its record generator, its graph and deployment overlay, its load
+# against a stub publisher, its choice of the slow node, its reading of the pauses and its verdict
+# without the other external harness checks; rendering the overlay needs the Compose plugin but no daemon.
+test-chaos-kept-records:
+    exec bash scripts/chaos/tests/kept-records-self-test.sh
+
+# Run the crowded-relays option checks, its record generator, its graph and placement, its readings of
+# the small server and its verdict without the other external harness checks.
+test-chaos-crowded-relays:
+    exec bash scripts/chaos/tests/crowded-relays-self-test.sh
+
+# Run the many-rows option checks, its record generator, its graph and placement, its check that a
+# batch was too long to describe at once and its verdict without the other external harness checks.
+test-chaos-many-rows:
+    exec bash scripts/chaos/tests/many-rows-self-test.sh
+
+# Run the hostname-handover option checks, its record generator, its client's routes mode and its
+# verdict without the other external harness checks.
+test-chaos-hostname-handover:
+    exec bash scripts/chaos/tests/hostname-handover-self-test.sh
 
 # Retain shell coverage of the lifetimes verifier controls.
 coverage-chaos-lifetimes-verifiers:
@@ -6111,16 +6315,18 @@ coverage-chaos-rate-probe:
     fi
     kcov --clean --include-path={{ quote(invocation_directory() / "scripts/chaos/link-degradation.sh") }},{{ quote(invocation_directory() / "scripts/chaos/tests/rate-probe-self-test.sh") }} {{ quote(cargo_target_dir / "chaos-rate-probe-coverage") }} scripts/chaos/tests/rate-probe-self-test.sh
 
-# Regenerate the prebuilt WASM guest the stateful chaos scenarios upload, after a guest ABI change.
-# The chaos runner itself never builds guest code; `cargo test --package nervix-wasm` checks that
-# the checked-in module still equals what this writes.
+# Regenerate the prebuilt WASM guests the chaos scenarios upload, after a guest ABI change: the
+# branch-counting guest and the row-holding guest. The chaos runner itself never builds guest code;
+# `cargo test --package nervix-wasm` checks that each checked-in module still equals what this writes.
 chaos-wasm-fixture:
     cargo test --package nervix-wasm --test chaos_branch_counter -- --ignored write_the_branch_counter_module
+    cargo test --package nervix-wasm --test chaos_row_holder -- --ignored write_the_row_holder_module
 
-# Check that the checked-in chaos guest equals what `chaos-wasm-fixture` writes, and drive it through
-# the host for its per-branch counts and its restore from saved state, as `just test` does.
+# Check that both checked-in chaos guests equal what `chaos-wasm-fixture` writes, and drive each
+# through the host for its per-branch counts, the rows it holds and its restore from saved state, as
+# `just test` does.
 test-chaos-wasm-fixture:
-    cargo test --package nervix-wasm --test chaos_branch_counter
+    cargo test --package nervix-wasm --test chaos_branch_counter --test chaos_row_holder
 
 server *args: build-deps generate-dev-tls
     NERVIX_NODE_ID="${NERVIX_NODE_ID:-node-1}" \
@@ -6323,8 +6529,8 @@ generate-dev-tls:
     set -euo pipefail
     bash scripts/generate_dev_tls.sh
 
-generate-test-onnx output="tests/fixtures/onnx/simple_score.onnx" alternate_output="tests/fixtures/onnx/alternate_score.onnx" batch_output="tests/fixtures/onnx/batch_score.onnx" f64_output="tests/fixtures/onnx/f64_score.onnx" matrix_output="tests/fixtures/onnx/matrix_identity.onnx" dynamic_batch_output="tests/fixtures/onnx/dynamic_batch_score.onnx" scalar_output="tests/fixtures/onnx/scalar_identity.onnx" running_sum_output="tests/fixtures/onnx/running_sum.onnx" checked_running_sum_output="tests/fixtures/onnx/checked_running_sum.onnx" wide_running_sum_output="tests/fixtures/onnx/wide_running_sum.onnx" slow_score_output="tests/fixtures/onnx/slow_score.onnx":
-    python3 scripts/train_simple_onnx.py --output {{ output }} --alternate-output {{ alternate_output }} --batch-output {{ batch_output }} --f64-output {{ f64_output }} --matrix-output {{ matrix_output }} --dynamic-batch-output {{ dynamic_batch_output }} --scalar-output {{ scalar_output }} --running-sum-output {{ running_sum_output }} --checked-running-sum-output {{ checked_running_sum_output }} --wide-running-sum-output {{ wide_running_sum_output }} --slow-score-output {{ slow_score_output }}
+generate-test-onnx output="tests/fixtures/onnx/simple_score.onnx" alternate_output="tests/fixtures/onnx/alternate_score.onnx" batch_output="tests/fixtures/onnx/batch_score.onnx" f64_output="tests/fixtures/onnx/f64_score.onnx" matrix_output="tests/fixtures/onnx/matrix_identity.onnx" dynamic_batch_output="tests/fixtures/onnx/dynamic_batch_score.onnx" scalar_output="tests/fixtures/onnx/scalar_identity.onnx" running_sum_output="tests/fixtures/onnx/running_sum.onnx" checked_running_sum_output="tests/fixtures/onnx/checked_running_sum.onnx" paired_running_sum_output="tests/fixtures/onnx/paired_running_sum.onnx" wide_running_sum_output="tests/fixtures/onnx/wide_running_sum.onnx" slow_score_output="tests/fixtures/onnx/slow_score.onnx" table_score_output="tests/fixtures/onnx/table_score.onnx":
+    python3 scripts/train_simple_onnx.py --output {{ output }} --alternate-output {{ alternate_output }} --batch-output {{ batch_output }} --f64-output {{ f64_output }} --matrix-output {{ matrix_output }} --dynamic-batch-output {{ dynamic_batch_output }} --scalar-output {{ scalar_output }} --running-sum-output {{ running_sum_output }} --checked-running-sum-output {{ checked_running_sum_output }} --paired-running-sum-output {{ paired_running_sum_output }} --wide-running-sum-output {{ wide_running_sum_output }} --slow-score-output {{ slow_score_output }} --table-score-output {{ table_score_output }}
 
 # Install a CPU or CUDA 13 runtime. The `host` platform selects the current machine.
 download-onnxruntime flavor="cpu" platform="host":

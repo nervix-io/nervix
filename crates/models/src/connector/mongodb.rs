@@ -97,6 +97,15 @@ pub const MONGODB_NAMESPACE_MAX_BYTES: usize = 120;
 const MAX_COLLECTION_BYTES: usize = MONGODB_NAMESPACE_MAX_BYTES - 2;
 const _: () = assert!(MAX_COLLECTION_BYTES > 0);
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the BSON Decimal128 specification allows 34 coefficient digits"
+    )
+)]
+const DECIMAL128_PRECISION: u8 = 34;
+
 /// How a MongoDB write holds each mapped value as a native BSON value, at the top level and as the
 /// element of an array alike. A `U64` above the signed 64-bit range has no BSON integer and a BSON
 /// Date holds whole milliseconds, so values beyond those are refused; no BSON type holds a
@@ -138,6 +147,15 @@ pub const MONGODB_STORE_ENCODINGS: StoreEncodings = {
             E::Rejected {
                 reason: "no BSON type holds a DURATION losslessly",
             },
+        ),
+        ScalarEncoding::new(
+            S::Decimal,
+            E::narrowed(
+                "Decimal128",
+                StorePrecision::DecimalDigits {
+                    maximum: DECIMAL128_PRECISION,
+                },
+            ),
         ),
     ];
     StoreEncodings::new(VALUES, "Array", VALUES)

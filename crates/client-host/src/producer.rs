@@ -56,6 +56,11 @@ pub struct Producer {
 }
 
 impl Producer {
+    /// The session this was opened on, as the client boundary of a host's call on it poisons it.
+    pub fn boundary(&self) -> crate::SessionBoundary {
+        crate::SessionBoundary::of(&self.session)
+    }
+
     /// Opens a producer on `ingestor` of `domain`, blocking until the server answers.
     pub fn open(
         session: &Session,

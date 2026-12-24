@@ -120,9 +120,8 @@ rule is admitted; see [Node Rules](placement.md#node-rules).
 
 `tag('zone')` returns the exact `STRING` value of the `zone` tag, or null if the node has no such
 tag. It takes one literal `STRING` key. The `node` scope and `tag()` are available in selectors.
-Selectors accept field references from that scope. Match numeric operand types when comparing a
-count or byte size, for example `node.gpu.count >= CAST::<U64>(2)`. For the source and lifetime of each value, see
-[The Node Record](node-settings.md#the-node-record).
+Selectors accept field references from that scope, for example `node.gpu.count >= 2`. For the
+source and lifetime of each value, see [The Node Record](node-settings.md#the-node-record).
 
 ## Evaluation Model
 
@@ -176,7 +175,7 @@ Every builtin follows these rules unless its own description says otherwise:
 
 | Property | Contract |
 | --- | --- |
-| Types | Arguments are never converted implicitly. A function that accepts several types, such as `abs` over every numeric type, takes each of them as it is. |
+| Types | Arguments are never converted implicitly. A function that accepts several types, such as `abs` over every numeric type, takes each of them as it is. A number written as a literal [takes its type from its place](#types-of-number-literals). |
 | Nulls | A null argument produces a null result. `coalesce`, `nullif`, `concat`, `concat_ws`, `is_null`, `greatest`, and `least` define their own null handling, and a function can also yield null for present arguments where its description says so, such as `regexp_substr` without a match, `nth` past the end of a list, or `url_host` of a URL without a host. |
 | Optional results | A result is optional when any argument is. Equality and membership tests return required `BOOL`. `is_null`, `now`, `uuid_v4`, `uuid_v7`, and `read_headers` are never optional; `coalesce`, `greatest`, and `least` are optional only when every argument is; and `TRY_CAST`, `TRY_PARSE`, `JSON_VALUE`, `TRY_JSON_VALUE`, `nullif`, `LOOKUP_HASH_MAP`, `read_header`, `url_host`, `url_port`, `url_query`, `url_fragment`, `url_query_value`, the list functions `first`, `last`, `nth`, `sum`, `min`, `max`, and `mean`, and the [list statistics](#list-statistics) are always optional. An optional result initializes a required field only through an expression that is never null, such as `coalesce(<result>, <default>)`; assigning it directly is rejected when the statement is applied with `SET field '<field>' may be null but the output field is required`. |
 | Sensitivity | A result is sensitive when any argument is sensitive, including results such as `length(...)`, `is_null(...)`, and `count(...)` that do not contain the argument's value. A conditional is sensitive when its operand, any condition, or any result is. Literals and calls without arguments are not sensitive. Only `leak_sensitive(...)` removes sensitivity. |
@@ -223,6 +222,9 @@ the failed operation, and the message then takes its context's error handling:
   never holds it.
 - A failure in a session subscription's `WHERE` skips the record, and the session is told how many
   records the filter skipped.
+- A failure in the `WHERE` of `SHOW ... STATE` leaves the row out of the page. In the `WHERE` of
+  `DELETE ... STATE` it keeps every row of the row's branch: other branches go on, and the reply
+  names the branch by its fingerprint.
 - Inferencer `INPUTS` mappings fail before a route is selected and are offered to no error arm.
   Keep expressions that can fail out of them, or guard them with a conditional, a tolerant conversion, or
   `TRY_JSON_VALUE`.
@@ -242,12 +244,12 @@ message, the record reports the first. The scope is the one error record every e
 | `error.node` | `STRING` | The name of the node whose route failed, such as `enrich` |
 | `error.node_kind` | `STRING` | The kind of that node, such as `junction`, `emitter` or `window_processor` |
 | `error.external_code` | optional `STRING` | The outside system's own code for a refusal, such as a PostgreSQL SQLSTATE; null for every expression failure |
-| `error.message` | `STRING` | The message above. It never contains a value of the message, except as the [regular expressions](#regular-expressions) section describes |
+| `error.message` | `STRING` | The message above. It holds a value of the message in two cases only: a failed [conversion](#conversion-errors) shows a value that is not sensitive, and an invalid pattern is quoted as the [regular expressions](#regular-expressions) section describes |
 | `error.operation` | `STRING` | The clause that failed, such as `set`, `inherit`, `route_where`, `filter_where`, `source_where`, `values`, `invoke`, or a deduplicator's or reorderer's key, `deduplicate` or `reorder` |
 | `error.operation_index` | optional `U32` | The zero-based position of the failed assignment, counting `INHERIT` fields first, or of the failed `DEDUPLICATE ON` assignment in written order or `BY` key part, or null for a `WHERE` |
 | `error.fields` | `VEC<STRING>` | The assigned field, if any, and every field the failed expression reads |
 | `error.occurred_at` | `DATETIME` | The execution's domain time |
-| `error.payload` | optional `BYTES`, `SENSITIVE` | The bytes a transport payload's codec refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT` refused, offered to its ingestor's own arms; null for every expression failure |
+| `error.payload` | optional `BYTES`, `SENSITIVE` | The bytes a transport payload's codec refused (the value that failed, for a payload read value by value), those of a payload its `RATE LIMIT` refused, or the body of an HTTP poll's answer its `ON RESPONSE` arms refuse or cannot read, offered to its ingestor's own arms; null for every expression failure |
 
 Some failures belong to a batch rather than to a message: a UDF trap, an invalid UDF result, or a
 UDF that exceeds its watchdog, a failed key expression of `LOOKUP_HASH_MAP`, and a limit of a
@@ -268,14 +270,15 @@ names:
 | `BYTES` | `Binary` |
 | `DATETIME` | `Datetime`, or `Timestamp(Nanosecond, Some("+00:00"))` |
 | `DURATION` | `Duration`, or `Duration(Nanosecond)` |
+| `DECIMAL<p, s>` | `DECIMAL<p, s>`, or `Decimal128(p, s)` up to 38 digits and `Decimal256(p, s)` above |
 | `ARRAY`, `VEC` | `FixedSizeList(...)`, `List(...)`, or `Generic` |
 
 ## Literals
 
 | Literal | Type | Form |
 | --- | --- | --- |
-| Integer | `I64` | Decimal digits, such as `42`. A value above the largest `I64` is rejected. There is no negative literal: `-5` applies unary minus to `5` |
-| Float | `F64` | Decimal digits with a fraction, written as one word, such as `2.5`. An exponent, a leading `.`, a trailing `.`, and a space beside the `.`, as in `2 .5`, are not float literals; write `PARSE::<F64>('1e5')` |
+| Integer | an integer type [from its place](#types-of-number-literals), or `I64` | Decimal digits, such as `42`. A value above the largest `I64` is rejected. There is no negative literal: `-5` applies unary minus to `5` |
+| Float | `F32` or `F64` [from its place](#types-of-number-literals), or `F64` | Decimal digits with a fraction, written as one word, such as `2.5`. An exponent, a leading `.`, a trailing `.`, and a space beside the `.`, as in `2 .5`, are not float literals; write `PARSE::<F64>('1e5')` |
 | String | `STRING` | `'text'`, `"text"`, or dollar-quoted `$$text$$` and `$tag$text$tag$`, where the tag is letters, digits, and underscores. A quoted string cannot hold its own quote or a line break; a dollar-quoted string can hold anything but its closing delimiter, line breaks included. No escape sequence is interpreted, so `'a\nb'` is four characters |
 | Boolean | `BOOL` | `TRUE`, `FALSE`, in any letter case |
 | Duration | `DURATION` | One or more parts, each a number and its unit written right after it, such as `30s`, `250ms`, `1.5s` or `1h 30m`. See [Duration Literals](#duration-literals) |
@@ -284,16 +287,40 @@ names:
 A literal reads the same wherever its expression is written: in a statement, in a web console form,
 and in `nervix-cli subscribe --where`.
 
-Write a `DATETIME`, `BYTES`, NaN, or infinity value with the corresponding function.
-`PARSE::<DATETIME>('2024-02-29T12:00:00Z')`, `hex_decode('00ff')`, `PARSE::<F64>('NaN')`, or `PARSE::<F64>('inf')`.
+Write a `DATETIME`, `BYTES`, NaN, or infinity value with the corresponding function:
+`PARSE::<DATETIME>('2024-02-29T12:00:00Z')`, `hex_decode('00ff')`, `PARSE::<F64>('NaN')`, or
+`PARSE::<F64>('inf')`.
 Equality supplies the type of a bare `NULL` from the other operand and can decide `NULL = NULL`
 directly. A conditional without `ELSE` and an unsuccessful tolerant conversion produce typed nulls.
 
-Integer literals are `I64` and float literals `F64`, and operands are never converted, so a
-literal combined with a value of another width is written with a cast:
-`input.priority > CAST::<I32>(5)`, `bitwise_and(input.flags, CAST::<U16>(255))`, or `input.ratio * CAST::<F32>(0.5)`.
-Arguments that take a count of any integer type, such as the digits of `round` and the counts of
-the string and shift functions, accept an `I64` literal as it is.
+### Types Of Number Literals
+
+A number literal takes its type from its place, so it rarely needs a conversion. The type comes from
+
+- the declared field or emitter envelope property it fills, as the whole value or as a whole result
+  of an `IF` or `CASE`: `SET level = 5`;
+- the value beside it in a comparison, in arithmetic, in `IN`, in `BETWEEN`, or in a simple `CASE`:
+  `input.priority > 5`, `input.ratio * 0.5`, `input.level IN (1, 2)`;
+- another result of the same `IF` or `CASE`, another element of the same `[...]`, `array` or `vec`,
+  or another argument of the same `coalesce`, `nullif`, `greatest`, `least`, `clamp`,
+  `bitwise_and`, `bitwise_or` or `bitwise_xor`: `coalesce(input.count, 0)`;
+- the elements of the list `contains` searches, or the declared parameter of a UDF.
+
+An integer literal takes any integer type and a float literal takes `F32` or `F64`, never the other
+kind: compare an `F32` field with `1.0`, because `1` is refused. No literal is a `DECIMAL`, so a
+number written in the place of one is refused too. A number its type cannot hold refuses the
+statement, such as `integer literal 300 is out of range for UInt8`.
+
+Where nothing supplies a type, an integer literal is `I64` and a float literal is `F64`. That is so
+for the operand of a conversion, a value on its own in an emitter's `VALUES`, the whole argument of
+an aggregate, the scalar of a [`_scalar` list function](#list-arithmetic), and an inferencer's
+`INPUTS` and `INITIALIZE`. Write `CAST::<I32>(5)` for another type there. An argument that takes a
+count of any integer type, such as the digits of `round` or the count of a string or shift
+function, takes the literal as it is.
+
+Only a literal takes its type this way. A field or a result keeps its own, so
+`input.small = input.large` over a `U8` and an `I64` is refused; convert one of them with
+[`CAST`](#conversions).
 
 ### Duration Literals
 
@@ -332,9 +359,8 @@ Operators bind in this order, tightest first:
 
 `NOT` binds tighter than comparisons, so `NOT input.count > 5` negates `input.count` and is
 rejected with `operator Not is not valid for Int64`. Write `NOT (input.count > 5)` or
-`input.count <= 5`. The parentheses of a conversion delimit its whole operand. Write
-`CAST::<I8>(-128)` to convert the negative number, or `CAST::<STRING>(input.low + input.high)`
-to format the sum.
+`input.count <= 5`. The parentheses of a conversion delimit its whole operand, so
+`CAST::<STRING>(input.low + input.high)` formats the sum.
 
 Comparisons group from the left like the arithmetic operators, so `a = b = c` compares `a = b` with
 `c`, and `a < b < c` is rejected because `a < b` is a `BOOL`. A trailing comma is accepted in the
@@ -343,7 +369,7 @@ arguments of a call, the elements of an `IN` set, and the elements of `[...]`.
 ### Reserved Words
 
 These words are reserved in expressions: `WHERE`, `SET`, `INHERIT`, `ALL`, `EXCEPT`, `LEAK`,
-`SENSITIVE`, `INVOKE`, `AS`, `CAST`, `TRY_CAST`, `PARSE`, `TRY_PARSE`, `JSON_VALUE`, `TRY_JSON_VALUE`, `JSON_EXISTS`, `AND`, `OR`,
+`SENSITIVE`, `INVOKE`, `CAST`, `TRY_CAST`, `PARSE`, `TRY_PARSE`, `JSON_VALUE`, `TRY_JSON_VALUE`, `JSON_EXISTS`, `AND`, `OR`,
 `NOT`, `TRUE`, `FALSE`, `NULL`, `IF`, `CASE`, `WHEN`, `THEN`, `ELSE`, `END`, `IN`, `BETWEEN`, `IS`,
 `DISTINCT`, `FROM`, and `UDF`. Wherever a keyword could stand, a reserved word reads as that
 keyword, so a bare field, a call, or a `SET`, `DEFAULT` or `INHERIT` field named with one is written
@@ -475,8 +501,15 @@ A simple `CASE`, `IN`, and `nullif(a, b)` use the same equality rule. Use the
 [array and vector functions](#array-and-vector-functions) to compare elements of `ARRAY` and `VEC`.
 
 The ordering comparisons `<`, `<=`, `>`, and `>=` accept two numeric, `STRING`, `DATETIME`, or
-`DURATION` operands of the same exact type. A shorter duration orders before a longer one.
-An ordering comparison with a null operand returns null.
+`DURATION` operands of the same exact type, or two `DECIMAL` operands of any digits. A shorter
+duration orders before a longer one. An ordering comparison with a null operand returns null.
+
+Decimals are the one exception to the exact-type rule of comparisons: `=`, `!=`, `<`, `<=`, `>`,
+`>=` and `IS [NOT] DISTINCT FROM` compare two decimals of any digits by their numbers, exactly, so
+`19.9` of a `DECIMAL<10, 1>` equals `19.90` of a `DECIMAL<40, 4>`. Both operands must be
+decimals. When the comparison contains a written integer or float, the diagnostic suggests
+reading its original digits with `PARSE::<DECIMAL<p, s>>('…')`.
+See [Decimals](schemas-and-codecs.md#decimals).
 
 - `BYTES` values compare octet by octet. `STRING` values compare by Unicode code point,
   which is also the order of their UTF-8 bytes. String comparison is case-sensitive.
@@ -498,7 +531,7 @@ value lies in an inclusive range, and `<value> NOT BETWEEN <low> AND <high>` is 
 
 ```plexus,ignore
 input.status IN ('open', 'held')
-input.priority NOT IN (CAST::<I32>(1), CAST::<I32>(2))
+input.priority NOT IN (1, 2)
 input.weight BETWEEN 1.0 AND 50.0
 input.observed_at NOT BETWEEN input.window_start AND input.window_end
 ```
@@ -507,16 +540,17 @@ input.observed_at NOT BETWEEN input.window_start AND input.window_end
 
 A set lists its elements in parentheses, separated by commas. Every element is a constant.
 Use a literal, optionally negated with `-` or `NOT`, or convert a literal with a written type.
-For example, write `CAST::<I32>(-1)` or `PARSE::<DATETIME>('2026-01-01T00:00:00Z')`.
+For example, write `-1` or `PARSE::<DATETIME>('2026-01-01T00:00:00Z')`.
 Each element is evaluated once when the statement is validated. A bare `NULL` or a null
 produced by a tolerant conversion is a valid member. A failing conversion such as
 `CAST::<U8>(300)` refuses the statement. To test a value against other fields, compare it
 with `=` and combine the comparisons with `OR`.
 
-The operand may be a bare `NULL` or have any numeric type, `BOOL`, `STRING`, `DATETIME`, or
-`DURATION`. The operand and every element with a declared type must share that exact type.
-Integer literals are `I64` and float literals `F64`, so a set tested against an `I32` or `F32` value
-casts each numeric element, as in `input.priority IN (CAST::<I32>(1), CAST::<I32>(2), NULL)`.
+The operand may be a bare `NULL` or have any numeric type, `BOOL`, `STRING`, `DATETIME`,
+`DURATION`, or `DECIMAL`. The operand and every element with a declared type must share that exact
+type, which each number literal in the set takes, as in `input.priority IN (1, 2, NULL)`. A decimal
+operand takes decimal elements of any digits, each compared by its number. For example,
+`input.price IN (PARSE::<DECIMAL<10, 2>>('19.99'), NULL)` matches 19.99 or a null price.
 
 Membership always returns a required `BOOL`. A value is in the set if it equals any element.
 For example, `NULL IN (1, NULL)` is true and `NULL IN (1)` is false. `NOT IN` reverses that answer.
@@ -532,8 +566,9 @@ elements still costs each message one lookup.
 
 `x BETWEEN low AND high` is `x >= low AND x <= high` with `x` computed once, so an operand that fails
 reports its error once. The operand and both bounds must have one exact type: any numeric type,
-`STRING`, `DATETIME`, or `DURATION`, the types `<` orders. Both bounds are inclusive, and a range whose low bound
-is above its high bound holds no value; the bounds are never swapped.
+`STRING`, `DATETIME`, or `DURATION`, the types `<` orders, or decimals of any digits, which compare
+by their numbers. Both bounds are inclusive, and a range whose low bound is above its high bound
+holds no value; the bounds are never swapped.
 
 Nulls follow `AND`: a null operand makes the result null, and a null bound makes it null unless the
 comparison with the other bound is false, which makes it false. NaN lies in no range, so `BETWEEN`
@@ -548,11 +583,15 @@ The `AND` that closes a low bound belongs to the range, so `x BETWEEN 1 AND 5 AN
 `+`, `-`, `*`, `/`, and `%` over numbers require both operands to have the same exact numeric type,
 and the result has that type. Unary `-` applies to signed integer and floating-point operands; an
 unsigned operand is rejected with `operator Neg is not valid for UInt8`. A null operand makes the
-result null. Integer literals are `I64`, so `input.count + 1` over a `U32` field is rejected with
-`binary operator Add requires matching operand types, found UInt32 and Int64`; write
-`input.count + CAST::<U32>(1)`. `+` does not join text, which [`concat`](#string-functions) does. A
-`DURATION` and a `DATETIME` take only the operators [Duration And Datetime
-Arithmetic](#duration-and-datetime-arithmetic) lists.
+result null. A number literal takes the type of the other operand, so `input.count + 1` works over
+any integer field. Two fields of different types are rejected with `binary operator Add requires
+matching operand types, found UInt32 and Int64`; convert one of them with [`CAST`](#conversions).
+`+` does not join text, which [`concat`](#string-functions) does. A `DURATION` and a `DATETIME` take
+only the operators [Duration And Datetime Arithmetic](#duration-and-datetime-arithmetic) lists. A
+`DECIMAL` takes comparisons only: an arithmetic operator, a numeric or rounding function, an
+aggregate, or a list arithmetic function over a decimal is refused, an operator with `operator Add
+is not valid for Decimal128(10, 2) and Decimal128(10, 2): a DECIMAL takes comparisons only` and a
+function with its numeric-input refusal.
 
 Arithmetic is checked. An operation whose result its type cannot hold reports a per-message error
 and yields null for that message, instead of wrapping, saturating, or producing NaN or an infinity.
@@ -683,32 +722,38 @@ optional `TRY_` forms let a message continue when that conversion fails.
 | `PARSE` | `STRING` to any numeric type, `BOOL`, or `DATETIME` | Reports a `cast_failed` message error, such as `PARSE text '4x2' is not an integer` |
 | `TRY_PARSE` | Same as `PARSE` | Yields a typed null |
 
-Nervix checks the pair when it validates the statement. A cast of text to a number asks you to
-use `PARSE`. Parsing a value that already has a type other than `STRING` asks you to use `CAST`.
-Conversions between `BOOL` and `DATETIME`, and `PARSE` with a `STRING` result, are refused.
-A `BYTES` value only converts to itself. Use the bytes functions to read or write an encoding.
-A `DURATION` only converts to itself. [Durations As Whole Units](#durations-as-whole-units)
-describes the functions that convert between a duration and a count of units.
+The same functions convert [lists](#lists), element by element. Nervix checks the pair of types when
+it validates the statement, and [Pairs That Never Convert](#pairs-that-never-convert) lists what it
+refuses.
 
 ### Where The Type Comes From
 
-When a conversion is the whole value assigned to a declared field, the field supplies its type,
-as it does for a written `NULL`. The same type is available to each whole result arm of an
-`IF` or `CASE` in that position, including nested conditionals. This applies to route and
-error-arm assignments, branch keys, materialized-state defaults, and other declared assignments.
+You choose the result type of a conversion, and also of `JSON_VALUE` and `TRY_JSON_VALUE`
+([JSON Documents](#json-documents)) and of `SUM`, `AVG`, `sum` and `mean`
+([Result Types Of Totals](#result-types-of-totals)). One rule settles it for all of them: the
+declared field the call fills supplies the type, or you write it after the function's name.
+
+The field supplies the type when the call is the whole value assigned to it, or a whole result of an
+`IF` or `CASE` in that position, nested ones included. This applies to route and error-arm
+assignments, branch keys, materialized-state defaults, and every other declared assignment.
 
 ```plexus,ignore
 SET amount = PARSE(input.amount_text),
     level = IF input.valid THEN TRY_CAST(input.level) ELSE NULL END
 ```
 
-Write a type argument as `::<TYPE>` whenever the conversion is in a filter, a function argument,
-an operator operand, an `IN` set, or an emitter's `VALUES`. You can also write it for a whole
-assignment. The result must match the field's declared type exactly.
+Anywhere else, write the type as `::<TYPE>`: in a filter, a function argument, an operator operand,
+an `IN` set, or an emitter's `VALUES`. You can also write it for a whole assignment, where it must
+match the field's declared type exactly.
 
 ```plexus,ignore
 WHERE PARSE::<I64>(input.amount_text) > 100
 ```
+
+A call that has neither is refused when the statement is applied, with `PARSE needs a result type
+here. Write PARSE::<I64>(...) with the intended type`. Every other function has one result type, so
+a type written after its name is refused too, with `function 'abs' returns its one result type and
+takes no written type`.
 
 Types are case-insensitive. Use the scalar names from [Schemas And Codecs](schemas-and-codecs.md)
 or their long spellings, including `INT64`, `FLOAT32`, `BOOLEAN`, and `UTF8`. A list type uses
@@ -741,26 +786,31 @@ a conditional arm runs for the messages that select that arm.
 
 ### Scalar Values
 
-Nervix decides how a value converts, and it is strict: a value converts only when nothing is lost.
-Any other value fails the message, or gives NULL under a `TRY_` form. Floats are the one place a
-close value is accepted, because a float is approximate by nature: a number converted to `F32` or
-`F64` becomes the closest value that type holds, as in PostgreSQL. Casting a value to its own type
-returns it unchanged.
+Conversions are exact, with two rules for approximate float values. A number converted to `F32`
+or `F64` becomes the closest value the type holds. A float cast to `DECIMAL` rounds to the number
+of fractional digits the decimal holds. A refused value fails the message or gives `NULL` under a
+`TRY_` form. Casting a value to its own type returns it unchanged.
 
 **Converting a value with `CAST`**
 
 | To | Converts | Fails |
 | --- | --- | --- |
-| An integer type | An integer in range; a float that is a whole number in range; `BOOL` as `0` or `1`; a `DATETIME` as its count of nanoseconds since `1970-01-01T00:00:00Z`, in range | Anything else: a fraction, NaN, an infinity, a value out of range |
+| An integer type | An integer in range, a whole float or decimal in range, `BOOL` as `0` or `1`, or a `DATETIME` as its count of nanoseconds since `1970-01-01T00:00:00Z` in range | A fraction, NaN, an infinity, or a value out of range |
 | `F32`, `F64` | Any number, as the closest value of the type, large integers included; NaN and the infinities unchanged; `BOOL`; a `DATETIME` as its count of nanoseconds | A finite number too large for the type, and a nonzero number so small that the closest value is zero |
+| `DECIMAL<p, s>` | An integer or a decimal that fits exactly, or a finite float rounded to the target scale | A decimal with excess nonzero fractional digits, a result outside the target precision, NaN or an infinity |
 | `BOOL` | `0` and `1` | Every other number, NaN included |
 | `DATETIME` | A whole number of nanoseconds in range | A fraction, NaN, an infinity, a count out of range |
 | `STRING` | Every accepted value, written as below | Nothing |
 
 `CAST::<I32>(2.0)` is `2`, and `CAST::<I32>(2.9)` fails: write `floor`, `ceil`, `trunc` or `round`
-first to choose the whole number. `16777217` as `F32` is `16777216`, the closest `F32`.
-`CAST::<F32>(1e300)` fails, and so does `CAST::<F32>(1e-300)`, whose closest `F32` would be zero.
+first to choose the whole number. The integer `16777217` as `F32` is `16777216`, the closest `F32`.
+The `F64` value `1e300` fails as `F32`, and so does `1e-300`, whose closest `F32` would be zero.
 `CAST::<DATETIME>(1.5)` fails, because a `DATETIME` counts whole nanoseconds.
+
+To cast a float to `DECIMAL`, Nervix rounds the float's shortest text that reads back as the same
+float. An exact half rounds away from zero. `CAST::<DECIMAL<10, 2>>(1.005)` gives `1.01` and
+`CAST::<DECIMAL<10, 2>>(-2.345)` gives `-2.35`. Whole floats keep all the digits in their shortest
+text, including values such as `9007199254740991.0`.
 
 **Reading text with `PARSE`.** Surrounding spaces are never ignored, for any type.
 
@@ -768,6 +818,7 @@ first to choose the whole number. `16777217` as `F32` is `16777216`, the closest
 | --- | --- | --- | --- |
 | An integer type | An optional `+` or `-` and decimal digits; `-0` is `0`, also for an unsigned type | Anything else, `2.0`, `1e3` and `1_000` included | A number outside the type's range |
 | `F32`, `F64` | A decimal number with an optional sign, fraction and exponent, as the closest value; `NaN`, `inf` and `infinity` in any letter case with an optional sign | Anything else, `1,5` and `0x10` included | A number too large for the type, or nonzero and read as zero, such as `1e400` and `1e-400` |
+| `DECIMAL<p, s>` | An optional `+` or `-`, decimal digits and an optional point followed by digits. `19`, `+19.9` and `19.990` read as `19.00`, `19.90` and `19.99` at scale two | Exponents, missing digits on either side of the point, spaces, separators, NaN and infinities | A number outside the target precision or with excess nonzero fractional digits |
 | `BOOL` | `true` and `false`, in any letter case | Anything else, `t`, `yes` and `1` included | — |
 | `DATETIME` | An RFC 3339 date and time with a UTC offset, with `T` or a space between them, such as `2024-02-29T12:00:00Z` or `2024-02-29 13:00:00+01:00` | Anything else. Read other forms with [`parse_datetime`](#reading-text) | An instant outside the `DATETIME` range |
 
@@ -775,6 +826,7 @@ Casting a number, `BOOL`, or `DATETIME` to `STRING` writes it as follows, and `P
 these texts back as exactly the same value.
 
 - Integers use decimal digits and Boolean values use `true` or `false`.
+- A decimal uses every digit of its declared scale, as in `19.90` or `0.00`.
 - A float uses decimal without an exponent, with the fewest digits that read back as the same
   value. `1.0` is written `1`, `1e21` as `1` and 21 zeros, NaN as `NaN`, the infinities as
   `inf` and `-inf`, and negative zero as `-0`.
@@ -783,20 +835,21 @@ these texts back as exactly the same value.
 
 ### Conversion Errors
 
-A conversion error names the operation, what went wrong and the type in its Plexus spelling. Text
-that cannot be read, a number that does not fit, and a fraction where a whole number is needed
-are told apart, and the error code stays `cast_failed`, so error arms keep working:
+A conversion error has the kind `cast_failed`, and its message names the operation, what went wrong
+and the type in its Plexus spelling. Text that cannot be read, a number that does not fit, and a
+fraction where a whole number is needed are told apart:
 
 | Failure | Message |
 | --- | --- |
 | Text that does not read as the type | `PARSE text '4x2' is not an integer`, `PARSE text '1,5' is not a number`, `PARSE text 'yes' is not true or false`, `PARSE text 'yesterday' is not an RFC 3339 date and time` |
 | A number the type cannot hold | `PARSE number 300 does not fit U8`, `PARSE number 1e400 does not fit F64`, `CAST number NaN does not fit I32`, `CAST number 5 does not fit BOOL` |
 | A fraction where a whole number is needed | `CAST number 2.9 is not a whole number for I32`, `CAST number 1.5 is not a whole number for DATETIME` |
+| A fractional digit the decimal target cannot hold exactly | `PARSE number 19.999 would lose a fractional digit for DECIMAL<10, 2>` |
 | An instant the type cannot hold | `PARSE instant 2262-04-12T00:00:00Z does not fit DATETIME`, `CAST instant 2024-02-29T12:00:00+00:00 does not fit I32` |
 
 The error shows the value only when the operand is not sensitive. Nervix knows that when it
 validates the statement, from every field the operand reads: an operand that reads a sensitive
-field, or a field whose sensitivity is not declared, gives the same message without its value,
+field, or the result of a `LOOKUP_HASH_MAP`, gives the same message without its value,
 such as `PARSE text is not an integer`, and an operand wrapped in `leak_sensitive(...)` shows its
 value. A text is shown in single quotes, with a quote, a backslash or a control character escaped,
 and cut to its first 64 characters, followed by `…` when it was cut. A number read from text is
@@ -808,6 +861,10 @@ A constant element of an `IN` set converts by the same rules when Nervix validat
 and one that can never convert refuses the statement, such as
 `IN set element 2 cannot be evaluated: CAST number 300 does not fit U8`. A `TRY_` form there gives
 a null element instead.
+
+Write an exact decimal constant as `PARSE::<DECIMAL<10, 2>>('19.99')`. Plexus prepares constant
+decimal text with its program, including in filters, assignments, conditional arms and defaults.
+Invalid constant text fails at creation under `PARSE` and gives a typed null under `TRY_PARSE`.
 
 ### Lists
 
@@ -831,31 +888,80 @@ A list converts level by level, from its outermost container in:
 
 The innermost elements convert by the scalar conversion of their pair of types, with the rules the
 tables above give for each value. `PARSE::<VEC<I64>>(input.texts)` reads each string element as an
-integer and `CAST::<VEC<I8>>(input.counts)` fails for an integer outside the `I8` range. A list holds no null element, so
-a list one of whose elements does not convert, or one of whose `VEC`s, at any level, does not hold
-the length of the `ARRAY` it becomes, does not convert. `CAST` and `PARSE` report a per-message `cast_failed` error. The `TRY_` forms
-yield a typed null, and none of the forms fails the batch. The error names the first defect from the outermost level in,
-`CAST list of length 2 does not fit an ARRAY of length 3`, or else the first element that did not
-convert and why, as a scalar conversion error does, such as
-`PARSE list element: text 'x' is not an integer`. A null list converts to a typed null in each form,
-and an empty `VEC` converts to an empty `VEC`. A conversion keeps the list's nesting and the
-number of elements each of its values holds, and converting a list to its own type returns it
-unchanged.
+integer and `CAST::<VEC<I8>>(input.counts)` fails for an integer outside the `I8` range.
 
-Nervix refuses a list conversion that can never succeed with `unsupported_cast` when it validates
-the statement.
+A list holds no null element. It therefore fails as a whole when one of its elements does not
+convert, or when one of its `VEC`s, at any level, does not hold the length of the `ARRAY` it
+becomes. The error names the first defect from the outermost level in, `CAST list of length 2 does
+not fit an ARRAY of length 3`, or else the first element that did not convert and why, as a scalar
+conversion error does, such as `PARSE list element: text 'x' is not an integer`. As for a scalar,
+only that message fails, and a `TRY_` form yields a typed null instead.
+
+A null list converts to a typed null in each form, and an empty `VEC` converts to an empty `VEC`.
+A converted list keeps the sensitivity of its operand, and a converted `ARRAY` binds a fixed-shape
+inferencer input. `INPUTS { "matrix" DENSE TENSOR<F32>[2, 3] = CAST(input.rows) }` converts a
+`VEC<VEC<I64>>` with two rows of three into the declared tensor type.
+
+### Pairs That Never Convert
+
+Nervix refuses a conversion that can never succeed when it validates the statement, with the code
+`unsupported_cast` and the error of the first row that applies:
 
 | Conversion | Error |
 | --- | --- |
+| `PARSE` of a value that is not a `STRING` | `PARSE requires a STRING operand, found Int64. To convert a typed value, use CAST` |
+| `BYTES` to another type, or another type to `BYTES` | `BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions` |
+| `DURATION` to another type, or another type to `DURATION` | `a DURATION converts to no other type, and no other type converts to a DURATION` |
+| `DECIMAL` to or from `BOOL` or `DATETIME` | `DECIMAL cannot convert directly to or from BOOL or DATETIME` |
+| `PARSE` with a `STRING` result | `PARSE cannot return STRING` |
+| `CAST` of a `STRING` to another type | `to read a Int64 value from STRING, use PARSE` |
+| `BOOL` to `DATETIME`, or `DATETIME` to `BOOL` | `BOOL and DATETIME cannot be converted directly` |
 | A list to a scalar type, `STRING` included | `an ARRAY or VEC value converts only to an ARRAY or VEC type` |
 | A scalar to a list type | `only an ARRAY or VEC value converts to an ARRAY or VEC type` |
 | Lists nested to different depths | `an ARRAY or VEC value nested 1 deep converts only to a type nested 1 deep, found one nested 2 deep` |
 | `ARRAY`s of different lengths, at any level | `an ARRAY of length 2 never converts to an ARRAY of length 3` |
-| `BYTES` elements to another type, or other elements to `BYTES` | `BYTES conversions require bytes_from_utf8, bytes_to_utf8, base64 or hex functions` |
 
-A converted list keeps the sensitivity of its operand, and a converted `ARRAY` binds a fixed-shape
-inferencer input. `INPUTS { "matrix" DENSE TENSOR<F32>[2, 3] = CAST(input.rows) }` converts a
-`VEC<VEC<I64>>` with two rows of three into the declared tensor type.
+The scalar pairs are refused as the elements of a list too. The [bytes
+functions](#bytes-encodings-and-hashes) convert between `BYTES` and text, and [Durations As Whole
+Units](#durations-as-whole-units) describes the functions that convert between a duration and a
+count of units.
+
+## Result Types Of Totals
+
+`SUM` and `AVG` over the rows a [window](#window-aggregates) retains, and `sum` and `mean` over the
+elements of [one list](#array-and-vector-functions), return the type the author chooses, by the
+[rule of the conversions](#where-the-type-comes-from): the field the whole call fills supplies it,
+or it is written after the name. Every other aggregate and list function keeps its one result type.
+
+```plexus,ignore
+SET total   = SUM(input.small_count),
+    average = AVG(input.reading),
+    is_busy = SUM::<I64>(input.small_count) > 1000
+```
+
+If `total` is an `I64` and `small_count` a `U8`, the total of a busy window passes 255 without
+failing: it is added up exactly and returned as an `I64`.
+
+| Function | Of | Returns |
+| --- | --- | --- |
+| `SUM`, `sum` | an integer type | any integer type |
+| `SUM`, `sum` | `F32` or `F64` | `F32` or `F64` |
+| `AVG`, `mean` | any number type | `F32` or `F64` |
+
+Any other pair is refused when the statement is applied, and the refusal names the conversion that
+gives the type, such as `SUM of F64 values returns F32 or F64, not I64; convert the total with
+CAST` or `AVG returns F32 or F64, not I64; convert the average with CAST`.
+
+- **Exactness.** An integer total is added up exactly and checked against its result type when it
+  is read, so only a total that does not fit that type fails, with `SUM of the window does not fit
+  Int8` in a window and `integer sum overflowed` over a list. A floating-point result is the
+  closest value of its type, and one that is not finite in it fails. A list's `sum` in its own
+  floating-point type adds in that type; across `F32` and `F64` it adds in `F64` and rounds once.
+  An average is computed in `F64` and rounded to an `F32` result.
+- **Shared structures.** Totals of one argument share one window structure whatever result type
+  each chooses, and `AVG` keeps sharing its moments with the variances and standard deviations.
+- **Inspection.** `DESCRIBE WINDOW PROCESSOR` lists each `SUM` and `AVG` with the type it settled
+  on, such as `SUM::<I64>`, whether or not the author wrote it.
 
 ## JSON Documents
 
@@ -864,8 +970,8 @@ each naming a path to one value in the document:
 
 | Form | Result | A document or value that cannot be read |
 | --- | --- | --- |
-| `JSON_VALUE(<document>, '<path>' AS <type>)` | Optional `<type>` | Reports a per-message error that names the defect and yields null for that message, which takes the [error handling](#errors) of its context |
-| `TRY_JSON_VALUE(<document>, '<path>' AS <type>)` | Optional `<type>` | Yields a typed null, and the message continues without an error |
+| `JSON_VALUE[::<type>](<document>, '<path>')` | Optional `<type>` | Reports a per-message error that names the defect and yields null for that message, which takes the [error handling](#errors) of its context |
+| `TRY_JSON_VALUE[::<type>](<document>, '<path>')` | Optional `<type>` | Yields a typed null, and the message continues without an error |
 | `JSON_EXISTS(<document>, '<path>')` | `BOOL`, optional exactly when `<document>` is | Reports a per-message error, as `JSON_VALUE` does |
 
 `<document>` is any `STRING` expression; any other type rejects the statement when it is applied,
@@ -874,11 +980,16 @@ in all three forms and reports nothing. `<path>` is a string literal in single o
 parsed and checked when the statement is parsed, so a malformed path rejects the statement; see
 [Paths](#paths). `JSON_VALUE`, `TRY_JSON_VALUE`, and `JSON_EXISTS` are [reserved](#reserved-words).
 
+`JSON_VALUE` and `TRY_JSON_VALUE` take the `<type>` they read by the [rule of the
+conversions](#where-the-type-comes-from): the field the whole read fills supplies it, or it is
+written as `::<TYPE>` after the name.
+
 ```plexus,ignore
-SET customer_id = JSON_VALUE(input.payload, '$.customer.id' AS I64),
-    tags = JSON_VALUE(input.payload, '$.tags' AS VEC<STRING>),
-    first_quantity = TRY_JSON_VALUE(input.payload, '$.items[0].qty' AS U32),
+SET customer_id = JSON_VALUE(input.payload, '$.customer.id'),
+    tags = JSON_VALUE(input.payload, '$.tags'),
+    first_quantity = TRY_JSON_VALUE(input.payload, '$.items[0].qty'),
     has_note = JSON_EXISTS(input.payload, '$.note')
+WHERE JSON_VALUE::<I64>(input.payload, '$.customer.id') > 0
 ```
 
 A value read from a document keeps the document's sensitivity, as every function result does.
@@ -919,17 +1030,21 @@ otherwise, so `$["plain"]` appears as `$.plain`.
 
 ### Declared Types
 
-`<type>` is a scalar type written with the same spellings as in [Conversions](#conversions), or a
-`VEC<...>` or `ARRAY<..., n>` of declared types written as a schema field declares them, nested to
-any depth, such as `VEC<VEC<I32>>` or `ARRAY<F32, 2, 3>`, where `ARRAY<F32, 2, 3>` is two arrays of
-three and every fixed length is from 1 to 2,147,483,647. JSON has no date or byte type, so
-`DATETIME` and `BYTES`, including as elements, reject the statement with an error such as
+`<type>`, whether written or the type of the field the read fills, is a scalar type written with the
+same spellings as in [Conversions](#conversions), or a `VEC<...>` or `ARRAY<..., n>` of declared
+types written as a schema field declares them, nested to any depth, such as `VEC<VEC<I32>>` or
+`ARRAY<F32, 2, 3>`, where `ARRAY<F32, 2, 3>` is two arrays of three and every fixed length is from 1
+to 2,147,483,647. JSON has no date or byte type, so `DATETIME` and `BYTES`, including as elements,
+reject the statement with an error such as
 `JSON_VALUE cannot read DATETIME, which no JSON value is; read the text as STRING and convert it
-explicitly`; read the text as a `STRING` and convert it with [`parse_datetime`](#reading-text) or
-[`base64_decode`](#bytes-encodings-and-hashes). JSON has no duration either, and no function reads
-one from text, so `DURATION`, including as an element, rejects the statement with `JSON_VALUE cannot
-read DURATION, which no JSON value is`. A value is never converted between kinds: a number is
-not read as text, and text is not read as a number.
+explicitly`; read the text as a `STRING` and convert it with [`PARSE`](#scalar-values) or
+[`parse_datetime`](#reading-text) for a `DATETIME`, or with a [bytes
+function](#bytes-encodings-and-hashes) for `BYTES`. JSON has no duration either, and no function
+reads one from text, so `DURATION`, including as an element, rejects the statement with
+`JSON_VALUE cannot read DURATION, which no JSON value is`. A decimal, including a list element,
+reads the digits of a JSON number exactly. For example, `JSON_VALUE::<DECIMAL<10, 2>>(input.doc, '$.price')`
+reads `1.99e1` as `19.90` and refuses `19.999`. A value is never
+converted between kinds: a number is not read as text, and text is not read as a number.
 
 | Declared type | Reads | Fails for |
 | --- | --- | --- |
@@ -937,6 +1052,7 @@ not read as text, and text is not read as a number.
 | `STRING` | A JSON string, with its escapes decoded | Every other value, numbers included |
 | An integer type | A JSON number with no fractional part, so `2`, `2.0`, and `2e0` read as `2` | A number with a fractional part, a number outside the type's range, and every value that is not a number |
 | `F64` | A JSON number, as the nearest `F64` | Every value that is not a number |
+| `DECIMAL<p, s>` | A JSON number whose original digits fit the precision and scale exactly | A number with excess nonzero digits or a value of another kind |
 | `F32` | A JSON number, as the nearest `F32` | A number beyond the `F32` range, and every value that is not a number |
 | `VEC<type>` | A JSON array of any length, each element read as `type` | Every value that is not an array, and an array holding an element that `type` does not read |
 | `ARRAY<type, n>` | A JSON array of exactly `n` elements, each read as `type` | Every value that is not an array of `n` elements, and an array holding an element that `type` does not read |
@@ -949,8 +1065,10 @@ exponent, is read exactly across the whole 64-bit range. Every other number is r
 written as digits beyond the 64-bit range reads as the nearest `F64` too, so it is out of range for
 every integer type, except that the negative integers down to `-9223372036854776832` read as the
 `F64` `-2^63`, which is the smallest `I64`. A number whose magnitude is beyond the `F64` range, such
-as `1e400`, makes the document unreadable. `-0` reads as `0` for every type, and `-0.0` reads as `0`
-for an integer type and as `-0.0` for `F64`.
+as `1e400`, makes the document unreadable. A nonzero number whose nearest value is zero, such as
+`1e-400`, or `1e-300` as `F32`, reads as `0`, where a [conversion](#scalar-values) of the same text
+fails. `-0` reads as `0` for every type, and `-0.0` reads as `0` for an integer type and as `-0.0`
+for `F64`.
 
 ### Missing Values, JSON Null, And Failures
 
@@ -977,11 +1095,11 @@ JSON null; `JSON_EXISTS` tells the two apart. Test the forms together to classif
 failing the message:
 
 ```plexus,ignore
-SET amount = TRY_JSON_VALUE(input.payload, '$.amount' AS F64),
+SET amount = TRY_JSON_VALUE(input.payload, '$.amount'),
     amount_state = CASE
       WHEN is_null(input.payload) THEN 'no document'
-      WHEN NOT is_null(TRY_JSON_VALUE(input.payload, '$.amount' AS F64)) THEN 'read'
-      WHEN NOT is_null(TRY_JSON_VALUE(input.payload, '$.amount' AS STRING)) THEN 'text'
+      WHEN NOT is_null(TRY_JSON_VALUE::<F64>(input.payload, '$.amount')) THEN 'read'
+      WHEN NOT is_null(TRY_JSON_VALUE::<STRING>(input.payload, '$.amount')) THEN 'text'
       ELSE 'missing, null, or unreadable'
     END
 ```
@@ -989,11 +1107,10 @@ SET amount = TRY_JSON_VALUE(input.payload, '$.amount' AS F64),
 To tell a malformed document from a missing value, route the message through `JSON_EXISTS` or
 `JSON_VALUE` and read the error in an `ON EVALUATION ERROR` arm, where the error names the defect.
 
-As with `TRY_CAST`, the result of `TRY_JSON_VALUE` and `JSON_VALUE` is optional, so it initializes a
-required field only through an expression that is never null, such as
-`coalesce(TRY_JSON_VALUE(input.payload, '$.qty' AS U32), CAST::<U32>(0))`, and a statement that assigns
-it to a required field directly is rejected when it is applied. `TRY_JSON_VALUE` suppresses only the
-failures of reading its document: a failure of its document expression still fails the message.
+The result of both forms is optional, so it initializes a required field only through an expression
+that is never null, such as `coalesce(TRY_JSON_VALUE::<U32>(input.payload, '$.qty'), 0)`.
+`TRY_JSON_VALUE` suppresses only the failures of reading its document: a failure of its document
+expression still fails the message.
 
 ### Document Limits
 
@@ -1319,9 +1436,8 @@ reach a route whose error records leave the node, or write patterns as literals.
 
 `BYTES` values hold arbitrary octets, including zero and non UTF-8 bytes. These functions accept
 exact types, propagate nulls, and preserve sensitivity. An encoded or hashed sensitive input stays
-sensitive; emitting it still requires explicit leakage. A cast never converts between `BYTES` and
-`STRING`: `CAST::<BYTES>(input.raw)` is rejected with `BYTES conversions require bytes_from_utf8,
-bytes_to_utf8, base64 or hex functions`.
+sensitive; emitting it still requires explicit leakage. They are the only way between `BYTES` and
+text: `CAST` and `PARSE` [never convert](#pairs-that-never-convert) `BYTES`.
 
 | Function | Returns | Notes |
 | --- | --- | --- |
@@ -2034,7 +2150,7 @@ literal text and directives, field names, and the zone.
 arguments. `vec(a, b, ...)` constructs a `VEC`; `vec()` constructs an empty vector when it is the
 whole value assigned to a declared `VEC` field, which supplies its element type. Constructor
 elements must have exactly the same declared type, which may be any type, `BYTES`, `ARRAY`, and
-`VEC` included, so a literal element beside a narrower field is cast: `[input.low, CAST::<I32>(0)]`. If
+`VEC` included, and a number literal takes the type of the others, as in `[input.low, 0]`. If
 any element is null, the constructed container is null; schema elements themselves remain required.
 A fixed `ARRAY` has at least one element, so `[]` and `array()` are rejected.
 
@@ -2047,7 +2163,7 @@ including for binary functions when either container is null.
 | Function | Elements | Returns | Notes |
 | --- | --- | --- | --- |
 | `count(list)` | any | `I64` | Number of elements |
-| `sum(list)` | numeric | optional element type | Sum of the elements. An empty list returns null |
+| `sum(list)` | numeric | optional chosen type: any integer type for integer elements, `F32` or `F64` for floating-point ones | Sum of the elements. An empty list returns null. See [Result Types Of Totals](#result-types-of-totals) |
 | `first(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION`, `ARRAY`, `VEC` | optional element type | The first element, or null for an empty list |
 | `last(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION`, `ARRAY`, `VEC` | optional element type | The last element, or null for an empty list |
 | `nth(list, index)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION`, `ARRAY`, `VEC` | optional element type | The element at `index`, counting from `0`, or null when `index` is negative or past the end. `index` may be any integer type |
@@ -2059,7 +2175,7 @@ including for binary functions when either container is null.
 | `list_range(list, start, length)` | any | `VEC<element>` | Selects up to `length` consecutive elements, counting `start` from `0`: `list_range([10, 20, 30, 40], 1, 2)` is `[20, 30]`. A negative bound acts as zero, a `start` at or past the end or a zero `length` gives an empty `VEC`, and a `length` past the end stops there. A null bound returns null. Both bounds may be any integer type |
 | `concat(list, ...)` | any | `ARRAY` or `VEC` | Concatenates lists with one exact element type. All fixed arrays produce a fixed array whose width is their sum; any vector input produces a vector |
 | `min(list)`, `max(list)` | numeric, `BOOL`, `STRING`, `DATETIME`, `DURATION` | optional element type | Least or greatest element. Empty lists return null |
-| `mean(list)` | numeric | optional `F64` | Arithmetic mean. An empty list returns null; integer inputs round to `F64` for the calculation |
+| `mean(list)` | numeric | optional chosen `F32` or `F64` | Arithmetic mean. An empty list returns null; integer inputs round to `F64` for the calculation, and an `F32` result is the `F64` mean rounded to the closest `F32` |
 | `dot(left, right)` | numeric | element type | Dot product of two lists of one element type. Empty lists return zero. Integer multiplication and accumulation are checked at the element type |
 | `distance(left, right)` | numeric | `F64` | Euclidean distance of two lists of one element type. Empty lists return zero; integer inputs round to `F64` for the calculation |
 | `list_add(left, right)`, `list_sub(left, right)`, `list_mul(left, right)`, `list_div(left, right)` | numeric, including fixed nested `ARRAY`s | `ARRAY` or `VEC` | Element-wise arithmetic with exact matching element types and shapes |
@@ -2091,15 +2207,16 @@ other value. This differs from [`greatest` and `least`](#extrema) and from the w
 `MAX` aggregates, which treat both zeros as equal and order every NaN above every other value.
 Among equal elements, the first is returned.
 
-`sum` follows the arithmetic operators: an integer sum that overflows its type reports `integer sum
-overflowed` with the kind `overflow`, and a floating-point sum that is not finite reports
-`floating-point sum produced a non-finite result` with the kind `invalid_argument`. `dot` checks its
+`sum` adds integers exactly: a total that does not fit its result type reports `integer sum
+overflowed` with the kind `overflow`, and a floating-point sum that is not finite in its result
+type reports `floating-point sum produced a non-finite result` with the kind `invalid_argument`. `dot` checks its
 products and their sum at the element type, so a dot product of two `U8` lists fails once it
 reaches 256, with `integer dot product overflowed`. `dot` and `distance` require equal lengths in
 every message; a mismatch reports `invalid_argument`, `vector lengths differ: left has 3, right has
 2`, for that message. A non-finite `mean`, `dot`, or `distance` reports `invalid_argument`, such as
 `mean produced a non-finite result`; `mean` sums its elements in `F64` before it divides, so a sum
-beyond the `F64` range fails even where the mean itself would be finite. `contains` and `overlap`
+beyond the `F64` range fails even where the mean itself would be finite, and an `F32` mean beyond
+the `F32` range fails the same way. `contains` and `overlap`
 use the scalar equality contract: NaN equals no element, and positive and negative zero are equal.
 These functions compare exact element types; they never cast or stringify list elements. A list's
 element type or container changes only through an explicit [conversion](#lists).
@@ -2113,8 +2230,10 @@ A nested `VEC` is refused; inner `ARRAY` shapes must match exactly.
 
 The `_scalar` functions take a scalar of exactly the innermost numeric type, with the list on the
 left: `list_sub_scalar(values, adjustment)` subtracts `adjustment` from each value. They explicitly
-broadcast that scalar through every fixed dimension. A null list or scalar produces a null list.
-An empty vector produces an empty vector without evaluating an element operation.
+broadcast that scalar through every fixed dimension. The list does not give a literal its type, so
+write `list_mul_scalar(input.samples, CAST::<F32>(0.5))` to halve `F32` elements. A null list or
+scalar produces a null list. An empty vector produces an empty vector without evaluating an element
+operation.
 
 Each element follows its scalar operation: integer division truncates toward zero, integer
 arithmetic is checked, and floating arithmetic rejects a non-finite result. `list_abs` follows
@@ -2215,8 +2334,8 @@ with `... cannot retain BYTES in aggregate demand <n> argument <m>`.
 | `COUNT_IF(condition)` | `BOOL` | `I64` | never; counts rows whose condition is true |
 | `BOOL_AND(condition)` | `BOOL` | `BOOL` | no row has a condition |
 | `BOOL_OR(condition)` | `BOOL` | `BOOL` | no row has a condition |
-| `SUM(value)` | numeric | the argument's type | no row has a value |
-| `AVG(value)` | numeric | `F64` | no row has a value |
+| `SUM(value)` | numeric | the [chosen type](#result-types-of-totals): any integer type for integer arguments, `F32` or `F64` for floating-point ones | no row has a value |
+| `AVG(value)` | numeric | the chosen `F32` or `F64` | no row has a value |
 | `MIN(value)`, `MAX(value)` | numeric, `BOOL`, `STRING`, `DATETIME`, or `DURATION` | the argument's type | no row has a value |
 | `FIRST(value)`, `LAST(value)` | any | the argument's type | no row has a value |
 | `COLLECT_VEC(value)` | any required value | required `VEC<value type>` | never; a window emits only while it retains a row |
@@ -2256,7 +2375,7 @@ The [approximate sketches](#approximate-sketches) describe the last three table 
 
 **Nulls.** A row contributes to an aggregate only when every argument that aggregate reads is
 present, so a null argument contributes nothing. `COUNT` is the exception: it counts every retained
-row whatever its argument holds, so `SUM(input.amount) / COUNT(input.amount)` is not the mean of an
+row whatever its argument holds, so `SUM::<I64>(input.amount) / COUNT(input.amount)` is not the mean of an
 optional field; use `AVG`. A window emits only while it retains at least one row, so an aggregate
 whose arguments are all required always has a value, except the sample statistics and `CORR`, which
 can be undefined in any window. `COUNT`, `COUNT_IF`, `COLLECT_VEC`, `COLLECT_ARRAY`, `APPROX_COUNT_DISTINCT`, and `APPROX_TOP_K` are
@@ -2277,12 +2396,12 @@ deviations are the square roots of the matching variances. `CORR` is the Pearson
 within `[-1, 1]`.
 
 **Numerical behavior.** `COUNT`, `COUNT_IF`, `BOOL_AND`, `BOOL_OR`, and `SUM` over integers are
-exact: an integer `SUM` is accumulated without overflow and checked against its argument's type
-only when the window emits. `SUM` over floating-point values carries the rounding error of every
-addition beside the running total, and an `F32` `SUM` accumulates in `F64` and rounds to `F32` when
-it emits. `AVG`, the variances, standard deviations, covariances, and `CORR` convert each argument
+exact: an integer `SUM` is accumulated without overflow and checked against its result type only
+when the window emits. `SUM` over floating-point values carries the rounding error of every
+addition beside the running total, accumulates in `F64`, and rounds to an `F32` result when it
+emits. `AVG`, the variances, standard deviations, covariances, and `CORR` convert each argument
 to the nearest `F64` and keep centered moments, so a variance is never the difference of two large
-sums of squares. Admission computes a compensated mean and then centered second moments over each
+sums of squares; an `F32` `AVG` is the `F64` mean rounded to the closest `F32`. Admission computes a compensated mean and then centered second moments over each
 typed run; one merge combines that run with the retained aggregate. Floating-point results can
 vary slightly with run and SIMD lane grouping because addition and merging round in a different
 order. Integer sums and counts are independent of grouping. Stepping a window never subtracts a
@@ -2296,8 +2415,9 @@ when it would exceed the window's [`MAX STATE SIZE`](processors.md#window-proces
 A refused row is logged and not acknowledged, and no route's error arms receive it;
 a non-finite argument is reported by the first function, in alphabetical order, of the structure
 that reads it, such as `AVG requires finite floating-point arguments`. At emission, a `SUM` that
-does not fit its type, such as `SUM of the window does not fit Float32`, or a statistic that
-overflows `F64` fails that result: the failure is reported to the route's [error
+does not fit its result type, such as `SUM of the window does not fit Float32`, an `AVG` that does
+not fit `F32`, such as `AVG of the window does not fit Float32`, or a statistic that overflows
+`F64` fails that result: the failure is reported to the route's [error
 arms](processors.md#message-errors), no input row's acknowledgement is affected, since the window
 confirmed each row as it admitted it, the window keeps its rows and steps as after any result, and
 routes the window emitted before the failing one keep their output. The same rule applies when a
@@ -2310,14 +2430,16 @@ field's values. Wrap the aggregate, or its argument, in `leak_sensitive(...)` to
 field that is not sensitive.
 
 **Shared structures.** Aggregates of one route that can be answered from one structure over the same
-arguments share it: `AVG`, the variances, and the standard deviations of one argument share a
+arguments share it: `SUM` calls of one argument share a `sum` structure whatever result type each
+chooses; `AVG`, the variances, and the standard deviations of one argument share a
 `moments` structure; the covariances and `CORR` of one argument pair, in the same order, share
 `co_moments`; `COUNT_IF`, `BOOL_AND`, and `BOOL_OR` share a `truth_counter`; `ARG_MIN` and `ARG_MAX`
 share `arg_extremes`; `MIN` and `MAX` share `extremes`; `FIRST`, `LAST`, `COLLECT_VEC`, and `COLLECT_ARRAY` share a `sequence`;
 `APPROX_QUANTILE` calls with one argument and capacity share a `quantile_sketch`; and
 `PERCENTILE_LINEAR_HISTOGRAM` calls with one argument, bucket count, bounds, and delay share a
-`linear_histogram`. `DESCRIBE WINDOW PROCESSOR` lists every structure with the functions it serves
-and the arguments it reads.
+`linear_histogram`. `DESCRIBE WINDOW PROCESSOR` lists every structure with the functions it serves,
+each `SUM` and `AVG` with the result type it settled on, such as `SUM::<I64>`, and the arguments it
+reads.
 
 ### Linear Histogram Percentiles
 
@@ -2486,7 +2608,7 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | `[NOT] BETWEEN ... AND ...` | `BOOL` | [Ranges](#ranges) |
 | `IF ... END`, `CASE ... END` | the result type | [Conditional Expressions](#conditional-expressions) |
 | `CAST[::<type>](value)`, `TRY_CAST[::<type>](value)`, `PARSE[::<type>](text)`, `TRY_PARSE[::<type>](text)` | Declared or written type | [Conversions](#conversions) |
-| `JSON_VALUE`, `TRY_JSON_VALUE` | optional declared type | [JSON Documents](#json-documents) |
+| `JSON_VALUE[::<type>](document, path)`, `TRY_JSON_VALUE[::<type>](document, path)` | Optional declared or written type | [JSON Documents](#json-documents) |
 | `JSON_EXISTS` | `BOOL` | [JSON Documents](#json-documents) |
 | `coalesce`, `nullif` | `T` | [Null Handling](#null-handling) |
 | `is_null` | `BOOL`, never null | [Null Handling](#null-handling) |
@@ -2537,9 +2659,10 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | `list_reshape`, `list_transpose` | `ARRAY` | [Array And Vector Functions](#array-and-vector-functions) |
 | `list_flatten` | `ARRAY` or `VEC` | [Array And Vector Functions](#array-and-vector-functions) |
 | `count` over a list | `I64` | [Array And Vector Functions](#array-and-vector-functions) |
-| `sum`, `first`, `last`, `nth`, `min`, `max` over a list | optional element type | [Array And Vector Functions](#array-and-vector-functions) |
+| `sum[::<type>]` over a list | optional chosen integer, `F32` or `F64` type | [Result Types Of Totals](#result-types-of-totals) |
+| `first`, `last`, `nth`, `min`, `max` over a list | optional element type | [Array And Vector Functions](#array-and-vector-functions) |
 | `contains` over a list, `overlap` | `BOOL` | [Array And Vector Functions](#array-and-vector-functions) |
-| `mean` | optional `F64` | [Array And Vector Functions](#array-and-vector-functions) |
+| `mean[::<type>]` | optional chosen `F32` or `F64` | [Result Types Of Totals](#result-types-of-totals) |
 | `dot` | element type | [Array And Vector Functions](#array-and-vector-functions) |
 | `distance` | `F64` | [Array And Vector Functions](#array-and-vector-functions) |
 | `list_add`, `list_sub`, `list_mul`, `list_div` | `ARRAY` or `VEC` | [List Arithmetic](#list-arithmetic) |
@@ -2548,11 +2671,13 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | `list_argmin`, `list_argmax` | optional `I64` | [List Statistics](#list-statistics) |
 | `COUNT`, `COUNT_IF`, `APPROX_COUNT_DISTINCT` | `I64` | [Window Aggregates](#window-aggregates) |
 | `BOOL_AND`, `BOOL_OR` | `BOOL` | [Window Aggregates](#window-aggregates) |
-| `SUM`, `MIN`, `MAX`, `FIRST`, `LAST` | the argument's type | [Window Aggregates](#window-aggregates) |
+| `SUM[::<type>]` | chosen integer, `F32` or `F64` type | [Result Types Of Totals](#result-types-of-totals) |
+| `MIN`, `MAX`, `FIRST`, `LAST` | the argument's type | [Window Aggregates](#window-aggregates) |
 | `COLLECT_VEC` | required `VEC` of the argument's exact type | [Window Aggregates](#window-aggregates) |
 | `COLLECT_ARRAY` | required `ARRAY` of the argument's exact type and the count-only window width | [Window Aggregates](#window-aggregates) |
 | `ARG_MIN`, `ARG_MAX` | the value's type | [Window Aggregates](#window-aggregates) |
-| `AVG`, `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`, `COVAR_POP`, `COVAR_SAMP`, `CORR` | `F64` | [Window Aggregates](#window-aggregates) |
+| `AVG[::<type>]` | chosen `F32` or `F64` | [Result Types Of Totals](#result-types-of-totals) |
+| `VAR_POP`, `VAR_SAMP`, `STDDEV_POP`, `STDDEV_SAMP`, `COVAR_POP`, `COVAR_SAMP`, `CORR` | `F64` | [Window Aggregates](#window-aggregates) |
 | `PERCENTILE_LINEAR_HISTOGRAM` | `F64` | [Linear Histogram Percentiles](#linear-histogram-percentiles) |
 | `APPROX_QUANTILE` | `F64` | [Approximate Sketches](#approximate-sketches) |
 | `APPROX_TOP_K` | `VEC` of the value's type | [Approximate Sketches](#approximate-sketches) |
@@ -2646,8 +2771,8 @@ CREATE JUNCTION describe_access
         internal = ip_in_network(ip_unmap(output.client_address), '10.0.0.0/8'),
         host = url_host(input.url),
         campaign = url_query_value(input.url, 'utm_campaign'),
-        customer_id = TRY_JSON_VALUE(input.payload, '$.customer.id' AS I64),
-        tags = JSON_VALUE(input.payload, '$.tags' AS VEC<STRING>),
+        customer_id = TRY_JSON_VALUE(input.payload, '$.customer.id'),
+        tags = JSON_VALUE(input.payload, '$.tags'),
         logged_at = parse_datetime('%d/%b/%Y:%H:%M:%S %z', input.logged),
         local_hour = date_part('hour', output.logged_at, 'Europe/Berlin'),
         latency_band = CASE

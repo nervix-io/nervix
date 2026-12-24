@@ -1,7 +1,7 @@
 //! Layer: data plane.
-//! Owns: WASM processor guest state construction, the boundary a guest-state checkpoint has to
-//! reach, writing a checkpoint to stable storage, waiting for its replicas, and handoff restore
-//! validation.
+//! Owns: building the guest state of a WASM processor's branches from what this node holds, the
+//! check that this node still holds the lifetime and the ownership a save belongs to, and handoff
+//! restore validation.
 //! May depend on: replicated WASM guest state, the state store, compiled WASM modules and schedules.
 //! Must not know: control-plane transactions, Plexus parsing, or edge protocols.
 
@@ -13,7 +13,8 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "WASM state assignment and checkpoint setup bind the exact guest-state generation"
+        reason = "guest state is installed, resumed and proven restorable for one exact \
+                  guest-state generation"
     )
 )]
 
@@ -100,83 +101,6 @@ impl WasmRestoreProof<'_> {
 }
 
 impl Runtime {
-    /// Wait until every assigned replica has installed the branch lifecycle that authorizes a
-    /// branch checkpoint. A reset uses this before offering its first guest checkpoint, so a
-    /// replica can never reject that checkpoint merely because the lifecycle announcement raced
-    /// it. The wait registers for the next replica report before it reads what the replicas hold.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            lifecycle,
-            reason = "a state-generation reset confirms its branch lifecycle before publishing \
-                      the first guest save"
-        )
-    )]
-    pub(in crate::runtime) async fn confirm_branch_lru_checkpoint(
-        &self,
-        placement: &RuntimeStatePlacement,
-        lsm: u64,
-    ) -> error_stack::Result<(), StateReplicationError> {
-        let superseded = || {
-            Report::new(StateReplicationError::Superseded {
-                placement: placement.clone(),
-            })
-        };
-        let route = self
-            .inner
-            .state_replication_routing
-            .resolve(placement)
-            .ok_or_else(superseded)?;
-        if !route.is_current() {
-            return Err(superseded());
-        }
-        let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
-            return Ok(());
-        };
-        let state = route.state().ok_or_else(superseded)?;
-        let replication = state.replication();
-        let assigned = route
-            .owned_replicas(dispatcher.local_node_id())
-            .ok_or_else(superseded)?;
-        let WasmCheckpointBoundary::Replicas(mut replicas) =
-            WasmCheckpointBoundary::assigned(assigned)
-        else {
-            return Ok(());
-        };
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let progressed = replication.progress_signal().notified();
-            tokio::pin!(progressed);
-            progressed.as_mut().enable();
-            let assigned = route
-                .owned_replicas(dispatcher.local_node_id())
-                .ok_or_else(superseded)?;
-            replicas = replicas
-                .followed(WasmCheckpointBoundary::assigned(assigned))
-                .map_err(|shrunk| {
-                    Report::new(StateReplicationError::ReplicaPlanShrunk {
-                        placement: placement.clone(),
-                        lsm,
-                        required: shrunk.required,
-                        assigned: shrunk.assigned,
-                    })
-                })?;
-            let awaiting =
-                replication.with_progress(|progress| progress.awaiting(replicas.nodes(), lsm));
-            if awaiting.is_empty() {
-                return Ok(());
-            }
-            // A replica that is slow to confirm, while it lives, costs the reset latency: the
-            // recheck follows a replaced replica, and only a shrunk plan or a superseded route
-            // ends the wait.
-            let recheck = *self.inner.replica_confirmation_recheck.value();
-            nervix_primitives::select! {
-                _ = &mut progressed => {}
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Wait for replicas to hold a branch lifecycle (hybrid). https://app.clickup.com/t/86bd9gucu", sleep(recheck)) => {}
-            }
-        }
-    }
-
     pub(super) async fn prepare_ownership_handoff_wasm_guests(
         &self,
         domain: &DomainName,
@@ -327,24 +251,31 @@ impl Runtime {
         Ok(())
     }
 
-    /// The boundary a checkpoint of `state` captured now has to reach: this node's stable storage,
-    /// and the stable storage of every replica the committed schedule assigns to the processor.
+    /// Refuse a save of `state` once this node lost the lifetime or the ownership it belongs to.
+    /// The branch task asks before each save.
     ///
     /// A branch task can outlive the schedule it was built from: an owner replacement or a state
     /// transition publishes a new generation, or another owner, while its last callback is still
-    /// running. Nothing restores the lifetime a checkpoint of such a branch describes, so it is
-    /// refused before anything is persisted or replicated.
-    pub(in crate::runtime) fn wasm_checkpoint_boundary(
+    /// running. Nothing restores the lifetime a save of such a branch belongs to, so the save is
+    /// refused before anything offers or writes it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each guest save reads the assignment its branch resolved when it started"
+        )
+    )]
+    pub(in crate::runtime) fn check_wasm_state_authority(
         &self,
         state: &ReplicatedWasmProcessorState,
-    ) -> error_stack::Result<WasmCheckpointBoundary, StateReplicationError> {
-        let placement = &state.placement;
+    ) -> error_stack::Result<(), StateReplicationError> {
+        let placement = state.placement();
         let superseded = || {
             Report::new(StateReplicationError::Superseded {
                 placement: placement.clone(),
             })
         };
-        let assignment = state.assignment.load();
+        let assignment = state.assignment().load();
         let Some(assignment) = assignment.as_ref() else {
             return Err(superseded());
         };
@@ -354,7 +285,7 @@ impl Runtime {
         }
         let dispatcher = self.inner.remote_dispatcher.load();
         let Some(dispatcher) = dispatcher.as_deref() else {
-            return Ok(WasmCheckpointBoundary::LocalStorage);
+            return Ok(());
         };
         let Some(owners) = assignment.checkpoint_owners.as_ref() else {
             return Err(superseded());
@@ -362,81 +293,72 @@ impl Runtime {
         if !owners.executors.contains(dispatcher.local_node_id()) {
             return Err(superseded());
         }
-        Ok(WasmCheckpointBoundary::assigned(owners.replicas.clone()))
+        Ok(())
     }
 
-    /// Write a captured checkpoint to this node's stable storage, and offer it to the replicas its
-    /// boundary names once it is there.
-    pub(in crate::runtime) async fn persist_wasm_checkpoint(
-        &self,
-        state: &ReplicatedWasmProcessorState,
-        captured: CapturedWasmCheckpoint,
-    ) -> error_stack::Result<LocallyDurableWasmCheckpoint, StateReplicationError> {
-        let placement = &state.placement;
-        let revision = captured.revision();
-        let failed = || StateReplicationError::Persist {
-            placement: placement.clone(),
-            lsm: revision,
-        };
-        if self.inner.fault_injection.wasm_checkpoint_storage_fails() {
-            return Err(Report::new(failed()));
-        }
-        // A runtime without a state store, which only unit tests construct, has no stable storage
-        // for a checkpoint to reach.
-        if let Some(store) = self.inner.state_store.as_ref() {
-            store
-                .persist_wasm_checkpoint(placement, captured.saved())
-                .await
-                .change_context_lazy(failed)?;
-        }
-        let durable = state.record_locally_durable(captured);
-        if let WasmCheckpointBoundary::Replicas(_) = durable.boundary() {
-            self.announce_checkpoint(placement, state.replication(), revision);
-        }
-        Ok(durable)
-    }
-
-    /// Wait until every replica the checkpoint's boundary names holds it on its stable storage.
+    /// The guest state this node keeps in memory for `placement`, unless its disk has a newer copy.
     ///
-    /// The replicas follow the committed schedule while the checkpoint waits, so a replaced replica
-    /// is replaced in the wait, but a checkpoint never completes with fewer replicas than it was
-    /// captured for, and never after this node stopped executing the processor. A replica that is
-    /// slow to confirm, while it lives, costs the checkpoint latency and never fails it.
-    pub(in crate::runtime) async fn confirm_wasm_checkpoint(
+    /// The state of a branch that left its unit is on the disk alone. A node that lost the unit
+    /// keeps its own state under the history it owned the unit in, so whatever it stored of the
+    /// next owner's is newer.
+    fn resident_wasm_processor_state(
         &self,
-        state: &ReplicatedWasmProcessorState,
-        durable: LocallyDurableWasmCheckpoint,
-    ) -> error_stack::Result<CompletedWasmCheckpoint, StateReplicationError> {
-        let placement = &state.placement;
-        let revision = durable.revision();
-        let WasmCheckpointBoundary::Replicas(captured_replicas) = durable.boundary().clone() else {
-            return Ok(durable.completed());
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<Arc<ReplicatedWasmProcessorState>>, RuntimePersistenceError>
+    {
+        let Some(existing) = self.inner.replicated_wasm_processor_states.get(placement) else {
+            return Ok(None);
         };
-        let mut replicas = captured_replicas;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let progressed = state.replication().progress_signal().notified();
-            tokio::pin!(progressed);
-            progressed.as_mut().enable();
-            let assigned = self.wasm_checkpoint_boundary(state)?;
-            replicas = replicas.followed(assigned).map_err(|shrunk| {
-                Report::new(StateReplicationError::ReplicaPlanShrunk {
-                    placement: placement.clone(),
-                    lsm: revision,
-                    required: shrunk.required,
-                    assigned: shrunk.assigned,
-                })
-            })?;
-            let awaiting = state.replicas_awaiting(&replicas, revision);
-            if awaiting.is_empty() {
-                return Ok(durable.completed());
-            }
-            let recheck = *self.inner.replica_confirmation_recheck.value();
-            nervix_primitives::select! {
-                _ = &mut progressed => {}
-                _ = nervix_primitives::expect_lint!(nervix::undeclared_timer, "Wait for replicas to hold a WASM checkpoint (hybrid). https://app.clickup.com/t/86bd9gucu", sleep(recheck)) => {}
-            }
+        let existing = existing.clone();
+        let Some(resident) = existing.resident_revision() else {
+            return Ok(None);
+        };
+        if let Some(store) = self.inner.state_store.as_ref()
+            && store.latest_checkpoint_revision(placement)? > Some(resident)
+        {
+            return Ok(None);
         }
+        Ok(Some(existing))
+    }
+
+    /// The stored copy the guest state of `placement` starts from, read whole off the async
+    /// workers under a charge of its exact length: the one a transfer left, or the save of a branch
+    /// that left its unit and whose key returns. `None` when the branch goes on from the state in
+    /// memory, and when it starts from its stored copy as a restart does.
+    pub(in crate::runtime) async fn read_guest_copy(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> error_stack::Result<Option<ResumedCopy>, RuntimePersistenceError> {
+        if self.holds_transferred_copy(placement) {
+            return self.read_selected_copy(placement).await;
+        }
+        let returns = self
+            .inner
+            .replicated_wasm_processor_states
+            .contains_key(placement)
+            && self.resident_wasm_processor_state(placement)?.is_none();
+        if !returns {
+            return Ok(None);
+        }
+        let Some(store) = self.inner.state_store.as_ref() else {
+            return Ok(None);
+        };
+        let Some(stored) = store.selected_copy(placement)? else {
+            return Ok(None);
+        };
+        let capacity = self
+            .inner
+            .executor
+            .snapshot()
+            .restore_metadata_memory
+            .capacity_bytes;
+        if stored.metadata.length > capacity {
+            // No charge of the class could ever cover the copy, so it is read as a restart reads
+            // it.
+            return Ok(None);
+        }
+        drop(stored);
+        self.read_selected_copy(placement).await
     }
 
     #[cfg_attr(
@@ -455,7 +377,7 @@ impl Runtime {
     }
 
     /// [`Self::replicated_wasm_processor_state`] for the unit starting on this node, from
-    /// `resumed`, the copy a transfer left that the unit read with `read_transferred_copy`.
+    /// `resumed`, the copy the unit read with [`Self::read_guest_copy`].
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -469,22 +391,33 @@ impl Runtime {
         placement: RuntimeStatePlacement,
         resumed: Option<PersistedRuntimeStateEntry>,
     ) -> error_stack::Result<Arc<ReplicatedWasmProcessorState>, RuntimePersistenceError> {
-        let transferred = self.take_transferred_runtime_state(&placement, resumed)?;
-        if transferred.is_none()
-            && let Some(existing) = self.inner.replicated_wasm_processor_states.get(&placement)
+        let read = self.take_transferred_runtime_state(&placement, resumed)?;
+        let resident = if read.is_none() {
+            self.resident_wasm_processor_state(&placement)?
+        } else {
+            None
+        };
+        let current_history = placement.checkpoint_lineage.current();
+        if let Some(resident) = &resident
+            && resident.placement().checkpoint_lineage.current() == current_history
         {
-            return Ok(existing.clone());
+            return Ok(resident.clone());
         }
-        let initial = match transferred {
+        let initial = match read {
             Some(snapshot) => Some(snapshot),
             None => self.stored_runtime_state_snapshot(&placement)?,
         };
         let catalog = self.branch_checkpoint_catalog(&placement);
         let assignment = self.state_assignment_for_unit(&placement.unit_ref());
         let state = Arc::new(
-            ReplicatedWasmProcessorState::new(placement.clone(), initial, assignment)
+            ReplicatedWasmProcessorState::counted(placement.clone(), initial, assignment, self)
                 .cataloged(&catalog),
         );
+        if let Some(former) = &resident {
+            // The unit came back to this node without a copy newer than the one it kept. Going on
+            // in the kept state would stamp every new save with the history that ended.
+            state.carry_over(former);
+        }
         self.inner
             .replicated_wasm_processor_states
             .insert(placement.clone(), state.clone());
@@ -500,79 +433,17 @@ impl Runtime {
 mod tests {
     use nervix_execution::{CapacityWaits, Executor, MemoryClass};
     use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
-    use nervix_wasm::{WasmProcessorSchema, WasmRuntime, WasmRuntimeConfig};
-    use nonzero_ext::nonzero;
 
     use super::*;
+    use crate::runtime::test_fixtures::CountingGuest;
 
-    /// A guest whose `nervix_load_state` runs `load`, and whose every other export succeeds without
-    /// emitting anything.
-    fn guest(load: &str) -> String {
-        format!(
-            r#"
-            (module
-                (memory (export "memory") 1)
-                (func (export "nervix_buffer_ptr") (result i32) i32.const 1024)
-                (func (export "nervix_alloc") (param i32) (result i32) i32.const 1024)
-                (func (export "nervix_init") (param i32 i32) (result i32) i32.const 0)
-                (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
-                (func (export "nervix_process_batch") (param i32 i32) (result i32) i32.const 0)
-                (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
-                (func (export "nervix_flush") (result i32) i32.const 0)
-                (func (export "nervix_read_emit") (result i32) i32.const 0)
-                (func (export "nervix_dump_state") (result i32) i32.const 0)
-                (func (export "nervix_load_state") (param i32 i32) (result i32) {load})
-                (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
-                (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
-                (func (export "nervix_global_error_len") (result i32) i32.const 0)
-                (func (export "nervix_clear_global_error") (result i32) i32.const 0)
-            )
-            "#
-        )
-    }
-
-    async fn compiled(executor: &Executor, wat: String) -> WasmCompiledBranchProcessor {
-        let runtime = WasmRuntime::new(WasmRuntimeConfig::default())
-            .assured("the default WASM runtime configures");
-        let compiled = runtime
-            .compile_processor(executor, wat)
-            .await
-            .assured("the fixture module compiles");
-        WasmCompiledBranchProcessor {
-            compiled: Arc::new(compiled),
-        }
-    }
-
-    /// The proof of one unparametrized branch of `compiled`.
-    fn proof(compiled: &WasmCompiledBranchProcessor) -> WasmRestoreProof<'_> {
+    /// The proof of one unparametrized branch of `guest`.
+    fn proof(guest: &CountingGuest) -> WasmRestoreProof<'_> {
         WasmRestoreProof {
-            compiled,
-            module: WasmBranchModule {
-                processor: ModelName::parse("counting_guest").assured("a literal name"),
-                branch: None,
-                resource: ResourceId::new(
-                    DomainName::parse("events").assured("a literal domain"),
-                    ResourceName::parse("counting_guest").assured("a literal name"),
-                    1,
-                ),
-                file: "guest.wasm".to_string(),
-            },
-            limits: nervix_models::WasmProcessorLimits {
-                max_fuel: nonzero!(1_000_000u64),
-                max_memory_bytes: nonzero!(16_777_216u64),
-                max_table_elements: 0,
-            },
-            init: WasmBranchInit {
-                domain_name: "events".to_string(),
-                domain_type: "runtime".to_string(),
-                branch_key: None,
-                input_schema: WasmProcessorSchema {
-                    name: "counts".to_string(),
-                    fields: Vec::new(),
-                },
-                output_schemas: Vec::new(),
-            },
+            compiled: &guest.compiled,
+            module: guest.module.clone(),
+            limits: guest.limits,
+            init: guest.init.clone(),
             execution_now: Timestamp::from_unix_nanos(0),
         }
     }
@@ -580,6 +451,7 @@ mod tests {
     /// One branch's saved guest state, as the store keeps it.
     fn saved_copy() -> PersistedRuntimeStateEntry {
         PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 3,
             payload: b"saved counters".to_vec(),
         }
@@ -609,7 +481,7 @@ mod tests {
         let executor = Executor::default();
         let waits = CapacityWaits::new();
         let reporting = executor.reporting_waits_to(&waits);
-        let compiled = compiled(&executor, guest("i32.const 0")).await;
+        let guest = CountingGuest::compile(&executor, "i32.const 0", "i32.const 0").await;
         let copy = saved_copy();
         let length = u64::try_from(copy.payload.len()).assured("a fixture copy's length fits u64");
         let capacity = executor.memory(MemoryClass::StateRead).capacity_bytes;
@@ -618,7 +490,7 @@ mod tests {
             .assured("an idle class holds its whole capacity");
         let reads = AtomicU64::new(0);
 
-        let mut proved = std::pin::pin!(proof(&compiled).run(&reporting, length, || {
+        let mut proved = std::pin::pin!(proof(&guest).run(&reporting, length, || {
             read_copy(&reporting, &copy, &reads)
         }));
         nervix_primitives::select! {
@@ -650,12 +522,13 @@ mod tests {
     #[nervix_primitives::test]
     async fn a_restore_proof_whose_guest_outgrows_its_share_runs_again_within_a_larger_one() {
         let executor = Executor::default();
-        let compiled = compiled(&executor, guest("i32.const 4 memory.grow drop i32.const 0")).await;
+        let growing_load = "i32.const 4 memory.grow drop i32.const 0";
+        let guest = CountingGuest::compile(&executor, growing_load, "i32.const 0").await;
         let copy = saved_copy();
         let length = u64::try_from(copy.payload.len()).assured("a fixture copy's length fits u64");
         let reads = AtomicU64::new(0);
 
-        proof(&compiled)
+        proof(&guest)
             .run(&executor, length, || read_copy(&executor, &copy, &reads))
             .await
             .expect("the saved state restores within the larger share");

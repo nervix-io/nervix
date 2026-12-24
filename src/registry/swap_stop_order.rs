@@ -24,7 +24,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use meticulous::OptionExt as _;
-use nervix_models::{DomainSchedule, IngestorName, ModelKind, NodeRef, RelayAccess, RelayName};
+use nervix_models::{
+    DomainSchedule, IngestorName, ModelKind, NodeRef, RelayAccess, RelayName, RowAcknowledgement,
+};
 
 /// The order in which one entity swap stops the parts it replaces, so that no stopping part
 /// delivers into a relay the same swap already holds.
@@ -82,6 +84,24 @@ pub(super) struct RecordFlow<'schedule> {
     nodes: BTreeMap<NodeRef, RelayAccess<'schedule>>,
 }
 
+/// Where rows can be in a schedule while their source still waits for their acknowledgement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UnansweredRows<'schedule> {
+    /// The relays the rows travel through.
+    pub(super) relays: BTreeSet<&'schedule RelayName>,
+    /// The nodes that read one of those relays and can hold a row of it unanswered.
+    pub(super) holders: BTreeSet<NodeRef>,
+}
+
+/// What lies behind one node of a schedule: everything the rows it writes can reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Downstream<'schedule> {
+    /// The relays the rows, or rows made from them, travel through.
+    pub(super) relays: BTreeSet<&'schedule RelayName>,
+    /// The nodes that take their work from one of those relays.
+    pub(super) readers: BTreeSet<NodeRef>,
+}
+
 impl<'schedule> RecordFlow<'schedule> {
     pub(super) fn of(schedule: &'schedule DomainSchedule) -> Self {
         let mut nodes = BTreeMap::new();
@@ -96,6 +116,14 @@ impl<'schedule> RecordFlow<'schedule> {
         self.nodes
             .get(node)
             .verified("every node an order of this flow names is a node of its schedule")
+    }
+
+    /// Whether `node` takes its work from `relay`. A node this schedule lacks takes none.
+    pub(super) fn reads(&self, node: &NodeRef, relay: &RelayName) -> bool {
+        match self.nodes.get(node) {
+            Some(access) => access.intake().any(|read| read == relay),
+            None => false,
+        }
     }
 
     /// Every node that writes rows into one of `relays`, whichever way it writes them.
@@ -132,6 +160,119 @@ impl<'schedule> RecordFlow<'schedule> {
             }
         }
         leading
+    }
+
+    /// Every relay whose rows a node carries on into one of `held`, through any number of nodes after
+    /// it, where `stays` says that the hold leaves the node in place for the rows of that relay. What
+    /// such a relay still has to hand on waits behind the node once the hold closed the relay further
+    /// down.
+    pub(super) fn relays_carried_into<'a>(
+        &'a self,
+        held: &'a [RelayName],
+        stays: impl Fn(&NodeRef, &RelayName) -> bool,
+    ) -> BTreeSet<&'a RelayName> {
+        let leading = self.relays_leading_into(held);
+        let mut carried = BTreeSet::new();
+        for node in self.writers_into(&leading) {
+            for relay in &self.access(node).record_inputs {
+                if stays(node, relay) {
+                    carried.insert(*relay);
+                }
+            }
+        }
+        carried
+    }
+
+    /// Every relay a row can travel on from into one of `held` through a node that `stays`, and so
+    /// can wait in that node for the relay the hold closed.
+    pub(super) fn relays_leading_through<'a>(
+        &'a self,
+        held: &'a [RelayName],
+        stays: impl Fn(&NodeRef) -> bool,
+    ) -> BTreeSet<&'a RelayName> {
+        let leading = self.relays_leading_into(held);
+        let mut through = BTreeSet::new();
+        for node in self.upstream_first().iter().rev() {
+            let access = self.access(node);
+            let passes_on = |relays: &BTreeSet<&RelayName>| {
+                access
+                    .writes
+                    .iter()
+                    .any(|write| relays.contains(write.relay))
+            };
+            if passes_on(&through) || (passes_on(&leading) && stays(node)) {
+                through.extend(access.intake());
+            }
+        }
+        through
+    }
+
+    /// Where the rows `sources` write can be while `sources` still wait for their acknowledgement:
+    /// the relays they travel through, and the nodes that hold a row until they answer for it or
+    /// hand on a row of their own that carries its acknowledgement.
+    ///
+    /// Nothing behind a `DETACHED` reader counts, since the relay answers for a row as it hands the
+    /// row over, nor behind a terminal node, whose own rows answer for nothing it read. A record an
+    /// error arm sends is a new row too.
+    pub(super) fn unanswered_rows_of(
+        &self,
+        sources: &BTreeSet<NodeRef>,
+    ) -> UnansweredRows<'schedule> {
+        let mut relays = BTreeSet::new();
+        let mut holders = BTreeSet::new();
+        for node in self.upstream_first() {
+            let access = self.access(&node);
+            if sources.contains(&node) {
+                for write in &access.writes {
+                    if write.way.carries_acknowledgement_on() {
+                        relays.insert(write.relay);
+                    }
+                }
+                continue;
+            }
+            let hands_on = match access.acknowledgement {
+                RowAcknowledgement::NoRows | RowAcknowledgement::AnsweredByRelay => continue,
+                RowAcknowledgement::EndsHere => false,
+                RowAcknowledgement::PassedOn => true,
+            };
+            if !access
+                .record_inputs
+                .iter()
+                .any(|relay| relays.contains(relay))
+            {
+                continue;
+            }
+            holders.insert(node.clone());
+            if !hands_on {
+                continue;
+            }
+            for write in &access.writes {
+                let carries = write.carries.iter().any(|relay| relays.contains(relay));
+                if carries && write.way.carries_acknowledgement_on() {
+                    relays.insert(write.relay);
+                }
+            }
+        }
+        UnansweredRows { relays, holders }
+    }
+
+    /// What the rows `source` writes can reach, through any number of nodes. Whatever takes its work
+    /// from a relay they reach may write because of them, whichever of its inputs they came from.
+    pub(super) fn downstream_of(&self, source: &NodeRef) -> Downstream<'schedule> {
+        let mut relays = BTreeSet::new();
+        let mut readers = BTreeSet::new();
+        for node in self.upstream_first() {
+            let access = self.access(&node);
+            if access.intake().any(|relay| relays.contains(relay)) {
+                readers.insert(node);
+            } else if node != *source {
+                continue;
+            }
+            for write in &access.writes {
+                relays.insert(write.relay);
+            }
+        }
+        Downstream { relays, readers }
     }
 
     /// Every node whose rows reach one of `held`: a node that delivers into one of them, and every

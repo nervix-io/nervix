@@ -57,6 +57,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders_deduped
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_body_codec
         INHERIT order_id, amount_cents
@@ -205,6 +210,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_ref_codec
         INHERIT region, order_id
@@ -212,6 +222,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER diverted FROM order_errors
         TO sink_api
           METHOD 'POST' PATH '/errors'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_error_codec
         INHERIT ALL
@@ -318,6 +333,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -388,6 +408,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -436,6 +461,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -500,6 +530,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -607,6 +642,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_ref_codec
         INHERIT region, order_id
@@ -750,6 +790,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_ref_codec
         INHERIT region, order_id
@@ -876,6 +921,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -949,6 +999,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -1001,6 +1056,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -1056,6 +1116,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -1129,6 +1194,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -1180,6 +1250,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           WITHOUT BODY
         FLUSH IMMEDIATE;
@@ -1236,6 +1311,93 @@ Feature: Client ingestors
       | region | order_id |
       | us     | o-2      |
     Then batch "after socket loss" completes
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  # The alteration waits for the response the receiver holds, and the ingestor admits nothing
+  # meanwhile. When the session ends, the first batch was sent and has no outcome, and the client
+  # still holds the second. The alteration keeps the ingestor's contract, so the producer goes on.
+  @client_ingestor @client_io_03_producer @client_io_03_socket_loss
+  Scenario Outline: A batch that was not sent before its session was lost is sent once by the restored producer
+    Given HTTP receiver "emitter" is running
+    And HTTP receiver "emitter" answers with
+      """
+      hold response until released
+      """
+    And HTTP receiver "emitter" answers unscripted requests with "respond 200"
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE SCHEMA order_in (region STRING, order_id STRING);
+      CREATE JAQ JSON CODEC order_codec TO SCHEMA order_in
+        WITH JAQ TRANSFORMATIONS ON EMITTING '.';
+      CREATE RELAY orders SCHEMA order_in UNPARAMETRIZED;
+      CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA order_in
+        MODE ACK PARALLEL MAX 4 ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH EACH 1h MAX BATCH SIZE 1MiB;
+      CREATE HTTP CLIENT sink_api CONFIG {
+        'endpoint' = '{{http_receiver.emitter}}', 'timeout_ms' = 60000
+      };
+      CREATE HTTP REQUEST EMITTER published FROM orders
+        TO sink_api
+          METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE ANY REFUSED
+          MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
+          ENCODE USING order_codec
+        INHERIT ALL
+        FLUSH IMMEDIATE;
+      START;
+      """
+    Then the current leader node is saved as placeholder "leader"
+    Given the gRPC endpoint of node "{{leader}}" is forwarded from fixture address "127.0.0.1"
+    And client "app" is connected to "{{forwarded_grpc}}" with cluster seeds
+    When client "app" opens producer "orders" on ingestor "orders_in" expecting fields "region STRING, order_id STRING"
+    And producer "orders" submits batch "sent" with rows
+      | region | order_id |
+      | eu     | o-1      |
+    Then within "30s" the leader node describes ingestor "orders_in" with
+      """
+      admitted batches: 1
+      """
+    Given client "alter owner" is connected to the leader node
+    When client "alter owner" executes these Plexus commands
+      """
+      BEGIN;
+      ALTER CLIENT PRODUCER INGESTOR orders_in REPLACE ROUTE TO orders
+        INHERIT ALL UNPARAMETRIZED FLUSH EACH 10ms MAX BATCH SIZE 1MiB;
+      """
+    And client "alter owner" begins executing these Plexus commands in the background
+      """
+      COMMIT;
+      """
+    Then producer "orders" eventually reports admission "suspended"
+    When producer "orders" submits batch "waiting" with rows
+      | region | order_id |
+      | us     | o-2      |
+    And the TCP forwarder at "127.0.0.1" stops
+    Then batch "sent" has an unknown outcome because "session_lost"
+    When HTTP receiver "emitter" releases its held responses with "respond 200"
+    Then the background Plexus execution succeeds
+    And batch "waiting" completes
+    And HTTP receiver "emitter" has captured exactly 2 requests
+    And HTTP receiver "emitter" captured one request that is
+      """
+      POST /orders
+
+      {"region": "eu", "order_id": "o-1"}
+      """
+    And HTTP receiver "emitter" captured one request that is
+      """
+      POST /orders
+
+      {"region": "us", "order_id": "o-2"}
+      """
 
     Examples:
       | cluster_size |
@@ -1309,6 +1471,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_ref_codec
         INHERIT region, order_id
@@ -1378,6 +1545,11 @@ Feature: Client ingestors
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO sink_api
           METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s
           ENCODE USING order_ref_codec
         INHERIT region, order_id

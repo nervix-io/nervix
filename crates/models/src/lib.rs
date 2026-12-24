@@ -29,6 +29,7 @@ mod client_consumer;
 mod client_producer;
 mod cluster_node;
 mod cluster_parameters;
+mod cluster_status;
 mod command;
 mod completion;
 mod connector;
@@ -36,6 +37,7 @@ mod construction_alteration;
 mod data_plane_settings;
 mod database_settings;
 pub use data_plane_settings::*;
+mod decimal_type;
 mod domain_clock;
 mod domain_stop;
 mod duration_text;
@@ -56,12 +58,16 @@ mod inferencer_state_summary;
 mod ingestor_input;
 mod json_path;
 mod listener_bounds;
+mod local_database;
+pub use local_database::*;
 mod message_error;
 mod model_index;
 mod name_spelling;
 mod names;
 mod node_capabilities;
+mod node_definition;
 pub use database_settings::*;
+mod checkpoint_lineage;
 mod node_endpoint;
 mod node_loss;
 mod node_operations;
@@ -78,7 +84,9 @@ mod password_credential;
 mod placement;
 mod prerequisites;
 pub use node_operations::*;
-pub use node_state::{OwnershipStateComponent, StateReplication};
+pub use node_state::{
+    OwnershipStateComponent, StateChangeOperation, StateOrigin, StateReplication, StateTable,
+};
 pub use password_credential::{
     PasswordCost, PasswordCredential, PasswordProfileError, UserPassword,
 };
@@ -105,6 +113,7 @@ mod shutdown_settings;
 pub use shutdown_settings::*;
 mod show_wasm_state;
 mod state_branch_selection;
+mod state_change;
 mod state_inspection;
 mod state_inspection_catalog;
 mod state_inspection_settings;
@@ -112,6 +121,7 @@ mod statement;
 mod timestamp;
 mod udf;
 mod unit_placement;
+mod vhost_hostnames;
 mod wasm_state_generation;
 mod wasm_state_inspection;
 mod window_model_digest;
@@ -129,6 +139,7 @@ pub use canonical::{
     canonical_plexus_document, expression_to_plexus, ingest_quiesce_to_plexus,
     ingestor_input_body_to_plexus, string_literal,
 };
+pub use checkpoint_lineage::{CheckpointLineage, CheckpointRevision};
 pub use client_consumer::{
     ClientConsumerLimits, MAX_CLIENT_CONSUMER_BATCHES, MAX_CLIENT_CONSUMERS_PER_SESSION,
 };
@@ -141,13 +152,14 @@ pub use client_producer::{
 };
 pub use cluster_node::{ClusterNodeIdentity, ClusterNodeIncarnation, CoordinationIdentity};
 pub use cluster_parameters::*;
+pub use cluster_status::{ClusterStatus, NodeGraphs, RefusedGraphs};
 pub use command::{
     CommandExecutionReference, CommandExecutionReferenceError,
     CommandExecutionReferenceTimestampError,
 };
 pub use completion::{
-    BuiltinFunctionScope, CodecDirection, RelayQuestion, RelayRule, SemanticReference,
-    WindowRouteValue,
+    BuiltinFunctionScope, CodecDirection, KeyedProcessor, RelayQuestion, RelayRule,
+    SemanticReference, StateTableTarget, WindowRouteValue,
 };
 /// The required receive limit of a Pulsar client.
 pub use connector::PULSAR_MAX_MESSAGE_SIZE_KEY;
@@ -184,31 +196,36 @@ pub use connector::{
     EndpointIngestMode, EndpointPauseResponse, EnvelopeClauseForm, EnvelopeClauseKind,
     EnvelopeValueType, ExternalAnswers, ExternalCodeDeclaration, ExternalName,
     ExternalNameDeclaration, ExternalNameError, ExternalOutcomeDeclaration, ExternalResponseCode,
-    FirstPoll, GcsConfigEntry, HTTP_CLIENT_SECRET_KEY_PREFIX, HTTP_DEFAULT_MAX_BODY_SIZE,
-    HTTP_MAX_BODY_SIZE_CLAUSE, HeaderLayout, HeaderModel, HeaderNames, HeaderPair,
-    HeaderPairsError, HeaderValueType, HeaderValues, HostPort, HostPortError, HttpBodyReading,
-    HttpConfigEntry, HttpEmitter, HttpEmitterChange, HttpEmitterEntity, HttpEndpointIngestor,
-    HttpEndpointIngestorChange, HttpIngestor, HttpIngestorEntity, HttpRequestEmitter,
-    HttpRequestEmitterChange, HttpRequestEmitterMode, HttpRequestHeader, HttpRequestHeaderValue,
-    HttpRequestHeadersError, HttpRequestIngestMode, HttpRequestIngestor,
-    HttpRequestIngestorAlteration, HttpRequestIngestorChange, HttpRequestPublishingMode,
-    ICEBERG_STORE_ENCODINGS, IcebergCatalog, IcebergCatalogProperties, IcebergEmitter,
-    IcebergEmitterChange, IcebergEmitterEntity, IcebergFileIoEntry, IcebergLocationError,
-    IcebergNamespace, IcebergPropertyCollision, IcebergRestConfigEntry, IcebergStorageBackend,
-    IcebergStorageBackendError, IcebergTableEmitter, IcebergTableEmitterChange,
-    IcebergTableEmitterMode, IcebergTableName, IcebergTablePublishingMode, IcebergValueMapping,
-    IngestAcknowledgement, IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceMode,
-    IngestQuiesceOverflow, IngestStartPosition, IngestorAlteration, IngestorDeclaration,
-    IngestorDrive, IngestorEntity, IngestorEntityBody, IngestorEntityCapabilities,
-    IngestorEntityChange, IngestorEntityKind, IngestorEntityMetadata, IngestorEntityModel,
-    IngestorExecution, IngestorExternalPartitions, IngestorHostPolicy, IngestorInstances,
-    IngestorInstancingCapability, IngestorMetadataDeclaration, IngestorMetadataField,
-    IngestorMetadataType, IngestorPayloadDeclaration, IngestorPayloadField, IngestorReference,
-    IngestorReferenceKind, IntakeFlush, JSON_TEXT_ELEMENTS, KAFKA_AUTHENTICATION_REFUSALS,
-    KAFKA_COMMIT_ANSWER_DEADLINE, KafkaConfigEntry, KafkaConsumerGroupName, KafkaEmitter,
-    KafkaEmitterChange, KafkaEmitterEntity, KafkaIngestMode, KafkaIngestor, KafkaIngestorEntity,
-    KafkaOffsetMode, KafkaTopicEmitter, KafkaTopicEmitterChange, KafkaTopicEmitterMode,
-    KafkaTopicIngestor, KafkaTopicIngestorAlteration, KafkaTopicIngestorChange, KafkaTopicName,
+    FirstPoll, GcsConfigEntry, HTTP_BODY_CODE_CLAUSE, HTTP_BODY_CONDITION_CLAUSE,
+    HTTP_CLIENT_SECRET_KEY_PREFIX, HTTP_DEFAULT_MAX_BODY_SIZE, HTTP_HIGHEST_STATUS,
+    HTTP_LOWEST_STATUS, HTTP_MAX_BODY_SIZE_CLAUSE, HTTP_MAX_RESPONSE_SIZE_CLAUSE,
+    HTTP_RESPONSE_ARM_CLAUSE, HTTP_RESPONSE_FORMAT_CLAUSE, HeaderLayout, HeaderModel, HeaderNames,
+    HeaderPair, HeaderPairsError, HeaderValueType, HeaderValues, HostPort, HostPortError,
+    HttpBodyCondition, HttpBodyReading, HttpConfigEntry, HttpEmitter, HttpEmitterChange,
+    HttpEmitterEntity, HttpEndpointIngestor, HttpEndpointIngestorChange, HttpIngestor,
+    HttpIngestorEntity, HttpJudgedBody, HttpRequestEmitter, HttpRequestEmitterChange,
+    HttpRequestEmitterMode, HttpRequestHeader, HttpRequestHeaderValue, HttpRequestHeadersError,
+    HttpRequestIngestMode, HttpRequestIngestor, HttpRequestIngestorAlteration,
+    HttpRequestIngestorChange, HttpRequestPublishingMode, HttpResponseArm, HttpResponseFormat,
+    HttpResponseOutcome, HttpResponseReader, HttpResponseRules, HttpResponseRulesError,
+    HttpStatusPattern, HttpStatusPatternError, ICEBERG_STORE_ENCODINGS, IcebergCatalog,
+    IcebergCatalogProperties, IcebergEmitter, IcebergEmitterChange, IcebergEmitterEntity,
+    IcebergFileIoEntry, IcebergLocationError, IcebergNamespace, IcebergPropertyCollision,
+    IcebergRestConfigEntry, IcebergStorageBackend, IcebergStorageBackendError, IcebergTableEmitter,
+    IcebergTableEmitterChange, IcebergTableEmitterMode, IcebergTableName,
+    IcebergTablePublishingMode, IcebergValueMapping, IngestAcknowledgement, IngestDeliveryKind,
+    IngestQuiesceKind, IngestQuiesceMode, IngestQuiesceOverflow, IngestStartPosition,
+    IngestorAlteration, IngestorDeclaration, IngestorDrive, IngestorEntity, IngestorEntityBody,
+    IngestorEntityCapabilities, IngestorEntityChange, IngestorEntityKind, IngestorEntityMetadata,
+    IngestorEntityModel, IngestorExecution, IngestorExternalPartitions, IngestorHostPolicy,
+    IngestorInstances, IngestorInstancingCapability, IngestorMetadataDeclaration,
+    IngestorMetadataField, IngestorMetadataType, IngestorPayloadDeclaration, IngestorPayloadField,
+    IngestorReference, IngestorReferenceKind, IntakeFlush, JSON_TEXT_ELEMENTS,
+    KAFKA_AUTHENTICATION_REFUSALS, KAFKA_COMMIT_ANSWER_DEADLINE, KafkaConfigEntry,
+    KafkaConsumerGroupName, KafkaEmitter, KafkaEmitterChange, KafkaEmitterEntity, KafkaIngestMode,
+    KafkaIngestor, KafkaIngestorEntity, KafkaOffsetMode, KafkaTopicEmitter,
+    KafkaTopicEmitterChange, KafkaTopicEmitterMode, KafkaTopicIngestor,
+    KafkaTopicIngestorAlteration, KafkaTopicIngestorChange, KafkaTopicName,
     KafkaTopicPublishingMode, LiteralHeaderWrite, LocatorDeclaration, LocatorName,
     LostInFlightAction, LostInFlightDeclaration, LostInFlightRefusal, LostInFlightTransports,
     MONGODB_BSON_OBJECT_TOO_LARGE_CODE, MONGODB_ERROR_CODES, MONGODB_MAX_DOCUMENT_BYTES,
@@ -292,27 +309,32 @@ pub use connector::{
     SqsQueueEmitterMode, SqsQueueIngestor, SqsQueueIngestorAlteration, SqsQueueIngestorChange,
     SqsQueueName, SqsQueuePublishingMode, SqsReceiveMax, SqsReceiveMaxError, SqsSend,
     StoreEncoding, StoreEncodings, StorePrecision, StoreScalar, StoreTypePosition,
-    SyslogCollectorClient, SyslogCollectorEmitter, SyslogCollectorEmitterChange,
+    StoreTypeRefusal, SyslogCollectorClient, SyslogCollectorEmitter, SyslogCollectorEmitterChange,
     SyslogCollectorEmitterMode, SyslogCollectorPublishingMode, SyslogCollectorTransport,
     SyslogConfigEntry, SyslogEmitter, SyslogEmitterChange, SyslogEmitterEntity, SyslogFrameLimits,
     SyslogFraming, SyslogIngestMode, SyslogIngestor, SyslogIngestorEntity, SyslogListenerClient,
     SyslogListenerIngestor, SyslogListenerIngestorAlteration, SyslogListenerIngestorChange,
     SyslogListenerTls, SyslogListenerTransport, TransferUnit, UnmetDeliveryRequirement,
-    UnmetPublishingRequirement, WEBSOCKETS_CONTROL_FRAME_BUDGET, WEBSOCKETS_TLS_FAILURE, WaitBound,
-    WebsocketsClientConfig, WebsocketsClientConfigError, WebsocketsConfigEntry,
-    WebsocketsConnectionIngestor, WebsocketsConnectionIngestorChange, WebsocketsEndpointIngestor,
-    WebsocketsEndpointIngestorChange, WebsocketsFrameType, WebsocketsIngestMode,
-    WebsocketsIngestor, WebsocketsIngestorAlteration, WebsocketsIngestorEntity,
-    WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders, WebsocketsUpgradeHeadersError,
-    WrittenChoice, ZeroMqConfigEntry, ZeroMqEmitter, ZeroMqEmitterChange, ZeroMqEmitterEntity,
-    ZeroMqIngestMode, ZeroMqIngestor, ZeroMqIngestorEntity, ZeroMqPullIngestor,
-    ZeroMqPullIngestorAlteration, ZeroMqPullIngestorChange, ZeroMqPushEmitter,
-    ZeroMqPushEmitterChange, ZeroMqPushEmitterMode, ZeroMqPushPublishingMode,
-    validate_clickhouse_client_config, validate_syslog_client_config,
+    UnmetInstancingRequirement, UnmetPublishingRequirement, WEBSOCKETS_CONTROL_FRAME_BUDGET,
+    WEBSOCKETS_TLS_FAILURE, WaitBound, WebsocketsClientConfig, WebsocketsClientConfigError,
+    WebsocketsConfigEntry, WebsocketsConnectionIngestor, WebsocketsConnectionIngestorChange,
+    WebsocketsEndpointIngestor, WebsocketsEndpointIngestorChange, WebsocketsFrameType,
+    WebsocketsIngestMode, WebsocketsIngestor, WebsocketsIngestorAlteration,
+    WebsocketsIngestorEntity, WebsocketsUpgradeHeader, WebsocketsUpgradeHeaders,
+    WebsocketsUpgradeHeadersError, WrittenChoice, ZeroMqConfigEntry, ZeroMqEmitter,
+    ZeroMqEmitterChange, ZeroMqEmitterEntity, ZeroMqIngestMode, ZeroMqIngestor,
+    ZeroMqIngestorEntity, ZeroMqPullIngestor, ZeroMqPullIngestorAlteration,
+    ZeroMqPullIngestorChange, ZeroMqPushEmitter, ZeroMqPushEmitterChange, ZeroMqPushEmitterMode,
+    ZeroMqPushPublishingMode, validate_clickhouse_client_config, validate_syslog_client_config,
 };
 /// The required byte limit of a NATS STREAM pull.
 pub use connector::{NATS_MAX_MESSAGE_SIZE_KEY, NATS_MAX_PULL_BYTES_KEY};
 pub use construction_alteration::{ConstructionAlteration, ConstructionAlterationError};
+pub use decimal_type::{
+    DecimalBytesRefusal, DecimalDigits, DecimalDigitsRefusal, DecimalRescaleRefusal,
+    DecimalScaleComparison, DecimalTextRefusal, DecimalType, DecimalUnscaledBytes, DecimalValue,
+    DecimalValueRefusal, DecimalWidth, i256,
+};
 pub use domain_clock::{
     DomainAdmissionWindow, DomainClockAdvancement, DomainClockAuthority,
     DomainClockAuthorityRevision, DomainClockBoundary, DomainClockError, DomainClockObservation,
@@ -357,7 +379,7 @@ pub use expression::{
     ConversionFunction, Expression, ExternalValue, FieldReference, FieldScope, Float64Literal,
     Inheritance, InheritedField, Invocation, Literal, MaterializedStateDependency,
     MaterializedStatePolicy, MembershipOperator, RangeOperator, RouteConstruction,
-    RouteParametrization, UnaryOperator,
+    RouteParametrization, TotalFunction, UnaryOperator,
 };
 pub use held_memory::{HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory};
 pub use http_request::{
@@ -390,6 +412,7 @@ pub use node_capabilities::{
     DnsCapabilities, EngineCapabilities, InterconnectCapabilities, MembershipCapabilities,
     NodeCapabilities, NodeCapabilityRecord, PeerReceiveBounds, ShutdownCapabilities,
 };
+pub use node_definition::NodeDefinitionFingerprint;
 pub use node_endpoint::{
     NodeEndpoint, NodeEndpointParseError, NodeServiceUrl, NodeServiceUrlParseError,
 };
@@ -399,7 +422,7 @@ pub use node_record::{
     GpuDevices, GpuInventory, MAX_NODE_TAGS, MAX_PROPERTY_LIST_ITEMS, MAX_PROPERTY_TEXT_BYTES,
     MAX_TAG_KEY_BYTES, MAX_TAG_VALUE_BYTES, NodeInspection, NodeInspectionRecord,
     NodeInspectionRow, NodeProperties, NodeRecord, NodeTag, NodeTagError, NodeTags, OnnxRuntime,
-    OnnxRuntimeDetection, PropertyText, PropertyValueError, TagKey, TagValue, UndetectedReason,
+    PropertyText, PropertyValueError, TagKey, TagValue, UndetectedReason,
 };
 pub use node_ref::{DomainNodeRef, NodeRef};
 pub use operation::{
@@ -409,7 +432,9 @@ pub use parametrizer_partitions::{
     BranchShareGroup, BranchShares, ParametrizerPartitions, ParametrizerPartitionsKind,
     ResolvedParametrizerPartitions,
 };
-pub use partition_epoch::{ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition};
+pub use partition_epoch::{
+    HolderStart, ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition,
+};
 pub use partition_topology::{
     ExternalPartition, ExternalPartitionAssignment, ExternalPartitionRead, ExternalPartitionSet,
     InheritedPartitionLayout, InheritedPartitionOrigin, PartitionSourceFingerprint,
@@ -434,7 +459,8 @@ pub use processor::{
     CorrelatorMatchPolicy, CreateCorrelator, CreateDeduplicator, CreateInferencer, CreateJunction,
     CreateReingestor, CreateReorderer, CreateWasmProcessor, CreateWindowProcessor,
     DescribeInferencer, DescribeWasmProcessor, FlushPolicy, InferencerExecutionMode,
-    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
+    InferencerStateInitialization, InferencerStateSave, InferencerTensorDeclaration,
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerTensorSchemaError,
     InferencerWorkingMemory, InputCollectPolicy, ProcessorInputWhere, ProcessorInputs,
@@ -462,10 +488,13 @@ pub use quiesce::{
     WaitLimit,
 };
 pub use rebind_resource::{RebindResource, RebindResourceMembers, RebindResourceSelection};
-pub use relay_access::{RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay};
+pub use relay_access::{
+    RelayAccess, RelayStateRead, RelayStateReadWay, RelayWrite, RelayWriteWay, RowAcknowledgement,
+};
 pub use remote::{
-    RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeElementValue,
-    RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
+    RemoteAckOutcome, RemoteAckRegistration, RemoteAckResolution, RemoteDecimal,
+    RemoteDecimalRefusal, RemoteRuntimeElementValue, RemoteRuntimeField,
+    RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
 };
 pub use remote_branch_key::{
     BranchKeyFields, InheritedBranchKeyFields, InheritedRemoteBranchKey, RemoteBranchKey,
@@ -497,8 +526,8 @@ pub use scheduled_domain::{
 pub use schema::{
     AlterSchema, AlterSchemaError, AlterSchemaOperation, AlterWireSchema, AlterWireSchemaError,
     AlterWireSchemaOperation, AvroType, CborType, CreateAvroWireSchema, CreateCborWireSchema,
-    CreateJsonWireSchema, CreateSchema, CreateWireSchema, JsonType, ParseAsType, SchemaField,
-    WireSchemaField, WireSchemaStrictness,
+    CreateJsonWireSchema, CreateSchema, CreateWireSchema, JsonType, ParseAsType, ScalarKind,
+    SchemaField, WireSchemaField, WireSchemaStrictness,
 };
 pub use schema_fingerprint::SchemaFingerprint;
 pub use settings::{
@@ -509,11 +538,17 @@ pub use show_wasm_state::{ShowWasmProcessorState, WasmStateInspectionFormat};
 pub use state_branch_selection::{
     ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
 };
+pub use state_change::{
+    DeleteState, FailedBranchChange, FailedBranchChanges, KeyVisit, PartitionChangeOutcome,
+    PartitionStateChange, StateChangeCancellation, StateChangeCounts, StateChangeFailure,
+    StateChangeReport,
+};
 pub use state_inspection::{
-    PartitionTransitionTotals, ProcessorStateSection, ResidentStateMemory,
+    ORDERING_KEY_SCOPE, PartitionTransitionTotals, ProcessorStateSection, ResidentStateMemory,
     RotateContinuationSecret, StateInspectionBranchSelection, StateInspectionCounts,
-    StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
-    StateInspectionRejection, StateInspectionStage, UnitPartitionCounts,
+    StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition, StateInspectionRefusal,
+    StateInspectionRejection, StateInspectionStage, StateTableColumn, StateTableColumnScope,
+    UnitPartitionCounts,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{
@@ -553,17 +588,21 @@ pub use unit_placement::{
     DomainPlacement, NodePlacement, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
 };
+pub use vhost_hostnames::{
+    HostnameClaim, HostnameOwner, HostnameOwners, comparable_hostname, vhosts_among,
+};
 pub use wasm_state_generation::{
     InvalidWasmStateGeneration, WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations,
     WasmStateRecoveries, WasmStateRecovery, WasmStateRecoveryAdmission, WasmStateRecoveryOutcome,
     WasmStateReset, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
 };
 pub use wasm_state_inspection::{
-    WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection, WasmCheckpointStage,
-    WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
+    WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection, WasmCheckpointState,
+    WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
     WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts, WasmRecoveryInspection,
-    WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError, WasmStateResetInspection,
-    WasmStateResetReadiness, WasmUnitStateInspection, WasmUnitStatePage, WasmUnitStateSelection,
+    WasmReplicaProgress, WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError,
+    WasmStateProgress, WasmStateResetInspection, WasmStateResetReadiness, WasmUnitDescription,
+    WasmUnitGuests, WasmUnitStateInspection, WasmUnitStatePage, WasmUnitStateSelection,
 };
 pub use window_model_digest::WindowModelDigest;
 pub use wire_schema_definition::{WireSchemaDefinition, WireSchemaRef};

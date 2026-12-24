@@ -5,9 +5,8 @@ Feature: Declared data-plane runtime settings
   validated group, while local capacities are resolved before the node starts.
 
   @deloxide_stress
-  Scenario Outline: Relay and replica rechecks have independent defaults on <cluster_size> nodes
-    Given node-1 starts with runtime-replication-poll = 5s
-    And a <cluster_size> node nervix cluster is started
+  Scenario Outline: Relay and replica cadences keep their defaults beside a changed delivery deadline on <cluster_size> nodes
+    Given a <cluster_size> node nervix cluster is started
     When these Plexus statements are executed on the leader node
       """
       ALTER CLUSTER SET REMOTE_RELAY_TOTAL_TIMEOUT = 1m;
@@ -15,7 +14,7 @@ Feature: Declared data-plane runtime settings
       """
     Then the last command output contains
       """
-      runtime-replication-poll=5s runtime-relay-memory-recheck=10ms runtime-checkpoint-announcement-retry=100ms runtime-replica-confirmation-recheck=100ms
+      runtime-branch-expiration-scan=30s runtime-relay-memory-recheck=10ms runtime-state-publication-interval=1s
       """
 
     Examples:
@@ -26,8 +25,7 @@ Feature: Declared data-plane runtime settings
   @deloxide_stress
   Scenario Outline: A node publishes its relay and replica cadence overrides on <cluster_size> nodes
     Given node-<cluster_size> starts with runtime-relay-memory-recheck = 14ms
-    And node-<cluster_size> starts with runtime-checkpoint-announcement-retry = 130ms
-    And node-<cluster_size> starts with runtime-replica-confirmation-recheck = 160ms
+    And node-<cluster_size> starts with runtime-state-publication-interval = 2s
     And a <cluster_size> node nervix cluster is started
     When these Plexus statements are executed on the leader node
       """
@@ -35,7 +33,7 @@ Feature: Declared data-plane runtime settings
       """
     Then the last command output contains
       """
-      runtime-relay-memory-recheck=14ms runtime-checkpoint-announcement-retry=130ms runtime-replica-confirmation-recheck=160ms
+      runtime-relay-memory-recheck=14ms runtime-state-publication-interval=2s
       """
 
     Examples:
@@ -53,7 +51,7 @@ Feature: Declared data-plane runtime settings
       """
     Then the last command output contains
       """
-      runtime-replica-confirmation-recheck=100ms runtime-stop-report-after=7s
+      runtime-state-publication-interval=1s runtime-stop-report-after=7s
       """
 
     Examples:
@@ -91,11 +89,11 @@ Feature: Declared data-plane runtime settings
     When 98304 distinct materialized rows in batches of 64 are acknowledged through host "runtime-materialized-{{test_id}}.example.com" path "/events"
     And these Plexus commands are executed on the leader node
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      DESCRIBE RELAY events;
       """
-    Then the last command output is a JSON document where
+    Then the last command output contains
       """
-      /counts/rows = 98304
+      rows: 98304
       """
     And the current leader node is saved as placeholder "leader"
     When the CLI backs up "domain {{domain}} --timeout 5m" from node "{{leader}}" into "runtime-materialized.nvxb" reporting JSON
@@ -113,16 +111,16 @@ Feature: Declared data-plane runtime settings
     Given the active domain is "{{domain}}_copy"
     When these Plexus commands are executed on the leader node
       """
-      SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 1 FORMAT JSON;
+      DESCRIBE RELAY events;
       """
-    Then the last command output is a JSON document where
+    Then the last command output contains
       """
-      /counts/rows = 98304
+      rows: 98304
       """
     Given client "reader" is connected to the leader node
     When client "reader" executes these Plexus commands
       """
-      SHOW RELAY events MATERIALIZED STATE FOR BRANCH KEY { id = 98303 } LIMIT 1 FORMAT JSON;
+      SHOW RELAY events MATERIALIZED STATE record WHERE branch.id = 98303 LIMIT 1 FORMAT JSON;
       """
     Then the last typed inspection rows match
       """

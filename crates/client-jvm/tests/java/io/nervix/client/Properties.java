@@ -1,6 +1,9 @@
 package io.nervix.client;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -68,9 +71,39 @@ public final class Properties {
     public static void inspectionRefused(Nervix.Inspection inspection, String json, int code) {
         try (inspection) {
             require(inspection.rejection().code() == code, "exact refusal kind");
+            require("offered tables: record".equals(inspection.rejectionDetail()), "exact refusal detail");
+            require(inspection.table() == null, "a refusal has no table");
             require(inspection.domain().equals("sales") && inspection.entityName().equals("plain"), "refused identity");
             require(inspection.counts() == null && inspection.unitCount() == null && inspection.continuation() == null && inspection.units().isEmpty(), "a refusal is distinct from an empty page");
             require(inspection.json().equals(json), "complete refused JSON");
+        }
+    }
+    public static void inspectionTable(Nervix.Inspection inspection, String json, byte[] expectedFrame) {
+        require(inspection.json().equals(json), "complete table JSON");
+        require(inspection.rejection() == null && inspection.rejectionDetail() == null, "table has no refusal");
+        require(inspection.counts() == null && inspection.unitCount() == null && inspection.units().isEmpty(), "table has no unit page");
+        require("opaque\0table".equals(inspection.continuation()), "table continuation on envelope");
+        var table = inspection.table();
+        require(table != null, "flat table present");
+        inspection.close();
+        try (table) {
+            require("record".equals(table.name()) && table.rows() == 1, "table metadata");
+            require("opaque\0table".equals(table.continuation()), "table continuation");
+            var columns = table.columns();
+            require(columns.size() == 5, "all table columns");
+            require(columns.get(0).equals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.PARTITION, "partition", "partition")), "partition column");
+            require(columns.get(1).equals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.BRANCH, "tenant", "branch.tenant")), "branch column");
+            require(columns.get(2).equals(new Nervix.InspectionColumn(Nervix.InspectionColumnScope.STATE, "sequence", "state.sequence")), "state column");
+            try (var schema = table.schema()) {
+                require(schema.parametrizer() == null, "flat table schema is unparametrized");
+                require(schema.fields(Nervix.Part.ROWS).stream().map(Nervix.Field::name).toList().equals(List.of("partition", "tenant", "sequence", "secret", "note")), "flat table schema order");
+            }
+            var frames = table.frames();
+            require(frames.size() == 1, "one table frame");
+            try (var frame = frames.getFirst()) {
+                require(frame.rowCount() == 1, "table frame rows");
+                require(Arrays.equals(bytes(frame.frame()), expectedFrame), "exact table frame bytes");
+            }
         }
     }
     /** Every fact of an outcome's reports, read through the public records, in document order. */
@@ -102,6 +135,43 @@ public final class Properties {
         }
         return text.toString();
     }
+    /** Every fact of an outcome's state change report, read through the public records, in document order. */
+    public static String stateChange(Nervix.Outcome outcome) {
+        Nervix.StateChangeReport changed;
+        try (outcome) {
+            changed = outcome.stateChange();
+        }
+        if (changed == null) return "unchanged\n";
+        var text = new StringBuilder();
+        text.append("changed ").append(changed.entityKind()).append(' ').append(changed.entity()).append(' ').append(changed.table()).append(' ').append(changed.operation().code()).append('\n');
+        for (var change : changed.partitions()) {
+            text.append("partition ").append(change.partition());
+            for (long count : new long[] {change.branchesExamined(), change.branchesChanged(), change.rowsChanged(), change.rowsInFlight()}) {
+                text.append(' ').append(Long.toUnsignedString(count));
+            }
+            text.append(' ').append(change.outcome().code());
+            text.append(' ').append(change.cancellation() == null ? null : change.cancellation().code());
+            text.append(' ').append(change.failure() == null ? null : change.failure().code()).append('\n');
+        }
+        for (var failed : changed.failedBranches()) {
+            var branch = failed.branch() == null ? null : java.util.HexFormat.of().formatHex(failed.branch());
+            text.append("failed ").append(failed.partition()).append(' ').append(branch).append(' ').append(failed.failure().code()).append('\n');
+        }
+        return text.append("not shown ").append(Long.toUnsignedString(changed.failedBranchesNotShown())).append('\n').toString();
+    }
+    /** A cluster status of a node that runs no graph and of one that does, read after their outcomes closed. */
+    public static void clusterStatus(Nervix.Outcome refusing, Nervix.Outcome running) {
+        Nervix.ClusterStatus status;
+        try (refusing) {
+            status = refusing.clusterStatus();
+            require(refusing.dropReport() == null, "a status is no drop report");
+        }
+        require(status.node().equals("node-3") && status.loadedRevision() == null, "a node without graphs");
+        require(status.refused().equals(new Nervix.RefusedGraphs(-1L, "orders", "relay 'paid' names no schema")), "every fact of the refusal");
+        require(status.json().equals("{\"node\":\"node-3\",\"graphs\":{\"loaded_revision\":null,\"refused\":{\"revision\":18446744073709551615,\"domain\":\"orders\",\"reason\":\"relay 'paid' names no schema\"}}}"), "the lossless projection");
+        try (running) { status = running.clusterStatus(); }
+        require(status.loadedRevision() == -1L && status.refused() == null, "a node that runs its graphs");
+    }
     private static final class Input {
         private final byte[] bytes;
         private int cursor;
@@ -112,6 +182,22 @@ public final class Properties {
             byte[] result = new byte[count];
             for (int index = 0; index < count; index++) result[index] = (byte) next();
             return result;
+        }
+    }
+    /** The digits of a drawn DECIMAL: any precision from {@code lowest} to {@code highest}, and any scale up to it. */
+    private static Nervix.Digits digits(Input input, int lowest, int highest) {
+        int precision = lowest + input.count(highest - lowest + 1);
+        return new Nervix.Digits(precision, input.count(precision + 1));
+    }
+    private static Nervix.FieldLevel decimal(Nervix.Digits digits) { return new Nervix.FieldLevel(Nervix.FieldType.DECIMAL, 0, digits); }
+    /** Adds a field by its levels, a DECIMAL one through the calls that name its digits. */
+    private static void add(Nervix.Fields fields, Expected field) {
+        var first = field.levels().getFirst();
+        if (first.digits() == null) fields.add(field.name(), first.type(), first.length(), field.nullable(), field.sensitive());
+        else fields.addDecimal(field.name(), first.digits().precision(), first.digits().scale(), field.nullable(), field.sensitive());
+        for (var level : field.levels().subList(1, field.levels().size())) {
+            if (level.digits() == null) fields.element(level.type(), level.length());
+            else fields.elementDecimal(level.digits().precision(), level.digits().scale());
         }
     }
     private record Expected(String name, List<Nervix.FieldLevel> levels, boolean nullable, boolean sensitive) {}
@@ -136,12 +222,12 @@ public final class Properties {
                     boolean fixed = input.count(2) == 1;
                     levels.add(new Nervix.FieldLevel(fixed ? Nervix.FieldType.FIXED_LIST : Nervix.FieldType.LIST, fixed ? 1 + input.count(4) : 0));
                 }
-                levels.add(new Nervix.FieldLevel(SCALARS[input.count(SCALARS.length)], 0));
+                int scalar = input.count(SCALARS.length + 1);
+                levels.add(scalar < SCALARS.length ? new Nervix.FieldLevel(SCALARS[scalar], 0) : decimal(digits(input, 1, 76)));
                 boolean nullable = input.count(2) == 1, sensitive = input.count(2) == 1;
-                String name = "field_" + index;
-                var first = levels.getFirst(); fields.add(name, first.type(), first.length(), nullable, sensitive);
-                for (var level : levels.subList(1, levels.size())) fields.element(level.type(), level.length());
-                expected.add(new Expected(name, List.copyOf(levels), nullable, sensitive));
+                var field = new Expected("field_" + index, List.copyOf(levels), nullable, sensitive);
+                add(fields, field);
+                expected.add(field);
             }
             try (var schema = fields.schema()) { sameFields(expected, schema.fields(Nervix.Part.ROWS).toArray()); }
             // Exercise the complete snapshot an endpoint open leases before releasing the monitor.
@@ -153,10 +239,13 @@ public final class Properties {
             } finally { Native.release(snapshot); }
         }
     }
-    private record Column(byte[] states, long[] offsets, byte[] data, boolean variable, int leaf) {}
-    /** Every scalar field type, the types a field's innermost level takes. */
+    /** A column's parts; {@code decimals} is the number each value of a DECIMAL level is, null where it is missing. */
+    private record Column(byte[] states, long[] offsets, byte[] data, boolean variable, int leaf, BigDecimal[] decimals) {
+        Column(byte[] states, long[] offsets, byte[] data, boolean variable, int leaf) { this(states, offsets, data, variable, leaf, null); }
+    }
+    /** Every scalar field type without parameters. A DECIMAL is drawn apart, with its digits. */
     private static final Nervix.FieldType[] SCALARS = Arrays.stream(Nervix.FieldType.values())
-        .filter(type -> type != Nervix.FieldType.LIST && type != Nervix.FieldType.FIXED_LIST)
+        .filter(type -> type != Nervix.FieldType.LIST && type != Nervix.FieldType.FIXED_LIST && type != Nervix.FieldType.DECIMAL)
         .toArray(Nervix.FieldType[]::new);
     private static int width(Nervix.FieldType type) {
         return switch (type) {
@@ -189,6 +278,39 @@ public final class Properties {
         }
         return new Column(states, offsets, output.toByteArray(), variable, 0);
     }
+    /** The unscaled integer of a value {@code digits} hold: the largest, the smallest, zero, or one the input draws. */
+    private static BigInteger unscaled(Input input, Nervix.Digits digits) {
+        var bound = BigInteger.TEN.pow(digits.precision());
+        return switch (input.count(4)) {
+            case 0 -> bound.subtract(BigInteger.ONE);
+            case 1 -> bound.subtract(BigInteger.ONE).negate();
+            case 2 -> BigInteger.ZERO;
+            default -> new BigInteger(input.bytes(digits.width())).remainder(bound);
+        };
+    }
+    /** {@code value} as a copied DECIMAL column holds it: two's complement of the digits' width, in native byte order. */
+    private static byte[] words(BigInteger value, Nervix.Digits digits) {
+        byte[] shortest = value.toByteArray(), words = new byte[digits.width()];
+        Arrays.fill(words, (byte) (value.signum() < 0 ? -1 : 0));
+        System.arraycopy(shortest, 0, words, words.length - shortest.length, shortest.length);
+        if (ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN) {
+            for (int low = 0, high = words.length - 1; low < high; low++, high--) { byte held = words[low]; words[low] = words[high]; words[high] = held; }
+        }
+        return words;
+    }
+    /** A column whose level {@code leaf} holds {@code values} decimals of {@code digits}, some missing where the column may be null. */
+    private static Column decimals(Input input, Nervix.Digits digits, byte[] states, long[] offsets, int values, boolean nullable, int leaf) {
+        var output = new java.io.ByteArrayOutputStream();
+        var numbers = new BigDecimal[values];
+        for (int index = 0; index < values; index++) {
+            boolean missing = nullable && input.count(3) == 1;
+            if (missing) states[index] = 2;
+            var value = missing ? BigInteger.ZERO : unscaled(input, digits);
+            output.writeBytes(words(value, digits));
+            numbers[index] = missing ? null : new BigDecimal(value, digits.scale());
+        }
+        return new Column(states, offsets, output.toByteArray(), false, leaf, numbers);
+    }
     private static void compare(Nervix.Batch batch, int index, Column expected) {
         require(Arrays.equals(batch.states(index), expected.states()), "all row states");
         if (expected.variable()) {
@@ -198,19 +320,26 @@ public final class Properties {
         } else {
             require(Arrays.equals(batch.fixed(index, expected.leaf()), expected.data()), "all fixed bits");
             if (expected.offsets() != null) require(Arrays.equals(batch.offsets(index, 0), expected.offsets()), "all list offsets");
+            if (expected.decimals() != null) require(Arrays.equals(batch.decimals(index, expected.leaf()), expected.decimals()), "every exact decimal");
         }
     }
     public static void columnsRoundTrip(byte[] bytes) {
         Input input = new Input(bytes); int rows = input.count(7); var columns = new ArrayList<Column>();
         var described = new ArrayList<Expected>();
         try (var fields = new Nervix.Fields()) {
-            for (Nervix.FieldType type : Nervix.FieldType.values()) {
-                if (type == Nervix.FieldType.LIST || type == Nervix.FieldType.FIXED_LIST) continue;
+            for (Nervix.FieldType type : SCALARS) {
                 boolean nullable = input.count(2) == 1, sensitive = input.count(2) == 1;
-                String name = "field_" + columns.size();
-                fields.add(name, type, 0, nullable, sensitive);
-                described.add(new Expected(name, List.of(new Nervix.FieldLevel(type, 0)), nullable, sensitive));
+                var field = new Expected("field_" + columns.size(), List.of(new Nervix.FieldLevel(type, 0)), nullable, sensitive);
+                add(fields, field); described.add(field);
                 columns.add(scalar(input, type, rows, nullable));
+            }
+            // A DECIMAL of each storage width: 128 bits hold up to 38 digits, and 256 up to 76.
+            for (var digits : List.of(digits(input, 1, 38), digits(input, 39, 76))) {
+                boolean nullable = input.count(2) == 1, sensitive = input.count(2) == 1;
+                var field = new Expected("field_" + columns.size(), List.of(decimal(digits)), nullable, sensitive);
+                add(fields, field); described.add(field);
+                byte[] states = new byte[rows]; Arrays.fill(states, (byte) 1);
+                columns.add(decimals(input, digits, states, null, rows, nullable, 0));
             }
             fields.add("list", Nervix.FieldType.LIST, 0, false, false).element(Nervix.FieldType.I16, 0);
             described.add(new Expected("list", List.of(new Nervix.FieldLevel(Nervix.FieldType.LIST, 0), new Nervix.FieldLevel(Nervix.FieldType.I16, 0)), false, false));
@@ -222,6 +351,12 @@ public final class Properties {
             fields.add("array", Nervix.FieldType.FIXED_LIST, length, false, false).element(Nervix.FieldType.DATETIME, 0);
             described.add(new Expected("array", List.of(new Nervix.FieldLevel(Nervix.FieldType.FIXED_LIST, length), new Nervix.FieldLevel(Nervix.FieldType.DATETIME, 0)), false, false));
             columns.add(new Column(present, null, input.bytes(rows * length * 8), false, 1));
+            var amounts = digits(input, 1, 76);
+            var amountList = new Expected("amounts", List.of(new Nervix.FieldLevel(Nervix.FieldType.LIST, 0), decimal(amounts)), false, false);
+            add(fields, amountList); described.add(amountList);
+            long[] amountOffsets = new long[rows + 1];
+            for (int row = 0; row < rows; row++) amountOffsets[row + 1] = amountOffsets[row] + input.count(3);
+            columns.add(decimals(input, amounts, present, amountOffsets, Math.toIntExact(amountOffsets[rows]), false, 1));
             try (var schema = fields.schema(); var builder = new Nervix.BatchBuilder(schema, rows)) {
                 for (int index = 0; index < columns.size(); index++) {
                     Column column = columns.get(index); builder.states(index, column.states());

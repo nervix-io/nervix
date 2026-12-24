@@ -24,8 +24,7 @@ use nervix_execution::CpuSemaphore;
 use nervix_models::{
     ClusterNodeName, CommittedNodeRecord, CudaProviderRegistration, Detected, GpuInventory,
     NodeCapabilityRecord, NodeHeldMemory, NodeLoss, NodePrerequisites, NodeProperties, NodeTags,
-    OnnxRuntimeDetection, PeerReceiveBounds, Prerequisite, PropertyText, SettingDefinition as _,
-    timing_text,
+    PeerReceiveBounds, Prerequisite, PropertyText, SettingDefinition as _, timing_text,
 };
 
 use crate::cluster;
@@ -370,38 +369,30 @@ pub(super) fn property_lines(properties: &NodeProperties) -> Vec<String> {
         Some(driver) => lines.push(format!("    gpu.driver: {}", detected_line(driver))),
         None => lines.push("    gpu.driver: none".to_string()),
     }
-    match &properties.onnx {
-        OnnxRuntimeDetection::Loaded(runtime) => {
-            lines.push(format!(
-                "    onnx.version: {}",
-                detected_line(runtime.version.as_ref())
-            ));
-            let providers = match &runtime.providers {
-                Detected::Value(providers) if providers.as_slice().is_empty() => "none".to_string(),
-                Detected::Value(providers) => {
-                    let mut names = Vec::new();
-                    for provider in providers.as_slice() {
-                        names.push(provider.as_str());
-                    }
-                    names.join(", ")
-                }
-                Detected::Undetected(reason) => format!("undetected ({reason})"),
-            };
-            lines.push(format!("    onnx.providers: {providers}"));
-            match runtime.cuda {
-                CudaProviderRegistration::Registered => {
-                    lines.push("    onnx.cuda: true".to_string());
-                }
-                refusal @ (CudaProviderRegistration::NotInLibrary
-                | CudaProviderRegistration::RegistrationFailed) => {
-                    lines.push(format!("    onnx.cuda: false ({refusal})"));
-                }
+    let runtime = &properties.onnx;
+    lines.push(format!(
+        "    onnx.version: {}",
+        detected_line(runtime.version.as_ref())
+    ));
+    let providers = match &runtime.providers {
+        Detected::Value(providers) if providers.as_slice().is_empty() => "none".to_string(),
+        Detected::Value(providers) => {
+            let mut names = Vec::new();
+            for provider in providers.as_slice() {
+                names.push(provider.as_str());
             }
+            names.join(", ")
         }
-        OnnxRuntimeDetection::Undetected(reason) => {
-            lines.push(format!("    onnx.version: undetected ({reason})"));
-            lines.push(format!("    onnx.providers: undetected ({reason})"));
-            lines.push(format!("    onnx.cuda: false (undetected: {reason})"));
+        Detected::Undetected(reason) => format!("undetected ({reason})"),
+    };
+    lines.push(format!("    onnx.providers: {providers}"));
+    match runtime.cuda {
+        CudaProviderRegistration::Registered => {
+            lines.push("    onnx.cuda: true".to_string());
+        }
+        refusal @ (CudaProviderRegistration::NotInLibrary
+        | CudaProviderRegistration::RegistrationFailed) => {
+            lines.push(format!("    onnx.cuda: false ({refusal})"));
         }
     }
     lines.push(format!(
@@ -557,7 +548,7 @@ fn capability_line(record: &NodeCapabilityRecord) -> String {
     format!(
         "  capabilities: committed {} node-cpu-count={cpu} memory-bytes={memory} \
          database-volume-bytes={} execution-data-path-permits={} execution-password-permits={} \
-         execution-control-permits={} {} {} {} {} shutdown-timeout={} \
+         execution-control-permits={} {} {} {} {} shutdown-timeout={} shutdown-fatal-timeout={} \
          shutdown-task-grace-period={} listeners={:?} {operational}",
         record.identity,
         capabilities.database_volume_bytes,
@@ -575,6 +566,7 @@ fn capability_line(record: &NodeCapabilityRecord) -> String {
             .collect::<Vec<_>>()
             .join(" "),
         timing_text(capabilities.shutdown.shutdown_timeout),
+        timing_text(capabilities.shutdown.fatal_shutdown_timeout),
         timing_text(capabilities.shutdown.task_grace_period),
         capabilities.listeners,
     )
@@ -746,7 +738,7 @@ mod tests {
     }
 
     fn committed(claim: NodeCapabilityRecord, revision: u64, tags: &str) -> CommittedNodeRecord {
-        use nervix_models::{NodeRecord, UndetectedReason};
+        use nervix_models::{NodeRecord, OnnxRuntime, UndetectedReason};
 
         CommittedNodeRecord {
             revision,
@@ -756,7 +748,13 @@ mod tests {
                     architecture: PropertyText::new("x86_64").expect("short printable text"),
                     cpu_model: Detected::Undetected(UndetectedReason::NotReported),
                     gpus: GpuInventory::Undetected(UndetectedReason::LibraryUnavailable),
-                    onnx: OnnxRuntimeDetection::Undetected(UndetectedReason::LibraryUnavailable),
+                    onnx: OnnxRuntime {
+                        version: Detected::Value(
+                            PropertyText::new("1.30.0").expect("short printable text"),
+                        ),
+                        providers: Detected::Undetected(UndetectedReason::QueryFailed),
+                        cuda: CudaProviderRegistration::NotInLibrary,
+                    },
                 },
                 tags: if tags.is_empty() {
                     NodeTags::default()
@@ -1059,7 +1057,7 @@ mod tests {
                 .expect("two devices"),
                 driver: Detected::Value(text("550.54")),
             },
-            onnx: OnnxRuntimeDetection::Loaded(OnnxRuntime {
+            onnx: OnnxRuntime {
                 version: Detected::Value(text("1.30.0")),
                 providers: Detected::Value(
                     ExecutionProviders::try_from(vec![
@@ -1069,7 +1067,7 @@ mod tests {
                     .expect("two providers"),
                 ),
                 cuda: CudaProviderRegistration::Registered,
-            }),
+            },
         };
         let description = ClusterDescription {
             identity: None,
@@ -1138,12 +1136,16 @@ mod tests {
         assert!(cpu_block.contains(
             &"    gpu.count: 0 (undetected: the library that reports it did not load)".to_string()
         ));
-        assert!(
-            cpu_block.contains(
-                &"    onnx.cuda: false (undetected: the library that reports it did not load)"
-                    .to_string()
-            )
-        );
+        for expected in [
+            "    onnx.version: 1.30.0",
+            "    onnx.providers: undetected (the library refused the query)",
+            "    onnx.cuda: false (the loaded ONNX Runtime has no CUDA execution provider)",
+        ] {
+            assert!(
+                cpu_block.contains(&expected.to_string()),
+                "{expected} in {cpu_block:?}"
+            );
+        }
         assert!(cpu_block.contains(&"    cuda.available: false".to_string()));
         assert!(cpu_block.contains(&"  tags: none".to_string()));
         let unannounced = block("node-3");
@@ -1153,13 +1155,17 @@ mod tests {
 
     #[test]
     fn a_node_whose_nvml_reports_no_device_has_no_gpu_and_names_no_driver() {
-        use nervix_models::UndetectedReason;
+        use nervix_models::{OnnxRuntime, UndetectedReason};
 
         let properties = NodeProperties {
             architecture: PropertyText::new("x86_64").expect("short printable text"),
             cpu_model: Detected::Undetected(UndetectedReason::NotReported),
             gpus: GpuInventory::NoDevice,
-            onnx: OnnxRuntimeDetection::Undetected(UndetectedReason::LibraryUnavailable),
+            onnx: OnnxRuntime {
+                version: Detected::Undetected(UndetectedReason::NotReported),
+                providers: Detected::Undetected(UndetectedReason::NotReported),
+                cuda: CudaProviderRegistration::NotInLibrary,
+            },
         };
         let lines = property_lines(&properties);
         for expected in [

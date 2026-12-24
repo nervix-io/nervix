@@ -51,6 +51,18 @@ fn execution_units_preserve_order_and_round_trip_every_boundary() {
 }
 
 #[test]
+fn only_a_partition_has_a_partition_number() {
+    for index in [0, 7, u32::MAX] {
+        assert_eq!(Unit::partition(index).partition_index(), Some(index));
+    }
+    assert_eq!(Unit::SINGLE.partition_index(), None);
+    for index in [0, 7] {
+        let instance = Unit::try_instance(index).assured("the index is within the unit range");
+        assert_eq!(instance.partition_index(), None);
+    }
+}
+
+#[test]
 fn execution_unit_range_contains_every_addressable_vector_position() {
     let largest_position =
         u64::try_from(isize::MAX).assured("supported targets have at most 64-bit pointers");
@@ -159,6 +171,7 @@ fn bolero_scheduled_units_round_trip_through_current_storage_shape() {
                 let decoded_unit: Unit = in_this_instance(unit);
                 assert_eq!(decoded_unit, *unit);
                 let record = UnitRecord {
+                    owner_revision: arbitrary.entropy().any_u64(),
                     generation: in_this_instance(&arbitrary.record_generation()),
                     actual: scheduled.clone(),
                 };

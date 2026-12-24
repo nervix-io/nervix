@@ -8,7 +8,6 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use meticulous::ResultExt as _;
 use nervix_models::{DomainName, FieldName, ModelKind, ModelName, SchemaFingerprint, Timestamp};
 use nervix_primitives::{sync::blocking::Barrier, thread, time::Instant};
 
@@ -49,6 +48,7 @@ fn materialized_owner_cost() {
         let state = Arc::new(ReplicatedMaterializedRelayState::new(
             1,
             RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: DomainName::parse("measurement").assured("valid domain"),
                 state: RuntimeState::MaterializedRelay {
                     schema: SchemaFingerprint::from_digest([7; 32]),

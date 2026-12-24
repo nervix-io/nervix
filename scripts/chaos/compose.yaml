@@ -384,6 +384,270 @@ services:
     networks:
       - chaos
 
+  # The paused-endpoint client posts every record once, never again, from four workers through the
+  # nodes in turn, until the controller's stop file appears. Its ledger of posts goes to its log,
+  # which keeps every line of a run's posts.
+  paused-endpoint-load:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - paused-endpoint
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/endpoint-client.py
+      - posts
+      - --host
+      - chaos-paused.example
+      - --path
+      - /records
+      - --targets
+      - ${CHAOS_ENDPOINT_TARGETS:-nervix-1:8080}
+      - --workers
+      - "4"
+      - --interval-ms
+      - "20"
+      - --input
+      - /opt/chaos/endpoints/paused-input.ndjson
+      - --control
+      - /opt/chaos/endpoints/control
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/endpoint-client.py:/opt/chaos/endpoint-client.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 32m
+    networks:
+      - chaos
+
+  # The hostname-handover clients post every record once, never again, to the node, hostname and path
+  # the record names: one client asks the node the scenario holds back, the other the nodes that stay
+  # connected. The workers of a client take turns over its records as the records take turns over the
+  # routes, so each worker keeps to one route. A client's ledger of posts goes to its log, which keeps
+  # every line of a run's posts.
+  hostname-handover-held-load: &hostname-handover-load
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - hostname-handover
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/endpoint-client.py
+      - routes
+      - --interval-ms
+      - "100"
+      - --attempt-timeout-seconds
+      - "60"
+      - --control
+      - /opt/chaos/endpoints/control
+    command:
+      - --workers
+      - "24"
+      - --input
+      - /opt/chaos/endpoints/handover-held-input.ndjson
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/endpoint-client.py:/opt/chaos/endpoint-client.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 64m
+    networks:
+      - chaos
+
+  hostname-handover-connected-load:
+    <<: *hostname-handover-load
+    command:
+      - --workers
+      - "16"
+      - --input
+      - /opt/chaos/endpoints/handover-connected-input.ndjson
+
+  # The stopped-poll scenario's Prometheus server gives each answer file of CHAOS_ANSWERS_DIR to one
+  # query, and every other query a vector without samples. Its ledger goes to its log.
+  prometheus:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    hostname: prometheus
+    profiles:
+      - stopped-poll
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/prometheus-answers.py
+      - --port
+      - "9090"
+      - --answers
+      - /opt/chaos/answers
+    init: true
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/prometheus-answers.py:/opt/chaos/prometheus-answers.py:ro
+      - ${CHAOS_ANSWERS_DIR:?CHAOS_ANSWERS_DIR is required}:/opt/chaos/answers:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 2m
+    networks:
+      - chaos
+
+  # The stopped-requests client posts every record once, never again, from three workers through the
+  # nodes in turn, and waits for the outcome of each before its worker posts the next, until the
+  # controller's stop file appears. On three nodes each worker keeps to one node. Its ledger of
+  # requests goes to its log, which keeps every line of a run's requests.
+  stopped-requests-load:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - stopped-requests
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/endpoint-client.py
+      - posts
+      - --host
+      - chaos-requests.example
+      - --path
+      - /records
+      - --targets
+      - ${CHAOS_ENDPOINT_TARGETS:-nervix-1:8080}
+      - --workers
+      - "3"
+      - --interval-ms
+      - "100"
+      - --attempt-timeout-seconds
+      - "60"
+      - --input
+      - /opt/chaos/endpoints/requests-input.ndjson
+      - --control
+      - /opt/chaos/endpoints/control
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/endpoint-client.py:/opt/chaos/endpoint-client.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 32m
+    networks:
+      - chaos
+
+  subscribed-load:
+    image: ${CHAOS_KCAT_IMAGE:?CHAOS_KCAT_IMAGE is required}
+    profiles:
+      - paused-subscriber
+    entrypoint:
+      - /bin/sh
+      - /opt/chaos/continuous-load.sh
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    environment:
+      CHAOS_LOAD_INTERVAL_MS: ${CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS:?CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS is required}
+      CHAOS_LOAD_TOPIC: chaos_subscribed_input
+      CHAOS_LOAD_STOP_FILE: stop-subscribed-load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/continuous-load.sh:/opt/chaos/continuous-load.sh:ro
+      - ${CHAOS_SUBSCRIBED_LOAD_FILE:?CHAOS_SUBSCRIBED_LOAD_FILE is required}:/opt/chaos/input.ndjson:ro
+      - ${CHAOS_TRAFFIC_DIR:?CHAOS_TRAFFIC_DIR is required}:/opt/chaos/traffic:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 2m
+    networks:
+      - chaos
+
+  # The paused-subscriber client follows one relay with the packaged CLI through the node
+  # CHAOS_SUBSCRIBER_HOST names, which the runner freezes. What it prints is the ledger of the rows
+  # it received, so its log keeps every line of a run.
+  relay-subscriber:
+    image: ${NERVIX_IMAGE:?NERVIX_IMAGE is required}
+    profiles:
+      - paused-subscriber
+    entrypoint:
+      - /bin/sh
+      - /opt/chaos/follow-relay.sh
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: observer
+    environment:
+      NERVIX_PASSWORD: ${CHAOS_PASSWORD:?CHAOS_PASSWORD is required}
+      CHAOS_SUBSCRIBER_DOMAIN: chaos_subscribed
+      CHAOS_SUBSCRIBER_RELAY: subscribed_records
+      CHAOS_SUBSCRIBER_NAME: follower
+      CHAOS_SUBSCRIBER_HOST: ${CHAOS_SUBSCRIBER_HOST:-nervix-1}
+    tmpfs:
+      - /var/lib/nervix
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/follow-relay.sh:/opt/chaos/follow-relay.sh:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 8m
+    networks:
+      - chaos
+
+  # The kept-connections client runs five workers for every node, which send every record once until the
+  # controller's stop file appears. Four send WebSocket frames: one keeps a connection to the endpoint
+  # that answers its frames, one to the endpoint that answers none, one opens a connection for every
+  # record, and one sends two frames at a time to an endpoint with an ingestor of either kind. The fifth
+  # posts to an HTTP endpoint. The ledger of connections, frames and posts goes to the client's log,
+  # which keeps every line of a run.
+  kept-connections-load:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - kept-connections
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/endpoint-client.py
+      - connections
+      - --host
+      - chaos-kept.example
+      - --answered-path
+      - /answered
+      - --streamed-path
+      - /streamed
+      - --ahead-path
+      - /ahead
+      - --posted-path
+      - /posted
+      - --targets
+      - ${CHAOS_ENDPOINT_TARGETS:-nervix-1:8080}
+      - --interval-ms
+      - "50"
+      - --input
+      - /opt/chaos/endpoints/kept-input.ndjson
+      - --control
+      - /opt/chaos/endpoints/control
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/endpoint-client.py:/opt/chaos/endpoint-client.py:ro
+      - ${CHAOS_ENDPOINT_DIR:?CHAOS_ENDPOINT_DIR is required}:/opt/chaos/endpoints:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 32m
+    networks:
+      - chaos
+
   # The WebSocket client keeps one connection to CHAOS_ENDPOINT_WEBSOCKET_TARGET open across the
   # replacement of its source, then opens a new one.
   endpoint-websocket:
@@ -500,6 +764,25 @@ services:
       options:
         max-file: "2"
         max-size: 2m
+    networks:
+      - chaos
+
+  # The credential-renewal scenario's run-owned helper, in which every probe starts a fresh
+  # certificate-probe.py that reads the certificate one node's interconnect listener presents to a
+  # new TLS handshake, verified against the run's authority, which every renewal keeps.
+  certificate-probe:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    profiles:
+      - credential-renewal
+    entrypoint: []
+    init: true
+    command: [sleep, infinity]
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: observer
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/certificate-probe.py:/opt/chaos/certificate-probe.py:ro
+      - ${CHAOS_TLS_DIR:?CHAOS_TLS_DIR is required}/ca.pem:/opt/chaos/ca.pem:ro
     networks:
       - chaos
 

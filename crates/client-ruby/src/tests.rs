@@ -4,10 +4,12 @@
 //! - **Depends on.** The production registration and one embedded Ruby interpreter.
 //! - **Must not know.** Server internals or a copied host state machine.
 
+mod cluster_status;
 mod command_reports;
 mod inspection;
 mod notices;
 mod server;
+mod state_change;
 
 use magnus::{RClass, prelude::*};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -21,6 +23,8 @@ fn ruby_boundary_preserves_kinds_values_views_and_interruptible_waits() {
     crate::register(&ruby).assured("the native binding registers in a fresh interpreter");
     inspection::check(&ruby).assured("inspection views preserve their metadata and native owners");
     command_reports::check(&ruby).assured("both reports keep every fact in their Ruby views");
+    state_change::check(&ruby).assured("a state change report keeps every fact in its Ruby views");
+    cluster_status::check(&ruby).assured("a cluster status keeps every fact in its Ruby view");
     notices::check(&ruby).assured("notices read their level, kind, text and reported error");
     let cases = [
         (FailureKind::InvalidArgument, "InvalidArgumentError"),
@@ -36,6 +40,7 @@ fn ruby_boundary_preserves_kinds_values_views_and_interruptible_waits() {
         (FailureKind::Closed, "ClosedError"),
         (FailureKind::Interrupted, "ConsumerInterruptedError"),
         (FailureKind::ReopenRequired, "ReopenRequiredError"),
+        (FailureKind::Fatal, "FatalError"),
     ];
     let reference = nervix_client_core::CommandExecutionReference::parse("ruby-boundary-execution")
         .assured("the reference is valid");
@@ -90,20 +95,33 @@ fn ruby_boundary_preserves_kinds_values_views_and_interruptible_waits() {
     assert_eq!(message, expected_message);
     ruby.eval::<magnus::Value>(include_str!("../tests/boundary.rb"))
         .assured("the Ruby boundary's exact-value, GC and GVL regressions pass");
-    // A Rust unwind must return through the GVL boundary before it resumes on the Rust side.
-    // Crossing the C callback with an unwind would abort the interpreter process instead.
-    let panicked = std::panic::catch_unwind(|| {
-        let _: Result<(), magnus::Error> = crate::gvl::without_gvl(None, |_| {
-            panic!("the fixture's native work panicked");
-        });
+    // A panic in the native work stays inside the client boundary: it never crosses Ruby's C
+    // callback, which would abort the interpreter, and the call raises FatalError once the GVL is
+    // back. So does a panic in a method itself.
+    let fatal: RClass = ruby
+        .eval("Nervix::Client::FatalError")
+        .assured("registration declared the fatal error class");
+    let blocking = crate::gvl::without_gvl(None, None, |_| -> Result<(), Failure> {
+        panic!("the fixture's native work panicked");
     });
-    assert!(
-        panicked.is_err(),
-        "the native unwind returns to Rust after GVL reacquisition"
-    );
+    let method = crate::errors::guarded(None, || -> Result<(), magnus::Error> {
+        panic!("the fixture's method panicked");
+    });
+    for (call, raised) in [("blocking work", blocking), ("method", method)] {
+        let Err(error) = raised else {
+            panic!("a panic in the {call} fails its call");
+        };
+        let value = error
+            .value()
+            .assured("the fatal failure is a Ruby exception");
+        let matches: bool = value
+            .funcall("is_a?", (fatal,))
+            .assured("Ruby can inspect an exception's class");
+        assert!(matches, "a panic in the {call} raises FatalError");
+    }
     let answer: u32 = ruby
         .eval("40 + 2")
-        .assured("Ruby remains usable after the native unwind");
+        .assured("Ruby remains usable after a panic in the binding");
     assert_eq!(answer, 42);
     let peer = server::Peer::start();
     let fixture = ruby

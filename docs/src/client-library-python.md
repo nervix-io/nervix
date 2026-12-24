@@ -12,7 +12,7 @@ an example that stops working fails a test.
 
 The rules a host must follow are stated normatively in the
 [Client Implementation Manual](client-implementation-manual.md#using-the-python-package) as N-1 to
-N-5; this chapter links them where they apply.
+N-6; this chapter links them where they apply.
 
 ## Install
 
@@ -114,7 +114,8 @@ A call that ends before you learn the outcome, because its token was cancelled, 
 or its session was lost, raises an exception that carries the command's `execution_reference`. The
 command may already have run. Execute the same `Execution` again: the session sends it under the same
 identity, so the cluster runs it once and answers its one outcome. Preparing the statement again
-would make a second command.
+would make a second command. A `DELETE ... STATE` keeps no outcome, and executing it again deletes
+again: see [Read What A State Change Did](#read-what-a-state-change-did).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_execute.py:recover_cancelled}}
@@ -165,6 +166,18 @@ each live node's held memory and committed records.
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:node_inspection}}
 ```
 
+### Read The Cluster Status
+
+`outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `None`
+otherwise. It describes the `node` that answered. `loaded_revision` is `None` while that node has
+loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs` while a
+newer revision does not build on the node, with its `revision`, the `domain` and the `reason`.
+`json` is one lossless document of the same facts. The status outlives the outcome.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:cluster_status}}
+```
+
 ### Read Drop And Stop Reports
 
 `outcome.drop_report` holds a `DropReport` after a `DROP`, or the `COMMIT` of a transaction, that
@@ -189,40 +202,76 @@ Reports](client-session-protocol.md#drop-and-stop-reports)).
 {{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:stop_report}}
 ```
 
+### Read What A State Change Did
+
+`outcome.state_change` holds a `StateChangeReport` after a `DELETE ... STATE <table>` that began,
+also when it was cancelled or failed on part of the table, and is `None` otherwise. The disposition is
+`COMPLETED` only when every partition was changed as asked; otherwise it is `FAILED`, and what the
+report counts as changed stays changed. Each `PartitionStateChange` has its `partition`, or `None`
+for a graph node that runs as one unit, how many branches the statement examined and changed, how
+many rows it changed, how many it left alone because a message that brought them is still in flight,
+and its `outcome` with the `cancellation` or the `failure` behind it. `failed_branches` names at most a
+hundred branches by fingerprint, each with its `StateChangeFailure`, and `failed_branches_not_shown`
+counts the others ([Changing State](state-inspection.md#changing-state)). The report outlives the
+outcome.
+
+A token or a deadline ends only your wait. The statement goes on, and the session's next command
+waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed. The cluster
+keeps no outcome of it: executing the same `Execution` again deletes the rows that match then, and a
+`SHOW` with the same condition lists what is left. A statement that meets a stopped domain or a
+partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where that must end.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:state_change}}
+```
+
 ### Inspect Materialized State
 
-`outcome.state_inspection` returns an independently retained inspection, or `None` when the
-command returned no inspection. Check `rejection` against `InspectionRejection` before using
-page fields. A refusal has no counts or units; a successful empty page has zero counts.
-`json` preserves the complete typed envelope.
+`outcome.state_inspection` returns an independently retained `Inspection`, or `None` when the
+command returned no inspection. Check `rejection` against `InspectionRejection` (and optional
+`rejection_detail`, which lists offered tables on `UNKNOWN_TABLE` or columns on `UNKNOWN_COLUMN`)
+before reading result fields. A refusal has `table is None`, `counts is None`, and no units. `json`
+preserves the complete typed envelope.
 
-`DESCRIBE LICENSE;` uses this envelope for cluster scope: `entity_kind` is `"LICENSE"`, while
+`SHOW ... STATE <table> [WHERE <condition>]` for materialized relays, deduplicators, reorderers,
+correlators, window processors and inferencers returns an `InspectionTable` in `inspection.table`
+(`name`, `rows`, `columns` with `InspectionColumnScope` / `name` / `display_name`, flat `schema`,
+`frames`, and optional `continuation`). Unfiltered totals and resident memory stay in `DESCRIBE`.
+
+`DESCRIBE LICENSE;` and `SHOW OPERATIONS;` use the unit/section page view (`counts`, `units`,
+`sections`) on the same envelope. For `DESCRIBE LICENSE;`, `entity_kind` is `"LICENSE"`, while
 `domain` and `entity_name` are `None`. Its unit's `summary`, `capabilities` and `transitions`
-sections describe the answering node's committed policy: one summary row, one row per catalog
-capability, and one row per condition under a committed licensing transition. Each fact is a typed
-column of its section, under the names [Cluster Licensing](node-settings.md#cluster-licensing)
-lists. The command also works without selecting a domain.
+sections describe the answering node's committed policy; `SHOW OPERATIONS;` uses `entity_kind`
+`"OPERATIONS"` with `operations` and `waits` sections.
 
-`SHOW OPERATIONS;` uses it too, with `entity_kind` `"OPERATIONS"`: its `operations` section has one row per request that
-still waits and its `waits` section one per entity an operation waits for, as
-[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
+`SHOW INFERENCER <name> STATE <table>` returns `header` (publication and persistence/replica
+progress) or `state` (one row per branch with one column per field of the inferencer's state
+schema, typed as the schema declares it, with bit-exact `F32` values) as flat tables in
+`inspection.table`. A field declared sensitive is a redacted cell, and every field's cell is
+redacted when any input or branch-key field is sensitive. See
+[Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
-`SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
-identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
-`tensor_2` and subsequent sections carry input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values. The whole values cell is redacted when any input or branch-key field is sensitive.
-See [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
-
-Complete `counts` cover the selected cut. Units carry their own counts, owner, ordered
-replicas, captured origin, `InspectionUnitKind` and `index`. `InspectionStage` distinguishes live and stored
-state. Sections expose schemas, omitted rows and positional watermark columns. Resume the opaque
-`continuation` with `AFTER` and the same selection; `STALE_CONTINUATION` requires a new read.
+For page results, `counts` cover the selected cut, units carry their own counts, owner, ordered
+replicas, captured origin, `InspectionUnitKind` and `index`, `InspectionStage` distinguishes live
+and stored state, and sections expose schemas, omitted rows and positional watermark columns.
+Resume an opaque `continuation` with `AFTER` and the same table and `WHERE` condition (or selector
+for WASM); `STALE_CONTINUATION` requires a new read.
 
 Each `InspectionFrame` retains one verified Row frame and schema. Its `frame` memoryview and `memoryview(frame)` are read-only. They and their derived slices keep the native frame alive after parent objects are collected.
 These are exact session Row/Cell bytes, including types, nulls and redaction; they are not Arrow IPC.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:inspection}}
+```
+
+A reorderer's `pending` table ends with the key each held row is ordered by, in columns of scope
+`InspectionColumnScope.ORDERING_KEY`. Their `display_name` is `ordering_key.<field>`, and each
+keeps its key schema's field name even when the held row has a field of the same name, which stays
+`state.<field>`. A `WHERE` condition reads them the same way. See
+[Inspect Held Rows](processors.md#inspect-held-rows).
+
+```python
+{{#include ../../tests/client_conformance/python/suite/cluster/test_inspection.py:ordering_key}}
 ```
 
 
@@ -259,7 +308,11 @@ reads each column as Python values: an `int`, `float`, `bool`, `str` or `bytes`,
 since the Unix epoch for a `DATETIME`, the signed nanoseconds of a `DURATION` as an `int`, a `list`
 for a list, `None` for a null, and `REDACTED` for a value the server withheld because its field is
 sensitive. `states` tells the three apart, and the branch key is read from its own `Part`. Keep a
-duration as its `int`: a `datetime.timedelta` holds whole microseconds and would lose the rest.
+duration as its `int`: a `datetime.timedelta` holds whole microseconds and would lose the rest. A
+`DECIMAL` reads as a `decimal.Decimal` holding exactly its number with every digit of its scale,
+`Decimal('19.90')` for a `DECIMAL<10, 2>`; its field's `Level` names the `precision` and `scale`,
+and `fixed` copies its unscaled integers, 16 bytes each up to 38 digits and 32 above. Compute with a
+`decimal.Context` whose precision covers the field's digits, since the default holds 28.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_subscriptions.py:read_rows}}
@@ -450,6 +503,14 @@ names its length.
 {{#include ../../tests/client_conformance/python/suite/boundary/test_descriptions.py:describe_fields}}
 ```
 
+A `DECIMAL` field names its digits: `add_decimal` adds one, and `element_decimal` adds one as the
+element of a list. Digits no decimal declares, more than 76 or a scale above the precision, raise
+`InvalidArgumentError`.
+
+```python
+{{#include ../../tests/client_conformance/python/suite/boundary/test_descriptions.py:describe_decimal_fields}}
+```
+
 `Session.open_ingestor` opens a producer with the credit you ask for, in batches and bytes. The
 producer's `grant` is the credit the server granted and the largest batch it takes, its `policy` how
 batches are acknowledged and retried, and `state` and `admission` whether it is attached and whether
@@ -468,7 +529,11 @@ An open the cluster cannot serve raises `RejectedError`, and its `open_refusal` 
 Build a batch with a `BatchBuilder` for the producer's `schema`, one level of a column at a time:
 `states` for a nullable column, `offsets` for each list level, and `fixed` or `varlen` for the
 values. A `DURATION` field is `FieldType.DURATION`, and `fixed` takes its signed nanoseconds as
-64-bit integers in native byte order. Every call copies what it is given. `Producer.submit` waits
+64-bit integers in native byte order. A `DECIMAL` column takes each value's unscaled integer, the
+number times ten to its scale, in native byte order: 16 bytes up to 38 digits and 32 above, such as
+`int(value.scaleb(2)).to_bytes(16, sys.byteorder, signed=True)` for a `DECIMAL<10, 2>`. A value with
+more digits than its field holds raises `InvalidArgumentError` before the batch is sent. Every call
+copies what it is given. `Producer.submit` waits
 for credit and returns the submission's id, and `pending` lists what the producer holds.
 
 ```python
@@ -509,8 +574,10 @@ wait.
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:credit}}
 ```
 
-A batch submitted before its session was lost has an unknown outcome: the session restores the
-producer, never sends the batch again, and leaves the decision to you.
+A batch that was sent and had no outcome when its session was lost has an unknown outcome: the
+session restores the producer, never sends the batch again, and leaves the decision to you. A batch
+that was not sent yet, such as one that waits while admission is suspended, stays with its producer.
+The session reopens for it without another call and sends it there.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_producers.py:outcome_unknown}}
@@ -605,9 +672,17 @@ the class or the kind, never on the message, which is the whole chain of the fai
 | `ClosedError` | `CLOSED` | The session or the endpoint ended, or its `with` block released it. Open a new one. |
 | `ConsumerInterruptedError` | `INTERRUPTED` | The consumer's session was lost: output may have been missed, and the consumer is restored. Keep reading. |
 | `ReopenRequiredError` | `REOPEN_REQUIRED` | The endpoint changed and has to be opened again; `reopen` says why. |
+| `FatalError` | `FATAL` | A defect in the Nervix client, never an outcome of the call. The session is poisoned: every call on it, and on what was opened on it, raises `FatalError`. Release what you hold, and stop the program (N-6). |
+
+A `DELETE ... STATE` is the exception to executing again: it [keeps no
+outcome](#read-what-a-state-change-did) to learn.
 
 `execution_reference` names the command an uncertain, cancelled or timed-out call concerns, and is
 `None` otherwise; `open_refusal` is the `OpenRefusal` of a refused open, and `None` otherwise.
+
+A fatal error is never expected. The package never ends the interpreter for one: another session
+keeps working, and the program can clean up before it stops ([Fatal Client
+Errors](./client-host-bindings.md#fatal-client-errors)).
 
 ## Threads, Cancellation And Deadlines
 
@@ -682,8 +757,10 @@ a copy.
 `Producer.submit` also takes Arrow data that exports itself through the interface, such as a pyarrow
 record batch or table, and `Batch.from_arrow` imports it for a schema. Arrow data must
 have the producer's field names in order, exactly its types, `timestamp[ns, tz=+00:00]` for a
-`DATETIME`, `duration[ns]` for a `DURATION`, and no null in a required field or a list element;
-anything else raises `InvalidArgumentError` before a batch is sent (N-5).
+`DATETIME`, `duration[ns]` for a `DURATION`, `decimal128(p, s)` up to 38 digits and
+`decimal256(p, s)` above for a `DECIMAL<p, s>`, holding no value with more digits than `p`, and no
+null in a required field or a list element; anything else raises `InvalidArgumentError` before a
+batch is sent (N-5).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_arrow.py:from_arrow}}

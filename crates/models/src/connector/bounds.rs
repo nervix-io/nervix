@@ -192,10 +192,16 @@ pub enum BufferOverflow {
     /// A response that exceeds the bound fails the poll that read it: the ingestor reports the
     /// failure as its transient error, and the next poll reads again.
     FailPoll,
+    /// A response that exceeds the bound cannot be judged: it refuses the record it answers, or the
+    /// poll, with a `limit` error on the entity's error arms.
+    RefuseUnjudged,
     /// A value of a payload read value by value that exceeds the bound ends the payload at that
     /// value as a decode rejection: the messages of the values before it stay sent, and nothing
     /// after it is read.
     RejectValue,
+    /// What the buffer holds for an error's payload is not kept once it exceeds the bound: the
+    /// error still reaches its arms, without a payload.
+    OmitPayload,
     /// An incoming message or frame above the bound fails the ingestor read and ends its
     /// connection. The host reconnects on its declared retry policy.
     FailRead,

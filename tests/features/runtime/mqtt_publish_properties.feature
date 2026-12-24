@@ -93,13 +93,13 @@ Feature: MQTT publications carry the envelope the statement prepares
       """
 
     Examples:
-      | nodes | property         | value | required_type |
-      | 1     | message_expiry   | 600   | U32           |
-      | 3     | message_expiry   | 600   | U32           |
-      | 1     | content_type     | 42    | STRING        |
-      | 3     | content_type     | 42    | STRING        |
-      | 1     | correlation_data | 'hex' | BYTES         |
-      | 3     | correlation_data | 'hex' | BYTES         |
+      | nodes | property         | value         | required_type |
+      | 1     | message_expiry   | input.user_id | U32           |
+      | 3     | message_expiry   | input.user_id | U32           |
+      | 1     | content_type     | 42            | STRING        |
+      | 3     | content_type     | 42            | STRING        |
+      | 1     | correlation_data | 'hex'         | BYTES         |
+      | 3     | correlation_data | 'hex'         | BYTES         |
 
   Scenario Outline: An MQTT retry sends the same retained properties and repeated user properties
     Given MQTT is running

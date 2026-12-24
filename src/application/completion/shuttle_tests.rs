@@ -16,7 +16,7 @@
     nervix::layer(harness, reason = "explores completion's owners under Shuttle")
 )]
 
-use std::{collections::BTreeSet, time::Duration};
+use std::collections::BTreeSet;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_consensus::LeaderTenure;
@@ -33,13 +33,14 @@ use nervix_primitives::{
 use shuttle::future::block_on;
 
 use super::{
-    ApplicationProgressState, ApplicationRevisionParticipants, ApplicationRevisionPhase,
-    BarrierNode, CompletionExchanges, HttpsListenerInstalled, LeaderView, RevisionTarget,
+    ApplicationProgressState, ApplicationRevisionParticipants, CompletionExchanges,
+    HttpsListenerInstalled, LeaderView, RevisionTarget,
     exchanges::{CompletionWire, ExchangeEnd},
     model::{
-        MODEL_THREAD_JOINS, ModelAvailability, ModelLeadership, REVISION, identity, ready, tenure,
+        MODEL_THREAD_JOINS, ModelAvailability, ModelLeadership, ModelNode, REVISION, far_deadline,
+        identity, ready, tenure,
     },
-    wait_for_application_revision, wait_for_revision_target,
+    wait_for_revision_target,
 };
 
 const PCT_DEPTH: usize = 3;
@@ -48,51 +49,12 @@ const TERM: u64 = 4;
 const PCT_ITERATIONS: usize = 1_000;
 const RANDOM_ITERATIONS: usize = 1_000;
 
-/// A barrier's deadline far beyond the model: Shuttle never expires a timeout no check triggers.
-fn far_deadline() -> nervix_primitives::time::Instant {
-    nervix_primitives::time::Instant::now()
-        .checked_add(Duration::from_secs(3_600))
-        .assured("an hour from now is a representable instant")
-}
-
-/// A node whose barriers the model runs: what they read and the exchanges they share.
-struct ModelNode {
-    leadership: ModelLeadership,
-    availability: ModelAvailability,
-    exchanges: CompletionExchanges,
-    progress: ApplicationProgressState,
-}
-
 impl ModelNode {
-    /// The production barrier of this node, waiting for every live participant to make `REVISION`
-    /// ready.
-    async fn wait_for_ready_revision(&self) -> bool {
-        wait_for_application_revision(
-            BarrierNode {
-                leadership: &self.leadership,
-                availability: &self.availability,
-                exchanges: &self.exchanges,
-                progress: &self.progress,
-            },
-            REVISION,
-            ApplicationRevisionPhase::RuntimeReady,
-            ApplicationRevisionParticipants::EveryLiveNode,
-            far_deadline(),
-        )
-        .await
-        .is_ok()
-    }
-
     /// The production HTTPS listener barrier of this node, waiting for every live participant's
     /// listener to install `REVISION`.
     async fn wait_for_installed_listeners(&self) -> bool {
         wait_for_revision_target(
-            BarrierNode {
-                leadership: &self.leadership,
-                availability: &self.availability,
-                exchanges: &self.exchanges,
-                progress: &self.progress,
-            },
+            self.barrier(),
             RevisionTarget {
                 revision: REVISION,
                 reads: HttpsListenerInstalled,

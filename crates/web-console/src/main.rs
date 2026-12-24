@@ -1931,6 +1931,15 @@ const THEMES: [ThemeView; 4] = [
     },
 ];
 
+/// The console's own panic endpoint: a panic in the browser reports itself on the browser's
+/// console, and the WebAssembly instance traps and ends.
+#[cfg_attr(
+    nervix_lint,
+    nervix::panic_boundary(
+        process,
+        reason = "the browser console executable installs its own panic hook first"
+    )
+)]
 fn main() {
     console_error_panic_hook::set_once();
     mount_to_body(App);
@@ -4948,6 +4957,7 @@ fn command_outcome_lines(outcome: CommandOutcome, query: &str) -> Vec<TermLine> 
         diagnostics,
         statements,
         node_inspection,
+        state_change,
         ..
     } = outcome;
     if !statements.is_empty() {
@@ -4976,7 +4986,13 @@ fn command_outcome_lines(outcome: CommandOutcome, query: &str) -> Vec<TermLine> 
         | CommandDisposition::OutcomeUnknown(_)
         | CommandDisposition::ExecutionReferenceConflict(_)
         | CommandDisposition::ExecutionReferenceExpired
-        | CommandDisposition::PreviewStale { .. } => failed_lines(message, diagnostics, query),
+        | CommandDisposition::PreviewStale { .. } => {
+            // The message of a state change tells how each partition ended, so no cause is missing.
+            if state_change.is_some() && diagnostics.is_empty() {
+                return vec![TermLine::error(message)];
+            }
+            failed_lines(message, diagnostics, query)
+        }
     }
 }
 
@@ -9884,11 +9900,13 @@ mod tests {
     };
     use nervix_models::{
         ClusterNodeName, DomainClockObservation, DomainClockObservedState, DomainClockPeriod,
-        DomainClockSkew, DomainClockTickObservation, ImpactPlanningBasis, ImpactReportCompleteness,
-        ModelName, NodeRef, ResourceName, Timestamp, TransactionImpactReport,
+        DomainClockSkew, DomainClockTickObservation, FailedBranchChanges, ImpactPlanningBasis,
+        ImpactReportCompleteness, ModelName, NodeRef, PartitionChangeOutcome, PartitionStateChange,
+        ProcessorStateSection, ResourceName, StateChangeCancellation, StateChangeCounts,
+        StateChangeOperation, StateChangeReport, StateTable, Timestamp, TransactionImpactReport,
         TransactionInspection, TransactionInspectionRejection, TransactionInspectionTarget,
         TransactionLifecycle, TransactionOperationAdmission, TransactionOperationNumber,
-        TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
+        TransactionPosition, TransactionPreviewIdentity, TransactionStatus, Unit,
     };
 
     use super::*;
@@ -13417,6 +13435,100 @@ mod tests {
     }
 
     #[test]
+    fn a_state_table_and_refusal_command_outcome_round_trip_and_render_in_the_terminal() {
+        use nervix_client_wire::{
+            StateInspection, StateInspectionEntity, StateInspectionRefusal,
+            StateInspectionRejection, StateInspectionResult, StateRowsEncoder, StateTableColumn,
+            StateTableColumnScope, StateTablePage,
+        };
+        use nervix_models::{DomainNodeRef, FieldName, ModelKind, ParseAsType, SchemaField};
+
+        let limits = SessionLimits::DEFAULT;
+        let columns = vec![
+            StateTableColumn::partition(),
+            StateTableColumn {
+                scope: StateTableColumnScope::Branch,
+                field: SchemaField {
+                    name: FieldName::parse("tenant").assured("tenant"),
+                    ty: ParseAsType::String,
+                    optional: false,
+                    sensitive: false,
+                },
+            },
+            StateTableColumn {
+                scope: StateTableColumnScope::State,
+                field: SchemaField {
+                    name: FieldName::parse("value").assured("value"),
+                    ty: ParseAsType::I64,
+                    optional: false,
+                    sensitive: false,
+                },
+            },
+        ];
+        let mut encoder = StateRowsEncoder::unparametrized(&limits);
+        encoder
+            .push_row(|writer| {
+                writer.push_u32(0)?;
+                writer.push_string("acme")?;
+                writer.push_i64(42)
+            })
+            .assured("row encodes");
+        let frame = encoder.finish(&limits).assured("frame finishes");
+        let state = StateInspection {
+            entity: StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
+                domain_name("sales"),
+                ModelKind::Relay,
+                nervix_models::RelayName::parse("events").assured("events"),
+            )),
+            result: StateInspectionResult::Table(StateTablePage {
+                table: FieldName::parse("record").assured("record"),
+                columns,
+                frames: vec![frame],
+                rows: 1,
+                continuation: None,
+            }),
+        };
+        let rendered = state.display_text().assured("state table text");
+        let mut outcome = completed_outcome(&rendered);
+        outcome.state = Some(Box::new(state));
+        let query = "SHOW RELAY events MATERIALIZED STATE record WHERE state.value = 42;";
+        let lines = command_outcome_lines(outcome, query)
+            .into_iter()
+            .map(|line| line.text)
+            .collect::<Vec<_>>();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("table: record\n"));
+        assert!(lines[0].contains("\"branch.tenant\":\"acme\""));
+        assert!(lines[0].contains("\"state.value\":42"));
+
+        let refused = StateInspection {
+            entity: StateInspectionEntity::DomainNode(DomainNodeRef::node_in(
+                domain_name("sales"),
+                ModelKind::Relay,
+                nervix_models::RelayName::parse("events").assured("events"),
+            )),
+            result: StateInspectionResult::Rejected(StateInspectionRefusal::with_detail(
+                StateInspectionRejection::UnknownTable,
+                "unknown table 'bogus'; available tables: record",
+            )),
+        };
+        let refused_text = refused.display_text().assured("refusal text");
+        let mut failed = completed_outcome(&refused_text);
+        failed.disposition = CommandDisposition::Failed;
+        failed.state = Some(Box::new(refused));
+        let refused_lines =
+            command_outcome_lines(failed, "SHOW RELAY events MATERIALIZED STATE bogus;")
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>();
+        assert!(
+            refused_lines[0]
+                .contains("unknown_table: unknown table 'bogus'; available tables: record"),
+            "{refused_lines:?}"
+        );
+    }
+
+    #[test]
     fn a_command_of_several_statements_shows_the_outcome_of_each() {
         let query = "CREATE SCHEMA a ( value I64 ); CREATE SCHEMA a ( value I64 );";
         let mut outcome = completed_outcome("ignored for a command of several statements");
@@ -13455,6 +13567,65 @@ mod tests {
                 "- no diagnostics provided",
             ]
         );
+    }
+
+    /// A deletion that `CANCEL AFTER` ended once partition 0 was done and before partition 1 began.
+    fn half_done_deletion() -> StateChangeReport {
+        let name = ModelName::parse("seen_txns").assured("the test entity name is valid");
+        StateChangeReport {
+            target: NodeRef::new(ModelKind::Deduplicator, name),
+            table: StateTable::Section(ProcessorStateSection::Keys),
+            operation: StateChangeOperation::Delete,
+            partitions: vec![
+                PartitionStateChange {
+                    unit: Unit::partition(0),
+                    counts: StateChangeCounts {
+                        branches_examined: 2,
+                        branches_changed: 1,
+                        rows_changed: 4,
+                        rows_in_flight: 0,
+                    },
+                    outcome: PartitionChangeOutcome::Applied,
+                },
+                PartitionStateChange {
+                    unit: Unit::partition(1),
+                    counts: StateChangeCounts::default(),
+                    outcome: PartitionChangeOutcome::Cancelled(
+                        StateChangeCancellation::LimitPassed,
+                    ),
+                },
+            ],
+            failed_branches: FailedBranchChanges::default(),
+        }
+    }
+
+    #[test]
+    fn a_state_change_that_stopped_part_way_shows_every_partition() {
+        let query = "DELETE DEDUPLICATOR seen_txns STATE keys CANCEL AFTER 10s;";
+        let shown = |outcome| {
+            command_outcome_lines(outcome, query)
+                .into_iter()
+                .map(|line| line.text)
+                .collect::<Vec<_>>()
+        };
+
+        let applied = "deleted 4 rows of table 'keys' of deduplicator 'seen_txns' in 1 of 2 \
+                       examined branches\npartition 0: deleted 4 rows in 1 of 2 examined branches";
+        let mut outcome = completed_outcome(applied);
+        let mut report = half_done_deletion();
+        report.partitions.truncate(1);
+        outcome.state_change = Some(Box::new(report));
+        assert_eq!(shown(outcome), vec![applied]);
+
+        let cancelled = "cancelled in 1 of 2 partitions: the statement's CANCEL AFTER passed; \
+                         deleted 4 rows of table 'keys' of deduplicator 'seen_txns' in 1 of 2 \
+                         examined branches\npartition 0: deleted 4 rows in 1 of 2 examined \
+                         branches\npartition 1: deleted 0 rows in 0 of 0 examined branches; \
+                         cancelled: the statement's CANCEL AFTER passed";
+        let mut outcome = completed_outcome(cancelled);
+        outcome.disposition = CommandDisposition::Failed;
+        outcome.state_change = Some(Box::new(half_done_deletion()));
+        assert_eq!(shown(outcome), vec![format!("error: {cancelled}")]);
     }
 
     #[test]
@@ -14492,7 +14663,7 @@ mod tests {
             ChoiceControl::BranchSchema
             | ChoiceControl::RelaySchema
             | ChoiceControl::CodecSchema
-            | ChoiceControl::DeduplicatorKeySchema => nervix_client_wire::ChoiceTarget::Schema,
+            | ChoiceControl::ProcessorKeySchema => nervix_client_wire::ChoiceTarget::Schema,
             ChoiceControl::RelayParametrizer => nervix_client_wire::ChoiceTarget::Parametrizer,
             ChoiceControl::SubscriptionRelay => nervix_client_wire::ChoiceTarget::Relay,
             ChoiceControl::SubscriptionField => nervix_client_wire::ChoiceTarget::RelayField,
@@ -14578,6 +14749,10 @@ mod tests {
             ChoiceControl::GeneratorStateField
             | ChoiceControl::InferencerInputField
             | ChoiceControl::WasmGuestField => nervix_client_wire::ChoiceTarget::RelayField,
+            ChoiceControl::InferencerStateSchema => nervix_client_wire::ChoiceTarget::Schema,
+            ChoiceControl::InferencerStateField | ChoiceControl::InferencerInputStateField => {
+                nervix_client_wire::ChoiceTarget::SchemaField
+            }
             ChoiceControl::ProcessorResource => nervix_client_wire::ChoiceTarget::Resource,
             ChoiceControl::ProcessorResourceVersion => {
                 nervix_client_wire::ChoiceTarget::CompletedResourceVersion
@@ -14624,6 +14799,8 @@ mod tests {
             restore: None,
             drop_report: None,
             stop_report: None,
+            state_change: None,
+            cluster_status: None,
         }
     }
 

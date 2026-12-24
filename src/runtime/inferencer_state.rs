@@ -30,7 +30,7 @@ use crate::{
     registry::InferencerStatePlan,
 };
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct InferencerSnapshotCodec;
 pub(super) type ReplicatedInferencerState = ReplicatedBranchState<InferencerSnapshotCodec>;
 
@@ -135,7 +135,12 @@ impl ReplicatedInferencerState {
         let Some(published) = self.generations.load_after(after_lsm) else {
             return Ok(None);
         };
-        let (snapshot, _charge) = Self::snapshot_of(published, executor).await?;
+        let (snapshot, _charge) = Self::snapshot_of(
+            self.placement.checkpoint_lineage.current(),
+            published,
+            executor,
+        )
+        .await?;
         Ok(Some(snapshot))
     }
 
@@ -143,6 +148,7 @@ impl ReplicatedInferencerState {
     /// recovery or replication, or the branch's own checkpoint, and answers no request a caller
     /// could send again, so held permits hold it back rather than failing it.
     async fn snapshot_of(
+        lineage: nervix_models::CheckpointLineage,
         published: nervix_primitives::sync::StdArc<Generation<Option<InferencerGeneration>>>,
         executor: &Executor,
     ) -> Result<(PersistedRuntimeStateEntry, Reservation), Report<RuntimePersistenceError>> {
@@ -184,6 +190,7 @@ impl ReplicatedInferencerState {
                     .change_context(RuntimePersistenceError::InferencerSnapshot)?;
                     Ok((
                         PersistedRuntimeStateEntry {
+                            lineage,
                             lsm: published.revision,
                             payload,
                         },
@@ -208,9 +215,13 @@ impl BranchSnapshotCodec for InferencerSnapshotCodec {
         let Some(published) = state.generations.load_after(Some(after_lsm)) else {
             return Ok(None);
         };
-        let (snapshot, charge) = ReplicatedInferencerState::snapshot_of(published, executor)
-            .await
-            .change_context(RuntimeStateOperationError::Persistence)?;
+        let (snapshot, charge) = ReplicatedInferencerState::snapshot_of(
+            state.placement.checkpoint_lineage.current(),
+            published,
+            executor,
+        )
+        .await
+        .change_context(RuntimeStateOperationError::Persistence)?;
         let revision = snapshot.lsm;
         let written = store
             .persist_owned_snapshot(&state.placement, snapshot, charge)

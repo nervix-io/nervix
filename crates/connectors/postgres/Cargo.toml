@@ -13,6 +13,7 @@ default = []
 shuttle = [
   "nervix-connector-fake/shuttle",
   "nervix-connector/shuttle",
+  "nervix-execution/shuttle",
   "nervix-primitives/shuttle",
 ]
 
@@ -24,8 +25,10 @@ chrono = { workspace = true }
 error-stack = { workspace = true }
 meticulous = { workspace = true }
 nervix-connector = { workspace = true }
+nervix-execution = { workspace = true }
 nervix-models = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
+rustls-pki-types = { workspace = true }
 sqlx = { workspace = true, features = ["chrono"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -35,3 +38,6 @@ url = { workspace = true }
 bolero = { workspace = true }
 nervix-connector-fake = { workspace = true }
 nervix-test-environment = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }

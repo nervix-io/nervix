@@ -2,7 +2,10 @@ package io.nervix.client;
 
 import java.lang.ref.Cleaner;
 import java.lang.ref.Reference;
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Arrays;
 import java.util.ArrayList;
 import java.util.List;
@@ -50,7 +53,7 @@ public final class Nervix {
         public int code() { return code; }
     }
     public enum FieldType implements Coded {
-        U8(1), I8(2), U16(3), I16(4), U32(5), I32(6), U64(7), I64(8), F32(9), F64(10), BOOL(11), STRING(12), BYTES(13), DATETIME(14), FIXED_LIST(15), LIST(16), DURATION(17);
+        U8(1), I8(2), U16(3), I16(4), U32(5), I32(6), U64(7), I64(8), F32(9), F64(10), BOOL(11), STRING(12), BYTES(13), DATETIME(14), FIXED_LIST(15), LIST(16), DURATION(17), DECIMAL(18);
         private final int code;
         FieldType(int code) { this.code = code; }
         public int code() { return code; }
@@ -116,13 +119,55 @@ public final class Nervix {
         public int code() { return code; }
         static StopCutReason of(int code) { return decode(values(), code); }
     }
+    /** What a statement does with the rows of a state table it selects. */
+    public enum StateChangeOperation implements Coded {
+        DELETE(1);
+        private final int code;
+        StateChangeOperation(int code) { this.code = code; }
+        public int code() { return code; }
+        static StateChangeOperation of(int code) { return decode(values(), code); }
+    }
+    /** How a statement's change of one partition ended. */
+    public enum PartitionChangeOutcome implements Coded {
+        APPLIED(1), CANCELLED(2), FAILED(3);
+        private final int code;
+        PartitionChangeOutcome(int code) { this.code = code; }
+        public int code() { return code; }
+        static PartitionChangeOutcome of(int code) { return decode(values(), code); }
+    }
+    /** Why a statement did not finish its change of a partition. */
+    public enum StateChangeCancellation implements Coded {
+        REQUESTED(1), LIMIT_PASSED(2), TARGET_CHANGED(3);
+        private final int code;
+        StateChangeCancellation(int code) { this.code = code; }
+        public int code() { return code; }
+        static StateChangeCancellation of(int code) { return decode(values(), code); }
+    }
+    /** Why a branch, or a partition as a whole, could not be changed. */
+    public enum StateChangeFailure implements Coded {
+        CONDITION_FAILED(1), ROWS_TOO_LARGE(2), INTERRUPTED(3), REFUSED(4);
+        private final int code;
+        StateChangeFailure(int code) { this.code = code; }
+        public int code() { return code; }
+        static StateChangeFailure of(int code) { return decode(values(), code); }
+    }
     /** A typed refusal to read graph state; an empty page has no refusal. */
     public enum InspectionRejection implements Coded {
-        UNKNOWN_ENTITY(1), NOT_MATERIALIZED(2), INVALID_SELECTION(3), INVALID_LIMIT(4), STALE_CONTINUATION(5), OWNER_UNAVAILABLE(6), NOT_READY(7), DEADLINE(8), REPLY_TOO_LARGE(9);
+        UNKNOWN_ENTITY(1), NOT_MATERIALIZED(2), INVALID_SELECTION(3), INVALID_LIMIT(4), STALE_CONTINUATION(5), OWNER_UNAVAILABLE(6), NOT_READY(7), DEADLINE(8), REPLY_TOO_LARGE(9), UNKNOWN_TABLE(10), UNKNOWN_COLUMN(11), INVALID_CONDITION(12);
         private final int code;
         InspectionRejection(int code) { this.code = code; }
         public int code() { return code; }
     }
+    /** Which scope a flat state-table column belongs to. */
+    public enum InspectionColumnScope implements Coded {
+        PARTITION(1), BRANCH(2), STATE(3), ORDERING_KEY(4);
+        private final int code;
+        InspectionColumnScope(int code) { this.code = code; }
+        public int code() { return code; }
+        static InspectionColumnScope of(int code) { return decode(values(), code); }
+    }
+    /** One column declaration of a flat state table. */
+    public record InspectionColumn(InspectionColumnScope scope, String name, String displayName) {}
     /** Whether metadata was read from applied configuration or this transaction's candidate. */
     public enum EntityLabelViewKind implements Coded {
         COMMITTED(1), STAGED(2);
@@ -303,7 +348,7 @@ public final class Nervix {
         static CompletionKind of(int code) { return decode(values(), code); }
     }
     public enum FailureKind implements Coded {
-        INVALID_ARGUMENT(1), CONNECT(2), TRANSPORT(3), UNCERTAIN(4), REJECTED(5), DEADLINE(6), CANCELLED(7), OVERFLOW(8), PROTOCOL(9), TYPE(10), CLOSED(11), INTERRUPTED(12), REOPEN_REQUIRED(13);
+        INVALID_ARGUMENT(1), CONNECT(2), TRANSPORT(3), UNCERTAIN(4), REJECTED(5), DEADLINE(6), CANCELLED(7), OVERFLOW(8), PROTOCOL(9), TYPE(10), CLOSED(11), INTERRUPTED(12), REOPEN_REQUIRED(13), FATAL(14);
         private final int code;
         FailureKind(int code) { this.code = code; }
         public int code() { return code; }
@@ -400,6 +445,18 @@ public final class Nervix {
         private static final long serialVersionUID = 1L;
         ReopenRequiredException(String message, String reference, int refusal) {
             super(FailureKind.REOPEN_REQUIRED, message, reference, refusal);
+        }
+    }
+    /**
+     * A defect in the Nervix client, never an outcome of the call. It poisoned the session the
+     * call was made on, so every later call on that session, and on what was opened on it, throws
+     * it too; other sessions keep working. The client never ends the JVM, but the application
+     * should stop once it is thrown.
+     */
+    public static final class FatalException extends ClientException {
+        private static final long serialVersionUID = 1L;
+        FatalException(String message, String reference, int refusal) {
+            super(FailureKind.FATAL, message, reference, refusal);
         }
     }
 
@@ -596,6 +653,111 @@ public final class Nervix {
             this(entityKind, entity, StopCutKind.of(Math.toIntExact(numbers[0])), StopCutReason.of(Math.toIntExact(numbers[1])), numbers[2]);
         }
     }
+    /**
+     * What a statement that changes a state table did, whether or not it finished. Counts retain
+     * unsigned bits.
+     *
+     * @param entityKind the graph node's kind as Plexus names it, such as DEDUPLICATOR
+     * @param entity the graph node's name
+     * @param table the state table by the name its statements use, such as keys
+     * @param operation what the statement does with the rows it selects
+     * @param partitions one entry for each partition of the graph node, in partition order
+     * @param failedBranches the first branches on which the change went wrong, at most a hundred,
+     *     ordered by partition and then by fingerprint
+     * @param failedBranchesNotShown how many more branches the change went wrong on
+     */
+    public record StateChangeReport(
+        String entityKind, String entity, String table, StateChangeOperation operation,
+        List<PartitionStateChange> partitions, List<FailedBranchChange> failedBranches, long failedBranchesNotShown
+    ) {
+        StateChangeReport(Object[] fields) {
+            this((String) fields[0], (String) fields[1], (String) fields[2], (long[]) fields[3], (Object[]) fields[4], (Object[]) fields[5]);
+        }
+        private StateChangeReport(String entityKind, String entity, String table, long[] numbers, Object[] partitions, Object[] failedBranches) {
+            this(
+                entityKind, entity, table, StateChangeOperation.of(Math.toIntExact(numbers[0])),
+                Arrays.stream(partitions).map(change -> new PartitionStateChange((Object[]) change)).toList(),
+                Arrays.stream(failedBranches).map(failed -> new FailedBranchChange((Object[]) failed)).toList(),
+                numbers[1]
+            );
+        }
+    }
+    /**
+     * What a statement changed in one partition of the graph node. Counts retain unsigned bits.
+     *
+     * @param partition the partition's number, or null for a graph node that runs as one unit,
+     *     because it has no branches or its parametrizer declares one partition
+     * @param branchesExamined branches the statement reached, whether or not it selected a row of
+     *     theirs; a graph node without branches counts as one
+     * @param branchesChanged branches of which at least one row changed
+     * @param rowsChanged rows the statement changed
+     * @param rowsInFlight selected rows the statement left alone because a message that brought them
+     *     is still in flight
+     * @param outcome how the change of the partition ended
+     * @param cancellation why the statement ended before it reached every branch, or null for every
+     *     other outcome
+     * @param failure the first failed branch's reason, or why the partition as a whole could not be
+     *     changed, or null for every other outcome
+     */
+    public record PartitionStateChange(
+        Long partition, long branchesExamined, long branchesChanged, long rowsChanged, long rowsInFlight,
+        PartitionChangeOutcome outcome, StateChangeCancellation cancellation, StateChangeFailure failure
+    ) {
+        PartitionStateChange(Object[] fields) {
+            this((Long) fields[0], (long[]) fields[1]);
+        }
+        private PartitionStateChange(Long partition, long[] numbers) {
+            this(
+                partition, numbers[0], numbers[1], numbers[2], numbers[3],
+                PartitionChangeOutcome.of(Math.toIntExact(numbers[4])),
+                optional(StateChangeCancellation.values(), Math.toIntExact(numbers[5])),
+                optional(StateChangeFailure.values(), Math.toIntExact(numbers[6]))
+            );
+        }
+    }
+    /**
+     * One branch on which the change went wrong. A branch key can be sensitive, so its fingerprint
+     * names the branch.
+     *
+     * @param partition the number of the partition that ran the branch, or null for a graph node
+     *     that runs as one unit
+     * @param branch the branch's opaque 32-byte fingerprint, or null for a graph node without
+     *     branches
+     * @param failure why the branch could not be changed
+     */
+    public record FailedBranchChange(Long partition, byte[] branch, StateChangeFailure failure) {
+        FailedBranchChange(Object[] fields) {
+            this((Long) fields[0], (byte[]) fields[1], StateChangeFailure.of(Math.toIntExact(((long[]) fields[2])[0])));
+        }
+    }
+    /**
+     * What a cluster status says of the node that answered it. A revision retains unsigned bits.
+     *
+     * @param node the node that answered
+     * @param loadedRevision the runtime revision whose graphs the node loaded last, or null while it
+     *     has loaded none since it started and runs no graph
+     * @param refused the newest revision whose graphs the node could not load, or null
+     * @param json one lossless JSON document of the same facts
+     */
+    public record ClusterStatus(String node, Long loadedRevision, RefusedGraphs refused, String json) {
+        ClusterStatus(Object[] fields) {
+            this(
+                (String) fields[0],
+                fields[1] == null ? null : (Long) ((long[]) fields[1])[0],
+                fields[2] == null ? null : new RefusedGraphs((Object[]) fields[2]),
+                (String) fields[3]);
+        }
+    }
+    /**
+     * A committed revision whose graphs a node could not load. The revision retains unsigned bits.
+     *
+     * @param revision the runtime revision
+     * @param domain the domain that does not build on the node
+     * @param reason why it does not, as the node describes it
+     */
+    public record RefusedGraphs(long revision, String domain, String reason) {
+        RefusedGraphs(Object[] fields) { this(((long[]) fields[0])[0], (String) fields[1], (String) fields[2]); }
+    }
     public record PacedClock(long generation, long periodNanos, long skewNanos, long logicalOrigin, long utcAnchor, double rate) {}
     public record Tick(long generation, long id, long logicalBoundary, long authorityUtc, long servingLogical) {}
     public record AdmissionWindow(long earliestCenter, long latestCenter) {}
@@ -604,16 +766,35 @@ public final class Nervix {
             return values == null ? null : new Reopen(ReopenReason.of(values[0]), optional(OpenRefusal.values(), values[1]));
         }
     }
-    public record FieldLevel(FieldType type, long length) {}
+    /** The digits of a DECIMAL level: {@code precision} digits in all, {@code scale} of them after the point. */
+    public record Digits(int precision, int scale) {
+        /** The bytes one unscaled integer of these digits takes in a copied column: 16 up to 38 digits, 32 above. */
+        public int width() { return precision <= 38 ? 16 : 32; }
+    }
+    /** One level of a field's type; {@code digits} is a DECIMAL level's precision and scale, and null for every other level. */
+    public record FieldLevel(FieldType type, long length, Digits digits) {
+        public FieldLevel {
+            Objects.requireNonNull(type);
+            if ((type == FieldType.DECIMAL) != (digits != null)) {
+                throw new IllegalArgumentException("a DECIMAL level, and only a DECIMAL level, names its digits");
+            }
+        }
+        /** A level of any type but DECIMAL, which names no digits. */
+        public FieldLevel(FieldType type, long length) { this(type, length, null); }
+    }
     public static final class Field {
         private final String name;
         private final List<FieldLevel> levels;
         private final boolean nullable;
         private final boolean sensitive;
-        Field(String name, int[] kinds, long[] lengths, boolean nullable, boolean sensitive) {
+        Field(String name, int[] kinds, long[] lengths, int[] precisions, int[] scales, boolean nullable, boolean sensitive) {
             this.name = name; this.nullable = nullable; this.sensitive = sensitive;
             var values = new FieldLevel[kinds.length];
-            for (int index = 0; index < kinds.length; index++) values[index] = new FieldLevel(FieldType.of(kinds[index]), lengths[index]);
+            for (int index = 0; index < kinds.length; index++) {
+                var type = FieldType.of(kinds[index]);
+                var digits = type == FieldType.DECIMAL ? new Digits(precisions[index], scales[index]) : null;
+                values[index] = new FieldLevel(type, lengths[index], digits);
+            }
             this.levels = List.of(values);
         }
         public String name() { return name; }
@@ -755,6 +936,12 @@ public final class Nervix {
             write(p -> Native.fieldsAdd(p, Objects.requireNonNull(name), type.code(), length, nullable, sensitive)); return this;
         }
         public Fields element(FieldType type, long length) { write(p -> Native.fieldsElement(p, type.code(), length)); return this; }
+        /** Adds a field of a DECIMAL of {@code precision} digits, {@code scale} of them after the point. */
+        public Fields addDecimal(String name, int precision, int scale, boolean nullable, boolean sensitive) {
+            write(p -> Native.fieldsAddDecimal(p, Objects.requireNonNull(name), precision, scale, nullable, sensitive)); return this;
+        }
+        /** Adds a DECIMAL of {@code precision} digits, {@code scale} of them after the point, as the element of the innermost list of the last field. */
+        public Fields elementDecimal(int precision, int scale) { write(p -> Native.fieldsElementDecimal(p, precision, scale)); return this; }
         public Schema schema() { return read(p -> new Schema(Native.fieldsSchema(p))); }
     }
     public static final class Schema extends Handle {
@@ -782,6 +969,12 @@ public final class Nervix {
         public long[] offsets(int column, int level) { return read(p -> Native.batchOffsets(p, column, level)); }
         public byte[] fixed(int column, int level) { return read(p -> Native.batchFixed(p, column, level)); }
         public Varlen varlen(int column, int level) { return read(p -> (Varlen) Native.batchVarlen(p, column, level)); }
+        /** The values of a DECIMAL level of {@code column}, each exactly its number; null for a null row of level 0. */
+        public BigDecimal[] decimals(int column, int level) {
+            Digits digits;
+            try (var schema = schema()) { digits = decimalDigits(schema.fields(Part.ROWS).get(column), level); }
+            return Nervix.decimals(fixed(column, level), digits, level == 0 ? states(column) : null);
+        }
     }
     public static final class Session extends Handle {
         private Session(long pointer) { super(pointer); }
@@ -865,6 +1058,17 @@ public final class Nervix {
         public StopReport stopReport() {
             return read(p -> { Object[] fields = Native.outcomeStopReport(p); return fields == null ? null : new StopReport(fields); });
         }
+        /**
+         * What this statement changed in a state table, or null for another command and for a
+         * statement that was refused before it changed anything.
+         */
+        public StateChangeReport stateChange() {
+            return read(p -> { Object[] fields = Native.outcomeStateChange(p); return fields == null ? null : new StateChangeReport(fields); });
+        }
+        /** What a cluster status says of the node that answered it, or null for another command. */
+        public ClusterStatus clusterStatus() {
+            return read(p -> { Object[] fields = Native.outcomeClusterStatus(p); return fields == null ? null : new ClusterStatus(fields); });
+        }
         public EntityLabelsInspection entityLabels() {
             return read(p -> { long handle = Native.outcomeEntityLabels(p); return handle == 0 ? null : new EntityLabelsInspection(handle); });
         }
@@ -917,6 +1121,8 @@ public final class Nervix {
         public String entityName() { return read(Native::inspectionEntityName); }
         public String json() { return read(Native::inspectionJson); }
         public InspectionRejection rejection() { return read(p -> optional(InspectionRejection.values(), Native.inspectionRejection(p))); }
+        public String rejectionDetail() { return read(Native::inspectionRejectionDetail); }
+        public InspectionTable table() { return read(p -> Native.inspectionHasTable(p) ? new InspectionTable(Native.retain(p)) : null); }
         public InspectionCounts counts() { return read(p -> (InspectionCounts) Native.inspectionCounts(p)); }
         public Long unitCount() { return read(p -> (Long) Native.inspectionUnitCount(p)); }
         public String continuation() { return read(Native::inspectionContinuation); }
@@ -971,6 +1177,36 @@ public final class Nervix {
             });
         }
     }
+    /** A flat state-table view owns its inspection independently of the originating handle. */
+    public static final class InspectionTable extends Handle {
+        private InspectionTable(long pointer) { super(pointer); }
+        public String name() { return read(Native::inspectionTableName); }
+        public long rows() { return read(Native::inspectionTableRows); }
+        public String continuation() { return read(Native::inspectionContinuation); }
+        public List<InspectionColumn> columns() {
+            return read(p -> {
+                int count = Native.inspectionTableColumnsLen(p);
+                var columns = new ArrayList<InspectionColumn>(count);
+                for (int index = 0; index < count; index++) {
+                    columns.add(new InspectionColumn(
+                        InspectionColumnScope.of(Native.inspectionTableColumnScope(p, index)),
+                        Native.inspectionTableColumnName(p, index),
+                        Native.inspectionTableColumnDisplayName(p, index)
+                    ));
+                }
+                return List.copyOf(columns);
+            });
+        }
+        public Schema schema() { return read(p -> new Schema(Native.inspectionTableSchema(p))); }
+        public List<InspectionFrame> frames() {
+            return read(p -> {
+                int count = Native.inspectionTableFramesLen(p);
+                var frames = new ArrayList<InspectionFrame>(count);
+                for (int index = 0; index < count; index++) frames.add(new InspectionFrame(Native.inspectionTableFrame(p, index)));
+                return List.copyOf(frames);
+            });
+        }
+    }
     /** The verified frame and its schema survive their inspection; buffers also survive this handle's close. */
     public static final class InspectionFrame extends Handle {
         private InspectionFrame(long pointer) { super(pointer); }
@@ -992,6 +1228,37 @@ public final class Nervix {
         public byte[] fixed(Part part, int column) { return read(p -> Native.eventFixed(p, part.code(), column)); }
         public Varlen varlen(Part part, int column) { return read(p -> (Varlen) Native.eventVarlen(p, part.code(), column)); }
         public byte[] cell(Part part, int row, int column) { return read(p -> Native.eventCell(p, part.code(), row, column)); }
+        /** The values of a DECIMAL column of {@code part}, each exactly its number; null for a null or withheld cell. */
+        public BigDecimal[] decimals(Part part, int column) {
+            Digits digits;
+            try (var schema = schema()) { digits = decimalDigits(schema.fields(part).get(column), 0); }
+            return Nervix.decimals(fixed(part, column), digits, states(part, column));
+        }
+    }
+    /** The digits of level {@code level} of {@code field}, refused when that level holds no DECIMAL. */
+    private static Digits decimalDigits(Field field, int level) {
+        var digits = field.levels().get(level).digits();
+        if (digits == null) throw new IllegalArgumentException("level " + level + " of field " + field.name() + " holds no DECIMAL");
+        return digits;
+    }
+    /**
+     * The values of a copied DECIMAL column: each value's unscaled integer, in native byte order, read under its digits'
+     * scale; a cell whose state is not VALUE reads as null.
+     */
+    static BigDecimal[] decimals(byte[] words, Digits digits, byte[] states) {
+        int width = digits.width();
+        var values = new BigDecimal[words.length / width];
+        boolean little = ByteOrder.nativeOrder() == ByteOrder.LITTLE_ENDIAN;
+        for (int index = 0; index < values.length; index++) {
+            if (states != null && states[index] != CellState.VALUE.code()) continue;
+            var bigEndian = new byte[width];
+            for (int position = 0; position < width; position++) {
+                int source = index * width + (little ? width - 1 - position : position);
+                bigEndian[position] = words[source];
+            }
+            values[index] = new BigDecimal(new BigInteger(bigEndian), digits.scale());
+        }
+        return values;
     }
     public static final class ClockEvent extends Handle {
         private ClockEvent(long pointer) { super(pointer); }

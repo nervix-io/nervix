@@ -20,10 +20,7 @@ async fn observation(world: &ScenarioWorld) -> ConsoleSetupObservation {
         .browser_page
         .as_ref()
         .assured("the scenario opened its console")
-        .evaluate::<(), ConsoleConnectionRecord>(
-            "() => window.__nervixConsoleConnections.record()",
-            None::<&()>,
-        )
+        .evaluate::<ConsoleConnectionRecord>("() => window.__nervixConsoleConnections.record()", ())
         .await
         .assured("the page retains its bounded connection record");
     record

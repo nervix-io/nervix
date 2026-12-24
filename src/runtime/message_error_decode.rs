@@ -304,6 +304,48 @@ impl DecodeRejections {
         self.count.inc();
         self.status.record_decode_rejection(rejection);
     }
+
+    /// Offers `error`, the outside system's refusal of one of the ingestor's polls, to its own
+    /// arms, with the answer's `body` as `error.payload` where an arm reads it and `row` as its
+    /// transport facts. Nothing of the answer is taken in, whatever the arms do.
+    pub(super) async fn consume_refused_poll(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+        error: RaisedMessageError,
+        refused: RefusedPoll<'_>,
+    ) {
+        let node = NodeRef::new(ModelKind::Ingestor, ingestor.clone());
+        let bytes = match (self.refused_bytes(ingestor), refused.body) {
+            (RefusedPayloadBytes::Keep, Some(body)) => Some(bytes::Bytes::from(body)),
+            (RefusedPayloadBytes::Keep | RefusedPayloadBytes::Discard, _) => None,
+        };
+        offer_refused_payload(
+            runtime,
+            RefusalContext {
+                routing: &self.routing,
+                domain,
+                node: &node,
+                metadata: &self.metadata,
+            },
+            RefusedPayload {
+                bytes,
+                metadata: Some(refused.row),
+                acks: AckSet::empty(),
+            },
+            error,
+        )
+        .await;
+    }
+}
+
+/// A poll's answer the outside system refused, as its ingestor's arms read it.
+pub(super) struct RefusedPoll<'a> {
+    /// The answer's body, where the connector read it whole within its bound.
+    pub(super) body: Option<Vec<u8>>,
+    /// The answer's transport facts.
+    pub(super) row: &'a IngestMetadataRow<'a>,
 }
 
 /// Where a payload that failed before it became rows is offered to its ingestor's own arms.
@@ -342,25 +384,26 @@ pub(super) async fn offer_refused_payload(
     };
     let occurred_at = error.occurred_at;
     let taken_in = RuntimeRecordMetadata::from_ingested_at_watermarks(occurred_at, occurred_at);
-    runtime
-        .handle_payload_message_error(
-            MessageErrorSourceContext {
-                routing: Some(&routing),
-                domain,
-                node_kind: node.kind,
-                node: &node.identifier,
-                execution_now: occurred_at,
-            },
-            FailedPayload {
-                acks: &acks,
-                metadata: &taken_in,
-                ingest_metadata: ingest_metadata.as_ref(),
-                bytes: bytes.as_ref(),
-            },
-            error,
-            UnfinishedErrorEnding::Consume,
-        )
-        .await;
+    let handling = runtime.handle_payload_message_error(
+        MessageErrorSourceContext {
+            routing: Some(&routing),
+            domain,
+            node_kind: node.kind,
+            node: &node.identifier,
+            execution_now: occurred_at,
+        },
+        FailedPayload {
+            acks: &acks,
+            metadata: &taken_in,
+            ingest_metadata: ingest_metadata.as_ref(),
+            bytes: bytes.as_ref(),
+        },
+        error,
+        UnfinishedErrorEnding::Consume,
+    );
+    // Boxed, because only a refused payload runs its ingestor's arms, and the future of every
+    // intake would carry them otherwise.
+    Box::pin(handling).await;
 }
 
 /// Whether a payload `node` refuses before it becomes rows keeps its bytes for the node's own arms,

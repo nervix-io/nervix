@@ -17,6 +17,8 @@
     )
 )]
 
+use nervix_models::LocalDatabaseOperation;
+
 use super::*;
 
 /// Layout size of one persisted checkpoint segment.
@@ -120,7 +122,7 @@ const _: () = assert!(StoredCheckpoint::SEGMENTED_BYTES <= RESTORE_STATE_CHUNK_B
 /// prepared handoff or forced recovery keeps instead of payloads, or the one revision-index entry a
 /// placement keeps for its selected checkpoint, so a store written in an earlier shape fails to
 /// open instead of being read as the current one.
-pub(super) const STORAGE_FORMAT: &[u8] = b"content-addressed-checkpoint-pieces";
+pub(super) const STORAGE_FORMAT: &[u8] = b"lineaged-checkpoint-pieces";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StateNamespace {
@@ -145,6 +147,16 @@ impl StateNamespace {
             }
         }
         prefix.push(0);
+        prefix
+    }
+
+    /// The prefix of every key of `domain` that holds state of `kind`, which no other kind's key
+    /// starts with.
+    pub(super) fn kind_prefix(self, domain: &DomainName, kind: RuntimeStateKind) -> Vec<u8> {
+        let mut prefix = self.prefix(domain);
+        // The start of `RuntimeStatePlacement::as_storage_key`.
+        prefix.extend_from_slice(&domain_prefix(domain));
+        prefix.extend_from_slice(&[u8::from(kind), 0]);
         prefix
     }
 
@@ -218,27 +230,51 @@ pub(super) fn index_key(placement_key: &[u8], lsm: u64) -> Vec<u8> {
     key
 }
 
+/// One current-checkpoint index entry stores the committed history before the local revision.
+pub(super) fn revision_index_key(
+    placement_key: &[u8],
+    revision: nervix_models::CheckpointRevision,
+) -> Vec<u8> {
+    let mut key = placement_key.to_vec();
+    key.push(0);
+    key.extend_from_slice(&revision.lineage.raft_index().to_be_bytes());
+    key.extend_from_slice(&revision.lsm.to_be_bytes());
+    key
+}
+
 /// Decode only the revision belonging to this exact placement's current index entry.
 pub(super) fn indexed_revision(
     placement_key: &[u8],
     key: &[u8],
-) -> error_stack::Result<u64, RuntimePersistenceError> {
+) -> error_stack::Result<nervix_models::CheckpointRevision, RuntimePersistenceError> {
     let Some([0, revision @ ..]) = key.strip_prefix(placement_key) else {
         return Err(Report::new(RuntimePersistenceError::InvalidStorageFormat));
     };
-    let revision = <[u8; 8]>::try_from(revision)
+    let revision = <[u8; 16]>::try_from(revision)
         .change_context(RuntimePersistenceError::InvalidStorageFormat)?;
-    Ok(u64::from_be_bytes(revision))
+    Ok(nervix_models::CheckpointRevision::new(
+        nervix_models::CheckpointLineage::new(u64::from_be_bytes(
+            revision[..8]
+                .try_into()
+                .verified("a lineage has eight bytes"),
+        )),
+        u64::from_be_bytes(
+            revision[8..]
+                .try_into()
+                .verified("a revision has eight bytes"),
+        ),
+    ))
 }
 
 /// One current checkpoint has exactly one revision-index entry in the same database view.
 /// Comparing revisions never loads or decodes the retained payload.
 pub(super) fn latest_indexed_revision(
+    failures: &StoreFailures,
     view: &fjall::Snapshot,
     latest: &Keyspace,
     index: &Keyspace,
     placement_key: &[u8],
-) -> error_stack::Result<Option<u64>, RuntimePersistenceError> {
+) -> error_stack::Result<Option<nervix_models::CheckpointRevision>, RuntimePersistenceError> {
     let mut prefix = placement_key.to_vec();
     prefix.push(0);
     let mut entries = view.prefix(index, prefix);
@@ -246,6 +282,7 @@ pub(super) fn latest_indexed_revision(
         Some(item) => {
             let key = item
                 .key()
+                .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
                 .change_context(RuntimePersistenceError::ReadValue)?;
             Some(indexed_revision(placement_key, &key)?)
         }
@@ -253,11 +290,13 @@ pub(super) fn latest_indexed_revision(
     };
     if let Some(item) = entries.next() {
         item.key()
+            .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
             .change_context(RuntimePersistenceError::ReadValue)?;
         return Err(Report::new(RuntimePersistenceError::InvalidStorageFormat));
     }
     if view
         .size_of(latest, placement_key)
+        .stop_on_failure(failures, LocalDatabaseOperation::Read)
         .change_context(RuntimePersistenceError::ReadValue)?
         .is_some()
         != revision.is_some()
@@ -268,8 +307,8 @@ pub(super) fn latest_indexed_revision(
 }
 
 /// The prefix of every chunk of the checkpoint copy `metadata` names under `placement_key`. A
-/// copy is named by its revision and digest, so two copies of one revision that differ never share
-/// a chunk, and identical copies share theirs.
+/// copy is named by its local revision and digest, so two copies of one local number that differ
+/// never share a chunk, while identical bytes can share chunks across owner histories.
 pub(super) fn chunk_prefix(placement_key: &[u8], metadata: &CheckpointMetadata) -> Vec<u8> {
     let mut prefix = index_key(placement_key, metadata.lsm);
     prefix.push(0);
@@ -280,9 +319,16 @@ pub(super) fn chunk_prefix(placement_key: &[u8], metadata: &CheckpointMetadata) 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
 pub(in crate::runtime) struct CheckpointMetadata {
+    pub(in crate::runtime) lineage: nervix_models::CheckpointLineage,
     pub(in crate::runtime) lsm: u64,
     pub(in crate::runtime) length: u64,
     pub(in crate::runtime) digest: [u8; 32],
+}
+
+impl CheckpointMetadata {
+    pub(in crate::runtime) fn revision(self) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(self.lineage, self.lsm)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
@@ -405,11 +451,13 @@ impl CheckpointChunkSet<'_> {
 
     pub(super) fn is_selected(
         &self,
+        failures: &StoreFailures,
         view: &fjall::Snapshot,
         latest: &Keyspace,
     ) -> error_stack::Result<bool, RuntimePersistenceError> {
         let Some(bytes) = view
             .size_of(latest, self.placement_key)
+            .stop_on_failure(failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
         else {
             return Ok(false);
@@ -422,6 +470,7 @@ impl CheckpointChunkSet<'_> {
         }
         let raw = view
             .get(latest, self.placement_key)
+            .stop_on_failure(failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
             .ok_or(RuntimePersistenceError::ReadValue)?;
         match StoredCheckpoint::decode(&raw)? {
@@ -454,6 +503,7 @@ pub(super) fn check_placement_bound(
 )]
 /// Non-security BLAKE3: checks node-owned checkpoint chunks against their selected metadata.
 pub(super) fn visit_chunks(
+    failures: &StoreFailures,
     view: &impl Readable,
     chunks: &Keyspace,
     placement_key: &[u8],
@@ -469,9 +519,12 @@ pub(super) fn visit_chunks(
     let mut offset = 0_u64;
     let mut hasher = blake3::Hasher::new();
     for item in view.prefix(chunks, &prefix) {
-        let (key, bytes) = item.into_inner().map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-        })?;
+        let (key, bytes) = item
+            .into_inner()
+            .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
+            .map_err(|cause| {
+                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+            })?;
         let Some(suffix) = key.strip_prefix(prefix.as_slice()) else {
             return Err(Report::new(
                 RuntimePersistenceError::InvalidCheckpointChunks,
@@ -510,6 +563,7 @@ pub(super) fn visit_chunks(
 }
 
 pub(super) fn read_checkpoint(
+    failures: &StoreFailures,
     view: &impl Readable,
     chunks: &Keyspace,
     placement_key: &[u8],
@@ -518,18 +572,34 @@ pub(super) fn read_checkpoint(
     let checkpoint = StoredCheckpoint::decode(raw)?;
     match checkpoint {
         StoredCheckpoint::Inline(entry) => Ok(entry),
-        StoredCheckpoint::Segmented(CheckpointMetadata { lsm, length, .. }) => {
+        StoredCheckpoint::Segmented(CheckpointMetadata {
+            lineage,
+            lsm,
+            length,
+            ..
+        }) => {
             let capacity = usize::try_from(length)
                 .map_err(|_| RuntimePersistenceError::InvalidCheckpointChunks)?;
             let mut payload = Vec::new();
             payload.try_reserve_exact(capacity).map_err(|cause| {
                 Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
             })?;
-            visit_chunks(view, chunks, placement_key, &checkpoint, |bytes| {
-                payload.extend_from_slice(bytes);
-                Ok(())
-            })?;
-            Ok(PersistedRuntimeStateEntry { lsm, payload })
+            visit_chunks(
+                failures,
+                view,
+                chunks,
+                placement_key,
+                &checkpoint,
+                |bytes| {
+                    payload.extend_from_slice(bytes);
+                    Ok(())
+                },
+            )?;
+            Ok(PersistedRuntimeStateEntry {
+                lineage,
+                lsm,
+                payload,
+            })
         }
     }
 }
@@ -544,6 +614,7 @@ pub(super) fn read_checkpoint(
     )
 )]
 pub(super) fn remove_bounded(
+    failures: &StoreFailures,
     db: &Database,
     keyspace: &Keyspace,
     prefix: &[u8],
@@ -555,9 +626,12 @@ pub(super) fn remove_bounded(
     let mut reclaimed = 0_u64;
     for item in keyspace.prefix(prefix) {
         check()?;
-        let key = item.key().map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-        })?;
+        let key = item
+            .key()
+            .stop_on_failure(failures, LocalDatabaseOperation::Iterate)
+            .map_err(|cause| {
+                Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+            })?;
         if !select(&key)? {
             continue;
         }
@@ -568,6 +642,7 @@ pub(super) fn remove_bounded(
         }
         let value_bytes = keyspace
             .size_of(&key)
+            .stop_on_failure(failures, LocalDatabaseOperation::Read)
             .change_context(RuntimePersistenceError::ReadValue)?
             .ok_or(RuntimePersistenceError::ReadValue)?;
         let key_value_bytes = u64::try_from(key.len())
@@ -582,17 +657,23 @@ pub(super) fn remove_bounded(
             .ok_or(RuntimePersistenceError::WriteValue)?;
         batch.remove(keyspace, key);
         if bytes >= DELETE_BATCH_BYTES {
-            batch.commit().map_err(|cause| {
-                Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-            })?;
+            batch
+                .commit()
+                .stop_on_failure(failures, LocalDatabaseOperation::Write)
+                .map_err(|cause| {
+                    Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+                })?;
             batch = db.batch();
             bytes = 0;
         }
     }
     if bytes > 0 {
-        batch.commit().map_err(|cause| {
-            Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
-        })?;
+        batch
+            .commit()
+            .stop_on_failure(failures, LocalDatabaseOperation::Write)
+            .map_err(|cause| {
+                Report::new(cause).change_context(RuntimePersistenceError::WriteValue)
+            })?;
     }
     Ok(reclaimed)
 }

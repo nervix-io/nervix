@@ -127,6 +127,11 @@ Feature: Domain entity labels
       };
       CREATE HTTP REQUEST EMITTER published FROM orders
         TO publication_api METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s WITHOUT BODY
         FLUSH IMMEDIATE;
       START;
@@ -335,6 +340,11 @@ Feature: Domain entity labels
       CREATE HTTP REQUEST EMITTER published FROM distinct_orders
         INSTANCES 3
         TO publication_api METHOD 'POST' PATH '/orders'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING order_body
         INHERIT ALL
         FLUSH IMMEDIATE;
@@ -1229,7 +1239,8 @@ Feature: Domain entity labels
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE
         LABELS { 'kind' = 'ingestor' };
-      CREATE REORDERER reorder FROM incoming BY input.sequence MAX TIME 10m
+      CREATE SCHEMA reorder_key ( sequence I64 );
+      CREATE REORDERER reorder FROM incoming BY SCHEMA reorder_key INHERIT sequence MAX TIME 10m
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB
         LABELS { 'kind' = 'reorderer' };
@@ -1269,6 +1280,11 @@ Feature: Domain entity labels
       CREATE HTTP REQUEST EMITTER publish FROM routed
         ATTACHED
         TO api METHOD 'POST' PATH '/events'
+          ON RESPONSE 2xx OK
+          ON RESPONSE 403 MISCONFIGURED
+          ON RESPONSE 401, 407, 408, 425, 429, 5xx RETRY
+          ON RESPONSE 413 REFUSED AS DESTINATION LIMIT
+          ON RESPONSE ANY REFUSED
           MODE ACK RETRY POLICY BACKOFF 1s MAX 1m WITHOUT BODY
         FLUSH IMMEDIATE
         LABELS { 'kind' = 'emitter' };

@@ -20,7 +20,6 @@ use std::{borrow::Cow, net::SocketAddr};
 use nervix_connector::{
     IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, physical_time::actual_utc_now,
 };
-use nervix_connector_websockets::CompiledSignalingProtocol;
 use nervix_models::{ConnectorKind, WebsocketsFrameType};
 use nervix_primitives::{task::TaskTrackerToken, time::Instant};
 
@@ -29,11 +28,16 @@ use super::{
         EndpointAdmissionRefusal, EndpointInputRefusal, EndpointRequestWindow,
     },
     endpoint_pause::await_acknowledgement,
+    endpoint_route_table::{EndpointHandoff, EndpointIntakeLease, SeatAdmission},
     ingest_group::IngestGroupError,
     ingestor_quiesce::EndpointPauseIntake,
+    signaling_protocols::{DomainSignalingProtocols, InstalledSignalingProtocol},
     *,
 };
-use crate::metrics::{EndpointIntakeOutcome, IngestorEndpointMetrics};
+use crate::{
+    metrics::{EndpointIntakeOutcome, IngestorEndpointMetrics},
+    registry::PlannedEndpoint,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct HttpRouteKey {
@@ -45,41 +49,115 @@ pub(super) struct HttpRouteKey {
 pub(super) struct EndpointRoute {
     pub(super) path: String,
     pub(super) hostnames: Vec<String>,
-    pub(super) kind: nervix_models::EndpointKind<Arc<CompiledSignalingProtocol>>,
+    pub(super) kind: nervix_models::EndpointKind<InstalledSignalingProtocol>,
+}
+
+impl EndpointRoute {
+    /// What `planned` declares, opening with the protocol of `protocols` it names. None when they
+    /// hold no protocol under that name.
+    pub(super) fn declared(
+        planned: &PlannedEndpoint,
+        protocols: &DomainSignalingProtocols,
+    ) -> Option<Self> {
+        let kind = match &planned.kind {
+            nervix_models::EndpointKind::Http => nervix_models::EndpointKind::Http,
+            nervix_models::EndpointKind::Websockets { signaling_protocol } => {
+                let signaling_protocol = match signaling_protocol {
+                    None => None,
+                    Some(name) => Some(protocols.installed(name)?.clone()),
+                };
+                nervix_models::EndpointKind::Websockets { signaling_protocol }
+            }
+        };
+        Some(Self {
+            path: planned.path.clone(),
+            hostnames: planned.hostnames.clone(),
+            kind,
+        })
+    }
+
+    /// The route of each hostname the endpoint is reached under, as requests resolve it.
+    pub(super) fn published(&self) -> impl Iterator<Item = (HttpRouteKey, RoutedEndpoint)> + '_ {
+        self.hostnames.iter().map(|host| {
+            (
+                HttpRouteKey {
+                    host: host.clone(),
+                    path: self.path.clone(),
+                },
+                RoutedEndpoint {
+                    kind: self.kind.clone(),
+                },
+            )
+        })
+    }
 }
 
 /// One instantiated endpoint route as inbound HTTP and WebSocket routing sees it, without the
-/// configuration a request never consults.
-#[derive(Debug, Clone)]
+/// configuration a request never consults. Two are equal when a client finds the same transport and
+/// signaling behind both.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RoutedEndpoint {
-    pub(super) kind: nervix_models::EndpointKind<Arc<CompiledSignalingProtocol>>,
+    pub(super) kind: nervix_models::EndpointKind<InstalledSignalingProtocol>,
 }
 
 /// The intake one ingestor admits an endpoint's requests through, bound to every route the
-/// endpoint publishes while that endpoint ingestor runs.
+/// endpoint publishes. While no copy of the ingestor runs, a stand-in has its place: the same
+/// intake without a graph, which admits requests only into the ingestor's quiesce, for its next
+/// copy.
 pub(crate) struct EndpointIngestBinding {
     pub(super) request: EndpointRequestPolicy,
+    /// The ingestor's quiesce, which outlives its copies.
+    pub(super) quiesce: Arc<IngestorQuiesceControl>,
+    /// Counts the header values of the requests and WebSocket upgrades routed to the ingestor that
+    /// are not UTF-8, which it does not read.
+    pub(super) header_values_dropped: prometheus::IntCounter,
+    /// Counts every request and WebSocket frame this ingestor answers once, under its outcome.
+    pub(super) requests: IngestorEndpointMetrics,
+    /// What a running copy of the ingestor hands a request's records to its graph with. A stand-in
+    /// has none.
+    pub(super) graph: Option<EndpointGraphIntake>,
+}
+
+/// What a running copy of an endpoint ingestor hands a request's records to its graph with.
+pub(crate) struct EndpointGraphIntake {
     pub(super) intake: RequestIntake,
     pub(super) codec: Arc<CompiledCodec>,
     /// Consumes a body the ingestor's codec refuses.
     pub(super) decode_rejections: DecodeRejections,
-    /// Counts the header values of the requests and WebSocket upgrades routed to the ingestor that
-    /// are not UTF-8, which it does not read.
-    pub(super) header_values_dropped: prometheus::IntCounter,
     pub(super) unfolding_refused: prometheus::IntCounter,
-    /// Counts every request and WebSocket frame this ingestor answers once, under its outcome.
-    pub(super) requests: IngestorEndpointMetrics,
-    /// The work the ingestor's execution unit admitted, which a payload its quiesce let dispatch
-    /// joins until it reached its graph, so a drain, an ownership handoff and a graceful stop wait
-    /// for it.
-    pub(super) work: Arc<NodeQuiesceCounters>,
+}
+
+/// What lets a request that went in live finish through a planned operation, held until the
+/// request's last rows are in the graph.
+struct AdmittedRequest {
+    /// Counts the request among its ingestor's work, which a drain, an ownership handoff and a
+    /// graceful stop wait for.
+    _work: NodeQuiesceWorkGuard,
+    /// Keeps the ingestor's routes alive while the ingestor ends.
+    _handoff: TaskTrackerToken,
 }
 
 impl EndpointIngestBinding {
+    /// The stand-in this running copy leaves on its routes when it closes: the copy's request
+    /// policy, counters and quiesce, without its graph.
+    fn stand_in(&self) -> Self {
+        Self {
+            request: self.request.clone(),
+            quiesce: self.quiesce.clone(),
+            header_values_dropped: self.header_values_dropped.clone(),
+            requests: self.requests.clone(),
+            graph: None,
+        }
+    }
+
     /// Why this ingestor cannot take a request now, before the request's body is read, or `None`
     /// when it can. Nothing is counted: the request is counted once, where it is answered.
     fn refusal(&self) -> Option<EndpointBindingRefusal> {
-        if let Err(retry_after) = self.intake.quiesce.endpoint_availability() {
+        let availability = match self.graph {
+            Some(_) => self.quiesce.endpoint_availability(),
+            None => self.quiesce.stand_in_availability(),
+        };
+        if let Err(retry_after) = availability {
             return Some(EndpointBindingRefusal::Quiesced { retry_after });
         }
         if !self.request.has_capacity() {
@@ -125,16 +203,10 @@ impl EndpointBindingRefusal {
     }
 }
 
-/// One ingestor bound to a route that refuses a request before reading it.
-enum RefusedBinding {
-    /// The ingestor's intake ended after the route was resolved, so nothing of it remains to count
-    /// the request.
-    Ended,
-    /// The running ingestor `binding` refused the request.
-    Running {
-        binding: StdArc<EndpointIngestBinding>,
-        refusal: EndpointBindingRefusal,
-    },
+/// One ingestor of a route that refuses a request before it is read.
+struct RefusedIntake {
+    lease: EndpointIntakeLease<EndpointIngestBinding>,
+    refusal: EndpointBindingRefusal,
 }
 
 /// The metadata an `HTTP ENDPOINT` ingestor declares, as one admitted request carries it.
@@ -279,6 +351,8 @@ enum EndpointNoAckIntake {
     /// Its quiesce refused the payload, naming the delay its sender may retry after where it
     /// declares one.
     Refused { retry_after: Option<Duration> },
+    /// It gave this input up while the payload waited in its quiesce, so it never took the payload.
+    InputRetired,
 }
 
 impl EndpointNoAckIntake {
@@ -296,7 +370,7 @@ impl EndpointNoAckIntake {
                 interrupted: true,
                 ..EndpointAdmission::default()
             },
-            Self::NotAdmitted => EndpointAdmission {
+            Self::NotAdmitted | Self::InputRetired => EndpointAdmission {
                 rejected: 1,
                 ..EndpointAdmission::default()
             },
@@ -320,7 +394,66 @@ impl EndpointNoAckIntake {
             Self::DispatchFailed | Self::Interrupted => EndpointIntakeOutcome::ProcessingFailed,
             Self::DecodeRejected => EndpointIntakeOutcome::DecodeRejected,
             Self::NotAdmitted => EndpointIntakeOutcome::NotAdmitted,
-            Self::Refused { .. } | Self::PauseBufferFull => EndpointIntakeOutcome::Refused,
+            Self::Refused { .. } | Self::PauseBufferFull | Self::InputRetired => {
+                EndpointIntakeOutcome::Refused
+            }
+        }
+    }
+}
+
+/// One ingestor's share in what the sender of a request or WebSocket frame is told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EndpointShare {
+    /// What the ingestor made of the payload.
+    Decided(EndpointDispatchOutcome),
+    /// The refusal of an ingestor that gave the endpoint up while the payload waited in its
+    /// quiesce, as when a statement dropped it. It never takes the payload, and nothing is owed to
+    /// it.
+    Retired(EndpointDispatchOutcome),
+}
+
+impl From<EndpointRequestReply> for EndpointShare {
+    fn from(reply: EndpointRequestReply) -> Self {
+        let retired = EndpointRequestOutcome::NotAdmitted(EndpointAdmissionRefusal::InputRetired);
+        let told = EndpointDispatchOutcome::Ack(reply);
+        if reply.outcome == retired {
+            return Self::Retired(told);
+        }
+        Self::Decided(told)
+    }
+}
+
+impl From<EndpointNoAckIntake> for EndpointShare {
+    fn from(intake: EndpointNoAckIntake) -> Self {
+        let told = EndpointDispatchOutcome::NoAck(intake.admission());
+        if intake == EndpointNoAckIntake::InputRetired {
+            return Self::Retired(told);
+        }
+        Self::Decided(told)
+    }
+}
+
+impl EndpointShare {
+    /// Whether the ingestors that gave the endpoint up have a part in what `client` is told. The
+    /// ones that stay tell it what became of its payload, so the others have none while one of them
+    /// stays. The client of a connection waits for the answer to its frame, though: when only
+    /// ingestors that gave the endpoint up would have answered it, their refusal does.
+    fn retired_have_a_part(client: EndpointType, shares: &[Self]) -> bool {
+        let mut decided = false;
+        let mut decided_answers = false;
+        let mut retired_answers = false;
+        for share in shares {
+            match share {
+                Self::Decided(told) => {
+                    decided = true;
+                    decided_answers |= told.acknowledgement().is_some();
+                }
+                Self::Retired(told) => retired_answers |= told.acknowledgement().is_some(),
+            }
+        }
+        match client {
+            EndpointType::Http => !decided,
+            EndpointType::Websockets => !decided || (retired_answers && !decided_answers),
         }
     }
 }
@@ -344,6 +477,23 @@ pub(super) fn normalize_http_host(host: &str) -> Cow<'_, str> {
 }
 
 impl Runtime {
+    /// Ends `binding`, the intake of one copy of an endpoint ingestor, as the copy closes. The
+    /// ingestor keeps its seats: a stand-in takes them, so the endpoint's requests and connections
+    /// follow the ingestor's quiesce until its next copy binds. The seats end with the ingestor. One
+    /// that ended before its copy closed, or whose copy an enforced stop interrupted, has nothing to
+    /// hand over.
+    pub(super) fn close_endpoint_intake(
+        &self,
+        binding: &endpoint_route_table::EndpointBinding<EndpointIngestBinding>,
+    ) {
+        let routes = &self.inner.endpoint_intake_routes;
+        if binding.admits() {
+            routes.hand_over(binding, binding.intake().stand_in());
+        } else {
+            routes.unbind(binding);
+        }
+    }
+
     pub(crate) fn resolve_endpoint(
         &self,
         host: &str,
@@ -354,13 +504,17 @@ impl Runtime {
 }
 
 impl EndpointIntakeRoute<EndpointIngestBinding> {
-    /// Only a route with acknowledged pause buffering reads for peer closure during a reply.
+    /// Only a route with acknowledged pause buffering reads for peer closure during a reply. A
+    /// connection asks for each frame, since the next copy of an ingestor can declare another pause.
     pub(crate) fn holds_frames_in_a_pause(&self) -> bool {
-        for lifetime in self.bindings() {
-            if let Some(binding) = lifetime.intake().as_deref()
-                && let EndpointRequestPolicy::Ack(window) = &binding.request
-                && (window.retry_after.is_none()
-                    || binding.intake.quiesce.has_endpoint_pause_replies())
+        let client = self.endpoint_type();
+        for seat in self.seats() {
+            let SeatAdmission::Through(lease) = seat.lease(client) else {
+                continue;
+            };
+            let binding = lease.intake();
+            if let EndpointRequestPolicy::Ack(window) = &binding.request
+                && (window.retry_after.is_none() || binding.quiesce.has_endpoint_pause_replies())
             {
                 return true;
             }
@@ -372,38 +526,32 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
     /// dispatch still acquires its own permit, so racing requests cannot exceed the window.
     ///
     /// A request any ingestor can take is dispatched, and each ingestor counts its outcome there.
-    /// Only a request every ingestor refuses is counted here, once for each running ingestor.
+    /// Only a request every ingestor refuses is counted here, once for each. An ingestor that ended
+    /// after the route was resolved takes no part, and a request that finds none is refused too.
     pub(crate) fn refusal(&self) -> Option<EndpointDispatchOutcome> {
-        // Allocated only once a binding refuses, so a request that is admitted allocates nothing.
+        // Allocated only once an ingestor refuses, so a request that is admitted allocates nothing.
         let mut refused = Vec::new();
-        for lifetime in self.bindings() {
-            let lease = lifetime.intake();
-            let Some(binding) = &*lease else {
-                refused.push(RefusedBinding::Ended);
+        let client = self.endpoint_type();
+        for seat in self.seats() {
+            let SeatAdmission::Through(lease) = seat.lease(client) else {
                 continue;
             };
             // An ingestor that can take the request leaves the route without a refusal, so
             // dispatch decides, and counts, every ingestor's outcome.
-            let refusal = binding.refusal()?;
-            refused.push(RefusedBinding::Running {
-                binding: binding.clone(),
-                refusal,
-            });
+            let refusal = lease.intake().refusal()?;
+            refused.push(RefusedIntake { lease, refusal });
         }
         let mut outcome = EndpointAdmission::default();
         let mut acknowledgement = None;
         let mut retry_after = Vec::with_capacity(refused.len());
-        for binding in refused {
+        for RefusedIntake { lease, refusal } in refused {
             outcome.rejected = outcome
                 .rejected
                 .checked_add(1)
                 .assured("endpoint bindings have in-memory owners");
-            let RefusedBinding::Running { binding, refusal } = binding else {
-                retry_after.push(None);
-                continue;
-            };
+            let binding = lease.intake();
             if let EndpointBindingRefusal::Quiesced { .. } = refusal {
-                binding.intake.quiesce.record_rejected(1);
+                binding.quiesce.record_rejected(1);
             }
             binding.requests.record(refusal.counted());
             let mut delay = refusal.retry_after();
@@ -460,13 +608,16 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
         // unfolding finds every data-path permit held waits for one: an HTTP sender waits on its
         // answer meanwhile, and a WebSocket connection reads nothing further.
         let protocol = self.endpoint_type().connector();
-        let mut dispatches = Vec::with_capacity(self.bindings().len());
-        for lifetime in self.bindings() {
-            dispatches.push(
-                runtime.dispatch_endpoint_intake(lifetime, payload, shutdown, protocol, pause),
-            );
-        }
-        dispatch_endpoint_bindings(dispatches).await
+        // Every intake is borrowed before the first dispatch runs, so a frame its client has to send
+        // again reached no ingestor.
+        let handoffs = self.borrow_for_handoff();
+        dispatch_endpoint_bindings(
+            self.endpoint_type(),
+            handoffs.into_iter().map(|handoff| {
+                runtime.dispatch_endpoint_intake(handoff, payload, shutdown, protocol, pause)
+            }),
+        )
+        .await
     }
 
     /// Counts, for every ingestor bound to this route, the `dropped` header values of one request or
@@ -475,10 +626,13 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
         if dropped == 0 {
             return;
         }
-        for lifetime in self.bindings() {
-            let lease = lifetime.intake();
-            if let Some(binding) = lease.as_deref() {
-                binding.header_values_dropped.inc_by(dropped.arch_into());
+        let client = self.endpoint_type();
+        for seat in self.seats() {
+            if let SeatAdmission::Through(lease) = seat.lease(client) {
+                lease
+                    .intake()
+                    .header_values_dropped
+                    .inc_by(dropped.arch_into());
             }
         }
     }
@@ -486,15 +640,29 @@ impl EndpointIntakeRoute<EndpointIngestBinding> {
 
 /// Poll every binding together: one downstream consumer may wait for another binding's batch
 /// before acknowledging its own. Preserve binding order when selecting the first failure.
-pub(super) async fn dispatch_endpoint_bindings<I>(dispatches: I) -> EndpointDispatchOutcome
+///
+/// An ingestor that gave the endpoint up while the payload waited in its quiesce leaves what
+/// `client` is told to the ingestors that stay. Told that its payload failed, a client would send
+/// it again, and they would deliver it twice.
+pub(super) async fn dispatch_endpoint_bindings<I>(
+    client: EndpointType,
+    dispatches: I,
+) -> EndpointDispatchOutcome
 where
     I: IntoIterator,
-    I::Item: std::future::Future<Output = EndpointDispatchOutcome>,
+    I::Item: std::future::Future<Output = EndpointShare>,
 {
+    let shares = futures_util::future::join_all(dispatches).await;
+    let retired_have_a_part = EndpointShare::retired_have_a_part(client, &shares);
     let mut outcome = EndpointAdmission::default();
     let mut acknowledgement: Option<EndpointRequestReply> = None;
     let mut retry_after = Vec::new();
-    for dispatched in futures_util::future::join_all(dispatches).await {
+    for share in shares {
+        let dispatched = match share {
+            EndpointShare::Decided(dispatched) => dispatched,
+            EndpointShare::Retired(refused) if retired_have_a_part => refused,
+            EndpointShare::Retired(_) => continue,
+        };
         match dispatched {
             EndpointDispatchOutcome::Ack(reply) => {
                 outcome.interrupted |= reply.outcome == EndpointRequestOutcome::Interrupted;
@@ -558,30 +726,27 @@ where
 }
 
 impl Runtime {
+    /// Dispatches one request or frame to the intake it borrowed from one seat of its route, and
+    /// returns that ingestor's share in what its sender is told.
     async fn dispatch_endpoint_intake(
         &self,
-        lifetime: &endpoint_route_table::EndpointBinding<EndpointIngestBinding>,
+        handoff: EndpointHandoff<EndpointIngestBinding>,
         payload: EndpointPayload<'_>,
         shutdown: &CancellationToken,
         protocol: ConnectorKind,
         pause: Option<&EndpointFramePause>,
-    ) -> EndpointDispatchOutcome {
+    ) -> EndpointShare {
         let EndpointPayload {
             bytes: payload,
             metadata,
             received_at,
         } = payload;
-        // An intake that ended after the route was resolved leaves nothing to count the request.
-        let Some((lease, handoff)) = lifetime.borrow_for_handoff() else {
-            return EndpointDispatchOutcome::NoAck(EndpointAdmission {
-                rejected: 1,
-                ..EndpointAdmission::default()
-            });
-        };
-        let binding = lease
-            .as_deref()
-            .assured("a handoff always borrows a present intake");
-        let quiesce = &binding.intake.quiesce;
+        let EndpointHandoff {
+            lease,
+            token: handoff,
+        } = handoff;
+        let binding = lease.intake();
+        let quiesce = &binding.quiesce;
         if let EndpointRequestPolicy::Ack(window) = &binding.request {
             let deadline = received_at + window.timeout;
             let (outcome, retry_after) = if let Err(delay) = quiesce.endpoint_admission() {
@@ -599,12 +764,19 @@ impl Runtime {
                 )
             } else if let Some(_slot) = window.try_admit() {
                 let observed_at = actual_utc_now();
-                match quiesce.pause_endpoint(payload, metadata, observed_at, Some(deadline)) {
-                    EndpointPauseIntake::Live => (
+                match endpoint_pause_intake(
+                    binding,
+                    payload,
+                    metadata,
+                    observed_at,
+                    Some(deadline),
+                    pause,
+                ) {
+                    EndpointPauseIntake::Live(work) => (
                         EndpointRequestWindow::run_admitted_until(
                             async {
                                 nervix_primitives::select! {
-                                    () = lifetime.interrupted() => {},
+                                    () = lease.interrupted() => {},
                                     () = shutdown.cancelled() => {},
                                 }
                             },
@@ -614,12 +786,15 @@ impl Runtime {
                                 nervix_primitives::time::sleep_until(deadline)
                             ),
                             self.dispatch_acknowledged_endpoint_binding(
-                                binding,
+                                binding.graph.as_ref().assured(LIVE_INTAKE_HAS_A_GRAPH),
                                 payload,
                                 metadata,
                                 observed_at,
                                 protocol,
-                                handoff,
+                                AdmittedRequest {
+                                    _work: work,
+                                    _handoff: handoff,
+                                },
                             ),
                         )
                         .await,
@@ -648,15 +823,26 @@ impl Runtime {
                 )
             };
             binding.requests.record(outcome.counted());
-            return EndpointDispatchOutcome::Ack(EndpointRequestReply {
+            return EndpointShare::from(EndpointRequestReply {
                 outcome,
                 retry_after,
             });
         }
         let observed_at = actual_utc_now();
-        let intake = match quiesce.pause_endpoint(payload, metadata, observed_at, None) {
-            EndpointPauseIntake::Live => {
-                let _handoff = handoff;
+        let intake = match endpoint_pause_intake(
+            binding,
+            payload,
+            metadata,
+            observed_at,
+            None,
+            pause,
+        ) {
+            EndpointPauseIntake::Live(work) => {
+                let _admitted = AdmittedRequest {
+                    _work: work,
+                    _handoff: handoff,
+                };
+                let graph = binding.graph.as_ref().assured(LIVE_INTAKE_HAS_A_GRAPH);
                 let payload = BufferedIngestPayload::new(
                     payload,
                     BufferedIngestMetadata::retain(&metadata),
@@ -664,8 +850,8 @@ impl Runtime {
                 );
                 nervix_primitives::select! {
                     biased;
-                    () = lifetime.interrupted() => EndpointNoAckIntake::Interrupted,
-                    outcome = self.dispatch_endpoint_binding(binding, payload, protocol) => outcome,
+                    () = lease.interrupted() => EndpointNoAckIntake::Interrupted,
+                    outcome = self.dispatch_endpoint_binding(graph, payload, protocol) => outcome,
                 }
             }
             EndpointPauseIntake::Waiting(wait) => {
@@ -679,6 +865,9 @@ impl Runtime {
                     | EndpointRequestOutcome::ProcessingFailed(_) => {
                         EndpointNoAckIntake::DispatchFailed
                     }
+                    EndpointRequestOutcome::NotAdmitted(EndpointAdmissionRefusal::InputRetired) => {
+                        EndpointNoAckIntake::InputRetired
+                    }
                     EndpointRequestOutcome::NotAdmitted(_) => {
                         EndpointNoAckIntake::Refused { retry_after: None }
                     }
@@ -690,12 +879,16 @@ impl Runtime {
                 cause: EndpointAdmissionRefusal::PauseBufferFull,
                 ..
             } => EndpointNoAckIntake::PauseBufferFull,
+            EndpointPauseIntake::Refused {
+                cause: EndpointAdmissionRefusal::InputRetired,
+                ..
+            } => EndpointNoAckIntake::InputRetired,
             EndpointPauseIntake::Refused { retry_after, .. } => {
                 EndpointNoAckIntake::Refused { retry_after }
             }
         };
         binding.requests.record(intake.counted());
-        EndpointDispatchOutcome::NoAck(intake.admission())
+        EndpointShare::from(intake)
     }
 }
 
@@ -713,25 +906,30 @@ impl Runtime {
     /// message answers at once with the refusal, and one it refused partway answers with it once
     /// the messages before the failure were acknowledged; either is consumed as a decode
     /// rejection.
+    ///
+    /// `admitted` ends once the last message is dispatched, before the wait for the
+    /// acknowledgement: from then on the graph counts the request's messages, and a drain that does
+    /// not wait for what the graph holds, as a stop's does not wait for held work, does not wait for
+    /// the request either.
     async fn dispatch_acknowledged_endpoint_binding(
         &self,
-        binding: &EndpointIngestBinding,
+        graph: &EndpointGraphIntake,
         payload: &[u8],
         metadata: IngestMetadataRow<'_>,
         observed_at: Timestamp,
         protocol: ConnectorKind,
-        handoff: TaskTrackerToken,
+        admitted: AdmittedRequest,
     ) -> EndpointRequestOutcome {
-        let intake = &binding.intake;
+        let intake = &graph.intake;
         let context = &intake.context;
         let mut collector = intake.collector(self, context.output_routes.metadata.clone(), 1);
         let (root, completion) = context.handles.tracked_root();
         let mut root = PayloadRoot::new(root);
         let mut decoding = BatchDecoding::new(
-            &binding.codec,
+            &graph.codec,
             [BatchPayload::Lent(payload)],
             self.ingest_group_row_bound(),
-            binding.decode_rejections.refused_bytes(&context.ingestor),
+            graph.decode_rejections.refused_bytes(&context.ingestor),
         );
         let mut runs = Vec::new();
         let mut refused = None;
@@ -741,7 +939,7 @@ impl Runtime {
             let event = match decoding.next(self, &mut collector).await {
                 Ok(event) => event,
                 Err(report) => {
-                    binding.unfolding_refused.inc();
+                    graph.unfolding_refused.inc();
                     debug!(
                         domain = context.domain.as_str(), ingestor = context.ingestor.as_str(),
                         error = %format_args!("{report:#}"), %protocol,
@@ -766,10 +964,10 @@ impl Runtime {
                     ran, report, bytes, ..
                 } => {
                     let rejection =
-                        DecodeRejection::new(&binding.codec, &metadata, &report, observed_at);
+                        DecodeRejection::new(&graph.codec, &metadata, &report, observed_at);
                     // The request answers that its codec refused it, so what the ingestor's arms
                     // send of it waits for nothing the request waits for.
-                    binding
+                    graph
                         .decode_rejections
                         .consume(
                             self,
@@ -822,7 +1020,7 @@ impl Runtime {
         if collector.input_refused() {
             return EndpointRequestOutcome::Refused(EndpointInputRefusal::Route);
         }
-        drop(handoff);
+        drop(admitted);
         nervix_primitives::select! {
             biased;
             outcome = await_acknowledgement(completion) => outcome.refused_after(refused),
@@ -834,26 +1032,25 @@ impl Runtime {
     /// the normal size while the rest of it is decoded.
     ///
     /// A message waits when decoding needs a data-path permit or room for its next piece. The
-    /// caller holds the handoff token while this runs, so a graceful stop keeps the routes alive.
-    /// A body its codec refuses is consumed as a decode rejection.
+    /// caller holds the [`AdmittedRequest`] while this runs, so a drain waits for it and a graceful
+    /// stop keeps the routes alive. A body its codec refuses is consumed as a decode rejection.
     async fn dispatch_endpoint_binding(
         &self,
-        binding: &EndpointIngestBinding,
+        graph: &EndpointGraphIntake,
         payload: BufferedIngestPayload,
         protocol: ConnectorKind,
     ) -> EndpointNoAckIntake {
-        let _admitted = NodeQuiesceWorkGuard::begin(binding.work.clone());
-        let intake = &binding.intake;
+        let intake = &graph.intake;
         let context = &intake.context;
-        // One request's builders are sized for the single payload this binding decodes; a payload
+        // One request's builders are sized for the single payload this intake decodes; a payload
         // that unfolds into several messages grows them.
         let mut collector = intake.collector(self, context.output_routes.metadata.clone(), 1);
         let metadata = payload.first_metadata_row();
         let mut decoding = BatchDecoding::new(
-            &binding.codec,
+            &graph.codec,
             [BatchPayload::Lent(payload.payload())],
             self.ingest_group_row_bound(),
-            binding.decode_rejections.refused_bytes(&context.ingestor),
+            graph.decode_rejections.refused_bytes(&context.ingestor),
         );
         let mut runs = Vec::new();
         let mut rejected = false;
@@ -862,7 +1059,7 @@ impl Runtime {
             let event = match decoding.next(self, &mut collector).await {
                 Ok(event) => event,
                 Err(error) => {
-                    binding.unfolding_refused.inc();
+                    graph.unfolding_refused.inc();
                     debug!(
                         domain = context.domain.as_str(),
                         ingestor = context.ingestor.as_str(),
@@ -886,12 +1083,12 @@ impl Runtime {
                     // Sending the body again would only repeat the refusal, so the endpoint accepts
                     // it and consumes it as a decode rejection.
                     let rejection = DecodeRejection::new(
-                        &binding.codec,
+                        &graph.codec,
                         &metadata,
                         &report,
                         payload.observed_at(),
                     );
-                    binding
+                    graph
                         .decode_rejections
                         .consume(
                             self,
@@ -950,6 +1147,46 @@ impl Runtime {
     }
 }
 
+/// Why only a running copy of an ingestor dispatches a request live.
+const LIVE_INTAKE_HAS_A_GRAPH: &str =
+    "only a running copy's quiesce lets a request in live, and a running copy has its graph";
+
+/// How the ingestor's quiesce takes a complete request that reached `binding`. A running copy can
+/// let it in live, counted among its work. A stand-in never does: while the quiesce holds, the mode
+/// decides as it does for any request, and while it is open the request waits in the pause buffer
+/// for the ingestor's next copy, which delivers it.
+///
+/// Once one ingestor of a route lets a frame in live, or keeps it without an answer its client
+/// waits for, the frame's connection can no longer call it off at the others.
+fn endpoint_pause_intake<'a>(
+    binding: &'a EndpointIngestBinding,
+    payload: &[u8],
+    metadata: IngestMetadataRow<'_>,
+    observed_at: Timestamp,
+    deadline: Option<Instant>,
+    frame: Option<&EndpointFramePause>,
+) -> EndpointPauseIntake<'a> {
+    let quiesce = &binding.quiesce;
+    let intake = match &binding.graph {
+        Some(graph) => quiesce.pause_endpoint(
+            &graph.intake.work,
+            payload,
+            metadata,
+            observed_at,
+            deadline,
+            frame,
+        ),
+        None => quiesce.hold_endpoint(payload, metadata, observed_at, deadline, frame),
+    };
+    if let Some(frame) = frame {
+        match &intake {
+            EndpointPauseIntake::Live(_) | EndpointPauseIntake::Buffered => frame.record_taken(),
+            EndpointPauseIntake::Waiting(_) | EndpointPauseIntake::Refused { .. } => {}
+        }
+    }
+    intake
+}
+
 fn handoff_was_interrupted(error: &IngestGroupError) -> bool {
     matches!(
         error,
@@ -994,17 +1231,26 @@ mod tests {
             assert_eq!(verdict.admission(), accepted, "{verdict:?}");
             assert_eq!(verdict.counted(), counted, "{verdict:?}");
         }
-        assert_eq!(
-            EndpointNoAckIntake::NotAdmitted.admission(),
-            EndpointAdmission {
-                rejected: 1,
-                ..EndpointAdmission::default()
-            }
-        );
-        assert_eq!(
-            EndpointNoAckIntake::NotAdmitted.counted(),
-            EndpointIntakeOutcome::NotAdmitted
-        );
+        for (verdict, counted) in [
+            (
+                EndpointNoAckIntake::NotAdmitted,
+                EndpointIntakeOutcome::NotAdmitted,
+            ),
+            (
+                EndpointNoAckIntake::InputRetired,
+                EndpointIntakeOutcome::Refused,
+            ),
+        ] {
+            assert_eq!(
+                verdict.admission(),
+                EndpointAdmission {
+                    rejected: 1,
+                    ..EndpointAdmission::default()
+                },
+                "{verdict:?}"
+            );
+            assert_eq!(verdict.counted(), counted, "{verdict:?}");
+        }
         let interrupted = EndpointNoAckIntake::Interrupted;
         assert!(interrupted.admission().interrupted);
         assert!(!interrupted.admission().is_accepted());
@@ -1029,16 +1275,90 @@ mod tests {
 
     #[nervix_primitives::test]
     async fn a_shared_http_handoff_is_uncertain_if_any_ingestor_was_interrupted() {
-        let delivered = EndpointDispatchOutcome::NoAck(EndpointNoAckIntake::Dispatched.admission());
-        let interrupted =
-            EndpointDispatchOutcome::NoAck(EndpointNoAckIntake::Interrupted.admission());
-        let response =
-            dispatch_endpoint_bindings([delivered, interrupted].map(std::future::ready)).await;
+        let response = dispatch_endpoint_bindings(
+            EndpointType::Http,
+            [
+                EndpointNoAckIntake::Dispatched,
+                EndpointNoAckIntake::Interrupted,
+            ]
+            .map(|intake| std::future::ready(EndpointShare::from(intake))),
+        )
+        .await;
         let EndpointDispatchOutcome::NoAck(admission) = response else {
             panic!("both ingestors take the request without graph acknowledgement");
         };
         assert!(admission.interrupted);
         assert!(!admission.is_accepted());
+    }
+
+    /// The share of an ingestor that answers a payload with `outcome`.
+    fn answered(outcome: EndpointRequestOutcome) -> EndpointShare {
+        EndpointShare::from(EndpointRequestReply {
+            outcome,
+            retry_after: None,
+        })
+    }
+
+    /// What a payload's sender is told when an ingestor gave the endpoint up while the payload
+    /// waited in its quiesce. The ingestors that stay decide, so what one of them delivered counts
+    /// as delivered. The refusal stands when none stays, and where a connection's client would
+    /// otherwise wait for an answer nobody gives.
+    #[nervix_primitives::test]
+    async fn an_ingestor_that_gave_the_endpoint_up_leaves_the_answer_to_the_others() {
+        let completed = answered(EndpointRequestOutcome::Completed);
+        let failed = answered(EndpointRequestOutcome::ProcessingFailed(
+            nervix_models::ClientProcessingFailure::AckTimedOut,
+        ));
+        let refusal = EndpointRequestOutcome::NotAdmitted(EndpointAdmissionRefusal::InputRetired);
+        let retired = answered(refusal);
+        let kept = EndpointShare::from(EndpointNoAckIntake::Buffered);
+        let quietly_retired = EndpointShare::from(EndpointNoAckIntake::InputRetired);
+        let told = |outcome| {
+            EndpointDispatchOutcome::Ack(EndpointRequestReply {
+                outcome,
+                retry_after: None,
+            })
+        };
+        let taken = EndpointDispatchOutcome::NoAck(EndpointNoAckIntake::Buffered.admission());
+        let both = [EndpointType::Http, EndpointType::Websockets];
+        for (clients, shares, expected) in [
+            (
+                both.as_slice(),
+                vec![retired, completed],
+                told(EndpointRequestOutcome::Completed),
+            ),
+            (
+                both.as_slice(),
+                vec![completed, retired, quietly_retired],
+                told(EndpointRequestOutcome::Completed),
+            ),
+            (
+                both.as_slice(),
+                vec![retired, failed],
+                told(EndpointRequestOutcome::ProcessingFailed(
+                    nervix_models::ClientProcessingFailure::AckTimedOut,
+                )),
+            ),
+            (both.as_slice(), vec![kept, quietly_retired], taken),
+            (both.as_slice(), vec![retired, retired], told(refusal)),
+            (&[EndpointType::Http], vec![kept, retired], taken),
+            (
+                &[EndpointType::Websockets],
+                vec![kept, retired],
+                told(EndpointRequestOutcome::ProcessingFailed(
+                    nervix_models::ClientProcessingFailure::Rejected,
+                )),
+            ),
+        ] {
+            for client in clients {
+                let answer = dispatch_endpoint_bindings(
+                    *client,
+                    shares.iter().copied().map(std::future::ready),
+                )
+                .await;
+                assert_eq!(answer, expected, "{client:?}: {shares:?}");
+            }
+        }
     }
 
     #[test]

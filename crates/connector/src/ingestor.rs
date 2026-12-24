@@ -316,12 +316,24 @@ pub enum IngestorError {
     /// The external setup prevents this operation. The report retains the typed cause.
     #[error("the external setup for the {connector} ingestor prevents this operation")]
     Misconfigured { connector: &'static str },
+    /// The outside system refused a poll for good, as the statement says of its answer. The
+    /// report retains the typed cause.
+    #[error("the source of the {connector} ingestor refused its poll")]
+    Refused { connector: &'static str },
+    /// The outside system answered a poll, but the statement's arms read the answer's body to judge
+    /// it, and that body is larger than the ingestor reads or not in the format the statement
+    /// declares. The report retains the typed cause.
+    #[error("the {connector} ingestor cannot read the answer its arms judge")]
+    Unjudged { connector: &'static str },
 }
 
 impl IngestorError {
     pub fn outcome(&self) -> ConnectorOutcome {
         match self {
-            Self::Decode { .. } | Self::Oversized { .. } => ConnectorOutcome::RecordRejection,
+            Self::Decode { .. }
+            | Self::Oversized { .. }
+            | Self::Refused { .. }
+            | Self::Unjudged { .. } => ConnectorOutcome::RecordRejection,
             Self::Misconfigured { .. } => ConnectorOutcome::Misconfiguration,
             Self::Open { .. }
             | Self::Read { .. }
@@ -529,6 +541,29 @@ pub enum IngestorPollAnswer {
     Messages(Vec<IngestorPollMessage>),
     /// One message whose payload is still arriving, for a codec that reads it as it arrives.
     Arriving(ArrivingPollMessage),
+    /// An answer that refuses the poll for good, as the ingestor's statement says of it, or that
+    /// the statement's arms cannot read. Polling again on schedule may be answered otherwise.
+    Refused(RefusedPollAnswer),
+}
+
+/// A poll's answer that refuses the poll for good: the host offers it to the ingestor's own error
+/// arms as an error of `class` carrying the answer's own `external_code`, with the answer's body as
+/// `error.payload` where the connector could keep it, and takes in nothing of it.
+pub struct RefusedPollAnswer {
+    /// The class the statement gives the answer, `refused` or `destination_limit`; or, for an
+    /// answer whose body the statement's arms cannot read, `limit` for one larger than the ingestor
+    /// reads and `codec` for one not in the format the statement declares.
+    pub class: nervix_models::RejectedErrorClass,
+    /// What the outside system answered, under an [`IngestorError::Refused`] context, or why its
+    /// answer cannot be read, under an [`IngestorError::Unjudged`] one.
+    pub cause: Report<IngestorError>,
+    /// The code the outside system answered with, such as an HTTP status.
+    pub external_code: Option<nervix_models::ExternalErrorCode>,
+    /// The answer's body, read whole within the ingestor's bound, or `None` where it was larger
+    /// or could not be read.
+    pub payload: Option<Vec<u8>>,
+    pub headers: RetainedIngestHeaders,
+    pub metadata: RetainedIngestMetadata,
 }
 
 impl IngestorPollAnswer {
@@ -537,6 +572,7 @@ impl IngestorPollAnswer {
         match self {
             Self::Messages(messages) => messages.is_empty(),
             Self::Arriving(_) => false,
+            Self::Refused(_) => true,
         }
     }
 
@@ -544,7 +580,7 @@ impl IngestorPollAnswer {
     /// read it.
     pub fn arrives(&self) -> bool {
         match self {
-            Self::Messages(_) => false,
+            Self::Messages(_) | Self::Refused(_) => false,
             Self::Arriving(_) => true,
         }
     }
@@ -605,10 +641,11 @@ pub enum IngestorIntakeError {
     /// taken in.
     #[error("failed to admit an ingestor batch through its RATE LIMIT allowance")]
     RateLimit,
-    /// The ingestor stopped while a payload of the batch waited for its `RATE LIMIT` allowance.
-    /// Nothing the host had not yet taken in was dispatched, and the batch's positions stay
-    /// unconfirmed, so its transport presents them again by its own redelivery contract.
-    #[error("the ingestor stopped while its batch waited for its RATE LIMIT allowance")]
+    /// The ingestor stopped with the batch in hand: a payload of it still waited for its
+    /// `RATE LIMIT` allowance or to be decoded, or an enforced stop ended the intake wherever it
+    /// was. The batch's positions stay unconfirmed, so its transport presents them again by its own
+    /// redelivery contract.
+    #[error("the ingestor stopped before it took its batch in")]
     Stopped,
 }
 
@@ -799,8 +836,20 @@ pub trait IngestorLoopServices: Send + 'static {
 
     async fn flush(&mut self) -> IngestorIntakeResult<()>;
     async fn replay_buffered(&mut self) -> IngestorIntakeResult<bool>;
+    /// When the open ingest group is due for a flush, absent while it holds no row. A quiesced host
+    /// answers with the present instant, because what quiesced it waits for the group's rows.
     fn next_flush(&self) -> Option<Instant>;
     fn should_suspend_intake(&self) -> bool;
+    /// Begins the loop's next read and answers whether the loop may ask its transport. The loop
+    /// calls it right before each read, because whoever suspends the ingestor waits for every read
+    /// that began before, and none begins after.
+    fn begin_read(&mut self) -> bool {
+        !self.should_suspend_intake()
+    }
+    /// Ends the read that [began](Self::begin_read), once the host took in everything it returned,
+    /// or at once when it returned nothing to take in. Whoever suspended the ingestor waits until
+    /// then, so the loop ends a read before it waits for anything else.
+    fn end_read(&mut self) {}
     async fn wait_for_quiesce_change(&mut self);
     async fn wait_until_not_suspended(&mut self);
     async fn wait_until_active(&mut self) -> bool;
@@ -927,6 +976,14 @@ impl IngestorLoopHost {
 
     pub fn should_suspend_intake(&self) -> bool {
         self.services.should_suspend_intake()
+    }
+
+    pub fn begin_read(&mut self) -> bool {
+        self.services.begin_read()
+    }
+
+    pub fn end_read(&mut self) {
+        self.services.end_read();
     }
 
     pub async fn wait_for_quiesce_change(&mut self) {

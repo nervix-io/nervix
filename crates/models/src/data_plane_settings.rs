@@ -168,17 +168,11 @@ macro_rules! setting_name {
     (branch_expiration_scan) => {
         "runtime-branch-expiration-scan"
     };
-    (replication_poll) => {
-        "runtime-replication-poll"
-    };
     (relay_memory_recheck) => {
         "runtime-relay-memory-recheck"
     };
-    (checkpoint_announcement_retry) => {
-        "runtime-checkpoint-announcement-retry"
-    };
-    (replica_confirmation_recheck) => {
-        "runtime-replica-confirmation-recheck"
+    (state_publication_interval) => {
+        "runtime-state-publication-interval"
     };
     (stop_report_after) => {
         "runtime-stop-report-after"
@@ -233,14 +227,10 @@ runtime_capabilities! {
     reconnect_max: RuntimeReconnectMax(Duration) = Duration::from_secs(30) => duration,
     /// Cadence of branch lifetime expiration scans.
     branch_expiration_scan: RuntimeBranchExpirationScan(Duration) = Duration::from_secs(30) => duration,
-    /// Cadence of state replication polls.
-    replication_poll: RuntimeReplicationPoll(Duration) = Duration::from_secs(1) => duration,
     /// Delay before a held relay delivery checks for room again.
     relay_memory_recheck: RuntimeRelayMemoryRecheck(Duration) = Duration::from_millis(10) => duration,
-    /// Delay before a checkpoint owner repeats an offer to lagging replicas.
-    checkpoint_announcement_retry: RuntimeCheckpointAnnouncementRetry(Duration) = Duration::from_millis(100) => duration,
-    /// Delay before a WASM checkpoint or reset checks its replica assignment again.
-    replica_confirmation_recheck: RuntimeReplicaConfirmationRecheck(Duration) = Duration::from_millis(100) => duration,
+    /// How often a changed runtime state's newest version reaches its replicas: the most often a branch publishes its state and a node's metric totals are offered.
+    state_publication_interval: RuntimeStatePublicationInterval(Duration) = Duration::from_secs(1) => duration,
     /// How long a stop waits for a part of the graph before it reports, once, that the part is still finishing its work; it never ends the stop.
     stop_report_after: RuntimeStopReportAfter(Duration) = Duration::from_secs(2) => duration,
     /// Checkpoint fetches admitted in one catch-up round.
@@ -320,17 +310,10 @@ mod tests {
                 ),
                 (
                     DataPlaneSettingOverrides {
-                        checkpoint_announcement_retry: Some(value),
+                        state_publication_interval: Some(value),
                         ..Default::default()
                     },
-                    RuntimeCheckpointAnnouncementRetry::NAME,
-                ),
-                (
-                    DataPlaneSettingOverrides {
-                        replica_confirmation_recheck: Some(value),
-                        ..Default::default()
-                    },
-                    RuntimeReplicaConfirmationRecheck::NAME,
+                    RuntimeStatePublicationInterval::NAME,
                 ),
                 (
                     DataPlaneSettingOverrides {

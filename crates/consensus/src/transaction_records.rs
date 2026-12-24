@@ -18,7 +18,7 @@
 use std::{collections::BTreeMap, io};
 
 use imbl::OrdSet;
-use nervix_models::Timestamp;
+use nervix_models::{DomainName, Timestamp};
 use nervix_primitives::sync::Arc;
 
 use crate::{
@@ -79,9 +79,12 @@ pub(crate) struct TransactionRecords {
 }
 
 impl TransactionRecords {
-    pub(crate) fn load(keyspace: &fjall::Keyspace) -> io::Result<Self> {
+    pub(crate) fn load(
+        keyspace: &fjall::Keyspace,
+        failures: &nervix_models::LocalDatabaseFailures,
+    ) -> io::Result<Self> {
         let entries: Records<String, ReplicatedTransaction> =
-            Records::load(TRANSACTION_TAG, keyspace)?;
+            Records::load(TRANSACTION_TAG, keyspace, failures)?;
         let mut records = Self::default();
         for (id, transaction) in entries.iter() {
             records.place(Placement::of(id, transaction));
@@ -179,6 +182,19 @@ impl TransactionRecords {
     /// The transactions whose commit is in progress, in id order.
     pub(crate) fn committing(&self) -> Vec<String> {
         self.committing.iter().cloned().collect()
+    }
+
+    /// The transactions whose commit is in progress, in id order.
+    pub(crate) fn committing_transactions(&self) -> impl Iterator<Item = &ReplicatedTransaction> {
+        self.committing.iter().filter_map(|id| self.entries.get(id))
+    }
+
+    pub(crate) fn has_uncommitted_step_in(&self, domain: &DomainName) -> bool {
+        self.committing
+            .iter()
+            .filter_map(|id| self.entries.get(id))
+            .filter(|transaction| &transaction.domain == domain)
+            .any(ReplicatedTransaction::has_uncommitted_step)
     }
 
     /// The finished transactions that finished at or before `finished_before`, earliest first.

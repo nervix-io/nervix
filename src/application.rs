@@ -34,10 +34,7 @@
     )
 )]
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    time::Duration,
-};
+use std::collections::{BTreeMap, BTreeSet};
 
 use admitted_connection::AdmittingListener;
 use ahash::{HashMap, HashMapExt, HashSet, RandomState};
@@ -91,11 +88,8 @@ use nervix_interconnect::{
     DescribeRelayRequest as RemoteDescribeRelayRequest,
     DescribeRelayResponse as RemoteDescribeRelayResponse, DiscardForcedOwnershipRecoveryRequest,
     DiscardOwnershipHandoffStateRequest as RemoteDiscardOwnershipHandoffStateRequest,
-    DomainClockProgressRequest as RemoteDomainClockProgressRequest,
-    EntityGateReleaseRequest as RemoteEntityGateReleaseRequest,
-    EntityGateReleaseResponse as RemoteEntityGateReleaseResponse,
-    EntityGateRequest as RemoteEntityGateRequest, EntityGateResponse as RemoteEntityGateResponse,
-    Envelope, LookupRequest as RemoteLookupRequest, LookupResponse as RemoteLookupResponse,
+    DomainClockProgressRequest as RemoteDomainClockProgressRequest, Envelope,
+    LookupRequest as RemoteLookupRequest, LookupResponse as RemoteLookupResponse,
     OwnershipHandoffFailure, PeerResolver,
     PrepareForcedOwnershipRecoveryRequest as RemotePrepareForcedOwnershipRecoveryRequest,
     RemoteOperationFailure, RemoteOperationSubject, RuntimeErrorEvent as RemoteRuntimeErrorEvent,
@@ -114,20 +108,20 @@ use nervix_primitives::{
 use node_loss::NodeLossJudge;
 use observability_http::serve_observability_http;
 use partition_topology::run_partition_topology_watchers;
-use public_listener::{PublicListener, PublicListenerKind};
+use public_listener::PublicListener;
 use session::grpc::SessionGrpcService;
 pub use session_service::SessionServiceImpl;
 use session_service::{ApplicationBound, SessionEvents, SessionServiceInner};
+use shutdown::PublicListenerKind;
 use startup::ApplicationStartup;
 use subscription::{SubscriptionInterests, SubscriptionSampler};
 use tls::{
-    HttpsListenerCertificates, InterconnectTlsPaths, load_grpc_tls_server_config,
-    load_web_console_tls_server_config, reload_interconnect_tls,
+    HttpsListenerCertificates, InterconnectCredentials, InterconnectTlsPaths, ListenerCertificates,
 };
 use web_console::{serve_web_console_http, serve_web_console_https, web_console_advertise_url};
 
 use crate::{
-    metrics::NodeObservations,
+    metrics::{MaintenanceLoop, NodeObservations},
     registry::Registry,
     resource_interconnect::{
         FetchResourceArchive, PublishResourceReplica, ResourceInterconnectError,
@@ -171,12 +165,18 @@ mod entity_gate;
 mod entity_labels;
 mod error;
 mod failure_detection;
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+mod fatal_shutdown_testing;
 mod gossip_supervision;
 mod held_memory;
 mod http_endpoint;
 mod interconnect_relay;
 mod join_supervision;
 mod leader_redirect;
+mod leadership_hand_over;
 mod license_description;
 pub mod licensing;
 mod maintenance;
@@ -208,6 +208,8 @@ mod process;
 #[cfg(not(feature = "turmoil"))]
 mod process_exit;
 #[cfg(not(feature = "turmoil"))]
+mod process_signals;
+#[cfg(not(feature = "turmoil"))]
 pub use process::run_cli;
 #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
 pub use process::run_server_process;
@@ -215,10 +217,22 @@ mod listener_capacity;
 mod listener_input;
 mod listener_io;
 mod listener_settings;
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+mod local_database_testing;
+mod local_databases;
 mod partition_topology;
 pub use listener_settings::{ListenerOverrides, ListenerSettings, ListenerSettingsError};
+mod node_file_reload;
 mod node_rule_observation;
 mod public_listener;
+#[cfg(all(
+    feature = "testing",
+    not(any(feature = "shuttle", feature = "turmoil"))
+))]
+mod registry_view_hold_testing;
 mod relocation;
 mod resource;
 mod restore;
@@ -235,14 +249,13 @@ mod mqtt_session_retirement;
 mod session_service;
 mod shutdown;
 mod startup;
+mod state_change;
 mod state_replication_requests;
 mod statement_grammar;
 mod statement_routing;
 mod storage_keys;
 mod subscription;
 mod teardown_report;
-#[cfg(not(feature = "turmoil"))]
-mod termination_signals;
 #[cfg(test)]
 pub(crate) mod test_fixtures;
 mod tls;
@@ -258,6 +271,8 @@ pub use command_execution::{
 use join_supervision::{JoinStanding, JoinSupervision};
 use nervix_primitives::sync::Arc;
 pub use node_detection::NodeDetection;
+pub use node_file_reload::{FileReloadRequests, ReloadParticipant, ReloadRequest, ReloadVerdict};
+use node_file_reload::{NodeFileReload, ReloadParticipants};
 pub use node_identity::{GrpcTransport, NodeIdentity};
 pub use node_settings::NodeSettings;
 use preflight::{Preflight, PreflightOutcome};
@@ -282,8 +297,7 @@ use crate::{
     memory_pressure::MemoryPressureController,
     resource::ResourceStore,
     runtime::{
-        EntityGateLease, OwnershipHandoffError, OwnershipHandoffResult, Runtime,
-        RuntimeEnvironment, RuntimeEvent,
+        OwnershipHandoffError, OwnershipHandoffResult, Runtime, RuntimeEnvironment, RuntimeEvent,
     },
     task_shutdown::JoinShutdown as _,
 };
@@ -306,12 +320,16 @@ pub struct Application {
     #[builder(default)]
     #[doc(hidden)]
     pub licensing_test_support: licensing::ConfiguredLicensingTestSupport,
-    /// Bound by the shutdown timeout the settings hold, so the two can never disagree.
+    /// Bound by the shutdown settings so the coordinator and capability record agree.
     #[builder(
-        default = ShutdownCoordinator::new(settings.shutdown.shutdown_timeout(), settings.shutdown.task_grace_period()),
+        default = ShutdownCoordinator::from_settings(settings.shutdown),
         setter(skip)
     )]
     pub shutdown: ShutdownCoordinator,
+    /// Where the node is asked to reload its files: by SIGHUP in a server process, or directly by
+    /// the owner of an in-process node. A request made before the node serves requests is held.
+    #[builder(default, setter(skip))]
+    pub file_reloads: FileReloadRequests,
 }
 
 /// The scenario-owned entropy streams for one incarnation of a simulated Nervix node.
@@ -408,59 +426,11 @@ impl Application {
         let shutdown = shutdown_coordinator.drain_support_token();
         let fault_injection = self.fault_injection.clone();
         let outward_tls = nervix_tls::OutwardTlsPolicy::default();
-        let grpc_tls_server_config = match &self.identity.grpc_transport {
-            GrpcTransport::Http => None,
-            GrpcTransport::Https {
-                certificate,
-                private_key,
-                ..
-            } => {
-                let config =
-                    match load_grpc_tls_server_config(certificate, private_key, &outward_tls).await
-                    {
-                        Ok(config) => config,
-                        Err(error) => {
-                            error!(
-                                error = format!("{error:#}"),
-                                "failed to build grpc tls server config"
-                            );
-                            return Err(error);
-                        }
-                    };
-                Some(config)
-            }
-        };
-        let web_console_tls_server_config = match (
-            &self.identity.web_console_tls_cert,
-            &self.identity.web_console_tls_key,
-        ) {
-            (Some(cert_path), Some(key_path)) => {
-                let Some(_) = web_console_https_listen_addr else {
-                    return Err(Report::new(AppError::MissingWebConsoleHttpsListenAddress));
-                };
-                let config =
-                    match load_web_console_tls_server_config(cert_path, key_path, &outward_tls) {
-                        Ok(config) => config,
-                        Err(error) => {
-                            error!(?error, "failed to build web console tls server config");
-                            return Err(error);
-                        }
-                    };
-                Some(config)
-            }
-            (Some(_), None) => {
-                return Err(Report::new(AppError::MissingWebConsoleTlsPrivateKey));
-            }
-            (None, Some(_)) => {
-                return Err(Report::new(AppError::MissingWebConsoleTlsCertificate));
-            }
-            (None, None) => {
-                if web_console_https_listen_addr.is_some() {
-                    return Err(Report::new(AppError::MissingWebConsoleTlsCertificate));
-                }
-                None
-            }
-        };
+        let listener_certificates =
+            ListenerCertificates::load(&self.identity, web_console_https_listen_addr, &outward_tls)
+                .await?;
+        let grpc_tls_server_config = listener_certificates.client_session_config;
+        let web_console_tls_server_config = listener_certificates.web_console_config;
         let dns_configuration = self.identity.dns.clone();
         let preflight = Preflight {
             settings: &settings,
@@ -469,6 +439,7 @@ impl Application {
             dns: &dns_configuration,
             cpu_detection: self.cpu_detection,
             detection: &self.detection,
+            shutdown: &shutdown_coordinator,
         }
         .run(protected_blocking)
         .instrument(tracing::info_span!("startup_preflight", node_id = %node_id))
@@ -495,6 +466,7 @@ impl Application {
             }
         };
         runtime_settings.data_plane = data_plane;
+        let reload_resolver = dns.clone();
         let memory_pressure_controller = {
             let mapping_input = memory_pressure
                 .config()
@@ -593,21 +565,18 @@ impl Application {
             "starting nervix server"
         );
 
+        // The first genuine failure of either local database stops this node at once.
+        let local_databases = local_databases::LocalDatabaseHandles::of(&shutdown_coordinator);
         let db = ApplicationStartup::open_node_database(
             db_path.clone(),
             &executor,
             capabilities.node_database,
+            local_databases.node.clone(),
         )
         .await?;
-        let registry = Arc::new(
-            match Registry::from_database(db.clone(), Some(db_path.as_path())) {
-                Ok(registry) => registry,
-                Err(err) => {
-                    error!(db_path = db_path.display().to_string(), error = %format_args!("{err:#}"), "failed to open registry");
-                    return Err(err.change_context(AppError::OpenRegistry));
-                }
-            },
-        );
+        // Every file the node owns runs its storage operations through this one handle, so a fault
+        // of the node's own storage reaches the node's fatal decision from any owner.
+        let node_files = shutdown_coordinator.node_files();
         let runtime = {
             let mapping_input = Runtime::with_environment(
                 RuntimeEnvironment {
@@ -615,9 +584,11 @@ impl Application {
                     outward_tls: outward_tls.clone(),
                     dns: Some(dns.clone()),
                     db: Some(db.clone()),
+                    database_failures: local_databases.node.clone(),
                     restore_staging_max_bytes,
                     fault_injection: fault_injection.clone(),
                     temp_dir: temp_dir.clone(),
+                    node_files: node_files.clone(),
                     listener_accept_retry_delay: settings.listeners.accept_retry_delay,
                 },
                 runtime_settings,
@@ -634,10 +605,11 @@ impl Application {
             }
         }?;
         let resource_store = StdArc::new({
-            let mapping_input = ResourceStore::open_with_limits(
+            let mapping_input = ResourceStore::open_for_node(
                 db_path.join("resources"),
                 runtime.executor().clone(),
                 resource_store_limits,
+                node_files.clone(),
             );
             match mapping_input {
                 Ok(mapped_value) => Ok(mapped_value),
@@ -661,7 +633,6 @@ impl Application {
             db,
             consensus_path: ApplicationStartup::consensus_database_path(&db_path),
             resource_store,
-            registry,
             runtime,
             consensus: None,
             interconnect: None,
@@ -716,6 +687,7 @@ impl Application {
             raft_retention,
             operations: settings.consensus_operations,
             database: capabilities.consensus_database,
+            database_failures: local_databases.consensus.clone(),
             largest_membership: cluster::largest_membership(&fault_injection),
         };
         let consensus_result = startup.open_consensus(consensus_settings).await;
@@ -806,6 +778,16 @@ impl Application {
         let cluster = Arc::new(cluster);
         #[cfg(feature = "testing")]
         fault_injection.register_admission_gossip(node_id.clone(), &cluster);
+        let gossip_shutdown = cluster.gossip_shutdown_token();
+        let _gossip_shutdown_on_return = gossip_shutdown.clone().drop_guard();
+        let gossip_end = cluster.gossip_server_end();
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        let gossip_end = fatal_shutdown_testing::gossip_service(gossip_end, cluster.clone());
+        let gossip_watch =
+            gossip_supervision::spawn(gossip_end, gossip_shutdown, shutdown_coordinator.clone());
         let local_health_identity = cluster.local_node_identity().await;
         let application_progress =
             completion::ApplicationProgressState::new(local_health_identity.clone());
@@ -882,7 +864,6 @@ impl Application {
             db,
             consensus_path: _,
             resource_store,
-            registry,
             runtime,
             consensus,
             interconnect,
@@ -906,6 +887,10 @@ impl Application {
                 .operational
                 .control_plane
                 .runtime_state_retry_interval(),
+            // The registry holds no graph definition until this node installs its first admitted
+            // revision, after it caught up with a majority.
+            Arc::new(Registry::new()),
+            fault_injection.clone(),
         ));
         runtime.attach_remote_dispatcher(cluster.clone(), interconnect.clone());
         let node_observations = NodeObservations::new(
@@ -926,23 +911,20 @@ impl Application {
             storage_key_source,
             &settings.operational.control_plane,
             &runtime.metrics(),
-            shutdown.clone(),
         )
         .await;
         #[cfg(feature = "testing")]
         fault_injection.observe_storage_keys(node_id.clone(), storage_keys.keys.clone());
-        // Nothing on this node protects data with these keys yet; its metrics and its reload loop
+        // Nothing on this node protects data with these keys yet; its metrics and its file reloads
         // keep the published provider observable and current until that consumer arrives.
         drop(storage_keys.keys);
         let scheduling_interval = settings.operational.control_plane.scheduling_interval();
         let health_interval = settings.operational.control_plane.health_probe_interval();
-        let leadership_sync_retry = settings.operational.control_plane.leadership_sync_retry();
         let restore_staging_memory_retry = settings
             .operational
             .control_plane
             .restore_staging_memory_retry_interval();
         let mut background_tasks = Vec::new();
-        background_tasks.extend(storage_keys.reload);
         // The node's failure detection, once initialization has started it: the one background task
         // that outlives the others, until the runtime has stopped.
         let mut failure_detection = None;
@@ -975,36 +957,85 @@ impl Application {
         #[cfg(feature = "testing")]
         let scheduler_mode = runtime.scheduler_mode();
 
-        let cluster_for_reconcile = cluster.clone();
         #[cfg(feature = "testing")]
         let fault_injection_for_reconcile = fault_injection.clone();
         let consensus_for_reconcile = consensus.proposer();
-        let registry_for_reconcile = registry.clone();
+        let runtime_admission_for_reconcile = runtime_admission.clone();
         let runtime_for_reconcile = runtime.clone();
         let reconcile_shutdown = shutdown.clone();
         let cluster_for_membership_reconcile = cluster.clone();
         let administrator_for_membership_reconcile = consensus.administrator();
         let proposer_for_parameter_seeding = consensus.proposer();
         let membership_reconcile_shutdown = shutdown.clone();
-        let interconnect_tls_transport = interconnect.clone();
-        let interconnect_tls_shutdown = shutdown.clone();
-        let interconnect_tls_cluster = cluster.clone();
-        let tls_reload_interval = settings.operational.control_plane.tls_reload_interval();
-        background_tasks.push(nervix_primitives::task::spawn(async move {
-            reload_interconnect_tls(
-                interconnect_tls_transport,
-                interconnect_tls_cluster,
-                interconnect_identity,
-                interconnect_tls_paths,
-                interconnect_tls_fingerprint,
-                interconnect_tls_shutdown,
-                tls_reload_interval,
-            )
-            .await;
-        }));
-        let (gossip_watch, gossip_failure) =
-            gossip_supervision::spawn(&cluster, shutdown.clone(), shutdown_coordinator.clone());
-        background_tasks.push(gossip_watch);
+        let file_reload = NodeFileReload::new(
+            node_id.clone(),
+            ReloadParticipants {
+                interconnect: InterconnectCredentials::new(
+                    interconnect.clone(),
+                    cluster.clone(),
+                    interconnect_identity,
+                    interconnect_tls_paths,
+                    interconnect_tls_fingerprint,
+                ),
+                client_session: listener_certificates.client_session,
+                web_console: listener_certificates.web_console,
+                resolver: reload_resolver,
+                storage_keys: storage_keys.reload,
+            },
+            &self.file_reloads,
+            shutdown_coordinator.clone(),
+        );
+        background_tasks.push(nervix_primitives::task::spawn(file_reload.serve()));
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        if std::env::var_os("NERVIX_TEST_NODE_FILE_FAULT_TRIGGER").is_some() {
+            let test_shutdown = shutdown.clone();
+            let node_files = node_files.clone();
+            background_tasks.push(nervix_primitives::task::spawn(async move {
+                nervix_primitives::select! {
+                    biased;
+                    _ = test_shutdown.cancelled() => {},
+                    () = fatal_shutdown_testing::fail_node_files_when_asked(node_files) => {},
+                }
+            }));
+        }
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        if std::env::var_os("NERVIX_TEST_FATAL_IMMEDIATE_TRIGGER").is_some() {
+            let test_shutdown = shutdown.clone();
+            background_tasks.push(nervix_primitives::task::spawn(async move {
+                nervix_primitives::select! {
+                    biased;
+                    _ = test_shutdown.cancelled() => {},
+                    _ = fatal_shutdown_testing::report_immediate_failure() => {},
+                }
+            }));
+        }
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        {
+            background_tasks.extend(process::panic_testing::spawn(&shutdown, runtime.executor()));
+            background_tasks.extend(local_database_testing::spawn_background_failure_if_asked(
+                &shutdown, &db,
+            ));
+        }
+        // Armed before this node can begin its first installation, so the hold takes that
+        // installation's registry view build.
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        background_tasks.extend(registry_view_hold_testing::spawn_if_asked(
+            &fault_injection,
+            &node_id,
+            &shutdown,
+        ));
         let (join_refusal_sender, join_refusal) = watch::channel(None);
         if has_bootstrap_candidates {
             let supervision = JoinSupervision {
@@ -1060,7 +1091,6 @@ impl Application {
                 cluster: cluster.clone(),
                 consensus: consensus.proposer(),
                 consensus_administrator: consensus.administrator(),
-                registry,
                 resource_store,
                 https_certificates: certificates,
                 runtime: runtime.clone(),
@@ -1080,6 +1110,8 @@ impl Application {
                 subscription_sampler: SubscriptionSampler::default(),
                 interconnect: interconnect.clone(),
                 drain_peers: Default::default(),
+                hold_endings: Default::default(),
+                state_change_runs: Default::default(),
                 completion_exchanges: completion_exchanges.clone(),
                 application_progress: application_progress.clone(),
                 domain_clock_attachments,
@@ -1224,11 +1256,21 @@ impl Application {
             // server's graceful shutdown no longer than that.
             let grpc_incoming =
                 AdmittingListener::new(grpc_listener, grpc_connections_cut).into_connections();
-            builder
+            #[cfg(all(
+                feature = "testing",
+                not(any(feature = "shuttle", feature = "turmoil"))
+            ))]
+            let grpc_incoming = fatal_shutdown_testing::public_connections(grpc_incoming);
+            let served = builder
                 .add_service(SessionGrpcService::new(grpc_service.clone()))
                 .serve_with_incoming_shutdown(grpc_incoming, grpc_shutdown.cancelled_owned())
-                .await
-                .map_err(|e| Report::new(e).change_context(AppError::Serve))
+                .await;
+            #[cfg(all(
+                feature = "testing",
+                not(any(feature = "shuttle", feature = "turmoil"))
+            ))]
+            fatal_shutdown_testing::block_log_sink_if_asked();
+            served.map_err(|e| Report::new(e).change_context(AppError::Serve))
         };
         let http_server = serve_http(
             runtime.clone(),
@@ -1246,9 +1288,7 @@ impl Application {
             listener_shutdown.clone(),
         );
         let observability_server = serve_observability_http(
-            consensus.observer(),
-            service.inner.initialization.clone(),
-            runtime.clone(),
+            service.inner.observed_node(),
             observability_listener,
             listener_shutdown.clone(),
         );
@@ -1279,14 +1319,35 @@ impl Application {
         let public_listeners = nervix_primitives::task::spawn(async move {
             // Only the gRPC server can fail; the other listeners return once admission closes.
             let (api_result, (), (), (), (), ()) = tokio::join!(
-                request_shutdown_on_completion(api_server, public_listeners_shutdown.clone()),
-                request_shutdown_on_return(http_server, public_listeners_shutdown.clone()),
-                request_shutdown_on_return(https_server, public_listeners_shutdown.clone()),
-                request_shutdown_on_return(observability_server, public_listeners_shutdown.clone()),
-                request_shutdown_on_return(web_console_server, public_listeners_shutdown.clone()),
+                request_shutdown_on_completion(
+                    api_server,
+                    public_listeners_shutdown.clone(),
+                    PublicListenerKind::Grpc,
+                ),
+                request_shutdown_on_return(
+                    http_server,
+                    public_listeners_shutdown.clone(),
+                    PublicListenerKind::Http,
+                ),
+                request_shutdown_on_return(
+                    https_server,
+                    public_listeners_shutdown.clone(),
+                    PublicListenerKind::Https,
+                ),
+                request_shutdown_on_return(
+                    observability_server,
+                    public_listeners_shutdown.clone(),
+                    PublicListenerKind::Observability,
+                ),
+                request_shutdown_on_return(
+                    web_console_server,
+                    public_listeners_shutdown.clone(),
+                    PublicListenerKind::Console,
+                ),
                 request_shutdown_on_return(
                     web_console_https_server,
-                    public_listeners_shutdown.clone()
+                    public_listeners_shutdown.clone(),
+                    PublicListenerKind::ConsoleTls,
                 ),
             );
             api_result
@@ -1299,7 +1360,6 @@ impl Application {
             biased;
             _ = shutdown_coordinator.requested() => Ok(()),
             result = Box::pin(async {
-        let registry = service.inner.registry.clone();
         #[cfg(feature = "testing")]
         fault_injection.pause_initial_cluster_parameters_if_armed(&node_id).await;
         let observer = consensus.observer();
@@ -1315,7 +1375,6 @@ impl Application {
         ).change_context(AppError::Preflight)?;
         interconnect.install_cluster_parameters(record.values);
         runtime.install_cluster_parameters(record.values);
-        registry.install_cluster_parameters(record.values);
         // Runtime admission waits for the same or a later committed publication before installing
         // the graph; a returning node never runs its stale local policy or schedule.
         runtime.set_construction_parameters(record);
@@ -1523,14 +1582,15 @@ impl Application {
                             .map(|transaction| transaction.domain)
                             .collect::<HashSet<_>>();
                         let topology = automatic_schedule_input.topology();
-                        let run_evidence = cluster_for_reconcile.run_evidence().await;
+                        let run_evidence = service_for_reconcile.run_evidence().await;
                         let member_runs = MemberRuns::of(topology, &run_evidence);
                         #[cfg(feature = "testing")]
                         {
+                            let gossip = service_for_reconcile.inner.cluster.gossip_state().await;
                             fault_injection_for_reconcile
                                 .pause_relayed_voter_scheduling_if_armed(
                                     consensus_for_reconcile.local_node_id(),
-                                    &cluster_for_reconcile.gossip_state().await.dead_node_ids,
+                                    &gossip.dead_node_ids,
                                 )
                                 .await;
                             if MemberRuns::every_voter_is_judged(topology, &run_evidence) {
@@ -1551,7 +1611,13 @@ impl Application {
                             .iter()
                             .cloned()
                             .collect::<BTreeSet<_>>();
-                        let active_graphs = registry_for_reconcile.active_graphs();
+                        // A node that has not installed an admitted revision yet has no graph to
+                        // plan from, and schedules nothing until it has.
+                        let Some(registry_view) = runtime_admission_for_reconcile.registry_view()
+                        else {
+                            break;
+                        };
+                        let active_graphs = registry_view.active_graphs();
                         let active_domains = active_graphs
                             .iter()
                             .map(|(domain, _)| domain.clone())
@@ -1755,6 +1821,7 @@ impl Application {
             fault_injection.clone(),
             shutdown.clone(),
         ));
+        background_tasks.push(leadership_hand_over::spawn(&service, shutdown.clone()));
         background_tasks.push(nervix_primitives::task::spawn({
             let wire = completion::TransportWire::new(
                 interconnect.clone(),
@@ -1766,22 +1833,18 @@ impl Application {
         }));
 
         let parameter_events = events.clone();
-        let schedule_rx = consensus.observer().subscribe_schedule();
-        let domains_rx = consensus.observer().subscribe_domains();
         let consensus_for_schedule = consensus.observer();
         let cluster_for_schedule = cluster.clone();
-        let schedule_shutdown = shutdown.clone();
         // The service holds this node's runtime, registry, certificates, transport, progress,
         // admission and drain-support token, the handles every application installs with.
         let schedule_service = service.clone();
+        let reconciliation = runtime_reconciliation::RuntimeReconciliation::new(
+            &consensus_for_schedule,
+            shutdown.clone(),
+            service.inner.runtime_admission.retry_interval(),
+        );
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            runtime_reconciliation::RuntimeReconciliation::new(
-                schedule_rx,
-                domains_rx,
-                schedule_shutdown,
-                schedule_service.inner.runtime_admission.retry_interval(),
-            )
-            .run(Some((&consensus_for_schedule, &cluster_for_schedule)), None, |mut announced_parameters| {
+            reconciliation.run(schedule_service.barrier_node(), None, |mut announced_parameters| {
                 let events = &parameter_events;
                 let cluster = &cluster_for_schedule;
                 let consensus = &consensus_for_schedule;
@@ -1789,6 +1852,11 @@ impl Application {
                 async move {
                     #[cfg(feature = "testing")]
                     service.hold_background_reconciliation_if_armed().await;
+                    service
+                        .inner
+                        .runtime
+                        .metrics()
+                        .record_maintenance_pass(MaintenanceLoop::RuntimeInstallation);
                     let outcome = service
                         .apply_current_cluster_state_within(ApplicationBound::ClusterBudget)
                         .await;
@@ -1859,9 +1927,6 @@ impl Application {
         let resource_replica_service = service.clone();
         service
             .register_backup_state_handlers(&interconnect)
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-        service
-            .register_domain_stop_handlers(&interconnect)
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
         interconnect
             .register_handler::<PublishResourceReplica, _, _>(move |context, request| {
@@ -1978,41 +2043,7 @@ impl Application {
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
-        let entity_gate_service = service.clone();
-        interconnect
-            .register_handler::<RemoteEntityGateRequest, _, _>(move |_context, request| {
-                let service = entity_gate_service.clone();
-                async move {
-                    let subject = RemoteOperationSubject::domain(&request.domain);
-                    let deadline = nervix_primitives::time::Instant::now()
-                        .checked_add(Duration::from_millis(request.deadline_millis));
-                    let result = match deadline {
-                        Some(deadline) => {
-                            service
-                                .engage_requested_entity_gate(
-                                    &request,
-                                    EntityGateLease {
-                                        deadline,
-                                        reason: &request.reason,
-                                    },
-                                )
-                                .await
-                        }
-                        None => Err(RemoteOperationFailure::failed(
-                            subject,
-                            "entity gate deadline exceeds the monotonic clock",
-                        )),
-                    };
-                    #[cfg(feature = "testing")]
-                    if result.is_ok() {
-                        service
-                            .pause_entity_gate_response_if_armed(&request.domain)
-                            .await;
-                    }
-                    RemoteEntityGateResponse { result }
-                }
-            })
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        service.register_entity_gate_handlers()?;
 
         service.register_wasm_state_reset_service(shutdown.clone())?;
         service.register_mqtt_session_retirement_service(shutdown.clone())?;
@@ -2020,34 +2051,12 @@ impl Application {
         service.register_partition_transition_handler()?;
         service.register_branch_ownership_handler()?;
         service.register_stopping_node_drain_handler()?;
+        service.register_state_change_handlers()?;
         service.register_wasm_state_recovery_coordinator(shutdown.clone());
         service.register_partition_transition_retirement(shutdown.clone());
 
         service
             .register_drain_handler()
-            .change_context(AppError::RegisterInterconnectRequestHandler)?;
-
-        let entity_gate_release_service = service.clone();
-        interconnect
-            .register_handler::<RemoteEntityGateReleaseRequest, _, _>(move |_context, request| {
-                let service = entity_gate_release_service.clone();
-                async move {
-                    RemoteEntityGateReleaseResponse {
-                        result: service
-                            .release_local_entity_gate(
-                                &request.coordination,
-                                &request.domain,
-                                request.settled_at,
-                            )
-                            .await
-                            .map_err(|error| {
-                                error.current_context().as_remote_failure(
-                                    RemoteOperationSubject::domain(&request.domain),
-                                )
-                            }),
-                    }
-                }
-            })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
 
         service.register_wasm_state_inspection_interconnect_handlers()?;
@@ -2330,16 +2339,11 @@ impl Application {
                 .await;
         }));
 
-        let leader_maintenance_service = service.clone();
-        let leader_maintenance_shutdown = shutdown.clone();
-        background_tasks.push(nervix_primitives::task::spawn(async move {
-            maintenance::run_leader_maintenance(
-                leader_maintenance_service,
-                leader_maintenance_shutdown,
-                leadership_sync_retry,
-            )
-            .await;
-        }));
+        background_tasks.push(nervix_primitives::task::spawn(maintenance::run_leader_maintenance(
+            service.clone(),
+            shutdown.clone(),
+            shutdown_coordinator.clone(),
+        )));
 
         // A backup archive outlives leadership on the node that assembled it, so every node
         // releases the archives and stages nothing can take any more.
@@ -2610,7 +2614,7 @@ impl Application {
                                 unreachable!("relay payloads are routed to their dedicated lane")
                             }
                             Envelope::Ack(ack) => {
-                                runtime_for_interconnect.handle_remote_ack_resolution(ack);
+                                runtime_for_interconnect.apply_remote_ack(&message.peer_node_id, ack).await;
                             }
                             Envelope::Control(ControlEnvelope::Terminate) => {}
                             Envelope::Control(
@@ -2632,7 +2636,7 @@ impl Application {
                                     &message.peer_node_id,
                                     crate::runtime::StateSyncAck {
                                         placement,
-                                        lsm: ack.lsm,
+                                        revision: nervix_models::CheckpointRevision::new(ack.lineage, ack.lsm),
                                     },
                                 );
                             }
@@ -2646,6 +2650,23 @@ impl Application {
                                         &message.peer_node_id,
                                         checkpoint,
                                     );
+                            }
+                            Envelope::Control(ControlEnvelope::BranchCheckpointsChanged(
+                                changed,
+                            )) => {
+                                service_for_interconnect
+                                    .inner
+                                    .runtime
+                                    .handle_branch_checkpoints_changed(
+                                        &message.peer_node_id,
+                                        changed,
+                                    );
+                            }
+                            Envelope::Control(ControlEnvelope::StateReplicaReadiness(said)) => {
+                                service_for_interconnect
+                                    .inner
+                                    .runtime
+                                    .handle_state_replica_readiness(&message.peer_node_id, said);
                             }
                             Envelope::Control(ControlEnvelope::RuntimeErrorEvent(event)) => {
                                 service_for_interconnect
@@ -2726,9 +2747,9 @@ impl Application {
         let terminating = cluster.mark_local_terminating().await;
         shutdown_coordinator.stop_admission();
         let listeners = join_public_listeners(public_listeners, &shutdown_coordinator).await;
-        // A node that is turning off takes part in nothing but saving and moving its own work:
-        // the commits, commands and coordination its services still run end here, and recovery
-        // completes what they left undone.
+        // A node that is turning off takes part in nothing but saving and moving its own work, and
+        // ending holds, which keep records waiting: the commits, commands and coordination its
+        // services still run end here, and recovery completes what they left undone.
         service.inner.service_tasks.stop();
         // Each of them ends at its next await. Waiting for that before the save means none of them
         // sees a later step of the stop, such as the end of drain support at terminal teardown, so
@@ -2736,11 +2757,21 @@ impl Application {
         // this node after its restart, continues each command as it continues any in progress.
         service.inner.service_tasks.wait_stopped().await;
         shutdown_coordinator.begin_save(listeners.outcome);
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        process::panic_testing::panic_in_phase_if_asked("save");
 
         // The save has no limit of its own: it waits only for work in motion, which ends on its
         // own. The shutdown timeout bounds only the moves that follow it.
         let saving = graceful_shutdown_drain && runtime_admission.is_admitted();
         let save = if saving {
+            #[cfg(all(
+                feature = "testing",
+                not(any(feature = "shuttle", feature = "turmoil"))
+            ))]
+            fatal_shutdown_testing::hold_phase("save").await;
             Some(service.save_local_node_before_moves().await)
         } else {
             None
@@ -2751,6 +2782,14 @@ impl Application {
             None => ShutdownMoveOutcome::NowhereToMove,
         };
         shutdown_coordinator.begin_terminal_teardown(moves);
+        #[cfg(all(
+            feature = "testing",
+            not(any(feature = "shuttle", feature = "turmoil"))
+        ))]
+        {
+            fatal_shutdown_testing::hold_phase("teardown").await;
+            process::panic_testing::panic_in_phase_if_asked("teardown");
+        }
         // A teardown still running past the shutdown timeout names the step it stays on. The task
         // ends with the teardown.
         let teardown_report = nervix_primitives::task::spawn(
@@ -2773,7 +2812,7 @@ impl Application {
         // still tracked, so none outlives the runtime.
         shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::ServiceTasks);
         service.inner.service_tasks.wait_stopped().await;
-        service.inner.drain_peers.finish().await;
+        service.finish_drain_support().await;
         // An installation of the committed state that a background or service task, or a request
         // handler, began still runs in a task of the runtime admission, which holds the
         // installation turn until the installation ends. Taking the turn waits for the last one,
@@ -2819,6 +2858,9 @@ impl Application {
             .shutdown()
             .await
             .change_context(AppError::ShutdownCluster);
+        let gossip_outcome =
+            await_background_task_shutdown(gossip_watch, "gossip supervision", grace_period).await;
+        terminal_teardown_outcome = terminal_teardown_outcome.combine(gossip_outcome);
         shutdown_coordinator.enter_teardown_step(TerminalTeardownStep::Interconnect);
         interconnect
             .shutdown(Some(startup::teardown_ceiling(grace_period)))
@@ -2838,7 +2880,7 @@ impl Application {
             drop(interconnect);
             #[cfg(feature = "testing")]
             stopping_fault_injection.flush_node_database_if_armed(&stopping_node, &db);
-            drop(db);
+            ApplicationStartup::close_node_database(db, &local_databases.node);
         })
         .await;
         if let Err(error) = &database_owner_outcome {
@@ -2859,7 +2901,9 @@ impl Application {
         if let Some(refusal) = refused_join {
             return Err(Report::new(refusal).change_context(AppError::JoinRefused));
         }
-        gossip_failure.result()?;
+        if let Some(fatal) = shutdown_coordinator.fatal_report() {
+            return Err(Report::new(fatal.primary).change_context(AppError::FatalShutdown));
+        }
         if let Ok(failure) = membership_failure.try_recv() {
             return Err(failure);
         }
@@ -2883,7 +2927,7 @@ impl Application {
 /// only through the names below.
 pub use error::AppError;
 #[cfg(not(feature = "turmoil"))]
-pub use termination_signals::TerminationSignals;
+pub use process_signals::ProcessSignals;
 pub use tracing_setup::{
     NodeTraceExport, TraceCollector, TracingGuard, init_tracing, init_tracing_to_file,
 };

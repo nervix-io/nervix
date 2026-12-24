@@ -27,7 +27,7 @@ use nervix_execution::{Executor, HeldBytes};
 
 #[cfg(test)]
 use super::domain_rebuild::ActivatedDomainSurfaces;
-use super::{signaling_protocols::DomainSignalingProtocols, *};
+use super::{signaling_protocols::DomainSignalingProtocols, state_change::StateChangeCounters, *};
 use crate::runtime_schema::{ArrowBackings, HeldArrowPool};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -57,6 +57,9 @@ pub(crate) struct DomainRoutingSnapshot {
     /// The error counters of every node of the revision, resolved when it was installed, which
     /// each binding of its error arms holds beside the arms.
     pub(super) message_errors: MessageErrorCounters,
+    /// The counters of the rows statements change in the state the revision's nodes keep, which
+    /// last as long as the nodes do here.
+    pub(super) state_changes: StateChangeCounters,
     pub(super) relay_schemas: HashMap<RelayName, Arc<CompiledSchema>>,
     pub(super) relay_services: HashMap<RelayName, Arc<RelayBoundaryServices>>,
     pub(super) lookups: HashMap<LookupName, Arc<LookupRuntime>>,
@@ -400,27 +403,6 @@ impl std::ops::DerefMut for DomainExecution {
     }
 }
 
-impl DomainExecution {
-    /// The host and path keys inbound routing uses to reach this domain's endpoint routes.
-    pub(super) fn routed_endpoints(
-        &self,
-    ) -> impl Iterator<Item = (HttpRouteKey, RoutedEndpoint)> + '_ {
-        self.endpoint_routes.values().flat_map(|route| {
-            route.hostnames.iter().map(|host| {
-                (
-                    HttpRouteKey {
-                        host: host.clone(),
-                        path: route.path.clone(),
-                    },
-                    RoutedEndpoint {
-                        kind: route.kind.clone(),
-                    },
-                )
-            })
-        })
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct LookupRuntime {
     pub(super) plan: LookupResourcePlan,
@@ -482,6 +464,9 @@ pub(super) struct RuntimeDomainState {
     /// How this node tears the domain down for the stop that just ended it, while that stop's
     /// report is not committed.
     pub(super) stop_teardown: Option<super::domain_stop::StopTeardown>,
+    /// Whether an enforced stop ended the domain, for as long as the domain stays stopped. A node
+    /// that first learns of the stop after its report was committed reads it here too.
+    pub(super) stop_enforced: bool,
     /// Announces each execution revision of the domain this node installs, to the waits that read
     /// what the installed revision commits for them, such as the partitions of a unit. It holds
     /// one value, how many revisions it announced, so a burst of installations wakes a waiter once.
@@ -489,6 +474,21 @@ pub(super) struct RuntimeDomainState {
 }
 
 impl RuntimeDomainState {
+    /// The state of `domain` this lifecycle was installed from, without its labels and its stop.
+    #[cfg(test)]
+    pub(in crate::runtime) fn committed_state(&self, domain: &DomainName) -> DomainState {
+        DomainState {
+            id: domain.clone(),
+            config: self.config.clone(),
+            labels: nervix_models::EntityLabels::default(),
+            status: self.status.clone(),
+            start_version: self.start_version,
+            last_start: self.last_start.clone(),
+            clock: self.mapping.clone(),
+            stop: None,
+        }
+    }
+
     /// Whether this installed lifecycle is the committed `state` in everything but the authority
     /// fence.
     fn holds_lifecycle_of(&self, state: &DomainState) -> bool {
@@ -689,6 +689,7 @@ impl Runtime {
                     clock,
                     progress: watch::channel(None).0,
                     stop_teardown: super::domain_stop::StopTeardown::of(state),
+                    stop_enforced: super::domain_stop::StopTeardown::was_enforced(state),
                     installed_revisions: watch::channel(0).0,
                 }
             });
@@ -707,7 +708,10 @@ impl Runtime {
             entry.mapping = state.clock.clone();
             entry.clock_authority = authority.clone();
             entry.lifecycle_revision = revision;
+            // A branch ends on its own once its clock stops, so how the stop ended is installed
+            // before the clock.
             entry.stop_teardown = super::domain_stop::StopTeardown::of(state);
+            entry.stop_enforced = super::domain_stop::StopTeardown::was_enforced(state);
             entry.clock.synchronize(state, &authority);
             if generation_changed || matches!(state.status, nervix_models::DomainStatus::Stopped) {
                 entry.progress.send_replace(None);
@@ -1079,6 +1083,7 @@ impl Runtime {
         .change_context(ExecutionBuildError::BindProcessorPlans)
         .change_context_lazy(build)?;
         let message_errors = MessageErrorCounters::resolve(&self.inner.metrics, domain, &revision);
+        let state_changes = StateChangeCounters::resolve(&self.inner.metrics, domain, &revision);
         let error_arms = Arc::new(
             BoundErrorArms::bind(
                 revision.message_errors.clone(),
@@ -1220,6 +1225,7 @@ impl Runtime {
                         passive_only: false,
                         error_arms,
                         message_errors,
+                        state_changes,
                         relay_schemas,
                         relay_services,
                         lookups: lookup_runtimes,
@@ -1282,7 +1288,7 @@ mod tests {
     use nonzero_ext::nonzero;
 
     use super::*;
-    use crate::runtime::domain_clock::DomainClockAccessError;
+    use crate::{registry::HostnameTransfers, runtime::domain_clock::DomainClockAccessError};
 
     #[test]
     fn routing_cache_observes_only_complete_published_revisions() {
@@ -1503,10 +1509,17 @@ mod tests {
     }
 
     #[test]
-    fn sync_domains_preserves_clock_state_but_rejects_ingestion_while_paused() {
+    fn sync_domains_preserves_clock_state_and_ingestion_time_while_paused() {
         let runtime = Runtime::new();
+        let mut running = paced_domain_state("paced");
+        running.start_version = 1;
+        running.clock = Some(DomainClockState::new(
+            Timestamp::now(),
+            Timestamp::from_unix_nanos(0),
+            DomainTimeRate::ONE,
+        ));
         let mut domains = BTreeMap::new();
-        domains.insert(domain("paced"), paced_domain_state("paced"));
+        domains.insert(domain("paced"), running.clone());
         runtime.sync_domains(&domains);
         runtime
             .handle_domain_tick(
@@ -1521,9 +1534,15 @@ mod tests {
                 },
             )
             .expect("the fixture domain exists");
+        let before_pause = runtime
+            .ingestion_time(&domain("paced"), &named("ing"))
+            .assured("the running domain gives its ingestors their ingestion time")
+            .now();
 
-        let mut paused = paced_domain_state("paced");
+        // An alteration pause commits no mapping of its own and keeps the running generation.
+        let mut paused = running;
         paused.status = DomainStatus::Paused;
+        paused.clock = None;
         domains.insert(domain("paced"), paused);
         runtime.sync_domains(&domains);
 
@@ -1539,14 +1558,17 @@ mod tests {
                 .map(|progress| progress.tick_id),
             Some(1)
         );
-        let error = runtime
+        // A pause holds new intake through the ingestors' quiesce; the work they admitted before
+        // it still takes its ingestion time, which goes on from where it was.
+        let during_pause = runtime
             .ingestion_time(&domain("paced"), &named("ing"))
-            .err()
-            .assured("paused domain must reject ingestion");
-        assert!(matches!(
-            error.current_context(),
-            super::ingestion_time::IngestionTimeError::Paused { .. }
-        ));
+            .assured("a paused domain gives the work its ingestors admitted its ingestion time")
+            .now();
+        assert!(
+            during_pause >= before_pause,
+            "the ingestion time during the pause, {during_pause:?}, went back from the time \
+             before it, {before_pause:?}"
+        );
     }
 
     #[test]
@@ -1755,7 +1777,7 @@ mod tests {
             Vec::new(),
         );
 
-        let mut execution = runtime
+        let execution = runtime
             .build_passive_execution_from_schedule(&domain, &schedule)
             .await
             .expect("a stopped domain can install its planned surfaces");
@@ -1767,14 +1789,16 @@ mod tests {
         assert!(
             execution
                 .signaling_protocols
-                .compiled(&named("handshake"))
+                .installed(&named("handshake"))
                 .is_some()
         );
         assert_eq!(
             execution.endpoint_routes["receive"].hostnames,
             vec!["events.example.com".to_string()]
         );
-        runtime.publish_routed_endpoints(&domain, &execution);
+        let nothing_passes = HostnameTransfers::default();
+        runtime.inner.executions.insert(domain.clone(), execution);
+        runtime.publish_installed_routes(&nothing_passes);
         assert!(
             runtime
                 .resolve_endpoint("events.example.com", "/ingest")
@@ -1782,19 +1806,27 @@ mod tests {
                 .is_none()
         );
 
-        execution.routing.passive_only = false;
-        runtime.publish_routed_endpoints(&domain, &execution);
+        runtime
+            .inner
+            .executions
+            .get_mut(&domain)
+            .assured("the execution was just installed")
+            .routing
+            .passive_only = false;
+        runtime.publish_installed_routes(&nothing_passes);
         assert!(
             runtime
                 .resolve_endpoint("events.example.com", "/ingest")
                 .into_route()
                 .is_some()
         );
-        execution.routing.deactivate();
-        runtime
+        let (_, mut execution) = runtime
             .inner
-            .endpoint_intake_routes
-            .withdraw_domain(&domain);
+            .executions
+            .remove(&domain)
+            .assured("the execution was just installed");
+        execution.routing.deactivate();
+        runtime.publish_installed_routes(&nothing_passes);
         assert!(
             runtime
                 .resolve_endpoint("events.example.com", "/ingest")

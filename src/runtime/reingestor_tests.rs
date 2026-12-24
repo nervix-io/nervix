@@ -29,7 +29,7 @@ use crate::{
     runtime::{
         RuntimeEvent,
         branch_runtime::{
-            BranchExecutionDispatchContext, BranchExecutionRuntime, IngestorRouteTask,
+            BranchExecutionDispatchContext, BranchExecutionRuntime, IngestorRouteTask, RouteEnding,
         },
     },
     runtime_ack::{AckOutcome, AckSet},
@@ -458,6 +458,7 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
     let domain_clock = runtime
         .bind_domain_clock(&domain)
         .expect("the fixture installs a running unpaced clock");
+    let (_ending, ending) = watch::channel(RouteEnding::Running);
     for round in 0..3 {
         let mut prepared = Vec::new();
         for index in 0..64 {
@@ -483,7 +484,7 @@ async fn reingestor_parametrized_entrypoint_reuses_existing_branches() {
                 ingestor: &named("tenant_partition"),
                 template: &template,
                 domain_clock: &domain_clock,
-                enforced_stop: None,
+                ending: &ending,
             },
             &mut instances,
             prepared,
@@ -2429,13 +2430,14 @@ mod drop_shuttle {
     use nervix_model_harness::shuttle::{check_pct, check_random};
 
     use super::*;
+    use crate::runtime::test_fixtures::let_the_raced_work_go_on;
 
     const PCT_DEPTH: usize = 3;
     const PCT_ITERATIONS: usize = 1_000;
     const RANDOM_ITERATIONS: usize = 1_000;
 
-    /// The production reingestor task, its batch held behind a full data class, while its
-    /// drop and the release of the class race the batch from its relay to its route.
+    /// The production reingestor task, its batch waiting behind a full data class, while its
+    /// drop and the release of the class race the batch from that wait to its route.
     ///
     /// Whatever the order, the drop is answered, and each message of the batch is accounted
     /// for exactly once: it reaches the route, or the drop releases it as done and counts it,
@@ -2472,6 +2474,9 @@ mod drop_shuttle {
                 ..BufferingReingestorSetup::default()
             });
             let completion = reingestor.deliver_rows(&[1, 2]).await;
+            // The race starts with the batch in hand: a drop takes far fewer turns than a task that
+            // starts and takes its batch, so one racing that too would find nothing in hand.
+            wait_until_data_jobs_wait(&executor, 2).await;
 
             // The drop's own signal, as its coordinator raises it, so no timer of the
             // coordinator stands in for the task's answer.
@@ -2484,6 +2489,7 @@ mod drop_shuttle {
                 .assured("the started task subscribed to its reingestor's drop signal");
             let (answer, mut answers) = mpsc::channel(1);
             let dropping = nervix_primitives::task::spawn(async move {
+                let_the_raced_work_go_on().await;
                 signal.send_replace(Some(answer));
                 let released = answers
                     .recv()

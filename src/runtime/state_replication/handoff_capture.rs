@@ -49,7 +49,7 @@ impl Runtime {
         self.verify_local_handoff_schedule(domain, &member, base_schedule_fingerprint)?;
         match selection {
             nervix_interconnect::OwnershipHandoffSelection::Unit => {
-                self.capture_frozen_ownership_handoff_state(domain, entity, unit)
+                self.capture_frozen_ownership_handoff_state(coordination, domain, entity, unit)
                     .await
             }
             nervix_interconnect::OwnershipHandoffSelection::IngestorUnits {
@@ -70,6 +70,7 @@ impl Runtime {
 
     async fn capture_frozen_ownership_handoff_state(
         &self,
+        coordination: &CoordinationIdentity,
         domain: &DomainName,
         entity: &NodeRef,
         unit: nervix_models::Unit,
@@ -91,16 +92,9 @@ impl Runtime {
                 None
             } else {
                 Some(
-                    self.checkpoint_parametrizer_partition(
-                        &nervix_models::DomainNodeRef::node_in(
-                            domain.clone(),
-                            entity.kind,
-                            entity.identifier.clone(),
-                        ),
-                        unit,
-                    )
-                    .await
-                    .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
+                    self.copy_parametrizer_partition_for_move(coordination, domain, entity, unit)
+                        .await
+                        .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
                 )
             }
         } else if entity.kind.is_processor() {
@@ -141,7 +135,6 @@ impl Runtime {
                 .await?
         };
         let mut checkpoints = Vec::new();
-        let mut described = Vec::new();
         // Branch states leave their maps before they are encoded, so an encode never holds a map
         // shard that a branch appearing or leaving elsewhere has to write.
         #[cfg_attr(
@@ -251,27 +244,6 @@ impl Runtime {
                 .change_context(OwnershipHandoffError::Persistence)?;
             checkpoints.push((placement, snapshot));
         }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let mut wasm_processors = Vec::new();
-        for state in self.inner.replicated_wasm_processor_states.iter() {
-            if matches_entity(state.key()) {
-                wasm_processors.push((state.key().clone(), state.value().clone()));
-            }
-        }
-        for (placement, state) in wasm_processors {
-            // Describe and release each committed guest save before reading the next branch.
-            // A handoff with many large branches keeps its inventory, not all save allocations.
-            let descriptor = self
-                .describe_checkpoint_source(&CheckpointSource::saved(state.latest_save()))
-                .await;
-            described.push((placement, descriptor));
-        }
         for state in self.inner.replicated_branch_aggregated_states.iter() {
             if matches_entity(state.key()) {
                 checkpoints.push((
@@ -284,7 +256,7 @@ impl Runtime {
         }
         if entity.kind.keeps_branch_lifecycle() {
             let branch_lru = self
-                .state_placement_for_unit(
+                .run_state_placement_for_unit(
                     domain,
                     RuntimeStateKind::BranchLru,
                     entity.kind,
@@ -315,9 +287,11 @@ impl Runtime {
                     .iter()
                     .any(|(placement, _)| placement == &branch_lru)
             {
+                let lineage = branch_lru.checkpoint_lineage.current();
                 checkpoints.push((
                     branch_lru,
                     PersistedRuntimeStateEntry {
+                        lineage,
                         lsm: 0,
                         payload: encode_branch_lru_snapshot(&[]).map_err(|error| {
                             OwnershipHandoffError::checkpoint(error.to_string())
@@ -333,7 +307,6 @@ impl Runtime {
         let expected =
             self.expected_ownership_handoff_placements(domain, &scheduled, unit, branch_lifecycle)?;
         checkpoints.retain(|(placement, _)| expected.contains(placement));
-        described.retain(|(placement, _)| expected.contains(placement));
         #[cfg_attr(
             nervix_lint,
             expect(
@@ -344,22 +317,33 @@ impl Runtime {
         let captured = checkpoints
             .iter()
             .map(|(placement, _)| placement.clone())
-            .chain(described.iter().map(|(placement, _)| placement.clone()))
             .collect::<HashSet<_>>();
+        let missing = |placement: &RuntimeStatePlacement| {
+            OwnershipHandoffError::checkpoint(format!(
+                "final {:?} checkpoint is missing for {} '{}'",
+                placement.state,
+                entity.kind.as_str(),
+                entity.identifier.as_str()
+            ))
+        };
+        let mut described = Vec::new();
         for placement in expected.difference(&captured) {
             nervix_primitives::task::consume_budget().await;
+            if placement.state.kind() == RuntimeStateKind::WasmProcessor {
+                let stored = self
+                    .store_guest_handoff_checkpoint(placement, source_is_passive)
+                    .await?
+                    .ok_or_else(|| missing(placement))?;
+                described.push((placement.clone(), stored));
+                continue;
+            }
             let latest = self.uncaptured_handoff_checkpoint(placement).await?;
             let snapshot = if let Some(snapshot) = latest {
                 snapshot
             } else if source_is_passive {
                 self.empty_ownership_handoff_snapshot(placement)?
             } else {
-                return Err(OwnershipHandoffError::checkpoint(format!(
-                    "final {:?} checkpoint is missing for {} '{}'",
-                    placement.state,
-                    entity.kind.as_str(),
-                    entity.identifier.as_str()
-                )));
+                return Err(missing(placement));
             };
             checkpoints.push((placement.clone(), snapshot));
         }
@@ -373,19 +357,17 @@ impl Runtime {
                         .cmp(&right.branch_key.as_ref().map(BranchKey::as_str))
                 })
         });
-        for (placement, snapshot) in &checkpoints {
-            if placement.state.kind() == RuntimeStateKind::WasmProcessor {
-                // A WASM branch's handoff checkpoint is its committed checkpoint, which already
-                // reached stable storage and every replica before it was committed. Writing it again
-                // could replace a newer checkpoint this node holds with an older revision.
-                continue;
-            }
-            if placement.state.kind() == RuntimeStateKind::BranchLru {
+        for (placement, snapshot) in &mut checkpoints {
+            if placement.state.kind() == RuntimeStateKind::BranchLru && !source_is_passive {
+                // A retained empty lifecycle can predate this owner's committed run. The live
+                // owner is handing off that lifecycle now; the by-value capture and the stored
+                // copy must name the same current history.
+                snapshot.lineage = placement.checkpoint_lineage.current();
                 self.persist_branch_lru_snapshot(placement.clone(), snapshot.clone())
                     .change_context(OwnershipHandoffError::Persistence)?;
             } else if let Some(store) = self.inner.state_store.as_ref() {
                 store
-                    .persist_latest_snapshot(placement, snapshot.lsm, &snapshot.payload)
+                    .persist_captured_snapshot(placement, snapshot)
                     .change_context(OwnershipHandoffError::Persistence)?;
                 self.announce_stored_checkpoint(placement, snapshot.lsm);
             }
@@ -393,7 +375,7 @@ impl Runtime {
         // Each checkpoint is now on this node's store, which describes it without holding its
         // payload; the capture's own copy is released here.
         for (placement, snapshot) in checkpoints {
-            let lsm = snapshot.lsm;
+            let revision = snapshot.revision();
             drop(snapshot);
             let store = self.inner.state_store.as_ref().ok_or_else(|| {
                 OwnershipHandoffError::checkpoint("this node has no state store to hand off from")
@@ -402,10 +384,12 @@ impl Runtime {
                 .selected_copy(&placement)
                 .change_context(OwnershipHandoffError::Persistence)?;
             let stored = match selected {
-                Some(copy) if copy.metadata.lsm == lsm => copy,
-                _ => {
+                Some(copy) if copy.metadata.revision() == revision => copy,
+                selected => {
                     return Err(OwnershipHandoffError::checkpoint(format!(
-                        "{placement} no longer holds its captured revision {lsm}"
+                        "{placement} no longer holds its captured revision {revision:?}; selected \
+                         revision is {:?}",
+                        selected.map(|copy| copy.metadata.revision())
                     )));
                 }
             };
@@ -435,6 +419,64 @@ impl Runtime {
             .collect())
     }
 
+    /// Get the guest state a handoff carries for `placement` onto this node's store, and describe
+    /// it there.
+    ///
+    /// The freeze has just had a guest that runs here save, so the store takes the branch's newest
+    /// save, one branch at a time and without another copy of its bytes. A branch without a running
+    /// guest carries what the store holds. A guest that has saved nothing carries an empty copy,
+    /// from which the new owner starts it as new.
+    ///
+    /// `None` when this node knows neither the branch nor a copy of its state, which only the
+    /// `source_is_passive` handoff of a stopped domain takes for a guest that has saved nothing.
+    pub(in crate::runtime) async fn store_guest_handoff_checkpoint(
+        &self,
+        placement: &RuntimeStatePlacement,
+        source_is_passive: bool,
+    ) -> OwnershipHandoffResult<Option<nervix_interconnect::StateSnapshotEnvelope>> {
+        let store = self.inner.state_store.as_ref().ok_or_else(|| {
+            OwnershipHandoffError::checkpoint("this node has no state store to hand off from")
+        })?;
+        let live = self
+            .inner
+            .state_replication_routing
+            .resolve(placement)
+            .and_then(|route| route.state());
+        let nothing_saved = if let Some(live) = &live
+            && let ReplicatedState::WasmProcessor(state) = live.as_ref()
+        {
+            state.offer_newest();
+            state
+                .store_offered(store)
+                .await
+                .change_context(OwnershipHandoffError::Persistence)?;
+            state.offered_revision().is_none()
+        } else {
+            let stored = store
+                .latest_checkpoint_revision(placement)
+                .change_context(OwnershipHandoffError::Persistence)?;
+            source_is_passive && stored.is_none()
+        };
+        if nothing_saved {
+            let unsaved =
+                nervix_models::CheckpointRevision::new(placement.checkpoint_lineage.current(), 0);
+            store
+                .persist_shared_snapshot(placement, unsaved, Vec::new())
+                .await
+                .change_context(OwnershipHandoffError::Persistence)?;
+        }
+        let selected = store
+            .selected_copy(placement)
+            .change_context(OwnershipHandoffError::Persistence)?;
+        let Some(stored) = selected else {
+            return Ok(None);
+        };
+        self.announce_stored_checkpoint(placement, stored.metadata.lsm);
+        Ok(Some(
+            crate::runtime::state_checkpoint_transfer::envelope_of(stored.metadata),
+        ))
+    }
+
     /// The checkpoint a handoff carries for an expected placement that no walk of the frozen
     /// entity's state captured.
     ///
@@ -442,7 +484,8 @@ impl Runtime {
     /// freeze has just made current: it reflects every input the source admitted before the hold,
     /// while the store holds at most the last periodic snapshot. The capture encodes that
     /// publication, and falls back to the store only for a branch without a routed state, as in a
-    /// stopped domain. Every other placement carries the newest checkpoint on this node's storage.
+    /// stopped domain. A reorderer branch keeps its held rows the same way, and stores its newest
+    /// publication first. Every other placement carries the newest checkpoint on this node's storage.
     pub(super) async fn uncaptured_handoff_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
@@ -465,6 +508,9 @@ impl Runtime {
         let Some(store) = self.inner.state_store.as_ref() else {
             return Ok(None);
         };
+        if placement.state.kind() == RuntimeStateKind::Reorderer {
+            return self.held_rows_handoff_checkpoint(placement, store).await;
+        }
         store
             .latest_snapshot(placement)
             .change_context(OwnershipHandoffError::Persistence)

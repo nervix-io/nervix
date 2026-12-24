@@ -1,9 +1,10 @@
 //! What a planned handoff or a forced recovery of one unit was prepared against.
 //!
 //! Layer: decisions.
-//! - **Owns.** The fingerprints of one unit's placement and guest-state lifetime beside the Models
-//!   they are owned under: beside all of them for the base a move is planned against, and beside
-//!   the definition of the unit's own node for the target it leaves committed.
+//! - **Owns.** The fingerprint of what one graph node is declared as, and the fingerprints of one
+//!   unit's placement and guest-state lifetime beside the Models they are owned under: beside all of
+//!   them for the base a move is planned against, and beside the definition of the unit's own node
+//!   for the target it leaves committed.
 //! - **Depends on.** The domain schedule and placement vocabulary.
 //! - **Must not know.** How a handoff is prepared, committed or activated.
 //!
@@ -12,20 +13,27 @@
 //! base covers whole. A committed move stays good whatever becomes of another node afterwards, so
 //! its target covers none of them. An ingestor's units hand over one state, so each carries the
 //! fingerprints of all of them.
+//!
+//! What the leader observes of a topic, its partitions and the partition count an inherited
+//! parametrizer takes from them, can commit between a move's commit and the activation of its units.
+//! It changes no owner, no declaration and no state a move hands over: a unit's share of its
+//! ingestor's state follows from the unit's number and the number of units. The base covers it, so
+//! no move commits against a topology it was not planned from, and the target does not.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(decisions, reason = "owns the decisions boundary declared above")
 )]
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, num::NonZeroU16};
 
 use error_stack::Report;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    ClusterNodeName, DomainName, DomainPlacement, DomainSchedule, ModelKind, NodeRef, NodeUnitRef,
-    PartitionTopology, PlacementGroup, ResolvedParametrization, ScheduledDomain, ScheduledNode,
-    ScheduledUnit, SchemaFingerprint, SourcePartitionObservation, Unit, WasmStateGenerations,
+    ClusterNodeName, DomainName, DomainPlacement, DomainSchedule, ModelKind,
+    NodeDefinitionFingerprint, NodeRef, NodeUnitRef, ParametrizerName, PartitionTopology,
+    PlacementGroup, ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain,
+    ScheduledNode, ScheduledUnit, SchemaDefinition, SchemaFingerprint, Unit, WasmStateGenerations,
     WasmStateReset,
 };
 
@@ -63,13 +71,35 @@ impl<'a> UnitOwnership<'a> {
     }
 }
 
+/// What a node's parametrization states by declaration. The partition count an inherited
+/// parametrizer resolves to is observed, so it is no part of it.
+#[derive(serde::Serialize)]
+struct DeclaredParametrization<'a> {
+    parametrizer: Option<&'a ParametrizerName>,
+    schema: Option<&'a SchemaDefinition>,
+    partitions: Option<NonZeroU16>,
+}
+
+impl<'a> DeclaredParametrization<'a> {
+    fn of(resolved: &'a ResolvedParametrization) -> Self {
+        Self {
+            parametrizer: resolved.parametrizer(),
+            schema: resolved.schema(),
+            partitions: match resolved.partitions() {
+                Some(ResolvedParametrizerPartitions::Direct(count)) => Some(count),
+                Some(ResolvedParametrizerPartitions::Inherited(_)) | None => None,
+            },
+        }
+    }
+}
+
 /// A domain's Models as the owners of its units execute them, by fingerprint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OwnedModels {
-    /// All of them together.
+    /// All of them together, with the topology the leader observed for them.
     whole: [u8; 32],
-    /// Each node's own definition.
-    nodes: BTreeMap<NodeRef, [u8; 32]>,
+    /// What each node is declared as.
+    nodes: BTreeMap<NodeRef, NodeDefinitionFingerprint>,
 }
 
 impl OwnedModels {
@@ -93,7 +123,7 @@ impl OwnedModels {
         };
         let mut nodes = BTreeMap::new();
         for (identity, node) in &schedule.nodes {
-            let definition = Self::definition(identity, node, schedule).map_err(unencodable)?;
+            let definition = Self::definition(identity, node).map_err(unencodable)?;
             nodes.insert(identity.clone(), definition);
         }
         let encoded = serde_json::to_vec(&OwnedSchedule {
@@ -101,7 +131,7 @@ impl OwnedModels {
             nodes: schedule
                 .nodes
                 .keys()
-                .map(|identity| (identity, &nodes[identity]))
+                .map(|identity| (identity, nodes[identity].as_digest()))
                 .collect(),
             placement_groups: &schedule.placement_groups,
             partition_topology: &schedule.partition_topology,
@@ -114,34 +144,58 @@ impl OwnedModels {
         Ok(Self { whole, nodes })
     }
 
-    /// The fingerprint of what `node` is defined as, with the source an ingestor's units deal among
-    /// themselves.
+    /// The fingerprint of what `schedule` declares `identity` as, which every node that holds the
+    /// same committed declaration computes alike, or none when the schedule has no such node.
+    pub(crate) fn definition_of(
+        schedule: &DomainSchedule,
+        identity: &NodeRef,
+    ) -> error_stack::Result<Option<NodeDefinitionFingerprint>, ExecutionRevisionError> {
+        let Some(node) = schedule.nodes.get(identity) else {
+            return Ok(None);
+        };
+        match Self::definition(identity, node) {
+            Ok(definition) => Ok(Some(definition)),
+            Err(error) => Err(Report::new(ExecutionRevisionError::Fingerprint {
+                domain: schedule.domain.clone(),
+            })
+            .attach_printable(error)),
+        }
+    }
+
+    /// The fingerprint of all of them together, with the topology the leader observed for them.
+    pub(in crate::registry) fn whole(&self) -> &[u8; 32] {
+        &self.whole
+    }
+
+    /// The fingerprint of what `node` is declared as, without anything the leader observed for it.
     /// Non-security BLAKE3: identifies a trusted schedule predecessor, not an ownership credential.
     fn definition(
         identity: &NodeRef,
         node: &ScheduledNode,
-        schedule: &DomainSchedule,
-    ) -> Result<[u8; 32], serde_json::Error> {
+    ) -> Result<NodeDefinitionFingerprint, serde_json::Error> {
         #[derive(serde::Serialize)]
         struct OwnedNode<'a> {
             identity: &'a NodeRef,
             config: std::borrow::Cow<'a, nervix_models::Model>,
-            resolved_parametrization: &'a Option<ResolvedParametrization>,
+            parametrization: Option<DeclaredParametrization<'a>>,
             schema_fingerprint: SchemaFingerprint,
-            source: Option<&'a SourcePartitionObservation>,
         }
 
         let encoded = serde_json::to_vec(&OwnedNode {
             identity,
             config: node.config.execution_configuration(),
-            resolved_parametrization: &node.resolved_parametrization,
+            parametrization: node
+                .resolved_parametrization
+                .as_ref()
+                .map(DeclaredParametrization::of),
             schema_fingerprint: node.schema_fingerprint,
-            source: schedule.observed_source_of(identity),
         })?;
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"nervix/ownership-handoff/node-definition");
         hasher.update(&encoded);
-        Ok(*hasher.finalize().as_bytes())
+        Ok(NodeDefinitionFingerprint::from_digest(
+            *hasher.finalize().as_bytes(),
+        ))
     }
 
     /// What a handoff that moves `units` of `node` is planned against.
@@ -168,7 +222,7 @@ impl OwnedModels {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"nervix/ownership-handoff/target");
         if let Some(definition) = self.nodes.get(node) {
-            hasher.update(definition);
+            hasher.update(definition.as_digest());
         }
         hasher.update(&Self::encoded_units(node, units));
         *hasher.finalize().as_bytes()

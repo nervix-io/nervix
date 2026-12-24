@@ -65,7 +65,7 @@ Nervix classifies each directed hop before applying its effective policy:
 | Hop class | Correspondence | Applicable policies |
 | --- | --- | --- |
 | `identity` | Both sides are single, or their partition structures correspond index for index. An intake declared `INSTANCES PER TRANSPORT PARTITION` maps instance `p` to relay partition `p`, and so does an emitter declared `INSTANCES PER PARTITION` from each input relay. | All four policies. |
-| `fiber` | A declared mapping determines the destination unit without inspecting a record. A partitioned relay feeding a single emitter maps every partition to that emitter, and an input relay feeding an emitter declared `INSTANCES n` maps partition `p` to instance `p mod n`. | All four policies, applied to each fiber. |
+| `fiber` | A declared mapping determines the destination unit without inspecting a record. A relay whose parametrizer has several partitions, or inherits its count, feeding a single emitter maps every partition to that emitter, and an input relay feeding an emitter declared `INSTANCES n` maps partition `p` to instance `p mod n`. | All four policies, applied to each fiber. |
 | `single↔many` | One side has one unit and the other has several, without an identity or fiber contract. | `NEUTRAL` and `SUGGEST SEPARATION`. |
 | `data-dependent` | The unit reached depends on record data or competing consumption. Examples are a competing-consumer ingestor feeding partitions and a reingestor's output into another parametrizer's partitions. | `NEUTRAL` only. |
 
@@ -78,6 +78,12 @@ Validation uses the winning policy after rank resolution. A stronger `NEUTRAL` r
 carve an inapplicable hop out of a broader requirement. A refusal names the hop and its class.
 Every candidate graph is checked, including changes to instancing, parametrizer partitions,
 parametrization and routes. An alteration cannot silently invalidate an existing placement rule.
+
+A hop's class follows from the declarations alone. A parametrizer declared `PARTITIONS INHERITED`
+counts as several partitions while it awaits its sources' transport partitions and under every count
+observed later, one included; `PARTITIONS n INHERITED` counts as its `n`. Observing a count, or a
+change to it, therefore never changes which policies a hop admits, and a rule that validated when it
+was committed stays valid.
 
 ## Defining A Domain-Wide Rule
 
@@ -165,11 +171,16 @@ requirement between every captured node.
 Placement follows the relationships that can deliver messages or state:
 
 - normal output routes;
-- message-error routes;
 - correlation-timeout routes;
 - generator feeds; and
 - materialized-state dependencies, directed from the relay to each reader
   that declares `USING MATERIALIZED STATE`.
+
+A route from a graph node's error arms to its error relay is not a placement hop. No rule covers it,
+a domain-wide rule included, a corridor never runs through it, and inspection lists no class for
+it. A rule from an ingestor to an emitter therefore leaves out the relay the emitter's error arms
+write to. An error relay takes part in a rule only through its other hops, such as a processor that
+reads it, and is otherwise placed by the scheduler's ordinary heuristics.
 
 Relays are corridor members. A producer-to-relay or relay-to-consumer relationship is one placement
 hop. A domain-wide rule covers both independently, and a corridor captures relay nodes between
@@ -295,6 +306,12 @@ this does not move those existing units. Its registry has the configured state r
 with a unit handoff or failover. The parametrizer unit is internal and is omitted from
 `SHOW CLUSTER STATUS` and ordinary `DESCRIBE` placement output.
 
+While a drain or another planned handoff moves a parametrizer's unit, records of that partition's
+keys wait where they are, on whichever cluster node they came in. A key that appears for the first
+time waits as well, and its branch begins once the move commits, or once it is given up. The wait
+is short, because the unit moves its list of branches alone. No record is lost, refused or delivered
+twice for it. See [Branch-Owned Runtime](branch-owned-runtime.md).
+
 A hard identity group is placed independently for each partition index, so corresponding relay and
 processor partitions stay together while different groups can spread. Soft policies also score
 corresponding units. Upstream locality favors matching partition owners. Failover and drain move
@@ -414,7 +431,10 @@ unsatisfied preferences: 1
 ```
 
 `coverage:` appears for the corridor form only. `gated relays:` lists the relays the hold gates, or
-`-` for a `DYNAMIC` plan. `group` numbers the hard groups in the unit and `reason` is `selected`,
+`-` for a `DYNAMIC` plan. A relay between two moving members is among them when its rows pass from one
+cluster node to another, and stays open when one node runs the relay and both members ([Planned
+Ownership Handoffs And Failover](control-plane.md#planned-ownership-handoffs-and-failover) lists
+every case). `group` numbers the hard groups in the unit and `reason` is `selected`,
 `required` for a hard-group mate, or `preferred` for a captured partner. `owner` is the current
 owner; a member that moves also reports its new replicas and whether the destination was already a
 replica. `unsatisfied preferences` counts, after the move, every `PREFER COLOCATION` relationship
@@ -429,7 +449,9 @@ appears as `kind=lookup` and a `RELAY` member as `kind=relay`.
 A relocation in a running domain that moves at least one execution unit is a planned ownership change
 and executes as one unit, one hold, one commit: the hold gates exactly the relays the plan lists,
 every moved execution unit drains its admitted work, one schedule write assigns the whole selection to the
-destination, and the gates open once the destination has activated the revision. The unit is
+destination, and the gates open once the destination has activated the revision. A moved ingestor
+has drained once every record it read is finished, so each cluster node that can hold one of them
+delivers it early, whatever its `COLLECT FOR` or `FLUSH EACH` cadence. The unit is
 atomic, because the plan is what you inspected and approved; a unit containing a runtime node that
 cannot drain is excluded with a narrower selection or `IGNORE PREFERENCES`, or the stall is
 resolved and the statement retried. See
@@ -560,7 +582,10 @@ hard requirements it also reports the colocation group and its current host clus
 `DESCRIBE DOMAIN` reports named rules, their domain-wide or corridor scope, the per-hop classes and
 effective policies, and every effective colocation group. Each group includes its exact unit
 members, host cluster node, and the effective hard bonds holding it together. Use those relationships to diagnose why a runtime node remains
-in a larger group after a carve-out.
+in a larger group after a carve-out. Inspection reads the validated graph, in which a graph node of
+an inherited parametrizer has no units: it reports that node's hops, classes and effective
+policies, and no group lists its units. `SHOW CLUSTER STATUS` shows where those units run once the
+transport partitions are observed.
 
 `SHOW CLUSTER STATUS` provides the complete scheduled-owner view when you need to compare placement
 with other runtime nodes outside hard colocation groups. [Observing Node
@@ -657,8 +682,10 @@ requirements need controls outside placement policies.
 ## Capacity At The Load Tier
 
 Only live eligible voters with a committed capability record for their current incarnation receive
-placements. Captured claims are part of the replicated schedule fence and transaction planning
-basis. A capacity change invalidates a plan captured before it.
+placements. A voter that [runs no graph](control-plane.md#a-node-that-runs-no-graph), because it
+could not build the committed ones, receives none while another voter runs graphs. Captured claims
+are part of the replicated schedule fence and transaction planning basis. A capacity change
+invalidates a plan captured before it.
 
 The sticky scheduler keeps placement policy and upstream-locality scores ahead of capacity. At its
 load tier it divides primary-unit counts and ordinary assignment load by relative capacity, then

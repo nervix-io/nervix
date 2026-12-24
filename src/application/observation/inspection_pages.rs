@@ -20,19 +20,25 @@ use std::{collections::BTreeMap, future::Future};
 
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_client_wire::{BoundedRendering, SessionLimits, StateInspection, StateInspectionResult};
+use nervix_client_wire::{
+    BoundedRendering, SessionLimits, StateInspection, StateInspectionRefusal, StateInspectionResult,
+};
 use nervix_execution::{AdmissionError, Executor, MemoryClass, Reservation};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, FieldName, InspectionFormat,
-    NodeSchedule, ParseAsType, SchemaField, StateInspectionCounts, StateInspectionPosition,
-    StateInspectionRejection, Unit,
+    BranchKeyFingerprint, ClusterNodeIncarnation, ClusterNodeName, DomainSchedule, Expression,
+    FieldName, InspectionFormat, NodeSchedule, ParseAsType, SchemaField, StateInspectionCounts,
+    StateInspectionPosition, StateInspectionRejection, Unit, processor_key_metadata_field,
 };
 
+use super::state_table_plan::{state_table_columns, unknown_column_detail};
 use crate::{
     application::{
         command_result::{CommandResult, RenderedStateInspection},
         model_mutation::{command_error, command_ok},
         session_service::SessionServiceImpl,
+    },
+    runtime::state_table_filter::{
+        CompiledStateTableFilter, StateTableScopes, StateTableWhereError,
     },
     state_inspection_cursor::StateInspectionCursor,
 };
@@ -83,7 +89,9 @@ pub(in crate::application) fn rendered_inspection(
             );
             let refused = StateInspection {
                 entity: state.entity,
-                result: StateInspectionResult::Rejected(StateInspectionRejection::ReplyTooLarge),
+                result: StateInspectionResult::Rejected(
+                    StateInspectionRejection::ReplyTooLarge.into(),
+                ),
             };
             return refused_inspection(refused, format);
         }
@@ -464,6 +472,89 @@ pub(super) fn distinct_field(
         });
     }
     unreachable!("n schema fields cannot occupy n+1 distinct column names")
+}
+
+/// Collects every UDF signature declared in `schedule` for compile-once `WHERE` validation.
+pub(in crate::application) fn domain_udf_signatures(
+    schedule: &DomainSchedule,
+) -> nervix_vm::UdfSignatures {
+    let mut programs = Vec::new();
+    for (_, node) in schedule.nodes.iter() {
+        if let nervix_models::Model::Udf(udf) = node.config.as_ref() {
+            programs.push(crate::registry::udf_program(udf));
+        }
+    }
+    nervix_roto::signatures_for(programs.iter())
+}
+
+/// Builds the exact column schema of a materialized relay's `record` table: payload fields
+/// followed by the disambiguated low and high ingestion watermarks.
+pub(in crate::application) fn materialized_record_fields(
+    payload: &[SchemaField],
+    cancellation: &nervix_execution::Cancellation,
+) -> Result<Vec<SchemaField>, StateInspectionRejection> {
+    let mut fields = payload.to_vec();
+    let low = distinct_field(
+        &fields,
+        "ingested_at_low_watermark",
+        ParseAsType::Datetime,
+        false,
+        false,
+        cancellation,
+    )?;
+    fields.push(low);
+    let high = distinct_field(
+        &fields,
+        "ingested_at_high_watermark",
+        ParseAsType::Datetime,
+        false,
+        false,
+        cancellation,
+    )?;
+    fields.push(high);
+    Ok(fields)
+}
+
+/// The columns of a deduplicator's `keys` table: the fields of its key followed by when the key was
+/// last seen, under a name no field of the key has.
+pub(in crate::application) fn deduplicator_key_columns(key: &[SchemaField]) -> Vec<SchemaField> {
+    let mut fields = key.to_vec();
+    fields.push(processor_key_metadata_field(
+        key,
+        nervix_backup::DEDUPLICATOR_SEEN_AT_COLUMN,
+        ParseAsType::Datetime,
+    ));
+    fields
+}
+
+/// Validates a state-table `WHERE` expression once before planning or contacting any owner.
+pub(in crate::application) fn validate_state_table_where(
+    where_clause: &Expression,
+    scopes: StateTableScopes<'_>,
+    udf_signatures: nervix_vm::UdfSignatures,
+) -> Result<(), StateInspectionRefusal> {
+    CompiledStateTableFilter::validate(where_clause, scopes, udf_signatures).map_err(|error| {
+        match error {
+            StateTableWhereError::UnknownColumn { scope, column } => {
+                let offered = state_table_columns(
+                    scopes.parametrized,
+                    scopes.branch,
+                    scopes.state,
+                    scopes.ordering_key,
+                );
+                StateInspectionRefusal::with_detail(
+                    StateInspectionRejection::UnknownColumn,
+                    unknown_column_detail(scope, &column, &offered),
+                )
+            }
+            StateTableWhereError::InvalidCondition { detail } => {
+                StateInspectionRefusal::with_detail(
+                    StateInspectionRejection::InvalidCondition,
+                    detail,
+                )
+            }
+        }
+    })
 }
 
 #[cfg(test)]

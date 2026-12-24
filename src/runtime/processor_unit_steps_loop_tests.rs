@@ -17,11 +17,14 @@
 
 use std::num::NonZeroUsize;
 
-use nervix_interconnect::{PartitionClaimOutcome, PartitionClaimStep};
+use nervix_interconnect::PartitionClaimOutcome;
 use nervix_models::StateInspectionBranchSelection as Selection;
 
 use super::*;
-use crate::runtime::processor_partition_moves::HolderKeyRequest;
+use crate::runtime::{
+    partition_holdings::HolderReply,
+    processor_partition_moves::{HolderKeyRequest, HolderStep},
+};
 
 /// Waits until a job waits for a data-path permit of the executor, as a branch whose batch found
 /// every permit held does.
@@ -186,6 +189,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
             unit,
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
                 inferencer_model: None,
@@ -225,14 +229,13 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         .await
         .expect("the input queues");
     until_a_batch_waits_for_the_data_class(&executor).await;
-    let (response, released) = oneshot::channel();
+    let (reply, released) = HolderReply::channel();
     processor
         .commands
         .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
             epoch: transition.epoch,
             key: alpha.clone(),
-            step: PartitionClaimStep::Release,
-            response,
+            step: HolderStep::Release(reply),
         }))
         .await
         .expect("the processor takes the claimant's release");
@@ -250,7 +253,7 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         .expect("the release is answered once alpha has stopped")
         .expect("the processor keeps the claimant's response");
     assert!(
-        matches!(outcome, Ok(PartitionClaimOutcome::Released(_))),
+        matches!(outcome, Ok(PartitionClaimOutcome::Released { .. })),
         "the claimant receives alpha's released state, found {outcome:?}"
     );
     assert_eq!(

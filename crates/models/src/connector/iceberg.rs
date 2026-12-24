@@ -160,6 +160,15 @@ const CLIENT_CONFIG_ICEBERGREST: crate::ClientConfigSchema = {
 
 pub type IcebergValueMapping = EmitterValueMapping;
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the Apache Iceberg format limits decimal precision to 38"
+    )
+)]
+const DECIMAL_PRECISION_LIMIT: u8 = 38;
+
 /// How an Iceberg data file holds each mapped value, at the top level and as the element of a list
 /// alike. A narrower integer keeps its value in a wider Iceberg integer, a `timestamptz` column
 /// holds whole microseconds, and Iceberg has no unsigned 64-bit type and no type that holds a
@@ -200,6 +209,15 @@ pub const ICEBERG_STORE_ENCODINGS: StoreEncodings = {
             E::Rejected {
                 reason: "no Iceberg type holds a DURATION losslessly",
             },
+        ),
+        ScalarEncoding::new(
+            S::Decimal,
+            E::narrowed(
+                "decimal(P, S)",
+                StorePrecision::DecimalDigits {
+                    maximum: DECIMAL_PRECISION_LIMIT,
+                },
+            ),
         ),
     ];
     StoreEncodings::new(VALUES, "list", VALUES)

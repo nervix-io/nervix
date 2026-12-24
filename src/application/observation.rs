@@ -21,10 +21,14 @@ mod describe_stream;
 use describe_stream::{PendingPart, StreamedDescribe, SummaryPart, concurrent_parts};
 mod inferencer;
 mod inspection_pages;
-pub(in crate::application) use inspection_pages::rendered_inspection;
+pub(in crate::application) use inspection_pages::{
+    deduplicator_key_columns, domain_udf_signatures, materialized_record_fields,
+    rendered_inspection, validate_state_table_where,
+};
 mod materialized_state;
 mod processor_descriptions;
 mod processor_state;
+pub(in crate::application) mod state_table_plan;
 
 use std::{collections::BTreeSet, num::NonZeroU64};
 
@@ -38,7 +42,6 @@ use nervix_interconnect::{
     DataflowNodeStatusResponse as RemoteDataflowNodeStatusResponse,
     DescribeIngestorRequest as RemoteDescribeIngestorRequest,
     DescribeLookupRequest as RemoteDescribeLookupRequest,
-    DescribeMetricsEnvelope as RemoteDescribeMetricsEnvelope,
     DescribeMetricsRequest as RemoteDescribeMetricsRequest,
     DescribeRelayRequest as RemoteDescribeRelayRequest,
     DescribeRelayResponse as RemoteDescribeRelayResponse, IngestorDescribeEnvelope,
@@ -56,7 +59,7 @@ use nervix_models::{
     HttpIngestor, IngestorEntity, IngestorInput, IngestorName, LookupName, LookupQuery, Model,
     ModelKind, ModelName, NodeRef, NodeSchedule, ParseAsType, ResourceDescription, ResourceId,
     ResourceName, ResourceUsage, ResourceVersion, ResourceVersionDescription,
-    ResourceVersionEntries, SchemaName, UniquelyKindedModel, Unit, UnitKind,
+    ResourceVersionEntries, SchemaName, UniquelyKindedModel, Unit, UnitKind, WasmProcessorName,
 };
 use tracing::{debug, warn};
 
@@ -86,7 +89,7 @@ use super::{
         render_subscription_literal, validate_subscription_bindings,
     },
 };
-use crate::{registry::RegistryError, runtime::RelayPartitioning, runtime_schema};
+use crate::{registry::RegistryView, runtime::RelayPartitioning, runtime_schema};
 
 mod emitter_instances;
 mod ingestor_units;
@@ -125,6 +128,13 @@ pub(in crate::application) enum ObservationError {
     },
     #[error("remote describe failed: {failure}")]
     RemoteDescribeFailure { failure: RemoteOperationFailure },
+    #[error(
+        "failed to summarize the guest state of wasm processor '{processor}' in domain '{domain}'"
+    )]
+    SummarizeGuestState {
+        domain: DomainName,
+        processor: WasmProcessorName,
+    },
     #[error("hash map '{name}' in domain '{domain}' has no execution node")]
     NoLookupExecutionNode {
         domain: DomainName,
@@ -191,6 +201,16 @@ pub(in crate::application) fn dataflow_metric_target(id: &str) -> Option<(String
 }
 
 impl SessionServiceImpl {
+    /// The registry view a read command answers from: the view of the newest admitted revision
+    /// this node installed. A node that has not caught up with a majority since it started has no
+    /// view yet, and the command waits for it rather than answer from graph definitions the cluster
+    /// has not confirmed to it.
+    pub(in crate::application) async fn read_view(
+        &self,
+    ) -> nervix_primitives::sync::StdArc<RegistryView> {
+        self.inner.runtime_admission.admitted_registry_view().await
+    }
+
     pub(in crate::application) async fn describe_stream(
         &self,
         domain: &DomainName,
@@ -474,7 +494,7 @@ impl SessionServiceImpl {
         }
         lines.extend(self.inner.runtime.describe_domain_statistics(domain));
         lines.push("placement:".to_string());
-        let placement_plan = self.inner.registry.placement_plan(domain);
+        let placement_plan = self.read_view().await.placement_plan(domain);
         let rule_count = match placement_plan.as_ref() {
             Some(plan) => plan.rules.len() + plan.node_rules.len(),
             None => 0,
@@ -534,7 +554,7 @@ impl SessionServiceImpl {
         let Some(_) = self.inner.consensus.current_domain(domain).await else {
             return command_error(format!("domain '{}' does not exist", domain.as_str()));
         };
-        let Some(plan) = self.inner.registry.placement_plan(domain) else {
+        let Some(plan) = self.read_view().await.placement_plan(domain) else {
             return command_ok("no placements".to_string());
         };
         if plan.rules.is_empty() && plan.node_rules.is_empty() {
@@ -587,7 +607,7 @@ impl SessionServiceImpl {
         let Some(_) = self.inner.consensus.current_domain(domain).await else {
             return command_error(format!("domain '{}' does not exist", domain.as_str()));
         };
-        let Some(plan) = self.inner.registry.placement_plan(domain) else {
+        let Some(plan) = self.read_view().await.placement_plan(domain) else {
             return command_error(format!("placement '{}' not found", describe.name.as_str()));
         };
         // The plan was just built for this describe and is walked once for the single named rule,
@@ -601,11 +621,11 @@ impl SessionServiceImpl {
         };
         let mut label_lines = Vec::new();
         let form = match self
-            .inner
-            .registry
+            .read_view()
+            .await
             .get::<CreatePlacement>(domain, &describe.name)
         {
-            Ok(Some(placement)) => {
+            Some(placement) => {
                 super::describe_output::append_entity_label_lines(
                     &mut label_lines,
                     &placement.labels,
@@ -615,8 +635,7 @@ impl SessionServiceImpl {
                     Err(error) => return command_error(format!("{error:#}")),
                 }
             }
-            Ok(None) => None,
-            Err(error) => return command_error(format!("{error:#}")),
+            None => None,
         };
         let mut lines = vec![format!("placement: {}", rule.name.as_str())];
         if let Some(form) = form {
@@ -731,16 +750,15 @@ impl SessionServiceImpl {
         describe: DescribeEndpoint,
     ) -> CommandResult {
         match self
-            .inner
-            .registry
+            .read_view()
+            .await
             .get::<CreateEndpoint>(domain, &describe.name)
         {
-            Ok(Some(endpoint)) => command_ok(format_endpoint_describe_output(
+            Some(endpoint) => command_ok(format_endpoint_describe_output(
                 &ModelName::from(&describe.name),
                 &endpoint,
             )),
-            Ok(None) => command_error(format!("endpoint '{}' not found", describe.name.as_str())),
-            Err(error) => command_error(error.to_string()),
+            None => command_error(format!("endpoint '{}' not found", describe.name.as_str())),
         }
     }
 
@@ -751,14 +769,8 @@ impl SessionServiceImpl {
         &self,
         domain: &DomainName,
     ) -> CommandResult {
-        let names = match self
-            .inner
-            .registry
-            .list_identifiers(domain, ModelKind::Ingestor, "")
-        {
-            Ok(names) => names,
-            Err(error) => return command_error(format!("failed to list ingestors: {error}")),
-        };
+        let view = self.read_view().await;
+        let names = view.list_identifiers(domain, ModelKind::Ingestor, "");
         if names.is_empty() {
             return command_ok("no ingestors".to_string());
         }
@@ -768,15 +780,8 @@ impl SessionServiceImpl {
         for name in names {
             nervix_primitives::task::consume_budget().await;
             let ingestor = IngestorName::from(&name);
-            let model = match self.inner.registry.get::<CreateIngestor>(domain, &ingestor) {
-                Ok(Some(model)) => model,
-                Ok(None) => continue,
-                Err(error) => {
-                    return command_error(format!(
-                        "failed to read ingestor '{}': {error}",
-                        ingestor.as_str()
-                    ));
-                }
+            let Some(model) = view.get::<CreateIngestor>(domain, &ingestor) else {
+                continue;
             };
             let identity = NodeRef::new(ModelKind::Ingestor, name.clone());
             let mut scheduled = None;
@@ -824,14 +829,8 @@ impl SessionServiceImpl {
 
     /// Lists committed emitter configurations through their declared entity phrases.
     pub(in crate::application) async fn show_emitters(&self, domain: &DomainName) -> CommandResult {
-        let names = match self
-            .inner
-            .registry
-            .list_identifiers(domain, ModelKind::Emitter, "")
-        {
-            Ok(names) => names,
-            Err(error) => return command_error(format!("failed to list emitters: {error:#}")),
-        };
+        let view = self.read_view().await;
+        let names = view.list_identifiers(domain, ModelKind::Emitter, "");
         if names.is_empty() {
             return command_ok("no emitters".to_owned());
         }
@@ -839,15 +838,8 @@ impl SessionServiceImpl {
         for name in names {
             nervix_primitives::task::consume_budget().await;
             let name = EmitterName::from(&name);
-            let emitter = match self.inner.registry.get::<CreateEmitter>(domain, &name) {
-                Ok(Some(emitter)) => emitter,
-                Ok(None) => continue,
-                Err(error) => {
-                    return command_error(format!(
-                        "failed to read emitter '{}': {error:#}",
-                        name.as_str()
-                    ));
-                }
+            let Some(emitter) = view.get::<CreateEmitter>(domain, &name) else {
+                continue;
             };
             let codec = match emitter.body.codec() {
                 Some(codec) => codec.as_str(),
@@ -883,10 +875,8 @@ impl SessionServiceImpl {
             Err(message) => return command_error(format!("{message:#}")),
         };
 
-        let body = match self.http_body_reading(domain, &ingestor) {
-            Ok(body) => body,
-            Err(error) => return command_error(format!("{error:#}")),
-        };
+        let view = self.read_view().await;
+        let body = self.http_body_reading(&view, domain, &ingestor);
         let mut outputs = Vec::with_capacity(ingestor_node.placement.units.len());
         let mut metric_lines = std::collections::BTreeSet::new();
         for unit in ingestor_node.placement.units.keys() {
@@ -922,23 +912,18 @@ impl SessionServiceImpl {
     /// whose codec the domain no longer holds, has none.
     fn http_body_reading(
         &self,
+        view: &RegistryView,
         domain: &DomainName,
         ingestor: &CreateIngestor,
-    ) -> error_stack::Result<Option<HttpBodyReading>, RegistryError> {
+    ) -> Option<HttpBodyReading> {
         let IngestorInput::Transport(transport) = &ingestor.input else {
-            return Ok(None);
+            return None;
         };
         let IngestorEntity::Http(HttpIngestor::Request(request)) = &transport.source else {
-            return Ok(None);
+            return None;
         };
-        let Some(codec) = self
-            .inner
-            .registry
-            .get::<CreateCodec>(domain, &transport.codec)?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(request.body_reading(&codec)))
+        let codec = view.get::<CreateCodec>(domain, &transport.codec)?;
+        Some(request.body_reading(&codec))
     }
 
     pub(in crate::application) async fn dataflow_node_status_for_graph(
@@ -1061,51 +1046,35 @@ impl SessionServiceImpl {
         scheduled_node: Option<&NodeSchedule>,
     ) -> error_stack::Result<Vec<String>, ObservationError> {
         let identifier = identifier.into();
-        let details = self
-            .describe_runtime_for_scheduled_node(domain, kind, identifier, scheduled_node)
-            .await?;
-        Ok(details.metrics)
-    }
-
-    async fn describe_runtime_for_scheduled_node(
-        &self,
-        domain: &DomainName,
-        kind: ModelKind,
-        identifier: impl Into<ModelName>,
-        scheduled_node: Option<&NodeSchedule>,
-    ) -> error_stack::Result<RemoteDescribeMetricsEnvelope, ObservationError> {
-        let identifier = identifier.into();
-        let metric_kind = kind.as_str().to_ascii_uppercase();
         let Some(node) = scheduled_node else {
-            return Ok(self.local_runtime_describe(domain, kind, identifier, &metric_kind));
+            return Ok(self.local_metrics(domain, kind, &identifier));
         };
         // Each partition owner, and each owner of an emitter's instances, reports the units it
         // executes.
         let placement = &node.placement;
         if placement.is_partitioned() || (kind == ModelKind::Emitter && placement.is_instanced()) {
             return self
-                .describe_partitioned_runtime(domain, kind, identifier, node)
+                .describe_partitioned_metrics(domain, kind, &identifier, node)
                 .await;
         }
         let local_node_id = self.inner.consensus.local_node_id();
         let placed = node.placed();
         if placed.executes_on(local_node_id) {
-            return Ok(self.local_runtime_describe(domain, kind, identifier, &metric_kind));
+            return Ok(self.local_metrics(domain, kind, &identifier));
         }
         let Some(owner) = placed.execution_node() else {
-            return Ok(self.local_runtime_describe(domain, kind, identifier, &metric_kind));
+            return Ok(self.local_metrics(domain, kind, &identifier));
         };
-        self.remote_runtime_describe(domain, kind, identifier, owner)
-            .await
+        self.remote_metrics(domain, kind, &identifier, owner).await
     }
 
-    async fn remote_runtime_describe(
+    async fn remote_metrics(
         &self,
         domain: &DomainName,
         kind: ModelKind,
-        identifier: ModelName,
+        identifier: &ModelName,
         owner: &ClusterNodeName,
-    ) -> error_stack::Result<RemoteDescribeMetricsEnvelope, ObservationError> {
+    ) -> error_stack::Result<Vec<String>, ObservationError> {
         self.inner
             .interconnect
             .request(
@@ -1119,45 +1088,33 @@ impl SessionServiceImpl {
             .await
             .change_context(ObservationError::RemoteDescribeRequest {
                 domain: domain.clone(),
-                entity: NodeRef::new(kind, identifier),
+                entity: NodeRef::new(kind, identifier.clone()),
                 node: owner.clone(),
             })?
             .result
             .map_err(|failure| Report::new(ObservationError::RemoteDescribeFailure { failure }))
     }
 
-    fn local_runtime_describe(
+    /// The lines of the metrics this node keeps of one graph node.
+    fn local_metrics(
         &self,
         domain: &DomainName,
         kind: ModelKind,
-        identifier: impl Into<ModelName>,
-        metric_kind: &str,
-    ) -> RemoteDescribeMetricsEnvelope {
-        let identifier = identifier.into();
-        let checkpoints = if let ModelKind::WasmProcessor = kind {
-            self.inner
-                .runtime
-                .inspect_wasm_processor_state_for(domain, identifier.clone())
-        } else {
-            Vec::new()
-        };
-        RemoteDescribeMetricsEnvelope {
-            metrics: self
-                .inner
-                .runtime
-                .describe_metrics_for(domain, metric_kind, identifier),
-            checkpoints,
-        }
+        identifier: &ModelName,
+    ) -> Vec<String> {
+        let metric_kind = kind.as_str().to_ascii_uppercase();
+        self.inner
+            .runtime
+            .describe_metrics_for(domain, &metric_kind, identifier.clone())
     }
 
     pub(in crate::application) async fn handle_describe_metrics_request(
         &self,
         request: RemoteDescribeMetricsRequest,
-    ) -> Result<RemoteDescribeMetricsEnvelope, RemoteOperationFailure> {
+    ) -> Result<Vec<String>, RemoteOperationFailure> {
         self.prepare_owner_control_request(&request.domain, request.kind, &request.name)
             .await?;
-        let metric_kind = request.kind.as_str().to_ascii_uppercase();
-        Ok(self.local_runtime_describe(&request.domain, request.kind, &request.name, &metric_kind))
+        Ok(self.local_metrics(&request.domain, request.kind, &request.name))
     }
 
     pub(in crate::application) async fn handle_describe_ingestor_request(
@@ -1344,17 +1301,10 @@ impl SessionServiceImpl {
             .described_model::<CreateJunction>(domain, &describe.name)
             .await
         {
-            Ok(Some(described)) => described,
-            Ok(None) => {
+            Some(described) => described,
+            None => {
                 return command_error(format!(
                     "junction '{}' does not exist in domain '{}'",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read junction '{}' in domain '{}': {error:?}",
                     describe.name.as_str(),
                     domain.as_str()
                 ));
@@ -1391,17 +1341,10 @@ impl SessionServiceImpl {
             .described_model::<CreateReingestor>(domain, &describe.name)
             .await
         {
-            Ok(Some(described)) => described,
-            Ok(None) => {
+            Some(described) => described,
+            None => {
                 return command_error(format!(
                     "reingestor '{}' does not exist in domain '{}'",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read reingestor '{}' in domain '{}': {error:?}",
                     describe.name.as_str(),
                     domain.as_str()
                 ));
@@ -1437,8 +1380,8 @@ impl SessionServiceImpl {
         let placed = scheduled_domain.and_then(|domain| domain.node(&emitter_ref));
         let scheduled_node = placed.map(|placed| placed.cloned());
         let configured = match self
-            .inner
-            .registry
+            .read_view()
+            .await
             .emitter_configuration(domain, &describe.name)
         {
             Ok(configured) => configured,
@@ -1518,106 +1461,34 @@ impl SessionServiceImpl {
         describe: DescribeWasmProcessor,
     ) -> CommandResult {
         let processor = match self
-            .inner
-            .registry
+            .read_view()
+            .await
             .get::<CreateWasmProcessor>(domain, &describe.name)
         {
-            Ok(Some(processor)) => processor,
-            Ok(None) => {
+            Some(processor) => processor,
+            None => {
                 return command_error(format!(
                     "wasm processor '{}' does not exist in domain '{}'",
                     describe.name.as_str(),
                     domain.as_str()
                 ));
             }
-            Err(error) => {
-                return command_error(format!(
-                    "failed to read wasm processor '{}' in domain '{}': {error:?}",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
         };
-        let (scheduled_node, inherited_units) = {
-            let schedule = self.inner.consensus.current_schedule().await;
-            let node = NodeRef::new(ModelKind::WasmProcessor, describe.name.clone());
-            match schedule.domain(domain) {
-                Some(domain) => match domain.node(&node) {
-                    Some(placed) => {
-                        let epoch = placed
-                            .node
-                            .partition_parametrizer()
-                            .and_then(|parametrizer| {
-                                domain.schedule.partition_epochs.get(parametrizer)
-                            });
-                        (
-                            Some(placed.cloned()),
-                            placed.node.has_inherited_partition_state(epoch),
-                        )
-                    }
-                    None => (None, false),
-                },
-                None => (None, false),
-            }
-        };
-
-        let runtime_details = match self
-            .describe_runtime_for_scheduled_node(
-                domain,
-                ModelKind::WasmProcessor,
-                &describe.name,
-                scheduled_node.as_ref(),
-            )
+        let description = match self
+            .wasm_processor_description(domain, &describe.name)
             .await
         {
-            Ok(metrics) => metrics,
-            Err(message) => return command_error(format!("{message:#}")),
-        };
-        let summaries = match scheduled_node.as_ref() {
-            Some(node) => {
-                let checkpoints = if inherited_units {
-                    match self
-                        .inherited_wasm_checkpoints(domain, &ModelName::from(&describe.name), node)
-                        .await
-                    {
-                        Ok(checkpoints) => checkpoints,
-                        Err(error) => return command_error(format!("{error:#}")),
-                    }
-                } else {
-                    let mut by_unit = std::collections::BTreeMap::<
-                        Unit,
-                        Vec<nervix_models::WasmCheckpointInspection>,
-                    >::new();
-                    for checkpoint in runtime_details.checkpoints {
-                        let unit = node.placed().unit_of_branch(checkpoint.branch.as_ref());
-                        if let Some(unit) = unit {
-                            by_unit.entry(unit).or_default().push(checkpoint);
-                        }
-                    }
-                    by_unit
-                };
-                match wasm_state::wasm_unit_summaries(node, checkpoints) {
-                    Ok(summaries) => summaries,
-                    Err(error) => {
-                        return command_error(format!(
-                            "failed to summarize the guest state of wasm processor '{}' in domain \
-                             '{}': {error:#}",
-                            describe.name.as_str(),
-                            domain.as_str()
-                        ));
-                    }
-                }
-            }
-            None => Vec::new(),
+            Ok(description) => description,
+            Err(error) => return command_error(format!("{error:#}")),
         };
         command_described(
             format_wasm_processor_describe_output(
                 &describe.name,
                 &processor,
-                scheduled_node.as_ref(),
-                &summaries,
+                description.scheduled.as_ref(),
+                &description.units,
             ),
-            runtime_details.metrics,
+            description.metrics,
         )
     }
 
@@ -1627,29 +1498,28 @@ impl SessionServiceImpl {
     /// holds the schedule it was given, so the schedule is the second source for the same
     /// configuration. Both sources are keyed by `M`'s kind and hand back an `M`, so a description
     /// either has the model or does not.
-    async fn described_model<M: UniquelyKindedModel>(
+    async fn described_model<M: UniquelyKindedModel + Clone>(
         &self,
         domain: &DomainName,
         identifier: impl Into<ModelName>,
-    ) -> Result<Option<DescribedModel<M>>, Report<RegistryError>> {
+    ) -> Option<DescribedModel<M>> {
         let identifier = identifier.into();
+        let view = self.read_view().await;
         let scheduled = self
             .scheduled_model_node(domain, M::KIND, identifier.clone())
             .await;
-        if let Some(config) = self.inner.registry.get::<M>(domain, identifier)? {
-            return Ok(Some(DescribedModel { config, scheduled }));
+        if let Some(config) = view.get::<M>(domain, identifier) {
+            return Some(DescribedModel { config, scheduled });
         }
-        let Some(scheduled) = scheduled else {
-            return Ok(None);
-        };
+        let scheduled = scheduled?;
         let config = M::from_model((*scheduled.node.config).clone()).assured(
             "a schedule keys every entry by the kind of the configuration it carries, and this \
              entry was resolved under this model's kind",
         );
-        Ok(Some(DescribedModel {
+        Some(DescribedModel {
             config,
             scheduled: Some(scheduled),
-        }))
+        })
     }
 
     pub(in crate::application) async fn scheduled_model_node(
@@ -1910,23 +1780,18 @@ impl SessionServiceImpl {
             .change_context(ObservationError::LookupDecode)
     }
 
-    pub(in crate::application) fn describe_udf(
+    pub(in crate::application) async fn describe_udf(
         &self,
         domain: &DomainName,
         describe: DescribeUdf,
     ) -> CommandResult {
-        let model = match self.inner.registry.get::<CreateUdf>(domain, &describe.name) {
-            Ok(Some(udf)) => udf,
-            Ok(None) => {
-                return command_error(format!(
-                    "UDF '{}' does not exist in domain '{}'",
-                    describe.name.as_str(),
-                    domain.as_str()
-                ));
-            }
-            Err(error) => {
-                return command_error(format!("failed to read UDF: {error}"));
-            }
+        let view = self.read_view().await;
+        let Some(model) = view.get::<CreateUdf>(domain, &describe.name) else {
+            return command_error(format!(
+                "UDF '{}' does not exist in domain '{}'",
+                describe.name.as_str(),
+                domain.as_str()
+            ));
         };
         let arguments = model
             .arguments
@@ -1941,7 +1806,7 @@ impl SessionServiceImpl {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        let references = if let Some(graph) = self.inner.registry.active_graph(domain) {
+        let references = if let Some(graph) = view.active_graph(domain) {
             let mut references = Vec::new();
             for edge in graph.edges() {
                 if edge.kind == crate::registry::EdgeKind::RequiredBy
@@ -1984,22 +1849,21 @@ impl SessionServiceImpl {
         ))
     }
 
-    pub(in crate::application) fn show_udfs(&self, domain: &DomainName) -> CommandResult {
-        match self
-            .inner
-            .registry
-            .list_identifiers(domain, ModelKind::Udf, "")
-        {
-            Ok(identifiers) if identifiers.is_empty() => command_ok("(none)".to_string()),
-            Ok(identifiers) => command_ok(
-                identifiers
-                    .iter()
-                    .map(|name| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            ),
-            Err(error) => command_error(format!("failed to list UDFs: {error}")),
+    pub(in crate::application) async fn show_udfs(&self, domain: &DomainName) -> CommandResult {
+        let identifiers = self
+            .read_view()
+            .await
+            .list_identifiers(domain, ModelKind::Udf, "");
+        if identifiers.is_empty() {
+            return command_ok("(none)".to_string());
         }
+        command_ok(
+            identifiers
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
     }
 
     pub(in crate::application) async fn describe_resource(
@@ -2149,7 +2013,9 @@ impl SessionServiceImpl {
             }
         }
 
-        let usages = self.resource_usages(domain, &describe.identifier, Some(version));
+        let usages = self
+            .resource_usages(domain, &describe.identifier, Some(version))
+            .await;
         lines.extend(format_resource_usage_lines(&usages));
 
         command_ok(lines.join("\n"))
@@ -2197,7 +2063,7 @@ impl SessionServiceImpl {
                 entries,
             });
         }
-        let usages = self.resource_usages(domain, &identifier, None);
+        let usages = self.resource_usages(domain, &identifier, None).await;
         let description = ResourceDescription {
             resource: identifier,
             latest_version,
@@ -2218,13 +2084,13 @@ impl SessionServiceImpl {
 
     /// The models of `domain` bound to `resource`, ordered by model, keeping only those bound to
     /// `version` when one is given.
-    fn resource_usages(
+    async fn resource_usages(
         &self,
         domain: &DomainName,
         resource: &ResourceName,
         version: Option<u64>,
     ) -> Vec<ResourceUsage> {
-        let models = self.inner.registry.transaction_planning_models(domain);
+        let models = self.read_view().await.domain_models(domain);
         let mut usages = Vec::new();
         for (node, model) in models.iter() {
             let Some(bound_version) = model.resource_version(resource) else {
@@ -2406,7 +2272,7 @@ mod tests {
             peer.as_str(),
         );
         let error = service
-            .describe_runtime_for_scheduled_node(
+            .describe_metrics_for_scheduled_node(
                 &domain,
                 ModelKind::Junction,
                 named::<ModelName>("events"),

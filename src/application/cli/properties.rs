@@ -334,8 +334,13 @@ impl<'bytes> GeneratedSettings<'bytes> {
 
     fn shutdown(&mut self) -> ShutdownSettings {
         let shutdown_timeout = self.duration();
+        let fatal_shutdown_timeout = self.duration();
         let task_grace_period = self.duration();
-        ShutdownSettings::resolve(Some(shutdown_timeout), Some(task_grace_period))
+        ShutdownSettings::resolve(
+            Some(shutdown_timeout),
+            Some(fatal_shutdown_timeout),
+            Some(task_grace_period),
+        )
     }
 
     fn cluster_duration(&mut self) -> Duration {
@@ -588,10 +593,8 @@ impl<'bytes> GeneratedSettings<'bytes> {
                 reconnect_initial: Some(unit),
                 reconnect_max: Some(unit),
                 branch_expiration_scan: Some(unit),
-                replication_poll: Some(unit),
                 relay_memory_recheck: Some(self.cluster_duration()),
-                checkpoint_announcement_retry: Some(self.cluster_duration()),
-                replica_confirmation_recheck: Some(self.cluster_duration()),
+                state_publication_interval: Some(self.cluster_duration()),
                 stop_report_after: Some(self.cluster_duration()),
                 catch_up_concurrency: Some(count),
                 catch_up_pages: Some(count),

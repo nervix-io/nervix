@@ -17,13 +17,17 @@
 use std::time::Duration;
 
 use error_stack::Report;
-use nervix_primitives::{sync::CancellationToken, task::JoinHandle};
+use nervix_primitives::{
+    sync::CancellationToken,
+    task::{Cancelled, JoinHandle},
+};
 use tracing::{info, warn};
 
 use super::{
-    error,
     error::AppError,
-    shutdown::{ShutdownCoordinator, ShutdownPhaseOutcome},
+    shutdown::{
+        FatalCause, PublicListenerKind, ServiceEnd, ShutdownCoordinator, ShutdownPhaseOutcome,
+    },
 };
 use crate::task_shutdown::JoinShutdown as _;
 
@@ -53,25 +57,47 @@ impl BackgroundTask {
 pub(in crate::application) async fn request_shutdown_on_completion<F>(
     server: F,
     shutdown: ShutdownCoordinator,
+    service: PublicListenerKind,
 ) -> Result<(), Report<AppError>>
 where
     F: Future<Output = Result<(), Report<AppError>>>,
 {
     let result = server.await;
-    shutdown.request_stop();
+    match &result {
+        Ok(()) => report_unexpected_return(&shutdown, service),
+        Err(failure) if matches!(failure.current_context(), AppError::Serve) => {
+            shutdown.stop_after_fatal_service_failure(FatalCause::Listener {
+                service,
+                end: ServiceEnd::Failed,
+            });
+        }
+        Err(_) => {
+            // A refused listener configuration still ends startup with its original error.
+            shutdown.request_stop();
+        }
+    }
     result
 }
 
-/// Requests the node's stop once a listener that cannot fail returns, which it does only once the
-/// node closes admission.
+/// A listener that returns normally should stay up until the node closes admission.
 pub(in crate::application) async fn request_shutdown_on_return<F>(
     listener: F,
     shutdown: ShutdownCoordinator,
+    service: PublicListenerKind,
 ) where
     F: Future<Output = ()>,
 {
     listener.await;
-    shutdown.request_stop();
+    report_unexpected_return(&shutdown, service);
+}
+
+fn report_unexpected_return(shutdown: &ShutdownCoordinator, service: PublicListenerKind) {
+    if !shutdown.admission_token().is_cancelled() {
+        shutdown.stop_after_fatal_service_failure(FatalCause::Listener {
+            service,
+            end: ServiceEnd::Returned,
+        });
+    }
 }
 
 /// What joining the public listeners reported once admission closed.
@@ -160,12 +186,9 @@ pub(in crate::application) async fn await_background_task_shutdown(
     .await;
     match joined {
         Ok(Ok(())) => ShutdownPhaseOutcome::Completed,
-        Ok(Err(error)) => {
-            if error.is_cancelled() {
-                warn!(task_kind, "shutdown task was cancelled");
-            } else {
-                error!(task_kind, error = %error, "shutdown task join failed");
-            }
+        // A task's panic ends the process; its join only ever ends in a cancellation.
+        Ok(Err(Cancelled)) => {
+            warn!(task_kind, "shutdown task was cancelled");
             ShutdownPhaseOutcome::Abandoned
         }
         Err(_) => {
@@ -175,10 +198,8 @@ pub(in crate::application) async fn await_background_task_shutdown(
                 "shutdown task exceeded grace period; aborting"
             );
             task.abort();
-            if let Err(error) = task.await
-                && !error.is_cancelled()
-            {
-                error!(task_kind, error = %error, "aborted shutdown task join failed");
+            match task.await {
+                Ok(()) | Err(Cancelled) => {}
             }
             ShutdownPhaseOutcome::Abandoned
         }

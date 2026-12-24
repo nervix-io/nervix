@@ -171,10 +171,8 @@ impl Processor for GeoIpResolver {
                 column_index: output.add_generated_column(array, false),
             })
             .collect::<Vec<_>>();
-        let columns: Vec<OutputColumnRef> = input_columns
-            .into_iter()
-            .chain(generated_columns)
-            .collect();
+        let columns: Vec<OutputColumnRef> =
+            input_columns.into_iter().chain(generated_columns).collect();
 
         // Every destination receives the same rows, but only the first carries the ACK, NACK, and
         // message-error sets so one input row is never settled twice.

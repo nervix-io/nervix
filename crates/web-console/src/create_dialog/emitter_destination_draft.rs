@@ -25,6 +25,7 @@ use super::{
     emitter_envelope_draft::ValueDraft,
     emitter_publication_draft::PublicationDraft,
     ingestor_source_draft::RequestHeaderDraft,
+    response_arms::ResponseArmsDraft,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,6 +61,8 @@ pub(super) struct EmitterDestinationDraft {
     pub(super) path: String,
     /// The `HEADERS` an HTTP request emitter fixes for every request it sends.
     pub(super) request_headers: Vec<RequestHeaderDraft>,
+    /// The `ON RESPONSE` arms that say what each answer to an HTTP request emitter's request means.
+    pub(super) responses: ResponseArmsDraft,
     pub(super) routing_key: String,
     pub(super) qos: Option<vocabulary::MqttQos>,
     pub(super) send: Option<vocabulary::SqsSend>,
@@ -248,6 +251,7 @@ impl EmitterDestinationDraft {
                     _ => None,
                 }
             }
+            vocabulary::HTTP_RESPONSE_ARM_CLAUSE => self.responses.choose(choice),
             _ => {}
         }
     }
@@ -267,6 +271,7 @@ impl EmitterDestinationDraft {
                 Some(MetricChoice::Histogram) => Some("HISTOGRAM"),
                 None => None,
             },
+            vocabulary::HTTP_RESPONSE_ARM_CLAUSE => Some(self.responses.choice()),
             _ => None,
         }
     }
@@ -407,6 +412,10 @@ impl EmitterDestinationDraft {
     }
 
     fn http_entity(&self) -> error_stack::Result<EmitterEntity, EmitterDraftError> {
+        let responses = self.responses.build(
+            vocabulary::HttpResponseReader::Emitter,
+            EmitterDraftError::ResponseArms,
+        )?;
         Ok(EmitterEntity::Http(vocabulary::HttpEmitter::Request(
             vocabulary::HttpRequestEmitter {
                 mode: self.publication.http()?,
@@ -418,6 +427,7 @@ impl EmitterDestinationDraft {
                     .iter()
                     .map(vocabulary::HttpRequestHeader::from)
                     .collect(),
+                responses,
             },
         )))
     }

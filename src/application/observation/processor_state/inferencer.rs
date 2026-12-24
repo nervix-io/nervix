@@ -102,9 +102,12 @@ fn measure(
     let inferencer = schedule
         .scheduled::<CreateInferencer>(processor.identifier.clone())
         .ok_or(StateInspectionRejection::UnknownEntity)?;
-    if inferencer.config.state.is_empty() {
+    let Some(state) = &inferencer.config.state else {
         return Err(StateInspectionRejection::NotMaterialized);
-    }
+    };
+    let state_schema = schedule
+        .configured::<CreateSchema>(&state.schema)
+        .ok_or(StateInspectionRejection::NotReady)?;
     let relay_name = inferencer
         .config
         .from
@@ -147,7 +150,7 @@ fn measure(
         }
     }
     let admitted = admitted_sections(
-        inferencer.config.state.len(),
+        &state_schema.fields,
         sensitive,
         branch,
         memory,
@@ -256,66 +259,54 @@ fn section_allocation(
     ])
 }
 
+/// The `header` and `state` sections of an inferencer whose state schema has `state_fields`, under
+/// a charge for their metadata. Every state field is sensitive when any input or branch-key field
+/// is, `sensitive`, or when the schema declares it so.
 fn admitted_sections(
-    entries: usize,
+    state_fields: &[SchemaField],
     sensitive: bool,
     branch: &[SchemaField],
     memory: Reservation,
     cancellation: &Cancellation,
 ) -> Result<AdmittedSections, StateInspectionRejection> {
-    let header = ProcessorStateSection::Header.inferencer_fields(false);
-    let tensor = ProcessorStateSection::Tensor(0).inferencer_fields(sensitive);
+    let header = ProcessorStateSection::Header.inferencer_fields(&[], false);
+    let state = ProcessorStateSection::State.inferencer_fields(state_fields, sensitive);
     let branch_fields = schema_allocation(branch, cancellation)?.fields;
     let header_allocation = schema_allocation(&header, cancellation)?;
-    let tensor_allocation = schema_allocation(&tensor, cancellation)?;
+    let state_allocation = schema_allocation(&state, cancellation)?;
     let header_bytes = section_allocation(&header_allocation, branch_fields)?;
-    let tensor_bytes = section_allocation(&tensor_allocation, branch_fields)?;
-    let count = entries
-        .checked_add(1)
-        .ok_or(StateInspectionRejection::ReplyTooLarge)?;
-    let layout = layout_slots::<SectionLayout>(count)?;
-    let tensor_count = u64::try_from(entries).assured("a resident declaration count fits u64");
-    let tensors = tensor_bytes
-        .checked_mul(tensor_count)
-        .ok_or(StateInspectionRejection::ReplyTooLarge)?;
+    let state_bytes = section_allocation(&state_allocation, branch_fields)?;
+    let layout = layout_slots::<SectionLayout>(2)?;
     let bytes = layout_sum([
         layout,
         layout,
         header_bytes,
-        tensors,
+        state_bytes,
         header_allocation.names,
-        tensor_allocation.names,
-        tensor_allocation.fields,
+        state_allocation.names,
+        state_allocation.fields,
     ])?;
     let mut charge = GrowingCharge::new(memory);
     if let InspectionGrowth::Short { needed } = grow_inspection(&mut charge, bytes)? {
         return Ok(AdmittedSections::Short { needed });
     }
     let memory = charge.into_reservation();
-    let mut sections = Vec::with_capacity(count);
-    sections.push(SectionLayout {
-        section: ProcessorStateSection::Header,
-        payload: header,
-        sensitive_keys: Vec::new(),
-    });
-    for index in 0..entries {
-        cancellation
-            .check()
-            .map_err(|error| inspection_refusal(error, StateInspectionRejection::Deadline))?;
-        let index = u32::try_from(index)
-            .map_err(|error| inspection_refusal(error, StateInspectionRejection::ReplyTooLarge))?;
-        let section = ProcessorStateSection::Tensor(index);
-        sections.push(SectionLayout {
-            section,
-            payload: tensor.clone(),
+    let sections = vec![
+        SectionLayout {
+            section: ProcessorStateSection::Header,
+            complete_fields: header.clone(),
+            payload: header,
+            key: Vec::new(),
             sensitive_keys: Vec::new(),
-        });
-    }
-    assert_eq!(
-        sections.capacity(),
-        count,
-        "the admitted section vector did not grow"
-    );
+        },
+        SectionLayout {
+            section: ProcessorStateSection::State,
+            complete_fields: state.clone(),
+            payload: state,
+            key: Vec::new(),
+            sensitive_keys: Vec::new(),
+        },
+    ];
     Ok(AdmittedSections::Admitted { sections, memory })
 }
 
@@ -326,35 +317,71 @@ mod tests {
     use super::*;
 
     #[nervix_primitives::test]
-    async fn inferencer_state_inspection_layout_admits_metadata_before_allocating_declared_sections()
-     {
+    async fn inferencer_state_inspection_layout_admits_metadata_before_allocating_its_sections() {
         let executor = Executor::default();
-        let too_many = usize::try_from(u32::MAX).assured("the native target holds a u32 count");
-        for (entries, admitted) in [(6, true), (too_many, false)] {
+        let fields = state_fields();
+        for (sensitive, expected) in [(false, [false, true, false]), (true, [true, true, true])] {
             let memory = executor
                 .try_reserve(MemoryClass::Bulk, ADMISSION_TOKEN_BYTES)
                 .assured("fixture admission");
+            let declared = fields.clone();
             let result = executor
                 .run(CpuForm::Inline, memory, move |memory, cancellation| {
-                    admitted_sections(entries, true, &[], memory, cancellation)
+                    admitted_sections(&declared, sensitive, &[], memory, cancellation)
                 })
                 .await
                 .assured("the bounded metadata job completes");
-            if admitted {
-                let AdmittedSections::Admitted { sections, memory } =
-                    result.assured("six tensor sections fit the class")
-                else {
-                    panic!("an empty bulk class has room for six tensor sections");
-                };
-                assert_eq!(sections.len(), 7);
-                assert!(memory.bytes() > 1);
-                for section in sections.iter().skip(1) {
-                    assert!(section.payload[3].sensitive);
-                }
-            } else {
-                assert!(matches!(result, Err(StateInspectionRejection::NotReady)));
-            }
+            let AdmittedSections::Admitted { sections, memory } =
+                result.assured("a state section fits the class")
+            else {
+                panic!("an empty bulk class has room for a state section");
+            };
+            assert_eq!(
+                sections
+                    .iter()
+                    .map(|section| section.section)
+                    .collect::<Vec<_>>(),
+                [ProcessorStateSection::Header, ProcessorStateSection::State]
+            );
+            assert!(memory.bytes() > 1);
+            let state = &sections[1].payload;
+            assert_eq!(
+                state
+                    .iter()
+                    .map(|field| (field.name.as_str(), field.ty.clone(), field.optional))
+                    .collect::<Vec<_>>(),
+                fields
+                    .iter()
+                    .map(|field| (field.name.as_str(), field.ty.clone(), false))
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                state
+                    .iter()
+                    .map(|field| field.sensitive)
+                    .collect::<Vec<_>>(),
+                expected
+            );
         }
+    }
+
+    /// A state schema of a scalar, a pair and a declared-sensitive matrix.
+    fn state_fields() -> Vec<SchemaField> {
+        let field = |name: &str, ty: ParseAsType, sensitive: bool| SchemaField {
+            name: nervix_models::FieldName::parse(name).assured("a fixture field name"),
+            ty,
+            optional: false,
+            sensitive,
+        };
+        let array = |element: ParseAsType, len: u32| ParseAsType::Array {
+            element: Box::new(element),
+            len: std::num::NonZeroU32::new(len).assured("a fixture length is positive"),
+        };
+        vec![
+            field("count", ParseAsType::F32, false),
+            field("hidden", array(array(ParseAsType::F32, 3), 2), true),
+            field("total", array(ParseAsType::F32, 2), false),
+        ]
     }
 
     /// A bulk class without room for the layout's metadata is backpressure: the attempt reports
@@ -371,7 +398,7 @@ mod tests {
             .assured("the test holds the rest of the bulk class");
         let result = executor
             .run(CpuForm::Inline, memory, move |memory, cancellation| {
-                admitted_sections(6, true, &[], memory, cancellation)
+                admitted_sections(&state_fields(), true, &[], memory, cancellation)
             })
             .await
             .assured("the bounded metadata job completes");

@@ -2,8 +2,10 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** Capturing one membership, liveness, eligibility and scheduler-policy snapshot.
-//! - **Depends on.** Cluster observation, consensus topology and the registry scheduler decision.
+//! - **Owns.** Capturing one membership, liveness, eligibility and scheduler-policy snapshot, and
+//!   the graph of the committed Models such a plan reads.
+//! - **Depends on.** Cluster observation, consensus topology, the registry view of the runtime
+//!   admission and the registry scheduler decision.
 //! - **Must not know.** Transaction syntax, persistence, runtime activation or commit progress.
 
 #![cfg_attr(
@@ -23,7 +25,8 @@ use nervix_consensus::{
     ScheduleTopologyInputs, TransactionScheduleEligibility,
 };
 use nervix_models::{
-    ChangeDependencies, ClusterNodeIdentity, ClusterNodeName, DomainName, ScheduledDomain,
+    ChangeDependencies, ClusterNodeIdentity, ClusterNodeName, DomainName, DomainSchedule,
+    ScheduledDomain,
 };
 use sorted_vec::SortedSet;
 use thiserror::Error;
@@ -313,7 +316,7 @@ impl DomainSchedulePlanningSnapshot {
         service: &SessionServiceImpl,
         nodes: CountedNodes,
     ) -> error_stack::Result<(), SchedulePlanningStale> {
-        let evidence = service.inner.cluster.run_evidence().await;
+        let evidence = service.run_evidence().await;
         let member_runs = MemberRuns::of(&self.topology, &evidence);
         let current = member_runs.eligibility(self.domain.clone(), nodes.clone());
         let planned = TransactionScheduleEligibility::of_nodes(
@@ -328,6 +331,43 @@ impl DomainSchedulePlanningSnapshot {
             }));
         }
         Ok(())
+    }
+}
+
+impl SessionServiceImpl {
+    /// The graph `schedule`'s committed Models validate into: the one the registry view of this
+    /// node holds when it holds exactly those Models, and otherwise one built from them. A decision
+    /// planned from committed inputs therefore never reads the graph of another revision, whether
+    /// this node installed that revision yet or not.
+    pub(in crate::application) fn committed_graph(
+        &self,
+        schedule: &DomainSchedule,
+    ) -> Result<ActiveGraph, Report<RegistryError>> {
+        let viewed = match self.inner.runtime_admission.registry_view() {
+            Some(view) => view.active_graph(&schedule.domain),
+            None => None,
+        };
+        match viewed {
+            Some(graph) => graph.with_committed_models(schedule),
+            None => ActiveGraph::of_committed_models(schedule),
+        }
+    }
+
+    /// The graph of every domain whose Models the committed schedule holds, in domain name order:
+    /// each as [`Self::committed_graph`] gives it.
+    pub(in crate::application) async fn committed_graphs(
+        &self,
+    ) -> Vec<(DomainName, Result<ActiveGraph, Report<RegistryError>>)> {
+        let schedule = self.inner.consensus.current_schedule().await;
+        let mut graphs = Vec::with_capacity(schedule.domains.len());
+        for (domain, scheduled) in &schedule.domains {
+            nervix_primitives::task::consume_budget().await;
+            if scheduled.schedule.nodes.is_empty() {
+                continue;
+            }
+            graphs.push((domain.clone(), self.committed_graph(&scheduled.schedule)));
+        }
+        graphs
     }
 }
 
@@ -364,7 +404,7 @@ impl SessionServiceImpl {
         &self,
         inputs: &DomainPlanningInputs,
     ) -> DomainSchedulePlanningSnapshot {
-        let evidence = self.inner.cluster.run_evidence().await;
+        let evidence = self.run_evidence().await;
         let DomainPlacementView {
             live_identities,
             placement_candidate_identities,
@@ -412,7 +452,7 @@ impl SessionServiceImpl {
         std::collections::BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord>,
         BTreeSet<ClusterNodeName>,
     ) {
-        let evidence = self.inner.cluster.run_evidence().await;
+        let evidence = self.run_evidence().await;
         let view = DomainPlacementView::capture(&evidence, inputs);
         (view.records, view.cluster_nodes.iter().cloned().collect())
     }
@@ -426,11 +466,19 @@ impl SessionServiceImpl {
         records: &std::collections::BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord>,
         candidates: &BTreeSet<ClusterNodeName>,
     ) -> StandingNodeRules {
-        let (Some(graph), Some(scheduled)) = (
-            self.inner.registry.active_graph(inputs.domain()),
-            inputs.scheduled(),
-        ) else {
+        let Some(scheduled) = inputs.scheduled() else {
             return StandingNodeRules::default();
+        };
+        let graph = match self.committed_graph(&scheduled.schedule) {
+            Ok(graph) => graph,
+            Err(error) => {
+                tracing::warn!(
+                    domain = inputs.domain().as_str(),
+                    error = %format_args!("{error:#}"),
+                    "could not build the committed graph to judge its node rules"
+                );
+                return StandingNodeRules::default();
+            }
         };
         // Only an executing domain's change is judged against them.
         match graph.judge_node_rules(

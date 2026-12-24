@@ -22,12 +22,32 @@ use nervix_models::{
     ClientName, CodecName, ConnectorKind, DomainName, EmitterEntityKind, EndpointName,
     EndpointType, ErrorArmPosition, FieldName, IngestorEntityKind, IngestorMetadataType,
     MessageErrorClass, ModelKind, ModelName, NodeParametrization, ParametrizerName, ReingestorName,
-    RelayName,
+    RelayName, VhostName,
 };
 use nervix_vm::program::WindowAggregateFunction;
 use thiserror::Error;
 
 use crate::registry::graph_loop::GraphLoop;
+
+/// The kind of processor whose named key a refusal names: the kind constructs the key under its
+/// own clause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+pub enum KeyedProcessorKind {
+    #[strum(serialize = "deduplicator")]
+    Deduplicator,
+    #[strum(serialize = "reorderer")]
+    Reorderer,
+}
+
+impl KeyedProcessorKind {
+    /// The clause that declares the kind's key, as its statement writes it.
+    pub const fn clause(self) -> &'static str {
+        match self {
+            Self::Deduplicator => "DEDUPLICATE ON",
+            Self::Reorderer => "BY",
+        }
+    }
+}
 
 /// The metadata fields an ingestor entity declares, as a refusal names them after the entity's
 /// phrase: "declare only metadata.status and metadata.polled_at", or "declare no metadata field".
@@ -198,15 +218,6 @@ pub(crate) enum ConnectorDeclarationIssue {
         ConnectorKind::Sqs
     )]
     SqsStandardQueueDeduplication { queue: nervix_models::SqsQueueName },
-    #[error(
-        "{} subscription TYPE {kind} reads through one consumer, so it refuses INSTANCES \
-         {instances}",
-        ConnectorKind::Pulsar
-    )]
-    PulsarSingleConsumerType {
-        kind: nervix_models::PulsarSubscriptionType,
-        instances: nervix_models::IngestorInstances,
-    },
     /// An `ON LOST IN FLIGHT` clause the entity or the publishing mode refuses, or one missing
     /// where every transport of the entity can break a transfer partway.
     #[error(transparent)]
@@ -245,6 +256,19 @@ pub(crate) enum ConnectorDeclarationIssue {
         position: nervix_models::StoreTypePosition,
         entity: EmitterEntityKind,
         reason: &'static str,
+    },
+    /// A decimal field or list element whose declared precision is above the store's limit.
+    #[error(
+        "{section} key '{key}' has {decimal}{elements}, but {entity} holds at most {maximum_digits} decimal digits",
+        elements = if *nested { " elements" } else { "" }
+    )]
+    StoreDecimalPrecision {
+        section: nervix_models::MappedValueSection,
+        key: String,
+        entity: EmitterEntityKind,
+        decimal: nervix_models::DecimalType,
+        maximum_digits: u8,
+        nested: bool,
     },
     #[error("{0}")]
     Envelope(nervix_models::EnvelopeDeclarationError),
@@ -437,6 +461,8 @@ pub(crate) enum RegistryError {
         node: ModelName,
         port: String,
     },
+    #[error("inferencer '{node}' declares invalid state in domain '{domain}'")]
+    InferencerStateDeclaration { domain: DomainName, node: ModelName },
     #[error("ingestor '{ingestor}' has invalid instancing in domain '{domain}'")]
     IngestorInstancing {
         domain: DomainName,
@@ -469,27 +495,27 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         client: ClientName,
     },
-    #[error("failed to open registry storage")]
-    OpenStorage,
-    #[cfg(test)]
-    #[error("failed to open database")]
-    OpenDatabase,
-    #[error("failed to open keyspace")]
-    OpenKeyspace,
-    #[error("failed to load stored models")]
-    LoadStoredModels,
-    #[error("failed to encode key")]
-    EncodeKey,
-    #[error("failed to serialize model")]
-    SerializeValue,
-    #[error("failed to write model")]
-    WriteValue,
-    #[error("failed to read model")]
-    ReadValue,
-    #[error("failed to deserialize model")]
-    DeserializeValue,
-    #[error("stored model has an invalid archive header; recreate the stored data")]
-    InvalidModelArchive,
+    /// The committed Models of a domain do not build into a graph on this node. The revision was
+    /// committed, so they passed validation before it: this is a committed revision the node cannot
+    /// use, never a local copy that is merely incomplete, since the registry keeps none.
+    #[error(
+        "the committed Models of domain '{domain}' at runtime revision {revision} do not build \
+         into a graph"
+    )]
+    CommittedDomain { domain: DomainName, revision: u64 },
+    /// A vhost of the domain claims a hostname that a vhost of another domain serves. A hostname
+    /// belongs to the one domain whose vhost serves it, compared in ASCII lowercase.
+    #[error(
+        "vhost '{vhost}' in domain '{domain}' claims hostname '{hostname}', which vhost \
+         '{owner_vhost}' in domain '{owner_domain}' already serves"
+    )]
+    HostnameServedByAnotherDomain {
+        domain: DomainName,
+        vhost: VhostName,
+        hostname: String,
+        owner_domain: DomainName,
+        owner_vhost: VhostName,
+    },
     #[error("ingestor '{ingestor}' in domain '{domain}' reads payload.{field} in {site}, but {kind} ingestors {}", DeclaredIngestorPayload(*.kind))]
     UndeclaredIngestorPayload {
         domain: DomainName,
@@ -627,6 +653,40 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         emitter: ModelName,
     },
+    /// The refusal of the arms is the frame beneath, rendered once in the chain.
+    #[error("ingestor '{ingestor}' in domain '{domain}' cannot use its ON RESPONSE arms")]
+    InvalidHttpIngestorResponseArms {
+        domain: DomainName,
+        ingestor: ModelName,
+    },
+    /// The refusal of the arms is the frame beneath, rendered once in the chain.
+    #[error("emitter '{emitter}' in domain '{domain}' cannot use its ON RESPONSE arms")]
+    InvalidHttpEmitterResponseArms {
+        domain: DomainName,
+        emitter: ModelName,
+    },
+    /// The program's compile error is the frame beneath, rendered once in the chain.
+    #[error(
+        "ingestor '{ingestor}' in domain '{domain}' cannot run the {clause} program of its ON \
+         RESPONSE arm {arm}"
+    )]
+    InvalidHttpIngestorResponseProgram {
+        domain: DomainName,
+        ingestor: ModelName,
+        clause: &'static str,
+        arm: usize,
+    },
+    /// The program's compile error is the frame beneath, rendered once in the chain.
+    #[error(
+        "emitter '{emitter}' in domain '{domain}' cannot run the {clause} program of its ON \
+         RESPONSE arm {arm}"
+    )]
+    InvalidHttpEmitterResponseProgram {
+        domain: DomainName,
+        emitter: ModelName,
+        clause: &'static str,
+        arm: usize,
+    },
     /// The refusal of the client and codec pair is the frame beneath, rendered once in the chain.
     #[error("ingestor '{ingestor}' in domain '{domain}' cannot read its answers")]
     InvalidHttpRequestAnswers {
@@ -639,6 +699,40 @@ pub(crate) enum RegistryError {
         domain: DomainName,
         ingestor: ModelName,
     },
+    /// A format without a decimal wire type cannot read or write a `DECIMAL` in this schema.
+    #[error(
+        "codec '{codec}' in domain '{domain}' cannot carry DECIMAL field '{field}': this codec \
+         format does not read or write a DECIMAL"
+    )]
+    CodecDecimalField {
+        domain: DomainName,
+        codec: ModelName,
+        field: FieldName,
+    },
+    /// The guest protocol has no `DECIMAL` type, so a WASM processor whose input or output schema
+    /// holds one, alone or as a list element, is refused before its guest is loaded.
+    #[error(
+        "WASM processor '{processor}' in domain '{domain}' cannot pass DECIMAL field '{field}' to \
+         its guest: a WASM guest does not read or write a DECIMAL"
+    )]
+    WasmDecimalField {
+        domain: DomainName,
+        processor: ModelName,
+        field: FieldName,
+    },
+    /// No column bridge reads a `DECIMAL` argument, so the UDF is refused before it compiles.
+    #[error(
+        "UDF '{udf}' in domain '{domain}' cannot take DECIMAL argument '{argument}': a UDF does \
+         not read a DECIMAL"
+    )]
+    UdfDecimalArgument {
+        domain: DomainName,
+        udf: ModelName,
+        argument: FieldName,
+    },
+    /// No column bridge writes a `DECIMAL` result, so the UDF is refused before it compiles.
+    #[error("UDF '{udf}' in domain '{domain}' cannot return a DECIMAL: a UDF does not write one")]
+    UdfDecimalReturn { domain: DomainName, udf: ModelName },
     #[error("parametrizer '{parametrizer}' in domain '{domain}' uses BYTES in field '{field}'")]
     BranchFieldContainsBytes {
         domain: DomainName,
@@ -762,10 +856,6 @@ pub(crate) enum RegistryError {
         processor: ModelName,
         route: RelayName,
     },
-    #[error("failed to decode key")]
-    DecodeKey,
-    #[error("failed to persist model batch")]
-    PersistBatch,
     #[error("model '{identifier}' already exists in domain '{domain}'")]
     AlreadyExists { domain: String, identifier: String },
     #[error("domain '{domain}' changed after the mutation batch was planned")]
@@ -774,21 +864,6 @@ pub(crate) enum RegistryError {
     InvalidTransactionPlan { domain: String },
     #[error("model '{identifier}' does not exist in domain '{domain}'")]
     NotFound { domain: String, identifier: String },
-    /// Stored bytes that decode to a model of a kind other than the one their key names.
-    ///
-    /// The registry writes every model under the key the model itself reports, so this is corrupt
-    /// storage rather than configuration a domain can hold. It is reported instead of read so the
-    /// stored shape is recreated rather than reinterpreted.
-    #[error(
-        "model '{identifier}' in domain '{domain}' is stored under kind {expected_kind} but \
-         decodes as {stored_kind}"
-    )]
-    StoredModelKindMismatch {
-        domain: String,
-        identifier: String,
-        expected_kind: &'static str,
-        stored_kind: &'static str,
-    },
     #[error(
         "model '{identifier}' in domain '{domain}' requires missing {expected_kind} '{reference}'"
     )]
@@ -894,11 +969,12 @@ pub(crate) enum RegistryError {
         reason: String,
     },
     #[error(
-        "deduplicator '{node}' in domain '{domain}' DEDUPLICATE ON compile failed for schema \
-         '{schema}'"
+        "{kind} '{node}' in domain '{domain}' {clause} compile failed for schema '{schema}'",
+        clause = .kind.clause()
     )]
-    DeduplicatorKey {
+    ProcessorKey {
         domain: DomainName,
+        kind: KeyedProcessorKind,
         node: ModelName,
         schema: nervix_models::SchemaName,
     },
@@ -1070,7 +1146,6 @@ impl RegistryError {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use nervix_models::{
         AlterDeduplicator, AlterDeduplicatorError, AlterDeduplicatorOperation, AlterPlacement,
@@ -1083,9 +1158,7 @@ mod tests {
     use super::*;
     use crate::registry::{
         Registry, RegistryMutation,
-        test_fixtures::{
-            avro_wire_schema_with_type, full_graph_batch, named, placement, temp_db_path,
-        },
+        test_fixtures::{avro_wire_schema_with_type, full_graph_batch, named, placement},
     };
 
     /// Asserts that `error` refuses model `identifier` with the vocabulary's own message.
@@ -1109,8 +1182,7 @@ mod tests {
 
     #[test]
     fn a_refused_model_keeps_the_vocabulary_rejection_beneath_the_refusal() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let mut models = full_graph_batch();
         models.push(Model::WireCborSchema(CreateWireSchema {
@@ -1253,7 +1325,5 @@ mod tests {
             error.downcast_ref::<AlterPlacementError>(),
             Some(&AlterPlacementError::EmptyFrom)
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 }

@@ -3,7 +3,8 @@
 //! Layer: test harness, outside product layer order.
 //! - **Owns.** Independent semantic-to-form fixtures and equality oracles for junction,
 //!   deduplicator, reorderer, window processor, correlator, reingestor, generator, inferencer and
-//!   WASM processor drafts.
+//!   WASM processor drafts, an inferencer's state-bound inputs and carried state included, and
+//!   the generated values a form cannot hold, named before the round trip.
 //! - **Depends on.** Current vocabulary generators, visual drafts and canonical Plexus parsing.
 //! - **Must not know.** Registry validation or runtime processing.
 
@@ -12,18 +13,19 @@
     nervix::layer(harness, reason = "owns complete processor draft representation tests")
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
+use indexmap::IndexMap;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, CorrelationTimeoutAction, CreateCorrelator, CreateGenerator, CreateInferencer,
     CreateStatement, CreateWasmProcessor, CreateWindowProcessor, ErrorArmAction, ErrorArms,
-    Expression, FlushPolicy, InferencerStateBinding, InferencerStateInitial,
-    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorMapping,
-    InferencerTensorSchema, Inheritance, MaterializedStateDependency, MaterializedStatePolicy,
-    Model, NodeParametrization, ProcessorInputs, ProcessorOutput, ProcessorOutputs, RelayName,
-    RequestedResourceVersion, ResourceName, RouteParametrization, Statement, WindowBound,
-    WindowStateLimit, expression_to_plexus,
+    Expression, FieldName, FlushPolicy, InferencerInputSource, InferencerStateDeclaration,
+    InferencerStateInitial, InferencerTensorDeclaration, InferencerTensorDimension,
+    InferencerTensorMapping, InferencerTensorSchema, Inheritance, MaterializedStateDependency,
+    MaterializedStatePolicy, Model, NodeParametrization, ProcessorInputs, ProcessorOutput,
+    ProcessorOutputs, RelayName, RequestedResourceVersion, ResourceName, RouteParametrization,
+    Statement, WindowBound, WindowStateLimit, expression_to_plexus,
 };
 use nervix_plexus::client_statement::{ClientStatement, parse_client_statement};
 
@@ -41,8 +43,9 @@ use super::{
         StatePolicyDraft,
     },
     processor_inferencer_draft::{
-        DimensionDraft, OrderedDrafts, StateBindingDraft, StateInitialDraft,
-        TensorDeclarationDraft, TensorMappingDraft, TensorShapeDraft,
+        DimensionDraft, InputSourceDraft, OrderedDrafts, StateDraft, StateFieldContext,
+        StateFieldDraft, StateInitialDraft, TensorDeclarationDraft, TensorMappingDraft,
+        TensorShapeDraft,
     },
     processor_input_draft::{InputDraft, InputListDraft},
     processor_window_draft::WindowBoundDraft,
@@ -246,9 +249,9 @@ struct SharedParts<'a> {
     materialized_state: &'a [MaterializedStateDependency],
 }
 
-/// The ordered key expressions and holding time of a keyed processor Model.
+/// The named key and holding time of a keyed processor Model.
 struct KeyedParts<'a> {
-    expressions: &'a [Expression],
+    key: &'a nervix_models::ProcessorKey,
     max_time: &'a str,
 }
 
@@ -273,8 +276,28 @@ fn keyed_draft(
     let mut draft = shared_draft(family, parts);
     let keyed = draft
         .keyed_mut()
-        .assured("a deduplicator or reorderer draft holds its ordered keys");
-    keyed.expressions = keys.expressions.iter().map(expression).collect();
+        .assured("a deduplicator or reorderer draft holds its named key");
+    let key = keys.key;
+    keyed.schema = Some(SelectedReference::chosen(key.schema.clone()));
+    if let Some(inherit) = &key.inherit {
+        let fragment = nervix_models::ProcessorKey {
+            schema: key.schema.clone(),
+            inherit: Some(inherit.clone()),
+            assignments: Vec::new(),
+        }
+        .to_canonical_plexus()
+        .assured("the inherited fields render");
+        let schema = nervix_models::NamePosition::Bare.spell(key.schema.as_str());
+        keyed.inherit = fragment
+            .strip_prefix(&format!("SCHEMA {schema} INHERIT "))
+            .assured("the fragment is a schema and its inheritance clause")
+            .into();
+    }
+    keyed.expressions = key
+        .assignments
+        .iter()
+        .map(|assignment| format!("{} = {}", assignment.target, expression(&assignment.value)))
+        .collect();
     keyed.max_time = keys.max_time.to_string();
     draft
 }
@@ -404,26 +427,65 @@ fn ordered<T>(items: Vec<T>) -> OrderedDrafts<T> {
     OrderedDrafts { items, active: 0 }
 }
 
+/// A mapping as its form shows it. One that reads a state field declares no shape of its own: the
+/// form writes the tensor the carried state declares for that field, as the binding does here.
 fn tensor_mapping(value: &InferencerTensorMapping) -> TensorMappingDraft {
+    let source = match &value.source {
+        InferencerInputSource::Expression(filled) => InputSourceDraft::Expression {
+            shape: shape(&value.schema),
+            expression: expression(filled),
+        },
+        InferencerInputSource::State(field) => {
+            InputSourceDraft::State(Some(SelectedReference::chosen(field.clone())))
+        }
+    };
     TensorMappingDraft {
         tensor: value.tensor.clone(),
-        shape: shape(&value.schema),
-        expression: expression(&value.expression),
+        source,
     }
 }
 
-fn state_binding(value: &InferencerStateBinding) -> StateBindingDraft {
-    let initial = match &value.initial {
+fn state_initial(value: &InferencerStateInitial) -> StateInitialDraft {
+    match value {
         InferencerStateInitial::Zeros => StateInitialDraft::Zeros,
         InferencerStateInitial::Constant(constant) => {
             StateInitialDraft::Constant(expression(constant))
         }
-    };
-    StateBindingDraft {
-        input: value.input.clone(),
-        output: value.output.clone(),
-        shape: shape(&value.schema),
-        initial,
+    }
+}
+
+/// The carried state as its form lists it: each field in `INITIALIZE` order with its first value,
+/// its `SAVE` output port and its tensor. The Model alone carries no schema, so a field is carried
+/// as the tensor its `SAVE` output declares.
+fn state_draft(value: &InferencerStateDeclaration) -> StateDraft {
+    let mut fields = IndexMap::with_capacity(value.initialize.len());
+    for entry in &value.initialize {
+        fields.insert(
+            entry.field.clone(),
+            StateFieldDraft {
+                context: StateFieldContext::Current,
+                shape: TensorShapeDraft::default(),
+                initial: state_initial(&entry.value),
+                save: String::new(),
+            },
+        );
+    }
+    for entry in &value.save {
+        let listed = fields
+            .entry(entry.field.clone())
+            .or_insert_with(|| StateFieldDraft {
+                context: StateFieldContext::Current,
+                shape: TensorShapeDraft::default(),
+                initial: StateInitialDraft::Unselected,
+                save: String::new(),
+            });
+        listed.save = entry.output.tensor.clone();
+        listed.shape = shape(&entry.output.schema);
+    }
+    StateDraft {
+        schema: Some(SelectedReference::chosen(value.schema.clone())),
+        fields,
+        active: 0,
     }
 }
 
@@ -454,7 +516,7 @@ fn inferencer_draft(value: &CreateInferencer<RequestedResourceVersion>) -> Proce
     inferencer.binding = binding(&value.resource, value.resource_version, &value.file);
     inferencer.working_memory = Some(value.working_memory);
     inferencer.inputs = ordered(value.inputs.iter().map(tensor_mapping).collect());
-    inferencer.state = ordered(value.state.iter().map(state_binding).collect());
+    inferencer.state = value.state.as_ref().map(state_draft);
     inferencer.outputs = ordered(value.output_schema.iter().map(tensor_declaration).collect());
     draft
 }
@@ -499,49 +561,23 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 materialized_state: &value.materialized_state,
             },
         ),
-        Model::Deduplicator(value) => {
-            let mut draft = shared_draft(
-                ProcessorFamily::Deduplicator,
-                SharedParts {
-                    name: value.name.to_string(),
-                    from: &value.from,
-                    output_routes: &value.output_routes,
-                    error_arms: &value.error_arms,
-                    parametrized_by: Some(&value.parametrized_by),
-                    mode: value.mode,
-                    filter_where: &value.filter_where,
-                    materialized_state: &value.materialized_state,
-                },
-            );
-            let keyed = draft
-                .keyed_mut()
-                .assured("the deduplicator has a key draft");
-            let key = &value.deduplicate_on;
-            keyed.schema = Some(SelectedReference::chosen(key.schema.clone()));
-            if let Some(inherit) = &key.inherit {
-                let fragment = nervix_models::ProcessorKey {
-                    schema: key.schema.clone(),
-                    inherit: Some(inherit.clone()),
-                    assignments: Vec::new(),
-                }
-                .to_canonical_plexus()
-                .assured("the inherited fields render");
-                let schema = nervix_models::NamePosition::Bare.spell(key.schema.as_str());
-                keyed.inherit = fragment
-                    .strip_prefix(&format!("SCHEMA {schema} INHERIT "))
-                    .assured("the fragment is a schema and its inheritance clause")
-                    .into();
-            }
-            keyed.expressions = key
-                .assignments
-                .iter()
-                .map(|assignment| {
-                    format!("{} = {}", assignment.target, expression(&assignment.value))
-                })
-                .collect();
-            keyed.max_time = value.max_time.clone();
-            draft
-        }
+        Model::Deduplicator(value) => keyed_draft(
+            ProcessorFamily::Deduplicator,
+            SharedParts {
+                name: value.name.to_string(),
+                from: &value.from,
+                output_routes: &value.output_routes,
+                error_arms: &value.error_arms,
+                parametrized_by: Some(&value.parametrized_by),
+                mode: value.mode,
+                filter_where: &value.filter_where,
+                materialized_state: &value.materialized_state,
+            },
+            KeyedParts {
+                key: &value.deduplicate_on,
+                max_time: &value.max_time,
+            },
+        ),
         Model::Reorderer(value) => keyed_draft(
             ProcessorFamily::Reorderer,
             SharedParts {
@@ -555,7 +591,7 @@ fn filled(value: &Model<RequestedResourceVersion>) -> ProcessorDraft {
                 materialized_state: &value.materialized_state,
             },
             KeyedParts {
-                expressions: &value.order_by,
+                key: &value.order_by,
                 max_time: &value.max_time,
             },
         ),
@@ -626,11 +662,121 @@ fn bolero_processor_drafts_preserve_every_complete_model() {
             round_trip(generator, arbitrary.entropy().flag());
             let mut inferencer = arbitrary.create_inferencer();
             name_blank_texts_of_inferencer(&mut inferencer);
+            name_repeated_state_fields(&mut inferencer);
             round_trip(Model::Inferencer(inferencer), arbitrary.entropy().flag());
             let mut wasm = arbitrary.create_wasm_processor();
             name(&mut wasm.file);
             round_trip(Model::WasmProcessor(wasm), arbitrary.entropy().flag());
         });
+}
+
+/// A carried state whose bindings interleave with an expression input, and whose fields mix a
+/// nested array starting from zeros and a scalar starting from a constant, comes back with every
+/// `INPUTS`, `INITIALIZE` and `SAVE` entry in its written order. The generated property above
+/// reaches carried state only when its input outlasts the tensors drawn before the state, so this
+/// round trip covers it on every run.
+#[test]
+fn a_carried_state_survives_the_round_trip_in_written_order() {
+    let source = "CREATE INFERENCER running FROM features USING RESOURCE inference VERSION LATEST \
+                  FILE 'models/paired_running_sum.onnx' WORKING MEMORY RETAINED INPUTS { \
+                  'carry-count' DENSE TENSOR<F32>[] = state.count, 'features' DENSE \
+                  TENSOR<F32>[2] = input.vector, 'carry_total' DENSE TENSOR<F32>[2, 3] = \
+                  state.total } STATE SCHEMA paired_state INITIALIZE { total = ZEROS, count = \
+                  CAST::<F32>(1) } SAVE { total = 'next_total' DENSE TENSOR<F32>[2, 3], count = \
+                  'next-count' DENSE TENSOR<F32>[] } OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] \
+                  } UNPARAMETRIZED TO scored SET score = score FLUSH IMMEDIATE;";
+    let ClientStatement::Server(Statement::Create(create)) =
+        parse_client_statement(source).assured("the stateful inferencer is valid Plexus")
+    else {
+        panic!("CREATE INFERENCER is a server statement that creates a Model");
+    };
+    let model = *create.body;
+    assert!(
+        matches!(&model, Model::Inferencer(inferencer) if inferencer.state.is_some()),
+        "the inferencer carries state"
+    );
+    round_trip(model, create.if_not_exists);
+}
+
+/// A deduplicator's and a reorderer's key that inherits fields and then sets fields, one of them
+/// overwriting an inherited field through `output.`, comes back with its inheritance and every
+/// assignment in written order. The generated property above reaches a key's inheritance only when
+/// its input outlasts the processors drawn before the key, so this round trip covers it on every
+/// run.
+#[test]
+fn a_key_that_inherits_and_sets_fields_survives_the_round_trip_in_written_order() {
+    for source in [
+        "CREATE DEDUPLICATOR unique_events FROM incoming DEDUPLICATE ON SCHEMA seen_key INHERIT \
+         tenant, priority SET sequence = input.sequence, priority = -output.priority MAX TIME 1m \
+         UNPARAMETRIZED TO unique INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+        "CREATE REORDERER held_events FROM incoming BY SCHEMA event_order INHERIT tenant, \
+         priority SET sequence = input.sequence, priority = -output.priority MAX TIME 10s \
+         UNPARAMETRIZED TO ordered INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;",
+    ] {
+        let ClientStatement::Server(Statement::Create(create)) =
+            parse_client_statement(source).assured("the keyed processor is valid Plexus")
+        else {
+            panic!("CREATE of a keyed processor is a server statement that creates a Model");
+        };
+        let model = *create.body;
+        let key = match &model {
+            Model::Deduplicator(deduplicator) => &deduplicator.deduplicate_on,
+            Model::Reorderer(reorderer) => &reorderer.order_by,
+            other => panic!("{:?} is not a keyed processor", other.kind()),
+        };
+        assert!(
+            key.inherit.is_some() && key.assignments.len() == 2,
+            "the key inherits fields and sets two: {key:?}"
+        );
+        round_trip(model, create.if_not_exists);
+    }
+}
+
+/// A declaration that repeats a state field, which no schema can declare, is renamed at the place
+/// of the repeat in `INITIALIZE`, `SAVE` and the `INPUTS` binding alike, as the generated property
+/// renames it, and then survives the round trip.
+#[test]
+fn a_repeated_state_field_is_renamed_at_each_place_before_the_round_trip() {
+    let source = "CREATE INFERENCER running FROM features USING RESOURCE inference VERSION 1 FILE \
+                  'models/running_sum.onnx' WORKING MEMORY RELEASED INPUTS { 'first' DENSE \
+                  TENSOR<F32>[2] = state.total, 'second' DENSE TENSOR<F32>[] = state.total } \
+                  STATE SCHEMA running_state INITIALIZE { total = ZEROS, total = ZEROS } SAVE { \
+                  total = 'next' DENSE TENSOR<F32>[2], total = 'last' DENSE TENSOR<F32>[] } \
+                  OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] } UNPARAMETRIZED TO scored SET \
+                  score = score FLUSH IMMEDIATE;";
+    let ClientStatement::Server(Statement::Create(create)) =
+        parse_client_statement(source).assured("the repeated field still parses")
+    else {
+        panic!("CREATE INFERENCER is a server statement that creates a Model");
+    };
+    let Model::Inferencer(mut inferencer) = *create.body else {
+        panic!("CREATE INFERENCER creates an inferencer");
+    };
+    name_repeated_state_fields(&mut inferencer);
+    let state = inferencer
+        .state
+        .as_ref()
+        .assured("the inferencer carries state");
+    let initialized = state
+        .initialize
+        .iter()
+        .map(|entry| entry.field.as_str())
+        .collect::<Vec<_>>();
+    let saved = state
+        .save
+        .iter()
+        .map(|entry| entry.field.as_str())
+        .collect::<Vec<_>>();
+    let mut read = Vec::new();
+    for mapping in &inferencer.inputs {
+        if let Some(field) = mapping.state_field() {
+            read.push(field.as_str());
+        }
+    }
+    assert_eq!(initialized, ["total", "repeated_1"]);
+    assert_eq!(saved, ["total", "repeated_1"]);
+    assert_eq!(read, ["total", "repeated_1"]);
+    round_trip(Model::Inferencer(inferencer), create.if_not_exists);
 }
 
 /// Gives a blank text a name. The form reads a blank file, tensor or port name as the choice it
@@ -647,11 +793,66 @@ fn name_blank_texts_of_inferencer(value: &mut CreateInferencer<RequestedResource
     for mapping in &mut value.inputs {
         name(&mut mapping.tensor);
     }
-    for state in &mut value.state {
-        name(&mut state.input);
-        name(&mut state.output);
+    if let Some(state) = &mut value.state {
+        for entry in &mut state.save {
+            name(&mut entry.output.tensor);
+        }
     }
     for declaration in &mut value.output_schema {
         name(&mut declaration.tensor);
+    }
+}
+
+/// Gives each repeated state field a name of its own. A schema declares each field once, so the
+/// form lists a field of the state schema at most once. The generator draws each field's name on
+/// its own and writes the field's `INITIALIZE` entry, its `SAVE` entry and the `INPUTS` mapping
+/// that reads it at the same place of each list, so a repeat is renamed at that place of all
+/// three before the round trip; every other name keeps its exact spelling.
+fn name_repeated_state_fields(value: &mut CreateInferencer<RequestedResourceVersion>) {
+    let Some(state) = &mut value.state else {
+        return;
+    };
+    let mut taken = BTreeSet::new();
+    for entry in &state.initialize {
+        taken.insert(entry.field.clone());
+    }
+    let mut seen = BTreeSet::new();
+    let mut names = Vec::with_capacity(state.initialize.len());
+    for entry in &state.initialize {
+        if seen.insert(entry.field.clone()) {
+            names.push(entry.field.clone());
+        } else {
+            names.push(unused_field_name(&mut taken));
+        }
+    }
+    for (entry, field) in state.initialize.iter_mut().zip(&names) {
+        entry.field = field.clone();
+    }
+    for (entry, field) in state.save.iter_mut().zip(&names) {
+        entry.field = field.clone();
+    }
+    let mut bindings = Vec::with_capacity(names.len());
+    for mapping in &mut value.inputs {
+        if let InferencerInputSource::State(field) = &mut mapping.source {
+            bindings.push(field);
+        }
+    }
+    for (binding, field) in bindings.into_iter().zip(&names) {
+        *binding = field.clone();
+    }
+}
+
+/// A field name no field of the declaration has, which `taken` holds from then on.
+fn unused_field_name(taken: &mut BTreeSet<FieldName>) -> FieldName {
+    let mut number = 1_usize;
+    loop {
+        let candidate = FieldName::parse(&format!("repeated_{number}"))
+            .assured("a short lower-case word with a number is a valid field name");
+        if taken.insert(candidate.clone()) {
+            return candidate;
+        }
+        number = number
+            .checked_add(1)
+            .assured("a declaration holds far fewer fields than usize counts");
     }
 }

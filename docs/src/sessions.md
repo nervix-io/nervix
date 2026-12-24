@@ -81,7 +81,8 @@ new generation, so a frame about an earlier generation is never taken for a late
 subscription belongs to the session that created it and moves through one lifecycle:
 
 - **Creating.** The server validates the statement, makes the node's interest in the relay visible
-  to every live node, and attaches to the relay. A refusal at any step leaves nothing behind: no
+  to every node that may own the relay, a node that has just crashed included until the cluster
+  finds it unavailable, and attaches to the relay. A refusal at any step leaves nothing behind: no
   interest, no attachment, and the name remains free. Reopening after the last subscription closed
   waits for the renewed interest to become visible; an advertisement from before that closure does
   not establish readiness.
@@ -122,9 +123,12 @@ Subscriptions are live views. They do not replay rows, keep durable offsets, or 
 once. A session is told of the rows it lost where the server knows of them: a `DROPPING`
 subscription reports the rows it discarded, and rows a filter could not evaluate, rows of a batch
 whose domain time could not be read, and every selected row of a batch the encoder could not fit
-into a frame are reported as skipped. Rows in transit can also be lost without a report while
-relay ownership moves between nodes or a node-to-node delivery fails. [Row
-Subscriptions](./client-session-protocol.md#row-subscriptions) lists every gap and whether it is
+into a frame are reported as skipped. A node the session is attached to that falls silent, frozen or
+overloaded, keeps its subscriptions and receives the rows of that time afterwards, unless it stays
+silent for `NODE_UNAVAILABILITY_TIMEOUT`, 10 seconds by default. The relay waits for it meanwhile, so
+its other readers wait too. Rows sent after that are lost to the subscription without a report, as
+rows in transit can be while relay ownership moves between nodes or a node-to-node delivery fails.
+[Row Subscriptions](./client-session-protocol.md#row-subscriptions) lists every gap and whether it is
 reported.
 
 Typed Row subscription frames carry a `BYTES` field as raw octets in a `BytesCell`; clients read
@@ -135,6 +139,13 @@ A `DURATION` field travels in a `DurationCell` as a signed count of nanoseconds,
 reads as a 64-bit integer. Text views, the CLI and the web console write it in its literal form,
 such as `"1h 30m"`. A subscription binds a `DURATION` branch key field with a duration literal
 written as in an expression, `WHERE (window = 5m)`; a quoted string or a number does not bind one.
+
+A `DECIMAL` field travels in a `DecimalCell` as its unscaled integer, 16 bytes up to 38 digits and 32
+above, and its field's type names the precision and scale it is read under. A JSON subscription row
+writes the decimal as an unquoted number with every digit of its scale, such as `19.90`. In a
+subscription predicate, `price = PARSE::<DECIMAL<10, 2>>('19.9')` compares the field with the exact
+decimal 19.90. To name one branch of a decimal key, use the key's text in
+`DESCRIBE RELAY … WHERE (price = '19.9')`.
 
 Persistent administrative commands carry a stable execution reference. The cluster binds that
 reference to the authenticated owner, selected domain, and semantic command, continues admitted
@@ -273,7 +284,9 @@ exposes it as `Client::open_ingestor`; see [Client Library](client-library.md#pr
 - When the session ends, its producers detach. Admitted batches continue through the graph with
   nobody left to answer them, so a client reports them as of unknown outcome. The Rust client keeps
   the producer handle and restores a fresh attachment if the domain generation and endpoint
-  contract still match; it does not resend those uncertain batches.
+  contract still match; it does not resend those uncertain batches. A batch the server holds nothing
+  of, because it was never sent or was refused as its producer's attachment ended, stays with the
+  handle: the client reopens the session for it and sends it on the fresh attachment.
 
 ## Emitter consumers
 
@@ -560,6 +573,12 @@ source lifetime, committed control revision or captured row set refuses a resume
 [the protocol](./client-session-protocol.md#state-inspection-envelope) for wire ownership and reply
 bounds. A WASM processor state read returns the same envelope with typed guest-state facts per
 unit; see [WASM State And Recovery](./wasm-state.md#observability).
+
+`DELETE ... STATE` returns the typed `CommandOutcome.state_change` report: what the statement changed
+in each partition and the branches it could not change. A session that ends while the statement runs
+cancels it, as `CANCEL AFTER` and Ctrl-C do, and what it changed by then stays changed. See
+[Changing State](./state-inspection.md#changing-state) and [State Change
+Report](./client-session-protocol.md#state-change-report).
 
 ## Listener Lifetimes
 

@@ -748,7 +748,8 @@ impl SessionShared {
     }
 
     /// Serves a cancel request. The cancel itself is answered first; the target's own terminal
-    /// reply follows it, unless the target was answered in the meantime.
+    /// reply follows it, unless the target was answered in the meantime. That reply says the target
+    /// was cancelled, or is the target's own when the target answers its cancellation itself.
     async fn cancel(&self, request_id: RequestId, cancel: CancelRequest) {
         if self.in_flight.lock().entries.contains_key(&request_id) {
             let rejection = RequestRejected {
@@ -798,6 +799,8 @@ impl SessionShared {
                 CancellationStage::BeforeAdmission
             }
             CancelledStage::AfterAdmission => CancellationStage::AfterAdmission,
+            // The target ends itself and replies with what it did.
+            CancelledStage::CalledOff => return,
         };
         let cancelled = ReplyBody::Cancelled(RequestCancelled { stage });
         self.finish_with(target, cancelled).await;
@@ -805,7 +808,7 @@ impl SessionShared {
 
     /// Ends every request still in flight when the session ends. A request not yet admitted is
     /// decided cancelled, so it never begins an effect after its client is gone; an admitted one
-    /// runs to its end without a reply.
+    /// runs to its end without a reply, which comes soon for one that answers its own cancellation.
     fn abandon_in_flight(&self) {
         let abandoned = std::mem::take(&mut *self.in_flight.lock());
         for entry in abandoned.entries.into_values() {
@@ -1696,7 +1699,7 @@ fn encode_presented_state_reply(
         return reply.encode(limits);
     };
     state.result = nervix_client_wire::StateInspectionResult::Rejected(
-        nervix_models::StateInspectionRejection::ReplyTooLarge,
+        nervix_models::StateInspectionRejection::ReplyTooLarge.into(),
     );
     outcome.message = match format {
         Some(nervix_models::InspectionFormat::Json) => state.to_json(),

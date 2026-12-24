@@ -32,7 +32,7 @@ use nervix_interconnect::{
     RemoteOperationSubject,
 };
 use nervix_models::{ClusterNodeName, CoordinationIdentity, DomainName, NodeUnitRef};
-use nervix_primitives::time::sleep;
+use nervix_primitives::time::{sleep, timeout_at};
 use tracing::{info, warn};
 
 use super::session_service::SessionServiceImpl;
@@ -88,13 +88,46 @@ impl SessionServiceImpl {
     }
 
     /// Engages the hold another node asks this one to keep.
+    ///
+    /// Only the leader coordinates planned moves, so the hold of one waits until this node sees the
+    /// asking node leading: a leader asks as soon as it leads, and this node can learn of its
+    /// election later. A node that is not seen leading before the time it asked the hold for ends
+    /// is refused. The asking node's own end of its request ends the wait too, since the transport
+    /// then drops this answer.
     pub(in crate::application) async fn engage_requested_entity_gate(
         &self,
         request: &RemoteEntityGateRequest,
         lease: EntityGateLease<'_>,
     ) -> Result<(), RemoteOperationFailure> {
         if request.purpose == EntityGatePurpose::OwnershipHandoff {
-            self.require_leading_coordinator(&request.coordination, &request.domain)?;
+            #[cfg(feature = "testing")]
+            self.inner
+                .runtime
+                .fault_injection()
+                .pause_planned_move_hold_request_if_armed(
+                    &request.domain,
+                    self.inner.consensus.local_node_id(),
+                )
+                .await;
+            let seen_leading = nervix_primitives::declare_timer!(
+                deadline,
+                "Bounds the wait for a coordinator this node does not see leading by the time it \
+                 asked the hold for",
+                timeout_at(
+                    lease.deadline,
+                    self.wait_for_leading_coordinator(
+                        request.coordination.coordinator(),
+                        &request.domain,
+                    ),
+                )
+            )
+            .await;
+            match seen_leading {
+                Ok(observed) => observed?,
+                Err(_elapsed) => {
+                    self.require_leading_coordinator(&request.coordination, &request.domain)?;
+                }
+            }
         }
         self.inner
             .runtime
@@ -134,11 +167,13 @@ impl SessionServiceImpl {
         {
             if runtime.begin_ownership_hold_end(coordination) {
                 let service = self.clone();
-                self.inner.service_tasks.spawn(async move {
-                    service
-                        .end_ownership_hold_once_settled(hold, settled_at)
-                        .await;
-                });
+                self.inner
+                    .hold_endings
+                    .spawn(&self.inner.drain_support_shutdown, async move {
+                        service
+                            .end_ownership_hold_once_settled(hold, settled_at)
+                            .await;
+                    });
             }
             return Ok(());
         }
@@ -217,8 +252,9 @@ impl SessionServiceImpl {
         running == committed
     }
 
-    /// Waits until `hold` may end, and ends it. The node's stop ends the wait, and every hold with
-    /// it.
+    /// Waits until `hold` may end, and ends it. A stopping node goes on waiting while it saves and
+    /// moves its work, which the hold can keep in motion; terminal teardown ends the wait, and every
+    /// hold with it.
     async fn end_ownership_hold_once_settled(&self, hold: OwnershipHold, settled_at: u64) {
         let mut applied = self.inner.consensus.subscribe_applied();
         let mut progress = self.inner.application_progress.observer();

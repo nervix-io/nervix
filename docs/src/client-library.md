@@ -133,6 +133,17 @@ and the cause from the frame beneath it. The client decides retries, session rec
 uncertainty from those typed contexts, and a caller needs no text to decide either; `{report:#}`
 renders the whole chain for display.
 
+A panic in a task the client runs for the session, such as its exchange reader, an upload's or a
+restore's feeder, or a follower that restores subscriptions, consumers, producers or a clock,
+poisons the session. Every call waiting on the session, the events waits included, and every later
+call on it fails with `ClientError::Fatal`, which names the task, and `Client::poisoned_by` reports
+it. A producer refuses a new batch with `ProducerError::Fatal`, which has that failure beneath it,
+and still hands out the outcome of each batch it already held. The client never ends the process and
+installs no panic hook; a panic in a call the application itself awaits keeps unwinding into the
+application, as Rust panics do. A fatal failure is never expected, because it is a defect in the
+client: stop the process once one is reported. The [host
+bindings](./client-host-bindings.md#fatal-client-errors) poison a session the same way.
+
 `ConnectOptions` also owns `retry_backoff` and `retry_max_backoff` (100 ms and 1 s by default),
 `restoration_backoff` and `restoration_max_backoff` (1 s and 30 s), positive subscription
 record/frame retention and aggregate retention multipliers, upload, restore and request frame queue
@@ -279,20 +290,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 A subscription delivers typed rows against the schema its subscribe reply announced. A cell is a
 `wire::CellView` of its field's exact type: a `DATETIME` is a `Timestamp`, and a `DURATION` a
-`DurationValue`, whose `nanoseconds()` is its signed 64-bit count.
-`SubscriptionRowsEvent::display_lines()` renders each row as one JSON object, prefixed with its
-branch key as `key=<object> payload=<object>` on a parametrized relay. A sensitive field
-reads `"<masked>"`, and a duration uses its literal, such as `"1h 30m"`. The other subscription
-events report rows a dropping subscription could not deliver, rows it skipped, and the end of the
-subscription with its reason. `RelayChanged` means the relay was redefined and the announced schema
-no longer describes its rows. `RelayRemoved` means the relay or its domain no longer exists. The end is the
-last event of that subscription, and the client never opens it again on its own, because a new
-session would not change why it ended. `Client::subscription_lifecycle(&name)` reads it as `Ended`
-from the moment the end arrives until you subscribe again under the same name, which opens a new
-generation that announces the relay's current schema, or unsubscribe, which completes without a
-request and releases the name. An end whose session ended before you read it is still reported,
-once, after the events that session left unread are dropped; a subscription whose events overflowed
-reports the overflow as its last event instead. See [Sessions](sessions.md#subscription-lifecycle).
+`DurationValue`, whose `nanoseconds()` is its signed 64-bit count. A `DECIMAL` is a
+`DecimalCellView`: `unscaled()` counts units of the field's last digit, so `19.90` under scale 2 is
+`1990`, and `value(ty)` reads it under the `DecimalType` its field declares, as a `DecimalValue`
+whose text is canonical. `SubscriptionRowsEvent::display_lines()` renders each row as one JSON
+object, prefixed with its branch key as `key=<object> payload=<object>` on a parametrized relay. A
+sensitive field reads `"<masked>"`, a duration uses its literal, such as `"1h 30m"`, and a decimal
+is text with every digit of its scale, such as `"19.90"`. The other subscription events report rows
+a dropping subscription could not deliver, rows it skipped, and the end of the subscription with its
+reason. `RelayChanged` means the relay was redefined and the announced schema no longer describes
+its rows. `RelayRemoved` means the relay or its domain no longer exists. The end is the last event
+of that subscription, and the client never opens it again on its own, because a new session would
+not change why it ended. `Client::subscription_lifecycle(&name)` reads it as `Ended` from the moment
+the end arrives until you subscribe again under the same name, which opens a new generation that
+announces the relay's current schema, or unsubscribe, which completes without a request and releases
+the name. An end whose session ended before you read it is still reported, once, after the events
+that session left unread are dropped; a subscription whose events overflowed reports the overflow as
+its last event instead. See [Sessions](sessions.md#subscription-lifecycle).
 
 A subscription the server acknowledged, and did not end, outlives its session. When the session
 ends, `next_subscription()` reports `Interrupted`, the gap before the subscription opens again, and
@@ -577,6 +591,10 @@ waiting to be restored, and the next read tries again. Only `ClientError::Sessio
 stream: the session ended and the client knows no server to open another on, as happens to a
 client built with `Client::from_channel` that has not been redirected.
 
+A read may be dropped at any time, for example when another branch of a `select!` completes first,
+and so may any other call. A session such a call had already opened is still restored completely:
+the client goes on to open every subscription, clock, producer and consumer it holds there.
+
 ## Producers
 
 `Client::open_ingestor(domain, ingestor, expected_fields, limits)` attaches a producer to a
@@ -626,7 +644,9 @@ batch as the canonical stream the server accepts after checking it against the p
 row limit; `ProducerBatch::from_arrow_ipc` takes a stream the application already wrote.
 `Producer::arrow_schema` names the Arrow type of each field; a `DURATION` is `Duration(Nanosecond)`,
 built as a `DurationNanosecondArray` of signed counts, and a delivery's `record_batch` holds the
-same.
+same. A `DECIMAL<p, s>` is `Decimal128(p, s)` up to 38 digits and `Decimal256(p, s)` above, built as a
+`Decimal128Array` or `Decimal256Array` of unscaled integers that carries those digits; a batch whose
+column has other digits, or a value with more digits than `p`, is refused.
 
 `send` waits for credit, submits the batch, and returns its terminal outcome. `submit` returns once
 the producer holds the batch, and `rejoin` waits for that submission's outcome. A submission keeps
@@ -636,23 +656,29 @@ future never loses the batch or its outcome: `pending_submissions()` lists every
 producer holds with its outcome once it has one, `rejoin` resumes the wait without sending the batch
 again, and `release` lets go of a submission and its credit.
 
-The client sends a batch again only when the server refused it temporarily, as `Suspended` or
-`Busy`, after the ingestor's declared backoff, and it waits while the producer's admission is
-suspended. It never replays a batch that failed or whose outcome is unknown. A batch that was sent
-when the session ended is reported as `OutcomeUnknown` with `SubmissionUncertainty::SessionLost`,
-and one still waiting to be sent as not admitted. `Producer::admission()` tells whether batches are
-admitted now and `Producer::end()` how the producer ended: `Closed`, `Ended` with the server's
-reason, or `ReopenRequired`. The same handle restores an attachment after reconnect only when the
-domain generation, endpoint contract, schema, policy and credit grant still match. `connection()`
-reports active, interrupted, restoring, reopen required or closed. A restoration the session
-refuses for now stays restoring and waits as a subscription's does: for the server's announcement
-when the refusal says one follows, for another of its requests to be answered when the session had
-too many in flight, and otherwise for a declared retry of the restoration backoff; closing the
-producer ends that wait at once. A changed or removed endpoint
-requires the application to open another producer. `close` takes the producer by reference and
-releases its attachment from a task of its own, so a caller that stops waiting still releases it;
-a second close, or a close while the producer waits to be restored, returns at once. Dropping a
-producer closes it without waiting.
+The producer keeps a batch until the server admits it. While admission is suspended the batch waits,
+and one the server refused as `Suspended`, `Busy` or `Draining` is sent again after the ingestor's
+declared backoff. When the attachment ends first, because the session was lost, the ingestor moved
+to another node or its node stopped, the producer sends the batch on its next attachment. The client
+restores the session for such a batch by itself, without another call, and this wait has no limit of
+its own. `NotAdmitted` therefore reports a batch the server cannot take as it is, `InvalidBatch` or
+`CreditExceeded`, or a batch whose producer ended before the server took it, `ProducerEnded`: the
+application closed or dropped the producer, it needs a new open, the client knows no server to
+restore the session on, or a fatal failure of the client ended the session, which the outcome's
+message then names. The client never replays a batch that failed or whose outcome is unknown. A
+batch that was sent when the session ended, also through a fatal failure, is reported as
+`OutcomeUnknown` with `SubmissionUncertainty::SessionLost`. `Producer::admission()` tells whether
+batches are admitted now and `Producer::end()` how the producer ended: `Closed`, `Ended` with the
+server's reason, or `ReopenRequired`. The same handle restores an attachment after reconnect only
+when the domain generation, endpoint contract, schema, policy and credit grant still match.
+`connection()` reports active, interrupted, restoring, reopen required or closed. A restoration the
+session refuses for now stays restoring and waits as a subscription's does: for the server's
+announcement when the refusal says one follows, for another of its requests to be answered when the
+session had too many in flight, and otherwise for a declared retry of the restoration backoff;
+closing the producer ends that wait at once. A changed or removed endpoint requires the application
+to open another producer. `close` takes the producer by reference and releases its attachment from a
+task of its own, so a caller that stops waiting still releases it; a second close, or a close while
+the producer waits to be restored, returns at once. Dropping a producer closes it without waiting.
 
 ## Emitter Consumers
 
@@ -735,6 +761,13 @@ reasons when a value is undetected. A selector that matches no nodes returns an 
 selector error on an individual node leaves its diagnostic on the outcome. See
 [Selecting nodes](placement.md#selecting-nodes).
 
+## Read The Cluster Status
+
+`CommandOutcome::cluster_status` says, after `SHOW CLUSTER STATUS`, which committed graphs the node
+that answered has loaded. `graphs.loaded_revision` is `None` while it has loaded none since it
+started and runs no graph. `graphs.refused` names a newer revision whose graphs it could not load,
+with the domain that does not build and the reason. The rest of the status is in the message.
+
 ## Read Drop And Stop Reports
 
 `CommandOutcome::drop_report` says what dropping entities discarded, after a `DROP` or the `COMMIT` of
@@ -754,6 +787,29 @@ every other command, and for a `STOP` that was refused or cancelled.
 
 The outcome's message renders the same values, so a program reads the fields and shows the message.
 An outcome recovered under its execution reference keeps both.
+
+## Read What A State Change Did
+
+`CommandOutcome::state_change` says what a `DELETE ... STATE <table>` changed. It is present for every
+such statement that began, also when it was cancelled or failed on part of the table, and `None` for
+every other command and for a statement refused before it changed anything. The `StateChangeReport`
+names the graph node, the `StateTable` and the `StateChangeOperation`. Its `partitions` hold one
+`PartitionStateChange` for each `Unit` of the graph node, in their order, with its
+`StateChangeCounts` (branches examined and changed, rows changed, and rows left alone because a
+message that brought them is still in flight) and a `PartitionChangeOutcome`: `Applied`, `Cancelled`
+with its `StateChangeCancellation`, or `Failed` with its `StateChangeFailure`. `failed_branches`
+names the first hundred branches on which the change went wrong, by fingerprint, and
+`FailedBranchChanges::not_shown` counts the others. `is_applied` says whether every partition was
+changed as asked, and `totals` adds the counts up.
+
+The outcome's disposition is `Completed` only when every partition was changed; otherwise it is
+`Failed`, and what the report counts as changed stays changed. Cancelling the call through
+`execute_prepared_with_cancellation` ends the statement on the server, and the call returns the
+outcome with its report rather than `UncertainCommand`. The server records nothing about the
+statement, so its execution reference recovers no outcome: when a session is lost, the client repeats
+the statement on the next one, where it runs again on the rows that match then, and the report counts
+that run alone. [Changing State](state-inspection.md#changing-state) owns what the statement
+guarantees.
 
 ## Transaction Handles And Attach
 
@@ -882,23 +938,29 @@ rejected read changes no binding or preview.
 
 ## Typed State Reads
 
-Execute `SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES LIMIT 10 FORMAT JSON;`.
-Read `outcome.state`, match `StateInspectionResult::Page` or `Rejected`, then visit units, sections
-and `frame.batch()` using each section's schema. `counts` describe the complete selected cut;
-`continuation` resumes bounded pages. Typed cells preserve sensitivity, integer widths, float bits,
-datetime and duration nanoseconds and bytes. `state.to_json()` and `state.display_text()` render the same value.
-`SHOW DEDUPLICATOR ... STATE`, `SHOW REORDERER ... STATE`, `SHOW CORRELATOR ... STATE` and
-`SHOW WINDOW PROCESSOR ... STATE` fill the same page with their own sections, described in
-[Runtime Nodes](processors.md#inspect-remembered-keys); [State Inspection](state-inspection.md)
-describes how every read is answered.
+Execute `SHOW RELAY events MATERIALIZED STATE record WHERE state.id = 71 LIMIT 10 FORMAT JSON;`.
+Read `outcome.state`, match `StateInspectionResult::Table`, `StateInspectionResult::Page`, or
+`StateInspectionResult::Rejected`. For the six flat state-table statements (materialized relays,
+deduplicators, reorderers, correlators, window processors and inferencers), `StateTablePage`
+exposes the `table` name, scoped `columns` (`Partition`, `Branch`, `State`, and on a reorderer's
+`pending` table `OrderingKey`, the fields of the key each held row is ordered by), unparametrized
+`frames` matching `table.row_schema()`, returned `rows`, and optional `continuation`. Read a column
+by its scope: an `OrderingKey` column may share its name with a `State` column. Typed cells
+preserve sensitivity, integer widths, float bits, datetime and duration nanoseconds, every
+digit of a decimal, and bytes.
+`state.to_json()` and `state.display_text()` render the same value. Unfiltered totals and resident
+memory remain in `DESCRIBE`. See [Runtime Nodes](processors.md#inspect-remembered-keys) and
+[State Inspection](state-inspection.md).
 
 `SHOW WASM PROCESSOR guest STATE FOR ALL BRANCHES LIMIT 10;` fills the same envelope with typed WASM
 guest-state facts instead of row sections: the page's `wasm_binding` holds the pinned module, and
 each unit's `wasm` holds its `WasmUnitStateInspection` with the default generation, the latest reset
 with its request reference, scope, phase, reason, generation and readiness, the complete counts of
-selected entries, checkpoint stages and recovery outcomes, and the returned `branches` in branch
-order. Each branch entry names its opaque fingerprint, absent for the unparametrized execution, and
-carries its current-lifetime checkpoint, its recorded recovery, or both.
+selected entries, of the branches whose copies lag or whose latest save failed, and of recovery
+outcomes, the newest published and persisted revision with each replica's, and the returned
+`branches` in branch order. Each branch entry names its opaque fingerprint, absent for the
+unparametrized execution, and carries how far the saves and copies of its current lifetime have
+come, its recorded recovery, or both.
 
 Use `Client::execute_with_wasm_state_records` to consume each typed record as it arrives without
 assembling a page. The callback runs on the session reader, so keep it short. A terminal refusal
@@ -915,9 +977,10 @@ Match `StateInspectionEntity::DomainNode` to access the domain and graph-node re
 materialized-state observation.
 
 `SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
-identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
-`tensor_2` and subsequent sections carry input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values. The whole values cell is redacted when any input or branch-key field is sensitive.
+identifies each returned branch publication and its persistence/replica progress; the `state`
+section carries one row per branch with one column per field of the inferencer's state schema,
+typed as the schema declares it, with bit-exact `F32` values. A field declared sensitive is a
+redacted cell, and every field's cell is redacted when any input or branch-key field is sensitive.
 See [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
 The other libraries read the same envelope through their own typed inspection objects, which

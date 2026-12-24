@@ -24,6 +24,7 @@ use std::ops::{BitAnd, BitOr, BitXor, Not};
 use arrow_schema::{DataType, Field, TimeUnit};
 use error_stack::Report;
 use meticulous::OptionExt as _;
+use nervix_models::DecimalType;
 use nervix_primitives::sync::StdArc;
 
 use crate::{
@@ -37,6 +38,7 @@ use crate::{
     program::{BinaryOp, CastFailure, DatetimeFunction, Expr, FunctionName, SpannedExpr, UnaryOp},
     regexp::{RegexpCall, RegexpFunction},
     text_search::ContainsAnyCall,
+    total::{TotalFunction, require_total_result},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -361,11 +363,13 @@ pub enum BuiltinLowering {
     ListRange,
     ListMin,
     ListMax,
-    Mean,
+    /// `mean` over one list, returning the type its call settled on.
+    Mean(DataType),
     ListArithmetic(ListArithmetic),
     Dot,
     Distance,
-    Sum,
+    /// `sum` over one list, returning the type its call settled on.
+    Sum(DataType),
     Last,
     First,
     Count,
@@ -472,12 +476,13 @@ impl RegisterType {
             | Self::Utf8
             | Self::Binary
             | Self::Datetime
-            | Self::Duration => true,
+            | Self::Duration
+            | Self::Decimal(_) => true,
         }
     }
 
-    /// Whether `<`, `<=`, `>` and `>=` compare values of this type: numbers, `STRING`, `DATETIME`
-    /// and `DURATION`.
+    /// Whether `<`, `<=`, `>` and `>=` compare values of this type: numbers, `STRING`, `DATETIME`,
+    /// `DURATION` and `DECIMAL`.
     pub fn is_ordered(self) -> bool {
         match self {
             Self::UInt8
@@ -492,7 +497,8 @@ impl RegisterType {
             | Self::Float64
             | Self::Utf8
             | Self::Datetime
-            | Self::Duration => true,
+            | Self::Duration
+            | Self::Decimal(_) => true,
             Self::Boolean | Self::Binary | Self::Generic => false,
         }
     }
@@ -754,6 +760,23 @@ impl BinaryOp {
             _ => None,
         }
     }
+
+    /// Whether the operator compares its operands: an ordering or an equality.
+    pub(crate) const fn is_comparison(self) -> bool {
+        match self {
+            Self::Gt
+            | Self::Lt
+            | Self::GtEq
+            | Self::LtEq
+            | Self::Eq
+            | Self::NotEq
+            | Self::IsDistinctFrom
+            | Self::IsNotDistinctFrom => true,
+            Self::Add | Self::Sub | Self::Mul | Self::Div | Self::Rem | Self::And | Self::Or => {
+                false
+            }
+        }
+    }
 }
 
 pub const fn binary_descriptor(op: BinaryOp) -> BinaryDescriptor {
@@ -899,13 +922,17 @@ pub const fn binary_arm_execution(op: BinaryOp) -> ArmExecution {
     }
 }
 
-/// How a conditional arm executes a cast: a cast that reads or writes text parses or formats
-/// every row, while every other cast is a vectorized conversion.
+/// How a conditional arm executes a cast. Conversions that format or read decimal digits run
+/// only for selected rows.
 pub const fn cast_arm_execution(input: RegisterType, target: RegisterType) -> ArmExecution {
-    if matches!(input, RegisterType::Utf8) || matches!(target, RegisterType::Utf8) {
-        ArmExecution::SelectedRows
-    } else {
-        ArmExecution::WholeBatch
+    match (input, target) {
+        (RegisterType::Utf8, _)
+        | (_, RegisterType::Utf8)
+        | (RegisterType::Decimal(_), RegisterType::Float32 | RegisterType::Float64)
+        | (RegisterType::Float32 | RegisterType::Float64, RegisterType::Decimal(_)) => {
+            ArmExecution::SelectedRows
+        }
+        _ => ArmExecution::WholeBatch,
     }
 }
 
@@ -940,11 +967,11 @@ pub const fn builtin_arm_execution(lowering: &BuiltinLowering) -> ArmExecution {
         | BuiltinLowering::ListRange
         | BuiltinLowering::ListMin
         | BuiltinLowering::ListMax
-        | BuiltinLowering::Mean
+        | BuiltinLowering::Mean(_)
         | BuiltinLowering::ListArithmetic(_)
         | BuiltinLowering::Dot
         | BuiltinLowering::Distance
-        | BuiltinLowering::Sum
+        | BuiltinLowering::Sum(_)
         | BuiltinLowering::Last
         | BuiltinLowering::First
         | BuiltinLowering::Count
@@ -1177,8 +1204,8 @@ pub const fn builtin_semantics_for_lowering(lowering: &BuiltinLowering) -> Opera
         | BuiltinLowering::NormalizeNfc
         | BuiltinLowering::Round
         | BuiltinLowering::Sqrt
-        | BuiltinLowering::Sum
-        | BuiltinLowering::Mean
+        | BuiltinLowering::Sum(_)
+        | BuiltinLowering::Mean(_)
         | BuiltinLowering::ListArithmetic(_)
         | BuiltinLowering::Dot
         | BuiltinLowering::Distance
@@ -1793,18 +1820,28 @@ fn builtin_output_type(
                 "item", element, false,
             ))))
         }
-        BuiltinLowering::ListMin | BuiltinLowering::ListMax | BuiltinLowering::Mean => {
+        BuiltinLowering::ListMin | BuiltinLowering::ListMax => {
             require_builtin_arity_exact(function, arg_types, 1, span.clone())?;
             let element =
                 list_element_type(function, &arg_types[0], ListElements::Scalar, span.clone())?;
             let input = require_supported_register_type(function, &element, span.clone())?;
-            if let BuiltinLowering::Mean = lowering {
-                require_numeric_arg(function, input, span)?;
-                Ok(DataType::Float64)
-            } else {
-                list_statistics::require_ordered_elements(function, &element, input, span)?;
-                Ok(element)
-            }
+            list_statistics::require_ordered_elements(function, &element, input, span)?;
+            Ok(element)
+        }
+        BuiltinLowering::Mean(result) => {
+            require_builtin_arity_exact(function, arg_types, 1, span.clone())?;
+            let element =
+                list_element_type(function, &arg_types[0], ListElements::Scalar, span.clone())?;
+            let input = require_supported_register_type(function, &element, span.clone())?;
+            require_numeric_arg(function, input, span.clone())?;
+            require_total_result(
+                TotalFunction::Mean,
+                function.as_str(),
+                &element,
+                result,
+                span.into(),
+            )?;
+            Ok(result.clone())
         }
         BuiltinLowering::Count => {
             require_builtin_arity_exact(function, arg_types, 1, span.clone())?;
@@ -1822,13 +1859,20 @@ fn builtin_output_type(
             list_element_type(function, &arg_types[0], ListElements::Any, span)
         }
         BuiltinLowering::ListShape(function) => function.output_type(arg_types, span.into()),
-        BuiltinLowering::Sum => {
+        BuiltinLowering::Sum(result) => {
             require_builtin_arity_exact(function, arg_types, 1, span.clone())?;
             let element =
                 list_element_type(function, &arg_types[0], ListElements::Any, span.clone())?;
             let input = require_supported_register_type(function, &element, span.clone())?;
-            require_numeric_arg(function, input, span)?;
-            Ok(element)
+            require_numeric_arg(function, input, span.clone())?;
+            require_total_result(
+                TotalFunction::Sum,
+                function.as_str(),
+                &element,
+                result,
+                span.into(),
+            )?;
+            Ok(result.clone())
         }
         BuiltinLowering::Regexp(call) => {
             require_builtin_arity_exact(function, arg_types, call.function.arity(), span.clone())?;
@@ -2020,6 +2064,16 @@ pub fn binary_output_type(
     if let Some(arithmetic) = TemporalArithmetic::of_types(op, left_type, right_type) {
         return Some(arithmetic.output().data_type());
     }
+    // Two decimals compare by the numbers they hold, whatever the digits of each, and take no
+    // other operator; a decimal and a value of another type take none.
+    match (
+        DecimalType::of_arrow(left_type),
+        DecimalType::of_arrow(right_type),
+    ) {
+        (Some(_), Some(_)) if op.is_comparison() => return Some(DataType::Boolean),
+        (Some(_), _) | (_, Some(_)) => return None,
+        (None, None) => {}
+    }
     let descriptor = binary_descriptor(op);
     let output = descriptor.output_type(left_type, right_type)?;
     if matches!(
@@ -2042,6 +2096,16 @@ pub fn binary_output_type(
         }
     }
     Some(output)
+}
+
+/// Whether a value of `data_type` is or holds a `DECIMAL`: the type itself, or the element beneath
+/// every list level.
+pub(crate) fn holds_decimal(data_type: &DataType) -> bool {
+    let mut current = data_type;
+    while let DataType::List(field) | DataType::FixedSizeList(field, _) = current {
+        current = field.data_type();
+    }
+    DecimalType::of_arrow(current).is_some()
 }
 
 fn is_supported_type(data_type: &DataType) -> bool {

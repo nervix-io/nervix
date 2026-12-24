@@ -26,14 +26,16 @@ fn definition<'src>()
         .then_ignore(kw(Identifier::Path))
         .then(string_lit())
         .then(request_headers().or_not())
+        .then(response_arms(HttpResponseReader::Emitter))
         .then_ignore(kw(Identifier::Mode))
         .then(mode())
         .map(
-            |((((client, method), path), headers), mode)| HttpRequestEmitter {
+            |(((((client, method), path), headers), responses), mode)| HttpRequestEmitter {
                 client,
                 method,
                 path,
                 headers: headers.unwrap_or_default(),
+                responses,
                 mode,
             },
         )
@@ -64,7 +66,8 @@ pub(super) fn request_body<'src>(
     choice((encoded, absent)).boxed()
 }
 
-/// `SET METHOD '<method>'`, `SET PATH '<path>'`, `SET HEADERS { … }`, `DROP HEADERS` or
+/// `SET METHOD '<method>'`, `SET PATH '<path>'`, `SET HEADERS { … }`, `DROP HEADERS`,
+/// `SET [RESPONSE FORMAT … MAX RESPONSE SIZE …] ON RESPONSE … ON RESPONSE ANY …` or
 /// `SET MODE <mode>`: one part of an `HTTP REQUEST` body.
 pub(super) fn change<'src>()
 -> impl Parser<'src, &'src [Token], HttpRequestEmitterChange, extra::Err<ParseError<'src>>> + Clone
@@ -79,7 +82,10 @@ pub(super) fn change<'src>()
     let publishing = kw(Identifier::Mode)
         .ignore_then(mode())
         .map(HttpRequestEmitterChange::Mode);
-    let set = kw(Identifier::Set).ignore_then(choice((method, path, headers, publishing)));
+    let responses =
+        response_arms(HttpResponseReader::Emitter).map(HttpRequestEmitterChange::Responses);
+    let set =
+        kw(Identifier::Set).ignore_then(choice((method, path, headers, responses, publishing)));
     let drop = kw(Identifier::Drop)
         .ignore_then(kw(Identifier::Headers))
         .to(HttpRequestEmitterChange::DropHeaders);

@@ -17,12 +17,13 @@ their separate contracts. [Cryptography](./cryptography.md#classification-regist
 checksum purposes.
 
 A normal backup pauses each running domain in turn, waits for its intake and acknowledged work to
-drain, then captures its committed configuration, WASM guest checkpoints, Kafka ingestor offsets,
+drain, then captures its committed configuration, WASM guest saves, Kafka ingestor offsets,
 branch lifecycle, fresh materialized relay generations, deduplicator keyspaces and the rows every
 window retains. It resumes that domain before transferring the captured sections into the
 archive. Stopped domains need no pause. `WITHOUT PAUSE` captures the latest published state while
-the domain runs and has crash-consistent rather than quiesced semantics; `WITHOUT STATE` captures
-configuration only. Queued relay batches and acknowledgements remain volatile.
+the domain runs and has crash-consistent rather than quiesced semantics, and captures a domain again
+that changed meanwhile; `WITHOUT STATE` captures configuration only. Queued relay batches and
+acknowledgements remain volatile.
 
 A restore recreates what an archive holds: every domain and user of a cluster archive in a fresh
 cluster, whatever its nodes are named, or one domain beside the domains a cluster already has,
@@ -51,17 +52,24 @@ BACKUP CLUSTER TO './cluster-config.nvxb' WITHOUT STATE;
 - `WITHOUT RESOURCES` preserves logical resource labels and all catalog metadata, including
   checksums and sizes. It omits the version bytes.
 - `WITHOUT STATE` omits runtime state, retains configuration and labels, and takes no domain mutation lease.
-- `WITHOUT PAUSE` includes published runtime checkpoints without pausing a running domain. Its
-  state and configuration need not be from one quiesced cut, and a window restored from it
-  continues as after a crash, without the rows it confirmed after the copy it had published.
+- `WITHOUT PAUSE` includes the state each branch published last, a WASM guest's newest save
+  included, without pausing a running domain. Its state and configuration need not be from one
+  quiesced cut, and a window restored from it continues as after a crash, without the rows it
+  confirmed after the copy it had published. A node reads its guests' saves after its Kafka offsets.
+  A source restored on those offsets can therefore send a guest an input its save already holds, and
+  skips none that a guest of the same node had not saved.
+  A domain that changes while its nodes read it, by a reset, a move, a `STOP` or another statement,
+  is captured again, so the archive never holds state of two different schedules.
 - `TIMEOUT <duration>` bounds each running domain's cut, from the wait for its mutation lease
   through its owners' staging, the cluster's application of the cut's pause included; the resume
   that follows is not bounded. It is valid with the normal quiesced capture, and without it the cut
-  has 60 seconds. Domains are captured in sequence and each receives its own budget. Each remote
-  owner stages its share of a domain's state within that same budget, however long its state takes to stage; a stopped domain's remote owners stage within the
-  budget too, and a `WITHOUT PAUSE` capture's remote owners within the default one, while the
-  leader's own share of those two captures has no deadline. The command's total wait includes all
-  cuts, admission and archive assembly.
+  has the cluster's `DOMAIN_DRAIN_TIMEOUT`, 30 seconds by default. Domains are captured in sequence
+  and each receives its own budget. Each remote owner stages its share of a domain's state within
+  that same budget, however long its state takes to stage; a stopped domain's remote owners stage
+  within the budget too. A `WITHOUT PAUSE` capture has `DOMAIN_DRAIN_TIMEOUT` for all its attempts
+  together. The leader's own share of those two captures is not cut off at the budget, but the
+  backup fails when it ends later. The command's total wait includes all cuts, admission and archive
+  assembly.
 - The path names a file on the client's machine. A leading `~/` refers to the client user's home
   directory. In the web console it names the file the browser saves the archive as.
 
@@ -84,15 +92,27 @@ expires during the wait, the backup reports the phase where it stopped. After th
 section waits for room to stream for as long as the owning node stays live. A `WITHOUT PAUSE`
 capture takes no lease and reads the latest published checkpoints while the domain runs, and
 reports a live cut even for a stopped domain.
+Once its nodes have read them, it checks whether the domain changed meanwhile, and if it did,
+captures the domain again.
 
 Every state a cut archives comes from the node the domain's schedule names as that placement's
 primary, never from a replica's copy. A cut whose scheduled state owner the cluster does not report
 live fails, and so does a cut whose schedule places such an entity on no node, as when every node
 that could host it is cordoned or down, and a quiesced cut, before it pauses, while a node that
-runs the domain's work is not reported live, so the archive of a quiesced or stopped cut never
-lacks a placement's state.
-A `WITHOUT PAUSE` capture holds no lease, and a placement that failover or relocation moves while it
-runs can be left out. Send the backup again once the node is back, or once failover has moved its
+runs the domain's work is not reported live, so an archive never lacks a placement's state.
+
+A backup can be sent while a parametrizer's [partition count
+changes](./partitioned-branches.md#repartitioning). Neither the backup nor its pause waits for the
+branches that still have to move. A quiesced cut holds every branch, those on their way between two
+partitions included, and the change goes on when the domain runs again. A `WITHOUT PAUSE` capture
+does not notice such a branch. Its archive can lack it, and a restore then begins the branch anew.
+Take such a backup once `DESCRIBE PARAMETRIZER` reports no previous partitions.
+
+A `WITHOUT PAUSE` capture holds no lease, so failover or a relocation can move a placement while it
+runs. Nothing it read by then counts, and it captures the domain where its placements are now. A
+domain that goes on changing until its budget ends fails the backup, which names the last change;
+send it again once the domain stops changing, or without `WITHOUT PAUSE`. After a refusal over a
+node, send the backup again once the node is back, or once failover has moved its
 placements; with replicas, failover promotes one as soon as the failed cut has released its lease.
 
 The cut captures every kind of runtime state the archive holds: WASM guest saves, Kafka ingestor
@@ -101,6 +121,14 @@ every window retains and each inferencer branch's published tensors. Each owner 
 node's bulk memory budget is archived within it. [The Quiesced
 Cut](./backup-and-restore-architecture.md#the-quiesced-cut) and [Capture On The
 Owners](./backup-and-restore-architecture.md#capture-on-the-owners) describe each step.
+
+The rows a reorderer holds back are not in the archive yet, although its node and replicas save
+them. A quiesced cut waits until the reorderer has released them, as it waits for every message in
+motion, or fails at its `TIMEOUT`. An archive taken `WITHOUT PAUSE` lacks the rows held at that
+moment, and the archive of a domain whose stop was enforced lacks the rows of its last snapshot.
+Such a row is in the restored domain only when its source sends it again, as a Kafka source does
+for every message that was not acknowledged. [Graceful Lifecycle
+05](https://app.clickup.com/t/86bd1jrzn) adds these rows to the archive.
 
 An unavailable emitter keeps its publish and ACK counts outstanding until `TIMEOUT` expires; the
 failed backup reports those counts and resumes the domain. A leader change during a cut refuses
@@ -427,7 +455,7 @@ cluster.
   `SHOW CREATE` prints each restored model as it printed it in the source. `WITHOUT STATE` retains
   these labels; the target cluster's committed acceptance limits still apply to restore.
 
-A restore stages the archive's compatible branch lifecycle, WASM guest checkpoints, Kafka
+A restore stages the archive's compatible branch lifecycle, WASM guest saves, Kafka
 positions, materialized relay checkpoints, deduplicator keyspaces, windows and inferencer tensors on
 every newly assigned owner and replica after its models are scheduled. Each node validates the complete staged
 set and durably selects it at once, so its readers see either the complete previous set or the
@@ -588,7 +616,7 @@ sweep count change when a sweep completes, and read zero until the first sweep c
 | `nervix_restore_staging_bytes` | Current unpublished checkpoint key and value bytes |
 | `nervix_restore_staging_keys` | Current unpublished checkpoint key count |
 | `nervix_restore_staging_limit_bytes` | Unpublished checkpoint allowance, as configured or derived from the database volume at startup |
-| `nervix_restore_staging_reclaimed_bytes_total` | Checkpoint key/value bytes maintenance removed since node start: unpublished and unreferenced active data that completed sweeps removed, released chunk sets it reclaimed outside a sweep, and the chunk sets a newer checkpoint replaced, which its header switch removes and the next maintenance round reports |
+| `nervix_restore_staging_reclaimed_bytes_total` | Checkpoint key/value bytes maintenance removed since node start: unpublished and unreferenced active data that completed sweeps removed, chunk sets it reclaimed outside a sweep because their last hold was released or a purge removed their checkpoint, and the chunk sets a newer checkpoint replaced, which its header switch removes and the next maintenance round reports |
 | `nervix_restore_staging_sweeps_total` | Completed sweeps since node start |
 | `nervix_restore_keyspaces_disk_bytes` | SST allocation of shared checkpoint and publication keyspaces |
 
@@ -890,17 +918,17 @@ arrives.
 A running domain's state of the same kinds can be read without an archive: the `SHOW ... STATE`
 statements return a materialized relay's rows with their watermarks, a deduplicator's keys with
 `seen_at`, a window's retained inputs with their argument columns, an inferencer's tensors and a
-WASM processor's checkpoint facts, each from the owner of its unit, while an archive holds the
+WASM processor's guest-state facts, each from the owner of its unit, while an archive holds the
 durable copy. See [State Inspection](state-inspection.md). Kafka domain offsets and the branch
 lifecycle are archived but not inspected.
 
-Inferencer `state.bin` concatenates tensors in `STATE` declaration order and each tensor's values
-in row-major order. Each value is its four little-endian IEEE-754 F32 bits. Shapes remain in the
+Inferencer `state.bin` concatenates the state fields in the state schema's field order and each
+field's values in row-major order. Each value is its four little-endian IEEE-754 F32 bits. Shapes remain in the
 descriptor; scalar shape `[]` holds one value. Positive axes and checked products must agree with
 the exact section length. Signed zero, infinities and NaN payloads are preserved without model
 execution or numeric normalization. Restore refuses a different model/schema fingerprint, shape,
 branch key or incarnation before installing state. `WITHOUT STATE` on either side omits restored
-tensors, so new branches use `INITIAL`; both `RESUME` and a normal `START` preserve installed tensors.
+tensors, so new branches use `INITIALIZE`; both `RESUME` and a normal `START` preserve installed tensors.
 
 The `<unit>` path portion is `single`, `partition/<number>`, or `instance/<number>`. The record
 descriptor carries the same typed unit; sections of separate units of one entity have distinct
@@ -951,7 +979,7 @@ its format version, each a little-endian 16-bit integer. The rest is an
 | Users | 2 | 3 | Captured label policy and each user's name, exact labels and typed PBKDF2-HMAC-SHA-512 credential with validated iterations, 128-bit salt and 64-byte digest |
 | Domain | 3 | 3 | Domain labels, pace, lifecycle status, start count, the point the latest start began from, the committed clock mapping, the logical instant the clock had reached, and each declared resource with its next version number and labels |
 | Resource version | 4 | 1 | The version's domain, resource and number, its upload state, and for a published version its checksums, file count, sizes, creation time and creating node |
-| WASM guest state descriptor | 5 | 5 | The scheduled unit, saved branch key, schema fingerprint, guest state generation and checkpoint revision |
+| WASM guest state descriptor | 5 | 5 | The scheduled unit, saved branch key, schema fingerprint, guest state generation and the save's revision |
 | Kafka domain offsets | 6 | 5 | The scheduled unit, ingestor schema fingerprint, optional applied explicit-start generation, and ordered topic and partition positions, expressed as the next offset to consume |
 | Branch lifecycle | 7 | 5 | The scheduled unit, owner kind, schema fingerprint, branch keys, last ingestion times and incarnations in LRU order |
 | Materialized relay descriptor | 8 | 4 | Domain and relay names, scheduled unit, schema fingerprint, revision, ownership fence, branch generation, row count and group count |
@@ -998,7 +1026,7 @@ that compare restored and re-exported state.
 | State section staging on an owner | Charged to the same node staging quota until fetched or released when the coordinator's fetch of the domain's sections ends, and otherwise until the coordinator's run ends or `COMMAND_RETRY_VALIDITY` passes; a Kafka offset or branch lifecycle section reserves the 64 MiB record limit while it is written |
 | One owner's capture inventory | One management reply of at most 68 KiB per owner and domain |
 | Inferencer tensors | One branch at a time, bounded by the declared snapshot-section footprint: live publications retain immutable native tensors; stored checkpoints decode under twice that bound, retain one bound and reuse that charge while staging. Capture reserves twice the footprint plus two 64 KiB blocks for projection and the staged writer's output buffer, one resolved bulk chunk of at least 64 KiB: 192 KiB beside the footprint at the default. Restore streams the raw archive slice through a 64 KiB reader, wrapping identical bits in the native frame under twice the footprint plus that reader and the same output buffer: 128 KiB beside the footprint at the default. |
-| WASM guest save capture | One selected save at a time: `restore_metadata` reserves three times its stored checkpoint size for the inline Fjall value and decoded reader; two 64 KiB bulk buffers cover segmented reads and transfer, and the staged writer's output buffer, one resolved bulk chunk (64 KiB at the default), covers staging. A save up to the 64 MiB guest limit can exceed the 32 MiB default bulk budget. |
+| WASM guest save capture | One selected save at a time: `restore_metadata` reserves three times its stored checkpoint size for the inline Fjall value and decoded reader; two 64 KiB bulk buffers cover segmented reads and transfer, and the staged writer's output buffer, one resolved bulk chunk (64 KiB at the default), covers staging. A save the owner's disk does not hold yet is read from the memory that already holds it and reserves no `restore_metadata`. A save up to the 64 MiB guest limit can exceed the 32 MiB default bulk budget. |
 | Kafka offset or branch lifecycle section capture | One checkpoint at a time per owner: `restore_metadata` holds twice the stored checkpoint plus 64 KiB for the whole section, beside serializer scratch of one resolver per entry; the staged writer's output buffer, one resolved bulk chunk charged to `bulk`, streams the record |
 | One Kafka offset or branch lifecycle section | The 64 MiB record limit |
 | Native conversion I/O, checkpoint installation, complete generation publication and each maintenance round | Fixed 2 MiB bulk working-memory reservation per job; native conversion I/O reserves the staged writer's output buffer instead when one resolved bulk chunk is larger. 64 KiB buffers and checkpoint chunks |
@@ -1015,7 +1043,7 @@ that compare restored and re-exported state.
 | Restored window rows a branch reopens | No row ceiling of their own; the rows and their views are charged to the independent state-read memory class while the branch reopens the window. The branch takes them as one charge, so the class holds at least the largest window |
 | Physical checkpoint placement encoding | 60 KiB, including domain and installation namespace |
 | Unpublished restore checkpoint keys and values per node | The smaller of 128 GiB and the size of the volume that holds the node database by default; configurable with `--restore-staging-max-bytes`, up to that size |
-| Freeze of one running domain | From its pause until its owners have staged their state, at most the backup's `TIMEOUT`, or the 60-second domain drain timeout when none is given. A pause the cluster applies slowly is ended at that deadline and the cut refused; only the replicated pause write, or a local installation of the paused state, already under way at the deadline finishes past it before the resume. Archive assembly and the download follow the resume |
+| Freeze of one running domain | From its pause until its owners have staged their state, at most the backup's `TIMEOUT`, or the cluster's `DOMAIN_DRAIN_TIMEOUT`, 30 seconds by default, when none is given. A pause the cluster applies slowly is ended at that deadline and the cut refused; only the replicated pause write, or a local installation of the paused state, already under way at the deadline finishes past it before the resume. Archive assembly and the download follow the resume |
 
 The freeze covers only the drain of admitted work, the confirming force flush and the owners'
 staging. The confirming force flush re-reads the materialized state each message parked by

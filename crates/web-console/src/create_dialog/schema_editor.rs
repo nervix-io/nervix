@@ -16,14 +16,17 @@
 
 use leptos::prelude::*;
 use nervix_models::{
-    AvroType, CborType, JsonType, ParametrizerPartitionsKind, ParseAsType, WireSchemaStrictness,
+    AvroType, CborType, JsonType, ParametrizerPartitionsKind, ScalarKind, WireSchemaStrictness,
 };
 use strum::IntoEnumIterator as _;
 
 use super::{
     ChoiceControl, ChoiceGroup, CreateSignals, RequestSender, event_target_checked,
     event_target_value,
-    schema_draft::{CollectionLayer, SchemaFieldDraft, WireFieldDraft, WireFieldType, WireFormat},
+    schema_draft::{
+        CollectionLayer, DecimalDigitsDraft, SchemaFieldDraft, WireFieldDraft, WireFieldType,
+        WireFormat,
+    },
 };
 
 #[component]
@@ -112,26 +115,31 @@ fn SchemaFieldEditor(signals: CreateSignals, index: usize) -> impl IntoView {
                 <legend>"Scalar type"</legend>
                 <div class="create-type-options">
                     <For
-                        each=move || { ParseAsType::scalar_variants().to_vec() }
-                        key=|ty| ty.to_string()
-                        children=move |ty| {
-                            let label = ty.to_string();
-                            let selected = ty.clone();
+                        each=move || { ScalarKind::ALL.to_vec() }
+                        key=|kind| kind.to_string()
+                        children=move |kind| {
+                            let label = kind.to_string();
                             view! {
                                 <button type="button" data-type=label.clone()
                                     class:active=move || {
                                         let drafts = signals.structured.get();
-                                        drafts.schema.fields.get(index).is_some_and(|field| field.ty.scalar.as_ref() == Some(&selected))
+                                        drafts.schema.fields.get(index).is_some_and(|field| field.ty.scalar == Some(kind))
                                     }
                                     disabled=move || signals.progress.get().is_pending()
                                     on:click=move |_| {
-                                        signals.structured.update(|drafts| drafts.schema.set_field_scalar(index, ty.clone()));
+                                        signals.structured.update(|drafts| drafts.schema.set_field_scalar(index, kind));
                                         signals.edit();
                                     }>{label.clone()}</button>
                             }
                         }
                     />
                 </div>
+                <Show when=move || {
+                    let drafts = signals.structured.get();
+                    drafts.schema.fields.get(index).is_some_and(|field| field.ty.scalar == Some(ScalarKind::Decimal))
+                } fallback=|| ()>
+                    <DecimalDigitsEditor signals=signals index=index wire_format=None />
+                </Show>
             </fieldset>
             <div class="create-type-layers">
                 <span>"Collection layers · inner to outer"</span>
@@ -226,6 +234,56 @@ fn SchemaFieldEditor(signals: CreateSignals, index: usize) -> impl IntoView {
 }
 
 #[component]
+fn DecimalDigitsEditor(
+    signals: CreateSignals,
+    index: usize,
+    wire_format: Option<WireFormat>,
+) -> impl IntoView {
+    let digits = move || {
+        signals.structured.with(|drafts| {
+            drafts
+                .decimal_digits(index, wire_format)
+                .cloned()
+                .unwrap_or_default()
+        })
+    };
+    view! {
+        <div class="create-field-row create-decimal-digits">
+            <label class="create-field">
+                <span>"Precision"</span>
+                <input class="create-decimal-precision" type="number" min="1" max="76"
+                    prop:value=move || digits().precision
+                    disabled=move || signals.progress.get().is_pending()
+                    on:input=move |event| {
+                        let value = event_target_value(&event);
+                        signals.structured.update(|drafts| {
+                            if let Some(digits) = drafts.decimal_digits_mut(index, wire_format) {
+                                digits.precision = value;
+                            }
+                        });
+                        signals.edit();
+                    } />
+            </label>
+            <label class="create-field">
+                <span>"Scale"</span>
+                <input class="create-decimal-scale" type="number" min="0" max="76"
+                    prop:value=move || digits().scale
+                    disabled=move || signals.progress.get().is_pending()
+                    on:input=move |event| {
+                        let value = event_target_value(&event);
+                        signals.structured.update(|drafts| {
+                            if let Some(digits) = drafts.decimal_digits_mut(index, wire_format) {
+                                digits.scale = value;
+                            }
+                        });
+                        signals.edit();
+                    } />
+            </label>
+        </div>
+    }
+}
+
+#[component]
 pub(super) fn WireSchemaEditor(
     signals: CreateSignals,
     name_input: NodeRef<leptos::html::Input>,
@@ -287,6 +345,10 @@ fn wire_types(format: WireFormat) -> Vec<WireFieldType> {
             .iter()
             .cloned()
             .map(WireFieldType::Avro)
+            .chain([WireFieldType::AvroDecimal {
+                digits: DecimalDigitsDraft::default(),
+                arrays: 0,
+            }])
             .collect(),
     }
 }
@@ -296,6 +358,7 @@ fn wire_type_label(ty: &WireFieldType) -> String {
         WireFieldType::Json(ty) => ty.to_string(),
         WireFieldType::Cbor(ty) => ty.to_string(),
         WireFieldType::Avro(ty) => ty.to_string(),
+        WireFieldType::AvroDecimal { .. } => "decimal".to_string(),
     }
 }
 
@@ -366,6 +429,9 @@ fn WireFieldEditor(signals: CreateSignals, format: WireFormat, index: usize) -> 
                         } />
                 </div>
             </fieldset>
+            <Show when=move || signals.structured.with(|drafts| drafts.decimal_digits(index, Some(format)).is_some()) fallback=|| ()>
+                <DecimalDigitsEditor signals=signals index=index wire_format=Some(format) />
+            </Show>
             <Show when=move || format == WireFormat::Avro fallback=|| ()>
                 <div class="create-wire-array-layers">
                     <span>"Array layers · inner to outer"</span>

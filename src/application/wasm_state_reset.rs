@@ -3,7 +3,7 @@
 //! Layer: control plane.
 //!
 //! - **Owns.** Reset validation, cluster fencing, owner preparation, generation publication, and
-//!   the readiness publication after the fresh initial checkpoint is durable.
+//!   the readiness publication once the owner saved the first state of every fresh guest.
 //! - **Depends on.** Consensus schedules, entity gates, the interconnect, and the runtime command
 //!   that replaces branch-local guest instances.
 //! - **Must not know.** Guest memory layout, checkpoint bytes, relay queues, or Plexus syntax.
@@ -45,7 +45,10 @@ use super::{
     entity_gate::{ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants},
     session_service::SessionServiceImpl,
 };
-use crate::runtime::{GuestWasmStateResetRequest, Runtime, WasmStateResetPreparation};
+use crate::{
+    registry::{EntityGateEngagementOrder, RecordCarriers},
+    runtime::{GuestWasmStateResetRequest, Runtime, WasmStateResetPreparation},
+};
 
 #[derive(Debug, thiserror::Error)]
 pub(in crate::application) enum WasmStateResetError {
@@ -330,7 +333,7 @@ impl SessionServiceImpl {
     ///
     /// A branch task fences itself and hands its request to the runtime; this task is what turns
     /// that request into the one coordinated reset every trigger shares, so a guest-requested reset
-    /// has the same durability and replica guarantees as an operator's.
+    /// gives the same guarantees as an operator's.
     fn register_guest_wasm_state_reset_coordinator(
         &self,
         shutdown: nervix_primitives::sync::CancellationToken,
@@ -356,7 +359,7 @@ impl SessionServiceImpl {
     /// refuses re-states the request, so nothing is retried here. A failure the owner reported
     /// after it stopped the branch has already restored it, and the guest that continues in the
     /// lifetime the reset could not replace asks again from its next callback. Either way, asking
-    /// was never proof that a new lifetime became durable, so the failure is reported.
+    /// was never proof that a new lifetime began, so the failure is reported.
     async fn coordinate_guest_wasm_state_reset(&self, request: GuestWasmStateResetRequest) {
         if self.guest_wasm_state_reset_is_obsolete(&request).await {
             debug!(
@@ -430,7 +433,7 @@ impl SessionServiceImpl {
         let mut plan = self
             .plan_wasm_state_reset(domain, processor, &request, target.clone(), reason)
             .await?;
-        // A Publishing schedule whose owner failed its initial checkpoint cannot pass the normal
+        // A Publishing schedule whose owner could not start its fresh guests cannot pass the normal
         // cluster-wide application barrier: that same owner is the node the barrier is waiting
         // for. Its processor scope is already fenced by the published reset, so the matching
         // request re-enters coordination directly and repairs that revision under a new cluster
@@ -457,6 +460,9 @@ impl SessionServiceImpl {
                     targets: &nervix_models::EntityGateTargets::Entities(vec![plan.entity.clone()]),
                     purpose,
                     participants: EntityGateParticipants::EveryAvailableNode,
+                    // The gate fences dispatch only and waits for no ingestor's records.
+                    carriers: &RecordCarriers::default(),
+                    engagement_order: &EntityGateEngagementOrder::of(&plan.scheduled, &plan.relays),
                 },
                 deadline,
                 None,
@@ -863,7 +869,7 @@ impl SessionServiceImpl {
             if self
                 .inner
                 .runtime
-                .take_armed_schedule_publication_fault(domain)
+                .take_wasm_reset_readiness_publication_failure(domain)
             {
                 return Err(Report::new(WasmStateResetError::CommittedNotUsable {
                     processor: processor.clone(),
@@ -1255,9 +1261,9 @@ impl SessionServiceImpl {
 
     /// Apply the committed reset schedule to this node without joining the ordinary cluster-wide
     /// runtime-revision barrier. The reset coordinator orders every live replica before the owner,
-    /// and a failed owner checkpoint is precisely what prevents that ordinary barrier from
-    /// completing. The background runtime applicator remains the sole publisher of this node's
-    /// prepared and ready revision observations.
+    /// and an owner that could not start its fresh guests is precisely what prevents that ordinary
+    /// barrier from completing. The background runtime applicator remains the sole publisher of
+    /// this node's prepared and ready revision observations.
     async fn apply_committed_wasm_state_reset_schedule_locally(
         &self,
     ) -> error_stack::Result<(), crate::runtime::RuntimeError> {

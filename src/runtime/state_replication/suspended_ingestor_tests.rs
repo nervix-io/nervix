@@ -14,7 +14,7 @@ use std::{collections::BTreeMap, time::Duration};
 use fjall::Database;
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, ModelKind, NodeRef, ScheduledDomain, SchemaFingerprint,
-    Statement, Unit,
+    Unit,
 };
 use tempfile::{TempDir, tempdir};
 
@@ -23,15 +23,15 @@ use super::*;
 /// A running domain on a loopback node whose Kafka reader `source` has three units, all on this
 /// node, and whose committed partition topology keeps the reader suspended. Each unit is registered
 /// without an entry point, as a count disagreement of an inherited parametrizer's sources leaves it.
-struct SuspendedReaderDomain {
+pub(super) struct SuspendedReaderDomain {
     _dir: TempDir,
-    runtime: Runtime,
-    domain: DomainName,
-    source: NodeRef,
+    pub(super) runtime: Runtime,
+    pub(super) domain: DomainName,
+    pub(super) source: NodeRef,
 }
 
 impl SuspendedReaderDomain {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let dir = tempdir().assured("the test can create a state directory");
         let db = Database::builder(dir.path())
             .open()
@@ -56,17 +56,7 @@ impl SuspendedReaderDomain {
              INSTANCES 3 MODE NO ACK ON QUIESCE SUSPEND DECODE USING event_codec TO events \
              INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE",
         ] {
-            let Statement::Create(statement) = nervix_plexus::statement::parse_statement(source)
-                .assured("the fixture uses complete current statements")
-            else {
-                panic!("the fixture only creates graph Models");
-            };
-            let model: nervix_models::Model = (*statement.body)
-                .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
-                    unreachable!("these literal statements bind no resources")
-                })
-                .assured("models without resource references need no resolution");
-            nodes.push(scheduled_model(model));
+            nodes.push(scheduled_statement(source));
         }
         let mut schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
         schedule
@@ -95,7 +85,7 @@ async fn a_suspended_reader_unit_checkpoints_the_branch_lifecycle_it_kept() {
     let unit = Unit::try_instance(1).assured("instance 1 is an execution unit");
     let placement = fixture
         .runtime
-        .state_placement_for_unit(
+        .owner_state_placement_for_unit(
             &fixture.domain,
             RuntimeStateKind::BranchLru,
             ModelKind::Ingestor,
@@ -144,6 +134,7 @@ impl SuspendedReader {
         runtime.publish_unit_state_assignment(
             DomainNodeUnitRef::new(entity.in_domain(&domain), unit),
             ScheduledStateAssignment {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
                 identity: ScheduledStateIdentity {
                     inferencer_model: None,
                     schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
@@ -153,7 +144,7 @@ impl SuspendedReader {
             },
         );
         let placement = runtime
-            .state_placement_for_unit(
+            .owner_state_placement_for_unit(
                 &domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Ingestor,
@@ -203,6 +194,7 @@ impl SuspendedReader {
                     operation_id: "move-here".to_string(),
                 },
                 copy: CheckpointMetadata {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: snapshot.lsm,
                     length: u64::try_from(snapshot.payload.len())
                         .assured("a test lifecycle's length fits u64"),

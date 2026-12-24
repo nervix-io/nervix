@@ -74,8 +74,10 @@ SCHEMA` are separate Model kinds whose names may coincide.
 | CBOR | `boolean` | The simple values `true` and `false`. |
 | CBOR | `text` | A UTF-8 text string, major type 3. |
 | CBOR | `bytes` | A byte string, major type 2. |
+| CBOR | `decimal` | Tag 4 enclosing an exponent and integer mantissa. |
 | CBOR | `array` | An array, major type 4, whose items CBOR does not type. |
 | AVRO | `boolean`, `int`, `long`, `float`, `double`, `string`, `bytes` | The Avro primitive type of that name. |
+| AVRO | `decimal<p, s>` | The Avro `decimal` logical type over `bytes`, with precision `p` and scale `s`. |
 | AVRO | `array<item>` | An Avro array whose `items` schema is `item`, any AVRO type, arrays included. |
 
 A JSON or CBOR payload is one object or map whose keys are the field names. An AVRO payload is one
@@ -109,6 +111,7 @@ reads for lists.
 | `DATETIME` | `string` under `RFC3339` | `text` under `RFC3339` | `string` under `RFC3339` |
 | `BYTES` | `string` under `BASE64` | `bytes`, no rule | `bytes`, no rule; `string` under `BASE64` |
 | `DURATION` | `string` under `ISO8601`; `integer` or `number` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` | `text` under `ISO8601`; `integer` or `float` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` | `string` under `ISO8601`; `long` or `double` under `NANOS`, `MICROS`, `MILLIS` or `SECONDS` |
+| `DECIMAL<p, s>` | `number`, also as the innermost element of an `array` | `decimal`, only as a declared field | `decimal<p, s>` with matching digits, including as an array item |
 | `ARRAY` and `VEC`, any nesting | `array` | `array` | `array<item>` nested exactly as deep, with `item` binding the innermost element by this table |
 
 JSON and CBOR `integer` bind every integer width, and the decoder checks each value against the
@@ -121,8 +124,19 @@ count of nanoseconds, so it binds the text type of each format under `ISO8601` a
 the float type under a unit rule, and in AVRO only the 64-bit ones, `long` and `double`: `int` and
 `float` would narrow it.
 
-Validation reports a refusal as `RegistryError::IncompatibleSchema`, naming the codec and the
-field, with one of four typed reasons:
+JSON binds a decimal to `number`, or a list of decimals to `array`. The reader uses the number's
+original digits, applying its exponent and checking precision and scale without rounding. The
+writer emits those digits as a number. A JSON decimal field needs no `ENCODE` rule.
+
+AVRO and CBOR carry `DECIMAL` directly. Each native binding needs a declaration of the decimal
+wire type. AVRO matches the internal precision and scale exactly. CBOR uses the exponent in the
+payload to read the value at the internal field's scale. A bare CBOR array has no declaration for
+decimal elements, so the binding rejects a list of them. The fixed SYSLOG format refuses a
+decimal field with `RegistryError::CodecDecimalField`, naming the codec and field.
+See [Decimal Wire Fields](./schemas-and-codecs.md#decimal-wire-fields).
+
+Validation reports any other refusal as `RegistryError::IncompatibleSchema`, naming the codec and
+the field, with one of four typed reasons:
 
 - `Type`: the wire type holds another kind of value than the internal type.
 - `Depth`: an AVRO array nests to another depth than the internal `ARRAY` and `VEC` levels.
@@ -231,9 +245,10 @@ Every declared wire schema states `MODE STRICT` or `MODE LOOSE`; there is no def
   refuses content after it. `STRICT` refuses an object key the wire schema does not declare, and
   `LOOSE` ignores it.
 - `WIRE CBOR` decodes one data item from the start of the payload, which must be a map whose keys
-  are distinct text strings. `STRICT` refuses an undeclared key, and `LOOSE` ignores it after
-  validating its value as every value is validated: no tag at any depth, and no non-text or
-  repeated key in a nested map. The decoder does not read past that item.
+  are distinct text strings. `STRICT` refuses an undeclared key. `LOOSE` checks extra values for
+  tags and checks nested maps for non-text or repeated keys before ignoring them. Tag 4 is accepted
+  at declared decimal fields, and tags 2 and 3 are accepted as the decimal fraction's mantissa.
+  The decoder reads one item.
 - `WIRE AVRO` reads the datum field by field as the declared record schema dictates, and checks
   that each position holds the field it declares. A datum carries no field names, so the mode does
   not change how an AVRO payload decodes, and the decoder does not read past the datum.
@@ -256,17 +271,18 @@ schema field order from the batch's columns into the caller's output buffer, wit
 when the codec compiles and a runtime-selected SIMD classifier marking the bytes that need escaping
 once per batch for each string column.
 
-**CBOR.** The payload is parsed into one `ciborium::Value` tree and walked into the typed builders.
-Ciborium turns the bignum tags 2 and 3 into plain integers before a `Value` could keep the tag, so
-when a payload holds a header byte that could start one, a header scan with `ciborium-ll` runs
-first and refuses the tagged field; every other tag survives in the `Value` and is refused there.
-Encoding serializes the row through ciborium from the typed columns: `BYTES` as a byte string, a
-`DATETIME` as text, lists as definite-length arrays.
+**CBOR.** Ciborium's data-item reader supplies ordinary values for the typed builders. The header
+reader, `ciborium-ll`, checks for bignum tags before the data-item reader can normalize them into
+integers. For a declared decimal field it reads the exponent and the mantissa, preserving the
+mantissa's byte string at either storage width. Encoding serializes the typed columns through
+ciborium. It writes `BYTES` as a byte string, `DATETIME` as text, lists as definite-length arrays,
+and declared decimals as tag 4.
 
 **AVRO.** The codec compiles its declared record schema once with `apache-avro`. Its
 `GenericDatumReader` decodes a payload into an Avro record value whose fields the decoder takes
 by declared position. Encoding builds the record value from the typed columns and writes it with
-`GenericDatumWriter`.
+`GenericDatumWriter`. Decimal fields and array items use the Avro logical schema's precision and
+scale.
 
 **Batches and bounds.** A batching emitter's member value is exactly the payload the single-record
 path writes, and the three formats frame members in their own containers: a JSON array, a
@@ -301,6 +317,8 @@ promise, which [Value Fidelity](./schemas-and-codecs.md#value-fidelity) states f
   same sign and payload. A CBOR float decoded into an `F32` field narrows to the nearest `F32`.
 - `WIRE AVRO` keeps every float bit pattern, and each array element travels as exactly the item type
   that binds its one internal element type.
+- Native decimal fields keep their exact values. AVRO checks the declared precision. CBOR checks
+  the precision and whether applying the exponent preserves every digit at the field's scale.
 - A datetime travels as RFC 3339 text in UTC, so text written with another offset reads as the same
   instant and is written back in UTC.
 - A duration travels exactly. ISO 8601 text and a `NANOS` integer carry every value, any spelling
@@ -310,14 +328,13 @@ promise, which [Value Fidelity](./schemas-and-codecs.md#value-fidelity) states f
 
 ## Stored Shapes And Canonical Text
 
-Wire schemas and codecs are Models, so the registry and consensus store them as rkyv archives.
-`MODEL_ARCHIVE_HEADER` in the registry's storage identifies the persisted Model shape before an
-archive is decoded, and consensus's keyspace namespace identifies the Model shape its state and log
-records hold. A change to a wire type enum, `CodecEncoding`, `CodecWireFormat` or the wire schema
-Models changes the archived layout, so it changes both fences in the same change. A store written
-in another shape then fails to load with `RegistryError::InvalidModelArchive` or as invalid
-consensus record storage and is recreated; nothing reinterprets the discriminants of an earlier
-shape ([Typed States And Validation Boundaries](./typed-states.md),
+Wire schemas and codecs are Models, so consensus stores them as rkyv archives, and its keyspace
+namespace identifies the Model shape its state and log records hold. The registry keeps no copy of
+its own: it builds each node's view from one admitted revision. A change to a wire type enum,
+`CodecEncoding`, `CodecWireFormat` or the wire schema Models changes the archived layout, so it
+changes that fence in the same change. A store written in another shape then fails to load as
+invalid consensus record storage and is recreated; nothing reinterprets the discriminants of an
+earlier shape ([Typed States And Validation Boundaries](./typed-states.md),
 [Consensus Storage And Replication](./consensus-storage-and-replication.md)). Nodes exchange the
 statements a transaction keeps in that archived layout, so the change takes a fresh interconnect
 `WIRE_CONTRACT` fingerprint as well
@@ -374,6 +391,7 @@ keeps the report beneath the record it rejects or the encoding it could not star
 | Validation tests in `src/registry/validation/wire.rs` | The complete binding matrix for every format, AVRO depths, list elements under each rule, and the rule checks. |
 | `tests/features/runtime/wire_schema_lists.feature` | AVRO arrays carry exactly their declared items, JSON and CBOR list elements bind through the codec's rules, and a list field no wire type carries is refused, on one and three nodes. |
 | `tests/features/runtime/cbor_wire_schema.feature` | A CBOR byte string crosses the graph without a text interchange. |
+| `tests/features/runtime/decimal_wire_schemas.feature` | Independent AVRO and CBOR fixtures cross one- and three-node graphs. The scenarios check both decimal widths, AVRO list items, the emitted record and batch bytes, and refusals at binding and decoding. |
 | `tests/features/runtime/bytes_functions.feature` | `BASE64` ingestion and emission through JSON and AVRO strings. |
 | `tests/features/runtime/schema_type_strictness.feature` | A datetime in a JSON string requires `RFC3339`. |
 | `tests/features/runtime/duration_codecs.feature` | Every duration rule through JSON, CBOR and AVRO in both directions, scalar fields and lists, the rounding table row by row, a refused row reaching its emitter's error route with error code `codec`, a JSON refusal inside a list naming its field and row, decode refusals, the JAQ view's ISO 8601 text and every creation-time refusal, on one and three nodes. |
@@ -385,8 +403,9 @@ keeps the report beneath the record it rejects or the encoding it could not star
 | Kani `duration-write-*` and `duration-read-*` ([Kani Proofs](./kani-proofs.md)) | Every whole-unit write of every 64-bit nanosecond count under each rounding rule, and every read of a 128-bit whole count, against widened integer references, with the signed extrema, exact multiples, both half ties and the first counts past each end of the range reached as witnesses. |
 | Kani `bounded-write-*` ([Kani Proofs](./kani-proofs.md)) | The bounded writer keeps every accepted chunk whole, keeps the prefix after a refusal, refuses every later write and reports the limit before the encoder's own error, for every sequence of up to three writes under limits of one to twelve bytes. |
 | Bolero `codec-schemaful-payload-groups` | Damaged payloads in a group are accepted or refused exactly as alone, with a typed failure of their own bytes. |
+| Bolero `codec-native-decimals` | The AVRO and CBOR libraries agree with the values Nervix writes at both storage widths. The checks cover the shortest CBOR mantissa and refusal of truncated records. |
 | Bolero `codec-json-non-finite-floats`, `codec-bounded-encodings`, `emitter-batch-packing`, `columnar-json-rows` | The JSON projection of non-finite floats, exact bounded encodings and containers, packed batches, and the JSON writer against an independent rendering, durations in every form, alone and inside lists, included. |
-| Bolero Model and stored-shape targets | `plexus-model`, `plexus-statement`, `plexus-statement-text`, `plexus-archive-model`, `plexus-format-document`, `plexus-format-text`, `models-archived-models`, `registry-archived-models`, `registry-stored-models` and its corruption target, `consensus-state-records` and its corruption target, `consensus-raft-records` and its malformed target, and `backup-complete-archives` round trip the Models that hold wire types. |
+| Bolero Model and stored-shape targets | `plexus-model`, `plexus-statement`, `plexus-statement-text`, `plexus-archive-model`, `plexus-format-document`, `plexus-format-text`, `models-archived-models`, `consensus-state-records` and its corruption target, `consensus-raft-records` and its malformed target, and `backup-complete-archives` round trip the Models that hold wire types. |
 
 The generators live in `crates/arbitrary/src/schema.rs`, which draws every current wire type of
 each format, AVRO arrays to a bounded depth, in `crates/arbitrary/src/codec.rs`, which draws every
@@ -400,8 +419,7 @@ Loom, Turmoil and Deloxide evidence does not apply to them.
 1. Name a representation the format has, and at least one internal type whose every value it
    carries exactly. A type no internal type binds is not declared.
 2. Add the variant to the format's enum in `crates/models/src/schema.rs`, or to `CodecEncoding`, and
-   to the canonical renderer; change `MODEL_ARCHIVE_HEADER`, the consensus keyspace namespace (its
-   [stored-shape
+   to the canonical renderer; change the consensus keyspace namespace (its [stored-shape
    marker](./consensus-storage-and-replication.md#keyspace-names-and-the-stored-shape-marker)) and
    the interconnect's `WIRE_CONTRACT` fingerprint in the same change, and advance the domain version
    of every Bolero target whose values hold it, with the register and its pins.

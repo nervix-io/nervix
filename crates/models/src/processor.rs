@@ -26,9 +26,10 @@ use strum::{AsRefStr, EnumString, IntoStaticStr};
 use thiserror::Error;
 
 use crate::{
-    AckMode, Assignment, CorrelatorName, DeduplicatorName, ErrorArms, InferencerName, Inheritance,
-    JunctionName, NodeParametrization, ParseAsType, ReingestorName, RelayName, ReordererName,
-    ResourceName, RouteConstruction, SchemaName, WasmProcessorName, WindowProcessorName,
+    AckMode, Assignment, CorrelatorName, DeduplicatorName, ErrorArms, FieldName, InferencerName,
+    Inheritance, JunctionName, NodeParametrization, ParseAsType, ReingestorName, RelayName,
+    ReordererName, ResourceName, RouteConstruction, SchemaName, WasmProcessorName,
+    WindowProcessorName,
 };
 
 #[derive(
@@ -286,17 +287,19 @@ pub struct DescribeInferencer {
     pub name: InferencerName,
 }
 
-/// What a branch's model keeps, from one run to the next, of the memory a run computes
-/// in: the intermediate tensors between the model's operators and the tensors it answers with.
+/// What a model's session keeps, from one run to the next, of the memory a run computes in: the
+/// intermediate tensors between the model's operators and the tensors it answers with.
 ///
-/// Every inferencer states it with `WORKING MEMORY`; the language gives it no default. Each
-/// branch runs its own copy of the model, so the policy applies once per branch.
+/// Every inferencer states it with `WORKING MEMORY`; the language gives it no default. Every branch
+/// on a server that runs the model with the same policy runs one session of it, so the policy
+/// applies once per model and server.
 #[derive(
     Debug,
     Clone,
     Copy,
     PartialEq,
     Eq,
+    Hash,
     Serialize,
     Deserialize,
     Archive,
@@ -306,10 +309,12 @@ pub struct DescribeInferencer {
 )]
 #[strum(serialize_all = "UPPERCASE")]
 pub enum InferencerWorkingMemory {
-    /// A run frees its working memory when it ends, so between runs a branch holds only its model.
+    /// A run frees its working memory when it ends, so between runs the session holds only the
+    /// model.
     Released,
-    /// A branch keeps its runs' working memory for the next run, in a memory pool and a memory
-    /// plan per set of input shapes of its own, up to the largest run's, until the branch ends.
+    /// The session keeps its runs' working memory for the next run, whichever branch's, in one
+    /// memory pool and one memory plan per set of input shapes, up to what its runs at once took,
+    /// until the last branch that runs it ends.
     Retained,
 }
 
@@ -327,7 +332,9 @@ pub struct CreateInferencer<Version = u64> {
     pub file: String,
     pub working_memory: InferencerWorkingMemory,
     pub inputs: Vec<InferencerTensorMapping>,
-    pub state: Vec<InferencerStateBinding>,
+    /// The carried state `STATE SCHEMA` declares, when the inferencer carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<InferencerStateDeclaration>,
     pub output_schema: Vec<InferencerTensorDeclaration>,
     #[serde(default)]
     pub mode: AckMode,
@@ -352,12 +359,13 @@ impl CreateInferencer {
                     .iter()
                     .map(|declaration| (declaration.tensor.as_str(), &declaration.schema)),
             )
-            .chain(
-                self.state
+            .chain(self.state.iter().flat_map(|state| {
+                state
+                    .save
                     .iter()
-                    .map(|binding| (binding.input.as_str(), &binding.schema)),
-            );
-        InferencerExecutionMode::of_tensors(tensors, !self.state.is_empty())
+                    .map(|save| (save.output.tensor.as_str(), &save.output.schema))
+            }));
+        InferencerExecutionMode::of_tensors(tensors, self.state.is_some())
     }
 }
 
@@ -428,24 +436,72 @@ pub enum InferencerTensorSchemaError {
     ElementCountOverflow { tensor: String },
 }
 
-/// One fixed model state tensor, passed from an output to an input on the next admitted row.
+/// The carried state of an inferencer: the internal schema whose fields name it, the complete
+/// record a fresh branch starts from, and the model output each field's next value comes from.
+/// The model reads a field through an `INPUTS` binding whose source is that field.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
-pub struct InferencerStateBinding {
-    pub input: String,
-    pub output: String,
-    pub schema: InferencerTensorSchema,
-    pub initial: InferencerStateInitial,
+pub struct InferencerStateDeclaration {
+    pub schema: SchemaName,
+    /// `INITIALIZE { <field> = <value>, ... }`, in written order.
+    pub initialize: Vec<InferencerStateInitialization>,
+    /// `SAVE { <field> = '<port>' <tensor>, ... }`, in written order.
+    pub save: Vec<InferencerStateSave>,
 }
 
-/// The initial value of a branch's model-carried state.
+/// The first value of one state field, as `INITIALIZE` writes it.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct InferencerStateInitialization {
+    pub field: FieldName,
+    pub value: InferencerStateInitial,
+}
+
+/// The first value of one carried field: zeros at the field's shape, or a constant expression of
+/// the field's exact type.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum InferencerStateInitial {
     Zeros,
     Constant(crate::Expression),
+}
+
+/// Where one state field's next value comes from: the model output `SAVE` names, with the tensor
+/// type it declares for it.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct InferencerStateSave {
+    pub field: FieldName,
+    pub output: InferencerTensorDeclaration,
+}
+
+/// What one model input receives on every call.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub enum InferencerInputSource {
+    /// An expression over the admitted message, which the VM compiles.
+    Expression(crate::Expression),
+    /// The whole carried value of one state field, handed to the model as it is.
+    State(FieldName),
+}
+
+/// What an `INPUTS` value means: the carried field when it is `state.<field>` and nothing else, and
+/// an expression otherwise. An expression holds no parentheses, so `(state.total)` is the field too.
+impl From<crate::Expression> for InferencerInputSource {
+    fn from(value: crate::Expression) -> Self {
+        match value {
+            crate::Expression::Field(crate::FieldReference {
+                scope: crate::FieldScope::State,
+                field,
+            }) => Self::State(field),
+            value => Self::Expression(value),
+        }
+    }
 }
 
 #[derive(
@@ -537,7 +593,26 @@ pub enum WasmRejectedStatePolicy {
 pub struct InferencerTensorMapping {
     pub tensor: String,
     pub schema: InferencerTensorSchema,
-    pub expression: crate::Expression,
+    pub source: InferencerInputSource,
+}
+
+impl InferencerTensorMapping {
+    /// The expression the VM evaluates for this input on every message, unless it reads a state
+    /// field.
+    pub fn expression(&self) -> Option<&crate::Expression> {
+        match &self.source {
+            InferencerInputSource::Expression(expression) => Some(expression),
+            InferencerInputSource::State(_) => None,
+        }
+    }
+
+    /// The state field this input receives whole, if it reads one.
+    pub fn state_field(&self) -> Option<&FieldName> {
+        match &self.source {
+            InferencerInputSource::Expression(_) => None,
+            InferencerInputSource::State(field) => Some(field),
+        }
+    }
 }
 
 #[derive(
@@ -558,6 +633,29 @@ pub struct InferencerTensorSchema {
 }
 
 impl InferencerTensorSchema {
+    /// The tensor a state field of type `field_type` is carried as: dense `F32` with one fixed axis
+    /// per fixed-size `ARRAY` level, outermost first, so `F32` is a scalar and `ARRAY<F32, 2, 3>` is
+    /// `[2, 3]`. `None` for a type carried state cannot hold.
+    pub fn of_state_field(field_type: &ParseAsType) -> Option<Self> {
+        let mut dimensions = Vec::new();
+        let mut current = field_type;
+        loop {
+            match current {
+                ParseAsType::F32 => break,
+                ParseAsType::Array { element, len } => {
+                    dimensions.push(InferencerTensorDimension::Fixed(*len));
+                    current = element;
+                }
+                _ => return None,
+            }
+        }
+        Some(Self {
+            representation: InferencerTensorRepresentation::Dense,
+            element_type: InferencerTensorElementType::F32,
+            dimensions,
+        })
+    }
+
     pub fn batch_axis(&self) -> Option<usize> {
         self.dimensions
             .iter()
@@ -945,7 +1043,9 @@ pub struct CreateReorderer {
     pub from: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
     pub parametrized_by: NodeParametrization,
-    pub order_by: Vec<crate::Expression>,
+    /// The key each held row is released in the order of: the fields of its schema compared in
+    /// declaration order, as its construction builds them.
+    pub order_by: ProcessorKey,
     pub max_time: String,
     #[serde(default)]
     pub mode: AckMode,
@@ -970,7 +1070,7 @@ pub struct AlterReorderer {
 )]
 pub enum AlterReordererOperation {
     Processor(Box<AlterProcessorOperation>),
-    SetOrderBy { expressions: Vec<crate::Expression> },
+    SetOrderBy { key: ProcessorKey },
     SetMaxTime { max_time: String },
 }
 
@@ -1003,8 +1103,8 @@ impl CreateReorderer {
                 AlterReordererOperation::Processor(operation) => {
                     candidate.processor_alter_target().apply(operation)?;
                 }
-                AlterReordererOperation::SetOrderBy { expressions } => {
-                    candidate.order_by = expressions.clone();
+                AlterReordererOperation::SetOrderBy { key } => {
+                    candidate.order_by = key.clone();
                 }
                 AlterReordererOperation::SetMaxTime { max_time } => {
                     candidate.max_time = max_time.clone();

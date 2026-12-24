@@ -82,11 +82,11 @@ path = "src/runtime/source_readiness.rs"
 reason = "Thread creation is confined to this file's Shuttle test module, where model contenders exercise the production scalar owner; product readiness publication creates no thread."
 
 [[permission]]
-bound = "Two small files, read once for each resolver built; a node builds one when it starts."
+bound = "Two small files, read once for each resolver built and once for each file reload a node serves; a node builds one when it starts and serves one reload at a time."
 items = ["task::spawn_blocking"]
-owner = "The resolver's configuration load in nervix-dns."
+owner = "The resolver's configuration load and reload in nervix-dns."
 path = "crates/dns/src/lib.rs"
-reason = "The resolver names no executor: the Rust client and the CLI build it without one, and a node's startup preflight loads it through the same call."
+reason = "The resolver names no executor: the Rust client and the CLI build it without one, and a node's startup preflight and its file reloads read it through the same call."
 
 [[permission]]
 bound = "One rename of the archive the client already wrote and synchronized."
@@ -103,11 +103,11 @@ path = "crates/client-core/src/restore.rs"
 reason = "The client is not a node and has no executor; it measures and digests the archive on its own process's blocking pool before it uploads it."
 
 [[permission]]
-bound = "One open and one sequential read of the archive the client built, in upload-chunk buffers, for each attempt of an upload."
+bound = "One sequential read of each file an upload's archive takes in and one sequential write of the archive, in the fixed buffers of its construction, and one sequential read of the archive in upload-chunk buffers for each attempt: at most one read and one write at a time."
 items = ["task::spawn_blocking"]
 owner = "The Rust client's resource upload."
 path = "crates/client-core/src/upload.rs"
-reason = "The client is not a node and has no executor; it reads the archive it streams on its own process's blocking pool, through the boundary, so a simulated host finishes each read inside the step that awaits it."
+reason = "The client is not a node and has no executor; it builds the archive and reads what it streams on its own process's blocking pool, through the boundary, so a simulated host finishes each job inside the step that awaits it."
 
 [[permission]]
 bound = "One thread for the life of the command, printing the lines a bounded channel delivers."
@@ -145,11 +145,11 @@ path = "tests/common/client_conformance.rs"
 reason = "The harness is not a node; the probe drives the C binding, whose calls block their thread by contract."
 
 [[permission]]
-bound = "One job per awaiting step: reading, verifying, digesting or rewriting one scenario's archives, generating one fixture file, or decoding the databases of one stopped cluster's nodes. Each archive is bounded by the scenario that wrote it, and the job ends when that work ends."
+bound = "One job per awaiting step: reading, verifying, digesting or rewriting one scenario's archives, generating one fixture file, decoding the databases of one stopped cluster's nodes, or asking the Kafka broker about one failing scenario's consumer groups. Each archive is bounded by the scenario that wrote it, the broker has until the failing step's diagnostic budget passes, and the job ends when that work ends."
 items = ["task::spawn_blocking"]
 owner = "The scenario harness's runner offload for synchronous step work."
 path = "tests/common/runner_offload.rs"
-reason = "The harness is not a node; Cucumber polls every scenario and the suite watchdog from one runner task, which a step's file, encoding and database work would otherwise stall."
+reason = "The harness is not a node; Cucumber polls every scenario and the suite watchdog from one runner task, which a step's file, encoding and database work and a driver call that parks its thread would otherwise stall."
 
 [[permission]]
 bound = "One join of a polling thread that leaves the group within one poll interval of being asked."
@@ -341,6 +341,13 @@ path = "src/application/domain_clock/attachments/tests.rs"
 reason = "The observer drives the production watch and lifetime owner under Shuttle rather than running node work through the executor."
 
 [[permission]]
+bound = "Each model creates three participants for one case, one for the refused build, one for the election and one for the voter's report, and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
+items = ["thread::spawn"]
+owner = "Leadership hand-over Shuttle check."
+path = "src/application/leadership_hand_over.rs"
+reason = "Model participants drive the hand-over task's inputs concurrently outside a node executor under the selected scheduler."
+
+[[permission]]
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
 items = ["thread::spawn"]
 owner = "Restore-installation Shuttle checks."
@@ -362,10 +369,17 @@ path = "src/application/process_exit.rs"
 reason = "A forced exit and the exit bound must end the process when runtime workers, the bounded executor, standard output or the process's own exit cannot progress; tests use the same owner."
 
 [[permission]]
+bound = "One watchdog and one diagnostic writer per native server process. The watchdog waits for the first fatal report and then the reported deadline or immediate escalation, with a bounded final diagnostic handoff."
+items = ["thread::spawn_detached"]
+owner = "The native process's fatal shutdown supervisor."
+path = "src/application/process_exit/fatal.rs"
+reason = "The watchdog and its diagnostic writer must remain independent of runtime workers and the bounded executor; a failing entropy caller parks until the native watchdog ends the process."
+
+[[permission]]
 bound = "One supervisor per server process, parked between signals, whose lifetime ends with the process."
 items = ["thread::spawn_detached"]
-owner = "The process termination-signal supervisor."
-path = "src/application/termination_signals.rs"
+owner = "The process signal supervisor."
+path = "src/application/process_signals.rs"
 reason = "Signal delivery must remain available when runtime workers or the bounded executor cannot progress, since a repeated signal is how an operator ends a shutdown that stopped making progress."
 
 [[permission]]
@@ -388,6 +402,13 @@ items = ["thread::spawn"]
 owner = "Domain routing publication Shuttle checks."
 path = "src/runtime/domain_routing_shuttle_tests.rs"
 reason = "Test participants exercise this owner concurrently outside a node executor; model participants use the selected scheduler."
+
+[[permission]]
+bound = "Each test creates one thread, with the stack a node declares for each runtime worker, runs the test and the one emitter task it starts there, and joins the thread before it returns."
+items = ["thread::Builder"]
+owner = "The emitter task's drop tests."
+path = "src/runtime/emitter_task/drop_tests.rs"
+reason = "A node runs an emitter's task on its runtime workers, not on the bounded executor, and an unoptimized build needs more stack for that task than a test thread has; only a thread with a chosen stack size gives the test the room the node gives the task."
 
 [[permission]]
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."

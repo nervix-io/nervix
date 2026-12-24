@@ -21,9 +21,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( sequence I64 );
       CREATE REORDERER held_notifications
         FROM incoming
-        BY input.sequence
+        BY SCHEMA held_order INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
@@ -52,24 +53,24 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the last state page reports private bytes and shared input
     And the last processor state section "pending" rows match
       """
-      {"branch":{"region":"east"},"fields":{"region":"east","sequence":3,"secret":"\u003cmasked\u003e","output":0,"order_key_1":3}}
-      {"branch":{"region":"east"},"fields":{"region":"east","sequence":1,"secret":"\u003cmasked\u003e","output":0,"order_key_1":1}}
-      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"secret":"\u003cmasked\u003e","output":0,"order_key_1":2}}
-      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"secret":"\u003cmasked\u003e","output":0,"order_key_1":1}}
+      {"branch":{"region":"east"},"fields":{"region":"east","sequence":3,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":3}}
+      {"branch":{"region":"east"},"fields":{"region":"east","sequence":1,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":1}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":2}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":1}}
       """
     And the last processor state releases every "pending" row "10m" after the earliest held row of its branch was received
     And the last processor state never carries the bytes of "east-three", "east-one", "west-two" or "west-one"
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW REORDERER held_notifications STATE FOR BRANCH KEY { region = 'west' } LIMIT 10 FORMAT JSON;
+      SHOW REORDERER held_notifications STATE pending WHERE branch.region = 'west' LIMIT 10 FORMAT JSON;
       """
     Then the last processor state counts 2 rows in 1 branches
     And the typed inspection used its unit owner and a remote page when the cluster permits it
     And the last processor state section "pending" rows match
       """
-      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"secret":"\u003cmasked\u003e","output":0,"order_key_1":2}}
-      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"secret":"\u003cmasked\u003e","output":0,"order_key_1":1}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":2}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"secret":"\u003cmasked\u003e","output":0},"ordering_key":{"sequence":1}}
       """
     And the last inspection JSON is the complete typed envelope
     And client "reader" reads reorderer "held_notifications" state one row per page with unchanged complete counts
@@ -101,14 +102,14 @@ Feature: Bounded typed reorderer and correlator state inspection
     Then the typed inspection refuses the read with "stale_continuation"
     When client "reader" submits this Plexus command request
       """
-      SHOW REORDERER absent STATE FORMAT JSON;
+      SHOW REORDERER absent STATE pending FORMAT JSON;
       """
     Then the typed inspection refuses the read with "unknown_entity"
     When client "reader" submits this Plexus command request
       """
-      SHOW REORDERER held_notifications STATE FOR BRANCH KEY { absent = 'value' } FORMAT JSON;
+      SHOW REORDERER held_notifications STATE pending WHERE branch.absent = 'value' FORMAT JSON;
       """
-    Then the typed inspection refuses the read with "invalid_selection"
+    Then the typed inspection refuses the read with "unknown_column"
     # Shortening MAX TIME is dynamic: each branch releases what it holds, in key order, on its next tick.
     When these Plexus commands are executed on the leader node
       """
@@ -221,7 +222,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     When inspection client "reader" connects away from the last relay owner when possible
     And client "reader" executes these Plexus commands
       """
-      SHOW CORRELATOR settle_orders STATE FOR BRANCH KEY { tenant = 'globex' } FORMAT TEXT;
+      SHOW CORRELATOR settle_orders STATE left WHERE branch.tenant = 'globex' FORMAT TEXT;
       """
     Then the last processor state counts 1 rows in 1 branches
     And the typed inspection used its unit owner and a remote page when the cluster permits it
@@ -311,9 +312,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
+      CREATE SCHEMA steady_order ( sequence I64 );
       CREATE REORDERER steady_notifications
         FROM incoming
-        BY input.sequence
+        BY SCHEMA steady_order INHERIT sequence
         MAX TIME 300ms
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 100ms MAX BATCH SIZE 1MiB;
@@ -384,9 +386,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( sequence I64 );
       CREATE REORDERER held_notifications
         FROM incoming
-        BY input.sequence
+        BY SCHEMA held_order INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
@@ -423,8 +426,8 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the last command output contains
       """
       branch-local: true
-      persistent state: false
-      replicated state: false
+      persistent state: true
+      replicated state: true
       """
     When these Plexus commands are executed on the leader node
       """
@@ -436,8 +439,8 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
     Then the last command output contains
       """
-      persistent state: false
-      replicated state: false
+      persistent state: true
+      replicated state: true
       error arms: none
       outputs: 1
       output 0: into=ordered construction=present parametrized_by=NODE-WIDE flush=1h max-batch-size=1MiB
@@ -470,12 +473,12 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
     When client "reader" submits this Plexus command request
       """
-      SHOW REORDERER held_notifications STATE FORMAT JSON;
+      SHOW REORDERER held_notifications STATE pending FORMAT JSON;
       """
     Then the typed inspection refuses the read with "owner_unavailable"
     When client "reader" submits this Plexus command request
       """
-      SHOW CORRELATOR settle_notifications STATE FORMAT JSON;
+      SHOW CORRELATOR settle_notifications STATE left FORMAT JSON;
       """
     Then the typed inspection refuses the read with "owner_unavailable"
 
@@ -506,9 +509,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( value I64 );
       CREATE REORDERER held
         FROM incoming
-        BY input.value
+        BY SCHEMA held_order INHERIT value
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 64MiB;
@@ -520,7 +524,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     Given client "reader" is connected to node "node-1"
     When client "reader" executes these Plexus commands
       """
-      SHOW REORDERER held STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW REORDERER held STATE pending LIMIT 2 FORMAT JSON;
       """
     Then the last processor state counts 2 rows in 2 branches
     # The owner keeps room for the reply's descriptor and its body's framing, but not for its first
@@ -530,7 +534,7 @@ Feature: Bounded typed reorderer and correlator state inspection
     And bulk memory on the owner of the last read processor keeps only "524288" bytes free
     And client "reader" begins executing these Plexus commands in the background
       """
-      SHOW REORDERER held STATE FOR ALL BRANCHES LIMIT 2 FORMAT JSON;
+      SHOW REORDERER held STATE pending LIMIT 2 FORMAT JSON;
       """
     Then the background Plexus execution is still running after "2s"
     # Once the memory is released, the owner's page runs again within the share its first row
@@ -561,9 +565,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 4MiB RESPOND IMMEDIATE DECODE USING event_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( value I64 );
       CREATE REORDERER held
         FROM incoming
-        BY input.value
+        BY SCHEMA held_order INHERIT value
         MAX TIME 10m
         PARAMETRIZED BY by_tenant
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 64MiB;
@@ -617,9 +622,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( sequence I64 );
       CREATE REORDERER held_notifications
         FROM incoming
-        BY input.sequence
+        BY SCHEMA held_order INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;
@@ -659,10 +665,10 @@ Feature: Bounded typed reorderer and correlator state inspection
     And the last processor state counts 4 rows in 2 branches
     And the last processor state section "pending" rows match
       """
-      {"branch":{"region":"east"},"fields":{"region":"east","sequence":3,"output":0,"order_key_1":3}}
-      {"branch":{"region":"east"},"fields":{"region":"east","sequence":1,"output":0,"order_key_1":1}}
-      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"output":0,"order_key_1":2}}
-      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"output":0,"order_key_1":1}}
+      {"branch":{"region":"east"},"fields":{"region":"east","sequence":3,"output":0},"ordering_key":{"sequence":3}}
+      {"branch":{"region":"east"},"fields":{"region":"east","sequence":1,"output":0},"ordering_key":{"sequence":1}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":2,"output":0},"ordering_key":{"sequence":2}}
+      {"branch":{"region":"west"},"fields":{"region":"west","sequence":1,"output":0},"ordering_key":{"sequence":1}}
       """
     When inspection client "reader" connects away from the last relay owner when possible
     Then within "5s" client "reader" sees reorderer "held_notifications" hold 4 rows
@@ -708,9 +714,10 @@ Feature: Bounded typed reorderer and correlator state inspection
         ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING notification_codec
         TO incoming INHERIT ALL PARAMETRIZED BY by_region SET region = message.region
         FLUSH IMMEDIATE;
+      CREATE SCHEMA held_order ( sequence I64 );
       CREATE REORDERER held_notifications
         FROM incoming
-        BY input.sequence
+        BY SCHEMA held_order INHERIT sequence
         MAX TIME 10m
         PARAMETRIZED BY by_region
         TO ordered INHERIT ALL FLUSH EACH 1h MAX BATCH SIZE 1MiB;

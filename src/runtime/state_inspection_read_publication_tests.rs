@@ -45,6 +45,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
         publish_state_identity(&runtime, &domain, ModelKind::Relay, relay.clone());
         let schema = test_schema(&[("seq", nervix_models::ParseAsType::I64)]);
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::MaterializedRelay {
                 schema: SchemaFingerprint::from_digest([7; 32]),
@@ -123,6 +124,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
                     bounds: bounds(),
                     catalog_requested: false,
                     filter: None,
+                    where_filter: None,
                     reply: crate::runtime::MaterializedPageReply::Local,
                 },
             )
@@ -169,6 +171,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
                     bounds: bounds(),
                     catalog_requested: false,
                     filter: None,
+                    where_filter: None,
                     reply: crate::runtime::MaterializedPageReply::Local,
                 },
             )
@@ -220,6 +223,7 @@ async fn subscription_delivery_can_precede_the_materialized_inspection_generatio
                     bounds: bounds(),
                     catalog_requested: false,
                     filter: None,
+                    where_filter: None,
                     reply: crate::runtime::MaterializedPageReply::Local,
                 },
             )
@@ -265,6 +269,7 @@ async fn tenant_relay(tenants: i64, payload: usize) -> TenantRelay {
     publish_state_identity(&runtime, &domain, ModelKind::Relay, relay.clone());
     let schema = test_schema(&[("payload", nervix_models::ParseAsType::String)]);
     let placement = RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::MaterializedRelay {
             schema: SchemaFingerprint::from_digest([7; 32]),
@@ -353,6 +358,7 @@ fn page_query(
         },
         catalog_requested: false,
         filter: None,
+        where_filter: None,
         reply,
     }
 }
@@ -577,6 +583,7 @@ async fn a_remote_materialized_page_encodes_its_reply_from_what_it_set_aside() {
         offset: page.offset,
         last_branch: page.last_branch,
         more: page.more,
+        examined_offsets: page.examined_offsets.clone(),
     };
     let held = hold_all_but(runtime, 0);
     let streamed = timeout(

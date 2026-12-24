@@ -19,7 +19,7 @@ use nervix_models::{
     ClusterNodeIncarnation, CudaProviderRegistration, Detected, ExecutionProviders, GpuDevice,
     GpuDevices, GpuInventory, HeldMemoryHolder, HeldMemoryLine, HeldMemoryReport, NodeHeldMemory,
     NodeInspection, NodeInspectionRecord, NodeInspectionRow, NodeLoss, NodeProperties, NodeTags,
-    OnnxRuntime, OnnxRuntimeDetection, PropertyText, TagKey, TagValue, Timestamp, UndetectedReason,
+    OnnxRuntime, PropertyText, TagKey, TagValue, Timestamp, UndetectedReason,
 };
 
 use crate::{
@@ -51,6 +51,9 @@ wire_enum!(NODE_HELD_MEMORY_HOLDERS: HeldMemoryHolder => wire::NodeHeldMemoryHol
     Emitters,
     Generators,
     State,
+    Sessions,
+    Runs,
+    Guests,
 });
 
 /// The lossless JSON projection shared by the server and native bindings.
@@ -225,8 +228,7 @@ fn encode_properties<'fbb>(
             cpu_model: Some(cpu_model.value),
             gpus_type: gpus.discriminant,
             gpus: Some(gpus.value),
-            onnx_type: onnx.discriminant,
-            onnx: Some(onnx.value),
+            onnx: Some(onnx),
         },
     ))
 }
@@ -357,33 +359,22 @@ fn encode_providers(
     })
 }
 
-fn encode_onnx(
-    detection: &OnnxRuntimeDetection,
-    encoder: &mut Encoder<'_>,
-) -> Result<EncodedUnion<wire::NodeOnnxDetection>, Report<WireEncodeError>> {
-    Ok(match detection {
-        OnnxRuntimeDetection::Loaded(runtime) => {
-            let version = encode_text_detection(&runtime.version, encoder)?;
-            let providers = encode_providers(&runtime.providers, encoder)?;
-            EncodedUnion::new(
-                wire::NodeOnnxDetection::NodeOnnxRuntime,
-                wire::NodeOnnxRuntime::create(
-                    encoder.fbb(),
-                    &wire::NodeOnnxRuntimeArgs {
-                        version_type: version.discriminant,
-                        version: Some(version.value),
-                        providers_type: providers.discriminant,
-                        providers: Some(providers.value),
-                        cuda: Some(runtime.cuda.into()),
-                    },
-                ),
-            )
-        }
-        OnnxRuntimeDetection::Undetected(reason) => EncodedUnion::new(
-            wire::NodeOnnxDetection::NodeUndetected,
-            undetected(*reason, encoder),
-        ),
-    })
+fn encode_onnx<'fbb>(
+    runtime: &OnnxRuntime,
+    encoder: &mut Encoder<'fbb>,
+) -> Result<WIPOffset<wire::NodeOnnxRuntime<'fbb>>, Report<WireEncodeError>> {
+    let version = encode_text_detection(&runtime.version, encoder)?;
+    let providers = encode_providers(&runtime.providers, encoder)?;
+    Ok(wire::NodeOnnxRuntime::create(
+        encoder.fbb(),
+        &wire::NodeOnnxRuntimeArgs {
+            version_type: version.discriminant,
+            version: Some(version.value),
+            providers_type: providers.discriminant,
+            providers: Some(providers.value),
+            cuda: Some(runtime.cuda.into()),
+        },
+    ))
 }
 
 pub(crate) fn decode(
@@ -667,37 +658,21 @@ fn decode_providers(
 
 fn decode_onnx(
     decoder: Decoder<'_>,
-    value: wire::NodeDetectedProperties<'_>,
-) -> Result<OnnxRuntimeDetection, Report<WireDecodeError>> {
-    match value.onnx_type() {
-        wire::NodeOnnxDetection::NodeOnnxRuntime => {
-            let runtime = value
-                .onnx_as_node_onnx_runtime()
-                .assured("the verified ONNX union carries a runtime");
-            let version = decode_text_detection(
-                decoder,
-                runtime.version_as_node_detected_text(),
-                runtime.version_as_node_undetected(),
-                runtime.version_type(),
-            )?;
-            let providers = decode_providers(decoder, runtime)?;
-            let cuda = decoder.required_enumeration("NodeOnnxRuntime.cuda", runtime.cuda())?;
-            Ok(OnnxRuntimeDetection::Loaded(OnnxRuntime {
-                version,
-                providers,
-                cuda,
-            }))
-        }
-        wire::NodeOnnxDetection::NodeUndetected => {
-            let value = value
-                .onnx_as_node_undetected()
-                .assured("the verified ONNX union carries a reason");
-            Ok(OnnxRuntimeDetection::Undetected(decode_reason(
-                decoder, value,
-            )?))
-        }
-        unknown => Err(decoder.unknown_union("NodeDetectedProperties.onnx", unknown.0)),
-    }
+    runtime: wire::NodeOnnxRuntime<'_>,
+) -> Result<OnnxRuntime, Report<WireDecodeError>> {
+    let version = decode_text_detection(
+        decoder,
+        runtime.version_as_node_detected_text(),
+        runtime.version_as_node_undetected(),
+        runtime.version_type(),
+    )?;
+    let providers = decode_providers(decoder, runtime)?;
+    let cuda = decoder.required_enumeration("NodeOnnxRuntime.cuda", runtime.cuda())?;
+    Ok(OnnxRuntime {
+        version,
+        providers,
+        cuda,
+    })
 }
 
 fn decode_properties(
@@ -716,7 +691,7 @@ fn decode_properties(
         properties.cpu_model_type(),
     )?;
     let gpus = decode_gpus(decoder, properties)?;
-    let onnx = decode_onnx(decoder, properties)?;
+    let onnx = decode_onnx(decoder, properties.onnx())?;
     Ok(NodeProperties {
         architecture,
         cpu_model,

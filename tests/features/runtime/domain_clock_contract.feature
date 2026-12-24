@@ -410,7 +410,7 @@ Feature: Domain clock contract regressions
           'timeout_ms' = 5000
         };
       CREATE HTTP REQUEST INGESTOR clock_ingestor_reader
-        FROM clock_source METHOD 'GET' EVERY 1h
+        FROM clock_source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1h
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING clock_source_codec
         TIMESTAMP NOW
         TO clock_source_records
@@ -459,7 +459,7 @@ Feature: Domain clock contract regressions
           'timeout_ms' = 5000
         };
       CREATE HTTP REQUEST INGESTOR cadence_ingestor_reader
-        FROM cadence_source METHOD 'GET' EVERY 1s
+        FROM cadence_source METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING cadence_source_codec
         TIMESTAMP NOW
         TO cadence_source_records

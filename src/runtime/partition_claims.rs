@@ -5,10 +5,13 @@
 //!
 //! - **Owns.** A claimant unit's catalog of the keys other units hold for it, the input it parks
 //!   for a key while that key is unresolved or claimed, the bound on that parked input, which
-//!   claims are in flight and when a failed step is tried again; the requests a claimant sends to
-//!   the owner of a holding unit (a claim step, a catalog page) and how each fails.
+//!   claims are in flight and what a failed step waits for before it is taken again; the requests
+//!   a claimant sends to the owner of a holding unit (a release, a forget, a catalog page), which
+//!   keys one forget names, and how each request fails; and naming where a claimed key's state came
+//!   from.
 //! - **Depends on.** Branch keys, execution-unit identity, the partition epoch an execution plan
-//!   carries, the installed revision's unit owners and the interconnect claim exchange.
+//!   carries, the installed revision's unit owners, the owners the installed partition services
+//!   name, and the interconnect claim exchange.
 //! - **Must not know.** Plexus text, consensus, transaction planning, how a key's state is stored
 //!   or transferred, or when a transition retires.
 
@@ -20,27 +23,35 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "a claimant reads its catalog once per transition and asks a holder for each \
-                  claim step of a key once, again only after a failed attempt"
+        reason = "a claimant reads its catalog once per transition and asks a holder to release \
+                  and to forget a key once each, again only once what ended a failed attempt \
+                  arrived"
     )
 )]
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use error_stack::{Report, ResultExt as _};
 use indexmap::IndexMap;
-use meticulous::OptionExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_execution::Executor;
 use nervix_interconnect::{
-    PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, PartitionTransitionAnswer,
-    PartitionTransitionRequest, RemoteOperationFailure,
+    BranchClaimRequest, PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject,
+    PartitionTransitionAnswer, PartitionTransitionRequest, RemoteOperationFailure, RetryEnd,
+    StateClaimRequest,
 };
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeName, DomainName, NodeRef, ParametrizerName,
-    PartitionEpochNumber, Unit,
+    BranchKeyFingerprint, ClusterNodeName, DomainName, DomainNodeUnitRef, ModelKind, NodeRef,
+    ParametrizerName, PartitionEpochNumber, Unit,
 };
-use nervix_primitives::time::Instant;
+use nervix_primitives::sync::{CancellationToken, watch};
+use tracing::debug;
 
-use super::{BranchKey, BranchScope, RelayPartitioning, Runtime, RuntimeReconnectBackoff};
+use super::{
+    BranchKey, BranchScope, RelayPartitioning, Runtime, StateIdentityError,
+    branch_key::BranchKeyPageBudget, partition_holdings::PartitionHoldingsQuestion,
+    remote_unit_watch::RemoteUnitWait,
+};
 use crate::registry::ExecutionNode;
 
 #[cfg(all(test, feature = "shuttle"))]
@@ -80,11 +91,8 @@ impl UnitPartitionTransition {
         if self.needs_key_lookup() {
             return key.is_some();
         }
-        match self.current.unit_of(key) {
-            Ok(unit) => unit != self.unit,
-            // A key no unit owns is no unit's to claim.
-            Err(_) => false,
-        }
+        // A key no unit owns is no unit's to claim.
+        self.current.places_outside(self.unit, key)
     }
 
     /// The unit the current count places `key` in.
@@ -120,15 +128,18 @@ impl UnitPartitionTransition {
         self.current.units().contains(&self.unit)
     }
 
+    /// Whether the previous count placed keys in this unit, so other units may claim some of them
+    /// and ask it to forget them.
+    pub(super) fn is_previous_unit(&self) -> bool {
+        self.previous.units().contains(&self.unit)
+    }
+
     /// Whether the previous count placed `key` in another unit, so it may still lie there.
     pub(super) fn may_lie_elsewhere(&self, key: &Option<BranchKey>) -> bool {
         if self.needs_key_lookup() {
             return key.is_some();
         }
-        match self.previous.unit_of(key) {
-            Ok(unit) => unit != self.unit,
-            Err(_) => false,
-        }
+        self.previous.places_outside(self.unit, key)
     }
 }
 
@@ -213,7 +224,7 @@ pub(super) struct ReadCatalog {
 }
 
 impl ReadCatalog {
-    fn insert(&mut self, fingerprint: BranchKeyFingerprint, key: CatalogedKey) {
+    pub(super) fn insert(&mut self, fingerprint: BranchKeyFingerprint, key: CatalogedKey) {
         self.keys.insert(fingerprint, key);
     }
 
@@ -231,6 +242,11 @@ impl ReadCatalog {
             holders.insert(*fingerprint, cataloged.holder);
         }
         holders
+    }
+
+    /// Whether it names no key.
+    pub(super) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
     }
 
     /// Every key the catalog names, in fingerprint order.
@@ -254,6 +270,12 @@ impl ReadCatalog {
 /// The input one claimant unit parks for the keys it is resolving or claiming, bounded by a count
 /// of parked inputs: once the bound is reached the unit stops taking input, so its relays hold the
 /// rest back, until a resolution releases what it parked.
+///
+/// Input of a key that is still being resolved or claimed fills `capacity`. A claimant can keep the
+/// input of a key parked for a moment after its claim installed the key's state, until it has
+/// recorded that. Such input gives its place back at once, so the unit goes on taking its other
+/// keys' input, and the unit stops only once more than `capacity` of it waits. Both kinds together
+/// never exceed twice `capacity`.
 pub(super) struct PartitionClaimant<I> {
     catalog: ClaimCatalog,
     #[cfg_attr(
@@ -265,6 +287,8 @@ pub(super) struct PartitionClaimant<I> {
     )]
     parked: IndexMap<BranchKey, VecDeque<I>, ahash::RandomState>,
     parked_inputs: usize,
+    /// How many of the parked inputs belong to keys whose claims installed their state here.
+    installed_inputs: usize,
     capacity: usize,
     #[cfg_attr(
         nervix_lint,
@@ -277,12 +301,14 @@ pub(super) struct PartitionClaimant<I> {
 }
 
 impl<I> PartitionClaimant<I> {
-    /// A claimant that parks at most `capacity` inputs, which must be at least one.
+    /// A claimant that parks at most `capacity` inputs, at least one, for the keys it is resolving
+    /// or claiming.
     pub(super) fn new(capacity: usize) -> Self {
         Self {
             catalog: ClaimCatalog::Unread,
             parked: IndexMap::default(),
             parked_inputs: 0,
+            installed_inputs: 0,
             capacity: capacity.max(1),
             claiming: IndexMap::default(),
         }
@@ -309,9 +335,13 @@ impl<I> PartitionClaimant<I> {
         }
     }
 
-    /// Whether the claimant holds as much parked input as its bound allows.
+    /// Whether the claimant holds as much parked input as its bounds allow.
     pub(super) fn is_full(&self) -> bool {
-        self.parked_inputs >= self.capacity
+        let unresolved = self
+            .parked_inputs
+            .checked_sub(self.installed_inputs)
+            .verified("every input counted for an installed key is a parked one");
+        unresolved >= self.capacity || self.installed_inputs > self.capacity
     }
 
     /// How many claims this claimant has in flight.
@@ -331,14 +361,34 @@ impl<I> PartitionClaimant<I> {
         self.parked.contains_key(key)
     }
 
+    /// Whether the claimant is finding or claiming `key`, so where the key's state is settles soon.
+    pub(super) fn is_moving(&self, key: &BranchKey) -> bool {
+        self.parked.contains_key(key) || self.claiming.contains_key(key)
+    }
+
     /// Decides what one input for `key`, a key this unit does not hold, does next.
     pub(super) fn admit(&mut self, key: BranchKey, input: I) -> ClaimAdmission<I> {
+        let Some(start) = self.resolve(&key) else {
+            return ClaimAdmission::Begin(input);
+        };
+        self.park(key, input);
+        ClaimAdmission::Parked { start }
+    }
+
+    /// Asks for the state of `key` without an input, for a statement that changes it. The key then
+    /// waits as one with parked input does, until it is found or claimed. Returns the work to
+    /// start, or nothing when no unit holds the key.
+    pub(super) fn demand(&mut self, key: BranchKey) -> Option<ClaimStart> {
+        let start = self.resolve(&key)?;
+        self.parked.entry(key).or_default();
+        Some(start)
+    }
+
+    /// What it takes to settle `key`, or nothing when no unit holds it.
+    fn resolve(&mut self, key: &BranchKey) -> Option<ClaimStart> {
         // A key with parked input, or with a claim in flight, settles all of its input at once.
-        if self.parked.contains_key(&key) || self.claiming.contains_key(&key) {
-            self.park(key, input);
-            return ClaimAdmission::Parked {
-                start: ClaimStart::Nothing,
-            };
+        if self.is_moving(key) {
+            return Some(ClaimStart::Nothing);
         }
         let start = match &self.catalog {
             ClaimCatalog::Lookup => ClaimStart::Locate,
@@ -347,17 +397,13 @@ impl<I> PartitionClaimant<I> {
                 ClaimStart::CatalogRead
             }
             ClaimCatalog::Reading => ClaimStart::Nothing,
-            ClaimCatalog::Read(holders) => match holders.get(&key.fingerprint()) {
-                None => return ClaimAdmission::Begin(input),
-                Some(holder) => {
-                    let holder = *holder;
-                    self.claiming.insert(key.clone(), holder);
-                    ClaimStart::Claim { holder }
-                }
-            },
+            ClaimCatalog::Read(holders) => {
+                let holder = *holders.get(&key.fingerprint())?;
+                self.claiming.insert(key.clone(), holder);
+                ClaimStart::Claim { holder }
+            }
         };
-        self.park(key, input);
-        ClaimAdmission::Parked { start }
+        Some(start)
     }
 
     fn park(&mut self, key: BranchKey, input: I) {
@@ -417,7 +463,9 @@ impl<I> PartitionClaimant<I> {
     }
 
     /// Begins reading the catalog before any input asks for it, for a claimant that claims every
-    /// key its catalog names, and again after a failed read. Returns whether a read is to start.
+    /// key its catalog names or that may still owe a holder a forget. A read that fails waits for
+    /// what can end its failure on its own, so nothing starts it again. Returns whether a read is
+    /// to start.
     pub(super) fn start_catalog_read(&mut self) -> bool {
         if let ClaimCatalog::Unread = self.catalog {
             self.catalog = ClaimCatalog::Reading;
@@ -440,26 +488,73 @@ impl<I> PartitionClaimant<I> {
         true
     }
 
-    /// Begins reading the catalog again after a failed read, when input still waits for it.
-    /// Returns whether a read is to start.
-    pub(super) fn restart_catalog_read(&mut self) -> bool {
-        if let ClaimCatalog::Unread = self.catalog
-            && !self.parked.is_empty()
-        {
-            self.catalog = ClaimCatalog::Reading;
-            return true;
+    /// Whether the catalog was read, so this claimant knows every key another unit holds for it.
+    pub(super) fn has_read_catalog(&self) -> bool {
+        match &self.catalog {
+            ClaimCatalog::Read(_) => true,
+            ClaimCatalog::Lookup | ClaimCatalog::Unread | ClaimCatalog::Reading => false,
         }
-        false
+    }
+
+    /// The unit the read catalog names as the holder of `key`, unless a claim of the key is in
+    /// flight: that claim settles with its holder itself.
+    pub(super) fn unclaimed_holder(&self, key: &BranchKey) -> Option<Unit> {
+        let ClaimCatalog::Read(holders) = &self.catalog else {
+            return None;
+        };
+        if self.claiming.contains_key(key) {
+            return None;
+        }
+        holders.get(&key.fingerprint()).copied()
+    }
+
+    /// Takes `key` out of the read catalog, once no unit keeps it for this one any more.
+    pub(super) fn drop_holder(&mut self, key: &BranchKey) {
+        if let ClaimCatalog::Read(holders) = &mut self.catalog {
+            holders.remove(&key.fingerprint());
+        }
     }
 
     /// The claim of `key` settled, with or without state from its holder: the key begins or
     /// resumes here, and the input it parked runs in arrival order.
     pub(super) fn claim_settled(&mut self, key: &BranchKey) -> VecDeque<I> {
         self.claiming.shift_remove(key);
-        if let ClaimCatalog::Read(holders) = &mut self.catalog {
-            holders.remove(&key.fingerprint());
-        }
+        self.drop_holder(key);
         self.release(key)
+    }
+
+    /// The claim of `key` installed the key's state here. The input it parked now waits only until
+    /// the unit has recorded that, and no longer takes the place of input whose key is still being
+    /// resolved or claimed. [`Self::installed_claim_settled`] releases it.
+    pub(super) fn claim_installed(&mut self, key: &BranchKey) {
+        if let Some(inputs) = self.parked.get(key) {
+            self.installed_inputs = self
+                .installed_inputs
+                .checked_add(inputs.len())
+                .assured("every parked input occupies memory, so fewer than usize::MAX are parked");
+        }
+    }
+
+    /// Parks a further input of `key`, whose claim installed its state, behind those that wait.
+    pub(super) fn park_installed(&mut self, key: BranchKey, input: I) {
+        self.park(key, input);
+        self.installed_inputs = self
+            .installed_inputs
+            .checked_add(1)
+            .assured("every parked input occupies memory, so fewer than usize::MAX are parked");
+    }
+
+    /// The claim of `key`, which [`Self::claim_installed`] was told of, settled: the input it
+    /// parked runs in arrival order.
+    pub(super) fn installed_claim_settled(&mut self, key: &BranchKey) -> VecDeque<I> {
+        let inputs = self.claim_settled(key);
+        // Input that parked after the unit lost the key again was not counted as installed.
+        let counted = self.installed_inputs.min(inputs.len());
+        self.installed_inputs = self
+            .installed_inputs
+            .checked_sub(counted)
+            .verified("the line above takes no more than the whole count");
+        inputs
     }
 
     /// The holder that a key in flight is claimed from, while its claim runs.
@@ -467,11 +562,24 @@ impl<I> PartitionClaimant<I> {
         self.claiming.get(key).copied()
     }
 
+    /// Whether a claim is in flight whose key satisfies `matches`.
+    pub(super) fn claims_any(&self, matches: impl Fn(&BranchKey) -> bool) -> bool {
+        self.claiming.keys().any(matches)
+    }
+
+    /// Takes a claim still in flight, for a unit that ends its claims one by one. The input its key
+    /// parked stays until [`Self::claim_settled`] releases it or [`Self::drain_parked`] ends it.
+    pub(super) fn end_claim(&mut self) -> Option<CatalogedKey> {
+        let (key, holder) = self.claiming.pop()?;
+        Some(CatalogedKey { key, holder })
+    }
+
     /// Every input this claimant parked, for a unit that ends its claims before they settle, as a
     /// teardown or a retired transition does, in the order each key's first input arrived.
     pub(super) fn drain_parked(&mut self) -> Vec<(BranchKey, VecDeque<I>)> {
         self.claiming.clear();
         self.parked_inputs = 0;
+        self.installed_inputs = 0;
         self.parked.drain(..).collect()
     }
 
@@ -485,84 +593,177 @@ impl<I> PartitionClaimant<I> {
     }
 }
 
-/// A claim step that failed and is tried again once its time comes.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum RetryStep {
-    Locate {
-        key: BranchKey,
-    },
-    /// Read the catalog again for the input still parked.
-    CatalogRead,
-    /// Claim `key` from `holder` again.
-    Claim {
-        key: BranchKey,
-        holder: Unit,
-    },
-    /// Ask `holder` again to forget `key`, which this unit installed.
-    Forget {
-        key: BranchKey,
-        holder: Unit,
-    },
-}
-
-/// The failed claim steps of one claimant unit, each tried again after the runtime's reconnect
-/// backoff, which grows with each failure and so bounds how often a unit asks an owner that does
-/// not answer.
-pub(super) struct ClaimRetries {
-    pending: Vec<PendingRetry>,
-    backoff: RuntimeReconnectBackoff,
-}
-
-/// One failed step and when it is tried again.
-struct PendingRetry {
-    at: Instant,
-    step: RetryStep,
-}
-
-impl ClaimRetries {
-    pub(super) fn new() -> Self {
+impl From<&BranchKey> for PartitionCatalogKey {
+    /// `key` as a catalog page or a forget names it.
+    fn from(key: &BranchKey) -> Self {
         Self {
-            pending: Vec::new(),
-            backoff: RuntimeReconnectBackoff::default(),
+            fingerprint: key.fingerprint(),
+            key: BranchKey::to_remote_key(&Some(key.clone())),
         }
-    }
-
-    /// Tries `step` again after the next backoff delay.
-    pub(super) fn later(&mut self, step: RetryStep) {
-        let at = Instant::now() + self.backoff.take_next_delay();
-        self.pending.push(PendingRetry { at, step });
-    }
-
-    /// When the next step is due, while one waits.
-    pub(super) fn next_due(&self) -> Option<Instant> {
-        let mut next = None::<Instant>;
-        for retry in &self.pending {
-            next = match next {
-                Some(at) if at <= retry.at => Some(at),
-                _ => Some(retry.at),
-            };
-        }
-        next
-    }
-
-    /// Takes every step whose time came by `now`, in the order they failed.
-    pub(super) fn take_due(&mut self, now: Instant) -> Vec<RetryStep> {
-        let mut due = Vec::new();
-        let mut waiting = Vec::new();
-        for retry in std::mem::take(&mut self.pending) {
-            if retry.at <= now {
-                due.push(retry.step);
-            } else {
-                waiting.push(retry);
-            }
-        }
-        self.pending = waiting;
-        due
     }
 }
 
-/// Every way moving one key between units fails. Each leaves the key's state in its holder, so the
-/// claimant tries again.
+/// The keys one request asks a holding unit to forget. The holder confirms them all together, so a
+/// request that fails is sent again whole.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct ForgetPage {
+    pub(super) holder: Unit,
+    keys: Vec<PartitionCatalogKey>,
+}
+
+impl ForgetPage {
+    /// The request that asks `holder` to forget `key` alone.
+    pub(super) fn of(key: &BranchKey, holder: Unit) -> Self {
+        Self {
+            holder,
+            keys: vec![PartitionCatalogKey::from(key)],
+        }
+    }
+
+    /// The keys the request names, as the unit that asks holds them.
+    pub(super) fn keys(&self) -> impl Iterator<Item = Option<BranchKey>> {
+        self.keys.iter().map(|named| {
+            BranchKey::from_remote_key(named.key.clone())
+                .assured("a request names each key in the form a branch key gave it")
+        })
+    }
+}
+
+impl std::fmt::Display for ForgetPage {
+    /// The holder and how many keys, with the first one's fingerprint: a request can name more than
+    /// a log line should.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let first = self.keys.first().assured("a request names a key at least");
+        write!(
+            formatter,
+            "{} keys of {:?}, the first {}",
+            self.keys.len(),
+            self.holder,
+            first.fingerprint
+        )
+    }
+}
+
+/// The requests that ask the holders of many keys to forget them: as few as their size allows, so
+/// that one save of a holder can serve all the keys of a request.
+pub(super) struct ForgetPages {
+    /// The most bytes one request may take.
+    frame_bytes: u64,
+    /// The request each holder's next key joins while it has room.
+    open: BTreeMap<Unit, OpenForgetPage>,
+    full: Vec<ForgetPage>,
+}
+
+struct OpenForgetPage {
+    keys: Vec<PartitionCatalogKey>,
+    budget: BranchKeyPageBudget,
+}
+
+impl ForgetPages {
+    /// No request yet, for requests as large as `executor` lets one be.
+    pub(super) fn new(executor: &Executor) -> Self {
+        Self {
+            frame_bytes: PartitionTransitionRequest::CLASS.payload_limit(executor),
+            open: BTreeMap::new(),
+            full: Vec::new(),
+        }
+    }
+
+    /// Adds `key`, which `holder` is asked to forget.
+    pub(super) fn add(&mut self, key: &BranchKey, holder: Unit) {
+        let named = PartitionCatalogKey::from(key);
+        if let Some(open) = self.open.get_mut(&holder)
+            && open.budget.include(Some(key), open.keys.len())
+        {
+            open.keys.push(named);
+            return;
+        }
+        let mut budget =
+            BranchKeyPageBudget::new(self.frame_bytes, size_of::<PartitionCatalogKey>());
+        // A request takes its first key whatever its size.
+        budget.include(Some(key), 0);
+        let opened = OpenForgetPage {
+            keys: vec![named],
+            budget,
+        };
+        if let Some(full) = self.open.insert(holder, opened) {
+            self.full.push(ForgetPage {
+                holder,
+                keys: full.keys,
+            });
+        }
+    }
+
+    /// Every request, each of which names a key at least.
+    pub(super) fn into_pages(self) -> Vec<ForgetPage> {
+        let mut pages = self.full;
+        for (holder, open) in self.open {
+            pages.push(ForgetPage {
+                holder,
+                keys: open.keys,
+            });
+        }
+        pages
+    }
+}
+
+/// What a claim step that failed waits for before it is taken again.
+enum ClaimStepWait {
+    /// Nothing: it is taken again at once, as the next run of a holder's owner is asked.
+    Now,
+    /// The domain's next installed revision, which changes the topology and the units' owners.
+    Revision,
+    /// The return of this owner of a holder, which left the membership, or the domain's next
+    /// installed revision, which names the holder's next owner.
+    Owner(ClusterNodeName),
+    /// The next state assignment this node publishes, which publishes the identities of states.
+    Assignment,
+    /// A change of what one of these holding units publishes about the transition, or the
+    /// domain's next installed revision, which can move them.
+    Holders(BTreeSet<Unit>),
+    /// Nothing ends the failure, so the step is not taken again.
+    Never,
+}
+
+/// The wait on one holding unit a claim step joined, at the node that owned the unit then. A
+/// planned move gives the unit another owner, which the step joins anew once that one refuses it.
+struct JoinedHolder {
+    owner: ClusterNodeName,
+    wait: HolderWait,
+}
+
+/// A claim step's wait on what one holding unit publishes about its part of the transition: on
+/// this node's registry when this node owns the unit, through the question to its owner otherwise.
+enum HolderWait {
+    Local(watch::Receiver<()>),
+    Remote(RemoteUnitWait<PartitionHoldingsQuestion>),
+}
+
+impl HolderWait {
+    /// Marks every change so far seen, before the step is taken again.
+    fn arm(&mut self) {
+        match self {
+            Self::Local(changes) => changes.mark_unchanged(),
+            Self::Remote(wait) => wait.arm(),
+        }
+    }
+
+    /// Resolves once what the unit publishes changed since the wait was last armed.
+    async fn changed(&mut self) {
+        match self {
+            Self::Local(changes) => {
+                if changes.changed().await.is_err() {
+                    // The registry is gone with its node, which ends the step's unit.
+                    std::future::pending::<()>().await;
+                }
+            }
+            Self::Remote(wait) => wait.changed().await,
+        }
+    }
+}
+
+/// Every way moving one key between units fails. Each leaves the key's state in its holder, so a
+/// claimant whose failure something announces the end of takes the step again then.
 #[derive(Debug, thiserror::Error)]
 pub(super) enum PartitionClaimError {
     #[error("the partition topology of {entity:?} changed before the key lookup")]
@@ -592,8 +793,8 @@ pub(super) enum PartitionClaimError {
     CatalogKey { entity: NodeRef, unit: Unit },
     #[error("a released checkpoint names a placement this node cannot read")]
     ReleasedPlacement,
-    #[error("the released state of {branch} could not be fetched from its holder")]
-    Fetch { branch: BranchScope },
+    #[error("the released state of {branch} could not be fetched from its holder, unit {unit:?}")]
+    Fetch { unit: Unit, branch: BranchScope },
     #[error("the released state of {branch} could not be installed under this unit")]
     Install { branch: BranchScope },
     #[error("the branch of a released key could not be restored here ({branch})")]
@@ -622,33 +823,79 @@ impl Runtime {
         placement.primary_node.clone().ok_or_else(unowned)
     }
 
-    /// Sends `request` to the owner of `unit` of `entity`, answering it here when this node owns
-    /// the unit.
+    /// The node whose unit answers a claim about `subject`: the owner of the unit that may hold the
+    /// key.
+    ///
+    /// A partition of a parametrizer is owned by whom this node's service of it names, as for every
+    /// other question about the partition. A planned move installs the service before this node
+    /// turns to any domain's execution, so the claim goes to the partition's next owner while the
+    /// execution still names the one that rests. A node that builds a domain has the services before
+    /// it has an execution.
+    fn claim_holder_owner(
+        &self,
+        subject: &PartitionClaimSubject,
+    ) -> error_stack::Result<ClusterNodeName, PartitionClaimError> {
+        let Some(held) = subject.held_partition() else {
+            return self.partition_unit_owner(&subject.domain, &subject.entity, subject.holder);
+        };
+        self.branch_partition_owner(&held).change_context_lazy(|| {
+            PartitionClaimError::UnitUnowned {
+                entity: subject.entity.clone(),
+                unit: subject.holder,
+            }
+        })
+    }
+
+    /// Sends `request` to the owner of the holding unit its subject names, answering it here when
+    /// this node owns the unit.
+    ///
+    /// A parametrizer's partition can ask for a placement, which holds a shared stream until the
+    /// partition answers it. The holder of a processor's or relay's key can need a shared stream to
+    /// report activity before it answers. So the two travel on streams of their own: were they to
+    /// share them, a partition could wait for a stream that only its own answer frees.
     async fn send_partition_request(
         &self,
-        domain: &DomainName,
-        entity: &NodeRef,
-        unit: Unit,
         request: PartitionTransitionRequest,
     ) -> error_stack::Result<PartitionTransitionAnswer, PartitionClaimError> {
-        let owner = self.partition_unit_owner(domain, entity, unit)?;
-        let dispatcher = self.inner.remote_dispatcher.load_full().ok_or_else(|| {
-            Report::new(PartitionClaimError::Request {
-                entity: entity.clone(),
-                unit,
-            })
-        })?;
-        let answer = if &owner == dispatcher.local_node_id() {
-            self.answer_partition_transition(request).await
-        } else {
-            dispatcher
-                .request(&owner, request)
-                .await
-                .change_context_lazy(|| PartitionClaimError::Request {
-                    entity: entity.clone(),
-                    unit,
-                })?
-                .result
+        let owner = self.claim_holder_owner(request.subject())?;
+        let PartitionClaimSubject {
+            entity,
+            holder: unit,
+            ..
+        } = request.subject().clone();
+        let unsent = || PartitionClaimError::Request {
+            entity: entity.clone(),
+            unit,
+        };
+        let answer = match self.inner.remote_dispatcher.load_full() {
+            Some(dispatcher) if &owner != dispatcher.local_node_id() => {
+                // A request that fails on the way is sent again by the transport, once a connection
+                // to the owner can carry it, until the owner answers or its run or membership ends.
+                let answered = if entity.kind == ModelKind::Parametrizer {
+                    let claim = BranchClaimRequest(request);
+                    dispatcher
+                        .retry::<BranchClaimRequest>(&owner)
+                        .until_answered(|| dispatcher.request(&owner, claim.clone()))
+                        .await
+                } else {
+                    let claim = StateClaimRequest(request);
+                    dispatcher
+                        .retry::<StateClaimRequest>(&owner)
+                        .until_answered(|| dispatcher.request(&owner, claim.clone()))
+                        .await
+                };
+                answered.change_context_lazy(unsent)?.result
+            }
+            Some(_) => self.answer_partition_transition(request).await,
+            // A node in no cluster asks the units it runs itself. Nobody answers for any other, and
+            // nothing announces that somebody could.
+            None => match self.answer_partition_transition(request).await {
+                Err(
+                    RemoteOperationFailure::NotReady { .. }
+                    | RemoteOperationFailure::Unavailable { .. },
+                ) => return Err(Report::new(unsent())),
+                answer => answer,
+            },
         };
         answer.map_err(|failure| {
             Report::new(PartitionClaimError::Refused {
@@ -659,40 +906,114 @@ impl Runtime {
         })
     }
 
-    /// Asks the holder `subject` names to take `step` for `key`.
+    /// Asks the holder `subject` names to release `key`.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
-            reason = "a claimant asks for each claim step of a key once, again only after a \
-                      failed attempt"
+            reason = "a claimant asks for the release of a key once, again only after a failed \
+                      attempt"
         )
     )]
-    pub(super) async fn request_partition_step(
+    pub(super) async fn request_partition_release(
         &self,
         subject: &PartitionClaimSubject,
         key: &BranchKey,
-        step: PartitionClaimStep,
     ) -> error_stack::Result<PartitionClaimOutcome, PartitionClaimError> {
-        let request = PartitionTransitionRequest::Claim {
+        let request = PartitionTransitionRequest::Release {
             subject: subject.clone(),
             key: BranchKey::to_remote_key(&Some(key.clone())),
-            step,
         };
-        let answer = self
-            .send_partition_request(&subject.domain, &subject.entity, subject.holder, request)
-            .await?;
-        match answer {
+        match self.send_partition_request(request).await? {
             PartitionTransitionAnswer::Claim(outcome) => Ok(outcome),
             PartitionTransitionAnswer::Located(_)
-            | PartitionTransitionAnswer::CatalogShard(_)
-            | PartitionTransitionAnswer::Holdings(_) => {
+            | PartitionTransitionAnswer::Forgotten
+            | PartitionTransitionAnswer::CatalogShard(_) => {
                 Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                     entity: subject.entity.clone(),
                     unit: subject.holder,
                 }))
             }
         }
+    }
+
+    /// Asks the holder `subject` names to forget the keys of `page`, and returns once the holder's
+    /// node has stored that the unit gave all of them away.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a claimant asks a holder to forget a key once, again only after a failed \
+                      attempt"
+        )
+    )]
+    pub(super) async fn request_partition_forget(
+        &self,
+        subject: &PartitionClaimSubject,
+        page: &ForgetPage,
+    ) -> error_stack::Result<(), PartitionClaimError> {
+        let request = PartitionTransitionRequest::Forget {
+            subject: subject.clone(),
+            keys: page.keys.clone(),
+        };
+        match self.send_partition_request(request).await? {
+            PartitionTransitionAnswer::Forgotten => Ok(()),
+            PartitionTransitionAnswer::Located(_)
+            | PartitionTransitionAnswer::Claim(_)
+            | PartitionTransitionAnswer::CatalogShard(_) => {
+                Err(Report::new(PartitionClaimError::UnexpectedAnswer {
+                    entity: subject.entity.clone(),
+                    unit: page.holder,
+                }))
+            }
+        }
+    }
+
+    /// Has the processor unit `subject` names as holder forget the keys of `page`, once the
+    /// claimant's node has stored them: the last step of each key's claim. It is taken like every
+    /// claim step, so [`Self::until_partition_step`] says when a failed one is taken again.
+    ///
+    /// While this node's capture holds the domain, the holder keeps the keys for its own capture, so
+    /// this step first waits for the end of the hold. `ended` ends with the claimant's moves. When
+    /// that comes during the wait, the holder is never asked and nothing is returned: it may hold
+    /// the only state of a key by the time the domain runs again, and whoever claims for the unit
+    /// next finds out. A step that has nothing to wait for goes ahead even then, since a unit settles
+    /// its claims as it ends. A hold that begins later holds back no step under way, whose keys this
+    /// node stored before its capture.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a claimant has a key's former holder forget it once per claim, again only \
+                      once what ended a failed attempt arrived"
+        )
+    )]
+    pub(super) async fn forget_claimed_keys(
+        &self,
+        subject: &PartitionClaimSubject,
+        page: &ForgetPage,
+        ended: &CancellationToken,
+    ) -> Option<error_stack::Result<(), PartitionClaimError>> {
+        // No capture holds a domain this node no longer has, and the request then fails.
+        if let Ok(clock) = self.domain_clock_lifecycle(&subject.domain)
+            && clock.is_held_for_capture()
+        {
+            nervix_primitives::select! {
+                // Where both ended, the claimant's end decides.
+                biased;
+                () = ended.cancelled() => return None,
+                () = clock.capture_hold_ended() => {}
+            }
+        }
+        // A copy can settle every claim since the last snapshot at once, and all their forgets then
+        // wait here. The step is many times the size of the wait, so it is built after it.
+        let step = Box::pin(self.until_partition_step(
+            &subject.domain,
+            &subject.entity,
+            ended,
+            || self.request_partition_forget(subject, page),
+        ));
+        step.await
     }
 
     /// A demanded inherited key may have moved to any external shard on growth. Ask holders
@@ -749,7 +1070,7 @@ impl Runtime {
             .checked_mul(std::mem::size_of::<Candidate>())
             .ok_or_else(|| Report::new(admission()))?;
         let bytes = u64::try_from(bytes).change_context_lazy(admission)?;
-        let _memory = self
+        let memory = self
             .inner
             .executor
             .reserve(nervix_execution::MemoryClass::Bulk, bytes.max(1))
@@ -770,10 +1091,7 @@ impl Runtime {
                 },
                 fingerprint: key.fingerprint(),
             };
-            match self
-                .send_partition_request(domain, entity, peer, request)
-                .await?
-            {
+            match self.send_partition_request(request).await? {
                 PartitionTransitionAnswer::Located(Some(location)) => {
                     let candidate = Candidate {
                         unit: peer,
@@ -811,6 +1129,9 @@ impl Runtime {
         let Some(winner) = located else {
             return Ok(None);
         };
+        // A holder confirms a forget only after a save, which takes its room from this memory class.
+        // A lookup that kept its own meanwhile could hold up the very save it waits for.
+        drop(memory);
         // The newer admitted origin has already installed this state. Lower-epoch retained copies
         // cannot be authoritative again; dropping them leaves that complete winner in place.
         for copy in copies {
@@ -825,7 +1146,7 @@ impl Runtime {
                 holder: copy.unit,
                 claimant: transition.unit,
             };
-            self.request_partition_step(&subject, key, PartitionClaimStep::Forget)
+            self.request_partition_forget(&subject, &ForgetPage::of(key, copy.unit))
                 .await?;
         }
         Ok(Some(winner.unit))
@@ -862,9 +1183,7 @@ impl Runtime {
                     },
                     after,
                 };
-                let answer = self
-                    .send_partition_request(domain, entity, peer, request)
-                    .await?;
+                let answer = self.send_partition_request(request).await?;
                 let PartitionTransitionAnswer::CatalogShard(shard) = answer else {
                     return Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                         entity: entity.clone(),
@@ -896,13 +1215,264 @@ impl Runtime {
     }
 }
 
+impl Runtime {
+    /// Takes one claim step with `attempt` until it succeeds or fails on a cause nothing announces
+    /// the end of. Absent once `ended`, the end of the step's unit's moves, ends its wait.
+    ///
+    /// Before each attempt the step subscribes to every announcement that ends a cause it may fail
+    /// on, so one that comes while the attempt runs takes the step again. A topology that changed
+    /// or a unit with no owner waits for the domain's next installed revision; a state identity
+    /// not published yet for the next published state assignment; a holder that cannot answer yet,
+    /// or holders that hold indistinguishable copies, for what those holders publish to change. A
+    /// request or fetch that fails on the way was sent again by the transport already, so one that
+    /// reaches here ended with its owner's run, taken again at once, or with its membership.
+    /// Membership can drop an owner for a moment and list it again while it stays the owner, so
+    /// such a step waits for the owner's return or for a revision that names the unit's next owner.
+    /// Every other failure fails the same way however often it is tried, so the step returns it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a claim step waits for what can end its failure and is taken again once it \
+                      arrives"
+        )
+    )]
+    pub(super) async fn until_partition_step<T, F, Fut>(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        ended: &CancellationToken,
+        mut attempt: F,
+    ) -> Option<error_stack::Result<T, PartitionClaimError>>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = error_stack::Result<T, PartitionClaimError>>,
+    {
+        // Joined once a holder first refused the step, and kept while the step waits, so a later
+        // refusal waits for the holder's next change rather than its current state.
+        let mut holders = BTreeMap::<Unit, JoinedHolder>::new();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let mut revisions = self.installed_revisions(domain);
+            let mut assignments = self.state_assignment_publications();
+            for holder in holders.values_mut() {
+                holder.wait.arm();
+            }
+            let error = match attempt().await {
+                Ok(done) => return Some(Ok(done)),
+                Err(error) => error,
+            };
+            let wait = self.claim_step_wait(domain, entity, &error);
+            if let ClaimStepWait::Never = wait {
+                return Some(Err(error));
+            }
+            debug!(
+                domain = domain.as_str(),
+                entity = %entity.identifier,
+                error = %format_args!("{error:#}"),
+                "a partition claim step waits for what can end its failure"
+            );
+            let waited = match wait {
+                ClaimStepWait::Never | ClaimStepWait::Now => continue,
+                // The end of the unit's moves wins over what arrives with it.
+                ClaimStepWait::Revision => {
+                    nervix_primitives::select! {
+                        biased;
+                        () = ended.cancelled() => false,
+                        () = revision_changed(&mut revisions) => true,
+                    }
+                }
+                ClaimStepWait::Owner(owner) => {
+                    let dispatcher = self.inner.remote_dispatcher.load_full();
+                    let returned = async {
+                        match &dispatcher {
+                            Some(dispatcher) => dispatcher.target_returned(&owner).await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    };
+                    nervix_primitives::select! {
+                        biased;
+                        () = ended.cancelled() => false,
+                        () = revision_changed(&mut revisions) => true,
+                        () = returned => true,
+                    }
+                }
+                ClaimStepWait::Assignment => {
+                    nervix_primitives::select! {
+                        biased;
+                        () = ended.cancelled() => false,
+                        changed = assignments.changed() => {
+                            changed.verified("the runtime that announces lives while it runs a unit");
+                            true
+                        }
+                    }
+                }
+                ClaimStepWait::Holders(units) => {
+                    // A holder first joined now is read again at once: what it published before
+                    // the join may already have ended the failure.
+                    if self.join_holders(domain, entity, &units, &mut holders) {
+                        continue;
+                    }
+                    let mut changes = holders
+                        .iter_mut()
+                        .filter(|(unit, _)| units.contains(*unit))
+                        .map(|(_, holder)| Box::pin(holder.wait.changed()))
+                        .collect::<Vec<_>>();
+                    let any_holder = async {
+                        if changes.is_empty() {
+                            std::future::pending::<()>().await;
+                        }
+                        futures_util::future::select_all(changes.iter_mut()).await;
+                    };
+                    nervix_primitives::select! {
+                        biased;
+                        () = ended.cancelled() => false,
+                        () = revision_changed(&mut revisions) => true,
+                        () = any_holder => true,
+                    }
+                }
+            };
+            if !waited {
+                return None;
+            }
+        }
+    }
+
+    /// What a claim step that failed with `error` waits for before it is taken again.
+    fn claim_step_wait(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        error: &Report<PartitionClaimError>,
+    ) -> ClaimStepWait {
+        match error.current_context() {
+            PartitionClaimError::TopologyChanged { .. }
+            | PartitionClaimError::UnitUnowned { .. } => ClaimStepWait::Revision,
+            PartitionClaimError::Install { .. } if error.contains::<StateIdentityError>() => {
+                ClaimStepWait::Assignment
+            }
+            PartitionClaimError::Request { unit, .. } | PartitionClaimError::Fetch { unit, .. } => {
+                match RetryEnd::of(error) {
+                    Some(RetryEnd::RunEnded) => ClaimStepWait::Now,
+                    Some(RetryEnd::MemberLeft) => {
+                        match self.partition_unit_owner(domain, entity, *unit) {
+                            Ok(owner) => ClaimStepWait::Owner(owner),
+                            // Only a revision can give the unit an owner again.
+                            Err(_) => ClaimStepWait::Revision,
+                        }
+                    }
+                    // A request with no end of its retries was never sent: this node has no
+                    // interconnect, and nothing announces one, since a node attaches its
+                    // interconnect as it joins, before any graph runs.
+                    Some(
+                        RetryEnd::TransportStopped
+                        | RetryEnd::CallerStopped
+                        | RetryEnd::DeadlinePassed
+                        | RetryEnd::Unavoidable,
+                    )
+                    | None => ClaimStepWait::Never,
+                }
+            }
+            PartitionClaimError::Refused { unit, failure, .. } => match failure {
+                RemoteOperationFailure::NotReady { .. }
+                | RemoteOperationFailure::Unavailable { .. }
+                | RemoteOperationFailure::Rejected { .. } => {
+                    ClaimStepWait::Holders(BTreeSet::from([*unit]))
+                }
+                RemoteOperationFailure::Failed { .. } => ClaimStepWait::Never,
+            },
+            PartitionClaimError::AmbiguousHolders { .. } => {
+                // Any unit of the entity may hold a copy of the key, so the step waits for what
+                // any of them publishes.
+                let Some(execution) = self.inner.executions.get(domain) else {
+                    // No revision of the domain is installed here: the next one names the units.
+                    return ClaimStepWait::Revision;
+                };
+                let Some(node) = execution.revision.nodes.get(entity) else {
+                    return ClaimStepWait::Revision;
+                };
+                ClaimStepWait::Holders(node.units.keys().copied().collect())
+            }
+            PartitionClaimError::LookupAdmission { .. }
+            | PartitionClaimError::UnexpectedAnswer { .. }
+            | PartitionClaimError::CatalogKey { .. }
+            | PartitionClaimError::ReleasedPlacement
+            | PartitionClaimError::Install { .. }
+            | PartitionClaimError::Restore { .. }
+            | PartitionClaimError::ReleasedRow { .. } => ClaimStepWait::Never,
+        }
+    }
+
+    /// Joins the wait on what each of `units` publishes at its owner, unless the step waits on it
+    /// there already. Whether any was joined now.
+    fn join_holders(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        units: &BTreeSet<Unit>,
+        holders: &mut BTreeMap<Unit, JoinedHolder>,
+    ) -> bool {
+        let mut joined = false;
+        for unit in units {
+            // A unit with no owner now waits for the revision that places it.
+            let Ok(owner) = self.partition_unit_owner(domain, entity, *unit) else {
+                continue;
+            };
+            if holders
+                .get(unit)
+                .is_some_and(|holder| holder.owner == owner)
+            {
+                continue;
+            }
+            let holding = DomainNodeUnitRef::new(entity.clone().in_domain(domain), *unit);
+            let wait = if self.is_local_node(&owner) {
+                HolderWait::Local(self.inner.partition_holdings.subscribe())
+            } else {
+                let Some(wait) = self.await_remote_unit::<PartitionHoldingsQuestion>(
+                    &owner,
+                    holding.clone(),
+                    holding,
+                ) else {
+                    continue;
+                };
+                HolderWait::Remote(wait)
+            };
+            holders.insert(*unit, JoinedHolder { owner, wait });
+            joined = true;
+        }
+        joined
+    }
+}
+
+/// Resolves once the domain installs a revision after the subscription was taken or last seen;
+/// never while this node holds no lifecycle of the domain.
+async fn revision_changed(revisions: &mut Option<watch::Receiver<u64>>) {
+    match revisions {
+        Some(revisions) => {
+            if revisions.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
-    use nervix_models::FieldName;
+    use nervix_interconnect::PartitionTransitionResponse;
+    use nervix_models::{DeduplicatorName, FieldName, ModelName};
 
     use super::*;
-    use crate::runtime_schema::RuntimeValue;
+    use crate::{
+        runtime::{
+            parametrizer_partition::follower_tests::OwnerAndFollower,
+            test_fixtures::{
+                attach_loopback_cluster, domain, install_test_domain_revision, named,
+                place_test_units, test_execution_revision,
+            },
+        },
+        runtime_schema::RuntimeValue,
+    };
 
     fn tenant(name: &str) -> BranchKey {
         BranchKey::from_fields([(
@@ -910,6 +1480,126 @@ mod tests {
             RuntimeValue::String(name.to_string()),
         )])
         .assured("one field forms a branch key")
+    }
+
+    /// A placement holds a shared stream while its partition claims the key from another one. The
+    /// holder of a processor's or a relay's state may need such a stream to report activity before
+    /// it answers. So the two claims must not take streams from each other, and travel as different
+    /// requests. Each node here answers only the one it should get.
+    #[nervix_primitives::test]
+    async fn a_claim_on_a_partition_and_a_claim_on_state_travel_as_different_requests() {
+        let nodes = OwnerAndFollower::start().await;
+        let not_held = || PartitionTransitionResponse {
+            result: Ok(PartitionTransitionAnswer::Claim(
+                PartitionClaimOutcome::NotHeld,
+            )),
+        };
+        nodes
+            .owner
+            .transport
+            .register_handler::<BranchClaimRequest, _, _>(move |_context, _request| async move {
+                not_held()
+            })
+            .assured("the fixture registers no handler for a claim");
+        nodes
+            .follower
+            .transport
+            .register_handler::<StateClaimRequest, _, _>(move |_context, _request| async move {
+                not_held()
+            })
+            .assured("the fixture registers no handler for a claim");
+
+        let on_the_partition = PartitionClaimSubject {
+            domain: domain("default"),
+            entity: NodeRef::new(ModelKind::Parametrizer, named::<ModelName>("by_tenant")),
+            epoch: PartitionEpochNumber::FIRST,
+            holder: Unit::SINGLE,
+            claimant: Unit::partition(1),
+        };
+        let on_the_state = PartitionClaimSubject {
+            entity: NodeRef::new(ModelKind::Relay, named::<ModelName>("tenant_events")),
+            ..on_the_partition.clone()
+        };
+        for (claimant, subject) in [
+            (&nodes.follower, on_the_partition),
+            (&nodes.owner, on_the_state),
+        ] {
+            let outcome = claimant
+                .runtime
+                .request_partition_release(&subject, &tenant("acme"))
+                .await
+                .expect("the node that owns the unit answers this kind of claim");
+            assert_eq!(outcome, PartitionClaimOutcome::NotHeld);
+        }
+    }
+
+    /// A holder stores once for all the keys of a request, so the keys it is asked to forget fill
+    /// as few requests as their size allows. A key too large to share a request still gets one, and
+    /// no request names keys of two holders.
+    #[test]
+    fn the_keys_a_holder_is_asked_to_forget_fill_as_few_requests_as_their_size_allows() {
+        const HOLDER: Unit = Unit::partition(1);
+        const OTHER_HOLDER: Unit = Unit::partition(2);
+        let page = |holder: Unit, keys: &[&BranchKey]| {
+            let mut named = Vec::with_capacity(keys.len());
+            for key in keys {
+                named.push(PartitionCatalogKey::from(*key));
+            }
+            ForgetPage {
+                holder,
+                keys: named,
+            }
+        };
+        // A request of one mebibyte has room for three keys of this length.
+        let [first, second, third, fourth] =
+            ["a", "b", "c", "d"].map(|letter| tenant(&letter.repeat(10_000)));
+        let oversized = tenant(&"o".repeat(40_000));
+        let elsewhere = tenant("elsewhere");
+
+        let mut pages = ForgetPages::new(&Executor::default());
+        for key in [&first, &second, &third, &oversized, &fourth] {
+            pages.add(key, HOLDER);
+        }
+        pages.add(&elsewhere, OTHER_HOLDER);
+        assert_eq!(
+            pages.into_pages(),
+            vec![
+                page(HOLDER, &[&first, &second, &third]),
+                page(HOLDER, &[&oversized]),
+                page(HOLDER, &[&fourth]),
+                page(OTHER_HOLDER, &[&elsewhere]),
+            ]
+        );
+        assert!(
+            ForgetPages::new(&Executor::default())
+                .into_pages()
+                .is_empty(),
+            "a unit that owes nothing sends nothing"
+        );
+    }
+
+    /// A backup's copy can settle every claim of a unit at once, and all their forgets then wait for
+    /// the end of the pause. So a forget that waits holds no request yet.
+    #[test]
+    fn a_forget_that_waits_for_the_end_of_a_copy_holds_no_request() {
+        let runtime = Runtime::default();
+        let subject = PartitionClaimSubject {
+            domain: domain("payments"),
+            entity: NodeRef::new(ModelKind::Deduplicator, named::<DeduplicatorName>("unique")),
+            epoch: PartitionEpochNumber::FIRST.next(),
+            holder: Unit::partition(1),
+            claimant: Unit::partition(5),
+        };
+        let beta = ForgetPage::of(&tenant("beta"), subject.holder);
+        let ended = CancellationToken::new();
+
+        let waiting = size_of_val(&runtime.forget_claimed_keys(&subject, &beta, &ended));
+        let request = size_of_val(&runtime.request_partition_forget(&subject, &beta));
+
+        assert!(
+            waiting < request,
+            "a waiting forget of {waiting} bytes holds its request of {request} bytes"
+        );
     }
 
     #[test]
@@ -984,10 +1674,13 @@ mod tests {
                 start: ClaimStart::Nothing
             }
         );
-        assert_eq!(claimant.claim_holder(&beta), Some(Unit::partition(1)));
+        assert_eq!(
+            claimant.claiming(),
+            1,
+            "the key's claim from its holder is in flight"
+        );
         assert_eq!(claimant.claim_settled(&beta), VecDeque::from([1, 2]));
         assert_eq!(claimant.claiming(), 0);
-        assert_eq!(claimant.claim_holder(&beta), None);
         // The settled key no longer names a holder, so its next input begins at once.
         assert_eq!(claimant.admit(beta, 3), ClaimAdmission::Begin(3));
     }
@@ -1017,6 +1710,81 @@ mod tests {
         assert!(claimant.is_parked(&beta));
         assert_eq!(claimant.claiming(), 1);
         assert_eq!(claimant.claim_settled(&beta), VecDeque::from([1]));
+    }
+
+    #[test]
+    fn a_key_that_is_asked_for_settles_as_one_with_input_does_and_takes_no_place() {
+        let mut claimant = PartitionClaimant::new(1);
+        let beta = tenant("beta");
+        let eta = tenant("eta");
+        assert_eq!(claimant.demand(beta.clone()), Some(ClaimStart::CatalogRead));
+        for key in [&beta, &eta] {
+            assert_eq!(
+                claimant.demand(key.clone()),
+                Some(ClaimStart::Nothing),
+                "the catalog that is being read answers for every key"
+            );
+            assert!(claimant.is_moving(key));
+        }
+        assert!(!claimant.is_full(), "only inputs count toward the bound");
+        assert_eq!(
+            claimant.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))])),
+            vec![
+                CatalogResolution::Claim {
+                    key: beta.clone(),
+                    holder: Unit::partition(1)
+                },
+                CatalogResolution::Begin {
+                    key: eta.clone(),
+                    inputs: VecDeque::new()
+                }
+            ]
+        );
+        assert!(!claimant.is_moving(&eta));
+        assert_eq!(
+            claimant.admit(beta.clone(), 1),
+            ClaimAdmission::Parked {
+                start: ClaimStart::Nothing
+            },
+            "an input waits behind the claim that was asked for"
+        );
+        assert!(claimant.is_full());
+        assert_eq!(claimant.claim_settled(&beta), VecDeque::from([1]));
+        assert!(!claimant.is_moving(&beta));
+        for key in [beta, eta] {
+            assert_eq!(claimant.demand(key), None, "no unit holds the key any more");
+        }
+    }
+
+    #[test]
+    fn a_key_whose_holder_is_known_or_can_be_looked_up_is_asked_for_directly() {
+        let beta = tenant("beta");
+        let mut cataloged = PartitionClaimant::<u64>::new(1);
+        cataloged.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))]));
+        assert_eq!(
+            cataloged.demand(beta.clone()),
+            Some(ClaimStart::Claim {
+                holder: Unit::partition(1)
+            })
+        );
+        assert_eq!(
+            cataloged.demand(beta.clone()),
+            Some(ClaimStart::Nothing),
+            "a claim in flight is not begun twice"
+        );
+
+        let mut inherited = PartitionClaimant::<u64>::new(1);
+        inherited.catalog = ClaimCatalog::Lookup;
+        assert_eq!(inherited.demand(beta.clone()), Some(ClaimStart::Locate));
+        assert_eq!(inherited.demand(beta.clone()), Some(ClaimStart::Nothing));
+        assert_eq!(
+            inherited.located(beta.clone(), None),
+            CatalogResolution::Begin {
+                key: beta.clone(),
+                inputs: VecDeque::new()
+            }
+        );
+        assert!(!inherited.is_moving(&beta));
     }
 
     #[test]
@@ -1063,6 +1831,160 @@ mod tests {
     }
 
     #[test]
+    fn a_unit_that_ends_its_claims_one_by_one_settles_those_it_chooses_and_keeps_the_others_input()
+    {
+        let mut claimant = PartitionClaimant::new(4);
+        let beta = tenant("beta");
+        let zeta = tenant("zeta");
+        claimant.catalog_read(BTreeMap::from([
+            (beta.fingerprint(), Unit::partition(1)),
+            (zeta.fingerprint(), Unit::partition(1)),
+        ]));
+        claimant.admit(beta.clone(), 1);
+        claimant.admit(zeta.clone(), 2);
+        claimant.admit(beta.clone(), 3);
+        assert!(claimant.claims_any(|key| *key == beta));
+        assert!(!claimant.claims_any(|key| *key == tenant("xi")));
+
+        let mut settled = VecDeque::new();
+        while let Some(CatalogedKey { key, holder }) = claimant.end_claim() {
+            assert_eq!(holder, Unit::partition(1));
+            if key == beta {
+                settled.extend(claimant.claim_settled(&key));
+            }
+        }
+        assert_eq!(settled, VecDeque::from([1, 3]));
+        assert!(!claimant.claims_any(|_| true));
+        assert_eq!(
+            claimant.drain_parked(),
+            vec![(zeta, VecDeque::from([2]))],
+            "the input of a claim that ended unsettled stays parked"
+        );
+    }
+
+    #[test]
+    fn a_read_catalog_names_a_keys_holder_until_the_key_is_claimed_or_its_holder_is_dropped() {
+        let mut claimant = PartitionClaimant::new(4);
+        let beta = tenant("beta");
+        let zeta = tenant("zeta");
+        assert!(!claimant.has_read_catalog());
+        assert_eq!(claimant.unclaimed_holder(&beta), None);
+        claimant.catalog_read(BTreeMap::from([
+            (beta.fingerprint(), Unit::partition(1)),
+            (zeta.fingerprint(), Unit::partition(2)),
+        ]));
+        assert!(claimant.has_read_catalog());
+        assert_eq!(claimant.unclaimed_holder(&beta), Some(Unit::partition(1)));
+        assert_eq!(claimant.unclaimed_holder(&zeta), Some(Unit::partition(2)));
+        assert_eq!(claimant.unclaimed_holder(&tenant("xi")), None);
+
+        claimant.admit(beta.clone(), 1);
+        assert_eq!(
+            claimant.unclaimed_holder(&beta),
+            None,
+            "a claim in flight settles with its holder itself"
+        );
+        claimant.claim_settled(&beta);
+        assert_eq!(claimant.unclaimed_holder(&beta), None);
+
+        claimant.drop_holder(&zeta);
+        assert_eq!(claimant.unclaimed_holder(&zeta), None);
+        // No unit keeps the key any more, so its next input begins it here.
+        assert_eq!(claimant.admit(zeta, 2), ClaimAdmission::Begin(2));
+    }
+
+    #[test]
+    fn an_installed_keys_input_gives_its_place_to_other_keys_and_has_a_bound_of_its_own() {
+        let mut claimant = PartitionClaimant::new(1);
+        let beta = tenant("beta");
+        let zeta = tenant("zeta");
+        claimant.catalog_read(BTreeMap::from([
+            (beta.fingerprint(), Unit::partition(1)),
+            (zeta.fingerprint(), Unit::partition(1)),
+        ]));
+        claimant.admit(beta.clone(), 1);
+        assert!(
+            claimant.is_full(),
+            "a key being claimed fills the only place"
+        );
+        claimant.claim_installed(&beta);
+        assert!(!claimant.is_full(), "an installed key gives its place back");
+
+        claimant.admit(zeta.clone(), 2);
+        assert!(claimant.is_full(), "another key's claim takes the place");
+        assert_eq!(claimant.installed_claim_settled(&beta), VecDeque::from([1]));
+        assert!(
+            claimant.is_full(),
+            "settling an installed key frees no place of a key being claimed"
+        );
+
+        claimant.claim_installed(&zeta);
+        assert!(!claimant.is_full());
+        claimant.park_installed(zeta.clone(), 3);
+        assert!(
+            claimant.is_full(),
+            "more input of installed keys than the capacity stops the unit as well"
+        );
+        assert_eq!(
+            claimant.installed_claim_settled(&zeta),
+            VecDeque::from([2, 3])
+        );
+        assert!(!claimant.is_full());
+    }
+
+    #[test]
+    fn both_kinds_of_parked_input_together_never_exceed_twice_the_capacity() {
+        let mut claimant = PartitionClaimant::new(2);
+        let beta = tenant("beta");
+        let zeta = tenant("zeta");
+        claimant.catalog_read(BTreeMap::from([
+            (beta.fingerprint(), Unit::partition(1)),
+            (zeta.fingerprint(), Unit::partition(1)),
+        ]));
+        claimant.admit(beta.clone(), 1);
+        claimant.claim_installed(&beta);
+        claimant.park_installed(beta.clone(), 2);
+        claimant.admit(zeta.clone(), 3);
+        assert!(!claimant.is_full(), "each kind is still within its bound");
+        claimant.park_installed(beta.clone(), 4);
+        assert!(claimant.is_full(), "four inputs are twice the capacity");
+        claimant.claim_installed(&zeta);
+        assert!(
+            claimant.is_full(),
+            "a further installed claim adds no input and frees no place"
+        );
+        assert_eq!(
+            claimant.installed_claim_settled(&beta),
+            VecDeque::from([1, 2, 4])
+        );
+        assert!(!claimant.is_full());
+        assert_eq!(
+            claimant.drain_parked(),
+            vec![(zeta, VecDeque::from([3]))],
+            "a teardown ends the input of installed keys with the rest"
+        );
+        assert!(!claimant.is_full());
+    }
+
+    #[test]
+    fn input_that_parks_after_the_unit_lost_an_installed_key_again_is_released_with_the_rest() {
+        let mut claimant = PartitionClaimant::new(1);
+        let beta = tenant("beta");
+        claimant.catalog_read(BTreeMap::from([(beta.fingerprint(), Unit::partition(1))]));
+        claimant.admit(beta.clone(), 1);
+        claimant.claim_installed(&beta);
+        // The partition ended the key's branch here before its claim settled, so its next input is
+        // admitted as that of a key the unit does not hold.
+        claimant.admit(beta.clone(), 2);
+        assert!(claimant.is_full());
+        assert_eq!(
+            claimant.installed_claim_settled(&beta),
+            VecDeque::from([1, 2])
+        );
+        assert!(!claimant.is_full());
+    }
+
+    #[test]
     fn a_cataloged_key_claimed_before_its_input_parks_that_input_until_the_claim_settles() {
         let mut claimant = PartitionClaimant::new(4);
         assert!(claimant.start_catalog_read());
@@ -1095,6 +2017,218 @@ mod tests {
         );
     }
 
+    /// A step whose holder's owner left the cluster waits for the domain's next installed
+    /// revision, which names the unit's next owner, with no timer, and is taken again once it
+    /// arrives. A step this node could not send at all, having no interconnect, fails at once:
+    /// nothing announces an interconnect, which a node attaches as it joins.
+    #[nervix_primitives::test]
+    async fn a_step_whose_owner_left_is_taken_again_with_the_next_revision() {
+        use futures_util::FutureExt as _;
+        use nervix_models::{DomainName, ModelKind, ModelName};
+        use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
+
+        let runtime = Runtime::default();
+        let domain = DomainName::parse("claims").assured("the test domain name is valid");
+        crate::runtime::install_unpaced_test_domain(&runtime, &domain);
+        let entity = NodeRef::new(
+            ModelKind::Deduplicator,
+            ModelName::parse("distinct").assured("the test entity name is valid"),
+        );
+        let attempts = AtomicU64::new(0);
+        let ended = CancellationToken::new();
+        let mut step = Box::pin(runtime.until_partition_step(&domain, &entity, &ended, || {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            let entity = entity.clone();
+            async move {
+                if attempt == 0 {
+                    Err(Report::new(PartitionClaimError::Request {
+                        entity,
+                        unit: Unit::partition(1),
+                    })
+                    .attach_printable(nervix_interconnect::RetryEnd::MemberLeft))
+                } else {
+                    Ok(attempt)
+                }
+            }
+        }));
+        assert!(
+            step.as_mut().now_or_never().is_none(),
+            "the failed step waits for what can end its failure"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        runtime.announce_installed_revision(&domain);
+        let taken = step.await;
+        assert!(
+            matches!(taken, Some(Ok(1))),
+            "the next installed revision takes the step again, found {taken:?}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+        let unsent = runtime
+            .until_partition_step(&domain, &entity, &ended, || {
+                let entity = entity.clone();
+                async move {
+                    Err::<(), _>(Report::new(PartitionClaimError::Request {
+                        entity,
+                        unit: Unit::partition(1),
+                    }))
+                }
+            })
+            .now_or_never();
+        assert!(
+            matches!(unsent, Some(Some(Err(_)))),
+            "a step this node cannot send fails at once, found {unsent:?}"
+        );
+    }
+
+    /// Membership can drop a holder's owner for a moment and list it again while it stays the
+    /// owner, and then no revision follows. A request to that owner and the fetch of a checkpoint
+    /// it released are both taken again once it is back.
+    #[nervix_primitives::test]
+    async fn a_step_whose_owner_is_back_is_taken_again_without_a_revision() {
+        use futures_util::FutureExt as _;
+        use nervix_models::ModelKind;
+        use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
+
+        let runtime = Runtime::default();
+        let local = named::<ClusterNodeName>("node-1");
+        let owner = named::<ClusterNodeName>("node-2");
+        attach_loopback_cluster(&runtime, &local).await;
+        let transport = runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .assured("joining the loopback cluster attached the dispatcher")
+            .interconnect
+            .clone();
+        let domain = domain("claims");
+        crate::runtime::install_unpaced_test_domain(&runtime, &domain);
+        let entity = NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("distinct"));
+        let holder = Unit::partition(1);
+        let mut revision = test_execution_revision(&domain, Vec::new());
+        place_test_units(&mut revision, &entity, [holder], &owner);
+        install_test_domain_revision(&runtime, &domain, revision, Default::default());
+
+        let unanswered = PartitionClaimError::Request {
+            entity: entity.clone(),
+            unit: holder,
+        };
+        let unfetched = PartitionClaimError::Fetch {
+            unit: holder,
+            branch: BranchScope::from(&Some(tenant("alpha"))),
+        };
+        for failure in [unanswered, unfetched] {
+            let step_name = failure.to_string();
+            transport.replace_live_nodes(&BTreeSet::from([local.clone()]));
+            let mut failure = Some(failure);
+            let attempts = AtomicU64::new(0);
+            let ended = CancellationToken::new();
+            let mut step = Box::pin(runtime.until_partition_step(&domain, &entity, &ended, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(match failure.take() {
+                    Some(failure) => Err(Report::new(failure)
+                        .attach_printable(nervix_interconnect::RetryEnd::MemberLeft)),
+                    None => Ok(()),
+                })
+            }));
+            assert!(
+                step.as_mut().now_or_never().is_none(),
+                "the step waits while the owner is away: {step_name}"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+            transport.replace_live_nodes(&BTreeSet::from([local.clone(), owner.clone()]));
+            let taken = step.as_mut().now_or_never();
+            assert!(
+                matches!(taken, Some(Some(Ok(())))),
+                "the owner's return takes the step again, found {taken:?}: {step_name}"
+            );
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        }
+        transport
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
+    }
+
+    /// A planned move takes the holding unit a step waits for to another node. From then on that
+    /// node says when the unit can answer, and what the former owner publishes says nothing.
+    #[nervix_primitives::test]
+    async fn a_step_whose_holder_moved_waits_for_what_the_holders_next_owner_publishes() {
+        use futures_util::FutureExt as _;
+        use nervix_interconnect::RemoteOperationSubject;
+        use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
+
+        use crate::runtime::{
+            DomainRoutingSnapshot,
+            partition_holdings::HoldingsTracker,
+            test_fixtures::{
+                install_test_domain_revision, place_test_units, test_execution_revision,
+            },
+        };
+
+        const HOLDER: Unit = Unit::partition(1);
+        let nodes = OwnerAndFollower::start().await;
+        let runtime = &nodes.owner.runtime;
+        let domain = domain("default");
+        let entity = NodeRef::new(ModelKind::Relay, named::<ModelName>("profiles"));
+        let place_holder_on = |node: &str| {
+            let mut revision = test_execution_revision(&domain, Vec::new());
+            place_test_units(&mut revision, &entity, [HOLDER], &named(node));
+            install_test_domain_revision(
+                runtime,
+                &domain,
+                revision,
+                DomainRoutingSnapshot::default(),
+            );
+        };
+
+        let attempts = AtomicU64::new(0);
+        let ended = CancellationToken::new();
+        place_holder_on("node-2");
+        let mut step = Box::pin(runtime.until_partition_step(&domain, &entity, &ended, || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err::<(), _>(Report::new(PartitionClaimError::Refused {
+                entity: entity.clone(),
+                unit: HOLDER,
+                failure: RemoteOperationFailure::not_ready(RemoteOperationSubject::entity(
+                    &domain,
+                    ModelKind::Relay,
+                    entity.identifier.clone(),
+                )),
+            })))
+        }));
+        assert!(
+            step.as_mut().now_or_never().is_none(),
+            "the refused step waits for the holder's owner"
+        );
+
+        place_holder_on("node-1");
+        assert!(
+            step.as_mut().now_or_never().is_none(),
+            "the holder's next owner refuses the step as well"
+        );
+        let refused = attempts.load(Ordering::SeqCst);
+
+        let _holdings = HoldingsTracker::begin(
+            runtime,
+            DomainNodeUnitRef::new(entity.clone().in_domain(&domain), HOLDER),
+            &UnitPartitionTransition {
+                parametrizer: named("by_tenant"),
+                epoch: PartitionEpochNumber::FIRST.next(),
+                current: RelayPartitioning::Whole,
+                previous: RelayPartitioning::Whole,
+                unit: HOLDER,
+            },
+            [],
+        );
+        assert!(step.as_mut().now_or_never().is_none());
+        assert!(
+            attempts.load(Ordering::SeqCst) > refused,
+            "what the holder's next owner publishes takes the step again"
+        );
+    }
+
     #[test]
     fn a_failed_catalog_read_can_start_again_without_waiting_input() {
         let mut claimant = PartitionClaimant::<u64>::new(4);
@@ -1104,22 +2238,26 @@ mod tests {
     }
 
     #[test]
-    fn only_a_unit_the_current_count_schedules_is_a_current_unit() {
+    fn a_unit_belongs_to_the_counts_that_schedule_it() {
         let partitions = |count: u16| {
             nervix_models::ResolvedParametrizerPartitions::Direct(
                 std::num::NonZeroU16::new(count).assured("the test counts are positive"),
             )
         };
-        let shrinking = |unit| UnitPartitionTransition {
+        let changing = |previous, current, unit| UnitPartitionTransition {
             parametrizer: ParametrizerName::parse("by_tenant")
                 .assured("the test parametrizer name is valid"),
             epoch: PartitionEpochNumber::FIRST.next(),
-            current: RelayPartitioning::of_partitions(partitions(4)),
-            previous: RelayPartitioning::of_partitions(partitions(8)),
-            unit,
+            current: RelayPartitioning::of_partitions(partitions(current)),
+            previous: RelayPartitioning::of_partitions(partitions(previous)),
+            unit: Unit::partition(unit),
         };
-        assert!(shrinking(Unit::partition(3)).is_current_unit());
-        assert!(!shrinking(Unit::partition(5)).is_current_unit());
+        assert!(changing(8, 4, 3).is_current_unit());
+        assert!(changing(8, 4, 3).is_previous_unit());
+        assert!(!changing(8, 4, 5).is_current_unit());
+        assert!(changing(8, 4, 5).is_previous_unit());
+        assert!(changing(4, 8, 5).is_current_unit());
+        assert!(!changing(4, 8, 5).is_previous_unit());
     }
 
     #[test]

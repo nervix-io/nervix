@@ -31,6 +31,10 @@ use super::{
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
+    http_responses::{
+        HTTP_BODY_CONDITION_CLAUSE, HTTP_MAX_RESPONSE_SIZE_CLAUSE, HTTP_RESPONSE_ARM_CLAUSE,
+        HttpResponseRules,
+    },
 };
 use crate::{
     AcknowledgementConfirmation, BatchUnavailability, ByteSizeUnit, ClientName, ConnectorKind,
@@ -41,8 +45,8 @@ use crate::{
     HttpHeaderName, HttpHeaderValue, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration,
     IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution,
     IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType,
-    IngestorReference, IngestorReferenceKind, NodeResolverUse, OptionDeclaration, OptionForm,
-    OptionPresence, OptionValue, PayloadSizeLimit, PollIntakeBatch, PositionClass,
+    IngestorReference, IngestorReferenceKind, NodeResolverUse, OptionChoice, OptionDeclaration,
+    OptionForm, OptionPresence, OptionValue, PayloadSizeLimit, PollIntakeBatch, PositionClass,
 };
 
 configured_client!(Http: request_limit, config CLIENT_CONFIG, CreateClientHttp => HttpConfigEntry);
@@ -76,24 +80,17 @@ pub const HTTP_CLIENT_SECRET_KEY_PREFIX: &str = "secret.";
 
 /// The current keys this connector reads, shared by validation, completion and inspection.
 const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{
-        ClientConfigBlock, ClientConfigEntity, ClientConfigKey as K, ClientConfigReaders,
-        ClientConfigSchema, ClientConfigValue as V, IngestorEntityKind,
-    };
+    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
     ClientConfigSchema::new(
         &[
             K::required("endpoint", V::Url(&["http", "https"])),
             K::optional("follow_redirects", V::Boolean),
             K::HTTP2_CONNECTION_WINDOW,
             K::HTTP2_STREAM_WINDOW,
-            // A poll whose codec reads its answer value by value waits at most this long for each
-            // next bytes of the answer, and requires it.
-            K::IDLE_TIMEOUT.in_block(
-                ClientConfigBlock::Ingestor,
-                ClientConfigReaders::Only(&[ClientConfigEntity::Ingestor(
-                    IngestorEntityKind::Http(HttpIngestorEntity::Request),
-                )]),
-            ),
+            // How long the body of an answer may stay silent while a poll, or an emitter whose arms
+            // test it, waits for its next bytes. A poll whose codec reads its answer value by value
+            // requires it.
+            K::IDLE_TIMEOUT,
             K::optional("proxy", V::Url(&["http", "https"])),
             K::required("timeout_ms", V::Milliseconds),
             K::TLS_CA,
@@ -199,32 +196,47 @@ pub struct HttpRequestIngestor {
     pub method: String,
     pub headers: Vec<HttpRequestHeader>,
     pub max_body_size: Option<PayloadSizeLimit>,
+    /// What each answer means, the `ON RESPONSE` arms in written order.
+    pub responses: HttpResponseRules,
     pub every: DomainClockPeriod,
     pub mode: HttpRequestIngestMode,
     pub quiesce: IngestQuiesceMode,
 }
 
-/// How a polling request reads its response body, which its codec decides, and so what its
-/// `MAX BODY SIZE` bounds.
+/// How a polling request reads its response body, which its codec and its arms decide, and so what
+/// its `MAX BODY SIZE` bounds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpBodyReading {
-    /// The codec reads the body whole, so a poll reads all of it first: `MAX BODY SIZE` bounds the
-    /// whole response.
+    /// The codec reads the body whole, or the statement's arms test it, so a poll reads all of it
+    /// first: `MAX BODY SIZE` bounds the whole response.
     Whole { max_body_size: PayloadSizeLimit },
     /// The codec reads the body value by value as it arrives: `MAX BODY SIZE` bounds each value.
     ValueByValue { max_value_size: PayloadSizeLimit },
 }
 
 impl HttpBodyReading {
-    /// How a body bounded by `max_body_size` is read by a codec that reads its payloads value by
-    /// value when `decodes_value_by_value` says so.
-    pub fn of(max_body_size: PayloadSizeLimit, decodes_value_by_value: bool) -> Self {
-        if decodes_value_by_value {
+    /// How a body bounded by `max_body_size` is read for `responses`, the arms that judge its
+    /// answer, by a codec that reads its payloads value by value when `decodes_value_by_value` says
+    /// so. Arms that test a body need all of it before any of it is decoded.
+    pub fn of(
+        max_body_size: PayloadSizeLimit,
+        responses: &HttpResponseRules,
+        decodes_value_by_value: bool,
+    ) -> Self {
+        if decodes_value_by_value && !responses.read_bodies() {
             return Self::ValueByValue {
                 max_value_size: max_body_size,
             };
         }
         Self::Whole { max_body_size }
+    }
+
+    /// Whether the body is decoded value by value as it arrives.
+    pub fn is_value_by_value(self) -> bool {
+        match self {
+            Self::ValueByValue { .. } => true,
+            Self::Whole { .. } => false,
+        }
     }
 }
 
@@ -252,26 +264,25 @@ impl HttpRequestIngestor {
     pub fn body_reading(&self, codec: &crate::CreateCodec) -> HttpBodyReading {
         HttpBodyReading::of(
             self.max_body_size_in_effect(),
+            &self.responses,
             codec.wire_format.decodes_value_by_value(),
         )
     }
 
-    /// Holds a polled request whose `codec` reads each answer value by value to a `client` that
-    /// bounds each silence of such an answer, which its `idle_timeout_ms` does. A codec that reads
-    /// an answer whole reads no idle deadline.
+    /// Holds a polled request whose answers are decoded value by value through `codec` to a
+    /// `client` that bounds each silence of such an answer, which its `idle_timeout_ms` does. An
+    /// answer read whole ends at the client's `timeout_ms`, so it needs no idle deadline.
     pub fn validate_answer_reading(
         &self,
         client: &CreateClientHttp,
         codec: &crate::CreateCodec,
     ) -> error_stack::Result<(), HttpRequestAnswerError> {
-        if !codec.wire_format.decodes_value_by_value() {
+        if !self.body_reading(codec).is_value_by_value() {
             return Ok(());
         }
         // A client configuration holds a few keys, each of them written in its statement.
         let idle = DeadlineKey::IdleTimeout.key();
-        if let Some(entries) = client.config.ingestor.as_deref()
-            && entries.iter().any(|entry| entry.key == idle)
-        {
+        if client.config.global.iter().any(|entry| entry.key == idle) {
             return Ok(());
         }
         Err(Report::new(HttpRequestAnswerError::IdleTimeoutRequired {
@@ -392,10 +403,18 @@ impl HttpRequestHeader {
     }
 }
 
+/// The `ON RESPONSE` arms that judge an answer by its status alone, as either request writes them.
+const STATUS_ARMS: OptionChoice = OptionChoice {
+    name: "<statuses>",
+    value: Some(OptionValue::ResponseArms),
+    example: "ON RESPONSE 2xx OK ON RESPONSE ANY RETRY",
+};
+
 /// What the connector of a HTTP REQUEST ingestor holds and how long it waits.
 ///
 /// A codec that reads the response whole, and one that reads it value by value as it arrives
-/// (`JAQ JSON` or `JAQ CBOR`), read it differently, so each declares its own buffer and wait.
+/// (`JAQ JSON` or `JAQ CBOR`), read it differently, so each declares its own buffer and wait. Arms
+/// that test the response's body need all of it, so they have it read whole for either codec.
 const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     buffers: &[
         super::bounds::HTTP2_RESPONSE_WINDOW,
@@ -407,11 +426,27 @@ const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         DeclaredBuffer {
+            holds: "the response body, read whole for either codec where the ON RESPONSE arms \
+                    test it with WHERE JAQ",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
+                overflow: BufferOverflow::RefuseUnjudged,
+            },
+        },
+        DeclaredBuffer {
             holds: "one value of the response body and the bytes the transport delivered after \
                     it, with a codec that reads it value by value",
             bound: BufferBound::Bounded {
                 capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
                 overflow: BufferOverflow::RejectValue,
+            },
+        },
+        DeclaredBuffer {
+            holds: "the body of an answer the ON RESPONSE arms refuse, read whole for its error's \
+                    payload, with either codec",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(HTTP_MAX_BODY_SIZE_CLAUSE),
+                overflow: BufferOverflow::OmitPayload,
             },
         },
         DeclaredBuffer {
@@ -439,6 +474,13 @@ const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             bound: WaitBound::Key {
                 key: DeadlineKey::IdleTimeout,
                 omitted: OmittedDeadline::Required,
+            },
+        },
+        DeclaredWait {
+            wait: "each next bytes of a body read whole",
+            bound: WaitBound::Key {
+                key: DeadlineKey::IdleTimeout,
+                omitted: OmittedDeadline::Derived("what is left of timeout_ms bounds it"),
             },
         },
     ],
@@ -520,8 +562,11 @@ const HTTP_ENDPOINT_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             ),
         },
         DeclaredWait {
-            wait: "HTTP MODE NO ACK response under RESPOND AFTER RESUME",
-            bound: WaitBound::Clause("resume, client disconnect, or intake ending"),
+            wait: "HTTP MODE NO ACK response under RESPOND AFTER RESUME, or for a restarting \
+                   ingestor",
+            bound: WaitBound::Clause(
+                "resume, the ingestor's next run, client disconnect, or intake ending",
+            ),
         },
     ],
     driver_limits: &[],
@@ -541,6 +586,14 @@ const HTTP_REQUEST_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
             },
         },
         super::bounds::HTTP2_RESPONSE_WINDOW,
+        DeclaredBuffer {
+            holds: "the body of one answer the ON RESPONSE arms test with WHERE JAQ, held whole \
+                    until they judge it, per instance",
+            bound: BufferBound::Bounded {
+                capacity: BufferCapacity::Setting(HTTP_MAX_RESPONSE_SIZE_CLAUSE),
+                overflow: BufferOverflow::RefuseUnjudged,
+            },
+        },
     ],
     waits: &[
         DeclaredWait {
@@ -550,11 +603,18 @@ const HTTP_REQUEST_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "a request and the redirects it follows: for each, name resolution within half \
                    of what is left, each address's connection within an equal share of what is \
-                   left after it, the proxy's TLS and tunnel, TLS, writing it and its final \
-                   response headers",
+                   left after it, the proxy's TLS and tunnel, TLS, writing it, its final response \
+                   headers, and the body of an answer the ON RESPONSE arms test",
             bound: WaitBound::Key {
                 key: DeadlineKey::Timeout,
                 omitted: OmittedDeadline::Required,
+            },
+        },
+        DeclaredWait {
+            wait: "each next bytes of the body of an answer the ON RESPONSE arms test",
+            bound: WaitBound::Key {
+                key: DeadlineKey::IdleTimeout,
+                omitted: OmittedDeadline::Derived("what is left of timeout_ms bounds it"),
             },
         },
     ],
@@ -625,10 +685,26 @@ impl IngestorDeclaration for HttpRequestIngestor {
                     example: "MAX BODY SIZE 1MiB",
                 },
             },
+            OptionDeclaration {
+                keywords: HTTP_RESPONSE_ARM_CLAUSE,
+                presence: OptionPresence::Required,
+                form: OptionForm::Choice(&[
+                    STATUS_ARMS,
+                    OptionChoice {
+                        name: HTTP_BODY_CONDITION_CLAUSE,
+                        value: Some(OptionValue::ResponseBodyArms),
+                        example: "RESPONSE FORMAT JSON ON RESPONSE 200 WHERE JAQ '.ok == false' \
+                                  REFUSED CODE JAQ '.error' ON RESPONSE 2xx OK ON RESPONSE ANY \
+                                  RETRY",
+                    },
+                ]),
+            },
             OptionDeclaration::EVERY,
         ],
         bounds: HTTP_REQUEST_INGESTOR_BOUNDS,
     };
+
+    const EXTERNAL_ANSWERS: crate::ExternalAnswers = crate::ExternalAnswers::Statement;
 }
 
 impl IngestorEntityBody for HttpRequestIngestor {
@@ -757,6 +833,9 @@ pub enum HttpRequestIngestorChange {
     MaxBodySize(PayloadSizeLimit),
     /// `DROP MAX BODY SIZE`: the declared default bounds a response again.
     DropMaxBodySize,
+    /// `SET [RESPONSE FORMAT …] ON RESPONSE … ON RESPONSE ANY …`: the whole list of arms, with the
+    /// clauses that say how they read a body.
+    Responses(HttpResponseRules),
     /// `SET EVERY <duration>`.
     Every(DomainClockPeriod),
     /// `SET MODE <mode>`.
@@ -795,6 +874,7 @@ impl crate::IngestorEntityChange for HttpRequestIngestorChange {
                     return Err(Self::not_written(HTTP_MAX_BODY_SIZE_CLAUSE));
                 }
             }
+            Self::Responses(responses) => entity.responses = responses.clone(),
             Self::Every(every) => entity.every = *every,
             Self::Mode(mode) => entity.mode = mode.clone(),
         }
@@ -811,6 +891,7 @@ impl crate::IngestorEntityChange for HttpRequestIngestorChange {
             Self::DropHeaders => "DROP HEADERS".to_owned(),
             Self::MaxBodySize(limit) => format!("SET MAX BODY SIZE {limit}"),
             Self::DropMaxBodySize => "DROP MAX BODY SIZE".to_owned(),
+            Self::Responses(responses) => format!("SET {}", responses.to_canonical_plexus()),
             Self::Every(every) => format!(
                 "SET EVERY {}",
                 crate::canonical::duration_literal(every.as_nanos())
@@ -880,6 +961,8 @@ pub struct HttpRequestEmitter {
     pub method: String,
     pub path: String,
     pub headers: Vec<HttpRequestHeader>,
+    /// What each answer means, the `ON RESPONSE` arms in written order.
+    pub responses: HttpResponseRules,
 }
 
 impl HttpRequestEmitter {
@@ -933,20 +1016,34 @@ impl EmitterDeclaration for HttpRequestEmitter {
                     example: "HEADERS { 'content-type' = 'application/json' }",
                 },
             },
+            OptionDeclaration {
+                keywords: HTTP_RESPONSE_ARM_CLAUSE,
+                presence: OptionPresence::Required,
+                form: OptionForm::Choice(&[
+                    STATUS_ARMS,
+                    OptionChoice {
+                        name: HTTP_BODY_CONDITION_CLAUSE,
+                        value: Some(OptionValue::ResponseBodyArms),
+                        example: "RESPONSE FORMAT JSON MAX RESPONSE SIZE 64KiB ON RESPONSE 200 \
+                                  WHERE JAQ '.ok == false' REFUSED CODE JAQ '.error' ON RESPONSE \
+                                  2xx OK ON RESPONSE ANY RETRY",
+                    },
+                ]),
+            },
         ],
         envelope: &[],
         properties: &[],
         external_code: Some(crate::ExternalCodeDeclaration {
-            space: "HTTP status code",
-            form: "three decimal digits",
+            space: "the HTTP status, or the service's own code where an arm takes it from the body",
+            form: "three decimal digits, or the service's own text of at most 128 bytes",
             example: "422",
-            outcomes: &[crate::ExternalOutcomeDeclaration {
-                answer: crate::ExternalResponseCode::Number(403),
-                outcome: crate::ConnectorOutcome::Misconfiguration,
-            }],
+            // The statement's `ON RESPONSE` arms name the outcome of every answer.
+            outcomes: &[],
         }),
         bounds: HTTP_REQUEST_EMITTER_BOUNDS,
     };
+
+    const EXTERNAL_ANSWERS: crate::ExternalAnswers = crate::ExternalAnswers::Statement;
 }
 
 impl EmitterEntityBody for HttpRequestEmitter {
@@ -975,6 +1072,9 @@ pub enum HttpRequestEmitterChange {
     Headers(Vec<HttpRequestHeader>),
     /// `DROP HEADERS`: every request sends no header of the application's.
     DropHeaders,
+    /// `SET [RESPONSE FORMAT …] ON RESPONSE … ON RESPONSE ANY …`: the whole list of arms, with the
+    /// clauses that say how they read a body.
+    Responses(HttpResponseRules),
     /// `SET MODE <mode>`.
     Mode(HttpRequestPublishingMode),
 }
@@ -999,6 +1099,7 @@ impl crate::EmitterEntityChange for HttpRequestEmitterChange {
                 }
                 entity.headers.clear();
             }
+            Self::Responses(responses) => entity.responses = responses.clone(),
             Self::Mode(mode) => entity.mode = mode.clone(),
         }
         Ok(())
@@ -1013,6 +1114,7 @@ impl crate::EmitterEntityChange for HttpRequestEmitterChange {
                 crate::canonical::request_headers_to_plexus(headers)
             ),
             Self::DropHeaders => "DROP HEADERS".to_owned(),
+            Self::Responses(responses) => format!("SET {}", responses.to_canonical_plexus()),
             Self::Mode(mode) => format!("SET MODE {}", mode.publishing().to_canonical_plexus()),
         };
         Ok(text)
@@ -1041,7 +1143,7 @@ super::publishing::emitter_modes! {
 
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
+    use meticulous::{OptionExt as _, ResultExt as _};
 
     use super::*;
     use crate::ClientConfigEntry;
@@ -1078,6 +1180,7 @@ mod tests {
             method: "GET".to_string(),
             headers,
             max_body_size: None,
+            responses: crate::HttpResponseRules::every_status(crate::HttpResponseOutcome::Retry),
             every: "1s".parse().assured("a valid period"),
             mode: HttpRequestIngestMode::NoAck,
             quiesce: IngestQuiesceMode::Suspend,
@@ -1128,6 +1231,7 @@ mod tests {
             method: "POST".to_string(),
             path: "/events".to_string(),
             headers,
+            responses: crate::HttpResponseRules::every_status(crate::HttpResponseOutcome::Retry),
         };
         let declared = client(&[("secret.api_token", "Bearer fixture-token")]);
         emitter(vec![
@@ -1256,8 +1360,10 @@ mod tests {
 
     #[test]
     fn polling_declares_its_request_fields_and_its_response_bound() {
-        let [method, headers, body_size, every] = HttpRequestIngestor::CAPABILITIES.options else {
-            panic!("HTTP polling declares four request options");
+        let [method, headers, body_size, responses, every] =
+            HttpRequestIngestor::CAPABILITIES.options
+        else {
+            panic!("HTTP polling declares five request options");
         };
         assert_eq!(method.keywords, "METHOD");
         assert_eq!(method.presence, OptionPresence::Required);
@@ -1290,7 +1396,63 @@ mod tests {
                 .assured("the declared default is a size literal"),
             HTTP_DEFAULT_MAX_BODY_SIZE
         );
+        assert_eq!(responses.keywords, HTTP_RESPONSE_ARM_CLAUSE);
+        assert_eq!(responses.presence, OptionPresence::Required);
         assert_eq!(every.keywords, "EVERY");
+    }
+
+    /// Both requests offer arms that judge by statuses alone and arms that also test the body. Only
+    /// an emitter bounds the body beside its format: a poll's `MAX BODY SIZE` already does.
+    #[test]
+    fn both_requests_offer_arms_with_and_without_conditions_on_the_body() {
+        for (options, bounds_the_body) in [
+            (HttpRequestIngestor::CAPABILITIES.options, false),
+            (HttpRequestEmitter::CAPABILITIES.options, true),
+        ] {
+            let responses = options
+                .iter()
+                .find(|option| option.keywords == HTTP_RESPONSE_ARM_CLAUSE)
+                .assured("both requests declare their response arms");
+            let status_arms = responses
+                .choice("<statuses>")
+                .assured("arms can judge by statuses alone");
+            assert_eq!(status_arms.value, Some(OptionValue::ResponseArms));
+            let body_arms = responses
+                .choice(HTTP_BODY_CONDITION_CLAUSE)
+                .assured("arms can test the body");
+            assert_eq!(body_arms.value, Some(OptionValue::ResponseBodyArms));
+            assert_eq!(
+                body_arms.example.contains(HTTP_MAX_RESPONSE_SIZE_CLAUSE),
+                bounds_the_body,
+                "{}",
+                body_arms.example
+            );
+        }
+    }
+
+    /// Both HTTP requests leave every answer's meaning to their statement's arms, so neither
+    /// declares an outcome a reader could consult beside them.
+    #[test]
+    fn both_requests_leave_every_answers_outcome_to_the_statement() {
+        assert_eq!(
+            <HttpRequestIngestor as IngestorDeclaration>::EXTERNAL_ANSWERS,
+            crate::ExternalAnswers::Statement
+        );
+        assert!(<HttpRequestIngestor as IngestorDeclaration>::EXTERNAL_OUTCOMES.is_empty());
+        assert_eq!(
+            <HttpRequestEmitter as EmitterDeclaration>::EXTERNAL_ANSWERS,
+            crate::ExternalAnswers::Statement
+        );
+        let code = HttpRequestEmitter::CAPABILITIES
+            .external_code
+            .assured("an HTTP emitter's errors carry the status");
+        assert!(code.outcomes.is_empty());
+        let responses = HttpRequestEmitter::CAPABILITIES
+            .options
+            .last()
+            .assured("the emitter declares its request options");
+        assert_eq!(responses.keywords, HTTP_RESPONSE_ARM_CLAUSE);
+        assert_eq!(responses.presence, OptionPresence::Required);
     }
 
     #[test]
@@ -1369,7 +1531,9 @@ mod tests {
         );
         assert_eq!(
             unacknowledged_resume.bound,
-            WaitBound::Clause("resume, client disconnect, or intake ending")
+            WaitBound::Clause(
+                "resume, the ingestor's next run, client disconnect, or intake ending"
+            )
         );
         assert_eq!(bounds.deadline_keys(), Vec::new());
     }
@@ -1412,10 +1576,10 @@ mod tests {
         );
 
         let mut bounded = client(&[]);
-        bounded.config.ingestor = Some(vec![ClientConfigEntry {
+        bounded.config.global.push(ClientConfigEntry {
             key: "idle_timeout_ms".to_string(),
             value: "1000".to_string(),
-        }]);
+        });
         polling(Vec::new())
             .validate_answer_reading(&bounded, &streaming)
             .assured("the client bounds each silence");
@@ -1425,7 +1589,66 @@ mod tests {
         ] {
             polling(Vec::new())
                 .validate_answer_reading(&client(&[]), &whole)
-                .assured("a codec that reads the answer whole reads no idle deadline");
+                .assured("a codec that reads the answer whole needs no idle deadline");
+        }
+        judging_bodies()
+            .validate_answer_reading(&client(&[]), &streaming)
+            .assured("arms that test the body have it read whole, so it needs no idle deadline");
+    }
+
+    /// Polls and emitters both read `idle_timeout_ms`, so it is written once, in `CONFIG`, and a
+    /// client that sets it in `INGESTOR` is refused naming the block it belongs in.
+    #[test]
+    fn idle_timeout_ms_is_a_setting_every_use_of_the_client_shares() {
+        let idle = ClientConfigEntry {
+            key: "idle_timeout_ms".to_string(),
+            value: "1000".to_string(),
+        };
+        let mut shared = client(&[]);
+        shared.config.global.push(idle.clone());
+        CLIENT_CONFIG
+            .validate_blocks(ConnectorKind::Http, &shared.config)
+            .assured("idle_timeout_ms is written in CONFIG");
+
+        let mut misplaced = client(&[]);
+        misplaced.config.ingestor = Some(vec![idle]);
+        let refusal = CLIENT_CONFIG
+            .validate_blocks(ConnectorKind::Http, &misplaced.config)
+            .expect_err("idle_timeout_ms no longer belongs to the INGESTOR block");
+        assert!(matches!(
+            refusal.current_context(),
+            crate::ClientConfigSchemaError::WrongBlock {
+                key,
+                expected: crate::ClientConfigBlock::Global,
+                found: crate::ClientConfigBlock::Ingestor,
+            } if key == "idle_timeout_ms"
+        ));
+        assert_eq!(
+            refusal.current_context().to_string(),
+            "client config key 'idle_timeout_ms' belongs in CONFIG, found in INGESTOR"
+        );
+    }
+
+    /// A poll whose arms test the body of a 200 answer.
+    fn judging_bodies() -> HttpRequestIngestor {
+        let responses = crate::HttpResponseRules {
+            body: Some(crate::HttpJudgedBody {
+                format: crate::HttpResponseFormat::Json,
+                max_size: None,
+            }),
+            arms: vec![crate::HttpResponseArm {
+                statuses: vec![crate::HttpStatusPattern::Status(200)],
+                condition: Some(crate::HttpBodyCondition {
+                    matcher: ".ok == false".to_string(),
+                    code: None,
+                }),
+                outcome: crate::HttpResponseOutcome::Refused,
+            }],
+            any: crate::HttpResponseOutcome::Ok,
+        };
+        HttpRequestIngestor {
+            responses,
+            ..polling(Vec::new())
         }
     }
 
@@ -1448,6 +1671,13 @@ mod tests {
                 .body_reading(&jaq_codec(crate::CodecJaqFormat::Json, true))
                 .to_string(),
             "read value by value, MAX BODY SIZE 16MiB for each value"
+        );
+        assert_eq!(
+            judging_bodies()
+                .body_reading(&jaq_codec(crate::CodecJaqFormat::Json, true))
+                .to_string(),
+            "read whole, MAX BODY SIZE 16MiB for the whole response",
+            "arms that test the body need all of it before any of it is decoded"
         );
     }
 }

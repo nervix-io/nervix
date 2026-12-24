@@ -642,8 +642,34 @@ fn processor_page_rows(
     payload: &[(ProcessorStateSection, Vec<SchemaField>)],
 ) -> Result<Vec<u64>, Report<StatePageExchangeError>> {
     let framing = || Report::new(StatePageExchangeError::Framing);
+    validate_partition_catalog(descriptor, request)?;
+    let count = expected_processor_page_count(descriptor, request)?;
+    let section_bound = ProcessorStateSection::FIXED_SECTION_COUNT;
+    if count > request.max_rows
+        || (request.max_rows == 0 && !descriptor.runs.is_empty())
+        || descriptor.more != (descriptor.offset < descriptor.counts.rows)
+        || descriptor.offset > descriptor.counts.rows
+        || descriptor.sections.len() > section_bound
+    {
+        return Err(framing());
+    }
+    if payload.is_empty() {
+        if count != 0 {
+            return Err(framing());
+        }
+    } else if descriptor.sections.len() != payload.len() {
+        return Err(framing());
+    }
+    tally_processor_section_runs(descriptor, request, count)
+}
+
+fn validate_partition_catalog(
+    descriptor: &ProcessorStatePageDescriptor,
+    request: &ReadProcessorStatePage,
+) -> Result<(), Report<StatePageExchangeError>> {
+    let framing = || Report::new(StatePageExchangeError::Framing);
     match (&request.partition_exclusions, &descriptor.partition_catalog) {
-        (None, nervix_models::StateInspectionKeyCatalog::Unrequested) => {}
+        (None, nervix_models::StateInspectionKeyCatalog::Unrequested) => Ok(()),
         (Some(excluded), catalog) if catalog.is_requested() => {
             let selected = catalog
                 .fingerprints()
@@ -661,36 +687,49 @@ fn processor_page_rows(
                     _ => return Err(framing()),
                 }
             }
+            Ok(())
         }
-        _ => return Err(framing()),
+        _ => Err(framing()),
     }
+}
+
+fn expected_processor_page_count(
+    descriptor: &ProcessorStatePageDescriptor,
+    request: &ReadProcessorStatePage,
+) -> Result<u64, Report<StatePageExchangeError>> {
+    let framing = || Report::new(StatePageExchangeError::Framing);
     let start = match request.after {
         Some((_, offset)) => offset,
         None => 0,
     };
-    let count = descriptor.offset.checked_sub(start).ok_or_else(framing)?;
-    let section_bound = match request.processor.kind {
-        nervix_models::ModelKind::Inferencer => payload.len(),
-        _ => ProcessorStateSection::FIXED_SECTION_COUNT,
-    };
-    if count > request.max_rows
-        || (request.max_rows == 0 && !descriptor.runs.is_empty())
-        || descriptor.more != (descriptor.offset < descriptor.counts.rows)
-        || descriptor.offset > descriptor.counts.rows
-        || descriptor.sections.len() > section_bound
-    {
-        return Err(framing());
-    }
-    if payload.is_empty() {
-        if count != 0 {
+    if request.where_clause.is_some() {
+        let count = u64::try_from(descriptor.examined_offsets.len())
+            .change_context(StatePageExchangeError::Framing)?;
+        validate_examined_offsets(&descriptor.examined_offsets, start, descriptor.offset)
+            .map_err(|()| framing())?;
+        Ok(count)
+    } else {
+        if !descriptor.examined_offsets.is_empty() {
             return Err(framing());
         }
-    } else if descriptor.sections.len() != payload.len() {
-        return Err(framing());
+        descriptor.offset.checked_sub(start).ok_or_else(framing)
     }
+}
+
+fn tally_processor_section_runs(
+    descriptor: &ProcessorStatePageDescriptor,
+    request: &ReadProcessorStatePage,
+    expected_count: u64,
+) -> Result<Vec<u64>, Report<StatePageExchangeError>> {
+    let framing = || Report::new(StatePageExchangeError::Framing);
     let mut section_rows = vec![0_u64; descriptor.sections.len()];
     let mut returned = 0_u64;
     for run in &descriptor.runs {
+        if let Some(table) = request.table
+            && run.section != table
+        {
+            return Err(framing());
+        }
         let Some(index) = run
             .section
             .index_in(&descriptor.sections, |section| section.section)
@@ -703,14 +742,33 @@ fn processor_page_rows(
         section_rows[index] = section_rows[index]
             .checked_add(run.rows)
             .ok_or_else(framing)?;
-        if !run.section.is_metadata() {
+        if request.table.is_some() || !run.section.is_metadata() {
             returned = returned.checked_add(run.rows).ok_or_else(framing)?;
         }
     }
-    if returned != count {
+    if returned != expected_count {
         return Err(framing());
     }
     Ok(section_rows)
+}
+
+fn validate_examined_offsets(offsets: &[u64], start: u64, end_offset: u64) -> Result<(), ()> {
+    if end_offset < start {
+        return Err(());
+    }
+    let mut previous = None;
+    for &offset in offsets {
+        if offset < start || offset >= end_offset {
+            return Err(());
+        }
+        if let Some(prev) = previous
+            && offset <= prev
+        {
+            return Err(());
+        }
+        previous = Some(offset);
+    }
+    Ok(())
 }
 
 /// What a page reader reads its stream from: the length the stream declares before any of its
@@ -1006,7 +1064,18 @@ fn materialized_page_rows(
         Some((_, offset)) => offset,
         None => 0,
     };
-    let count = descriptor.offset.checked_sub(start).ok_or_else(framing)?;
+    let count = if request.where_clause.is_some() {
+        let count = u64::try_from(descriptor.examined_offsets.len())
+            .change_context(StatePageExchangeError::Framing)?;
+        validate_examined_offsets(&descriptor.examined_offsets, start, descriptor.offset)
+            .map_err(|()| framing())?;
+        count
+    } else {
+        if !descriptor.examined_offsets.is_empty() {
+            return Err(framing());
+        }
+        descriptor.offset.checked_sub(start).ok_or_else(framing)?
+    };
     if count > request.max_rows {
         return Err(framing());
     }

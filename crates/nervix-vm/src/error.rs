@@ -677,6 +677,7 @@ pub enum CompileErrorCode {
     NonConstantSetElement,
     NullForRequiredField,
     NullableHeaderArgument,
+    NumericLiteralOutOfRange,
     SensitiveLeak,
     TypeMismatch,
     UnknownFunction,
@@ -754,6 +755,13 @@ pub enum RuntimeError {
         operation: &'static str,
         actual: DataType,
     },
+    /// A total whose compiled result type its elements cannot return, which compilation refuses.
+    #[error("{operation} of {element:?} elements cannot return {result:?}")]
+    CollectionResultType {
+        operation: &'static str,
+        element: DataType,
+        result: DataType,
+    },
     #[error("{operation} exceeds {limit}")]
     CollectionTooLarge {
         operation: &'static str,
@@ -786,8 +794,6 @@ pub enum RuntimeError {
     UnsupportedColumnType { data_type: DataType },
     #[error("the node's bounded execution did not admit the program")]
     ExecutionNotAdmitted,
-    #[error("the program panicked on an executor worker")]
-    ExecutionPanicked,
     #[error("the caller stopped waiting for the program between two of its instructions")]
     ExecutionCancelled,
     #[error("function '{function}' requires caller-supplied values")]

@@ -1,8 +1,8 @@
 //! Schemaful CBOR wire values and their direct Arrow conversion.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** CBOR value validation, typed Arrow decoding and native byte-string encoding, a
-//!   `DURATION` read from and written as the text, integer or float its field's rule selects.
+//! - **Owns.** CBOR value validation, typed Arrow decoding, native byte strings and decimal
+//!   fractions, and durations carried in the form their field's rule selects.
 //! - **Depends on.** Compiled codec models, Arrow builders and ciborium.
 //! - **Must not know.** Domains, graph placement, connector lifecycle or JSON interchange.
 
@@ -25,13 +25,17 @@ use arrow_array::builder::{
     UInt64Builder,
 };
 use arrow_schema::DataType as ArrowDataType;
+use bigdecimal::num_bigint::{BigInt, Sign};
 use chrono::DateTime;
 use ciborium::value::Value;
 use ciborium_ll::{Decoder as CborDecoder, Header as CborHeader};
 use error_stack::{Report, ResultExt as _};
+use meticulous::OptionExt as _;
 use nervix_approx_into::ApproxInto as _;
 use nervix_duration_interchange::{Form as DurationForm, WireValue, Written};
-use nervix_models::{CborType, CodecEncodingRule, ParseAsType, WireSchemaStrictness};
+use nervix_models::{
+    CborType, CodecEncodingRule, DecimalType, ParseAsType, WireSchemaStrictness, i256,
+};
 use serde::{
     Serialize, Serializer,
     ser::{SerializeMap, SerializeSeq},
@@ -40,14 +44,16 @@ use serde::{
 use super::{
     ArrowCodecRow, ArrowCodecSequence, ArrowCodecValue, CborHeaderScanError, CodecContractError,
     CodecError, CompiledCodec, FieldDecodeError, FieldEncodeError, RuntimeRecordBatchBuilder,
-    RuntimeSchemaError, RuntimeValueLocationRef, close_partial_fixed_size_list, close_partial_list,
-    duration, sequence_element_data_type, typed_arrow_builder,
+    RuntimeSchemaError, RuntimeValueLocationRef, append_wire_decimal,
+    close_partial_fixed_size_list, close_partial_list, duration, sequence_element_data_type,
+    typed_arrow_builder,
 };
 
 #[derive(Debug, Clone)]
 pub(super) struct CompiledCborWireSchema {
     strictness: WireSchemaStrictness,
     fields: HashMap<String, CompiledCborWireField>,
+    has_decimal: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +72,10 @@ impl CompiledCborWireSchema {
         let rules = duration::FieldRules::new(encoding_rules);
         Self {
             strictness: schema.strictness,
+            has_decimal: schema
+                .fields
+                .iter()
+                .any(|field| field.ty == CborType::Decimal),
             fields: schema
                 .fields
                 .iter()
@@ -80,7 +90,7 @@ impl CompiledCborWireSchema {
                         CborType::Array => {
                             rules.duration_form(name, duration::DurationWire::Untyped)
                         }
-                        CborType::Boolean | CborType::Bytes => None,
+                        CborType::Boolean | CborType::Bytes | CborType::Decimal => None,
                     };
                     (
                         name.to_string(),
@@ -99,6 +109,12 @@ impl CompiledCborWireSchema {
     fn duration_form(&self, field: &str) -> Option<DurationForm> {
         let wire_field = self.fields.get(field)?;
         wire_field.duration
+    }
+
+    fn declares_decimal(&self, field: &str) -> bool {
+        self.fields
+            .get(field)
+            .is_some_and(|field| field.ty == CborType::Decimal)
     }
 }
 
@@ -163,6 +179,7 @@ fn matches_type(value: &Value, ty: CborType) -> bool {
             | (Value::Text(_), CborType::Text)
             | (Value::Bytes(_), CborType::Bytes)
             | (Value::Array(_), CborType::Array)
+            | (Value::Tag(4, _), CborType::Decimal)
     )
 }
 
@@ -207,18 +224,11 @@ pub(super) fn decode(
     payload: &[u8],
     builder: &mut RuntimeRecordBatchBuilder,
 ) -> error_stack::Result<(), CodecError> {
-    // ciborium turns short bignum tags 2 and 3 into integers before Value can retain them.
-    // Inspect tagged input at the CBOR header boundary so every tag stays a type mismatch.
-    let scanned = bignum_tag_field(payload);
-    if let Ok(Some(field)) = &scanned {
-        return Err(codec.field_decode_failure(field, FieldDecodeError::CborTag));
-    }
-    let value = parse_value(codec, payload)?;
-    if let Err(source) = scanned {
-        return Err(source.change_context(CodecError::CborHeaderScan {
-            codec: codec.name.as_str().to_string(),
-        }));
-    }
+    let value = if wire_schema.has_decimal {
+        parse_decimal_map(codec, wire_schema, payload)?
+    } else {
+        parse_without_decimals(codec, payload)?
+    };
     if matches!(value, Value::Tag(_, _)) {
         return Err(codec.field_decode_failure("<root>", FieldDecodeError::CborTag));
     }
@@ -246,7 +256,9 @@ pub(super) fn decode(
                 field: key.clone(),
             }));
         }
-        validate_value(codec, key, value)?;
+        if !matches!(value, Value::Tag(4, _)) || !wire_schema.declares_decimal(key) {
+            validate_value(codec, key, value)?;
+        }
     }
 
     for field in codec.schema.fields() {
@@ -303,6 +315,132 @@ fn parse_value(codec: &CompiledCodec, payload: &[u8]) -> error_stack::Result<Val
     })
 }
 
+fn parse_without_decimals(
+    codec: &CompiledCodec,
+    payload: &[u8],
+) -> error_stack::Result<Value, CodecError> {
+    // ciborium can turn bignum tags into integers before Value sees them.
+    let scanned = bignum_tag_field(payload);
+    if let Ok(Some(field)) = &scanned {
+        return Err(codec.field_decode_failure(field, FieldDecodeError::CborTag));
+    }
+    let value = parse_value(codec, payload)?;
+    scanned.change_context_lazy(|| CodecError::CborHeaderScan {
+        codec: codec.name.as_str().to_string(),
+    })?;
+    Ok(value)
+}
+
+/// The top-level map of a schema that declares decimals. Read each declared fraction at the
+/// header boundary so even a negative bignum at the 128-bit boundary keeps its signed magnitude.
+/// Ordinary values still use ciborium's Value reader after the usual check for undeclared tags.
+fn parse_decimal_map(
+    codec: &CompiledCodec,
+    wire_schema: &CompiledCborWireSchema,
+    payload: &[u8],
+) -> error_stack::Result<Value, CodecError> {
+    let scan_context = || CodecError::CborHeaderScan {
+        codec: codec.name.as_str().to_string(),
+    };
+    let mut decoder = CborDecoder::from(payload);
+    let root = decoder
+        .pull()
+        .map_err(scan_error)
+        .change_context_lazy(scan_context)?;
+    let CborHeader::Map(len) = root else {
+        return parse_without_decimals(codec, payload);
+    };
+    let mut entries = Vec::new();
+    while len.is_none_or(|count| entries.len() < count) {
+        let key = decoder
+            .pull()
+            .map_err(scan_error)
+            .change_context_lazy(scan_context)?;
+        if len.is_none() && key == CborHeader::Break {
+            break;
+        }
+        let CborHeader::Text(len) = key else {
+            return Err(codec.field_decode_failure("<map key>", FieldDecodeError::CborNonTextKey));
+        };
+        let mut key = String::new();
+        drain_text(&mut decoder, len, Some(&mut key)).change_context_lazy(scan_context)?;
+        let start = decoder.offset();
+        let header = decoder
+            .pull()
+            .map_err(scan_error)
+            .change_context_lazy(scan_context)?;
+        let value = if header == CborHeader::Tag(4) && wire_schema.declares_decimal(&key) {
+            let fraction = scan_decimal_fraction(&mut decoder)
+                .change_context(FieldDecodeError::CborDecimalShape)
+                .change_context_lazy(|| codec.parse_field(&key))?;
+            fraction.ok_or_else(|| {
+                codec.field_decode_failure(&key, FieldDecodeError::CborDecimalShape)
+            })?
+        } else {
+            if matches!(header, CborHeader::Tag(_))
+                || scan_header(&mut decoder, header, &key, false, 1)
+                    .change_context_lazy(scan_context)?
+                    .is_some()
+            {
+                return Err(codec.field_decode_failure(&key, FieldDecodeError::CborTag));
+            }
+            let raw = payload
+                .get(start..decoder.offset())
+                .verified("the header scanner consumed only bytes present in this payload");
+            parse_value(codec, raw)?
+        };
+        entries.push((Value::Text(key), value));
+    }
+    Ok(Value::Map(entries))
+}
+
+/// Reads the contents of tag 4. Only the mantissa can use a bignum, and its tag must enclose
+/// bytes. Keeping these as bytes avoids ciborium's narrowing of short bignums.
+fn scan_decimal_fraction(decoder: &mut CborDecoder<&[u8]>) -> ScanResult<Option<Value>> {
+    let CborHeader::Array(len) = decoder.pull().map_err(scan_error)? else {
+        return Ok(None);
+    };
+    if len.is_some_and(|len| len != 2) {
+        return Ok(None);
+    }
+    let Some(exponent) = native_integer(decoder.pull().map_err(scan_error)?) else {
+        return Ok(None);
+    };
+    let header = decoder.pull().map_err(scan_error)?;
+    let mantissa = match header {
+        CborHeader::Tag(tag @ (2 | 3)) => {
+            let CborHeader::Bytes(len) = decoder.pull().map_err(scan_error)? else {
+                return Ok(None);
+            };
+            let mut bytes = Vec::new();
+            drain_bytes(decoder, len, Some(&mut bytes))?;
+            Value::Tag(tag, Box::new(Value::Bytes(bytes)))
+        }
+        header => {
+            let Some(integer) = native_integer(header) else {
+                return Ok(None);
+            };
+            integer
+        }
+    };
+    if len.is_none() && decoder.pull().map_err(scan_error)? != CborHeader::Break {
+        return Ok(None);
+    }
+    Ok(Some(Value::Tag(
+        4,
+        Box::new(Value::Array(vec![exponent, mantissa])),
+    )))
+}
+
+fn native_integer(header: CborHeader) -> Option<Value> {
+    let value = match header {
+        CborHeader::Positive(value) => i128::from(value),
+        CborHeader::Negative(value) => !i128::from(value),
+        _ => return None,
+    };
+    Some(Value::Integer(value.try_into().ok()?))
+}
+
 fn bignum_tag_field(payload: &[u8]) -> ScanResult<Option<String>> {
     if !payload.iter().enumerate().any(|(index, byte)| match byte {
         0xc2 | 0xc3 => true,
@@ -327,9 +465,6 @@ fn scan_item(
     root: bool,
     depth: usize,
 ) -> ScanResult<Option<String>> {
-    if depth >= 512 {
-        return Err(Report::new(CborHeaderScanError::Depth));
-    }
     let header = decoder.pull().map_err(scan_error)?;
     scan_header(decoder, header, field, root, depth)
 }
@@ -341,13 +476,16 @@ fn scan_header(
     root: bool,
     depth: usize,
 ) -> ScanResult<Option<String>> {
+    if depth >= 512 {
+        return Err(Report::new(CborHeaderScanError::Depth));
+    }
     match header {
         CborHeader::Tag(2 | 3) => Ok(Some(field.to_string())),
         CborHeader::Tag(_) => scan_item(decoder, field, root, depth + 1),
         CborHeader::Array(len) => scan_array(decoder, len, field, depth + 1),
         CborHeader::Map(len) => scan_map(decoder, len, field, root, depth + 1),
         CborHeader::Bytes(len) => {
-            drain_bytes(decoder, len)?;
+            drain_bytes(decoder, len, None)?;
             Ok(None)
         }
         CborHeader::Text(len) => {
@@ -425,11 +563,19 @@ fn scan_map(
     Ok(None)
 }
 
-fn drain_bytes(decoder: &mut CborDecoder<&[u8]>, len: Option<usize>) -> ScanResult<()> {
+fn drain_bytes(
+    decoder: &mut CborDecoder<&[u8]>,
+    len: Option<usize>,
+    mut capture: Option<&mut Vec<u8>>,
+) -> ScanResult<()> {
     let mut segments = decoder.bytes(len);
     let mut buffer = [0; 256];
     while let Some(mut segment) = segments.pull().map_err(scan_error)? {
-        while segment.pull(&mut buffer).map_err(scan_error)?.is_some() {}
+        while let Some(chunk) = segment.pull(&mut buffer).map_err(scan_error)? {
+            if let Some(bytes) = capture.as_mut() {
+                bytes.extend_from_slice(chunk);
+            }
+        }
     }
     Ok(())
 }
@@ -500,6 +646,7 @@ impl Serialize for CborRow<'_, '_> {
             let value = CborArrowValue {
                 value,
                 duration: self.wire_schema.duration_form(&field.name),
+                decimal: self.wire_schema.declares_decimal(&field.name),
                 refusal: self.refusal,
             };
             map.serialize_entry(&field.name, &value)?;
@@ -511,6 +658,7 @@ impl Serialize for CborRow<'_, '_> {
 struct CborArrowValue<'a> {
     value: ArrowCodecValue<'a>,
     duration: Option<DurationForm>,
+    decimal: bool,
     refusal: RowRefusal<'a>,
 }
 
@@ -543,6 +691,25 @@ impl CborArrowValue<'_> {
             Err(refusal) => Err(self.refuse(self.value.duration_refusal(refusal))),
         }
     }
+
+    fn serialize_decimal<S: Serializer>(
+        &self,
+        digits: DecimalType,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        if !self.decimal {
+            return Err(self.refuse(self.value.encode_failure(FieldEncodeError::DecimalWireType)));
+        }
+        let decimal = self
+            .value
+            .decimal_value(digits)
+            .map_err(|report| self.refuse::<S::Error>(report))?;
+        let exponent = i16::from(digits.scale())
+            .checked_neg()
+            .assured("a decimal scale is at most 76");
+        ciborium::tag::Required::<_, 4>((exponent, DecimalMantissa(decimal.unscaled())))
+            .serialize(serializer)
+    }
 }
 
 impl Serialize for CborArrowValue<'_> {
@@ -562,6 +729,7 @@ impl Serialize for CborArrowValue<'_> {
                 serializer.serialize_bytes(array.value(self.value.row_index))
             }
             ParseAsType::Duration => self.serialize_duration(serializer),
+            ParseAsType::Decimal(digits) => self.serialize_decimal(*digits, serializer),
             ParseAsType::Array { .. } | ParseAsType::Vec { .. } => {
                 let sequence = self.value.sequence().map_err(serde::ser::Error::custom)?;
                 CborArrowSequence {
@@ -595,11 +763,69 @@ impl Serialize for CborArrowSequence<'_> {
                     row_index,
                 },
                 duration: self.duration,
+                decimal: false,
                 refusal: self.refusal,
             })?;
         }
         sequence.end()
     }
+}
+
+struct DecimalMantissa(i256);
+
+impl Serialize for DecimalMantissa {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if let Some(value) = self.0.to_i128() {
+            // ciborium chooses the shortest native integer or bignum for an i128.
+            return serializer.serialize_i128(value);
+        }
+        let mut bytes = self.0.to_be_bytes();
+        let negative = self.0.is_negative();
+        if negative {
+            // Tag 3 carries -1 minus the mantissa, the complement of its two's complement bytes.
+            for byte in &mut bytes {
+                *byte = !*byte;
+            }
+        }
+        let first = bytes.iter().take_while(|byte| **byte == 0).count();
+        let tag = if negative { 3 } else { 2 };
+        ciborium::tag::Captured(Some(tag), BignumBytes(&bytes[first..])).serialize(serializer)
+    }
+}
+
+struct BignumBytes<'a>(&'a [u8]);
+
+impl Serialize for BignumBytes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_bytes(self.0)
+    }
+}
+
+fn decimal_fraction(value: &Value) -> Option<(i128, BigInt)> {
+    let Value::Tag(4, body) = value else {
+        return None;
+    };
+    let Value::Array(items) = body.as_ref() else {
+        return None;
+    };
+    let [Value::Integer(exponent), mantissa] = items.as_slice() else {
+        return None;
+    };
+    let coefficient = match mantissa {
+        Value::Integer(integer) => BigInt::from(i128::from(*integer)),
+        Value::Tag(tag @ (2 | 3), body) => {
+            let Value::Bytes(bytes) = body.as_ref() else {
+                return None;
+            };
+            let magnitude = BigInt::from_bytes_be(Sign::Plus, bytes);
+            if *tag == 3 { !magnitude } else { magnitude }
+        }
+        _ => return None,
+    };
+    let scale = i128::from(*exponent).checked_neg().verified(
+        "a native CBOR integer carries at most 64 magnitude bits and its opposite fits i128",
+    );
+    Some((scale, coefficient))
 }
 
 #[cfg_attr(
@@ -692,6 +918,12 @@ pub(super) fn append_to_arrow(
                 None
             }
         ),
+        ParseAsType::Decimal(digits) => {
+            let Some((scale, coefficient)) = decimal_fraction(value) else {
+                return Err(incompatible());
+            };
+            append_wire_decimal(builder, *digits, coefficient, scale, location)
+        }
         ParseAsType::Duration => {
             let Some(wire_value) = duration_wire_value(value) else {
                 return Err(incompatible());

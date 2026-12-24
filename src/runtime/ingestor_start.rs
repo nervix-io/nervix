@@ -30,9 +30,49 @@ pub(super) enum ScheduledIngestorStart {
     Complete,
 }
 
+/// Which of the ingestors this node executes a start looks at.
+#[derive(Clone, Copy)]
+pub(super) enum IngestorStartScope<'a> {
+    /// Those of every domain.
+    Node,
+    /// Those of one domain.
+    Domain(&'a DomainName),
+    /// These alone, of whichever domains they are.
+    Ingestors(&'a BTreeSet<DomainNodeRef>),
+}
+
+impl IngestorStartScope<'_> {
+    /// Whether the scope can hold an ingestor of `domain`.
+    fn reaches(self, domain: &DomainName) -> bool {
+        match self {
+            Self::Node => true,
+            Self::Domain(requested) => requested == domain,
+            Self::Ingestors(ingestors) => {
+                ingestors.iter().any(|ingestor| &ingestor.domain == domain)
+            }
+        }
+    }
+
+    fn holds(self, ingestor: &IngestorSpec) -> bool {
+        match self {
+            Self::Node => true,
+            Self::Domain(requested) => requested == &ingestor.domain,
+            Self::Ingestors(ingestors) => ingestors.contains(&DomainNodeRef::node_in(
+                ingestor.domain.clone(),
+                ModelKind::Ingestor,
+                &ingestor.name,
+            )),
+        }
+    }
+}
+
 /// One running ingestor: the tasks its source runs in and the branch runtimes its routes feed.
 pub(super) struct IngestorRuntime {
     pub(super) shutdown: StdArc<watch::Sender<bool>>,
+    /// Ends at once what the source still has in hand, such as a row that waits for a data-path
+    /// permit. Only the enforced stop of the domain gives it: every other stop, the node's terminal
+    /// teardown included, lets the source finish that work.
+    pub(super) cut: CancellationToken,
     pub(super) parametrized: Vec<Arc<IngestorRouteRuntime>>,
     pub(super) tasks: Vec<JoinHandle<()>>,
     /// The exact bound intake whose active handoffs finish before the unit's routes stop.
@@ -63,12 +103,7 @@ impl Runtime {
         for ingestor in &layouts {
             nervix_primitives::task::consume_budget().await;
             self.stop_ingestor(domain, ingestor).await?;
-            let dispatcher = self.inner.remote_dispatcher.load_full();
-            self.inner.metrics.remove_ingestor_metrics(
-                domain,
-                ingestor,
-                dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
-            );
+            self.withdraw_ingestor_layout_metrics(domain, ingestor);
         }
         Ok(layouts)
     }
@@ -96,6 +131,30 @@ impl Runtime {
         }
     }
 
+    /// Withdraws the metric series of every unit of `ingestor`, whose layout a revision replaces,
+    /// but for those of the quiesces its units still have here: each goes on into the next layout,
+    /// or ends with the unit it belongs to.
+    pub(super) fn withdraw_ingestor_layout_metrics(
+        &self,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+    ) {
+        let entity = DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone());
+        let mut quiesces = BTreeMap::new();
+        for entry in self.inner.ingestor_quiescence.iter() {
+            if entry.key().entity == entity {
+                quiesces.insert(entry.key().unit, entry.value().entity());
+            }
+        }
+        let dispatcher = self.inner.remote_dispatcher.load_full();
+        self.inner.metrics.remove_ingestor_metrics(
+            domain,
+            ingestor,
+            dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+            &quiesces,
+        );
+    }
+
     pub(super) fn withdraw_ingestor_unit_metrics(
         &self,
         domain: &DomainName,
@@ -103,6 +162,7 @@ impl Runtime {
         unit: Unit,
     ) {
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -121,11 +181,15 @@ impl Runtime {
         };
         let dispatcher = self.inner.remote_dispatcher.load_full();
         for unit in units {
+            let quiesce = self
+                .ingestor_quiesce_control(domain, ingestor, unit)
+                .map(|control| control.entity());
             self.inner.metrics.remove_ingestor_unit(
                 domain,
                 ingestor,
                 unit,
                 dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+                quiesce,
             );
         }
     }
@@ -196,13 +260,68 @@ impl Runtime {
         retiring
     }
 
+    /// Ends the quiesce and the seats of each unit of `domain`'s ingestors whose copy here has
+    /// stopped and that gets no next one from the installed revision.
+    ///
+    /// The revision can lack the ingestor: a statement dropped it while a failed rebuild had left
+    /// the domain no execution to drop it from, so what it kept ends here as it does with a drop.
+    /// It can hold an ingestor that a statement dropped and that ran on only for a hostname, until
+    /// the rebuild ended its copy. The revision can also run the unit on other nodes only, or give
+    /// the ingestor instances without it. What the unit kept would then wait here for nothing: it
+    /// is discarded and reported, and the sender of a request an endpoint kept is refused and turns
+    /// to a node that runs the ingestor.
+    pub(super) fn retire_unassigned_ingestors(
+        &self,
+        domain: &DomainName,
+        local_node_id: &ClusterNodeName,
+    ) {
+        let revision = match self.inner.executions.get(domain) {
+            Some(execution) => execution.revision.clone(),
+            None => return,
+        };
+        let dispatcher = self.inner.remote_dispatcher.load_full();
+        for unit in self.quiescent_ingestor_units(domain) {
+            if self.inner.ingestors.contains_key(&unit) {
+                continue;
+            }
+            let end = match revision.nodes.get(&unit.entity.node) {
+                None => IngestorQuiesceEnd::InputRetired,
+                Some(_) if revision.released_ingestors.contains(&unit.entity) => {
+                    IngestorQuiesceEnd::InputRetired
+                }
+                Some(node)
+                    if Self::scheduled_unit_executes_locally(
+                        node,
+                        unit.unit,
+                        Some(local_node_id),
+                    ) =>
+                {
+                    continue;
+                }
+                Some(_) => IngestorQuiesceEnd::Stopped,
+            };
+            let ingestor = IngestorName::from(unit.entity.identifier());
+            let Some(control) = self.ingestor_quiesce_control(domain, &ingestor, unit.unit) else {
+                continue;
+            };
+            self.remove_ingestor_quiescence(domain, &ingestor, unit.unit, end);
+            self.inner.metrics.remove_ingestor_quiesce(
+                domain,
+                &ingestor,
+                unit.unit,
+                dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+                control.entity(),
+            );
+        }
+    }
+
     pub(super) async fn start_missing_domain_ingestors(
         &self,
         domain: &DomainName,
     ) -> error_stack::Result<(), IngestorStartError> {
         loop {
             nervix_primitives::task::consume_budget().await;
-            match self.next_scheduled_ingestor_start_plan(Some(domain)) {
+            match self.next_scheduled_ingestor_start_plan(IngestorStartScope::Domain(domain)) {
                 ScheduledIngestorStart::Plan(plan) => self.start_ingestor(&plan).await?,
                 ScheduledIngestorStart::Complete => break,
             }
@@ -216,7 +335,7 @@ impl Runtime {
         let _application = self.inner.schedule_application.lock().await;
         loop {
             nervix_primitives::task::consume_budget().await;
-            match self.next_scheduled_ingestor_start_plan(None) {
+            match self.next_scheduled_ingestor_start_plan(IngestorStartScope::Node) {
                 ScheduledIngestorStart::Plan(plan) => self.start_ingestor(&plan).await?,
                 ScheduledIngestorStart::Complete => break,
             }
@@ -231,11 +350,11 @@ impl Runtime {
         Ok(())
     }
 
-    /// The plan of the next ingestor this node executes but does not run, from the plans its
-    /// running domains installed with their schedules.
+    /// The plan of the next ingestor of `scope` this node executes but does not run, from the plans
+    /// its running domains installed with their schedules.
     pub(super) fn next_scheduled_ingestor_start_plan(
         &self,
-        requested_domain: Option<&DomainName>,
+        scope: IngestorStartScope<'_>,
     ) -> ScheduledIngestorStart {
         let dispatcher = self.inner.remote_dispatcher.load();
         let local_node_id = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
@@ -244,7 +363,7 @@ impl Runtime {
             .executions
             .iter()
             .map(|entry| entry.key().clone())
-            .filter(|domain| requested_domain.is_none_or(|requested| requested == domain))
+            .filter(|domain| scope.reaches(domain))
             .collect::<Vec<_>>();
         domains.sort_by(|left, right| left.as_str().cmp(right.as_str()));
 
@@ -265,6 +384,14 @@ impl Runtime {
             }
             let mut local_plans = Vec::new();
             for plan in execution.revision.entrypoints.ingestors() {
+                if !scope.holds(&plan.ingestor) {
+                    continue;
+                }
+                // An ingestor the committed revision dropped only runs on until it ends.
+                let unit = plan.ingestor.runtime_key();
+                if execution.revision.released_ingestors.contains(&unit.entity) {
+                    continue;
+                }
                 let identity =
                     NodeRef::new(ModelKind::Ingestor, ModelName::from(&plan.ingestor.name));
                 let node = execution.revision.nodes.get(&identity).assured(
@@ -365,6 +492,7 @@ impl Runtime {
         // The unit is no longer running, so no later rebind hands it another originator.
         let IngestorRuntime {
             shutdown,
+            cut,
             parametrized,
             tasks,
             endpoint_intake,
@@ -382,18 +510,33 @@ impl Runtime {
                 "ingestor shutdown signal had no receiver"
             );
         }
+        // The cut follows the stop, so a source whose work it ends finds the stop behind it.
+        let enforced = self
+            .stop_teardown(domain)
+            .is_some_and(|teardown| teardown.enforced);
+        if enforced {
+            cut.cancel();
+        }
+        // A route that waits for the owner of a branch's partition takes no input, and a source
+        // with input for it does not end. So each route learns how it ends before the sources are
+        // waited for.
+        for route in &parametrized {
+            route.begin_stop(route_stop);
+        }
         // Every source's tasks end by closing it, so an endpoint source has unbound its routes by
         // the time they have been awaited. They are waited for with no limit of their own, also
-        // when an enforced stop ends the unit's routes at once: a source closes its client, which
-        // its own declared deadlines bound, and confirms there what its routes already settled,
-        // such as an offset commit. Ending it before that would repeat records nothing cut. Only
-        // the limit of the node's termination ends one sooner.
+        // when an enforced stop cut what the source had in hand and ends the unit's routes at once:
+        // a source closes its client, which its own declared deadlines bound, and confirms there
+        // what its routes already settled, such as an offset commit. Ending it before that would
+        // repeat records nothing cut. Only the limit of the node's termination ends one sooner.
         for task in tasks {
             nervix_primitives::task::consume_budget().await;
             Self::await_shutdown_task(task, source_wait, domain, Some(ingestor), "ingestor").await;
         }
-        if route_stop == RouteStop::Finish
-            && let Some(intake) = endpoint_intake
+        // The intake holds the routes' senders, so either end of it releases them here, before the
+        // routes stop.
+        if let Some(intake) = endpoint_intake
+            && route_stop != RouteStop::Now
         {
             // A request can still be using the intake the source just unpublished. Keep
             // its routes alive until that handoff ends, under the operation's existing limit.
@@ -416,6 +559,7 @@ impl Runtime {
         }
 
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -440,12 +584,6 @@ impl Runtime {
         // restart keeps their contract.
         if unit == Unit::SINGLE {
             self.uninstall_client_execution(domain, ingestor);
-        }
-        if self
-            .ingestor_quiesce_control(domain, ingestor, unit)
-            .is_some_and(|control| !control.is_quiesced())
-        {
-            self.remove_ingestor_quiescence(domain, ingestor, unit);
         }
         if self
             .inner
@@ -566,7 +704,7 @@ impl Runtime {
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 mod tests {
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, num::NonZeroU64};
 
     use nervix_models::{
         ClientConfigEntry, ClientName, ClusterNodeName, ClusterSchedule, CodecName,
@@ -578,140 +716,334 @@ mod tests {
         WireSchemaName,
     };
     use nonzero_ext::nonzero;
+    use tracing::instrument::WithSubscriber as _;
 
     use super::*;
+    use crate::captured_logs::CapturedLogs;
 
-    #[nervix_primitives::test]
-    async fn scheduled_mqtt_client_id_conflicts_are_visible_on_describe() {
-        let runtime = runtime_with_dns().await;
-        let domain = domain("default");
-        runtime.sync_domains(&BTreeMap::from([(
-            domain.clone(),
-            DomainState {
-                labels: nervix_models::EntityLabels::default(),
-                id: domain.clone(),
-                config: DomainConfig {
-                    pace: DomainPace::Unpaced,
+    /// A node that runs the MQTT ingestor of one domain. Its instances share one client ID, which
+    /// each of them reports as a conflict instead of dialing, so they run without a broker.
+    struct MqttIngestorNode {
+        runtime: Runtime,
+        domain: DomainName,
+        ingestor: IngestorName,
+    }
+
+    impl MqttIngestorNode {
+        async fn new() -> Self {
+            let runtime = runtime_with_dns().await;
+            let domain = domain("default");
+            runtime.sync_domains(&BTreeMap::from([(
+                domain.clone(),
+                DomainState {
+                    labels: nervix_models::EntityLabels::default(),
+                    id: domain.clone(),
+                    config: DomainConfig {
+                        pace: DomainPace::Unpaced,
+                    },
+                    status: DomainStatus::Running,
+                    start_version: 0,
+                    last_start: nervix_models::DomainStartPoint::Resume,
+                    clock: None,
+                    stop: None,
                 },
-                status: DomainStatus::Running,
-                start_version: 0,
-                last_start: nervix_models::DomainStartPoint::Resume,
-                clock: None,
-                stop: None,
-            },
-        )]));
+            )]));
+            Self {
+                runtime,
+                domain,
+                ingestor: named("mqtt_notifications"),
+            }
+        }
 
-        let schema = named::<SchemaName>("notification");
-        let wire_schema = named::<WireSchemaName>("notification_wire");
-        let codec = named::<CodecName>("notification_json");
-        let relay = named::<RelayName>("notifications");
-        let client = named::<ClientName>("mqtt_main");
-        let ingestor = named::<IngestorName>("mqtt_notifications");
-        let result = runtime
-            .apply_cluster_schedule(
-                &ClusterNodeName::parse("node-1").expect("valid name"),
-                &ClusterSchedule::from_iter([ScheduledDomain::new(
-                    domain.clone(),
-                    vec![
-                        scheduled_model(nervix_models::Model::Schema(CreateSchema {
-                            labels: Default::default(),
-                            name: schema.clone(),
-                            fields: vec![SchemaField {
-                                name: named("user_id"),
-                                ty: ParseAsType::I64,
-                                optional: false,
-                                sensitive: false,
-                            }],
-                        })),
-                        scheduled_model(nervix_models::Model::WireJsonSchema(
-                            CreateJsonWireSchema {
-                                labels: Default::default(),
-                                name: wire_schema.clone(),
-                                strictness: Default::default(),
-                                fields: vec![WireSchemaField {
-                                    name: named("user_id"),
-                                    ty: JsonType::Integer,
-                                    optional: false,
-                                }],
+        /// The domain with `instances` instances of its ingestor, which declares `quiesce`, all
+        /// placed on this node.
+        fn scheduled(
+            &self,
+            instances: NonZeroU64,
+            quiesce: nervix_models::IngestQuiesceMode,
+        ) -> ScheduledDomain {
+            let schema = named::<SchemaName>("notification");
+            let wire_schema = named::<WireSchemaName>("notification_wire");
+            let codec = named::<CodecName>("notification_json");
+            let relay = named::<RelayName>("notifications");
+            let client = named::<ClientName>("mqtt_main");
+            ScheduledDomain::new(
+                self.domain.clone(),
+                vec![
+                    scheduled_model(nervix_models::Model::Schema(CreateSchema {
+                        labels: Default::default(),
+                        name: schema.clone(),
+                        fields: vec![SchemaField {
+                            name: named("user_id"),
+                            ty: ParseAsType::I64,
+                            optional: false,
+                            sensitive: false,
+                        }],
+                    })),
+                    scheduled_model(nervix_models::Model::WireJsonSchema(CreateJsonWireSchema {
+                        labels: Default::default(),
+                        name: wire_schema.clone(),
+                        strictness: Default::default(),
+                        fields: vec![WireSchemaField {
+                            name: named("user_id"),
+                            ty: JsonType::Integer,
+                            optional: false,
+                        }],
+                    })),
+                    scheduled_model(nervix_models::Model::Codec(CreateCodec {
+                        labels: Default::default(),
+                        name: codec.clone(),
+                        wire_format: CodecWireFormat::Json {
+                            wire_schema: wire_schema.clone(),
+                        },
+                        schema: schema.clone(),
+                        encoding_rules: Vec::new(),
+                    })),
+                    scheduled_model(nervix_models::Model::Relay(CreateRelay {
+                        labels: Default::default(),
+                        name: relay.clone(),
+                        schema: schema.clone(),
+                        buffer: nonzero!(2usize),
+                        parametrization: RelayParametrization::unparametrized(),
+                        materialized_state: None,
+                    })),
+                    scheduled_model(nervix_models::Model::ClientMqtt(CreateClientMqtt {
+                        labels: Default::default(),
+                        name: client.clone(),
+                        mount: None,
+                        config: vec![
+                            ClientConfigEntry {
+                                key: "addr".to_string(),
+                                value: "mqtt://127.0.0.1:1883".to_string(),
                             },
-                        )),
-                        scheduled_model(nervix_models::Model::Codec(CreateCodec {
-                            labels: Default::default(),
-                            name: codec.clone(),
-                            wire_format: CodecWireFormat::Json {
-                                wire_schema: wire_schema.clone(),
+                            ClientConfigEntry {
+                                key: "client_id".to_string(),
+                                value: "fixed-client".to_string(),
                             },
-                            schema: schema.clone(),
-                            encoding_rules: Vec::new(),
-                        })),
-                        scheduled_model(nervix_models::Model::Relay(CreateRelay {
-                            labels: Default::default(),
-                            name: relay.clone(),
-                            schema: schema.clone(),
-                            buffer: nonzero!(2usize),
-                            parametrization: RelayParametrization::unparametrized(),
-                            materialized_state: None,
-                        })),
-                        scheduled_model(nervix_models::Model::ClientMqtt(CreateClientMqtt {
-                            labels: Default::default(),
-                            name: client.clone(),
-                            mount: None,
-                            config: vec![
-                                ClientConfigEntry {
-                                    key: "addr".to_string(),
-                                    value: "mqtt://127.0.0.1:1883".to_string(),
-                                },
-                                ClientConfigEntry {
-                                    key: "client_id".to_string(),
-                                    value: "fixed-client".to_string(),
-                                },
-                            ]
-                            .into(),
-                        })),
-                        scheduled_model(nervix_models::Model::Ingestor(CreateIngestor {
-                            labels: Default::default(),
-                            name: ingestor.clone(),
-                            output_routes: with_inherit_all(ProcessorOutputs::single(
-                                relay.clone(),
-                            ))
+                        ]
+                        .into(),
+                    })),
+                    scheduled_model(nervix_models::Model::Ingestor(CreateIngestor {
+                        labels: Default::default(),
+                        name: self.ingestor.clone(),
+                        output_routes: with_inherit_all(ProcessorOutputs::single(relay.clone()))
                             .with_flush_policy(FlushPolicy::Each {
                                 interval: "100ms".to_string(),
                                 max_batch_size: "1MiB".to_string(),
                             })
                             .with_parametrization(RouteParametrization::Unparametrized),
-                            input: nervix_models::IngestorInput::Transport(
-                                nervix_models::TransportIngestorInput {
-                                    source: IngestorEntity::Mqtt(MqttIngestor::Topic(
-                                        MqttTopicIngestor {
-                                            client,
-                                            topic: nervix_models::MqttTopicFilter::parse(
-                                                "notifications",
-                                            )
-                                            .expect("valid topic filter"),
-                                            instances: nervix_models::IngestorInstances::Count(
-                                                nonzero!(2u64),
-                                            ),
-                                            session: MqttSession::Clean,
-                                            qos: MqttQos::Qos0,
-                                            mode: MqttIngestMode::NoAck,
-                                            rate_limits: nervix_models::RateLimits::NONE,
-                                            quiesce: nervix_models::IngestQuiesceMode::Drop,
-                                        },
-                                    )),
-                                    codec: codec.clone(),
-                                },
-                            ),
-                            timestamp_source: None,
-                            error_arms: nervix_models::ErrorArms::NONE,
-                            filter_where: None,
-                        })),
-                    ],
-                    Vec::new(),
-                )]),
+                        input: nervix_models::IngestorInput::Transport(
+                            nervix_models::TransportIngestorInput {
+                                source: IngestorEntity::Mqtt(MqttIngestor::Topic(
+                                    MqttTopicIngestor {
+                                        client,
+                                        topic: nervix_models::MqttTopicFilter::parse(
+                                            "notifications",
+                                        )
+                                        .expect("valid topic filter"),
+                                        instances: nervix_models::IngestorInstances::Count(
+                                            instances,
+                                        ),
+                                        session: MqttSession::Clean,
+                                        qos: MqttQos::Qos0,
+                                        mode: MqttIngestMode::NoAck,
+                                        rate_limits: nervix_models::RateLimits::NONE,
+                                        quiesce,
+                                    },
+                                )),
+                                codec: codec.clone(),
+                            },
+                        ),
+                        timestamp_source: None,
+                        error_arms: nervix_models::ErrorArms::NONE,
+                        filter_where: None,
+                    })),
+                ],
+                Vec::new(),
             )
+        }
+
+        /// Applies `scheduled` as the schedule this node learns next.
+        async fn apply(&self, scheduled: ScheduledDomain) {
+            let applied = self
+                .runtime
+                .apply_cluster_schedule(
+                    &ClusterNodeName::parse("node-1").expect("valid name"),
+                    &ClusterSchedule::from_iter([scheduled]),
+                )
+                .await;
+            applied.expect("the node applies the fixture's schedule");
+        }
+
+        /// Pauses each of `units`, as a change of the ingestor does before it stops their copies,
+        /// and has each keep a payload that arrives then.
+        fn keep_a_payload_in_each(&self, units: impl IntoIterator<Item = Unit>) {
+            for unit in units {
+                let quiesce = self
+                    .runtime
+                    .engage_ingestor_quiesce(
+                        &self.domain,
+                        &self.ingestor,
+                        unit,
+                        IngestorQuiesceCause::EntityHold,
+                    )
+                    .expect("a running unit has a quiesce");
+                let intake = quiesce.intake(
+                    BufferedIngestPayload::new(
+                        br#"{"user_id":7}"#,
+                        BufferedIngestMetadata::without_headers(),
+                        Timestamp::from_unix_nanos(1),
+                    ),
+                    false,
+                );
+                assert!(matches!(intake, IngestorQuiesceIntake::Buffered));
+            }
+        }
+
+        /// How many payloads each unit that has a quiesce here keeps.
+        fn kept(&self) -> BTreeMap<Unit, usize> {
+            let mut kept = BTreeMap::new();
+            for unit in self.runtime.quiescent_ingestor_units(&self.domain) {
+                let quiesce = self
+                    .runtime
+                    .ingestor_quiesce_control(&self.domain, &self.ingestor, unit.unit)
+                    .expect("nothing ends a quiesce while the test reads it");
+                kept.insert(unit.unit, quiesce.counters().buffered_records);
+            }
+            kept
+        }
+
+        /// The value of each series of `family` this node publishes, by its instance.
+        fn series(&self, family: &str) -> BTreeMap<String, String> {
+            let mut series = BTreeMap::new();
+            for line in self.runtime.inner.metrics.prometheus_text().lines() {
+                let Some(sample) = line.strip_prefix(family) else {
+                    continue;
+                };
+                let (labels, value) = sample
+                    .rsplit_once(' ')
+                    .expect("a sample ends with its value");
+                let (_, instance) = labels
+                    .split_once("instance=\"")
+                    .expect("an ingestor's series names its instance");
+                let (instance, _) = instance
+                    .split_once('"')
+                    .expect("a label's value ends with a quote");
+                series.insert(instance.to_string(), value.to_string());
+            }
+            series
+        }
+    }
+
+    /// What a pause buffer keeps, for a pause that a test engages itself.
+    fn buffering() -> nervix_models::IngestQuiesceMode {
+        nervix_models::IngestQuiesceMode::Buffer {
+            max_size: "1MiB".to_string(),
+            overflow: nervix_models::IngestQuiesceOverflow::DropOldest,
+        }
+    }
+
+    fn instance(index: u64) -> Unit {
+        Unit::try_instance(index).assured("the fixture index fits the execution-unit range")
+    }
+
+    /// Fewer instances leave a unit without a next copy. What that unit kept ends with it, and the
+    /// node says how much it was. The other units go on, so each keeps its payload for its next
+    /// copy, and its pause buffer stays in the node's metrics.
+    #[nervix_primitives::test]
+    async fn an_instance_that_a_change_removes_ends_what_it_kept_and_the_node_reports_it() {
+        let node = MqttIngestorNode::new().await;
+        node.apply(node.scheduled(nonzero!(3u64), buffering()))
+            .await;
+        node.keep_a_payload_in_each([instance(0), instance(1), instance(2)]);
+
+        let logs = CapturedLogs::default();
+        node.apply(node.scheduled(nonzero!(2u64), buffering()))
+            .with_subscriber(logs.subscriber())
             .await;
 
-        result.expect("fixed mqtt client_id conflict should be reported by ingestor state");
+        assert_eq!(
+            node.kept(),
+            BTreeMap::from([(instance(0), 1), (instance(1), 1)])
+        );
+        let one_each = BTreeMap::from([
+            ("0".to_string(), "1".to_string()),
+            ("1".to_string(), "1".to_string()),
+        ]);
+        assert_eq!(
+            node.series("nervix_ingestor_quiesce_buffered_records{"),
+            one_each
+        );
+        assert_reports_one_discarded_payload(&logs.contents(), instance(2));
+    }
+
+    /// A unit that runs on another node from now on has its next copy there. What it kept here ends
+    /// with it, and this node says how much it was. The unit that stays keeps its payload.
+    #[nervix_primitives::test]
+    async fn an_instance_that_another_node_takes_over_ends_what_it_kept_and_the_node_reports_it() {
+        let node = MqttIngestorNode::new().await;
+        // A node stops the units a schedule places elsewhere once a cluster gave it its own name.
+        attach_loopback_cluster(
+            &node.runtime,
+            &ClusterNodeName::parse("node-1").expect("valid name"),
+        )
+        .await;
+        node.apply(node.scheduled(nonzero!(2u64), buffering()))
+            .await;
+        node.keep_a_payload_in_each([instance(0), instance(1)]);
+
+        let elsewhere = ClusterNodeName::parse("node-2").expect("valid name");
+        let mut moved = node.scheduled(nonzero!(2u64), buffering());
+        let unit = NodeUnitRef::new(
+            NodeRef::new(ModelKind::Ingestor, ModelName::from(&node.ingestor)),
+            instance(1),
+        );
+        let placed = moved
+            .placement
+            .unit_mut(&unit)
+            .expect("the schedule places every instance");
+        placed.primary_node = Some(elsewhere.clone());
+        placed.assigned_nodes = vec![elsewhere];
+        let logs = CapturedLogs::default();
+        node.apply(moved).with_subscriber(logs.subscriber()).await;
+
+        assert_eq!(node.kept(), BTreeMap::from([(instance(0), 1)]));
+        let one = BTreeMap::from([("0".to_string(), "1".to_string())]);
+        assert_eq!(
+            node.series("nervix_ingestor_quiesce_buffered_records{"),
+            one
+        );
+        assert_reports_one_discarded_payload(&logs.contents(), instance(1));
+    }
+
+    /// Asserts that `logs` report once that a node discarded a payload, the one `unit` kept.
+    fn assert_reports_one_discarded_payload(logs: &str, unit: Unit) {
+        let reports = logs
+            .lines()
+            .filter(|line| line.contains("discarded the payloads its pause buffer retained"))
+            .collect::<Vec<_>>();
+        assert_eq!(reports.len(), 1, "one unit ended: {logs}");
+        let report = reports[0];
+        assert!(
+            report.contains("ingestor=\"mqtt_notifications\""),
+            "{report}"
+        );
+        assert!(report.contains(&format!("unit={unit:?}")), "{report}");
+        assert!(report.contains("payloads=1"), "{report}");
+    }
+
+    #[nervix_primitives::test]
+    async fn scheduled_mqtt_client_id_conflicts_are_visible_on_describe() {
+        let MqttIngestorNode {
+            runtime,
+            domain,
+            ingestor,
+        } = {
+            let node = MqttIngestorNode::new().await;
+            node.apply(node.scheduled(nonzero!(2u64), nervix_models::IngestQuiesceMode::Drop))
+                .await;
+            node
+        };
 
         // Each instance reports the conflict when its source loop first tries to resume, so the
         // status is read until it shows it, within a bound generous enough for a loaded machine.

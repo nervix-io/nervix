@@ -43,6 +43,10 @@ pub enum Expression {
         function: BuiltinFunctionName,
         #[rkyv(omit_bounds)]
         arguments: Vec<Self>,
+        /// The result type the author wrote after the name, as in `SUM::<I64>(input.small)`. Only
+        /// a [`TotalFunction`] takes one, and the declared field a whole call fills supplies an
+        /// omitted one.
+        result_type: Option<ParseAsType>,
     },
     UdfCall {
         function: UdfName,
@@ -85,23 +89,25 @@ pub enum Expression {
         #[rkyv(omit_bounds)]
         high: Box<Self>,
     },
-    /// `JSON_VALUE(document, 'path' AS target)`: the value `path` leads to in the JSON text
-    /// `document` holds, read as `target`. A missing value and JSON null are a typed null, and a
-    /// document or value that cannot be read as `target` fails the message.
+    /// `JSON_VALUE[::<target>](document, 'path')`: the value `path` leads to in the JSON text
+    /// `document` holds, read as its type. A missing value and JSON null are a typed null, and a
+    /// document or value that cannot be read as that type fails the message.
     JsonValue {
         #[rkyv(omit_bounds)]
         document: Box<Self>,
         path: JsonPath,
-        target: ParseAsType,
+        /// The type argument the author wrote. A declared assignment can supply an omitted type.
+        target: Option<ParseAsType>,
     },
-    /// `TRY_JSON_VALUE(document, 'path' AS target)`: the read `JsonValue` performs, except that a
-    /// document or value that cannot be read as `target` becomes a typed null instead of failing
+    /// `TRY_JSON_VALUE[::<target>](document, 'path')`: the read `JsonValue` performs, except that a
+    /// document or value that cannot be read as its type becomes a typed null instead of failing
     /// the message.
     TryJsonValue {
         #[rkyv(omit_bounds)]
         document: Box<Self>,
         path: JsonPath,
-        target: ParseAsType,
+        /// The type argument the author wrote. A declared assignment can supply an omitted type.
+        target: Option<ParseAsType>,
     },
     /// `JSON_EXISTS(document, 'path')`: whether `path` leads to a value, JSON null included, in
     /// the JSON text `document` holds. A document that cannot be read fails the message.
@@ -110,6 +116,40 @@ pub enum Expression {
         document: Box<Self>,
         path: JsonPath,
     },
+}
+
+/// A builtin whose call chooses its result type: the type written after its name, as in
+/// `SUM::<I64>(input.small)`, or the type of the declared field the whole call fills. Every other
+/// builtin returns its one result type.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    strum::EnumString,
+    strum::IntoStaticStr,
+    strum::Display,
+    strum::EnumIter,
+)]
+#[strum(ascii_case_insensitive, serialize_all = "snake_case")]
+pub enum TotalFunction {
+    /// `SUM` over the rows a window retains, and `sum` over the elements of a list.
+    Sum,
+    /// `AVG` over the rows a window retains.
+    Avg,
+    /// `mean` over the elements of a list.
+    Mean,
+}
+
+impl TotalFunction {
+    /// The total `function` names, when its call chooses its result type.
+    pub fn of(function: &BuiltinFunctionName) -> Option<Self> {
+        function.as_str().parse().ok()
+    }
 }
 
 /// The function that converts a value or reads a typed value from text.
@@ -299,6 +339,7 @@ impl Expression {
             Self::Call {
                 function,
                 arguments,
+                ..
             } => {
                 visitor(function, arguments);
                 for argument in arguments {
@@ -530,12 +571,18 @@ pub enum FieldScope {
     Branch,
     Left,
     Right,
-    RelayState { relay: RelayName },
+    RelayState {
+        relay: RelayName,
+    },
     Metadata,
     Payload,
     PartialOutput,
     Error,
     Node,
+    State,
+    /// The ordering key of a row a reorderer holds, as a `WHERE` on its `pending` state table reads
+    /// it: `ordering_key.<field>` names a field of the reorderer's key schema.
+    OrderingKey,
 }
 
 #[derive(
@@ -820,6 +867,7 @@ mod tests {
                     arguments: vec![Expression::Field(FieldReference::bare(
                         FieldName::parse("raw").expect("valid field name"),
                     ))],
+                    result_type: None,
                 }],
             })
         };
@@ -827,12 +875,12 @@ mod tests {
             Expression::JsonValue {
                 document: document(),
                 path: path.clone(),
-                target: ParseAsType::I64,
+                target: Some(ParseAsType::I64),
             },
             Expression::TryJsonValue {
                 document: document(),
                 path: path.clone(),
-                target: ParseAsType::String,
+                target: None,
             },
             Expression::JsonExists {
                 document: document(),
@@ -865,6 +913,7 @@ mod tests {
             expression: Box::new(Expression::Call {
                 function: BuiltinFunctionName::parse("abs").expect("valid function name"),
                 arguments: vec![scaled],
+                result_type: None,
             }),
             function: crate::ConversionFunction::TryCast,
             target: Some(ParseAsType::I64),

@@ -26,14 +26,18 @@ use nervix_execution::{
     Cancellation, CpuForm, CpuSemaphore, Executor, HeldBytes, HeldLine, MemoryClass,
 };
 use nervix_models::{InferencerStateInitial, InferencerTensorDimension, Timestamp};
-use nervix_primitives::sync::{Arc, blocking::Mutex};
+use nervix_primitives::sync::{Arc, StdArc, blocking::Mutex};
 use nervix_roto::UdfExecutor;
 use ort::value::{DynValue, Tensor};
 
-use super::{InferencerError, RuntimeTensorSchema, session::PreparedState};
+use super::{
+    InferencerError, RuntimeTensorSchema, session::PreparedState, session_memory::SessionPool,
+};
 use crate::{
     registry::InferencerStatePlan,
-    runtime::{ReplicatedInferencerState, inferencer_state::InferencerGeneration},
+    runtime::{
+        ReplicatedInferencerState, RuntimeVmCompileError, inferencer_state::InferencerGeneration,
+    },
 };
 
 /// The initial tensors prepared with the processor definition. Only branches and readers using
@@ -83,21 +87,20 @@ impl PreparedInitial {
             initial.push(match &binding.initial {
                 InferencerStateInitial::Zeros => None,
                 InferencerStateInitial::Constant(expression) => {
-                    let data_type = binding.schema.message_type().arrow_data_type();
-                    let expression = crate::runtime::lower_constant_expression_vm(
-                        expression,
-                        nervix_vm::DeclaredResult::Type(&data_type),
-                    )
-                    .change_context(InferencerError::Initial)?;
                     let value = crate::runtime::evaluate_constant_expression_vm(
                         executor,
                         expression,
+                        &binding.schema.message_type().arrow_data_type(),
                         udfs,
                         Timestamp::from_unix_nanos(0),
                         vm_settings,
                     )
                     .await
                     .change_context(InferencerError::Initial)?;
+                    let Some(value) = value else {
+                        return Err(Report::new(RuntimeVmCompileError::NullConstantExpression)
+                            .change_context(InferencerError::Initial));
+                    };
                     Some(value)
                 }
             });
@@ -209,6 +212,9 @@ pub(in crate::runtime) struct NativeGeneration {
     tensors: GenerationTensors,
     /// Lives with an owned generation, including when a checkpoint is its remaining owner.
     held: Option<HeldBytes>,
+    /// The pool of the session whose run returned the generation, for a session that keeps its
+    /// working memory: the tensors live in it, so its count lives as long as they do.
+    pool: Option<StdArc<SessionPool>>,
 }
 
 impl std::fmt::Debug for NativeGeneration {
@@ -224,6 +230,7 @@ impl NativeGeneration {
         Self {
             tensors: GenerationTensors::Initial(CarriedInitial::new(initial)),
             held: None,
+            pool: None,
         }
     }
 
@@ -239,11 +246,26 @@ impl NativeGeneration {
         Self {
             tensors: GenerationTensors::Owned(tensors),
             held: None,
+            pool: None,
         }
     }
 
     pub(in crate::runtime) fn account(mut self, line: &HeldLine, bytes: u64) -> Self {
         self.held = Some(line.hold(bytes));
+        self
+    }
+
+    /// Counts a generation a run of a session that keeps its working memory returned: its tensors
+    /// live in that session's `pool`, whose count holds their memory in the node's total, so they
+    /// count in `line` alone, and the generation keeps the pool's count for as long as it lives.
+    pub(super) fn account_in_pool(
+        mut self,
+        line: &HeldLine,
+        bytes: u64,
+        pool: StdArc<SessionPool>,
+    ) -> Self {
+        self.held = Some(line.hold_shared(bytes));
+        self.pool = Some(pool);
         self
     }
 

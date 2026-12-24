@@ -630,15 +630,15 @@ jq -e --slurpfile manifest "${crash_setup_dir}/manifest.json" '
 for script in "${chaos_dir}"/*.sh "${chaos_dir}"/tests/*.sh; do
     bash -n "${script}"
 done
-for script in continuous-load.sh observe-nodes.sh observe-clock.sh node-launch.sh; do
+for script in continuous-load.sh follow-relay.sh mqtt-load.sh observe-nodes.sh observe-clock.sh node-launch.sh; do
     sh -n "${chaos_dir}/${script}"
 done
 
 # Every tool image a run starts is pinned in tool-images.sh by a registry-qualified digest.
 qualified_digest_reference='^[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$'
-mapfile -t pinned_image_variables < <(compgen -v chaos_ | grep -E '^chaos_[a-z]+_image$' | LC_ALL=C sort)
-[[ "${pinned_image_variables[*]}" == 'chaos_kafka_image chaos_kcat_image chaos_nettools_image chaos_postgres_image chaos_probe_image chaos_pumba_image chaos_python_image' ]] \
-    || fail "tool-images.sh does not pin exactly the Kafka, kcat, nettools, PostgreSQL, probe, Pumba and Python images: ${pinned_image_variables[*]}"
+mapfile -t pinned_image_variables < <(compgen -v chaos_ | grep -E '^chaos_[a-z_]+_image$' | LC_ALL=C sort)
+[[ "${pinned_image_variables[*]}" == 'chaos_aws_cli_image chaos_iceberg_catalog_image chaos_kafka_image chaos_kcat_image chaos_mosquitto_image chaos_nettools_image chaos_object_store_image chaos_postgres_image chaos_probe_image chaos_pumba_image chaos_python_image chaos_storage_image' ]] \
+    || fail "tool-images.sh does not pin exactly the AWS CLI, Iceberg catalog, Kafka, kcat, Mosquitto, nettools, object store, PostgreSQL, probe, Pumba, Python and storage images: ${pinned_image_variables[*]}"
 for pinned_image_variable in "${pinned_image_variables[@]}"; do
     [[ "${!pinned_image_variable}" =~ ${qualified_digest_reference} ]] \
         || fail "${pinned_image_variable} is not a registry-qualified digest reference: ${!pinned_image_variable}"
@@ -665,8 +665,11 @@ CHAOS_PYTHON_IMAGE="${chaos_python_image}" \
 CHAOS_BINDING_IMAGE="${test_image_id}" \
 CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
+CHAOS_ANSWERS_DIR="${tmp_dir}" \
 CHAOS_LIFE_LOAD_FILE="${expected}" \
 CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
+CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
+CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS="200" \
 CHAOS_ENDPOINT_INTERVAL_MS="250" \
 CHAOS_TRAFFIC_DIR="${tmp_dir}" \
 CHAOS_NODE_COUNT="3" \
@@ -676,8 +679,11 @@ CHAOS_NODE_1_ADDRESS="10.213.7.11" \
 CHAOS_NODE_2_ADDRESS="10.213.7.12" \
 CHAOS_NODE_3_ADDRESS="10.213.7.13" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
-    --profile stateful --profile paced --profile endpoints --profile lifetimes --profile events \
-    config --format json >"${compose_json}"
+    --profile stateful --profile paced --profile endpoints --profile paused-endpoint \
+    --profile stopped-requests --profile kept-connections --profile hostname-handover \
+    --profile lifetimes --profile paused-subscriber --profile events --profile stopped-poll \
+    --profile credential-renewal config --format json \
+    >"${compose_json}"
 
 jq -e --arg image "${placeholder_image}" \
     --arg heartbeat "${CHAOS_RAFT_HEARTBEAT_INTERVAL:-250ms}" \
@@ -699,17 +705,35 @@ jq -e --arg image "${placeholder_image}" \
     and .services["life-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["life-load"].environment.CHAOS_LOAD_INTERVAL_MS == "500"
     and .services["life-load"].environment.CHAOS_LOAD_TOPIC == "chaos_life_input"
+    and .services["subscribed-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["subscribed-load"].environment.CHAOS_LOAD_INTERVAL_MS == "200"
+    and .services["subscribed-load"].environment.CHAOS_LOAD_TOPIC == "chaos_subscribed_input"
     and .services["endpoint-load"].labels["io.nervix.chaos.role"] == "load"
     and .services["endpoint-websocket"].labels["io.nervix.chaos.role"] == "load"
-    and ([.services["endpoint-load"], .services["endpoint-websocket"]]
+    and .services["paused-endpoint-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["stopped-requests-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["kept-connections-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["hostname-handover-held-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services["hostname-handover-connected-load"].labels["io.nervix.chaos.role"] == "load"
+    and .services.prometheus.labels["io.nervix.chaos.role"] == "load"
+    and ([.services["endpoint-load"], .services["endpoint-websocket"], .services["paused-endpoint-load"],
+          .services["stopped-requests-load"], .services["kept-connections-load"],
+          .services["hostname-handover-held-load"], .services["hostname-handover-connected-load"],
+          .services.prometheus]
          | all(.volumes | all(.read_only == true)))
     and .services.observer.labels["io.nervix.chaos.role"] == "observer"
-    and ([.services.admin, .services.probe] | all(.init == true and .command == ["sleep", "infinity"]))
+    and ([.services.admin, .services.probe, .services["certificate-probe"]]
+         | all(.init == true and .command == ["sleep", "infinity"]))
+    and .services["certificate-probe"].labels["io.nervix.chaos.role"] == "observer"
+    and ([.services["certificate-probe"].volumes[] | .read_only] | all(. == true))
     and .services["clock-observer"].labels["io.nervix.chaos.role"] == "observer"
     and .services["clock-observer"].image == $image
     and .services["events-observer"].labels["io.nervix.chaos.role"] == "observer"
     and .services["events-observer"].image == $image
     and ([.services["events-observer"].volumes[] | .read_only] | all(. == true))
+    and .services["relay-subscriber"].labels["io.nervix.chaos.role"] == "observer"
+    and .services["relay-subscriber"].image == $image
+    and ([.services["relay-subscriber"].volumes[] | .read_only] | all(. == true))
     and .services["nervix-1"].environment.NERVIX_RAFT_HEARTBEAT_INTERVAL == $heartbeat
     and .services["nervix-1"].environment.NERVIX_RAFT_SNAPSHOT_ENTRY_THRESHOLD == $snapshot_entries
     and .services["nervix-1"].environment.NERVIX_RAFT_COVERED_LOG_ENTRIES_RETAINED == $covered_entries
@@ -723,9 +747,15 @@ jq -e --arg nervix "${placeholder_image}" \
     --arg postgres "${chaos_postgres_image}" '
     [.services.broker.image, .services["broker-admin"].image] == [$kafka, $kafka]
     and [.services.kcat.image, .services.load.image, .services["state-load"].image,
-         .services["paced-load"].image, .services["life-load"].image] == [$kcat, $kcat, $kcat, $kcat, $kcat]
+         .services["paced-load"].image, .services["life-load"].image, .services["subscribed-load"].image]
+        == [$kcat, $kcat, $kcat, $kcat, $kcat, $kcat]
     and [.services.probe.image, .services.observer.image] == [$probe, $probe]
-    and [.services["endpoint-load"].image, .services["endpoint-websocket"].image] == [$python, $python]
+    and [.services["endpoint-load"].image, .services["endpoint-websocket"].image,
+         .services["paused-endpoint-load"].image, .services["stopped-requests-load"].image,
+         .services["kept-connections-load"].image, .services["hostname-handover-held-load"].image,
+         .services["hostname-handover-connected-load"].image, .services.prometheus.image,
+         .services["certificate-probe"].image]
+        == [$python, $python, $python, $python, $python, $python, $python, $python, $python]
     and .services.postgres.image == $postgres
     and ([.services[].image] | all(. == $nervix or . == $kafka or . == $kcat or . == $probe or . == $python or . == $postgres))
 ' "${compose_json}" >/dev/null || fail "Compose does not start every tool service from its pinned image"
@@ -740,6 +770,75 @@ jq -e '
     and ([.services | to_entries[] | select(.key | test("^nervix-[123]$") | not)
           | .value.networks // {} | to_entries[] | .value.ipv4_address // empty] | length == 0)
 ' "${compose_json}" >/dev/null || fail "Compose does not fix node addresses outside the dynamic range"
+
+# An iceberg-commit-drop run binds each node's own staging filesystem as its temporary directory,
+# and starts its Iceberg destination, catalog client and posts client from their pinned images.
+iceberg_compose_json="${tmp_dir}/compose-iceberg.json"
+NERVIX_IMAGE="${placeholder_image}" \
+CHAOS_RUN_ID="self-test" \
+CHAOS_CLUSTER_ID="chaos-self-test" \
+CHAOS_TLS_DIR="${tmp_dir}" \
+CHAOS_PASSWORD="self-test-password" \
+CHAOS_KAFKA_IMAGE="${chaos_kafka_image}" \
+CHAOS_KCAT_IMAGE="${chaos_kcat_image}" \
+CHAOS_PROBE_IMAGE="${chaos_probe_image}" \
+CHAOS_SCRIPT_DIR="${chaos_dir}" \
+CHAOS_LOAD_FILE="${expected}" \
+CHAOS_LOAD_INTERVAL_MS="1000" \
+CHAOS_TRAFFIC_DIR="${tmp_dir}" \
+CHAOS_NODE_COUNT="3" \
+CHAOS_SUBNET="10.213.7.0/24" \
+CHAOS_DYNAMIC_RANGE="10.213.7.128/25" \
+CHAOS_NODE_1_ADDRESS="10.213.7.11" \
+CHAOS_NODE_2_ADDRESS="10.213.7.12" \
+CHAOS_NODE_3_ADDRESS="10.213.7.13" \
+CHAOS_PYTHON_IMAGE="${chaos_python_image}" \
+CHAOS_BINDING_IMAGE="${test_image_id}" \
+CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
+CHAOS_OBJECT_STORE_IMAGE="${chaos_object_store_image}" \
+CHAOS_AWS_CLI_IMAGE="${chaos_aws_cli_image}" \
+CHAOS_ICEBERG_CATALOG_IMAGE="${chaos_iceberg_catalog_image}" \
+CHAOS_STORAGE_DIR="${tmp_dir}/storage" \
+CHAOS_ENDPOINT_DIR="${tmp_dir}" \
+CHAOS_ANSWERS_DIR="${tmp_dir}" \
+CHAOS_ENDPOINT_INTERVAL_MS="250" \
+CHAOS_STATE_LOAD_FILE="${expected}" \
+CHAOS_STATE_LOAD_INTERVAL_MS="1000" \
+CHAOS_PACED_LOAD_FILE="${expected}" \
+CHAOS_PACED_LOAD_INTERVAL_MS="250" \
+CHAOS_LIFE_LOAD_FILE="${expected}" \
+CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
+CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
+CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS="200" \
+    docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
+    -f "${chaos_dir}/compose.iceberg-commit-drop.yaml" --profile iceberg-commit-drop config --format json \
+    >"${iceberg_compose_json}"
+jq -e --arg image "${placeholder_image}" --arg staging "${tmp_dir}/storage" \
+    --arg object_store "${chaos_object_store_image}" --arg aws_cli "${chaos_aws_cli_image}" \
+    --arg catalog "${chaos_iceberg_catalog_image}" --arg python "${chaos_python_image}" '
+    [.services | to_entries[] | select(.key | test("^nervix-[123]$"))] as $nodes
+    | ($nodes | length) == 3
+    and all($nodes[];
+        .value.image == $image
+        and .value.environment.NERVIX_NODE_TEMP_DIRECTORY == "/var/lib/nervix-staging"
+        and [.value.volumes[] | select(.target == "/var/lib/nervix-staging") | {type, source}]
+            == [{type: "bind", source: ($staging + "/" + .key + "/node")}])
+    and .services["object-store"].image == $object_store
+    and .services["object-store-init"].image == $aws_cli
+    and .services.catalog.image == $catalog
+    and .services["iceberg-catalog-client"].image == $python
+    and .services["iceberg-commit-drop-load"].image == $python
+    and ([.services["object-store"], .services["object-store-init"], .services.catalog,
+          .services["iceberg-catalog-client"], .services["iceberg-commit-drop-load"]]
+         | all(.labels["io.nervix.chaos.run"] == "self-test"))
+    and ([.services["object-store"], .services["object-store-init"], .services.catalog]
+         | all(.labels["io.nervix.chaos.role"] == "destination"))
+    and .services["iceberg-catalog-client"].labels["io.nervix.chaos.role"] == "observer"
+    and .services["iceberg-commit-drop-load"].labels["io.nervix.chaos.role"] == "load"
+    and ([.services["iceberg-catalog-client"], .services["iceberg-commit-drop-load"]]
+         | all(.volumes | all(.read_only == true)))
+' "${iceberg_compose_json}" >/dev/null \
+    || fail "the iceberg-commit-drop overlay does not bind each node's staging or start its destination from pinned images"
 
 # A node-settings run starts every node through the launcher, which reads only its own node's
 # directory, and changes nothing else of the deployment.
@@ -768,6 +867,7 @@ CHAOS_PYTHON_IMAGE="${chaos_python_image}" \
 CHAOS_BINDING_IMAGE="${test_image_id}" \
 CHAOS_POSTGRES_IMAGE="${chaos_postgres_image}" \
 CHAOS_ENDPOINT_DIR="${tmp_dir}" \
+CHAOS_ANSWERS_DIR="${tmp_dir}" \
 CHAOS_ENDPOINT_INTERVAL_MS="250" \
 CHAOS_STATE_LOAD_FILE="${expected}" \
 CHAOS_STATE_LOAD_INTERVAL_MS="1000" \
@@ -775,6 +875,8 @@ CHAOS_PACED_LOAD_FILE="${expected}" \
 CHAOS_PACED_LOAD_INTERVAL_MS="250" \
 CHAOS_LIFE_LOAD_FILE="${expected}" \
 CHAOS_LIFE_LOAD_INTERVAL_MS="500" \
+CHAOS_SUBSCRIBED_LOAD_FILE="${expected}" \
+CHAOS_SUBSCRIBED_LOAD_INTERVAL_MS="200" \
     docker compose -f "${chaos_dir}/compose.yaml" --profile tools --profile three-node --profile rolling \
     --profile events -f "${chaos_dir}/compose.node-settings.yaml" config --format json \
     >"${node_settings_compose_json}"
@@ -981,19 +1083,48 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/docker-events-self-test.sh"
 "${script_dir}/recovery-self-test.sh"
 "${script_dir}/node-settings-self-test.sh"
+"${script_dir}/credential-renewal-self-test.sh"
 "${script_dir}/stateful-self-test.sh"
+"${script_dir}/database-failure-self-test.sh"
+"${script_dir}/node-file-failure-self-test.sh"
 "${script_dir}/repartition-self-test.sh"
 "${script_dir}/state-inspection-self-test.sh"
 "${script_dir}/endpoint-self-test.sh"
 "${script_dir}/lifetimes-self-test.sh"
 "${script_dir}/correctness-harness-self-test.sh"
 "${script_dir}/graceful-stop-self-test.sh"
+"${script_dir}/stopped-intake-self-test.sh"
+"${script_dir}/stopped-poll-self-test.sh"
 "${script_dir}/alteration-handover-self-test.sh"
 "${script_dir}/acknowledgements-self-test.sh"
 "${script_dir}/key-failures-self-test.sh"
 "${script_dir}/correlator-comparison-self-test.sh"
 "${script_dir}/window-terminal-self-test.sh"
 "${script_dir}/returning-branch-self-test.sh"
+"${script_dir}/moved-branch-self-test.sh"
+"${script_dir}/wasm-replica-loss-self-test.sh"
+"${script_dir}/wasm-reset-owner-loss-self-test.sh"
+"${script_dir}/replaced-owner-self-test.sh"
+"${script_dir}/replaced-state-self-test.sh"
+"${script_dir}/held-rows-self-test.sh"
+"${script_dir}/relocated-chain-self-test.sh"
+"${script_dir}/observed-handoff-self-test.sh"
+"${script_dir}/moved-partition-self-test.sh"
+"${script_dir}/traded-keys-self-test.sh"
+"${script_dir}/new-keys-self-test.sh"
+"${script_dir}/backup-moving-keys-self-test.sh"
+"${script_dir}/paused-endpoint-self-test.sh"
+"${script_dir}/stopped-requests-self-test.sh"
+"${script_dir}/stopped-confirmations-self-test.sh"
+"${script_dir}/iceberg-commit-drop-self-test.sh"
+"${script_dir}/paused-subscriber-self-test.sh"
+"${script_dir}/state-defaults-self-test.sh"
+"${script_dir}/slow-replica-self-test.sh"
+"${script_dir}/kept-connections-self-test.sh"
+"${script_dir}/kept-records-self-test.sh"
+"${script_dir}/crowded-relays-self-test.sh"
+"${script_dir}/many-rows-self-test.sh"
+"${script_dir}/hostname-handover-self-test.sh"
 "${script_dir}/backup-fault-self-test.sh"
 "${script_dir}/restore-self-test.sh"
 "${script_dir}/backup-state-self-test.sh"

@@ -1,4 +1,4 @@
-use super::*;
+use super::{state_change::ChangeTurn, *};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(super) enum ScheduledNodeHandoffError {
@@ -6,7 +6,8 @@ pub(super) enum ScheduledNodeHandoffError {
     CommandUnavailable,
     #[error("scheduled node task dropped its handoff response")]
     ResponseDropped,
-    #[error("scheduled node task failed while stopping for handoff")]
+    /// The task was cancelled before it ended. Its panic ends the process.
+    #[error("scheduled node task was cancelled while stopping for handoff")]
     TaskJoin,
 }
 
@@ -102,6 +103,11 @@ pub(super) struct PlacementTasks {
     /// The tasks that replicate the node's state or poll its owner for it. A domain's stop waits
     /// for each of them to end, or ends them at once when it is enforced.
     pub(super) replication: Vec<JoinHandle<()>>,
+    /// The task that keeps this node's copies of the unit's list of branches and of its branches'
+    /// states current, where the node only keeps those copies. It follows the identity the unit had
+    /// when it started, so a swap that gives the unit another one in place replaces it. A domain's
+    /// stop ends it as it ends `replication`.
+    pub(super) branch_copies: Option<JoinHandle<()>>,
     /// The writers of the checkpoints of the node's state. The runtime owns them, so a domain's
     /// stop tells each to make its last write once every task that changes that state has ended,
     /// and waits for it with no limit of its own.
@@ -112,7 +118,7 @@ impl PlacementTasks {
     /// Ends every task without a last write, as a reassignment that replaces the placement's
     /// runtime does.
     pub(super) async fn abort(self) {
-        for task in self.replication {
+        for task in self.replication.into_iter().chain(self.branch_copies) {
             nervix_primitives::task::consume_budget().await;
             task.abort();
             task.join_after_shutdown("placement").await;
@@ -128,10 +134,38 @@ pub(super) struct ScheduledNodeTask {
     pub(super) commands: mpsc::Sender<ProcessorNodeCommand>,
     /// The unit's reads, answered beside its lifecycle commands and its data work.
     pub(super) reads: mpsc::Sender<ProcessorUnitRead>,
+    /// Where the statements that change the unit's state take turns.
+    pub(super) change_turn: ChangeTurn,
+    /// Whether the key the unit's held rows were admitted under ends with the unit, which its
+    /// branches read as they stop.
+    pub(super) held_rows: watch::Sender<HeldRowOrdering>,
+    /// Cancelled once a handover or the drop of the processor tells the unit to end.
+    pub(super) told_to_end: CancellationToken,
     pub(super) task: JoinHandle<()>,
 }
 
 impl ScheduledNodeTask {
+    /// Tells the unit that it ends, beside the command that ends it: the command reaches the unit
+    /// only after the input it holds, and that input may wait for the move of its partition, whose
+    /// next owner this node can install only once the unit has ended. A stop needs no such signal,
+    /// because the domain's shutdown reaches the wait of that input itself.
+    fn tell_to_end(&self) {
+        self.told_to_end.cancel();
+    }
+
+    /// Tells the unit that the key its branches' held rows were admitted under ends with it, so
+    /// each branch releases those rows in that key's order as it stops, before the change that
+    /// replaces the key takes effect.
+    pub(super) fn end_held_row_ordering(&self) {
+        HeldRowOrdering::end(&self.held_rows);
+    }
+
+    /// Takes back an end of the key the unit's branches hold rows under, when the domain runs on
+    /// without the change that announced it: they hold their rows again.
+    pub(super) fn continue_held_row_ordering(&self) {
+        HeldRowOrdering::resume(&self.held_rows);
+    }
+
     pub(super) async fn abort_and_join(&mut self) {
         self.task.abort();
         (&mut self.task).join_after_shutdown("scheduled node").await;
@@ -144,6 +178,7 @@ impl ScheduledNodeTask {
     pub(super) async fn discard(
         mut self,
     ) -> error_stack::Result<entity_drop::DiscardedWorkCounts, ScheduledNodeHandoffError> {
+        self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
             .commands
@@ -174,6 +209,7 @@ impl ScheduledNodeTask {
     pub(super) async fn handoff(
         mut self,
     ) -> error_stack::Result<Vec<ProcessorBranchHandoff>, ScheduledNodeHandoffError> {
+        self.tell_to_end();
         let (response, receiver) = oneshot::channel();
         if self
             .commands

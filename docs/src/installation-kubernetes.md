@@ -207,8 +207,42 @@ Nodes authenticate all node-to-node traffic with mutual TLS, as
 operator generates a certificate authority for each `NervixCluster` and keeps it in the
 `<name>-interconnect-ca` Secret, which only the operator reads. It issues every node a certificate
 signed by that authority into the `<name>-interconnect-tls` Secret, which the pods mount, and issues
-a node's certificate again 30 days before it expires. Nodes reload changed certificates without a
-restart.
+a node's certificate again 30 days before it expires.
+
+A node reads its credentials again only when its process receives SIGHUP, as [Node File
+Reload](node-file-reload.md) describes, so the operator finishes every renewal
+itself, pod by pod, without a restart. It waits until the renewed files have reached the running pod
+the node runs in, then sends that pod's Nervix process SIGHUP, and then checks that the node presents
+the renewed certificate on its interconnect listener; a node that does not is signalled again on a
+later reconciliation, never more often than once a minute. A node whose credentials are current is
+never signalled. The operator signals only a server image that handles SIGHUP; an earlier image
+still reads its credentials on its own. A pod that is replaced reads the renewed files as it starts.
+
+The `InterconnectCredentialsCurrent` condition of the `NervixCluster` reports the renewal, and its
+message names each node that waits:
+
+| Reason | Status | Meaning |
+| --- | --- | --- |
+| `Current` | `True` | Every running node presents the certificate the operator wrote for it |
+| `AwaitingProjection` | `False` | The renewed files have not reached a node's pod yet |
+| `AwaitingAdoption` | `False` | A node does not present its certificate yet: it was signalled, runs an image that reloads on its own, is starting, or could not be checked |
+| `NotAdopted` | `False` | A node still presented another certificate a minute after its SIGHUP; its `node file reload refused` line names the input it refused |
+| `Unverified` | `Unknown` | The operator could not list the cluster's pods, so it checked no node |
+
+The operator reads the certificate a node presents on the node's interconnect port, 47395, at the
+pod's address, so a NetworkPolicy that isolates the Nervix pods must admit the operator on that
+port. Its ClusterRole lets it get and list pods and exec into them, and it keeps the signals it sent
+in the resource's `status.credentialReloads`, so apply the current CRD with every operator upgrade.
+Upgrade the operator before you move a cluster to a server image that reads its credentials only on
+SIGHUP: an earlier operator never signals a node, which would then keep presenting its previous
+certificate until its pod restarts. The current operator finishes renewals on server images of both
+kinds. The operator renews only the interconnect credentials. It configures no session or console
+HTTPS, no storage keys and no resolver files, so after changing such a file in a pod, send that
+pod's node SIGHUP yourself:
+
+```bash
+kubectl exec <pod> -c nervix -- kill -HUP 1
+```
 
 Deleting the `<name>-interconnect-ca` Secret makes the operator generate a new authority and issue
 every node a new certificate. Until every node has reloaded its credentials, nodes that trust
@@ -254,8 +288,23 @@ units did not all move within the shutdown timeout logs a cluster disruption and
 `1`; a node whose save never ends is killed when the grace period ends. If you change the shutdown
 timeout, change the grace period with it.
 
-Note that `/readyz` reports whether the node has finished initializing and currently knows a Raft
-leader; it does not turn negative when a node begins terminating. A stopping node is therefore not
+After a vital service fails, a node gives its entire shutdown 30 seconds by default. To give each
+node process 45 seconds, apply the current `NervixCluster` CRD and use matching operator and Nervix
+images that support the override. Add the setting to your cluster manifest.
+
+```yaml
+spec:
+  fatalShutdownTimeoutSeconds: 45
+```
+
+The operator passes this whole-second value to every new Nervix pod in its environment. Use `0`
+for immediate exit, or omit the field to use the server default. An update to the setting rolls
+the node pods. `DESCRIBE CLUSTER` reports the resolved value after they start. The 600-second
+planned move timeout and 720-second termination grace period cover planned stops.
+
+Note that `/readyz` reports whether the node has finished initializing, has loaded the committed
+graphs since it started and currently knows a Raft leader; it does not turn negative when a node
+begins terminating. A stopping node is therefore not
 removed from Service endpoints by readiness alone. It stops accepting new client connections itself
 in the first shutdown phase, and then takes part in nothing but saving and moving its own work.
 
@@ -270,8 +319,9 @@ the save keeps and cuts, and what each ending preserves.
 A change to `spec.image`, `spec.resources` or the effective node tags changes the pod template.
 Kubernetes rolls the StatefulSet by restarting one pod at a time, from the highest ordinal, and
 waits for each restarted pod to be ready before the next. A pod is ready when its `/readyz` answers
-200, once its node has installed the cluster's committed parameters and knows a leader, so the
-roll moves on only after the restarted node has rejoined. See [Rolling Changes](sizing.md#rolling-changes)
+200, once its node has installed the cluster's committed parameters, has loaded the committed graphs
+and knows a leader, so the roll moves on only after the restarted node has rejoined and can run what
+the cluster gives it. See [Rolling Changes](sizing.md#rolling-changes)
 and [Reading DESCRIBE CLUSTER During A Roll](sizing.md#reading-describe-cluster-during-a-roll).
 
 - **Cluster parameters.** The pods carry no option that seeds a parameter, so a roll changes no
@@ -292,6 +342,20 @@ and [Reading DESCRIBE CLUSTER During A Roll](sizing.md#reading-describe-cluster-
   Revert `spec.image`, then delete that pod so the StatefulSet recreates it from the reverted
   template, as Kubernetes describes for a
   [forced rollback](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/#forced-rollback).
+- **Graphs.** A new image can hold a stricter rule than the running one, and then refuse a graph the
+  cluster already committed. The first restarted pod joins its peers but loads no graph, because a
+  node loads the graphs of every domain together. It does not become ready, so the roll stops there
+  while the other pods keep running their graphs. Kubernetes sends no client of the Service to that
+  pod, so ask the pod itself; the CLI prompts for the password:
+
+  ```bash
+  kubectl --namespace nervix exec -it <pod> -c nervix -- nervix-cli --command "SHOW CLUSTER STATUS;"
+  ```
+
+  Its `[warnings]` name the domain and the reason ([The Registry
+  View](control-plane.md#the-registry-view)). Revert `spec.image` and delete that pod, as above; the
+  reverted pod loads every graph again. Change the graph on the running version so that the new one
+  accepts it too, then start the roll again.
 
 ## Production Considerations
 
@@ -335,6 +399,29 @@ common and per-node tags in the example. It deletes the bootstrap pod and waits 
 identity on the same persistent volume claim and all three pods ready on the tested image. It
 checks three-voter membership, the same replica policy revision and the same tags again. A missing
 node, missing or different tag, unapplied parameter value or changed policy revision fails the check.
+
+Each check also qualifies certificate renewal in both rollout orders. Before the tested image, it
+deploys the example on the server image the example ships, `al2023-latest`, the most recently
+verified one, and renews `node-2`'s interconnect certificate by removing it from the
+`nervix-interconnect-tls` Secret, so that the operator issues a new one from the same authority. It
+waits until the operator reports `InterconnectCredentialsCurrent` with no signal left waiting for
+adoption, requires that no pod was replaced or restarted, and checks three-voter membership again.
+An image whose server process does not catch SIGHUP must reach that state without any signal: its
+log shows no reload signal and the operator's log shows no SIGHUP sent to its pod. An image that
+catches SIGHUP must log `node file reload applied` with `changed=interconnect credentials`. The
+check then deletes that cluster with its namespace and volumes. It removes the cluster's pods at
+once rather than waiting out their graceful stop, since that cluster is discarded, and then waits
+until the namespace is gone. After the bootstrap replacement on the tested
+image, it renews `node-2` the same way and requires the reload the operator's SIGHUP starts, the
+condition, the same pods and membership. It then gives `node-2` credentials that the node refuses
+and that the operator keeps: a certificate the cluster's authority signs with the node's exact names
+and a long validity but only the server-auth purpose. The operator signals the node, and the node
+logs `node file reload refused` naming its interconnect credentials and keeps its certificate. The
+operator reports `NotAdopted` and signals the node again a minute later. The check then removes
+those credentials. The operator issues valid ones, and the node applies them, with the same pods and
+membership. To sign the refused certificate, the check reads the test cluster's authority key into
+a private temporary directory, which it deletes. It writes the replacement into a file of that
+directory and never passes a private key on a command line or keeps one among its artifacts.
 
 While it waits, the check reads the deployment's pods. A container that ends with status 2, which
 the server uses only when it refuses its command line, ends the check at once: the same command line

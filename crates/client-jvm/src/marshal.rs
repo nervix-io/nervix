@@ -69,6 +69,26 @@ pub(crate) fn unsigned_longs<'local>(
     longs(env, &signed)
 }
 
+/// An array of `length` null references.
+pub(crate) fn objects<'local>(
+    env: &mut Env<'local>,
+    length: usize,
+) -> Result<JObjectArray<'local>, Error> {
+    count(length)?;
+    Ok(JObjectArray::<JObject>::new(env, length, JObject::null())?)
+}
+
+/// Puts `value` at `index` of `array`.
+pub(crate) fn put<'local>(
+    env: &mut Env<'local>,
+    array: &JObjectArray<'local>,
+    index: usize,
+    value: &JObject<'_>,
+) -> Result<(), Error> {
+    array.set_element(env, index, value)?;
+    Ok(())
+}
+
 pub(crate) fn offsets(env: &Env<'_>, values: &JLongArray<'_>) -> Result<Vec<u64>, Error> {
     let length = values.len(env)?;
     let mut signed = vec![0_i64; length];
@@ -93,7 +113,7 @@ codes!(open_refusal(host::OpenRefusal) {
 });
 codes!(field_kind(host::FieldType) {
     U8=1,I8=2,U16=3,I16=4,U32=5,I32=6,U64=7,I64=8,F32=9,F64=10,Bool=11,String=12,
-    Bytes=13,Datetime=14,FixedList=15,List=16,Duration=17,
+    Bytes=13,Datetime=14,FixedList=15,List=16,Duration=17,Decimal=18,
 });
 codes!(disposition(host::Disposition) {
     Completed=1,Failed=2,NotLeader=3,TransactionDetached=4,TransactionTakenOver=5,OutcomeUnknown=6,
@@ -105,8 +125,10 @@ codes!(upload_failure(host::UploadFailure) {
 });
 codes!(inspection_rejection(host::InspectionRejection) {
     UnknownEntity=1,NotMaterialized=2,InvalidSelection=3,InvalidLimit=4,StaleContinuation=5,
-    OwnerUnavailable=6,NotReady=7,Deadline=8,ReplyTooLarge=9,
+    OwnerUnavailable=6,NotReady=7,Deadline=8,ReplyTooLarge=9,UnknownTable=10,UnknownColumn=11,
+    InvalidCondition=12,
 });
+codes!(inspection_column_scope(host::InspectionColumnScope) {Partition=1,Branch=2,State=3,OrderingKey=4});
 codes!(inspection_stage(host::InspectionStage) {Live=1,Stored=2});
 codes!(inspection_unit_kind(host::InspectionUnitKind) {Single=1,Partition=2,Instance=3});
 codes!(discarded_work_kind(host::DiscardedWorkKind) {
@@ -120,6 +142,14 @@ codes!(stop_cut_kind(host::StopCutKind) {
     EmitterUndelivered=9,BranchLimitEntry=10,RelayBatches=11,NodeBatches=12,IngestorPauseBuffer=13,
 });
 codes!(stop_cut_reason(host::StopCutReason) {Enforcement=1,NotSavedYet=2,SessionEnded=3});
+codes!(state_change_operation(host::StateChangeOperation) {Delete=1});
+codes!(partition_change_outcome(host::PartitionChangeOutcome) {Applied=1,Cancelled=2,Failed=3});
+codes!(state_change_cancellation(host::StateChangeCancellation) {
+    Requested=1,LimitPassed=2,TargetChanged=3,
+});
+codes!(state_change_failure(host::StateChangeFailure) {
+    ConditionFailed=1,RowsTooLarge=2,Interrupted=3,Refused=4,
+});
 codes!(event_kind(host::EventKind) {
     Rows=1,DeliveryLost=2,RowsSkipped=3,Ended=4,Interrupted=5,ConsumerOverflow=6,RestorationFailed=7,
 });
@@ -159,6 +189,9 @@ pub(crate) fn fields<'local>(
         let levels = host::TypeLevels::of(&field.ty);
         let mut kinds = Vec::with_capacity(levels.count());
         let mut lengths = Vec::with_capacity(levels.count());
+        // A decimal level's digits, and zero for every other level, whose kind says it has none.
+        let mut precisions = Vec::with_capacity(levels.count());
+        let mut scales = Vec::with_capacity(levels.count());
         for index in 0..levels.count() {
             let ty = levels.level(index)?;
             kinds.push(field_kind(host::FieldType::from(ty)));
@@ -167,17 +200,31 @@ pub(crate) fn fields<'local>(
                 _ => 0,
             };
             lengths.push(length);
+            let (precision, scale) = match ty {
+                nervix_models::ParseAsType::Decimal(decimal) => {
+                    (jint::from(decimal.precision()), jint::from(decimal.scale()))
+                }
+                _ => (0, 0),
+            };
+            precisions.push(precision);
+            scales.push(scale);
         }
         let java_kinds = Auto::new(env.new_int_array(kinds.len())?);
         java_kinds.set_region(env, 0, &kinds)?;
         let java_lengths = Auto::new(longs(env, &lengths)?);
+        let java_precisions = Auto::new(env.new_int_array(precisions.len())?);
+        java_precisions.set_region(env, 0, &precisions)?;
+        let java_scales = Auto::new(env.new_int_array(scales.len())?);
+        java_scales.set_region(env, 0, &scales)?;
         let value = Auto::new(env.new_object(
             jni_str!("io/nervix/client/Nervix$Field"),
-            jni_sig!("(Ljava/lang/String;[I[JZZ)V"),
+            jni_sig!("(Ljava/lang/String;[I[J[I[IZZ)V"),
             &[
                 JValue::Object(name.as_ref()),
                 JValue::Object(java_kinds.as_ref()),
                 JValue::Object(java_lengths.as_ref()),
+                JValue::Object(java_precisions.as_ref()),
+                JValue::Object(java_scales.as_ref()),
                 JValue::Bool(field.optional),
                 JValue::Bool(field.sensitive),
             ],

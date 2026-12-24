@@ -64,10 +64,19 @@ finish. Raft can keep its core responsive while storage works, but it cannot cou
 durable before that signal. A vote, truncation, purge, or later append queued behind it observes the
 same worker order.
 
-A storage failure marks that node's consensus store failed. Later writes return
+A genuine failure of the consensus database stops the node at once: an open or recovery, a read or
+an iteration, a commit, which writes and synchronizes together, the synchronization the node makes
+before it closes the database, and the storage engine's own background work. The owner reports the
+failure where the storage engine returns it, and the process exits with status `1` before it
+acknowledges anything more; see [Local Database Failures](./shutdown.md#local-database-failures).
+The store also marks itself failed, so a node without a process watchdog, such as one a test runs
+in its own process, refuses later writes with
 `consensus storage stopped after a failed write; restart the node to recover`. The error can arrive
 after the device completed the write, so a failed or disconnected request is an uncertain outcome,
-not proof that the command was absent. Recovery reads the durable state to decide.
+not proof that the command was absent, and the node never retries the write or reads it back to
+find out. Recovery reads the durable state to decide, and the other members see the node leave
+through their ordinary liveness, electing another leader if it led. The decision stays local: no
+decision of the replicated state machine depends on it.
 
 Consensus startup, proposal, and membership operations carry contextual error reports locally.
 Database open failures retain their I/O cause; Raft configuration, startup, and handler
@@ -133,9 +142,9 @@ configured lease length. The sole voter in a one-node cluster can write as soon 
 Unrelated log and heartbeat metrics leave a waiting writer asleep.
 
 The wait returns once the leader has a usable lease in the term the writer was waiting for.
-A writer that was refused can require an acknowledgement newer than the one it used. Raft
-checks again when a write reaches it. The wait ends with loss of the term, Raft shutdown,
-or caller cancellation.
+A writer that was refused can require an acknowledgement newer than the one it used. A sole voter
+needs none, so its refused write may be proposed again at once. Raft checks again when a write
+reaches it. The wait ends with loss of the term, Raft shutdown, or caller cancellation.
 
 | Why a proposal was refused | What lets the operation continue |
 | --- | --- |
@@ -277,21 +286,23 @@ An expired outer command reference is refused at admission rather than starting 
 A coordinated WASM state reset stores its command execution reference, exact branch scope, phase,
 and advanced guest-state generation in the record of each unit the scope selects. The first applied
 phase, `Publishing`, is the irreversible authority boundary: after that applied response, restart and
-leader failover continue the new generation even when its fresh initial checkpoint is not usable
+leader failover continue the new generation even when its fresh guest state is not usable
 yet. Repeating the same request rejoins that publication rather than appending another generation.
 
-The initial guest checkpoint is runtime state and follows its separate local and replica
-synchronization path. Live replicas install the published generation before the owner starts its
-initial checkpoint. Reset preparation never publishes the temporary absence of a selected branch
-through the branch-lifecycle checkpoint, and reinserting the branch advances that checkpoint's
-revision before the new guest checkpoint is offered. Once the guest checkpoint is durable on the
-owner and every assigned replica, a second consensus mutation changes the same reset to `Ready`.
-Success is returned only after every live node applies that phase while the selected relay scope
-remains fenced. A follower or offline replica that skips the intermediate runtime activation still
-catches up through the ordered unit records and cannot accept a checkpoint from the replaced
-generation. Thus a pre-publication failure leaves the old schedule authoritative, while a
-post-publication failure is recovered as committed but not yet usable rather than rolled back or
-acknowledged early. See [Coordinated Reset](./wasm-state.md#coordinated-reset).
+A fresh guest's first save is runtime state: the owner holds it in memory, and its copies follow to
+the replicas and the disk like those of every later save. Live replicas install the published
+generation before the owner starts the fresh branches. Reset preparation never publishes the
+temporary absence of a selected branch through the branch-lifecycle checkpoint, and reinserting the
+branch advances that checkpoint's revision. Once the owner holds the first save of every selected
+branch in memory, a second consensus mutation changes the same reset to `Ready`; it waits for no
+replica and no disk, because an owner lost before the first copy leaves the new generation without
+state, which is where a fresh guest starts. Success is returned only after every live node applies
+that phase while the selected relay scope remains fenced. A follower or offline replica that skips
+the intermediate runtime activation still catches up through the ordered unit records and cannot
+accept a checkpoint from the replaced generation. Thus a pre-publication failure leaves the old
+schedule authoritative, while a post-publication failure is recovered as committed but not yet
+usable rather than rolled back or acknowledged early. See [Coordinated
+Reset](./wasm-state.md#coordinated-reset).
 
 ## Replication Pacing
 
@@ -507,6 +518,24 @@ configuration still requires multiple majorities; `raft.membership_committed` sa
 effective configuration is committed. A converged voter list requires `membership_joint: false`
 and `membership_committed: true`, as well as the expected voter identities.
 
+### The Registry Is A View Of One Admitted Revision
+
+Consensus is the one durable home of the graph definitions. Each domain's Models live in its schedule
+records, and the registry keeps no stored copy of its own. A node, including a returning one or the
+single voter of a one-node cluster, builds its registry view only after it has caught up with a
+majority since it started: its runtime admission confirms a log boundary with a strict read,
+waits until the local state machine applied it, and builds the view from the state applied there.
+Log replay and snapshot installation both lead to the same admitted state, so a node rebuilds the
+same view whichever brought it current. A domain the revision no longer holds is not in the view,
+even when the node last saw it before it stopped.
+
+The view replaces the previous one as a whole, never domain by domain, and never with a view of an
+older revision. An installation that stops part way, as when the process dies, publishes nothing
+and leaves nothing behind: the next start begins from consensus again. A node that has not caught
+up builds no view from its local log alone, so it never judges a combination of definitions the
+cluster did not commit. [The Registry View](./control-plane.md#the-registry-view) describes what
+such a node still serves and what waits.
+
 ## Bounded Log Reading
 
 Committed-range application, startup replay, and leader-bounded replication streams read the log in
@@ -692,9 +721,12 @@ waiter one extra read. Callers subscribe before reading, and a burst coalesces i
 
 The current emitter Models carry explicit key expressions, source-partition routing and
 expression-only SQS FIFO groups. A deduplicator Model carries its named key schema and
-construction. The dedicated database owns exactly four current keyspaces:
-`raft_b3b8a7c445f84551_logs`, `raft_b3b8a7c445f84551_meta`, `raft_b3b8a7c445f84551_state` and
-`raft_b3b8a7c445f84551_snapshots`, named by the stored-shape marker `b3b8a7c445f84551` ([Keyspace
+construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
+`INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
+`JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
+owns exactly four current keyspaces: `raft_d5955017820e0961_logs`,
+`raft_d5955017820e0961_meta`, `raft_d5955017820e0961_state` and
+`raft_d5955017820e0961_snapshots`, named by the stored-shape marker `d5955017820e0961` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -718,7 +750,7 @@ writes beside its publishing mode, its retained-publication flag and MQTT 5 prop
 `REDIS PUBSUB` ingestor's `CHANNEL` or `PATTERN` subscription, the ordered `RATE LIMIT` clauses
 an ingestor body writes, an emitter's `INSTANCES` declaration, the error arms each route and emitter
 writes, the `DURATION` type with the duration literals expressions, subscription bindings and branch
-selections hold,
+selections hold, the `DECIMAL` type with the precision and scale each declaration writes,
 whether a polled HTTP request's header holds a literal or names a client secret, the endpoint kind
 whose signaling data exists only on its WebSockets variant, the parametrizer partition count every
 resolved parametrization of the committed Models carries, and the partition epoch the
@@ -740,7 +772,10 @@ the record of each of its units](#domain-schedule-records). Record-family tag `M
 MQTT session retirements a write of its Models left owed: each owing ingestor instance with the
 generation of the Models write the debt arose at, which a `PayMqttSessionRetirement` command naming
 that generation clears. Its state metadata
-requires the current `ClusterState` encoding, 98. Stored expressions carry the conversion function
+requires the current `ClusterState` encoding, 111. It retains the ordered `ON RESPONSE` arms of HTTP
+poll ingestors and emitters, each with its `WHERE JAQ` condition and `CODE JAQ` program, the
+`RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in, and the required `ANY` action. Stored
+expressions carry the conversion function
 and its optional written result type. The state carries the outcome a `CANCEL` or
 `ENFORCE` by id records with its command and the withdrawal a `STOP` records with its own, the runtime publication
 revision and effective targets of a completed drop step, the drop report and the stop report a
@@ -749,7 +784,7 @@ choice, domain, resource and user labels, placement node rules, the label edit a
 parameters, the durable restore installation gate and the committed schedule, in which a relay of a
 partitioned parametrizer is scheduled as one unit per partition.
 The current shape also requires inferencer state bindings and their initial expressions, each inferencer's working memory,
-the `DURATION` type with the duration literals its Models hold,
+the `DURATION` type with the duration literals its Models hold, the `DECIMAL` type with its digits,
 typed ingestor and emitter instancing, exact-unit placement-group members
 and entity-versus-unit transaction gate targets. Placement Models carry corridor or domain-wide
 coverage; domain records carry pace, and relocation statements retain exact partition or instance
@@ -875,6 +910,22 @@ with it. A definition of a node, or an observation of an ingestor's source, neve
 move of its units that it was not planned for, so what a move prepared stays good. A transaction's
 commit plan keeps what each of its steps depends on, each derived from what the steps before it
 write, and a resumed commit is refused only when one of those inputs changed.
+
+A change of the Models is also judged by the hostnames its vhosts claim, compared in ASCII
+lowercase. A hostname a vhost of the domain did not serve before is a claim, and the change is
+refused whole with the typed `Hostname` conflict, which names both vhosts and both domains, when a
+vhost of another domain serves it: in that domain's Models, or in the Models an applying transaction
+step of that domain found, which undoing the step gives back. A hostname the domain served before is
+no claim, so a change that keeps a hostname where it was is never refused by it. The registry refuses
+such a claim before the change is proposed; this check settles two domains that claim one hostname
+at the same moment, so only the claim that commits first takes it.
+
+An observed partition topology changes the generation of the Models. Consensus therefore defers
+that publication while an admitted transaction for the same domain has an uncommitted step.
+Raft orders the topology proposal and the transaction's commit progress, so this rule also holds
+when the two race. The watcher retries on committed transaction progress after releasing any
+holds from a deferred proposal. The last step releases the publication when its effect is
+committed, before the servers finish applying it.
 
 ### Keyspace Names And The Stored-Shape Marker
 
@@ -1213,7 +1264,7 @@ The metadata encoding has one current identity. Data from a different stored sha
 with a typed error asking for node-state recreation. Parameter durations and numeric bounds are
 validated on archive recovery as well as construction. No migration or second decoder is present.
 
-The current schedule archive includes the inferencer ownership-state component. Native tensor checkpoints remain node-owned runtime state, never consensus records. Their placement combines the schema fingerprint and the decision layer's typed fingerprint of the pinned resource, file and ordered `STATE` declarations. Schedule application removes checkpoints whose model identity was replaced. The interconnect, consensus schedule and runtime storage identifiers name this one current shape; stored state in another shape must be recreated.
+The current schedule archive includes the inferencer ownership-state component. Native tensor checkpoints remain node-owned runtime state, never consensus records. Their placement combines the schema fingerprint and the decision layer's typed fingerprint of the pinned resource, file, state declaration and the inputs that read state. Schedule application removes checkpoints whose model identity was replaced. The interconnect, consensus schedule and runtime storage identifiers name this one current shape; stored state in another shape must be recreated.
 
 ### Credential Publication
 
@@ -1226,10 +1277,9 @@ creation policy and every recovered user before publishing the state. Snapshot m
 user records preserve the complete values. The namespace and state-encoding checks above fence
 this shape before rkyv reads any user record or log entry.
 
-Domain Model archives use a current fixed header followed by the four committed label acceptance
-limits as `u64` words and the Model archive. Readers validate the complete decoded map against
-those recorded limits; a permissive node-local default cannot reinterpret the stored policy.
-The consensus state and a backup domain cut carry their own committed policy publication, so
+Recovery checks every recovered label map against the committed label acceptance limits
+recovered with it; a permissive node-local default cannot reinterpret the stored policy. The
+consensus state and a backup domain cut carry their own committed policy publication, so
 snapshot/replay and restore validate metadata under the policy captured with that configuration.
 
 ## Declared Engine And Database Capacities

@@ -2,8 +2,10 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The ordering invariants of one placement's announcement and replica reports: an
-//!   offered revision always has an announcer, a retired replication ends its announcer, and an
-//!   owner's announcement wakes the replica task that keeps that replica's copy current.
+//!   offered revision always has an announcer, a replica that says it is ready again is offered the
+//!   newest revision whatever the announcer does meanwhile, a retired replication ends its
+//!   announcer, and an owner's announcement wakes the replica task that keeps that replica's copy
+//!   current.
 //! - **Depends on.** The production checkpoint replication and the Shuttle runner of the model
 //!   harness.
 //! - **Must not know.** What a checkpoint holds, the interconnect, or stable storage.
@@ -16,9 +18,13 @@
 use std::collections::BTreeSet;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_checkpoint_replication::{Announcer, AnnouncerStep, CheckpointReplication};
+use nervix_checkpoint_replication::{
+    Announcer, AnnouncerStep, CheckpointReplication, ReadinessSwitch,
+};
 use nervix_model_harness::shuttle::check_interleavings;
-use nervix_models::ClusterNodeName;
+use nervix_models::{
+    CheckpointLineage, CheckpointRevision, ClusterNodeIncarnation, ClusterNodeName,
+};
 use nervix_primitives::sync::{
     StdArc,
     atomic::{AtomicU64, Ordering},
@@ -82,6 +88,75 @@ fn an_offer_racing_the_end_of_an_announcement() {
 #[test]
 fn shuttle_an_offer_racing_the_end_of_an_announcement_is_always_announced() {
     check_interleavings(an_offer_racing_the_end_of_an_announcement);
+}
+
+fn switch(counter: u64) -> ReadinessSwitch {
+    ReadinessSwitch {
+        incarnation: ClusterNodeIncarnation::new(1),
+        counter,
+    }
+}
+
+/// A replica that declined the owner's offers says it is ready again while the owner offers a newer
+/// revision. Whichever comes first, an announcer offers the replica the newest revision after it
+/// said it is ready, so the replica ends up holding it: an offer that skipped the replica as not
+/// ready, racing a ready switch that found the announcement running, would leave the replica
+/// behind with nothing to offer it the revision again.
+fn a_ready_switch_racing_an_announcement() {
+    shuttle::future::block_on(async {
+        let replication = StdArc::new(CheckpointReplication::new());
+        replication.replica_not_ready(&replica(), switch(1));
+        let first = replication
+            .offer(1)
+            .assured("an idle replication starts an announcer");
+        let announcing =
+            nervix_primitives::task::spawn(announce_to_ready(replication.clone(), first));
+        let offering = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            async move {
+                if let Some(second) = replication.offer(2) {
+                    announce_to_ready(replication, second).await;
+                }
+            }
+        });
+        let resuming = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            async move {
+                if let Some(resumed) = replication.replica_ready(&replica(), switch(2)) {
+                    announce_to_ready(replication, resumed).await;
+                }
+            }
+        });
+        announcing.await.assured(MODEL_TASK_JOINS);
+        offering.await.assured(MODEL_TASK_JOINS);
+        resuming.await.assured(MODEL_TASK_JOINS);
+        let held = replication.with_progress(|progress| progress.held(&replica()));
+        assert_eq!(
+            held,
+            Some(2),
+            "a replica ready again was left without the newest revision"
+        );
+    });
+}
+
+/// Drive `announcer` as the runtime's announcer task does, with the placement's one replica
+/// fetching and acknowledging every revision the announcer offers it. The announcer itself skips
+/// the replica while it does not take offers, under the same lock as its readiness switch.
+async fn announce_to_ready(replication: StdArc<CheckpointReplication>, mut announcer: Announcer) {
+    let replicas = BTreeSet::from([replica()]);
+    loop {
+        let step = announcer.next(&replicas);
+        let AnnouncerStep::Offer { revision, .. } = step else {
+            return;
+        };
+        nervix_primitives::task::yield_now().await;
+        replication.record(&replica(), revision);
+    }
+}
+
+#[test]
+fn shuttle_a_replica_ready_again_is_offered_the_newest_revision() {
+    check_interleavings(a_ready_switch_racing_an_announcement);
 }
 
 /// The replicated state goes away while its announcer offers a revision to a replica that never
@@ -185,4 +260,96 @@ fn close_racing_checkpoint_dispatch() {
 #[test]
 fn shuttle_checkpoint_announcement_close_cancels_pending_dispatch() {
     check_interleavings(close_racing_checkpoint_dispatch);
+}
+
+/// A report sent during the former owner's run may arrive on either side of the committed
+/// transition. Neither interleaving can count it as progress for the new owner's checkpoint.
+fn former_owner_report_racing_new_history() {
+    shuttle::future::block_on(async {
+        let replication = StdArc::new(CheckpointReplication::new());
+        let former = CheckpointLineage::new(10);
+        let current = CheckpointLineage::new(11);
+        let peer = replica();
+        replication.set_lineage(former);
+        let late = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            let peer = peer.clone();
+            async move {
+                replication.record_in_line(&peer, CheckpointRevision::new(former, 50));
+            }
+        });
+        replication.set_lineage(current);
+        let fresh = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            let peer = peer.clone();
+            async move {
+                replication.record_in_line(&peer, CheckpointRevision::new(current, 2));
+            }
+        });
+        late.await.assured(MODEL_TASK_JOINS);
+        fresh.await.assured(MODEL_TASK_JOINS);
+        assert_eq!(
+            replication.with_progress(|progress| progress.held(&peer)),
+            Some(2),
+            "only the new owner's report confirms its checkpoint"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_former_owner_report_cannot_confirm_the_new_history() {
+    check_interleavings(former_owner_report_racing_new_history);
+}
+
+/// A replica round can still hold the former owner's announcer while the restarted owner begins
+/// a later history. Its late report and drop must not consume the new owner's offer.
+fn former_round_racing_restarted_owner_offer() {
+    shuttle::future::block_on(async {
+        let replication = StdArc::new(CheckpointReplication::new());
+        let former = CheckpointLineage::new(10);
+        let current = CheckpointLineage::new(11);
+        let peer = replica();
+        replication.set_lineage(former);
+        let mut former_announcer = replication
+            .offer(50)
+            .assured("the former owner starts an offer");
+        let former_round = nervix_primitives::task::spawn({
+            let replication = replication.clone();
+            let peer = peer.clone();
+            async move {
+                let mut replicas = BTreeSet::new();
+                replicas.insert(peer.clone());
+                let step = former_announcer.next(&replicas);
+                nervix_primitives::task::yield_now().await;
+                if let AnnouncerStep::Offer { revision, .. } = step {
+                    replication.record_in_line(&peer, CheckpointRevision::new(former, revision));
+                }
+                drop(former_announcer);
+            }
+        });
+        replication.set_lineage(current);
+        let mut current_announcer = replication
+            .offer(2)
+            .assured("the restarted owner starts its lower-numbered offer");
+        nervix_primitives::task::yield_now().await;
+        former_round.await.assured(MODEL_TASK_JOINS);
+        assert_eq!(
+            current_announcer.next(&BTreeSet::from([peer.clone()])),
+            AnnouncerStep::Offer {
+                revision: 2,
+                lagging: BTreeSet::from([peer.clone()]),
+            },
+            "the former round cannot end the restarted owner's announcement"
+        );
+        replication.record_in_line(&peer, CheckpointRevision::new(current, 2));
+        assert_eq!(
+            replication.with_progress(|progress| progress.held(&peer)),
+            Some(2)
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_replica_round_racing_an_owner_restart_keeps_the_new_offer() {
+    check_interleavings(former_round_racing_restarted_owner_offer);
 }

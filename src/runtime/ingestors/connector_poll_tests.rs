@@ -27,21 +27,22 @@ use super::{
 };
 
 /// The instant every poll of these tests observed.
-fn observed_at() -> Timestamp {
+pub(super) fn observed_at() -> Timestamp {
     Timestamp::from_unix_nanos(1)
+}
+
+/// The message `{"user_id":<user_id>}`.
+pub(super) fn message_of_user(user_id: i64) -> IngestorPollMessage {
+    IngestorPollMessage {
+        payload: format!(r#"{{"user_id":{user_id}}}"#).into_bytes(),
+        headers: RetainedIngestHeaders::none(),
+        metadata: nervix_connector::RetainedIngestMetadata::none(0),
+    }
 }
 
 /// The messages `{"user_id":<n>}` for each `n` from one through `count`, in that order.
 fn messages_of_users(count: i64) -> Vec<IngestorPollMessage> {
-    let mut messages = Vec::new();
-    for user_id in 1..=count {
-        messages.push(IngestorPollMessage {
-            payload: format!(r#"{{"user_id":{user_id}}}"#).into_bytes(),
-            headers: RetainedIngestHeaders::none(),
-            metadata: nervix_connector::RetainedIngestMetadata::none(0),
-        });
-    }
-    messages
+    (1..=count).map(message_of_user).collect()
 }
 
 /// One poll that returned [`messages_of_users`] of `count`.
@@ -79,7 +80,7 @@ fn payloads_of(range: std::ops::RangeInclusive<i64>) -> Vec<Vec<u8>> {
 }
 
 /// The `user_id`s of `range`, as the fixture's relay delivers them.
-fn user_ids(range: std::ops::RangeInclusive<i64>) -> Vec<Option<RuntimeValue>> {
+pub(super) fn user_ids(range: std::ops::RangeInclusive<i64>) -> Vec<Option<RuntimeValue>> {
     range
         .map(|user_id| Some(RuntimeValue::I64(user_id)))
         .collect()
@@ -216,7 +217,7 @@ impl nervix_connector::IngestorPollBody for ScriptedBody {
 }
 
 /// One poll whose answer arrives in `parts`, and ends with `failure` when one is given.
-fn arriving_poll(
+pub(super) fn arriving_poll(
     parts: &[&'static [u8]],
     failure: Option<Report<nervix_connector::IngestorError>>,
 ) -> IngestorPoll {
@@ -237,7 +238,7 @@ fn arriving_poll(
 
 /// The intake of a paced ingestor whose codec reads each answer value by value, with each value
 /// bounded by `size`.
-fn arriving_intake(size: &str) -> IngestorIntakePolicy {
+pub(super) fn arriving_intake(size: &str) -> IngestorIntakePolicy {
     PACED_INTAKE.bounding_values(Some(ValueLimit {
         clause: nervix_models::HTTP_MAX_BODY_SIZE_CLAUSE,
         size: size
@@ -440,7 +441,7 @@ impl nervix_connector::IngestorPollBody for HandedBody {
 }
 
 /// One poll whose answer arrives in the parts the test sends on `parts`.
-fn handed_poll(
+pub(super) fn handed_poll(
     parts: nervix_primitives::sync::mpsc::UnboundedReceiver<&'static [u8]>,
 ) -> IngestorPoll {
     IngestorPoll {

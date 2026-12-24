@@ -17,7 +17,11 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::*;
 use nervix_models::Timestamp;
-use nervix_primitives::sync::{Arc, Notify, blocking::Mutex, mpsc, watch};
+use nervix_primitives::sync::{
+    Arc, Notify,
+    blocking::{self, Mutex},
+    mpsc, watch,
+};
 
 use crate::ProvisionedTopic;
 
@@ -35,6 +39,8 @@ pub struct IngestorObservations {
     /// Replays the host still has to deliver, as a quiesce buffer would.
     pub pending_replays: usize,
     pub requests: Vec<IngestorBatchRequest>,
+    /// The position of every message a read returned, in the order they were read.
+    pub read: Vec<u64>,
     pub intake: Vec<(RecordedIntake, usize)>,
     pub acknowledged: Vec<Vec<u64>>,
     pub rejected: Vec<Vec<u64>>,
@@ -220,6 +226,10 @@ pub struct FakeIngestor {
     /// Replays each resume leaves pending, as a quiesce released during it would.
     pub replays_pending_after_resume: usize,
     pub resume_gate: Option<Arc<Notify>>,
+    /// When set, the instance decodes each message it took off its channel on its loop's own task,
+    /// as a connector does that turns a whole answer into messages in one step. The task blocks
+    /// there and notices nothing else until the script ends that decoding through this channel.
+    pub decoding: Option<blocking::mpsc::Receiver<()>>,
     topic: Option<ProvisionedTopic>,
     /// When set, the instance publishes its failed resumes and reads as its transient status
     /// through its host handle, announcing this retry, and withdraws the status once a resume
@@ -357,9 +367,10 @@ impl BrokerIngestorConnector for FakeIngestor {
         nervix::context(
             bounded,
             reason = "The test harness records the read request before waiting for input or \
-                      cancellation",
+                      cancellation, and what the read returned",
             key = "one scripted ingestor observation log",
-            bound = "one synchronous request observation; guards end before any await"
+            bound = "one synchronous request observation and one of the batch a read returned; \
+                     guards end before any await"
         )
     )]
     async fn next_batch(
@@ -404,7 +415,10 @@ impl BrokerIngestorConnector for FakeIngestor {
             }
             IngestorInput::Channel(messages) => {
                 match cancellation.unless_cancelled(messages.recv()).await {
-                    Some(Some(message)) => IngestorBatch::Messages(vec![message]),
+                    Some(Some(message)) => {
+                        self.decode();
+                        IngestorBatch::Messages(vec![message])
+                    }
                     Some(None) => IngestorBatch::Closed,
                     None => IngestorBatch::Interrupted {
                         gathered: Vec::new(),
@@ -412,6 +426,10 @@ impl BrokerIngestorConnector for FakeIngestor {
                 }
             }
         };
+        if let IngestorBatch::Messages(messages) = &batch {
+            let read = messages.iter().map(|message| message.position);
+            self.observations.lock().read.extend(read);
+        }
         self.reading = false;
         Ok(batch)
     }
@@ -530,6 +548,7 @@ impl FakeIngestor {
             replay_rejected: false,
             replays_pending_after_resume: 0,
             resume_gate: None,
+            decoding: None,
             topic: None,
             status_retry: None,
             offset_partition: None,
@@ -554,6 +573,15 @@ impl FakeIngestor {
         let mut connector = Self::empty(Arc::new(Mutex::new(IngestorObservations::default())));
         connector.input = IngestorInput::Channel(messages);
         connector
+    }
+
+    /// Decodes one message it took off its channel, for as long as the script says.
+    fn decode(&self) {
+        if let Some(decoding) = &self.decoding {
+            decoding
+                .recv()
+                .assured("a script that holds a decoding ends it before it drops its sender");
+        }
     }
 
     pub fn queued(&mut self) -> &mut VecDeque<FakeMessage> {
@@ -605,10 +633,14 @@ impl PacedIngestorConnector for FakeIngestor {
                 .assured("the fixture scripts every paced poll"),
             // A poll can start after a check asks the loop to stop and before the loop sees it, so a
             // check keeps the sender until the loop has ended, not only until it asks.
-            IngestorInput::Channel(messages) => messages
-                .recv()
-                .await
-                .assured("the check keeps its payload sender until its loop ends"),
+            IngestorInput::Channel(messages) => {
+                let message = messages
+                    .recv()
+                    .await
+                    .assured("the check keeps its payload sender until its loop ends");
+                self.decode();
+                message
+            }
         };
         let headers = RetainedIngestHeaders::capture(&message);
         let metadata = RetainedIngestMetadata::capture(&message);

@@ -3,8 +3,10 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** The runtime state kinds and their storage-key tags, the placement and snapshot
-//!   envelopes, the synchronization, acknowledgement and checkpoint messages built from them, and
-//!   the listing through which a replica learns which branch checkpoints of an entity changed.
+//!   envelopes, the synchronization, acknowledgement and checkpoint messages built from them, the
+//!   listing through which a replica learns which branch checkpoints of an entity changed, and the
+//!   held request through which a node learns that the branches holding a row in a materialized
+//!   relay unit another node owns changed.
 //! - **Depends on.** The vocabulary a placement names and the typed request contract.
 //! - **Must not know.** How a runtime encodes, stores, fences or restores the state it names.
 
@@ -17,15 +19,15 @@
 )]
 
 use nervix_models::{
-    DomainName, InferencerModelFingerprint, ModelKind, ModelName, OwnershipStateComponent,
-    SchemaFingerprint, Unit, WasmStateGeneration,
+    ClusterNodeIncarnation, DomainName, InferencerModelFingerprint, ModelKind, ModelName, NodeRef,
+    OwnershipStateComponent, SchemaFingerprint, Unit, WasmStateGeneration,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 use strum::{FromRepr, IntoStaticStr};
 
 use crate::{
     InterconnectRequest, InterconnectStreamRequest, PoolClass, RemoteOperationFailure,
-    RequestSubquota,
+    RequestAnswer, RequestSubquota,
 };
 
 macro_rules! declare_runtime_state_kinds {
@@ -69,6 +71,7 @@ declare_runtime_state_kinds! {
     Inferencer = 6,
     WindowProcessor = 8,
     BranchLru = 7,
+    Reorderer = 9,
 }
 
 impl RuntimeStateKind {
@@ -84,8 +87,8 @@ impl RuntimeStateKind {
             OwnershipStateComponent::WasmProcessor => Self::WasmProcessor,
             OwnershipStateComponent::WindowProcessor => Self::WindowProcessor,
             OwnershipStateComponent::Inferencer => Self::Inferencer,
-            OwnershipStateComponent::ReordererRows
-            | OwnershipStateComponent::CorrelatorRecords
+            OwnershipStateComponent::ReordererRows => Self::Reorderer,
+            OwnershipStateComponent::CorrelatorRecords
             | OwnershipStateComponent::RequiredWaitMessages
             | OwnershipStateComponent::EmitterUncommittedRecords
             | OwnershipStateComponent::IcebergStagedRows
@@ -104,6 +107,7 @@ impl RuntimeStateKind {
                 | Self::WasmProcessor
                 | Self::WindowProcessor
                 | Self::Inferencer
+                | Self::Reorderer
         )
     }
 }
@@ -142,6 +146,9 @@ pub enum RuntimeState {
     BranchLru {
         schema: SchemaFingerprint,
     },
+    Reorderer {
+        schema: SchemaFingerprint,
+    },
 }
 
 /// Whether one runtime state's encoding depends on the schemas of its entity.
@@ -166,6 +173,7 @@ impl RuntimeState {
             Self::WasmProcessor { .. } => RuntimeStateKind::WasmProcessor,
             Self::WindowProcessor { .. } => RuntimeStateKind::WindowProcessor,
             Self::BranchLru { .. } => RuntimeStateKind::BranchLru,
+            Self::Reorderer { .. } => RuntimeStateKind::Reorderer,
         }
     }
 
@@ -179,7 +187,8 @@ impl RuntimeState {
             | Self::MaterializedRelay { schema }
             | Self::WasmProcessor { schema, .. }
             | Self::WindowProcessor { schema }
-            | Self::BranchLru { schema } => StateSchema::Fingerprinted(schema),
+            | Self::BranchLru { schema }
+            | Self::Reorderer { schema } => StateSchema::Fingerprinted(schema),
         }
     }
 }
@@ -198,9 +207,16 @@ pub struct StatePlacementEnvelope {
 /// the receiving node verifies their length and digest before installing them.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StateSnapshotEnvelope {
+    pub lineage: nervix_models::CheckpointLineage,
     pub lsm: u64,
     pub length: u64,
     pub digest: [u8; 32],
+}
+
+impl StateSnapshotEnvelope {
+    pub fn revision(&self) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(self.lineage, self.lsm)
+    }
 }
 
 /// Fetch the checkpoint selected by a preceding state-sync or handoff description. An owner
@@ -226,6 +242,7 @@ pub enum StateCheckpointRead {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct FetchStateCheckpoint {
     pub placement: StatePlacementEnvelope,
+    pub lineage: nervix_models::CheckpointLineage,
     pub lsm: u64,
     pub read: StateCheckpointRead,
 }
@@ -236,7 +253,7 @@ pub struct FetchStateCheckpoint {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct SyncKafkaOffsets {
     pub placement: StatePlacementEnvelope,
-    pub after_lsm: Option<u64>,
+    pub after: Option<nervix_models::CheckpointRevision>,
 }
 
 /// A typed admission and revision check precedes the bulk transfer. An unchanged checkpoint
@@ -245,13 +262,13 @@ pub struct SyncKafkaOffsets {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct DescribeKafkaOffsets {
     pub placement: StatePlacementEnvelope,
-    pub after_lsm: u64,
+    pub after: nervix_models::CheckpointRevision,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum KafkaOffsetRevision {
     Current,
-    Advanced(u64),
+    Advanced(nervix_models::CheckpointRevision),
 }
 
 impl InterconnectRequest for DescribeKafkaOffsets {
@@ -269,7 +286,7 @@ impl InterconnectStreamRequest for SyncKafkaOffsets {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct StateSyncRequest {
     pub placement: StatePlacementEnvelope,
-    pub after_lsm: Option<u64>,
+    pub after: Option<nervix_models::CheckpointRevision>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -280,13 +297,85 @@ pub struct StateSyncResponse {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct StateReplicationAck {
     pub placement: StatePlacementEnvelope,
+    pub lineage: nervix_models::CheckpointLineage,
     pub lsm: u64,
 }
 
+/// The owner's offer of a newer checkpoint of a placement to a replica that does not hold it yet.
+/// A replica that can take it pulls the checkpoint and acknowledges it; one that cannot answers
+/// with [`StateReplicaReadiness`].
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct StateCheckpointAvailable {
     pub placement: StatePlacementEnvelope,
-    pub lsm: u64,
+    pub checkpoint: OfferedCheckpoint,
+}
+
+/// What an offer says of the checkpoint it offers.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum OfferedCheckpoint {
+    /// The revision of the checkpoint, which the replica describes before it fetches it.
+    Revision(nervix_models::CheckpointRevision),
+    /// The stored checkpoint whole: its revision, length and digest, which the replica fetches
+    /// without describing it first.
+    Described(StateSnapshotEnvelope),
+}
+
+impl OfferedCheckpoint {
+    /// The revision of the checkpoint offered.
+    pub fn lsm(&self) -> u64 {
+        match self {
+            Self::Revision(revision) => revision.lsm,
+            Self::Described(snapshot) => snapshot.lsm,
+        }
+    }
+
+    pub fn revision(&self) -> nervix_models::CheckpointRevision {
+        match self {
+            Self::Revision(revision) => *revision,
+            Self::Described(snapshot) => {
+                nervix_models::CheckpointRevision::new(snapshot.lineage, snapshot.lsm)
+            }
+        }
+    }
+}
+
+/// The owner's offer of what changed among the branches of a branch-keyed entity: the revision of
+/// the entity's branch lifecycle it tells its replicas of, and how far the owner's catalog of the
+/// entity's branch checkpoints reached. A replica that already holds that lifecycle, or already
+/// read the catalog that far, asks for neither.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct BranchCheckpointsChanged {
+    /// The placement of the entity's branch lifecycle.
+    pub lifecycle: StatePlacementEnvelope,
+    /// The revision of the lifecycle the owner tells its replicas of, or nothing while it has told
+    /// them of none. The owner can hold a newer one that it saved for its own node alone.
+    pub lifecycle_lsm: Option<u64>,
+    pub lifecycle_lineage: nervix_models::CheckpointLineage,
+    /// How far the owner's catalog reached.
+    pub catalog: BranchCheckpointCursor,
+}
+
+/// A replica's switch between taking a placement's offers and not, sent to the placement's owner.
+/// A replica that cannot take an offer says so, and says when it can again.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct StateReplicaReadiness {
+    /// The placement whose offers the replica takes or not: for the branch states of a
+    /// branch-keyed entity, the placement of the entity's branch lifecycle.
+    pub placement: StatePlacementEnvelope,
+    pub readiness: ReplicaReadiness,
+    /// The run of the replica's node that made the switch.
+    pub incarnation: ClusterNodeIncarnation,
+    /// The number the run gave the switch; a run numbers its switches in the order it makes them.
+    pub counter: u64,
+}
+
+/// Whether a replica takes a placement's offers.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ReplicaReadiness {
+    /// The replica takes offers again: the owner offers it its newest checkpoint.
+    Ready,
+    /// The replica cannot take offers: the owner offers it nothing until it is ready again.
+    NotReady,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
@@ -358,6 +447,7 @@ pub struct BranchCheckpointPage {
 pub struct BranchCheckpointRevision {
     pub branch_key: nervix_models::RemoteBranchKey,
     pub state: RuntimeState,
+    pub lineage: nervix_models::CheckpointLineage,
     pub lsm: u64,
 }
 
@@ -373,6 +463,74 @@ impl InterconnectRequest for StateSyncRequest {
 
     const NAME: &'static str = "state_sync";
     const CLASS: PoolClass = PoolClass::Replication;
+}
+
+/// Which branches hold a row in the state of one materialized relay unit on the answering node.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum MaterializedUnitBranches {
+    /// The node holds no state of the unit.
+    Absent,
+    /// The node holds the state it numbers `instance`, after `branch_changes` changes of which
+    /// branches hold a row in it: each branch's first row, each removal and each installed
+    /// snapshot of another branch generation or owner run counts once. Both numbers belong to the
+    /// node's current run, within which two equal values describe the same branches.
+    Held { instance: u64, branch_changes: u64 },
+}
+
+/// One materialized relay unit a [`MaterializedUnitsAwaitedRequest`] names, with what the asking
+/// node last learned of its branches. The unit is named by its domain, relay and unit; the
+/// answering node finds the unit's state from its own assignments.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AwaitedMaterializedUnit {
+    pub domain: DomainName,
+    /// The relay whose unit this is.
+    pub entity: NodeRef,
+    pub unit: Unit,
+    /// What the asking node learned of the unit; absent when it learned nothing yet, which the
+    /// owner answers at once.
+    pub known: Option<MaterializedUnitBranches>,
+}
+
+/// Asks the addressed node to answer once the branches holding a row in one of `units` differ
+/// from what the asking node learned of them, at once when they do now.
+///
+/// A node whose `REQUIRED WAIT` reads park on a materialized relay unit another node owns keeps at
+/// most one such request outstanding to that node, naming every such unit, so the waits hold one
+/// shared command slot per pair of nodes however many messages wait. The request has no deadline
+/// of its own: like every typed request it ends with its answer, with the asking node that
+/// withdraws it, or when liveness or membership end the peer.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaterializedUnitsAwaitedRequest {
+    pub units: Vec<AwaitedMaterializedUnit>,
+}
+
+/// One unit of a [`MaterializedUnitsAwaitedRequest`] whose branches differ from what the request
+/// named, as the answering node holds them.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChangedMaterializedUnit {
+    pub domain: DomainName,
+    /// The relay whose unit this is.
+    pub entity: NodeRef,
+    pub unit: Unit,
+    pub branches: MaterializedUnitBranches,
+}
+
+/// The units of a [`MaterializedUnitsAwaitedRequest`] whose branches changed. It is never empty:
+/// the node answers only once one of them changed.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaterializedUnitsAwaitedResponse {
+    pub changed: Vec<ChangedMaterializedUnit>,
+}
+
+impl InterconnectRequest for MaterializedUnitsAwaitedRequest {
+    type Response = MaterializedUnitsAwaitedResponse;
+
+    const NAME: &'static str = "materialized_units_awaited";
+    const CLASS: PoolClass = PoolClass::Commands;
+    // The answer waits for as long as the awaited branches do not change, so it takes a shared
+    // slot and never one kept for a short exchange.
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
 }
 
 impl InterconnectStreamRequest for FetchStateCheckpoint {
@@ -402,6 +560,7 @@ mod wire_properties {
 
     #[derive(Debug, bolero::TypeGenerator)]
     struct CheckpointDescriptionCase {
+        lineage: u64,
         lsm: u64,
         length: u32,
         digest: [u8; 32],
@@ -423,6 +582,7 @@ mod wire_properties {
                     let executor = Executor::default();
                     let response = StateSyncResponse {
                         result: Ok(case.present.then_some(StateSnapshotEnvelope {
+                            lineage: nervix_models::CheckpointLineage::new(case.lineage),
                             lsm: case.lsm,
                             length: u64::from(case.length),
                             digest: case.digest,

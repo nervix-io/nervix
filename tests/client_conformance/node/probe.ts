@@ -353,6 +353,10 @@ function typeName(fieldType: wire.FieldType | null): string {
       const list = member(type.shape(new wire.ListFieldType()) as wire.ListFieldType | null);
       return `LIST<${typeName(list.element())}>`;
     }
+    case wire.FieldTypeShape.DecimalFieldType: {
+      const decimal = member(type.shape(new wire.DecimalFieldType()) as wire.DecimalFieldType | null);
+      return `DECIMAL<${decimal.precision()},${decimal.scale()}>`;
+    }
     default:
       throw new Error(`undeclared field type shape ${type.shapeType()}`);
   }
@@ -454,6 +458,8 @@ function renderValue(cell: wire.Cell): string {
       return `datetime:${wide(value(new wire.DatetimeCell()).unixNanos())}`;
     case wire.CellValue.DurationCell:
       return `duration:${wide(value(new wire.DurationCell()).nanoseconds())}`;
+    case wire.CellValue.DecimalCell:
+      return `decimal:${hex(member(value(new wire.DecimalCell()).unscaledArray()))}`;
     case wire.CellValue.ListCell: {
       const list = value(new wire.ListCell());
       const elements: string[] = [];
@@ -827,6 +833,10 @@ function commandLines(head: string, outcome: wire.CommandOutcome): string[] {
   if (dropped !== null) lines.push(...dropReportLines(dropped));
   const stopped = outcome.stopReport();
   if (stopped !== null) lines.push(...stopReportLines(stopped));
+  const changed = outcome.stateChange();
+  if (changed !== null) lines.push(...stateChangeLines(changed));
+  const status = outcome.clusterStatus();
+  if (status !== null) lines.push(...clusterStatusLines(status));
   const state = outcome.state();
   if (state !== null) lines.push(...stateInspectionLines(state));
   const labels = outcome.entityLabels();
@@ -879,6 +889,18 @@ function restoreReportLines(report: wire.RestoreReport): string[] {
 /** Renders a reference to one entity as its kind and its name. */
 function entityText(entity: wire.NodeRef): string {
   return `${wire.ModelKind[member(entity.kind())]}/${entity.name()}`;
+}
+
+/** Renders the node that answered a cluster status and the graphs it loaded. */
+function clusterStatusLines(status: wire.ClusterStatus): string[] {
+  const graphs = member(status.graphs());
+  const lines = [`CLUSTER_STATUS node=${status.node()} loaded_revision=${graphs.loadedRevision() ?? 'none'}`];
+  const refused = graphs.refused();
+  if (refused !== null) {
+    const reason = text(bytesOf((encoding) => refused.reason(encoding)));
+    lines.push(`REFUSED_GRAPHS revision=${member(refused.revision())} domain=${refused.domain()} reason=${reason}`);
+  }
+  return lines;
 }
 
 /** Renders what dropping entities discarded, by entity and kind. */
@@ -943,6 +965,47 @@ function stopReportLines(report: wire.StopReport): string[] {
       );
     }
   }
+  return lines;
+}
+
+/** Renders how a statement's change of one partition ended. */
+function partitionChangeText(change: wire.PartitionStateChange): string {
+  switch (change.outcomeType()) {
+    case wire.PartitionChangeOutcome.PartitionChangeApplied:
+      return 'applied';
+    case wire.PartitionChangeOutcome.PartitionChangeCancelled: {
+      const cancelled = member(change.outcome(new wire.PartitionChangeCancelled()) as wire.PartitionChangeCancelled | null);
+      return `cancelled cause=${wire.StateChangeCancellation[member(cancelled.cause())]}`;
+    }
+    case wire.PartitionChangeOutcome.PartitionChangeFailed: {
+      const failed = member(change.outcome(new wire.PartitionChangeFailed()) as wire.PartitionChangeFailed | null);
+      return `failed failure=${wire.StateChangeFailure[member(failed.failure())]}`;
+    }
+    default:
+      throw new Error(`undeclared partition change outcome ${change.outcomeType()}`);
+  }
+}
+
+/** Renders what a statement changed in a state table, by unit, and the branches it failed on. */
+function stateChangeLines(report: wire.StateChangeReport): string[] {
+  const lines = [
+    `STATE_CHANGE entity=${entityText(member(report.entity()))} table=${report.stateTable()} operation=${wire.StateChangeOperation[member(report.operation())]}`,
+  ];
+  for (let index = 0; index < report.partitionsLength(); index += 1) {
+    const change = member(report.partitions(index));
+    lines.push(
+      `STATE_CHANGE_UNIT placement=${statePlacement(change)} branches_examined=${change.branchesExamined()} branches_changed=${change.branchesChanged()} rows_changed=${change.rowsChanged()} rows_in_flight=${change.rowsInFlight()} outcome=${partitionChangeText(change)}`,
+    );
+  }
+  for (let index = 0; index < report.failedBranchesLength(); index += 1) {
+    const failed = member(report.failedBranches(index));
+    const fingerprint = failed.branch();
+    const branch = fingerprint === null ? 'unparametrized' : branchFingerprint(fingerprint);
+    lines.push(
+      `STATE_CHANGE_FAILED placement=${statePlacement(failed)} branch=${branch} failure=${wire.StateChangeFailure[member(failed.failure())]}`,
+    );
+  }
+  lines.push(`STATE_CHANGE_NOT_SHOWN branches=${report.failedBranchesNotShown()}`);
   return lines;
 }
 
@@ -1224,6 +1287,8 @@ function serverLines(frame: Uint8Array, schema: OpenedSchema): string[] {
           return commandLines(`REPLY ${id} COMMAND`, member(reply.body(new wire.CommandOutcome()) as wire.CommandOutcome | null));
         case wire.ReplyBody.WasmStateRecord:
           return wasmStateRecordLines(id, member(reply.body(new wire.WasmStateRecord()) as wire.WasmStateRecord | null));
+        case wire.ReplyBody.DescribeRecord:
+          return describeRecordLines(id, member(reply.body(new wire.DescribeRecord()) as wire.DescribeRecord | null));
         case wire.ReplyBody.RequestRejected: {
           const rejected = member(reply.body(new wire.RequestRejected()) as wire.RequestRejected | null);
           return [
@@ -1709,13 +1774,21 @@ run.then(
 const optionalNumber = (value: bigint | number | null): string => (value === null ? 'none' : `${value}`);
 
 /** A branch fingerprint, which must be exactly 32 bytes. */
-function wasmFingerprint(fingerprint: wire.Fingerprint | null): string {
+function branchFingerprint(fingerprint: wire.Fingerprint | null): string {
   const bytes = member(member(fingerprint).bytesArray());
-  if (bytes.length !== 32) throw new Error('a WASM branch is not a 32-byte fingerprint');
+  if (bytes.length !== 32) throw new Error('a branch is not a 32-byte fingerprint');
   return hex(bytes);
 }
 
-function statePlacement(unit: wire.StateInspectionUnit | wire.WasmStateBranchRecord): string {
+function statePlacement(
+  unit:
+    | wire.StateInspectionUnit
+    | wire.WasmStateBranchRecord
+    | wire.DescribeUnitRecord
+    | wire.DescribeParametrizerUnit
+    | wire.PartitionStateChange
+    | wire.FailedBranchChange,
+): string {
   let placement = 'single';
   switch (unit.unitType()) {
     case wire.PlacementUnit.SingleUnit: break;
@@ -1779,11 +1852,141 @@ function wasmStateRecordLines(id: bigint, record: wire.WasmStateRecord): string[
   }
 }
 
-/** One unit's WASM guest-state counts and its latest reset. */
+/** A `DESCRIBE_LINE` for each line a reader prints for one part of a `DESCRIBE`, as UTF-8 bytes. */
+function describeLines(
+  length: number,
+  line: (index: number, encoding: flatbuffers.Encoding) => string | Uint8Array | null,
+): string[] {
+  const lines: string[] = [];
+  for (let l = 0; l < length; l += 1) lines.push(`DESCRIBE_LINE ${text(bytesOf((encoding) => line(l, encoding)))}`);
+  return lines;
+}
+
+/** The typed reason a refused part of a description carries. */
+function describeRefusal(refused: wire.StateInspectionRefused | null): string {
+  return wire.StateInspectionRejection[member(member(refused).reason())];
+}
+
+/**
+ * One part of a streamed `DESCRIBE` under the request it answers: its kind, the typed facts it
+ * carries, then each line a reader prints for it. The request's terminal outcome follows the last
+ * part as an ordinary command outcome.
+ */
+function describeRecordLines(id: bigint, record: wire.DescribeRecord): string[] {
+  switch (record.bodyType()) {
+    case wire.DescribeRecordBody.DescribeStarted: {
+      const start = member(record.body(new wire.DescribeStarted()) as wire.DescribeStarted | null);
+      const entity = member(start.entity());
+      const node = member(entity.node());
+      return [
+        `REPLY ${id} DESCRIBE_STARTED statement=${start.statement()} units=${start.unitCount()}`,
+        `STATE domain=${entity.domain()} kind=${wire.ModelKind[member(node.kind())]} name=${node.name()}`,
+        ...describeLines(start.linesLength(), (index, encoding) => start.lines(index, encoding)),
+      ];
+    }
+    case wire.DescribeRecordBody.DescribeUnitRecord: {
+      const unit = member(record.body(new wire.DescribeUnitRecord()) as wire.DescribeUnitRecord | null);
+      const lines = [`REPLY ${id} DESCRIBE_UNIT placement=${statePlacement(unit)} owner=${unit.owner() ?? 'none'}`];
+      switch (unit.resultType()) {
+        case wire.DescribeUnitResult.StateInspectionCounts: {
+          const counts = member(unit.result(new wire.StateInspectionCounts()) as wire.StateInspectionCounts | null);
+          const memory = counts.residentMemory();
+          const resident = memory === null ? 'none' : `private:${memory.privateBytes()},shared_input:${memory.sharedInputBytes()}`;
+          lines.push(`DESCRIBE_COUNTS branches=${counts.branches()} rows=${counts.rows()} bytes=${counts.bytes()} resident_memory=${resident}`);
+          break;
+        }
+        case wire.DescribeUnitResult.InferencerUnitFacts: {
+          const facts = member(unit.result(new wire.InferencerUnitFacts()) as wire.InferencerUnitFacts | null);
+          lines.push(`DESCRIBE_INFERENCER branches=${facts.branches()} state_bytes=${facts.stateBytes()} sessions=${facts.sessions()} session_bytes=${facts.sessionBytes()} run_bytes=${facts.runBytes()} published_revision=${optionalNumber(facts.publishedRevision())} persisted_revision=${optionalNumber(facts.persistedRevision())}`);
+          for (let r = 0; r < facts.replicasLength(); r += 1) {
+            const replica = member(facts.replicas(r));
+            lines.push(`DESCRIBE_REPLICA node=${replica.node()} replicated_revision=${optionalNumber(replica.replicatedRevision())}`);
+          }
+          break;
+        }
+        case wire.DescribeUnitResult.StateInspectionRefused:
+          lines.push(`DESCRIBE_REFUSED reason=${describeRefusal(unit.result(new wire.StateInspectionRefused()) as wire.StateInspectionRefused | null)}`);
+          break;
+        default: throw new Error(`unknown description unit result ${unit.resultType()}`);
+      }
+      return [...lines, ...describeLines(unit.linesLength(), (index, encoding) => unit.lines(index, encoding))];
+    }
+    case wire.DescribeRecordBody.DescribeMetricsRecord: {
+      const metrics = member(record.body(new wire.DescribeMetricsRecord()) as wire.DescribeMetricsRecord | null);
+      return [
+        `REPLY ${id} DESCRIBE_METRICS`,
+        ...describeLines(metrics.linesLength(), (index, encoding) => metrics.lines(index, encoding)),
+      ];
+    }
+    case wire.DescribeRecordBody.DescribeDetailsRecord: {
+      const details = member(record.body(new wire.DescribeDetailsRecord()) as wire.DescribeDetailsRecord | null);
+      return [
+        `REPLY ${id} DESCRIBE_DETAILS`,
+        ...describeLines(details.linesLength(), (index, encoding) => details.lines(index, encoding)),
+      ];
+    }
+    case wire.DescribeRecordBody.DescribeParametrizerOwner: {
+      const owner = member(record.body(new wire.DescribeParametrizerOwner()) as wire.DescribeParametrizerOwner | null);
+      const lines = [`REPLY ${id} DESCRIBE_PARAMETRIZER_OWNER owner=${owner.owner() ?? 'none'}`];
+      for (let u = 0; u < owner.unitsLength(); u += 1) {
+        const unit = member(owner.units(u));
+        const node = member(unit.node());
+        let result: string;
+        switch (unit.resultType()) {
+          case wire.ParametrizerUnitResult.ParametrizerUnitCounts: {
+            const counts = member(unit.result(new wire.ParametrizerUnitCounts()) as wire.ParametrizerUnitCounts | null);
+            result = `held=${counts.held()} claiming=${counts.claiming()} waiting=${counts.waiting()} claimed=${counts.claimed()}`;
+            break;
+          }
+          case wire.ParametrizerUnitResult.StateInspectionRefused:
+            result = `refused=${describeRefusal(unit.result(new wire.StateInspectionRefused()) as wire.StateInspectionRefused | null)}`;
+            break;
+          default: throw new Error(`unknown parametrizer unit result ${unit.resultType()}`);
+        }
+        lines.push(`DESCRIBE_PARAMETRIZER_UNIT kind=${wire.ModelKind[member(node.kind())]} name=${node.name()} placement=${statePlacement(unit)} ${result}`);
+      }
+      return [...lines, ...describeLines(owner.linesLength(), (index, encoding) => owner.lines(index, encoding))];
+    }
+    case wire.DescribeRecordBody.DescribeParametrizerTotals: {
+      const totals = member(record.body(new wire.DescribeParametrizerTotals()) as wire.DescribeParametrizerTotals | null);
+      let result: string;
+      switch (totals.resultType()) {
+        case wire.ParametrizerTotalsResult.ParametrizerKeyTotals: {
+          const keys = member(totals.result(new wire.ParametrizerKeyTotals()) as wire.ParametrizerKeyTotals | null);
+          result = `pending=${keys.pending()} claimed=${keys.claimed()}`;
+          break;
+        }
+        case wire.ParametrizerTotalsResult.StateInspectionRefused:
+          result = `refused=${describeRefusal(totals.result(new wire.StateInspectionRefused()) as wire.StateInspectionRefused | null)}`;
+          break;
+        default: throw new Error(`unknown parametrizer totals result ${totals.resultType()}`);
+      }
+      return [
+        `REPLY ${id} DESCRIBE_PARAMETRIZER_TOTALS ${result}`,
+        `DESCRIBE_LINE ${text(bytesOf((encoding) => totals.pendingLine(encoding)))}`,
+        `DESCRIBE_LINE ${text(bytesOf((encoding) => totals.claimedLine(encoding)))}`,
+      ];
+    }
+    default: throw new Error(`unknown description record ${record.bodyType()}`);
+  }
+}
+
+/** The replicas of a unit or of a branch's newest save, each with the revision it reported. */
+function wasmReplicas(facts: wire.WasmProgressFacts | wire.WasmCheckpointFacts): string {
+  const replicas: string[] = [];
+  for (let i = 0; i < facts.replicasLength(); i += 1) {
+    const replica = member(facts.replicas(i));
+    replicas.push(`${replica.node()}:${optionalNumber(replica.replicatedRevision())}`);
+  }
+  return replicas.join(',');
+}
+
+/** One unit's WASM guest-state counts and revisions and its latest reset. */
 function wasmUnitLines(state: wire.WasmUnitStateFacts): string[] {
   const checkpoints = member(state.checkpoints());
+  const progress = member(state.progress());
   const recoveries = member(state.recoveries());
-  const lines = [`STATE_WASM_UNIT default_generation=${state.defaultGeneration()} entries=${state.entries()} total=${checkpoints.total()} empty=${checkpoints.empty()} captured=${checkpoints.captured()} locally_durable=${checkpoints.locallyDurable()} awaiting_replicas=${checkpoints.awaitingReplicas()} replica_confirmed=${checkpoints.replicaConfirmed()} failed=${checkpoints.failed()} attempted=${recoveries.attempted()} recovered=${recoveries.recovered()} recovery_failed=${recoveries.failed()}`];
+  const lines = [`STATE_WASM_UNIT default_generation=${state.defaultGeneration()} entries=${state.entries()} total=${checkpoints.total()} empty=${checkpoints.empty()} awaiting_storage=${checkpoints.awaitingStorage()} awaiting_replicas=${checkpoints.awaitingReplicas()} failed=${checkpoints.failed()} published=${optionalNumber(progress.publishedRevision())} persisted=${optionalNumber(progress.persistedRevision())} replicas=${wasmReplicas(progress)} attempted=${recoveries.attempted()} recovered=${recoveries.recovered()} recovery_failed=${recoveries.failed()}`];
   const reset = state.reset();
   if (reset !== null) {
     let scope: string;
@@ -1791,7 +1994,7 @@ function wasmUnitLines(state: wire.WasmUnitStateFacts): string[] {
       case wire.WasmStateScope.WasmUnparametrizedScope: scope = 'unparametrized'; break;
       case wire.WasmStateScope.WasmBranchScope: {
         const value = member(reset.scope(new wire.WasmBranchScope()) as wire.WasmBranchScope | null);
-        scope = `branch:${wasmFingerprint(value.branch())}`; break;
+        scope = `branch:${branchFingerprint(value.branch())}`; break;
       }
       case wire.WasmStateScope.WasmAllBranchesScope: scope = 'all_branches'; break;
       default: throw new Error('unknown WASM reset scope');
@@ -1804,10 +2007,10 @@ function wasmUnitLines(state: wire.WasmUnitStateFacts): string[] {
 function wasmBranchLines(entry: wire.WasmBranchStateFacts): string[] {
   const lines: string[] = [];
   const fingerprint = entry.branch();
-  const branch = fingerprint === null ? 'unparametrized' : wasmFingerprint(fingerprint);
+  const branch = fingerprint === null ? 'unparametrized' : branchFingerprint(fingerprint);
   const checkpoint = entry.checkpoint();
   if (checkpoint !== null) {
-    lines.push(`STATE_WASM_CHECKPOINT branch=${branch} generation=${checkpoint.generation()} committed=${optionalNumber(checkpoint.committedRevision())} latest=${optionalNumber(checkpoint.latestRevision())} stage=${wire.WasmCheckpointStage[member(checkpoint.stage())]} required=${optionalNumber(checkpoint.requiredReplicas())} confirmed=${optionalNumber(checkpoint.confirmedReplicas())}`);
+    lines.push(`STATE_WASM_CHECKPOINT branch=${branch} generation=${checkpoint.generation()} published=${optionalNumber(checkpoint.publishedRevision())} persisted=${optionalNumber(checkpoint.persistedRevision())} replicas=${wasmReplicas(checkpoint)} latest_save_failed=${checkpoint.latestSaveFailed()}`);
   }
   const recovery = entry.recovery();
   if (recovery !== null) {
@@ -1875,7 +2078,37 @@ function stateInspectionLines(state: wire.StateInspection): string[] {
   } else throw new Error('unknown inspection entity scope');
   if (state.resultType() === wire.StateInspectionResult.StateInspectionRefused) {
     const refused = member(state.result(new wire.StateInspectionRefused()) as wire.StateInspectionRefused | null);
-    lines.push(`STATE_REFUSED ${wire.StateInspectionRejection[member(refused.reason())]}`);
+    const detail = refused.detail();
+    const base = `STATE_REFUSED ${wire.StateInspectionRejection[member(refused.reason())]}`;
+    lines.push(detail === null ? base : `${base} ${detail}`);
+    return lines;
+  }
+  if (state.resultType() === wire.StateInspectionResult.StateTablePage) {
+    const table = member(state.result(new wire.StateTablePage()) as wire.StateTablePage | null);
+    lines.push(`STATE_TABLE table=${table.name()} rows=${table.rows()} continuation=${table.continuation() ?? 'none'}`);
+    const fields: Field[] = [];
+    for (let i = 0; i < table.columnsLength(); i += 1) {
+      const column = member(table.columns(i));
+      const scope = column.scope();
+      if (scope === null || wire.StateTableColumnScope[scope] === undefined) {
+        throw new Error('state table column lacks scope');
+      }
+      const parsed = readField(member(column.field()));
+      fields.push(parsed);
+      lines.push(fieldLine(`COLUMN ${wire.StateTableColumnScope[scope]}`, parsed));
+    }
+    for (let f = 0; f < table.framesLength(); f += 1) {
+      const bytes = member(member(table.frames(f)).dataArray());
+      const buffer = frameBuffer(bytes, 'NXRB');
+      const batch = new wire.RowBatch().__init(buffer.readInt32(buffer.position()) + buffer.position(), buffer);
+      if (batch.branchKey() !== null) {
+        throw new Error('state table frame carries a branch key');
+      }
+      for (let r = 0; r < batch.rowsLength(); r += 1) {
+        const row = member(batch.rows(r));
+        lines.push(`ROW [] ${renderCells(row.cellsLength(), (i, obj) => row.cells(i, obj), fields)}`);
+      }
+    }
     return lines;
   }
   if (state.resultType() !== wire.StateInspectionResult.StateInspectionPage) throw new Error('unknown inspection result');
@@ -1974,7 +2207,7 @@ function nodeInspectionLines(value: wire.NodeInspection): string[] {
       lines.push(`NODE_HELD_MEMORY total=${member(report.total())}`);
       for (let position = 0; position < report.linesLength(); position += 1) {
         const line = member(report.lines(position));
-        lines.push(`NODE_HELD_LINE holder=${member(line.holder())} bytes=${member(line.bytes())}`);
+        lines.push(`NODE_HELD_LINE holder=${wire.NodeHeldMemoryHolder[member(line.holder())]} bytes=${member(line.bytes())}`);
       }
     } else if (row.heldMemoryType() === wire.NodeHeldMemory.NodeHeldMemoryUnavailable) {
       const unavailable = member(row.heldMemory(new wire.NodeHeldMemoryUnavailable()) as wire.NodeHeldMemoryUnavailable | null);

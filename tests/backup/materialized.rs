@@ -417,7 +417,7 @@ async fn capture_missing_materialized_state(
         relays.into_iter(),
         |node, relay| {
             let node = node.clone();
-            let query = format!("SHOW RELAY state_{relay} MATERIALIZED STATE;");
+            let query = format!("SHOW RELAY state_{relay} MATERIALIZED STATE record;");
             async move {
                 let uri = cluster.grpc_uri(node.as_str())?;
                 let options = crate::client_connect_options(&uri)?;

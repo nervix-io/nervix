@@ -15,6 +15,7 @@ use nervix_models::{
     RemoteBranchKey, Timestamp, Unit,
 };
 use rkyv::{Archive, Deserialize, Serialize};
+use thiserror::Error;
 
 use crate::{InterconnectRequest, PoolClass, RemoteOperationFailure, RequestSubquota};
 
@@ -64,6 +65,9 @@ pub struct BranchDecisionChange {
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub struct BranchTablePublication {
     pub subject: BranchPartitionSubject,
+    /// The revision the changes were made to. A view at any other one missed something, so it
+    /// needs the complete table instead.
+    pub follows: u64,
     pub version: u64,
     pub changes: Vec<BranchDecisionChange>,
 }
@@ -110,6 +114,13 @@ pub enum BranchOwnershipRequest {
         part: NodeUnitRef,
         pending_work: u64,
     },
+}
+
+/// What a partition's owner tells one follower. The placements and activity reports that wait for
+/// the owner hold shared command streams meanwhile, on every node. The owner's news travels on
+/// reserved Commands streams, so it never waits for a stream that only its own answer can free.
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub enum BranchPublicationRequest {
     /// The owner sends its committed transition to a node's one view of this partition.
     Publish(BranchTablePublication),
     /// The owner asks a follower to fetch its complete table in bounded pages before another
@@ -118,6 +129,50 @@ pub enum BranchOwnershipRequest {
         subject: BranchPartitionSubject,
         version: u64,
     },
+}
+
+impl BranchPublicationRequest {
+    /// The partition whose owner sends this news.
+    pub fn subject(&self) -> &BranchPartitionSubject {
+        match self {
+            Self::Publish(publication) => &publication.subject,
+            Self::ReplaceTable { subject, .. } => subject,
+        }
+    }
+}
+
+/// Why a node answered a question about a partition, or its owner's news, with nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Error, Archive, Serialize, Deserialize)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::error_boundary(
+        outcome,
+        reason = "the fixed wire response classifies why a node took no part in a partition's \
+                  exchange"
+    )
+)]
+pub enum BranchExchangeRefusal {
+    /// The node could not build the committed graphs and runs none. It owns no partition and
+    /// follows none, whatever the schedule says, and asking again changes nothing until it loads
+    /// its graphs. So whoever asked goes on without it, as without a node that is down.
+    #[error("the node that answered runs no graph")]
+    RunsNoGraph,
+    /// The node runs graphs, and refused or failed this operation.
+    #[error("{0}")]
+    Operation(RemoteOperationFailure),
+}
+
+/// The table a follower holds once it took an owner's news. It names what the follower has rather
+/// than what it was sent, so an owner that reads another revision here knows what is missing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
+pub struct HeldBranchTable {
+    /// The revision of the asking owner's table, absent when the follower holds none of it.
+    pub version: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
+pub struct BranchPublicationResponse {
+    pub result: Result<HeldBranchTable, BranchExchangeRefusal>,
 }
 
 /// A follower reads one bounded page while it may hold a branch placement request open. Page
@@ -138,9 +193,6 @@ pub enum BranchOwnershipAnswer {
     },
     Withdrawn,
     Reported,
-    Published {
-        version: u64,
-    },
     Table {
         version: u64,
         total: u64,
@@ -150,7 +202,7 @@ pub enum BranchOwnershipAnswer {
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
 pub struct BranchOwnershipResponse {
-    pub result: Result<BranchOwnershipAnswer, RemoteOperationFailure>,
+    pub result: Result<BranchOwnershipAnswer, BranchExchangeRefusal>,
 }
 
 impl InterconnectRequest for BranchOwnershipRequest {
@@ -158,6 +210,14 @@ impl InterconnectRequest for BranchOwnershipRequest {
 
     const NAME: &'static str = "branch_ownership";
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+}
+
+impl InterconnectRequest for BranchPublicationRequest {
+    type Response = BranchPublicationResponse;
+
+    const NAME: &'static str = "branch_publication";
+    const CLASS: PoolClass = PoolClass::Commands;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::BranchPublication;
 }
 
 impl InterconnectRequest for BranchTablePageRequest {
@@ -183,6 +243,7 @@ mod properties {
         partition: u32,
         value: i64,
         incarnation: u64,
+        follows: u64,
         revision: u64,
         request: u64,
         time: i64,
@@ -201,6 +262,16 @@ mod properties {
                     std::num::NonZeroU64::new(self.epoch.max(1)).assured("positive epoch"),
                 ),
             }
+        }
+
+        fn unit(&self) -> NodeUnitRef {
+            NodeUnitRef::new(
+                NodeRef::new(
+                    ModelKind::Parametrizer,
+                    ModelName::parse("tenants").assured("valid branch"),
+                ),
+                Unit::partition(self.partition),
+            )
         }
 
         fn key(&self) -> RemoteBranchKey {
@@ -231,6 +302,7 @@ mod properties {
             ];
             BranchTablePublication {
                 subject: self.subject(),
+                follows: self.follows,
                 version: self.revision,
                 changes: kinds
                     .into_iter()
@@ -294,16 +366,64 @@ mod properties {
                 part,
                 pending_work: self.pending,
             });
-            requests.push(BranchOwnershipRequest::Publish(self.publication()));
-            requests.push(BranchOwnershipRequest::ReplaceTable {
-                subject: self.subject(),
-                version: self.revision,
-            });
             requests
         }
 
-        fn answers(&self) -> Vec<BranchOwnershipResponse> {
+        fn publications(&self) -> Vec<BranchPublicationRequest> {
             vec![
+                BranchPublicationRequest::Publish(self.publication()),
+                BranchPublicationRequest::ReplaceTable {
+                    subject: self.subject(),
+                    version: self.revision,
+                },
+            ]
+        }
+
+        fn refusals(&self) -> Vec<BranchExchangeRefusal> {
+            let owner = ClusterNodeName::parse("node-1").assured("valid node");
+            let subjects = [
+                RemoteOperationSubject::Entity {
+                    domain: self.subject().domain,
+                    entity: self.unit().node,
+                },
+                RemoteOperationSubject::moving_unit(&self.subject().domain, self.unit(), &owner),
+                RemoteOperationSubject::MovingUnit {
+                    domain: self.subject().domain,
+                    unit: self.unit(),
+                    node: owner,
+                    claimant: Some(ClusterNodeName::parse("node-2").assured("valid node")),
+                },
+            ];
+            let mut refusals = vec![BranchExchangeRefusal::RunsNoGraph];
+            for subject in subjects {
+                refusals.push(BranchExchangeRefusal::Operation(
+                    RemoteOperationFailure::not_ready(subject),
+                ));
+            }
+            refusals
+        }
+
+        fn held_tables(&self) -> Vec<BranchPublicationResponse> {
+            let mut answers = vec![
+                BranchPublicationResponse {
+                    result: Ok(HeldBranchTable {
+                        version: Some(self.revision),
+                    }),
+                },
+                BranchPublicationResponse {
+                    result: Ok(HeldBranchTable { version: None }),
+                },
+            ];
+            for refusal in self.refusals() {
+                answers.push(BranchPublicationResponse {
+                    result: Err(refusal),
+                });
+            }
+            answers
+        }
+
+        fn answers(&self) -> Vec<BranchOwnershipResponse> {
+            let mut answers = vec![
                 BranchOwnershipResponse {
                     result: Ok(BranchOwnershipAnswer::Placed {
                         incarnation: self.incarnation,
@@ -317,11 +437,6 @@ mod properties {
                     result: Ok(BranchOwnershipAnswer::Reported),
                 },
                 BranchOwnershipResponse {
-                    result: Ok(BranchOwnershipAnswer::Published {
-                        version: self.revision,
-                    }),
-                },
-                BranchOwnershipResponse {
                     result: Ok(BranchOwnershipAnswer::Table {
                         version: self.revision,
                         total: self
@@ -332,18 +447,13 @@ mod properties {
                         entries: self.entries(),
                     }),
                 },
-                BranchOwnershipResponse {
-                    result: Err(RemoteOperationFailure::not_ready(
-                        RemoteOperationSubject::Entity {
-                            domain: self.subject().domain,
-                            entity: NodeRef::new(
-                                ModelKind::Parametrizer,
-                                ModelName::parse("tenants").assured("valid branch"),
-                            ),
-                        },
-                    )),
-                },
-            ]
+            ];
+            for refusal in self.refusals() {
+                answers.push(BranchOwnershipResponse {
+                    result: Err(refusal),
+                });
+            }
+            answers
         }
     }
 
@@ -382,6 +492,10 @@ mod properties {
                         nervix_primitives::task::consume_budget().await;
                         assert_round_trip(&executor, PoolClass::Commands, request).await;
                     }
+                    for publication in case.publications() {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_round_trip(&executor, PoolClass::Commands, publication).await;
+                    }
                     assert_round_trip(
                         &executor,
                         PoolClass::Commands,
@@ -395,6 +509,10 @@ mod properties {
                     for answer in case.answers() {
                         nervix_primitives::task::consume_budget().await;
                         assert_round_trip(&executor, PoolClass::Commands, answer).await;
+                    }
+                    for held in case.held_tables() {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_round_trip(&executor, PoolClass::Commands, held).await;
                     }
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.management_memory.reserved_bytes, 0);

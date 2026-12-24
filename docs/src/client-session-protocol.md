@@ -4,9 +4,10 @@
 
 The client session protocol is the public boundary between a client and a Nervix node. It carries
 Plexus commands and their outcomes, transaction attachment and inspection, completion and choice
-lookups, domain selection and the observations that follow it, Row subscriptions, domain clock
-attachments, producers that submit batches to client ingestors, resource uploads, backup downloads, and restore streams. The CLI, the web console, the Rust client, every host of the
-shared Rust binding, and independent implementations in other languages all speak it.
+lookups, domain selection and the observations that follow it, row subscriptions, and domain clock
+attachments. It also carries producer and consumer batches, resource uploads, backup downloads,
+and restore streams. The CLI, web console, Rust client, host bindings, and independent clients in
+other languages all speak it.
 
 The protocol owns framing, verification, the session limits, request correlation, cancellation,
 typed dispositions, the redirect to the leader, the lifecycle of a session, and delivery of the
@@ -273,10 +274,12 @@ know rather than skipping it.
 
 The conformance corpus in `crates/client-wire/conformance` pins the bytes the Rust encoder writes
 for a set of requests, replies, and events chosen to reach what live traffic does not, such as
-extreme values, nested lists, and every refusal of a domain clock attachment, together with
-`corpus.report`, the reading of those bytes that every other reader must reproduce.
+extreme values, nested lists, every refusal of a domain clock attachment, and every kind of part a
+streamed `DESCRIBE` sends before its one terminal outcome, together with `corpus.report`, the
+reading of those bytes that every other reader must reproduce.
 `just test-client-wire` checks that the checked-in bytes are exactly what the encoder writes, and
-`just update-client-wire-corpus` regenerates them for review.
+`just update-client-wire-corpus` regenerates them for review. The report prints an enumerated value
+by its schema name, so a reader that lost a value or took it for another prints a different report.
 
 The registered client representation properties also compare complete generated current values
 through the production codecs. Separate targets verify malformed bytes under fixed limits; Arrow
@@ -336,9 +339,12 @@ address and provisioned identity. The Kubernetes deployment runs the listener in
 
 The node validates the complete identity at startup, before opening its stores or listeners.
 Missing material, unreadable files, unusable PEM and mismatched keys fail startup with a typed
-cause; TLS files supplied in HTTP mode are refused. Certificates are loaded once, so rotation
-requires restarting the node. A running listener retains the loaded identity. Client trust remains
-explicit: the native client uses the supplied CA, while the browser uses its own trust store.
+cause; TLS files supplied in HTTP mode are refused. The node reads the certificate and key again
+only when SIGHUP asks it to [reload its files](node-file-reload.md), and presents
+a renewed pair to every handshake after the reload applied it, without a restart; a session already
+established keeps the identity it negotiated, and a pair that fails its checks leaves the listener
+presenting the one it had. Client trust remains explicit: the native client uses the supplied CA,
+while the browser uses its own trust store.
 
 Native listeners, console TLS and HTTPS VHOSTs capture the committed outward cipher/group policy
 for each new handshake. Changes apply without restarting them; established sessions retain their
@@ -361,9 +367,10 @@ the WebSocket connection and never carry a frame.
 
 `--web-console-advertise-addr` names the externally reachable host and port. Its advertised scheme
 is HTTPS when the HTTPS console listener is configured and HTTP otherwise. Without an explicit
-address, the HTTPS listener's address is preferred. The certificate and key are loaded once at
-startup; rotation requires a restart. Console HTTPS configuration is independent of native gRPC
-TLS configuration.
+address, the HTTPS listener's address is preferred. The certificate and key are loaded at startup
+and read again only when SIGHUP asks the node to [reload its files](node-file-reload.md);
+a renewed pair reaches every handshake after the reload applied it, without a restart. Console
+HTTPS configuration is independent of native gRPC TLS configuration.
 
 The console session is served only by the leader. A console session whose node observes that another
 node leads is ended with a `SessionEnding` whose reason is a `LeaderRedirect` naming the leader's
@@ -469,7 +476,11 @@ names.
 | The node began to stop, during an upload | `UNAVAILABLE` | — |
 | The node began to stop, during a download or a restore | `UNAVAILABLE` | Close `1001` |
 | Frame without a valid request identity | `SessionEnding` with `ProtocolViolated`, then the end of the stream | The same `SessionEnding`, then a normal close |
-| Session ended by the server | The end of the stream, with status `OK` | A normal close |
+| Graceful session ending by the server | `SessionEnding`, then status `OK` | `SessionEnding`, then a normal close |
+
+The ending describes the session. Each request's outcome comes from its own reply. See
+[Node Stop And Restart As A Client Observes Them](#node-stop-and-restart-as-a-client-observes-them)
+for what the client recovers when a node stops.
 
 ## Requests, Lanes, And Cancellation
 
@@ -699,7 +710,8 @@ timeout; such a session ends only with its transport.
 `CancelRequest` names the request identity it targets. The server answers with `CancelOutcome`:
 `Requested` when the target is in flight, or `NotInFlight` when it is not. The target still receives
 its own terminal reply: `RequestCancelled`, or its ordinary reply if it finished before the
-cancellation took hold. The two replies can arrive in either order.
+cancellation took hold or answers its cancellation itself, as a statement that changes state rows
+does. The two replies can arrive in either order.
 
 Whether a cancellation stops an effect depends on one atomic decision per request. A request admits
 itself immediately before its first effect, and a cancellation that arrives first decides the
@@ -709,6 +721,13 @@ request cancelled for good. `RequestCancelled` reports which came first:
 - **`AfterAdmission`.** The request was admitted. Cancelling ends only the wait for it. A command's
   effect continues and is recovered by its execution reference, exactly as after a lost reply; what
   an admitted cancellation leaves of the other ordered requests is described below.
+
+A `DELETE ... STATE` that began is never answered by `RequestCancelled`. Its cancellation calls the
+statement itself off: no further branch starts, a branch being changed finishes, and the reply is the
+statement's ordinary `CommandOutcome`, whose [report](#state-change-report) says what every partition
+had changed by then. One called off while its node still catches up with the cluster fails without a
+report, because it has changed nothing. A session that ends calls the statements it was still serving
+off in the same way, with nobody left to read their reply.
 
 A submitted batch cannot be cancelled: a `CancelRequest` naming it is refused with
 `InvalidRequest`, and the batch still receives its outcome, because a batch the ingestor may already
@@ -776,9 +795,9 @@ message for display, diagnostics with optional source spans, and, for a request 
 statements, the outcome of each statement in written order. It also carries the transaction this
 session is bound to while the command was served, the operation admission when the command accepted
 one operation into the transaction, the typed inspection, WASM state, or resource description a
-describing statement produced, the summary of a backup's archive or the report of a restore, and the
+describing statement produced, the summary of a backup's archive or the report of a restore, the
 [drop report or stop report](#drop-and-stop-reports) of a command that dropped entities or stopped a
-domain.
+domain, and the [state change report](#state-change-report) of a statement that changed state rows.
 
 Before interpreting any outcome, the client checks that its execution reference equals the
 request's. A matching transport request identity alone does not establish that the outcome belongs
@@ -933,8 +952,11 @@ ordinary request carries at most one persistent statement; several statements in
 form a transaction request.
 
 Reads record nothing. `SHOW`, `DESCRIBE`, `LOOKUP`, `DESCRIBE TRANSACTION`, and `SHOW TRANSACTIONS`
-accept any well-formed reference, and repeating one reads again. Uploads have an identity of their
-own and are covered in [Resource Uploads](#resource-uploads).
+accept any well-formed reference, and repeating one reads again. A `DELETE ... STATE` records nothing
+either: it is no part of any transaction, and nothing of it is kept once it is answered ([Changing
+State](./state-inspection.md#changing-state)). Repeating one runs it again, on the rows that match
+then, and the reply reports that run alone. Uploads have an identity of their own and are covered in
+[Resource Uploads](#resource-uploads).
 
 The record binds the reference to one semantic request: the authenticated owner, the request's
 domain, the expected transaction position, and a digest of what the request asks for. For an
@@ -965,7 +987,8 @@ the reply to a repetition are identical except for their origin. The record keep
 message, diagnostics, per-statement outcomes, transaction status, operation admission, the
 archive summary of a completed backup, the report of a restore, and the drop and stop reports. It
 does not keep the typed inspection, WASM state, or resource description that a describing statement
-returns, because those statements are reads and record nothing.
+returns, because those statements are reads and record nothing, nor the report of a
+`DELETE ... STATE`, which records nothing either.
 
 An execution whose attempt returns `OutcomeUnknown`, a leader redirect, or `TransactionDetached`
 stays applying. The finalization boundary returns that disposition unchanged and leaves recovery
@@ -1329,7 +1352,8 @@ answer: `SHOW CLUSTER STATUS`, `DESCRIBE CLUSTER`, `SHOW TRANSACTIONS`, `SHOW CR
 `LOOKUP`, and
 the `DESCRIBE` statements of domains, resources, endpoints, lookups, placements, UDFs, relocations,
 relays, ingestors, junctions, deduplicators, reingestors, correlators, reorderers, window
-processors, WASM processors, and emitters. Every other
+processors, WASM processors, and emitters. It also runs a `DELETE ... STATE`, which it plans against
+its own newest committed state and sends to the nodes that hold the rows. Every other
 statement needs the leader, and so do every transaction request, transaction attach and inspection,
 and uploads. A follower answers them with `LeaderRedirect` before anything is admitted, and the
 client reconnects to the leader and repeats the request. Because persistent commands and
@@ -1429,8 +1453,21 @@ belongs to it:
 5. It attaches its transaction before it repeats any command that belongs to it.
 
 The requests of steps 2 and 4 are sent before step 5 begins, not merely started, so the transaction
-can never overtake them on the ordered lane. Only then does the client repeat outstanding commands,
-each under its original execution reference and, for an append, its original expected position.
+can never overtake them on the ordered lane. A command the application sends meanwhile waits for
+them as well, because it may begin a transaction. Only then does the client repeat outstanding
+commands, each under its original execution reference and, for an append, its original expected
+position.
+
+Once the new session is open, steps 2 to 4 run to their end even when the call that opened it is
+cancelled, is dropped or reaches its deadline. Nothing the client holds is left interrupted on a
+session that goes on, and no other call opens a session meanwhile. A session that does not take one
+of these requests within the request timeout is ended, as one that leaves a request unanswered so
+long is.
+
+A session the client opens for a batch its producer still holds has no call that waits for it. The
+client then leaves step 5 to the first request whose answer depends on the transaction: a command,
+an autocomplete request, a choice lookup or a transaction inspection. That request is sent once the
+attach is answered, and a transaction that can no longer be attached is reported to its caller.
 
 The new session can still refuse a restoration, and the typed refusal says whether another attempt
 could succeed. A refusal that says the subscription or clock can never be restored as it was ends it
@@ -1482,6 +1519,10 @@ or notices keeps reading across the replacement: the interruptions mark the gap,
 new session follow them. Reading subscription or clock events opens a new session
 while one waits to be restored; reading notices never does, and waits for the session something
 else opens. A failed attempt to open one is returned to the reader, and its next read tries again.
+A producer that holds a batch the server holds nothing of opens a new session as well, without any
+call. It tries every server the client knows once, and again after a pause that grows from
+`retry_backoff` to `retry_max_backoff`, for as long as the batch waits. Such attempts run one at a
+time for the whole client.
 
 The web console follows the same order on every connection: it selects its domain, attaches the
 selected domain's clock, opens again the subscription of every tab the server had acknowledged, and
@@ -1621,9 +1662,21 @@ Plexus type has exactly one cell type, `DATETIME` travels as signed nanoseconds 
 `BYTES` travels as raw octets. The batch a client producer submits and an emitter consumer receives
 is Arrow, where a `DURATION` field is a `Duration(Nanosecond)` column of the same signed counts; a
 duration column of another unit or an integer column is another schema and is refused. The text a
-client renders a row in writes a duration as its literal, such as `"1h 30m"`. A sensitive field is
-written as `RedactedCell` in every row, whether or not it held a value, so the frame reveals neither
-the value nor its nullness. A null in a nullable field is `NullCell`; a list element is never null
+client renders a row in writes a duration as its literal, such as `"1h 30m"`. A `DECIMAL<p, s>`
+field's type is a `DecimalFieldType` naming its precision and scale, and each value travels as a
+`DecimalCell` holding only its unscaled integer, the value times ten to its scale, in two's
+complement little-endian order: 16 bytes for a precision up to 38, 32 above it. The cell repeats no
+digits, so it cannot contradict its schema; a reader combines the cell with its field's type, and
+holding a batch to its schema refuses a decimal cell of another width than its field's or with more
+digits than its precision. JSON row text writes a decimal as an unquoted number, such as `19.90`,
+with every digit of its scale. The JSON projection of a typed inspection carries the unscaled
+integer, which the section's schema scales.
+
+The batch a client producer submits and an emitter consumer receives is
+Arrow, where a decimal field is a `Decimal128` column up to 38 digits and a `Decimal256` column
+above, of exactly the field's precision and scale; a value with more digits than the precision
+refuses the batch as invalid data. A sensitive field is written as `RedactedCell` in every row,
+whether or not it held a value, so the frame reveals neither the value nor its nullness. A null in a nullable field is `NullCell`; a list element is never null
 or redacted. A null fixed array has no visible elements: physical child nulls masked by its Arrow
 validity are not encoded.
 
@@ -1671,7 +1724,8 @@ makes its `DROPPING` ones drop, while replies and session events keep flowing on
 ### Fan-Out Across Nodes
 
 The relay owner is the only fan-out source. It delivers each admitted batch to its local
-subscriptions, to every node that advertises interest in the relay, and to its runtime consumers. It
+subscriptions, to every node that advertises interest in the relay, one that has only been silent
+for a moment included, and to its runtime consumers. It
 encodes one Arrow body for the whole subscription fan-out and shares it across nodes; a node that
 also hosts a runtime consumer of the relay receives the batch once, for that consumer, and its
 subscriptions piggyback on that delivery. Each batch reaches a subscription at most once. Delivery
@@ -1715,6 +1769,7 @@ protocol reports the losses the server knows of and states which ones it cannot 
 | A batch with a row too large for a frame | `SubscriptionRowsSkipped` with `EncodingFailed` for every selected row of the batch |
 | Batches published while the subscription was opening | Not reported; they precede the subscription |
 | Batches lost in transit while relay ownership moves or a node-to-node delivery fails | Not reported; the nodes log them |
+| Batches published while the session's node is silent for longer than `NODE_UNAVAILABILITY_TIMEOUT` and then returns | Not reported; they are not sent to it. The relay owner's log says when the node left and joined. A shorter silence loses nothing: the relay waits for the node |
 | The session itself | Not reported by the server, whose session is gone; the Rust client reports an interruption of each subscription the server had not ended |
 | A restoration the new session refused | Not a server event; the Rust client reports each refused attempt with its typed cause and what it waits for before the next, and the gap lasts until an attempt succeeds. A refusal that says the relay was removed or redefined ends the subscription instead, reported as the server's `SubscriptionEnded` would be |
 
@@ -2043,8 +2098,10 @@ every batch has its outcome, or `NotOpen` when the session holds no producer by 
 message. The four outcomes keep the boundary's four facts apart:
 
 - **`NotAdmitted`.** No row entered the graph. The cause is an `InvalidBatch` defect, `Suspended`,
-  `Busy`, `Draining`, `ProducerEnded`, or `CreditExceeded`. Only `Suspended` and `Busy` are
-  temporary.
+  `Busy`, `Draining`, `ProducerEnded`, or `CreditExceeded`. `InvalidBatch` and `CreditExceeded` are
+  final for the batch. The others refuse it for the attachment's sake: after `Suspended`, `Busy` or
+  `Draining` the same batch can be admitted there once admission is open, and after any of them on
+  the producer's next attachment.
 - **`Completed`.** The batch's ingestor acknowledgement root resolved successfully.
 - **`ProcessingFailed`.** The batch was admitted and its acknowledgement failed, with `AckTimedOut`
   or `Rejected`. Some effects may have happened.
@@ -2057,8 +2114,9 @@ A transport receipt is never an outcome, and a reply is never sent before the ou
 same submission still holds buffered work. It is not a flush or drain barrier. Later submissions
 follow the configured route buffering too, so their rows can share a branch buffer with those
 remaining rows.
-The session never replays a batch: the client decides, and only a temporary refusal is safe to send
-again unchanged.
+The session never replays a batch: the client decides. A batch that was not admitted left nothing in
+the graph, so sending it again unchanged repeats nothing; one that failed or whose outcome is unknown
+may already have had effects.
 
 `ProducerAdmissionChanged` tells the client that admission is `Suspended` or `Open` again. Changes
 are coalesced, so a client that reads late receives the newest state. `ProducerEnded` carries a
@@ -2089,11 +2147,12 @@ instead of being refused. Neither the receive loop nor a producer's task ever wa
 acknowledgements, settlements, commands, subscriptions, and clock frames keep moving beside a
 producer that waits for credit.
 
-The ingestor admits a producer's batches in the order they reach it. A batch refused as `Busy` or
-`Suspended` reaches it again only when the client sends it again after the backoff, behind every
-batch the client sent in the meantime, so batches outstanding at the same time can be admitted,
-and their output delivered, in another order than they were first sent. A client that needs
-submission order keeps one batch outstanding.
+The ingestor admits a producer's batches in the order they reach it. A batch refused as `Busy`,
+`Suspended` or `Draining` reaches it again only when the client sends it again after the backoff,
+and one its attachment did not take only on the next attachment, behind every batch the client sent
+in the meantime. Batches outstanding at the same time can therefore be admitted, and their output
+delivered, in another order than they were first submitted. A client that needs submission order
+keeps one batch outstanding.
 
 ### Forwarding To The Executing Node
 
@@ -2105,32 +2164,37 @@ Interconnect](./interconnect.md#client-producer-links) owns the link. The client
 protocol either way. The executing node admits a forwarded batch only after the serving node cleared
 it, so when the link is lost, whether the executing node crashed or stopped answering, the serving
 node still knows which batches may have entered the graph. Every batch it never cleared is answered
-`NotAdmitted` with `ProducerEnded`, which the client may submit again on a new producer without
-duplicating its effects; every batch it cleared has an `OutcomeUnknown` with cause `OwnerLost`; and
-the producer then ends as `OwnerLost`. When the serving node itself is lost, its sessions end with
-it, as [When The Session Ends](#when-the-session-ends) describes.
+`NotAdmitted` with `ProducerEnded`, which the client may send again on the producer's next
+attachment without duplicating its effects; every batch it cleared has an `OutcomeUnknown` with
+cause `OwnerLost`; and the producer then ends as `OwnerLost`. When the serving node itself is lost,
+its sessions end with it, as [When The Session Ends](#when-the-session-ends) describes.
 
 ### When The Session Ends
 
-When the session ends, including because the node that serves it crashed, its producers detach:
-the executing node stops accepting their batches, drops the ones it held queued or awaiting their
-clearance without admitting them, answers nobody, and lets admitted batches finish in the graph.
-No server attachment survives the session. The Rust client retains the application's desired
-producer and its submission ledger. It reports every batch sent without an outcome as
-`OutcomeUnknown(SessionLost)` and never resends it. On a new exchange it sends a fresh
-`OpenIngestorRequest`, compares the returned `START` generation, endpoint contract, schema, policy
-and grant with the first open, then publishes the new attachment to the same producer handle. A
-different generation or contract, a removed or stopped endpoint, or an incompatible schema makes
-the handle require an explicit new open. Temporary owner and capacity refusals are sent again once
-the serving node announces them, or after the declared retry for a refusal it does not announce,
-while the new exchange lives ([Refused Opens And Their
+When the session ends, including because the node that serves it crashed, its producers detach: the
+executing node stops accepting their batches, drops the ones it held queued or awaiting their
+clearance without admitting them, answers nobody, and lets admitted batches finish in the graph. No
+server attachment survives the session. The Rust client retains the application's desired producer
+and its submission ledger. It reports every batch sent without an outcome as
+`OutcomeUnknown(SessionLost)` and never resends it. A batch the server holds nothing of stays with
+the producer: one that waited for admission, credit or its backoff, or that an attachment refused
+because it was ending. The client restores the session for it by itself and sends it once the
+producer is attached again. It reports the batch as `NotAdmitted(ProducerEnded)` only when the
+producer handle ends, or when no other session can follow: the client knows no server to open one
+on, or a [fatal client error](./client-host-bindings.md#fatal-client-errors) ended the session. On a
+new exchange it sends a fresh `OpenIngestorRequest`, compares the returned `START` generation,
+endpoint contract, schema, policy and grant with the first open, then publishes the new attachment
+to the same producer handle. A different generation or contract, a removed or stopped endpoint, or
+an incompatible schema makes the handle require an explicit new open. Temporary owner and capacity
+refusals are sent again once the serving node announces them, or after the declared retry for a
+refusal it does not announce, while the new exchange lives ([Refused Opens And Their
 Announcements](#refused-opens-and-their-announcements)). A reopening the session rejects as
 `TooManyRequestsInFlight` is sent again once one of the client's own requests is answered, and one
 rejected as `ServerBusy` after a declared retry; neither ends the handle. Meanwhile the handle stays
-restoring, and the client reports no restoration failure event for a producer or a consumer. Closing or dropping the handle fences a
-late open and releases any attachment it created. The shared binding opens producers through these
-same Rust client handles, so its hosts restore them the same way; the web console does not open
-producers.
+restoring, and the client reports no restoration failure event for a producer or a consumer. Closing
+or dropping the handle fences a late open and releases any attachment it created. The shared binding
+opens producers through these same Rust client handles, so its hosts restore them the same way; the
+web console does not open producers.
 
 A serving node whose runtime has not yet passed its process-start linearizable catch-up barrier
 refuses producer and consumer opens as `EndpointUnavailable`. Its local domain snapshot may still
@@ -2370,18 +2434,17 @@ same upload installed, so an upload that opened more than one call can report `R
 own installation. An upload whose identity nothing used before, answered by the only call it
 opened, reports `Executed`.
 
-An upload is identified by its upload identity, not by an execution reference. The identity is
-chosen by the client, at most 128 bytes of ASCII letters, digits, `-`, `_`, and `.`, and is durable
-under the key of the authenticated user, the domain, and the resource. The first complete body
+The client chooses one upload identity per logical upload. It is 1 to 128 bytes of ASCII letters,
+digits, `-`, `_`, and `.`. The durable key includes the authenticated user, domain, resource,
+and this identity. The first complete body
 admitted under a key binds it to that archive's digest and takes the next version number of the
 resource. Repeating the same identity with the same archive joins the installation or reports its
 recorded outcome, with the same version, and the reply's origin says whether this call installed it
 (`Executed`) or found it recorded (`Recovered`). The same identity with another archive fails as
 `IdentityConflict`, carrying the version already assigned to that identity and a diagnostic naming
-the digest conflict. The client must keep that identity bound to its original archive; another
-logical upload takes a fresh identity. Upload identities never expire. Because the digest is
-computed from the body, recovering an uncertain upload means sending the whole archive again; the
-protocol has no request that asks for an upload's outcome without it.
+the digest conflict. A retry keeps the identity and original archive together. A new logical
+upload takes a fresh identity. Upload identities never expire. To recover an uncertain outcome,
+send the whole archive again so the server can verify its digest.
 
 Uploads are leader operations. A follower reads the start frame, answers `LeaderRedirect`, and reads
 no chunk. The leader refuses what a stream gets wrong with a typed failure:
@@ -2657,27 +2720,26 @@ do not make it the earlier restore's recorded result.
 [Shutdown And Recovery](./shutdown.md) owns the phases of a node stop. This section describes what a
 client sees at each ending and what it recovers.
 
-**Graceful stop.** When a node begins to stop, it closes admission on its session gRPC and console
-listeners and ends the sessions they carry. Every request a session had not yet admitted is decided
-cancelled before admission and never begins an effect. Work that was admitted keeps running only
-until the node turns off, and no reply follows for it from that node: a command, a transaction
-commit or a restore then ends there, its replicated progress survives, and the leader that follows,
-or the node after its restart, continues it. A command whose node stops is never answered with a
-refusal of its own about the stop. Subscriptions and domain clock attachments stop with their
-session. Every session, native
-or console, receives `SessionEnding` with reason `ServerShuttingDown` after the control frames it
-had already queued; a native session's call then ends with status `OK`, and a console session's
-WebSocket with a normal close. An upload, a restore or a download call on the native listener ends
-at once with `UNAVAILABLE` and is not admitted, unless an upload's installation already began or a
-restore already had its whole archive; either goes on without its call. A backup download or a
-restore stream on a console WebSocket of its own ends at once with close code `1001`, and a restore
-admitted with its whole archive goes on without its call. The node keeps a gRPC connection open
-after admission closes only so that these endings reach the client: it takes no new call on it, and
-it cuts a connection still open two seconds after admission closed, which a native client that
-reads nothing sees as a transport loss. Either way the client reconnects to another node and
-repeats each outstanding command under its execution reference, which joins the admitted work or
-returns its retained outcome, and sends again each upload, restore or download whose call did not
-answer.
+**Graceful stop.** When a node stops accepting work, it ends every native and console session.
+After any control frames already queued, its last frame is `SessionEnding` with reason
+`ServerShuttingDown`. The native exchange then ends with gRPC status `OK`, and the console
+WebSocket closes normally. Subscriptions and domain clock attachments on that exchange end with it.
+The node gives a native connection the configured shutdown task grace period to deliver the ending
+(two seconds by default), then cuts connections that are still open. A client that cannot read the
+ending observes a transport loss.
+
+Requests still waiting for admission are cancelled before they can take effect. An admitted
+command or transaction commit can keep running after the exchange ends. If it is still running
+when the node goes away, the next leader or the restarted node resumes it from replicated progress.
+After either kind of session ending, a client recovers an unanswered command under its original
+execution reference. It can join work already admitted or read its retained outcome.
+
+Separate gRPC upload, restore, and backup download calls end at once with `UNAVAILABLE`.
+Separate console backup download and restore connections close with code `1001`. An upload
+whose installation began, or a restore admitted with its whole archive, continues without its
+call. The client retries an unanswered upload or restore under the same upload identity or
+execution reference, or fetches a backup using its original backup execution reference. The shutdown
+[operational sequence](./shutdown.md#stopping-intake) describes listener admission and teardown.
 
 The shutdown outlines in `session_protocol.feature` verify both client observations on one and
 three nodes. Reading clients receive their ending and an `OK` end of call, including while an
@@ -2941,6 +3003,10 @@ The protocol makes a client's view of its own work explicit rather than inferred
 - **Leadership.** `LeadershipObserved` tells every session which node leads and where to reach it.
   `LeaderWriteReady` tells native sessions when their serving leader can write again after
   refusing a write. `SHOW CLUSTER STATUS` shows each node's availability.
+- **Authentication and traffic.** The serving node counts authentication attempts by transport and
+  outcome. Its traffic metrics cover sessions, requests, rejections, cancellations and transfer
+  parts. [Client Traffic](./metrics-and-observability.md#client-traffic) owns the metric names and
+  labels.
 - **Producers.** A client learns every batch's outcome and every admission change and end of its
   producers. `SHOW INGESTORS` and `DESCRIBE INGESTOR` show each client ingestor's attached and
   forwarded producers, its outstanding batches and bytes, and the batches holding its window, and
@@ -2960,14 +3026,9 @@ does not fit a frame, a failed revert at a clean close, a failed remote subscrip
 credentials a listener judged and refused are logged at `warn`. A failed revert at a clean close names its transaction and renders the
 revert's whole cause chain, so a lease the leader could not confirm, a lost leadership and a
 storage failure read differently. Session opening and closing, individual requests, and rows are
-not logged, and no log line carries a payload value. Each node exports the traffic its client
-listeners carry: the sessions it serves and has served, the requests they decode by kind, the
-rejections and cancellations that end requests, the transfer parts of large replies, and the
-authentication attempts it judged by outcome, each by transport; see
-[Client Traffic](./metrics-and-observability.md#client-traffic). They count traffic and carry no
-session, request, execution or user identity, so a client that pairs its own replies with its
-requests still logs their identities itself. Producer counts are exported by the node that
-executes the client ingestor, not per session.
+not logged, and no log line carries a payload value. Traffic metrics carry no session, request,
+execution or user identity. A client that pairs its own replies with its requests logs those
+identities itself. The node that executes the client ingestor exports its producer counts.
 
 ## Retained Subscription And Producer Dependencies
 
@@ -3046,21 +3107,46 @@ The JSON projection names the verdict `lost`: `null`, or an object with `incarna
 A row of a live node carries its `held_memory`, which the answering node asked that node for when
 the command ran: a `NodeHeldMemoryReport` with the required total and a line, holder and bytes, for
 each kind of holder the node reported (`Ingest`, `Buffers`, `Relays`, `WaitingForRoom`,
-`Deliveries`, `Emitters`, `Generators`), or a `NodeHeldMemoryUnavailable` with the reason, display
-text only, when the node gave no figures. The total counts a buffer that batches share once; a line
-counts what holders of its kind hold now, so a batch that two kinds hold counts in both and the lines
-need not add up to the total. A row of a node that is not live carries none. The JSON projection
+`Deliveries`, `Emitters`, `Generators`, `State`, `Sessions`, `Runs`, `Guests`), or a
+`NodeHeldMemoryUnavailable` with the reason, display text only, when the node gave no figures. The
+total counts a buffer that batches share once; a line counts what holders of its kind hold now, so a
+batch that two kinds hold counts in both and the lines need not add up to the total. `State` counts
+what stateful processors, materialized relays and loaded lookup tables keep; `Sessions` the
+inferencers' loaded model sessions, each once on the node; `Runs` the working memory of model runs
+in progress; and `Guests` the linear memory and tables of WASM guests. A row of a node that is not
+live carries none. The JSON projection
 names it `held_memory`: `null`, `{"Reported":{"total_bytes":…,"lines":[{"holder":…,"bytes":…}]}}` or
-`{"Unavailable":{"reason":…}}`. A decoder accepts lines of any holder it knows in any order.
+`{"Unavailable":{"reason":…}}`, with each `holder` under its schema name, such as `"State"`. A
+decoder accepts lines of any holder it knows in any order.
 
 Typed property choices preserve the differences between a detected value, no GPU device and an
 undetected value with its recorded reason. The GPU inventory retains its per-device model and
-memory detections and driver detection. The ONNX Runtime observation retains its version,
-execution-provider list and CUDA registration state. The decoder validates required flags and
+memory detections and driver detection. The ONNX Runtime observation is the runtime the node
+loaded at startup, which every running node has: it retains its version and execution-provider
+list, each detected or undetected with its reason, and its CUDA registration state. The decoder validates required flags and
 properties, declared choices, unique names, and the bounds of each record and of the reply. An
 empty successful result still carries its envelope. A selector that fails while evaluating one
 node's record excludes that node and includes its diagnostic with the successful outcome.
 Large replies use the ordinary reply-transfer and `ReplyTooLarge` contracts.
+
+## Cluster Status
+
+A `SHOW CLUSTER STATUS` command returns `CommandOutcome.cluster_status`, which says what the status
+says of the node that answered: its required `node` name and its required `graphs`. What the status
+says of the cluster is in the message text only.
+
+`NodeGraphs.loaded_revision` is the runtime revision whose committed graphs the node loaded last. It
+is absent while the node has loaded none since it started, and then the node runs no graph; a
+present zero is a revision. `NodeGraphs.refused` is present while the newest revision the node tried
+does not build on it: `RefusedGraphs` names that `revision`, the first `domain` in name order that
+does not build, and the `reason` as the node describes it, display text only. A node loads the
+graphs of every domain of one revision together, so a refusal keeps it from loading the healthy
+domains of that revision too. A node with a loaded revision and a refusal still runs the graphs of
+the loaded one. Both revisions are unsigned 64-bit integers. [The Registry
+View](control-plane.md#the-registry-view) owns when a node loads its graphs.
+
+The JSON projection is `{"node":…,"graphs":{"loaded_revision":…,"refused":…}}`, with `null` for an
+absent revision or refusal, and `{"revision":…,"domain":…,"reason":…}` for a refusal.
 
 ## Drop And Stop Reports
 
@@ -3109,17 +3195,73 @@ discards, and [Stopping A Domain](domains-and-time.md#stopping-a-domain) what a 
 unsigned 64-bit integers, and large reports use the ordinary reply-transfer and `ReplyTooLarge`
 contracts.
 
+## State Change Report
+
+`CommandOutcome.state_change` carries a `StateChangeReport` when the command was a `DELETE ... STATE`
+that began, whatever its disposition: `CommandCompleted` when every partition was changed as the
+statement asks, and `RequestFailed` when the statement was cancelled or a branch could not be changed.
+What the report counts as changed stays changed in both cases. A statement refused before it changed
+anything carries none. Nor does one called off while its node still catches up with the cluster, which
+has changed nothing either, or any other command. [Changing
+State](./state-inspection.md#changing-state) owns what the statement does and what its counts mean.
+
+The report names the changed graph node in `entity`, the state table by the name its statements use in
+`state_table`, and the `operation`. `partitions` lists every unit of the graph node once, in ascending
+unit order: a `PlacementUnit`, which is unnumbered for a graph node that runs as one unit, the counts
+`branches_examined`, `branches_changed`, `rows_changed` and `rows_in_flight`, and exactly one
+`outcome`:
+
+| Outcome | Meaning |
+| --- | --- |
+| `PartitionChangeApplied` | Every branch of the partition was changed as the statement asks. |
+| `PartitionChangeCancelled` | The statement ended before it reached every branch. `cause` is `Requested` for a cancelled request or an ended session, `LimitPassed` for the statement's `CANCEL AFTER`, or `TargetChanged` for a committed change that redefined or removed the graph node or its partitions. |
+| `PartitionChangeFailed` | At least one branch could not be changed, and `failure` is the reason of the first such branch. The other branches were changed. With the reason `Refused` the partition's node refused the change, so the counts say how far it came and no branch is named for it. |
+
+`failed_branches` names the first hundred branches on which the change went wrong, in ascending order
+of their unit and then of their fingerprint, and `failed_branches_not_shown` counts the others. A
+branch key can be sensitive, so a branch is named by its 32-byte fingerprint only, which is absent on a
+graph node without branches. Its `failure` is `ConditionFailed` when the condition could not be
+evaluated on one of its rows, `RowsTooLarge` when a row needs more memory for the condition than the
+node can ever give one evaluation, or `Interrupted` when the branch's task ended before the change was
+done. A branch with either of the first two reasons kept all of its rows.
+
+The message is rendered from the same value, so a client reads the tables and shows the message. The
+receiver refuses a table the entity's kind does not have, a unit or a failed branch out of order or
+listed twice, a partition without its outcome, an undeclared value, more than a hundred named
+branches, and a count of branches not shown beside fewer than a hundred named ones. Counts use
+unsigned 64-bit integers.
+
 ## State Inspection Envelope
 
 `CommandOutcome.state` carries `StateInspection`, independently of the display message. [State
-Inspection](./state-inspection.md) owns what a read means: how it is answered, its counts, origins,
-continuations, refusals and bounds; this section owns its wire form. Its result
-is exactly one `Page` or `Rejected` value. A page contains complete counts, unit count, ordered unit
-entries and an optional continuation. Unit entries preserve execution identity, owner, replicas,
-process-bound read origin, complete counts and named sections. A section carries the shared
-`RowSchema`, bounded `NXRB` RowBatch frames, omitted-row count and optional positional watermark
-indices. Watermarks are distinct, non-sensitive datetime columns. Frames conform to their section
-schema, keep branch keys and redaction, and share the verified outer reply's backing bytes.
+Inspection](./state-inspection.md) owns what a read means: how it is answered, its tables, counts,
+origins, continuations, refusals and bounds; this section owns its wire form. Its result
+is exactly one `Page` (`StateInspectionPage`), `Table` (`StateTablePage`), or `Rejected`
+(`StateInspectionRefused`) value.
+
+`StateTablePage` answers `SHOW ... STATE <table>` for materialized relays, deduplicators,
+reorderers, correlators, window processors and inferencers. It carries the table `name`, an
+ordered list of `StateTableColumn` values (each pairing `StateTableColumnScope` — `Partition`,
+`Branch`, `State` or `OrderingKey` — with its unmodified `RowField`, rendered as `partition`,
+`branch.<field>`, `state.<column>` or `ordering_key.<field>`), bounded unparametrized `NXRB`
+RowBatch `frames` conforming positionally to those columns, `rows` counting the rows returned in
+this page, and an optional `continuation`. Columns appear in scope order (`Partition` -> `Branch`
+-> `State` -> `OrderingKey`) with unique names within each scope, so a column of one scope may share
+its name with a column of another; unparametrized nodes carry no `Partition` or `Branch` columns.
+Only a reorderer's `pending` table carries `OrderingKey` columns: the fields of the key each held
+row is ordered by, in the key schema's order.
+
+`StateInspectionPage` answers `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and `SHOW WASM PROCESSOR ...
+STATE`. It contains complete counts, unit count, ordered unit entries and an optional continuation.
+Unit entries preserve execution identity, owner, replicas, process-bound read origin, complete
+counts and named sections. A section carries the shared `RowSchema`, bounded `NXRB` RowBatch
+frames, omitted-row count and optional positional watermark indices. Watermarks are distinct,
+non-sensitive datetime columns. Frames conform to their section schema, keep branch keys and
+redaction, and share the verified outer reply's backing bytes.
+
+`StateInspectionRefused` carries the typed `StateInspectionRejection` `reason` and an optional
+human-readable `detail` (for example the offered table names on `UnknownTable` or column names on
+`UnknownColumn`).
 
 The entity is a typed choice between a domain node, the cluster license and the cluster's waiting
 operations. A domain-node entity
@@ -3145,18 +3287,15 @@ null for an unlimited quota, usage at the start and a boolean acknowledgement. I
 retain full timestamp precision. Counts include the rows of all three sections, and a client
 preserves every section through the generic inspection contract.
 
-Stateful processor reads use the same envelope. Deduplicators publish `keys`; windows publish
-retained `rows` plus per-branch `header` and `accumulators` sections. Window metadata consumes
-reply bytes and sections, while complete row counts, `LIMIT` and continuation offsets refer only
-to retained inputs. Metadata can therefore be present when no input is retained. The
-[processor inspection sections](./processors.md#inspect-retained-window-state) define their fields.
-
-For `SHOW INFERENCER ... STATE`, `header` frames contain branch lifecycle and
-checkpoint progress, and `tensor_1` onwards contain the declared ports, `VEC<U64>` shape and
-bit-exact `VEC<F32>` values. Any sensitive input or key makes the complete values cell redacted.
-Tensor rows consume the row limit; header metadata consumes bytes and sections only. Section
-names and schemas follow [inference inspection](processors.md#inspect-carried-inference-state).
-All clients preserve these sections through the existing generic inspection surface.
+Stateful processor reads use `StateTablePage` on the same envelope. Deduplicators offer `keys`;
+reorderers offer `pending`; correlators offer `left` and `right`; windows offer `rows`, `header`
+and `accumulators`; inferencers offer `header` and `state`. Each statement names one table and
+optional `WHERE` condition. An inferencer's `state` table has one row per branch with one column
+per state schema field, typed as the schema declares it, with bit-exact `F32` values. A field
+declared sensitive is a redacted cell, and any sensitive input or key redacts every field's
+cell. The [processor inspection tables](./processors.md#inspect-retained-window-state) define
+each table's columns. All clients preserve both `StateTablePage` and `StateInspectionPage`
+through their typed inspection surface.
 
 A `DESCRIBE` of a deduplicator, window processor, reorderer, correlator, inferencer or materialized
 relay delivers typed `DescribeRecord` responses under the command's request ID before its one
@@ -3164,13 +3303,15 @@ terminal `CommandOutcome`, in the order its parts became ready. `DescribeStarted
 node, the zero-based statement index, how many units will report and the lines of the description
 that need no owner. Each `DescribeUnitRecord` gives a unit's `PlacementUnit`, its owner when it has
 one, the `DescribeUnitResult` union (`StateInspectionCounts`, an inferencer's `InferencerUnitFacts`
-with each scheduled replica's `InferencerReplicaFacts`, or the `StateInspectionRefused` that takes
-their place) and the lines a reader prints for it; units arrive as their owners answer, in no fixed
-order, and a later record for a unit replaces an earlier one. `DescribeMetricsRecord` carries the
-metrics lines the owners reported. The terminal outcome's message is the complete description, units
-in unit order, so a client that ignores the records loses nothing. Such a `DESCRIBE` has no time
-limit and never admits itself, so a `CancelRequest` always stops it, answered as cancelled before
-admission. The records' lines are a presentation; a client reads the typed facts.
+with its state, the loaded model sessions its branches run and the native memory they hold, the
+working memory of their runs in progress and each scheduled replica's
+`InferencerReplicaFacts`, or the `StateInspectionRefused` that takes their place) and the lines a
+reader prints for it; units arrive as their owners answer, in no fixed order, and a later record for
+a unit replaces an earlier one. `DescribeMetricsRecord` carries the metrics lines the owners
+reported. The terminal outcome's message is the complete description, units in unit order, so a
+client that ignores the records loses nothing. Such a `DESCRIBE` has no time limit and never admits
+itself, so a `CancelRequest` always stops it, answered as cancelled before admission. The records'
+lines are a presentation; a client reads the typed facts.
 
 `StateInspectionCounts` carries the optional `resident_memory` table in both inspection
 envelopes and typed description records. Its two unsigned byte counts describe private state
@@ -3200,12 +3341,15 @@ describe the complete facts for each unit:
 the default generation, the latest reset as `WasmResetFacts` (request reference, the `WasmStateScope`
 union of `WasmUnparametrizedScope`, `WasmBranchScope` with its 32-byte `Fingerprint` and
 `WasmAllBranchesScope`, phase, reason, published generation and readiness), the complete entry
-count, `WasmCheckpointCounts` and `WasmRecoveryCounts`, and the returned `WasmBranchStateFacts` in
-strictly increasing branch order. An entry's absent `branch` is the unparametrized execution; it carries
-a `WasmCheckpointFacts` (generation, optional committed and latest revisions, stage and optional
-required and confirmed replica counts), a `WasmRecoveryFacts` (refused generation, rejection,
-request reference and outcome) or both, never neither. An entry with a checkpoint also carries a
-`WasmGuestStateDescription`: the generation and optional committed revision the scratch render
+count, `WasmCheckpointCounts`, `WasmProgressFacts` and `WasmRecoveryCounts`, and the returned
+`WasmBranchStateFacts` in strictly increasing branch order. `WasmProgressFacts` holds the newest
+published and persisted revisions among the selected branches and one `WasmReplicaFacts` for each
+scheduled replica, its node and the newest revision it reported. An entry's absent `branch` is the
+unparametrized execution; it carries a `WasmCheckpointFacts` (generation, the branch's own published
+and persisted revisions and `WasmReplicaFacts`, and whether its latest save failed), a
+`WasmRecoveryFacts` (refused generation, rejection, request reference and outcome) or both, never
+neither. A revision that does not exist yet is absent. An entry with a checkpoint also carries a
+`WasmGuestStateDescription`: the generation and optional revision the scratch render
 restored, and the `WasmGuestStateRender` union of `WasmGuestStateSections`, each
 `WasmGuestStateSection` with its name, its `RowField`s and its row count, or
 `WasmGuestStateRenderFailure` with its `WasmGuestStateRenderStage` and diagnostic. Guest state is
@@ -3226,13 +3370,13 @@ Embedded frames use the session transfer bound; transport frames still obey the 
 bound and the ordinary reply-transfer protocol. The service checks the complete typed outcome plus
 its requested rendering against the actual session limits before publication. Bound overflow yields
 an unsuccessful typed `ReplyTooLarge` inspection in the requested format. Cancellation and the
-single-terminal reply gate still govern that outcome. Other typed reasons are `UnknownEntity`,
-`NotMaterialized`, `InvalidSelection`, `InvalidLimit`, `StaleContinuation`, `OwnerUnavailable`,
-`NotReady` and `Deadline`.
+single-terminal reply gate still govern that outcome. Other typed reasons are `UnknownEntity`, `NotMaterialized`, `InvalidSelection`, `InvalidLimit`,
+`StaleContinuation`, `OwnerUnavailable`, `NotReady`, `Deadline`, `UnknownTable`, `UnknownColumn`,
+and `InvalidCondition`.
 
 The JSON projection preserves cell types: integer values, float bits, datetime nanoseconds, duration
 nanoseconds, base64 bytes, nested typed lists, null and redacted cells. Counts and origin fields
-remain structural metadata; WASM stages, phases, reasons, readiness, rejections, outcomes and render
+remain structural metadata; WASM phases, reasons, readiness, rejections, outcomes and render
 stages render as snake-case strings and reset scopes as `{"kind": ..., "branch": ...}`, and a
 guest-state description's fields carry their Plexus type text. See [Inspect Materialized
 State](./relay.md#inspect-materialized-state) and [WASM State And

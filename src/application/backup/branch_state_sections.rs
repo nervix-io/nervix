@@ -53,10 +53,12 @@ impl SessionServiceImpl {
         if captured.is_empty() {
             return Ok(staged);
         }
-        let models = self
-            .inner
-            .registry
-            .transaction_planning_models(&request.domain);
+        // The schemas come from the Models of the same configuration capture the cut placed its
+        // units by.
+        let models = match scheduled {
+            Some(scheduled) => scheduled.schedule.models(),
+            None => nervix_models::ModelIndex::new(),
+        };
         let schemas =
             BranchStateSchemas::resolve(&request.domain, &models).change_context_lazy(|| {
                 failure_context(&request.domain, "backup state section operation failed")
@@ -76,7 +78,7 @@ impl SessionServiceImpl {
             let sections = match captured.state {
                 CapturedBranchStateKind::Inferencer(_)
                 | CapturedBranchStateKind::StoredInferencer(_) => {
-                    self.stage_inferencer_sections(executor, captured, node, request)
+                    self.stage_inferencer_sections(executor, captured, node, scheduled, request)
                         .await?
                 }
                 CapturedBranchStateKind::Deduplicator(_)

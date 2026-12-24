@@ -380,6 +380,42 @@ enum SchemaFieldContext {
     Wire(ModelKind, WireSchemaName),
 }
 
+/// The schema whose fields a `ref:schema_field` position names: the schema an `ALTER` alters, or the
+/// state schema a `CREATE INFERENCER` names before its `INITIALIZE` and `SAVE` entries.
+fn schema_field_context(tokens: &[Token]) -> Option<SchemaFieldContext> {
+    alter_schema_context(tokens).or_else(|| inferencer_state_schema(tokens))
+}
+
+/// The schema `STATE SCHEMA` names in the inferencer statement being written, once it is written.
+fn inferencer_state_schema(tokens: &[Token]) -> Option<SchemaFieldContext> {
+    kw(Keyword::Create)
+        .ignore_then(if_not_exists_clause())
+        .ignore_then(kw(Keyword::Inferencer))
+        .then_ignore(any().repeated())
+        .then_ignore(end())
+        .parse(tokens)
+        .into_output()?;
+    let name = tokens.windows(3).find_map(|window| match window {
+        [
+            Token::Word(Word::KnownWord {
+                iden: Keyword::State,
+                ..
+            }),
+            Token::Word(Word::KnownWord {
+                iden: Keyword::Schema,
+                ..
+            }),
+            name,
+        ] => Some(name),
+        _ => None,
+    })?;
+    schema_name()
+        .then_ignore(end())
+        .parse(std::slice::from_ref(name))
+        .into_output()
+        .map(SchemaFieldContext::Schema)
+}
+
 fn alter_schema_context(tokens: &[Token]) -> Option<SchemaFieldContext> {
     let internal = kw(Keyword::Schema)
         .ignore_then(schema_name())
@@ -526,7 +562,7 @@ impl ClientStatementGrammar {
     /// of its expressions and fields, are built for each completion.
     pub fn suggest_expectations(&self, input: &str, cursor: usize) -> Vec<CompletionExpectation> {
         let (labels, tokens) = self.completion(input, cursor);
-        let schema = alter_schema_context(&tokens);
+        let schema = schema_field_context(&tokens);
         let expression = expression_completion::ExpressionCompletion::new(&tokens);
         let source = expression.ingestor_reference();
         let references = reference_completion::ReferenceCompletion::new(&tokens, &labels);
@@ -880,9 +916,9 @@ mod tests {
         expect(
             "ALTER DEDUPLICATOR unique_orders SET DEDUPLICATE ON SCHEMA remembered SET order_id = \
              input.",
-            SemanticReference::DeduplicatorInputField(
+            SemanticReference::KeyInputField(nervix_models::KeyedProcessor::Deduplicator(
                 nervix_models::DeduplicatorName::parse("unique_orders").expect("deduplicator name"),
-            ),
+            )),
         );
         let route = format!(
             "{create} remembered INHERIT ALL MAX TIME 1m UNPARAMETRIZED TO outgoing SET value = \
@@ -897,6 +933,64 @@ mod tests {
                         CompletionExpectation::Semantic(SemanticReference::SchemaField(_))
                     )
                 })
+        );
+    }
+
+    #[test]
+    fn named_reorderer_completion_uses_the_key_schema_and_input_relay() {
+        let expect = |text: &str, reference| {
+            assert!(
+                suggest_client_expectations(text, text.len())
+                    .contains(&CompletionExpectation::Semantic(reference),),
+                "{text}"
+            );
+        };
+        let schema =
+            SemanticReference::SchemaField(SchemaName::parse("event_order").expect("schema name"));
+        let incoming =
+            SemanticReference::RelayField(RelayName::parse("incoming").expect("relay name"));
+        let create = "CREATE REORDERER held_events FROM incoming BY SCHEMA";
+        expect(
+            &format!("{create} "),
+            SemanticReference::Model(ModelKind::Schema),
+        );
+        expect(&format!("{create} event_order SET "), schema.clone());
+        expect(
+            &format!("{create} event_order SET sequence = input."),
+            incoming.clone(),
+        );
+        expect(&format!("{create} event_order INHERIT "), incoming.clone());
+        expect(
+            &format!("{create} event_order INHERIT priority SET "),
+            schema.clone(),
+        );
+        expect(
+            &format!("{create} event_order SET sequence = input.id, copy = output."),
+            schema,
+        );
+        expect(
+            &format!("{create} event_order INHERIT priority MAX TIME 1m PARAMETRIZED BY "),
+            SemanticReference::Model(ModelKind::Parametrizer),
+        );
+        expect(
+            "ALTER REORDERER held_events SET BY SCHEMA event_order SET sequence = input.",
+            SemanticReference::KeyInputField(nervix_models::KeyedProcessor::Reorderer(
+                nervix_models::ReordererName::parse("held_events").expect("reorderer name"),
+            )),
+        );
+        let route = format!(
+            "{create} event_order INHERIT ALL MAX TIME 1m UNPARAMETRIZED TO outgoing SET value = \
+             output."
+        );
+        let route_expectations = suggest_client_expectations(&route, route.len());
+        assert!(
+            !route_expectations.iter().any(|candidate| {
+                matches!(
+                    candidate,
+                    CompletionExpectation::Semantic(SemanticReference::SchemaField(_))
+                )
+            }),
+            "a route's output is its relay, not the key: {route_expectations:?}"
         );
     }
 
@@ -1552,24 +1646,39 @@ mod tests {
         assert_eq!(parsed.len(), 2);
     }
 
+    /// Parse an example script and lower each window route against the schema of the relay it
+    /// writes, which the script declares before the window.
     fn parse_example_script(name: &str, source: &str) {
         let statements = parse_client_statement_sources(source)
             .unwrap_or_else(|error| panic!("{name} example should parse: {error:?}"));
+        let mut schemas = std::collections::BTreeMap::new();
+        let mut relays = std::collections::BTreeMap::new();
         for statement in &statements {
-            if let ClientStatement::Server(nervix_models::Statement::Create(create)) =
+            let ClientStatement::Server(nervix_models::Statement::Create(create)) =
                 &statement.statement
-                && let nervix_models::Model::WindowProcessor(window_processor) =
-                    create.body.as_ref()
-            {
-                for output in window_processor.output_routes.outputs() {
-                    nervix_vm::window::lower_window_assignments(
-                        &output.construction,
-                        &nervix_models::SchemaField::arrow_schema(&[]),
-                    )
-                    .unwrap_or_else(|error| {
-                        panic!("{name} window aggregate should lower: {error}")
-                    });
+            else {
+                continue;
+            };
+            match create.body.as_ref() {
+                nervix_models::Model::Schema(schema) => {
+                    schemas.insert(schema.name.clone(), schema.fields.clone());
                 }
+                nervix_models::Model::Relay(relay) => {
+                    relays.insert(relay.name.clone(), relay.schema.clone());
+                }
+                nervix_models::Model::WindowProcessor(window_processor) => {
+                    for output in window_processor.output_routes.outputs() {
+                        let fields = &schemas[&relays[&output.relay]];
+                        nervix_vm::window::lower_window_assignments(
+                            &output.construction,
+                            &nervix_models::SchemaField::arrow_schema(fields),
+                        )
+                        .unwrap_or_else(|error| {
+                            panic!("{name} window aggregate should lower: {error}")
+                        });
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1665,7 +1774,15 @@ mod tests {
             "SHOW PLACEMENTS;",
             "SHOW CLUSTER STATUS;",
             "SHOW TRANSACTIONS;",
-            "SHOW RELAY orders MATERIALIZED STATE;",
+            "SHOW RELAY orders MATERIALIZED STATE record;",
+            "SHOW RELAY orders MATERIALIZED STATE record WHERE partition = 0 AND branch.tenant = \
+             'acme' AND state.amount > 10 LIMIT 5 FORMAT JSON;",
+            "SHOW DEDUPLICATOR seen STATE keys WHERE state.txn_id = 21234;",
+            "SHOW WINDOW PROCESSOR latency STATE rows WHERE partition = 3 AND state.latency > \
+             1000;",
+            "DELETE DEDUPLICATOR seen STATE keys WHERE state.txn_id = 21234;",
+            "DELETE RELAY orders MATERIALIZED STATE record WHERE branch.tenant = 'acme' CANCEL \
+             AFTER 30s;",
             "LOOKUP sites KEY 'edge-7';",
             "ALTER PLACEMENT scoring SET RANK 2;",
             "ALTER PLACEMENT scoring SET POLICY NEUTRAL, DROP RANK;",
@@ -1892,6 +2009,210 @@ mod tests {
         ] {
             let (_, found) = fragment_at_marker(input);
             assert_eq!(found, None, "{input:?} is not a local path");
+        }
+    }
+
+    #[test]
+    fn state_table_completion_offers_tables_and_three_where_scopes() {
+        use meticulous::ResultExt as _;
+        use nervix_models::{
+            BuiltinFunctionScope, FieldName, RelayName, SemanticReference, StateInspectedProcessor,
+            StateTableTarget, WindowProcessorName,
+        };
+
+        let table_cases = [
+            (
+                "SHOW RELAY events MATERIALIZED STATE ",
+                vec![CompletionExpectation::Literal("record".to_string())],
+            ),
+            (
+                "SHOW DEDUPLICATOR seen STATE ",
+                vec![CompletionExpectation::Literal("keys".to_string())],
+            ),
+            (
+                "SHOW REORDERER held STATE ",
+                vec![CompletionExpectation::Literal("pending".to_string())],
+            ),
+            (
+                "SHOW CORRELATOR settle STATE ",
+                vec![
+                    CompletionExpectation::Literal("left".to_string()),
+                    CompletionExpectation::Literal("right".to_string()),
+                ],
+            ),
+            (
+                "SHOW WINDOW PROCESSOR latency STATE ",
+                vec![
+                    CompletionExpectation::Literal("accumulators".to_string()),
+                    CompletionExpectation::Literal("header".to_string()),
+                    CompletionExpectation::Literal("rows".to_string()),
+                ],
+            ),
+            (
+                "SHOW INFERENCER score STATE ",
+                vec![
+                    CompletionExpectation::Literal("header".to_string()),
+                    CompletionExpectation::Literal("state".to_string()),
+                ],
+            ),
+        ];
+        for (input, expected) in table_cases {
+            let suggestions = suggest_client_expectations(input, input.len());
+            for item in expected {
+                assert!(
+                    suggestions.contains(&item),
+                    "{input:?} should offer {item:?}, got {suggestions:?}"
+                );
+            }
+        }
+
+        // WHERE start offers partition, branch., state., and ordinary builtins; UDF:: offers UDFs.
+        let where_input = "SHOW DEDUPLICATOR seen STATE keys WHERE ";
+        let where_suggestions = suggest_client_expectations(where_input, where_input.len());
+        for expected in [
+            CompletionExpectation::Literal("partition".to_string()),
+            CompletionExpectation::Literal("branch.".to_string()),
+            CompletionExpectation::Literal("state.".to_string()),
+            CompletionExpectation::Semantic(SemanticReference::BuiltinFunction(
+                BuiltinFunctionScope::Ordinary,
+            )),
+        ] {
+            assert!(
+                where_suggestions.contains(&expected),
+                "{where_input:?} should offer {expected:?}, got {where_suggestions:?}"
+            );
+        }
+        // A change offers only the tables that accept it, and filters rows with the same scopes.
+        for (input, offered) in [
+            ("DELETE RELAY events MATERIALIZED STATE ", vec!["record"]),
+            ("DELETE DEDUPLICATOR seen STATE ", vec!["keys"]),
+            ("DELETE REORDERER held STATE ", Vec::new()),
+            ("DELETE CORRELATOR settle STATE ", Vec::new()),
+            ("DELETE WINDOW PROCESSOR latency STATE ", Vec::new()),
+            ("DELETE INFERENCER score STATE ", Vec::new()),
+        ] {
+            let mut tables = Vec::new();
+            for offer in offered {
+                tables.push(CompletionExpectation::Literal(offer.to_string()));
+            }
+            assert_eq!(
+                suggest_client_expectations(input, input.len()),
+                tables,
+                "{input:?}"
+            );
+        }
+        let delete_input = "DELETE DEDUPLICATOR seen STATE keys WHERE ";
+        assert_eq!(
+            suggest_client_expectations(delete_input, delete_input.len()),
+            where_suggestions,
+            "a delete selects rows with what a read filters by"
+        );
+        for (input, offered) in [
+            (
+                "DELETE DEDUPLICATOR seen STATE keys ",
+                vec![";", "CANCEL AFTER", "WHERE"],
+            ),
+            (
+                "DELETE DEDUPLICATOR seen STATE keys WHERE state.txn_id = 1 ",
+                vec![";", "CANCEL AFTER"],
+            ),
+        ] {
+            assert_eq!(
+                suggest_client_statement(input, input.len()),
+                offered,
+                "{input:?}"
+            );
+        }
+
+        let udf_input = "SHOW DEDUPLICATOR seen STATE keys WHERE UDF::";
+        assert!(
+            suggest_client_expectations(udf_input, udf_input.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::Model(ModelKind::Udf))
+            ),
+            "{udf_input:?} should offer UDF names"
+        );
+
+        // branch. and state. resolve against the inspected entity and table.
+        let target_relay = StateTableTarget::MaterializedRelay(
+            RelayName::parse("events").assured("valid relay name"),
+        );
+        let branch_input = "SHOW RELAY events MATERIALIZED STATE record WHERE branch.";
+        assert!(
+            suggest_client_expectations(branch_input, branch_input.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableBranchField(
+                    target_relay.clone(),
+                ))
+            )
+        );
+        let state_input = "SHOW RELAY events MATERIALIZED STATE record WHERE state.";
+        assert!(
+            suggest_client_expectations(state_input, state_input.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableColumn {
+                    target: target_relay,
+                    table: FieldName::parse("record").assured("valid table name"),
+                })
+            )
+        );
+
+        // Only a reorderer's pending table carries the ordering_key scope, whose fields are the
+        // reorderer's key fields.
+        let ordered_where = "SHOW REORDERER held STATE pending WHERE ";
+        assert!(
+            suggest_client_expectations(ordered_where, ordered_where.len())
+                .contains(&CompletionExpectation::Literal("ordering_key.".to_string())),
+            "{ordered_where:?} should offer the ordering_key scope"
+        );
+        assert!(
+            !where_suggestions
+                .contains(&CompletionExpectation::Literal("ordering_key.".to_string())),
+            "{where_input:?} offers no ordering_key scope"
+        );
+        let ordering_key_input = "SHOW REORDERER held STATE pending WHERE ordering_key.";
+        assert!(
+            suggest_client_expectations(ordering_key_input, ordering_key_input.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableOrderingKeyField(
+                    nervix_models::ReordererName::parse("held").assured("valid reorderer name"),
+                ))
+            ),
+            "{ordering_key_input:?} should offer the reorderer's key fields"
+        );
+        let other_scope = "SHOW REORDERER held STATE pending WHERE state.";
+        assert!(
+            !suggest_client_expectations(other_scope, other_scope.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableOrderingKeyField(
+                    nervix_models::ReordererName::parse("held").assured("valid reorderer name"),
+                ))
+            ),
+            "{other_scope:?} offers the table's state columns, not the key's fields"
+        );
+
+        let proc_state_input = "SHOW WINDOW PROCESSOR latency STATE accumulators WHERE state.";
+        assert!(
+            suggest_client_expectations(proc_state_input, proc_state_input.len()).contains(
+                &CompletionExpectation::Semantic(SemanticReference::StateTableColumn {
+                    target: StateTableTarget::Processor(StateInspectedProcessor::WindowProcessor(
+                        WindowProcessorName::parse("latency").assured("valid processor name"),
+                    )),
+                    table: FieldName::parse("accumulators").assured("valid table name"),
+                })
+            )
+        );
+
+        // FOR is refused on all six non-WASM SHOW ... STATE statements.
+        for refused in [
+            "SHOW RELAY events MATERIALIZED STATE FOR ALL BRANCHES;",
+            "SHOW RELAY events MATERIALIZED STATE FOR UNPARAMETRIZED;",
+            "SHOW RELAY events MATERIALIZED STATE FOR BRANCH KEY { tenant = 'acme' };",
+            "SHOW DEDUPLICATOR seen STATE FOR ALL BRANCHES;",
+            "SHOW REORDERER held STATE FOR ALL BRANCHES;",
+            "SHOW CORRELATOR settle STATE FOR ALL BRANCHES;",
+            "SHOW WINDOW PROCESSOR latency STATE FOR ALL BRANCHES;",
+            "SHOW INFERENCER score STATE FOR ALL BRANCHES;",
+        ] {
+            assert!(
+                parse_client_statement(refused).is_err(),
+                "{refused:?} must be refused"
+            );
         }
     }
 }

@@ -96,6 +96,7 @@ use super::{
         completed_batch_result,
     },
     session::{
+        admission::CallingOff,
         outbound::{SessionOutbound, SubscriptionWithdrawal},
         refused_opens::{SubscriptionRefusalCause, SubscriptionRefusalPassing},
     },
@@ -144,6 +145,9 @@ pub(in crate::application) enum ExpectedSubscriptionLiteral {
     #[strum(serialize = "RFC3339 datetime string")]
     Datetime,
     Duration,
+    /// Decimal text that is a value of the field's digits.
+    #[strum(serialize = "decimal string")]
+    Decimal,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -982,6 +986,17 @@ pub(in crate::application) fn parse_subscription_literal(
                 }
             }
         }
+        // A decimal key value is written as text, as a datetime's is, and read exactly: text with
+        // more digits than the field holds is refused, never rounded.
+        (ParseAsType::Decimal(decimal), SubscriptionLiteral::String(v)) => {
+            match nervix_models::DecimalValue::read(v, decimal.digits()) {
+                Ok(value) => Ok(RuntimeValue::Decimal(Box::new(value))),
+                Err(cause) => {
+                    Err(Report::new(cause)
+                        .change_context(bad(ExpectedSubscriptionLiteral::Decimal)))
+                }
+            }
+        }
         (ParseAsType::Bool, SubscriptionLiteral::Bool(v)) => Ok(RuntimeValue::Bool(*v)),
         (ParseAsType::Duration, SubscriptionLiteral::Duration(v)) => Ok(RuntimeValue::Duration(*v)),
         (ParseAsType::U8, SubscriptionLiteral::Number(v)) => {
@@ -1086,6 +1101,7 @@ pub(in crate::application) fn parse_subscription_literal(
         }
         _ => Err(Report::new(bad(match ty {
             ParseAsType::String | ParseAsType::Datetime => ExpectedSubscriptionLiteral::String,
+            ParseAsType::Decimal(_) => ExpectedSubscriptionLiteral::Decimal,
             ParseAsType::Duration => ExpectedSubscriptionLiteral::Duration,
             ParseAsType::Bool => ExpectedSubscriptionLiteral::Boolean,
             ParseAsType::Array { .. } | ParseAsType::Vec { .. } => {
@@ -1114,14 +1130,14 @@ impl SessionServiceImpl {
         let subscriber = self.inner.cluster.local_node_identity().await;
         // Subscription delivery may begin as soon as a prepared schedule activates. A member can
         // be application-unavailable while it finishes that activation, then immediately own this
-        // relay. Include every live membership node in the visibility handshake so that owner
-        // cannot publish before it sees the subscriber's interest.
+        // relay. A member gossip lost for a moment can own it too while it answers its probes.
+        // Include both in the visibility handshake so that owner cannot publish before it sees the
+        // subscriber's interest.
         let target_nodes = self
             .inner
             .cluster
-            .gossip_state()
+            .possible_relay_owners()
             .await
-            .live_node_ids()
             .into_iter()
             .filter(|node_id| node_id != subscriber.node_id())
             .collect::<BTreeSet<_>>();
@@ -1240,6 +1256,7 @@ impl SessionServiceImpl {
         &self,
         commands: Vec<PendingSessionCommand>,
         session: InspectingSession<'_>,
+        calling_off: CallingOff<'_>,
         explicit_batch: bool,
         output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> CommandResult {
@@ -1291,6 +1308,7 @@ impl SessionServiceImpl {
                             &command.source,
                             command.domain.as_ref(),
                             session,
+                            calling_off,
                             output,
                         )
                         .await;
@@ -1842,6 +1860,7 @@ impl SessionServiceImpl {
         &self,
         operations: Vec<SessionCommandOperation>,
         subscriptions: &mut SessionSubscriptions,
+        calling_off: CallingOff<'_>,
         output: &mut super::command_result::CommandRecordOutput<'_>,
     ) -> CommandResult {
         let is_batch = operations.len() > 1;
@@ -1919,6 +1938,7 @@ impl SessionServiceImpl {
                     self.process_pending_session_commands(
                         vec![command],
                         subscriptions.inspecting(),
+                        calling_off,
                         false,
                         &mut indexed,
                     )

@@ -252,6 +252,9 @@ pub(in crate::registry) fn ensure_codec_schema_compatibility(
     schema: &CreateSchema,
     encoding_rules: &[CodecEncodingRule],
 ) -> Result<(), Report<RegistryError>> {
+    if matches!(wire_format, ResolvedCodecWireFormat::Syslog) {
+        ensure_codec_carries_no_decimal(domain, identifier, schema)?;
+    }
     let field_encodings = if let ResolvedCodecWireFormat::Syslog = wire_format {
         if !encoding_rules.is_empty() {
             return Err(Report::new(RegistryError::InvalidModel {
@@ -315,6 +318,24 @@ pub(in crate::registry) fn ensure_codec_schema_compatibility(
             }
         }
     }
+}
+
+/// Refuses the first scalar or list `DECIMAL` field on the fixed Syslog format.
+fn ensure_codec_carries_no_decimal(
+    domain: &DomainName,
+    identifier: &ModelName,
+    schema: &CreateSchema,
+) -> Result<(), Report<RegistryError>> {
+    for field in &schema.fields {
+        if field.ty.holds_decimal() {
+            return Err(Report::new(RegistryError::CodecDecimalField {
+                domain: domain.clone(),
+                codec: identifier.clone(),
+                field: field.name.clone(),
+            }));
+        }
+    }
+    Ok(())
 }
 
 fn ensure_codec_jaq_programs(
@@ -446,6 +467,8 @@ fn ensure_supported_codec_encoding_rules(
 enum WireBindingRefusal {
     /// The wire type holds another kind of value than the internal type.
     Type,
+    /// The JSON field requires a number, or an array with decimal elements.
+    JsonDecimal(JsonType),
     /// The AVRO arrays nest to another depth than the internal `ARRAY` and `VEC` levels.
     Depth { wire: usize, internal: usize },
     /// The innermost internal values travel in the wire type only under one of these rules, none
@@ -471,6 +494,9 @@ impl WireBindingRefusal {
                 format!(
                     "{wire_kind} field '{field}' type mismatch: wire {wire}, internal {internal}"
                 )
+            }
+            Self::JsonDecimal(expected) => {
+                format!("json field '{field}' needs wire {expected} for its {internal}")
             }
             Self::Depth {
                 wire: wire_depth,
@@ -522,6 +548,14 @@ impl WireTypeBinding for JsonType {
         ty: &ParseAsType,
         encoding: Option<CodecEncoding>,
     ) -> Option<WireBindingRefusal> {
+        if ty.holds_decimal() {
+            let expected = if ty.list_depth() == 0 {
+                Self::Number
+            } else {
+                Self::Array
+            };
+            return (*self != expected).then_some(WireBindingRefusal::JsonDecimal(expected));
+        }
         match self {
             Self::String => text_refusal(ty, encoding),
             Self::Number => number_refusal(ty, encoding, ty_is_float(ty)),
@@ -571,6 +605,7 @@ impl WireTypeBinding for CborType {
             Self::Float => number_refusal(ty, encoding, ty_is_float(ty)),
             Self::Integer => number_refusal(ty, encoding, ty_is_integer(ty)),
             Self::Boolean => refused_unless(*ty == ParseAsType::Bool),
+            Self::Decimal => refused_unless(matches!(ty, ParseAsType::Decimal(_))),
             Self::Array => {
                 if ty.list_depth() == 0 {
                     return Some(WireBindingRefusal::Type);
@@ -583,6 +618,7 @@ impl WireTypeBinding for CborType {
                     ParseAsType::Duration => {
                         required_encoding(encoding, RequiredEncoding::AnyDuration)
                     }
+                    ParseAsType::Decimal(_) => Some(WireBindingRefusal::Type),
                     _ => None,
                 }
             }
@@ -624,6 +660,7 @@ fn avro_item_refusal(
         | (AvroType::Long, ParseAsType::I64)
         | (AvroType::Float, ParseAsType::F32)
         | (AvroType::Double, ParseAsType::F64) => None,
+        (AvroType::Decimal(wire), ParseAsType::Decimal(internal)) if wire == internal => None,
         // A DURATION counts 64 bits of nanoseconds, so of AVRO's numbers only the 64-bit `long`
         // and `double` carry one; `int` and `float` would narrow it.
         (AvroType::Long | AvroType::Double, ParseAsType::Duration) => {
@@ -814,7 +851,6 @@ fn ty_is_integer(ty: &ParseAsType) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
 
     use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_models::{
@@ -825,13 +861,12 @@ mod tests {
 
     use super::*;
     use crate::registry::{
-        storage::Registry,
         test_fixtures::{
             avro_codec, avro_wire_schema_with_type, client_model, codec, emitter, ingestor,
             jaq_native_codec, json_wire_schema_with_type, named, protobuf_codec, relay,
-            rfc3339_json_codec_for_field, schema, syslog_client, syslog_codec, temp_db_path,
-            wire_schema,
+            rfc3339_json_codec_for_field, schema, syslog_client, syslog_codec, wire_schema,
         },
+        view::Registry,
     };
     #[derive(Debug)]
     enum CodecTypeCase {
@@ -1027,8 +1062,7 @@ mod tests {
 
     #[test]
     fn ingestor_rejects_codec_without_decode_capability() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let error = registry
@@ -1051,14 +1085,11 @@ mod tests {
             ),
             "unexpected error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn emitter_rejects_codec_without_encode_capability() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let error = registry
@@ -1081,14 +1112,11 @@ mod tests {
             ),
             "unexpected error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_incompatible_codec_schema() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -1115,14 +1143,11 @@ mod tests {
             err.current_context(),
             RegistryError::IncompatibleSchema { .. }
         ));
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn syslog_codec_accepts_an_exact_subset_of_its_field_contract() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         registry
@@ -1157,8 +1182,6 @@ mod tests {
                 ],
             )
             .expect("an exact SYSLOG field subset should be accepted");
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
@@ -1192,8 +1215,7 @@ mod tests {
                 "SYSLOG schema field 'payload' is outside the fixed field contract",
             ),
         ] {
-            let path = temp_db_path();
-            let registry = Registry::open(&path).expect("registry should open");
+            let registry = Registry::new();
             let domain = DomainName::parse("default").expect("valid domain");
             let error = registry
                 .apply_batch(
@@ -1212,14 +1234,12 @@ mod tests {
                 format!("{error:#}").contains(expected_reason),
                 "unexpected error: {error:#}"
             );
-            let _ = fs::remove_dir_all(path);
         }
     }
 
     #[test]
     fn syslog_emitter_requires_priority_and_message_fields() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let Model::Emitter(mut emitter) = emitter("emit", "events", "syslog_codec", "syslog_out")
         else {
@@ -1267,8 +1287,6 @@ mod tests {
             rendered.contains("missing required fields facility, severity"),
             "{rendered}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     /// One wire field type of any declared format.
@@ -1372,6 +1390,11 @@ mod tests {
         ];
         let plain_lists = vec![lists[0].clone(), lists[1].clone()];
         let duration_list = lists[2].clone();
+        let digits = nervix_models::DecimalType::new(10, 2).assured("valid example digits");
+        let decimal = ParseAsType::Decimal(digits);
+        let decimal_list = ParseAsType::Vec {
+            element: Box::new(decimal.clone()),
+        };
         let counts = vec![
             Some(CodecEncoding::Nanos),
             Some(CodecEncoding::Micros { rounding: None }),
@@ -1413,10 +1436,19 @@ mod tests {
                 vec![None],
             ),
             row(Json(JsonType::Integer), vec![Duration], counts.clone()),
-            row(Json(JsonType::Number), vec![F32, F64], vec![None]),
+            row(
+                Json(JsonType::Number),
+                vec![F32, F64, decimal.clone()],
+                vec![None],
+            ),
             row(Json(JsonType::Number), vec![Duration], counts.clone()),
             row(Json(JsonType::Boolean), vec![Bool], vec![None]),
             row(Json(JsonType::Array), plain_lists.clone(), vec![None]),
+            row(
+                Json(JsonType::Array),
+                vec![decimal_list.clone()],
+                vec![None],
+            ),
             row(
                 Json(JsonType::Array),
                 vec![duration_list.clone()],
@@ -1439,6 +1471,7 @@ mod tests {
             row(Cbor(CborType::Float), vec![Duration], counts.clone()),
             row(Cbor(CborType::Boolean), vec![Bool], vec![None]),
             row(Cbor(CborType::Bytes), vec![Bytes], vec![None]),
+            row(Cbor(CborType::Decimal), vec![decimal.clone()], vec![None]),
             row(Cbor(CborType::Array), plain_lists.clone(), vec![None]),
             row(
                 Cbor(CborType::Array),
@@ -1465,6 +1498,12 @@ mod tests {
             ),
             row(Avro(AvroType::String), vec![Duration], iso8601.clone()),
             row(Avro(AvroType::Bytes), vec![Bytes], vec![None]),
+            row(Avro(AvroType::Decimal(digits)), vec![decimal], vec![None]),
+            row(
+                Avro(AvroType::array_of(AvroType::Decimal(digits))),
+                vec![decimal_list.clone()],
+                vec![None],
+            ),
             row(
                 Avro(AvroType::array_of(AvroType::String)),
                 vec![lists[0].clone()],
@@ -1491,8 +1530,9 @@ mod tests {
                 counts.clone(),
             ),
         ];
-        let mut types = ParseAsType::scalar_variants().to_vec();
+        let mut types = every_scalar_type();
         types.extend(lists);
+        types.push(decimal_list);
         let wires = [
             Json(JsonType::String),
             Json(JsonType::Integer),
@@ -1505,6 +1545,7 @@ mod tests {
             Cbor(CborType::Boolean),
             Cbor(CborType::Bytes),
             Cbor(CborType::Array),
+            Cbor(CborType::Decimal),
             Avro(AvroType::Boolean),
             Avro(AvroType::Int),
             Avro(AvroType::Long),
@@ -1512,6 +1553,8 @@ mod tests {
             Avro(AvroType::Double),
             Avro(AvroType::String),
             Avro(AvroType::Bytes),
+            Avro(AvroType::Decimal(digits)),
+            Avro(AvroType::array_of(AvroType::Decimal(digits))),
             Avro(AvroType::array_of(AvroType::String)),
             Avro(AvroType::array_of(AvroType::Long)),
             Avro(AvroType::array_of(AvroType::Double)),
@@ -1676,8 +1719,12 @@ mod tests {
             Some(CodecEncoding::Rfc3339),
             Some(CodecEncoding::Base64),
         ];
-        for item in AvroType::scalar_variants() {
-            for element in ParseAsType::scalar_variants() {
+        let digits = nervix_models::DecimalType::new(10, 2).assured("valid example digits");
+        for item in AvroType::scalar_variants()
+            .iter()
+            .chain([&AvroType::Decimal(digits)])
+        {
+            for element in &every_scalar_type() {
                 for encoding in encodings {
                     let scalar = CodecBindingCase::new(
                         WireCase::Avro(item.clone()),
@@ -1700,6 +1747,40 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// One type of every scalar kind, a `DECIMAL` of ten digits, two after the point, for its kind.
+    fn every_scalar_type() -> Vec<ParseAsType> {
+        let decimal =
+            nervix_models::DecimalType::new(10, 2).assured("ten digits, two after the point");
+        nervix_models::ScalarKind::ALL
+            .into_iter()
+            .map(|kind| kind.with_decimal(decimal))
+            .collect()
+    }
+
+    #[test]
+    fn a_json_codec_requires_number_for_a_decimal_and_array_for_a_list() {
+        let decimal = ParseAsType::Decimal(
+            nervix_models::DecimalType::new(40, 4).assured("forty digits, four after the point"),
+        );
+        let list = ParseAsType::Vec {
+            element: Box::new(decimal.clone()),
+        };
+        for (wire, internal, needed) in [
+            (JsonType::String, &decimal, "number"),
+            (JsonType::Integer, &decimal, "number"),
+            (JsonType::Number, &list, "array"),
+        ] {
+            let error = CodecBindingCase::new(WireCase::Json(wire), internal.clone(), None)
+                .validate()
+                .expect_err("a JSON schema must name the wire type the decimal needs");
+            assert!(
+                matches!(error.current_context(), RegistryError::IncompatibleSchema { reason, .. }
+                    if reason.contains(&format!("json field 'value' needs wire {needed}"))),
+                "{error:#}"
+            );
         }
     }
 
@@ -2052,8 +2133,7 @@ mod tests {
         #[case] expected: CodecTypeExpectation,
     ) {
         let case = format!("{codec_type:?}");
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
         let result = registry.apply_batch(&domain, codec_type.models());
 
@@ -2079,14 +2159,11 @@ mod tests {
                 );
             }
         }
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn apply_batch_rejects_wire_and_internal_optionality_mismatch() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let err = registry
@@ -2122,14 +2199,11 @@ mod tests {
             format!("{err:#}").contains("optionality mismatch"),
             "unexpected error: {err:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn ingestor_rejects_protobuf_codec_without_decode_capability() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let error = registry
@@ -2152,14 +2226,11 @@ mod tests {
             ),
             "unexpected error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn emitter_rejects_protobuf_codec_without_encode_capability() {
-        let path = temp_db_path();
-        let registry = Registry::open(&path).expect("registry should open");
+        let registry = Registry::new();
         let domain = DomainName::parse("default").expect("valid domain");
 
         let error = registry
@@ -2182,8 +2253,6 @@ mod tests {
             ),
             "unexpected error: {error:#}"
         );
-
-        let _ = fs::remove_dir_all(path);
     }
 
     /// Every codec the schemaful codec properties generate is one this validation accepts, so the

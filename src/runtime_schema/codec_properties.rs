@@ -20,15 +20,27 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use ciborium::value::Value as CborValue;
+use apache_avro::reader::datum::GenericDatumReader;
+use arrow_array::{ArrayRef, Decimal128Array, Decimal256Array, RecordBatch};
+use bigdecimal::{
+    BigDecimal,
+    num_bigint::{BigInt, Sign},
+};
+use ciborium::{
+    tag::{Captured, Required},
+    value::Value as CborValue,
+};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_arbitrary::{Arbitrary, Domain, Entropy};
 use nervix_models::{
     AvroType, CborType, CodecEncoding, CodecEncodingRule, CodecName, CodecWireFormat,
-    CreateAvroWireSchema, CreateCborWireSchema, CreateCodec, CreateJsonWireSchema, JsonType,
-    ParseAsType, ResolvedCodecWireFormat, WireSchemaField, WireSchemaName, WireSchemaStrictness,
+    CreateAvroWireSchema, CreateCborWireSchema, CreateCodec, CreateJsonWireSchema, CreateSchema,
+    DecimalType, DecimalValue, DecimalWidth, FieldName, JsonType, ParseAsType,
+    ResolvedCodecWireFormat, SchemaField, SchemaName, WireSchemaField, WireSchemaName,
+    WireSchemaStrictness,
 };
-use nervix_primitives::sync::Arc;
+use nervix_primitives::sync::{Arc, StdArc};
+use serde::Deserialize;
 use serde_json::Value as JsonValue;
 
 use super::{CodecError, CompiledCodec, JsonDecoder, compile_codec, decode_with_codec};
@@ -63,7 +75,7 @@ impl SchemafulFormat {
     pub(crate) fn domain(self) -> GeneratedDomain {
         match self {
             Self::Json => GeneratedDomain::Json,
-            Self::Cbor => GeneratedDomain::Codec,
+            Self::Cbor => GeneratedDomain::Cbor,
             Self::Avro => GeneratedDomain::Avro,
         }
     }
@@ -386,7 +398,9 @@ fn assert_typed_decode_failure(refused: &error_stack::Report<CodecError>) {
         matches!(
             refused.current_context(),
             CodecError::JsonDecode { .. }
+                | CodecError::JsonSyntax { .. }
                 | CodecError::CborDecode { .. }
+                | CodecError::CborHeaderScan { .. }
                 | CodecError::AvroDecode { .. }
                 | CodecError::ExpectedObject { .. }
                 | CodecError::MissingField { .. }
@@ -425,7 +439,7 @@ fn json_wire_type(ty: &ParseAsType, duration_as_text: bool) -> JsonType {
         | ParseAsType::I32
         | ParseAsType::U64
         | ParseAsType::I64 => JsonType::Integer,
-        ParseAsType::F32 | ParseAsType::F64 => JsonType::Number,
+        ParseAsType::F32 | ParseAsType::F64 | ParseAsType::Decimal(_) => JsonType::Number,
         ParseAsType::Datetime | ParseAsType::String | ParseAsType::Bytes => JsonType::String,
         ParseAsType::Bool => JsonType::Boolean,
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => JsonType::Array,
@@ -453,6 +467,7 @@ fn cbor_wire_type(ty: &ParseAsType, duration_as_text: bool) -> CborType {
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => CborType::Array,
         ParseAsType::Duration if duration_as_text => CborType::Text,
         ParseAsType::Duration => CborType::Integer,
+        ParseAsType::Decimal(_) => CborType::Decimal,
     }
 }
 
@@ -544,6 +559,7 @@ fn avro_wire_type(ty: &ParseAsType, bytes_as_text: bool, duration_as_text: bool)
         }
         ParseAsType::Duration if duration_as_text => AvroType::String,
         ParseAsType::Duration => AvroType::Long,
+        ParseAsType::Decimal(digits) => AvroType::Decimal(*digits),
     }
 }
 
@@ -570,6 +586,182 @@ fn bolero_schemaful_codecs_decode_every_row_they_encode() {
             );
             assert_schemaful_batch(decoded.batch.batch(), &rows, case.format);
         });
+}
+
+/// Each library reads the amount Nervix wrote from a record with one exact decimal field.
+fn assert_native_decimal(
+    format: SchemafulFormat,
+    digits: DecimalType,
+    expected: BigInt,
+    payload: &[u8],
+) {
+    match format {
+        SchemafulFormat::Avro => {
+            let schema = apache_avro::Schema::parse(&serde_json::json!({
+                "type": "record", "name": "amounts",
+                "fields": [{ "name": "amount", "type": {
+                    "type": "bytes", "logicalType": "decimal",
+                    "precision": digits.precision(), "scale": digits.scale(),
+                }}],
+            }))
+            .assured("the independent Avro schema is valid");
+            let mut input = payload;
+            let value = GenericDatumReader::builder(&schema)
+                .build()
+                .assured("the independent Avro schema resolves")
+                .read_value(&mut input)
+                .assured("Avro reads its native decimal record");
+            let apache_avro::types::Value::Record(fields) = value else {
+                panic!("expected an Avro record");
+            };
+            let [(name, apache_avro::types::Value::Decimal(decimal))] = fields.as_slice() else {
+                panic!("expected one Avro logical decimal");
+            };
+            assert_eq!(name, "amount");
+            assert_eq!(BigInt::from(decimal.clone()), expected);
+            assert!(
+                input.is_empty(),
+                "the Avro reader consumed the whole record"
+            );
+        }
+        SchemafulFormat::Cbor => {
+            #[derive(Deserialize)]
+            struct Record {
+                amount: Required<(Captured<CborValue>, Captured<CborValue>), 4>,
+            }
+            // Captured reads bignum tags before ciborium's ordinary Value visitor normalizes them.
+            let record: Record =
+                ciborium::from_reader(payload).assured("CBOR reads tag 4 and its two items");
+            let (exponent, mantissa) = record.amount.0;
+            let Captured(None, CborValue::Integer(exponent)) = exponent else {
+                panic!("the decimal exponent is a native integer");
+            };
+            assert_eq!(i128::from(exponent), -i128::from(digits.scale()));
+            let actual = match mantissa {
+                Captured(None, CborValue::Integer(mantissa)) => BigInt::from(i128::from(mantissa)),
+                Captured(Some(tag @ (2 | 3)), CborValue::Bytes(bytes)) => {
+                    assert!(bytes.len() > 8, "a shorter integer needs no bignum tag");
+                    assert_ne!(
+                        bytes.first(),
+                        Some(&0),
+                        "the bignum has no redundant leading zero"
+                    );
+                    let magnitude = BigInt::from_bytes_be(Sign::Plus, &bytes);
+                    if tag == 3 { !magnitude } else { magnitude }
+                }
+                other => panic!("expected a native integer or bignum: {other:?}"),
+            };
+            assert_eq!(actual, expected);
+        }
+        SchemafulFormat::Json => {
+            #[derive(Deserialize)]
+            struct Record<'a> {
+                #[serde(borrow)]
+                amount: &'a serde_json::value::RawValue,
+            }
+            let record: Record<'_> =
+                serde_json::from_slice(payload).assured("JSON reads one decimal amount");
+            let reference = bigdecimal::BigDecimal::new(expected, i64::from(digits.scale()));
+            assert_eq!(record.amount.get(), reference.to_plain_string());
+        }
+    }
+}
+
+fn check_native_decimal(arbitrary: &mut Arbitrary<'_>, digits: DecimalType, value: DecimalValue) {
+    let schema = GeneratedSchema::new(CreateSchema {
+        labels: Default::default(),
+        name: SchemaName::parse("amounts").assured("a literal schema name"),
+        fields: vec![SchemaField {
+            name: FieldName::parse("amount").assured("a literal field name"),
+            ty: ParseAsType::Decimal(digits),
+            optional: false,
+            sensitive: false,
+        }],
+    });
+    let column: ArrayRef = match digits.width() {
+        DecimalWidth::Bits128 => StdArc::new(
+            Decimal128Array::from(vec![
+                value.unscaled_i128().assured("this precision fits i128"),
+            ])
+            .with_data_type(digits.arrow_data_type()),
+        ),
+        DecimalWidth::Bits256 => StdArc::new(
+            Decimal256Array::from(vec![value.unscaled()]).with_data_type(digits.arrow_data_type()),
+        ),
+    };
+    let rows = RecordBatch::try_new(schema.compiled.arrow_schema(), vec![column])
+        .assured("the decimal column has the schema's type");
+    let batch = schema.runtime_batch(rows.clone());
+    for format in [
+        SchemafulFormat::Avro,
+        SchemafulFormat::Cbor,
+        SchemafulFormat::Json,
+    ] {
+        let case = CodecCase::with_schema(arbitrary, format, schema.clone());
+        let mut payloads = case.encode(&batch);
+        let payload = payloads.pop().assured("the encoder wrote one row");
+        let expected = BigInt::from_signed_bytes_be(&value.unscaled().to_be_bytes());
+        assert_native_decimal(format, digits, expected.clone(), &payload);
+        let mut truncated = payload.clone();
+        truncated.pop().assured("the encoded record has bytes");
+        let decoded = case.decode_group(&[truncated, payload]);
+        assert_eq!(decoded.accepted, [false, true]);
+        assert_schemaful_batch(decoded.batch.batch(), &rows, format);
+        if format == SchemafulFormat::Json {
+            check_json_decimal_spellings(&case, digits, &expected, &rows);
+        }
+    }
+}
+
+/// The reference reads a number with unbounded precision before testing the declared digits.
+fn check_json_decimal_spellings(
+    case: &CodecCase,
+    digits: DecimalType,
+    coefficient: &BigInt,
+    rows: &RecordBatch,
+) {
+    let places = i64::from(digits.scale());
+    let expected = BigDecimal::new(coefficient.clone(), places);
+    let exact = format!("{coefficient}e-{places}");
+    let extra_digit = format!("{}1e-{}", coefficient, places + 1);
+    let too_large = format!("1e{}", i64::from(digits.precision()) - places);
+    let spellings = [extra_digit.as_str(), &too_large, "1e-", &exact];
+    let accepted = spellings.map(|text| {
+        let Ok(value) = text.parse::<BigDecimal>() else {
+            return false;
+        };
+        let scaled = value.with_scale(places);
+        value == scaled && scaled.digits() <= u64::from(digits.precision())
+    });
+    assert_eq!(accepted, [false, false, false, true]);
+    assert_eq!(exact.parse::<BigDecimal>().ok().as_ref(), Some(&expected));
+    let payloads = spellings.map(|text| format!(r#"{{"amount":{text}}}"#).into_bytes());
+    let decoded = case.decode_group(&payloads);
+    assert_eq!(decoded.accepted, accepted);
+    assert_schemaful_batch(decoded.batch.batch(), rows, SchemafulFormat::Json);
+}
+
+#[test]
+fn bolero_native_decimals_round_trip_and_match_the_format_readers() {
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(CASE_BYTES)
+        .for_each(|input| {
+            let mut arbitrary = Arbitrary::new(input, Domain::Vocabulary);
+            for width in [DecimalWidth::Bits128, DecimalWidth::Bits256] {
+                let digits = arbitrary.decimal_type_of(width);
+                let value = arbitrary.decimal_value(digits);
+                check_native_decimal(&mut arbitrary, digits, value);
+            }
+        });
+}
+
+#[test]
+fn a_negative_bignum_with_sixteen_magnitude_bytes_round_trips() {
+    let digits = DecimalType::new(40, 0).assured("40 digits hold the test coefficient");
+    let value = DecimalValue::read("-170141183460469231731687303715884105729", digits.digits())
+        .assured("the value is one below the minimum i128");
+    check_native_decimal(&mut Arbitrary::new(&[], Domain::Vocabulary), digits, value);
 }
 
 /// How one damaged payload of a group differs from a payload the codec wrote.
@@ -1168,7 +1360,8 @@ fn holds_non_finite_float(value: &LogicalValue) -> bool {
         | LogicalValue::String(_)
         | LogicalValue::Bytes(_)
         | LogicalValue::Datetime(_)
-        | LogicalValue::Duration(_) => false,
+        | LogicalValue::Duration(_)
+        | LogicalValue::Decimal(_) => false,
     }
 }
 

@@ -161,6 +161,7 @@ client_plan!(HttpRequestIngestorStartPlan {
     method: String,
     headers: Vec<nervix_models::HttpRequestHeader>,
     response: nervix_models::HttpBodyReading,
+    responses: nervix_models::HttpResponseRules,
     every: nervix_models::DomainClockPeriod,
 });
 
@@ -536,6 +537,22 @@ impl IngestorStartPlan {
                 .and_then(|placed| placed.primary_node.clone());
         }
         plan
+    }
+
+    /// The endpoint whose requests this ingestor takes, for one that reads a server endpoint.
+    pub(in crate::registry) fn endpoint(&self) -> Option<&EndpointName> {
+        let IngestorInputPlan::Transport(input) = &self.input else {
+            return None;
+        };
+        match &input.source {
+            IngestorConnectorPlan::Http(HttpIngestorStartPlan::Endpoint(
+                HttpEndpointIngestorStartPlan(intake),
+            ))
+            | IngestorConnectorPlan::Websockets(WebsocketsIngestorStartPlan::Endpoint(
+                WebsocketsEndpointIngestorStartPlan(intake),
+            )) => Some(&intake.endpoint),
+            _ => None,
+        }
     }
 
     /// Whether replacing this input retires external state that outlives its execution.
@@ -1073,6 +1090,7 @@ impl IngestorConnectorPlan {
                         client: expected,
                         method,
                         headers,
+                        responses,
                         every,
                         ..
                     },
@@ -1091,8 +1109,10 @@ impl IngestorConnectorPlan {
                     headers: headers.clone(),
                     response: nervix_models::HttpBodyReading::of(
                         polled.max_body_size_in_effect(),
+                        responses,
                         codec.decodes_value_by_value(),
                     ),
+                    responses: responses.clone(),
                     every: *every,
                 },
             ))),
@@ -1437,6 +1457,9 @@ mod tests {
                 method: "GET".to_owned(),
                 headers: Vec::new(),
                 max_body_size: None,
+                responses: nervix_models::HttpResponseRules::every_status(
+                    nervix_models::HttpResponseOutcome::Retry,
+                ),
                 every: cadence(),
                 mode: nervix_models::HttpRequestIngestMode::NoAck,
                 quiesce: IngestQuiesceMode::Suspend,
@@ -1456,6 +1479,9 @@ mod tests {
                     response: nervix_models::HttpBodyReading::Whole {
                         max_body_size: nervix_models::HTTP_DEFAULT_MAX_BODY_SIZE,
                     },
+                    responses: nervix_models::HttpResponseRules::every_status(
+                        nervix_models::HttpResponseOutcome::Retry,
+                    ),
                     every: cadence(),
                 },
             )),

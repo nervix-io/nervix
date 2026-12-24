@@ -47,7 +47,7 @@ const SECRET_FILE_READ_BYTES: usize = 47;
 const DECODE_SCRATCH_LEN: usize = 48;
 
 /// Why a secret or the document could not be read, with the I/O failure beneath its class.
-fn unreadable(error: io::Error) -> Report<Unavailability> {
+pub(crate) fn unreadable(error: io::Error) -> Report<Unavailability> {
     let class = match error.kind() {
         io::ErrorKind::PermissionDenied => Unavailability::AccessDenied,
         _ => Unavailability::SourceUnreachable,
@@ -103,7 +103,7 @@ impl fmt::Debug for MalformedBase64 {
 impl std::error::Error for MalformedBase64 {}
 
 /// Decode standard base64 holding exactly one 32-byte secret.
-fn decode(text: &[u8]) -> Result<SecretBytes<SECRET_LEN>, Unavailability> {
+pub(crate) fn decode(text: &[u8]) -> Result<SecretBytes<SECRET_LEN>, Unavailability> {
     let mut scratch = Zeroizing::new([0_u8; DECODE_SCRATCH_LEN]);
     let length = match base64::engine::general_purpose::STANDARD.decode_slice(text, &mut *scratch) {
         Ok(length) => length,
@@ -123,7 +123,7 @@ fn decode(text: &[u8]) -> Result<SecretBytes<SECRET_LEN>, Unavailability> {
 }
 
 /// Strip one trailing line ending a file editor or `openssl rand -base64 32` adds.
-fn without_line_ending(text: &[u8]) -> &[u8] {
+pub(crate) fn without_line_ending(text: &[u8]) -> &[u8] {
     if let Some(stripped) = text.strip_suffix(b"\r\n") {
         return stripped;
     }

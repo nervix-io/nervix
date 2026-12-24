@@ -19,9 +19,74 @@ every moment while keys move. A key the new count places elsewhere stays with th
 until the unit of its new partition claims it, and the parametrizer's epoch keeps its transition
 while any unit still holds, claims or parks a key outside its partition. The leader retires the
 transition as soon as the nodes that run the parametrizer's keyed units answer that none does, as
-[Changing The Partition Count](relay.md#changing-the-partition-count) describes. [Partition
+[Changing The Partition Count](relay.md#changing-the-partition-count) describes. The owner of each
+partition then drops everything it kept for the transition. [Partition
 transitions and key claims](data-plane-concurrency.md#partition-transitions-and-key-claims)
 describes how a key moves.
+
+The partition's owner tells every node that follows the partition about each branch it creates or
+removes, and it answers the request that caused the change only after that. A node that misses such
+news, because it was out of reach, it restarted or the request ended too early, gets the complete
+table of branches as soon as the owner can reach it. So no node goes on with a branch the partition
+removed. [Parametrizer Partition Decisions](interconnect.md#parametrizer-partition-decisions)
+describes how the news travels.
+
+A planned move gives a partition to another cluster node, as when a node is drained. The next owner
+starts from a copy of the partition's registry. From that copy to the end of the move the owner
+decides about no branch, so the next owner misses no decision. A key that first appears meanwhile
+waits with its record where the record came in. Its branch begins at the next owner, or at the same
+owner when the move is given up. Records of the partition's known keys wait as well. [Moving a
+parametrizer partition](data-plane-concurrency.md#moving-a-parametrizer-partition) describes who
+waits and what ends the wait.
+
+A replica promoted in place of a partition's owner keeps only the branches its copy of the
+partition's registry names, and the parts of every other branch end with their state. So the owner
+stores its registry and offers it to its replicas as it creates branches, at most once every
+`--runtime-state-publication-interval`, as [Naming a new branch to its
+replicas](data-plane-concurrency.md#naming-a-new-branch-to-its-replicas) describes. A registry
+belongs to the time in which its owner owned the partition, also one that an owner stores after
+another node replaced it. An owner that comes back as a replica therefore takes its successor's
+registry, as [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone) describes.
+
+Before a route of an entry point or a processor unit takes a record, it asks the partition's owner
+about the record's branch: the route has the owner place the key, and both tell the owner that the
+branch is active. While they run, they ask until the owner answers, however long the owner is away,
+because only the owner decides whether the branch lives.
+
+A processor unit and a reingestor's route always end when their node takes the domain down, whether
+or not the owner answers. The node removes the domain's plan before it ends them, and without the
+plan it no longer knows whom to ask. What is stopping then asks no longer. The branch table its own
+node holds decides instead, and the node keeps that table until all of the domain's units and routes
+have ended:
+
+- A record whose branch the table names runs in that branch.
+- A record whose branch the table does not name is refused, never dropped, so its source sends it
+  again.
+
+What a unit runs this late can still be refused by the relay behind it, which ends in the same
+teardown. [Saving What The Node Holds](shutdown.md#saving-what-the-node-holds) tells what becomes of
+such a record.
+
+The routes of an ingestor end while the plan is still there. Such a route still asks the owner, but
+it does not go on asking: when its question fails, or the owner rests for a planned move, the table
+decides as well.
+
+A route that ends in a change of a running domain keeps asking, and waits for a planned move of the
+partition to end, since such a change refuses nothing the domain accepted. It turns to the table
+only when the owner's node has left the cluster or [runs no
+graph](control-plane.md#a-node-that-runs-no-graph), or its own node's transport has stopped: no
+answer can come then, and the change that waits for the route is what installs the owner's
+successor. That is also true when a move of the partition was committed after the change that ends
+the route, but then the former owner still answers, with a refusal, and the route goes on asking it
+until its node leaves the cluster. [Let a server finish dropping an ingestor after a partition moved
+meanwhile](https://app.clickup.com/t/1k5v1m797r2) closes this gap.
+
+A processor unit that hands its work over to another node, or whose processor is dropped, keeps
+asking as well. But it waits for no planned move, because its node may install the partition's next
+owner only once the unit has ended. If the owner refuses the unit's report, because it rests or
+another owner took its place, or if the owner's node has left the cluster or runs no graph, the
+record runs in the branch the table names, and the branch's idle time runs on from the activity the
+owner recorded last.
 
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)

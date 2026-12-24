@@ -24,15 +24,22 @@ Ordinary multi-source processors require every `FROM` relay to reference the sam
 Model. Merely having structurally equal schemas is not enough. The relays must also use the same
 exact parametrizer, or all be unparametrized.
 
-A domain's graph has no loops. Data never comes back to a relay it already passed: no chain of
-routes, `SEND TO` actions of error arms, a route's and the node's own alike, `ON CORRELATION TIMEOUT
-SEND TO` actions and reads of a relay's materialized state, a generator's `USING MATERIALIZED STATE`
-source included, leads from a relay back to itself. A node never writes into a relay it reads or
-whose state it reads, and two
-nodes never feed each other. Nervix refuses a statement, a transaction or a restore that would
-close a loop before any of it applies. The refusal names the loop in the order data would travel
-it, starting at the relay whose name sorts first, and names every hop that is not an ordinary
-route as `[error route]`, `[correlation timeout]` or `[state read]`:
+A domain's graph has no loops. Nervix refuses a graph in which data could return to a relay it
+already passed. If a junction reads `orders` and its own error arm sends to `orders`, a failed row
+would reach the same junction again. That write counts just as a normal route does.
+
+One place in the Model vocabulary, `Model::relay_access`, declares the relay connections for
+every kind of Model. It lists the relays a node reads rows from, the relays whose materialized
+state it reads (including a generator's `USING MATERIALIZED STATE` source), and each way the node
+writes rows. Writes include ordinary routes, `SEND TO` in a route's, node's or emitter's error
+arms, and `ON CORRELATION TIMEOUT SEND TO`. Graph validation and the
+[plans for changing a running graph](execution-plans.md#incremental-changes-and-rebuilds) read
+those same connections.
+
+A standalone change, each [transaction model run](transaction-quiescence.md#from-accepted-operations-to-execution-steps),
+and a restore must leave a loop-free graph. The refusal names the loop in the order data would
+travel it, starting at the relay whose name sorts first. It labels special hops as `[error route]`,
+`[correlation timeout]` or `[state read]`.
 
 ```text
 the graph of domain 'shop' would contain a loop: RELAY 'orders' → JUNCTION 'enrich' →[error route] RELAY 'orders'
@@ -198,12 +205,26 @@ message in memory, keeps its acknowledgement open, and applies backpressure. Whe
 resolution restarts at the first declaration. Whole-branch eviction drops both state and suspended
 work.
 
+A retained message is released when the row it waits for arrives, whether the relay's unit runs on
+the processor's node or on another, with no polling interval. Its node learns of a row on another
+node from that node, which it asks once for all the units its retained messages wait on there.
+Until each branch keeps its own row, a key's first row in a relay unit also lets the messages
+retained for the unit's other keys read their own rows again; they stay retained while theirs are
+missing. A newer row of a key that already has one, or any row of another relay, wakes no retained
+message.
+
+A record that [`DELETE RELAY ... MATERIALIZED STATE`](relay.md#delete-materialized-records) removed
+is missing like one that never arrived. From its next batch on, each consumer of that branch does
+what its dependency declares, until the relay's next record for the branch arrives.
+
 `REQUIRED SKIP` and `REQUIRED WAIT` gate a node's input. Dependencies resolve once per batch, and
 every output route of that batch reads the same resolved values, including the constants bound by
 `DEFAULT`. Routes never observe a partially resolved or per-route view of state.
 
 Defaults must initialize every required field. Omitted optional fields become typed nulls. Default
-expressions cannot contain field reads, side effects, or nondeterministic calls.
+expressions cannot contain field reads, side effects, or nondeterministic calls. A value takes the
+type of the field it fills, so `level = 5` fills a `U8` field. A value that is null, such as
+`TRY_PARSE('n/a')`, needs an optional field and leaves it null.
 
 ## Junction
 
@@ -336,18 +357,20 @@ The error comes before any route, as [Message errors](#message-errors) describes
 ### Inspect Remembered Keys
 
 ```plexus
-SHOW DEDUPLICATOR unique_notifications STATE
-  FOR BRANCH KEY { tenant = 'alpha' } LIMIT 100 FORMAT JSON;
+SHOW DEDUPLICATOR unique_notifications STATE keys
+  WHERE branch.tenant = 'alpha' LIMIT 100 FORMAT JSON;
 ```
 
-`SHOW DEDUPLICATOR <name> STATE` reads one immutable publication per selected branch through the
-[shared inspection envelope](state-inspection.md#the-envelope). Its `keys` section contains
-the declared fields in schema order with their exact types. Sensitive values are redacted. The
-last column is the time the key was first seen. It uses `seen_at` when available, then the first
-free name among `seen_at_1`, `seen_at_2` and so on. Keys are listed oldest first within each branch. Expired keys are excluded using one
-domain-clock reading, including when no new input has caused the branch task to prune them.
+`SHOW DEDUPLICATOR <name> STATE keys` reads one immutable publication per selected branch through
+the [shared state-table envelope](state-inspection.md#the-envelope). Its `keys` table contains
+`partition` and `branch.<field>` (when parametrized), followed by the declared key fields in schema
+order with their exact types. Sensitive values are redacted in returned cells while still usable in
+`WHERE`. The last column is the time the key was first seen. It uses `seen_at` when available, then
+the first free name among `seen_at_1`, `seen_at_2` and so on. Keys are listed oldest first within
+each branch. Expired keys are excluded using one domain-clock reading, including when no new input
+has caused the branch task to prune them.
 
-The ordered `FOR`, `LIMIT ... AFTER` and `FORMAT` clauses, owner routing and typed refusals are
+The ordered `WHERE`, `LIMIT ... AFTER` and `FORMAT` clauses, owner routing and typed refusals are
 shared with materialized-state inspection. A page also ends before a key whose columns the owner's
 bulk memory cannot hold, as a [window page](#inspect-retained-window-state) does. A continuation is
 refused as `stale_continuation` when its publication or visible expiry prefix changes. Reading state does not refresh a key's expiry.
@@ -357,6 +380,38 @@ rows or counts; a branch-catalog change racing the read produces `not_ready`.
 `DESCRIBE DEDUPLICATOR` reports `branches:`, `keys:` and `state bytes:` for each execution unit;
 bytes include key values and their `seen_at` timestamps. Partitioned units prefix these lines with
 the partition. An unavailable owner reports its typed refusal in place of the count.
+
+### Delete Remembered Keys
+
+A record that went wrong after the deduplicator let it through cannot simply be sent again, because
+its next copy is a repeat. Make the deduplicator forget the record's key first:
+
+```plexus
+DELETE DEDUPLICATOR unique_notifications STATE keys
+  WHERE state.event_id = 'evt-21234';
+```
+
+The deduplicator forgets the keys the condition selects, in every branch, and keeps every other key.
+The next record with a forgotten key passes as a first record does and is remembered again. The
+deduplicator goes on working meanwhile: it refuses and loses no record, and a branch holds its input
+only for the moment in which it removes the keys. A copy the deduplicator had already dropped stays
+dropped.
+
+The condition reads the columns that [`SHOW DEDUPLICATOR ... STATE
+keys`](#inspect-remembered-keys) lists, so the same condition in a `SHOW` lists beforehand the keys
+that will go. Without `WHERE` every branch forgets every key. Expired keys are neither shown nor
+counted.
+
+The reply says how many keys went in all, and gives one line for each partition where the
+deduplicator has partitions, with the branches it examined and changed and the number of keys that
+went. The statement waits while the domain is stopped and for a partition whose node is gone. Ctrl-C,
+the end of the session or `CANCEL AFTER <duration>` ends it early. The keys that went by then stay
+forgotten, and the reply names the partitions that did not finish.
+
+The keys go from memory at once and from the saved state with the next snapshot, so a key can come
+back when the node that ran the partition is lost before that. [Changing
+State](state-inspection.md#changing-state) describes this, alterations and moves that meet the
+statement, and the complete reply. The statement cannot be part of a `BEGIN ... COMMIT` transaction.
 
 ### Altering Deduplicators
 
@@ -396,10 +451,19 @@ each key expires `MAX TIME` after its archived first sighting.
 
 ## Reorderer
 
+Name the fields a reorderer orders its held rows by in a schema. The reorderer constructs one key in
+that schema for each input row, holds the row, and releases the rows it holds in the order of their
+keys. For example, events of one branch leave ordered by when they occurred, then by their sequence
+number:
+
 ```plexus
+CREATE SCHEMA event_order (occurred_at DATETIME, sequence U64);
+
 CREATE REORDERER ordered_notifications
   FROM notifications
-  BY input.occurred_at, input.sequence
+  BY SCHEMA event_order
+    INHERIT occurred_at
+    SET sequence = input.source_sequence
   MAX TIME 30s
   PARAMETRIZED BY by_tenant
   TO ordered_events
@@ -409,58 +473,103 @@ CREATE REORDERER ordered_notifications
 
 Ordering buffers and maximum-time release are independent per branch.
 
-A row's order key is the list of values its `BY` expressions compute, in written order. A part that
-evaluates to null is a value, which orders before every other value of its part. A part that cannot
-be computed, such as a division by zero, is not a value. Its row fails alone with an `evaluation`
-error of operation `reorder`, whose `error.operation_index` is the failing part's zero-based position
-and whose `error.fields` are the fields that part reads. The row never enters an ordering buffer, and
-the rows around it are held and released in key order as if it were absent. The error comes before
-any route, as [Message errors](#message-errors) describes.
+The key is constructed exactly as a deduplicator's key is: `INHERIT` copies fields of the same name
+from the input row before any `SET` assignment runs, `INHERIT ALL` and `INHERIT ALL EXCEPT` follow
+the transforming-route rules, and `SET` assigns fields in written order and may replace an inherited
+value or an earlier assignment. Bare names and `input.field` read the input row; `output.field`
+reads a key field initialized earlier. The key must have every required field assigned, with the
+exact declared type and sensitivity, and an unassigned optional field holds a typed null. A key
+needs `INHERIT`, `SET` or both.
+
+Keys compare field by field in the order the schema declares its fields, whatever order `INHERIT`
+and `SET` write them in: the first field whose values differ decides. A null orders before every
+other value of its field. Floats order as numbers, with equal signed zeros and the existing treatment
+of NaNs, and bytes compare byte by byte. Lists compare element by element, including nested lists:
+the first unequal element decides, a list that is a proper prefix of another orders first, and a
+present empty list is a value of its own, after a missing optional list. Rows with equal keys leave
+in the order they arrived, across batches too.
+
+A `SET` assignment that cannot be computed for a row, such as a division by zero, is not a value.
+Its row fails alone with an `evaluation` error of operation `reorder`, whose
+`error.operation_index` is the failing assignment's zero-based position among the written `SET`
+assignments and whose `error.fields` are the fields that assignment reads. The row never enters an
+ordering buffer, and the rows around it are held and released in key order as if it were absent. The
+error comes before any route, as [Message errors](#message-errors) describes.
+
+The registry refuses a key before the change commits when its schema does not exist or declares no
+field, when the construction leaves a required field unassigned or assigns a value of another type,
+or when it would lower a field's sensitivity; the refusal names the reorderer and the schema, as in
+`reorderer 'ordered_notifications' in domain 'production' BY compile failed for schema
+'event_order'`. A schema a reorderer orders by cannot be dropped, and an edit of its fields is
+validated against every reorderer that uses it, in the same transaction.
 
 ### Altering Reorderers
 
-`ALTER REORDERER` uses the same ordered common processor operations, plus `SET BY` and
+`ALTER REORDERER` uses the same ordered common processor operations, plus `SET BY SCHEMA` and
 `SET MAX TIME`:
 
 ```plexus
 ALTER REORDERER ordered_notifications
-  SET BY input.priority, input.occurred_at, input.sequence,
+  SET BY SCHEMA event_order INHERIT occurred_at SET sequence = input.sequence,
   SET MAX TIME 10s,
   SET COLLECT FOR 25ms MAX BATCH SIZE 1MiB,
   SET ATTACHED;
 ```
 
-`SET BY <expr>, ...` replaces the complete ordering expression list. `SET MAX TIME <duration>`
-changes only the maximum holding time. The shared input, filter, route, error arm,
+`SET BY SCHEMA <schema>`, followed by the new construction, replaces the complete key. `SET MAX TIME
+<duration>` changes only the maximum holding time. The shared input, filter, route, error arm,
 materialized-state, attachment, and parametrization operations have the same validation and ordering
 semantics as deduplicators and junctions.
 
-`MAX TIME` and the shared expression/configuration-only aspects are dynamic. Changing `BY` uses
-entity pause: the old ordering buffers are force-flushed while the input relays are gated, then the
-node task is replaced with the new ordering program. Structural shared operations also use entity
-pause.
+`MAX TIME` and the shared expression/configuration-only aspects are dynamic. Changing the key uses
+entity pause: the input relays are gated, every branch releases the rows it holds in the order of
+the key that admitted them, and then the node task is replaced with the new key program, which
+orders every later row. An edit of the key schema's fields changes the key too: it is a schema
+change, so it pauses the domain, and during the pause's drain every branch releases the rows it
+holds under the old key in the same way, while the rest of the domain still carries them on, before
+the domain resumes with the new key. A change that does not happen, such as one whose drain runs
+out, leaves the rows held. Changing only the labels of the key schema
+changes nothing the reorderer holds. Structural shared operations also use entity pause.
 
 ### Inspect Held Rows
 
 ```plexus
-SHOW REORDERER ordered_notifications STATE
-  FOR ALL BRANCHES LIMIT 100 FORMAT JSON;
-SHOW REORDERER ordered_notifications STATE
-  FOR BRANCH KEY { tenant = 'alpha' } FORMAT TEXT;
+SHOW REORDERER ordered_notifications STATE pending
+  LIMIT 100 FORMAT JSON;
+SHOW REORDERER ordered_notifications STATE pending
+  WHERE branch.tenant = 'alpha' AND ordering_key.sequence > 100 FORMAT TEXT;
 ```
 
-`SHOW REORDERER <name> STATE` reads the rows the reorderer holds back, as one `pending` section per
-execution unit. It takes the same ordered `FOR`, `LIMIT ... AFTER` and `FORMAT` clauses, typed
-envelope, redaction, continuation and refusals as
-[`SHOW RELAY ... MATERIALIZED STATE`](relay.md#inspect-materialized-state). A row holds the input
-relay's fields, then `output`, the route it waits on numbered from `0` in declaration order as
-`DESCRIBE REORDERER` numbers its outputs; `order_key_1` onwards, one column per `BY` expression in
-the type that expression produces; `received_at`, when the batch holding the row arrived; and
-`release_at`, when the route releases what it holds: `MAX TIME` after its first held row arrived,
-or the route's `FLUSH EACH` deadline when that comes first. Every route holds its own rows, so a row
-waiting on two routes is listed once for each. An order key computed from a sensitive input or
-branch field is redacted like the field. Each branch lists its routes in order and, within a route,
-the rows in the order they arrived; rows are released in key order regardless.
+`SHOW REORDERER <name> STATE pending` reads the rows the reorderer holds back as one flat table. It
+takes the same ordered `WHERE`, `LIMIT ... AFTER` and `FORMAT` clauses, typed envelope, redaction,
+continuation and refusals as
+[`SHOW RELAY ... MATERIALIZED STATE`](relay.md#inspect-materialized-state). A row's `state.<column>`
+columns hold the input relay's fields, then `output`, the route it waits on numbered from `0` in
+declaration order as `DESCRIBE REORDERER` numbers its outputs; `received_at`, when the batch holding
+the row arrived; and `release_at`, when the route releases what it holds: `MAX TIME` after its first
+held row arrived, or the route's `FLUSH EACH` deadline when that comes first. The appended `output`,
+`received_at` and `release_at` take the first `<name>_<n>` no field of the input row holds when one
+of them already has their name. Every route holds its own rows, so a row waiting on two routes is
+listed once for each. Each branch lists its routes in order and, within a route, the rows in the
+order they arrived; rows are released in key order regardless.
+
+The key a row is ordered by follows as the table's `ordering_key.<field>` columns, one per field of
+the key schema, in its declaration order, with the field's declared name, type, nullability and
+sensitivity. A key field keeps its name even when a field of the input row has the same name, as an
+`INHERIT`ed field always does and a `SET` field often does: the scope keeps the two apart, so
+`state.priority` is the value the row arrived with and `ordering_key.priority` the value it is
+ordered by. `WHERE` reads a key field the same way, and a key field the key schema declares
+`SENSITIVE` is redacted like any sensitive field. Text writes each row with every column under its
+display name:
+
+```text
+{"partition":0,"branch.tenant":"east","state.priority":5,"state.sequence":2,"state.output":0,"state.received_at":"…","state.release_at":"…","ordering_key.priority":-5,"ordering_key.sequence":2}
+```
+
+JSON gives each column its `scope` (`ordering_key` for the key's fields), `name` and `display_name`.
+A client reads a key field by its scope, never by a column name, as [State
+Inspection](state-inspection.md#the-envelope) describes. No other table has `ordering_key` columns,
+and a `WHERE` that reads one on another table is refused as `unknown_column`.
 
 Each branch task answers the read at once with what it held at the end of its last batch, also while
 a batch of it waits for a worker or for memory, and the read copies a bounded selection of those
@@ -478,6 +587,10 @@ branches. A page read through another node also sets each row's body aside. A pa
 the bulk memory left cannot hold, with complete counts and a continuation, as a [window
 page](#inspect-retained-window-state) does. A page always returns its first row: when the owner's
 bulk memory cannot hold even that row now, the read waits for room for it rather than being refused.
+
+`DESCRIBE REORDERER` names the key in one line, `order by: SCHEMA event_order INHERIT occurred_at SET
+sequence = input.source_sequence`, the schema and construction as `SHOW CREATE REORDERER` writes
+them.
 
 `DESCRIBE REORDERER` reports, for each execution unit, the branches the reorderer runs and
 the rows and bytes they hold, after its placement lines:
@@ -501,10 +614,61 @@ rows: unavailable (owner_unavailable)
 state bytes: unavailable (owner_unavailable)
 ```
 
-`DESCRIBE REORDERER` also reports `persistent state: false` and `replicated state: false`: the rows
-a reorderer holds live only in its running branch tasks. No snapshot saves them and no replica
-copies them, so they are lost with their owner node, and a node's shutdown cuts them, as [Saving
-What The Node Holds](shutdown.md#saving-what-the-node-holds) describes.
+`DESCRIBE REORDERER` also reports `persistent state: true` and `replicated state: true`: the node
+saves the rows a reorderer holds, and its replicas keep a copy of them, as [Held Rows When A Node Is
+Lost](#held-rows-when-a-node-is-lost) describes.
+
+### Held Rows When A Node Is Lost
+
+Nervix keeps a copy of the rows a reorderer holds, on the disk of the node that runs it and on every
+replica. Suppose `ordered_notifications` holds 500 notifications of a `MODE NO ACK` source when its
+node is lost. With one replica, the node that takes over continues with the notifications of the
+last copy and releases them in the order of their keys. Without a replica, only the disk of the lost
+node has the copy: the node continues from it when it comes back before another node has taken over.
+
+A branch whose held rows changed publishes a new copy at most once per
+`--runtime-state-publication-interval`, one second by default. A replica receives it as soon as the
+node has saved it, and a node without replicas saves the newest one on the runtime state snapshot
+interval. The branch copies no row to publish and waits for no disk and no replica, so the copies
+hold up neither its input nor its output. They cost no write and no message for each row either: a
+reorderer that releases every row before the next publication writes nothing.
+
+After the loss of a node, a crash of the whole cluster, a power loss, or a stop that was enforced,
+every branch continues from its newest surviving copy:
+
+- **What it holds again.** Every row of the copy, with its key, its time of arrival and the route
+  that held it. A route releases its rows in key order at the deadline it had, in the domain's time,
+  and at once when that deadline has passed. A domain can start again at an earlier time than the
+  one it stopped at. A row that arrived later than that counts as arrived at the start, so neither
+  it nor a row behind it waits longer than `MAX TIME` and the route's `FLUSH` allow.
+- **What it lost.** The rows the branch took in after the copy. A source that waits for an
+  acknowledgement sends them again; a `MODE NO ACK` source does not.
+- **What can leave twice.** A row the copy holds that its source sends again too, because nobody had
+  acknowledged it, and a row its route released after the copy was taken.
+- **Who hears of it.** A restored row carries an acknowledgement of its own, as a generated row
+  does. Its source was answered already or sends the row again, so nothing about the restored one
+  reaches it. A pause, a stop and a backup treat the row like any other held row.
+
+A branch continues only while it still exists. Its parametrizer's partition keeps the list of
+branches, and that list reaches a replica apart from the copies, so either can be the older one. A
+restored branch therefore releases nothing until its node has found it in that list, or until a new
+row for it arrives, which only a branch in the list receives. A branch the list does not name has
+ended, and no row of its copy leaves, so the rows of an evicted branch never return.
+
+Each restore that continues any branch with rows is reported once at `info`:
+`reorderer branches continued with the rows of their last copies; a row a branch took in after its copy is lost unless its source sends it again`,
+with the `domain`, the `reorderer` and the number of `branches`. Branches that ended because the
+list does not name them are reported the same way:
+`reorderer branches ended because their parametrizer's list of branches does not name them; every row their copies held is lost`.
+No branch key appears.
+
+Planned operations carry no held row. A graceful `STOP`, a node's shutdown, `RELOCATE`,
+`DRAIN NODE`, a change of the partition count and an alteration that replaces the reorderer cut the
+rows it still holds and report them, and their sources hear that they were not processed. Before
+that, each branch publishes that it holds nothing, so no row is both sent again by its source and
+restored. After a stop that is enforced no branch publishes anything more: its answer lists the rows
+as cut, but their last copy stays, and the rows of that copy continue after `START`. A backup
+contains no row a reorderer holds.
 
 ## Window processor
 
@@ -617,9 +781,18 @@ order, `RELOCATE`, `DRAIN NODE`, a [partition move](relay.md#changing-the-partit
 quiesced backup and its restore cut nothing and send nothing again. After a crash, a forced
 recovery, an enforced stop, a power loss or a restore from a `WITHOUT PAUSE` backup, a window branch
 continues from the newest surviving copy of its window. Rows the window confirmed after that copy
-are lost: no source sends them again, so nothing is counted twice. A crash loses at most the rows
-accepted since the window's newest copy, which is the contract [Inferencer State And
-Recovery](inferencer-state.md#replay-skips-and-duplicates) states for carried tensors.
+are lost: no source sends them again, so nothing is counted twice. While the branch itself
+continues, a crash loses at most the rows accepted since the window's newest copy, which is the
+contract [Inferencer State And Recovery](inferencer-state.md#replay-skips-and-duplicates) states for
+carried tensors.
+
+A window continues only in a branch that still exists. Its parametrizer's partition keeps the list
+of branches, and that list reaches a replica apart from the copies of their windows. When the node
+that ran the partition is lost, the newest list that survives decides, and it can be older than the
+copies. A branch it does not name [has ended](#deduplicator), and every row of its window is lost,
+the copied ones included. For example, a replica holds a window of `acme` and a window of `beta`
+with one row each, and a list that names only `acme`. Once the replica takes over, `acme` continues
+with its row, and the next record of `beta` starts a new branch with an empty window.
 
 Every copy a window branch publishes records whether it is the branch's final copy, published as the
 branch stopped or handed over or taken by a quiesced backup cut, after which the window confirmed
@@ -639,20 +812,30 @@ branch key appears. The counter
 [`nervix_window_state_recoveries_total`](metrics-and-observability.md#window-state-recoveries)
 counts these reports.
 
+Some of those branches can be missing from the list of branches their parametrizer's partition
+recovered. The processor ends them once its node knows the list, and reports it at `info`: `window
+branches ended because their parametrizer's list of branches does not name them; every row their
+copies held is lost`, with the `domain`, the `window` and the number of `branches` that ended. The
+counter [`nervix_window_lost_branches_total`](metrics-and-observability.md#window-state-recoveries)
+counts them. A branch its partition had just removed when the node was lost can be among them,
+because the list no longer names it either.
+
 ### Inspect Retained Window State
 
 ```plexus
-SHOW WINDOW PROCESSOR latency_windows STATE FOR ALL BRANCHES LIMIT 100 FORMAT JSON;
+SHOW WINDOW PROCESSOR latency_windows STATE rows
+  WHERE state.latency > 1000 LIMIT 100 FORMAT JSON;
 ```
 
-`SHOW WINDOW PROCESSOR <name> STATE` reads one published generation per selected branch. The
-`rows` section contains the retained input fields, followed by `sequence`, `received_at`, and
-`argument_0` onwards: the saved argument columns in flattened aggregate-demand order. Input fields
-and argument expressions retain their declared sensitivity and are redacted before encoding.
-Rows are listed by branch and then sequence. Sealed publications use bounded native decoding under
-bulk admission; a read never changes, emits or steps the live window.
+`SHOW WINDOW PROCESSOR <name> STATE <table>` reads one published generation per selected branch and
+returns one flat table (`rows`, `header`, or `accumulators`). The `rows` table contains the retained
+input fields, followed by `sequence`, `received_at`, and `argument_0` onwards: the saved argument
+columns in flattened aggregate-demand order. Input fields and argument expressions retain their
+declared sensitivity and are redacted before encoding. Rows are listed by branch and then sequence.
+Sealed publications use bounded native decoding under bulk admission; a read never changes, emits or
+steps the live window.
 
-Two additional typed sections describe each selected branch, including an empty published window:
+Two additional tables describe each selected branch, including an empty published window:
 
 - `header`: `publication_revision`, `rows`, nullable `first_sequence`, `next_sequence`, nullable
   `incarnation`, nullable `due_at`, and `state_bytes`. The due deadline is the earlier of the oldest
@@ -689,7 +872,10 @@ The aggregates a window route can compute are `COUNT`, `COUNT_IF`, `BOOL_AND`, `
 `STDDEV_SAMP`, `COVAR_POP`, `COVAR_SAMP`, `CORR`, `PERCENTILE_LINEAR_HISTOGRAM`,
 `APPROX_COUNT_DISTINCT`, `APPROX_QUANTILE`, and `APPROX_TOP_K`. See
 [Window Aggregates](filter-map-functions.md#window-aggregates) for each one's arguments, result, and
-behavior. `DESCRIBE WINDOW PROCESSOR` lists the shared structures that answer them.
+behavior. `SUM` and `AVG` return the type of the field they fill or the type written after their
+name, as in `SUM::<I64>(input.small) > 1000`; see [Result Types Of
+Totals](filter-map-functions.md#result-types-of-totals). `DESCRIBE WINDOW PROCESSOR` lists the
+shared structures that answer them, each `SUM` and `AVG` with the type it settled on.
 
 A duration width begins at the first retained record's low watermark and becomes due when an input
 watermark or the bound domain clock reaches that logical target. A paced `TIME RATE` therefore
@@ -700,15 +886,14 @@ as its high watermark.
 
 ## Inferencer
 
-Commands that bind an ONNX model inspect its tensor metadata behind the node's control semaphore.
-Each inspection reserves a bulk buffer of one bulk chunk (`--execution-bulk-chunk-bytes`) and, once
-granted a control permit, reads an explicitly configured absolute native-library image sequentially
-before ONNX initialization and optimization. Its
-thirty-second bound covers memory admission, the wait for a control permit, image preparation, model
-loading, metadata extraction and session release. Image preparation is advisory; native library
-discovery and loading errors remain owned by ONNX Runtime. While every control permit is held, the
-inspection waits for one; once a permit frees, the same valid inferencer is created. Tensor names, element types and dimensions are checked before the
-model is committed.
+Commands that bind an ONNX model inspect its tensor metadata behind the node's control semaphore,
+in the ONNX Runtime environment the node loaded when it started: an inspection opens no native
+library ([Detected Properties](node-settings.md#detected-properties)). Each inspection is admitted
+with a bulk admission token, since ONNX Runtime allocates what it loads itself. Its thirty-second
+bound covers memory admission, the wait for a control permit, model loading, metadata extraction
+and session release. While every control permit is held, the inspection waits for one; once a permit
+frees, the same valid inferencer is created. Tensor names, element types and dimensions are checked
+before the model is committed.
 
 Inferencers keep the explicit tensor mapping surface. `INPUTS` expressions may read `input`; route
 construction cannot. Routes read immutable generated model fields, declared materialized state,
@@ -750,28 +935,32 @@ model; see [Versioning](resources.md#versioning).
 ### Working memory
 
 Every `CREATE INFERENCER` states its working memory right after `FILE`: `WORKING MEMORY RELEASED` or
-`WORKING MEMORY RETAINED`. The clause has no default. It decides what a branch's model
-keeps, from one run to the next, of the memory a run computes in: the intermediate tensors between
-the model's operators and the tensors it answers with. Every branch runs its own copy of
-the model, so the choice applies once per branch.
+`WORKING MEMORY RETAINED`. The clause has no default. It decides what a model's session keeps,
+from one run to the next, of the memory a run computes in: the intermediate tensors between the
+model's operators and the tensors it answers with. A node loads one session of a model for every
+branch on it that runs the model with the same working memory, so the choice applies once per model
+on each node; branches that keep different working memory run sessions of their own.
 
 - `RELEASED` keeps nothing between runs. A run allocates each intermediate tensor when it needs it
-  and frees it when the run ends, so between runs a branch holds only its model: the weights and
+  and frees it when the run ends, so between runs the session holds only the model: the weights and
   the graph ONNX Runtime optimized from them. Memory a run frees goes back to the process, where
-  another branch's run can use it.
-- `RETAINED` keeps a run's working memory for the branch's next run, in a memory pool of the
-  branch's own and a memory plan for each set of input shapes it has run. A later run then
-  allocates almost nothing. The pool never shrinks: each branch keeps up to the largest
-  working memory any of its runs needed until the branch ends, and a batched model keeps a plan
-  for every batch size it runs.
+  any other run can use it.
+- `RETAINED` keeps a run's working memory for the session's next run, whichever branch's it is, in
+  one memory pool and one memory plan for each set of input shapes the session has run. A later run
+  then allocates almost nothing. The pool grows in steps that double and never shrinks, so until the
+  last branch that runs the session ends it keeps at least the most working memory its runs needed
+  at once and often more, and a batched model keeps a plan for every batch size it runs. The state
+  tensors the session's runs return to branches that carry `STATE` live in the pool too.
 
 `RELEASED` costs one allocation and one release per intermediate tensor in every run. That is
 noticeable only for a model made of many small operations, run on small batches: a model of 120
 small operations, run one message at a time, measured about 9% slower per run released than
 retained. A model whose operators do substantial work, or whose batch sizes vary, gains nothing
-measurable from `RETAINED` and keeps the most memory with it. No executor budget counts the memory
-`RETAINED` keeps, and it is kept once per branch, so choose `RETAINED` only for a model
-you have measured; see [Capacity Planning](capacity-planning.md#per-branch-cost-structure).
+measurable from `RETAINED` and keeps the most memory with it. No executor budget limits the memory
+`RETAINED` keeps, so choose `RETAINED` only for a model you have measured. `DESCRIBE INFERENCER`
+reports the retained working memory with the model, as `session bytes`, and the working memory of
+runs in progress, as `run bytes`; see [What A Model Session
+Holds](capacity-planning.md#what-a-model-session-holds).
 
 `SHOW CREATE INFERENCER` renders the clause after `FILE`, and `DESCRIBE INFERENCER` reports it as
 `working memory: released` or `working memory: retained`. Nervix also sets every other option of
@@ -834,87 +1023,128 @@ Acknowledgements wait for dispatch: the inferencer releases its share of a messa
 has taken or buffered its own. A route failure's error record carries the admitted input message as
 `input`, never the generated tensors.
 
-### State tensors
+### Carried state
 
-A model can carry state between rows of one branch. Declare each state input and its
-successor output between `INPUTS` and `OUTPUT SCHEMA`:
+A model can carry state from one message of a branch to the next. Name the carried values with the
+fields of an internal schema, give a fresh branch the first value of every field with
+`INITIALIZE`, hand a field to a model input with `state.<field>`, and declare with `SAVE` which
+model output holds each field's next value:
 
 ```plexus
+CREATE SCHEMA running_state ( total ARRAY<F32, 2> );
+
 CREATE INFERENCER running_total
   FROM features
   USING RESOURCE scoring VERSION 1
   FILE 'running_sum.onnx'
   WORKING MEMORY RELEASED
-  INPUTS { 'features' DENSE TENSOR<F32>[2] = input.features }
-  STATE {
-    'state_in' FROM 'state_out' DENSE TENSOR<F32>[2] INITIAL ZEROS
+  INPUTS {
+    'features' DENSE TENSOR<F32>[2] = input.features,
+    'state_in' DENSE TENSOR<F32>[2] = state.total
   }
+  STATE SCHEMA running_state
+    INITIALIZE { total = ZEROS }
+    SAVE { total = 'state_out' DENSE TENSOR<F32>[2] }
   OUTPUT SCHEMA { 'score' DENSE TENSOR<F32>[1] }
   PARAMETRIZED BY by_tenant
   TO scores SET score = score FLUSH IMMEDIATE;
 ```
 
-`INITIAL ZEROS` initializes every element to zero. `INITIAL [CAST::<F32>(1), CAST::<F32>(10)]` supplies a
-constant two-element tensor instead. The expression must have exactly the declared non-null type
-and shape, use deterministic functions, read no fields and perform no side effects. An uncast
-floating-point literal is `F64`, so cast each element to `F32` explicitly.
+The schema field gives the carried value a stable name for authors and operators, while the model
+keeps its own port names. `STATE SCHEMA` names an existing internal schema of the domain. Each of
+its fields is a required `F32` or a fixed-size `ARRAY` of `F32`, such as `ARRAY<F32, 2>` or
+`ARRAY<F32, 2, 3>`; an `OPTIONAL` field is refused. A field's type fixes its tensor type: `F32` is
+`DENSE TENSOR<F32>[]` and `ARRAY<F32, 2, 3>` is `DENSE TENSOR<F32>[2, 3]`. Referencing a schema for
+state places no requirement on processor key equality or ordering.
 
-State tensors require fixed axes and dense `F32` elements. A stateful inferencer cannot declare
-`BATCH` in any input, output or state tensor. Port names are distinct across the declaration, and
-every ONNX input and output must be bound exactly once, including both sides of every state pair.
-Both model state ports must match the declared shape; a dynamic ONNX axis may be instantiated with
-the fixed size the declaration supplies.
+`INITIALIZE { <field> = <value>, ... }` is the complete record a fresh branch starts from. It sets
+every field of the schema exactly once; an unknown, repeated or missing field is refused. `ZEROS`
+fills a field with zeros at its declared type and shape. Any other value is a constant expression
+of the field's exact non-null type, such as `[CAST::<F32>(1), CAST::<F32>(10)]` for
+`ARRAY<F32, 2>` or `CAST::<F32>(1)` for `F32`. It uses deterministic functions, reads no row, branch, materialized value,
+model result, previous state or other field, and performs no side effects. An uncast
+floating-point literal is `F64`, so cast each element to `F32`. Nervix validates the whole record
+before storing the inferencer and prepares it once per revision, shared by every fresh branch.
 
-`STATE` is a variation of [one message at a time](#execution): each branch invokes the model once
-for each admitted message, in arrival order, and carries its tensors from one message to the next.
-All state successors advance together after a message the model accepts. A message that fails
-alone leaves the preceding state intact, and `FILTER WHERE` runs before the model, so a filtered
-row changes no state. A batch too large for one job runs its messages as several jobs, and its
-state advances only once every job's outputs are joined into the batch's outputs. Messages that
-fail because their outputs cannot be joined leave the preceding state intact as well, so each
-comes again and counts once.
+`INPUTS` hands a field to the model with `'<port>' <tensor type> = state.<field>`. The binding is
+the whole value of that model input, with no function, cast or arithmetic, and the VM never
+compiles it: the tensor a branch carries goes to the model as it is. Parentheses around the field
+change nothing, so `(state.<field>)` is the same binding. An input that reads a state field inside a
+larger expression, such as `abs(state.total)`, is refused before activation. Every field is read by
+exactly one model input, whose tensor type is exactly the field's.
 
-Each admitted batch that advances the state publishes an immutable tensor generation. Nervix
+`SAVE { <field> = '<port>' <tensor type>, ... }` names, for every field exactly once, the model
+output that holds its next value, with the output's tensor type written as `OUTPUT SCHEMA` writes
+it and equal to the field's. A `SAVE` value is only a model output: a function call, cast,
+arithmetic, field reference or conversion is refused, and the VM never compiles it. A saved output
+holds a state update, so it appears in no other clause and routes cannot read it; `OUTPUT SCHEMA`
+declares the outputs routes read. A model that also reports its state to routes returns it on a
+separate output.
+
+A stateful inferencer cannot declare `BATCH` in any input or output. Port names are distinct across
+the declaration, and every ONNX input and output must be bound exactly once, by `INPUTS`,
+`OUTPUT SCHEMA` or `SAVE`. Each state port must match its declared shape; a dynamic ONNX axis may
+be instantiated with the fixed size the declaration supplies.
+
+Carried state is a variation of [one message at a time](#execution): each branch invokes the model
+once for each admitted message, in arrival order, and carries its fields from one message to the
+next. A message the model accepts advances every field together, from the outputs `SAVE` names; no
+input row, prior state or other field supplies a field's next value. A message that fails alone,
+including one whose saved output has the wrong shape, leaves the whole preceding record intact, and
+`FILTER WHERE` runs before the model, so a filtered row changes no state. A batch too large for one
+job runs its messages as several jobs, and its state advances only once every job's outputs are
+joined into the batch's outputs. Messages that fail because their outputs cannot be joined leave the
+preceding state intact as well, so each comes again and counts once. Route count and flushing never
+decide whether the state advances.
+
+Each admitted batch that advances the state publishes an immutable generation of the record. Nervix
 persists the newest generation on the runtime state snapshot interval and once more during a
-graceful stop; replicas receive the same generation. A restart continues from the newest surviving snapshot for that
-model binding and branch incarnation. Recovery can skip updates made after that snapshot.
-Inference hands each input's acknowledgement share on with the output row it dispatches for it, so
-an input stays unacknowledged, and holds the ingestor's position, until that row and every other
-attached consumer of the input have finished. A redelivered input invokes the model again,
-including when the restored state already reflects it. A graceful stop
-persists the final generation before the branch ends. `STOP` followed by `START` retains it.
+graceful stop; replicas receive the same generation. A restart continues from the newest surviving
+snapshot for that model binding and branch incarnation. Recovery can skip updates made after that
+snapshot. Inference hands each input's acknowledgement share on with the output row it dispatches
+for it, so an input stays unacknowledged, and holds the ingestor's position, until that row and
+every other attached consumer of the input have finished. A redelivered input invokes the model
+again, including when the restored state already reflects it. A graceful stop persists the final
+generation before the branch ends. `STOP` followed by `START` retains it.
 A planned ownership handoff, by `RELOCATE`, a node drain or a placement change, carries the
 generation each branch published at the handoff's freeze, so the new owner continues every branch
 from every input the former owner admitted. An owner loss continues from the newest surviving
 snapshot, or reports the branches it reset; see
 [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone).
-A [backup](backup-and-restore.md) also carries each active branch's published tensors with their
+A [backup](backup-and-restore.md) also carries each active branch's published record with its
 shapes, pinned model identity and branch incarnation. Quiesced capture forces publication;
 `WITHOUT PAUSE` captures the latest published generation without a common quiesced boundary.
-Restore validates that identity and installs exact tensor bits on the scheduled owner and replicas.
-Both `RESUME` and a later normal `START` preserve the tensors; `WITHOUT STATE` on backup or restore
-starts branches from `INITIAL`.
+Restore validates that identity and installs exact float bits on the scheduled owner and replicas.
+Both `RESUME` and a later normal `START` preserve the record; `WITHOUT STATE` on backup or restore
+starts branches from `INITIALIZE`.
 
-Branch eviction by `TTL` or `MAX BRANCHES` discards the tensors and publishes an empty final
-generation, so a returning key starts from `INITIAL`. Dropping the inferencer removes its stored
-state. The state identity includes the resource, pinned version, file and complete `STATE`
-declarations; changing that identity starts fresh state. `UNPARAMETRIZED` owns one state sequence;
-`PARAMETRIZED BY` owns one per branch key.
+Branch eviction by `TTL` or `MAX BRANCHES` discards the record and publishes an empty final
+generation, so a returning key starts from `INITIALIZE`. Dropping the inferencer removes its stored
+state. The state identity includes the resource, pinned version and file, the state declaration
+with its `INITIALIZE` and `SAVE` clauses, the model inputs that read state, and every schema the
+inferencer depends on, the state schema included; changing that identity starts fresh state.
+`UNPARAMETRIZED` owns one record; `PARAMETRIZED BY` owns one per branch key.
 
-`REBIND RESOURCE` to a different version starts every stateful branch from its declared `INITIAL`,
-even when the new version contains identical ONNX bytes. Applying the running domain's schedule
-removes snapshots under the replaced fingerprint, so a restart uses only the current binding's
-state. Uploading a newer version alone, rebinding to the version already pinned, or rejecting an
-incompatible model leaves the existing tensors intact. Dropping and recreating the inferencer with
-another `STATE` declaration uses that declaration's initial values. The operation retains its
+The state schema is a dependency of the inferencer. `DROP SCHEMA` is refused while the inferencer
+names it, and an `ALTER SCHEMA` that leaves the declaration invalid, such as one that adds a field
+`INITIALIZE` does not set, is refused with the inferencer's reason. Change the schema and the
+inferencer together in one transaction, as [Altering Schemas](schemas-and-codecs.md#altering-schemas)
+describes; any change to the state schema starts every branch from the new `INITIALIZE`.
+
+`REBIND RESOURCE` to a different version starts every stateful branch from its `INITIALIZE`, even
+when the new version contains identical ONNX bytes. Applying the running domain's schedule removes
+snapshots under the replaced fingerprint, so a restart uses only the current binding's state.
+Uploading a newer version alone, rebinding to the version already pinned, or rejecting an
+incompatible model leaves the existing record intact. Dropping and recreating the inferencer with
+another state declaration starts from that declaration's `INITIALIZE`. The operation retains its
 `ENTITY_PAUSE` classification; see [Rebinding](resource-versions.md#rebinding).
 
-State ports are internal model inputs and outputs, not fields available to route construction.
-`SHOW CREATE INFERENCER` preserves the state declaration and its initial expression.
+`SHOW CREATE INFERENCER` renders `STATE SCHEMA` with its `INITIALIZE` values and `SAVE` outputs,
+and the `state.<field>` bindings among `INPUTS`.
 
 The declared state must fit one configured runtime snapshot section, including its shape and
 framing metadata. Nervix checks the derived bound at `CREATE` before storing the inferencer and
-again while preparing INITIAL before publishing the processor plan. A message's working set
+again while preparing `INITIALIZE` before publishing the processor plan. A message's working set
 includes the carried state, so the state counts against the relay operation limit
 [Execution](#execution) applies to every message. The state is retained once per active branch;
 use the parametrizer's `MAX BRANCHES` to bound the number of live branches.
@@ -925,23 +1155,44 @@ published, persisted, replicated, moved, archived and recovered.
 ### Inspect inference configuration and state
 
 `DESCRIBE INFERENCER <name>;` reports the pinned resource version and file, working memory,
-execution mode, `INPUTS`, `STATE` and `OUTPUT SCHEMA` declarations, branch policy and output routes. The static
-state bytes per branch count the declared native `F32` tensor elements; snapshot framing and
-ONNX session memory are outside that count. A stateless inferencer reports zero.
+execution mode, the complete declaration with its `INPUTS`, `STATE SCHEMA` and `OUTPUT SCHEMA`
+clauses, branch policy and output routes. A stateful inferencer also names its state schema and
+summarizes each field: its type, its `INITIALIZE` value, the model input that reads it and the
+model output `SAVE` takes its next value from:
 
-For a running stateful inferencer, the summary reports each execution unit's owner and replicas,
-the branches in its published state and their bytes, and publication, persistence and replica
-progress:
+```text
+state bytes per branch: 8
+state schema: running_state
+state field total: ARRAY<F32, 2>, initialized to ZEROS, read by 'state_in', saved from 'state_out'
+```
+
+The static state bytes per branch count the declared native `F32` elements of every field;
+snapshot framing and ONNX session memory are outside that count. A stateless inferencer reports
+zero.
+
+For a running inferencer, the summary reports each execution unit's owner and replicas, the branches
+in its published state and their bytes, the loaded model sessions its branches run, each once, and
+the native memory those hold, the working memory of their runs in progress, and publication,
+persistence and replica progress:
 
 ```text
 owner: node-1
 replicas: node-2
 branches: 2
 state bytes: 16
+private state bytes: 16
+sessions: 1
+session bytes: 4325376
+run bytes: 0
 published revision: 7
 persisted revision: 7
 replica node-2 replicated revision: 7
 ```
+
+`branches` counts the branches that publish carried state, so it is zero for a stateless inferencer
+whatever `sessions` reports. [What A Model Session
+Holds](capacity-planning.md#what-a-model-session-holds) says what `session bytes` and `run bytes`
+cover and how they are measured.
 
 These are observations of immutable publications, not a synchronized state cut. Revisions
 are branch-local: a unit's revision at each stage is the highest branch revision observed at that
@@ -958,40 +1209,45 @@ branch-key values. Any node can serve the command by asking the scheduled unit o
 typed facts.
 
 The [inferencer state metrics](metrics-and-observability.md#inferencer-state) measure active state
-bytes, snapshot failures and branch initialization on each execution owner.
+bytes, loaded sessions and their memory, snapshot failures and branch initialization on each
+execution owner.
 
 ### Inspect Carried Inference State
 
 ```plexus
-SHOW INFERENCER running STATE
-  FOR BRANCH KEY { tenant = 'alpha' } LIMIT 100 FORMAT JSON;
+SHOW INFERENCER running STATE state
+  WHERE branch.tenant = 'alpha' LIMIT 100 FORMAT JSON;
 ```
 
-`SHOW INFERENCER <name> STATE` reads the immutable tensor generation published by each selected
-branch. It uses the [shared state inspection envelope](state-inspection.md#the-envelope),
-owner routing, ordered selection and paging clauses, declared read bounds and typed refusals.
-An inferencer without `STATE` returns `not_materialized`. A stateful inferencer with no live
-branches returns zero counts and no sections.
+`SHOW INFERENCER <name> STATE <table>` reads the immutable generation of the carried record
+published by each selected branch and returns one flat table, `header` or `state`. It uses the
+[shared state-table envelope](state-inspection.md#the-envelope), owner routing, ordered `WHERE`
+and paging clauses, declared read bounds and typed refusals. An inferencer without
+`STATE SCHEMA` returns `not_materialized`. A stateful inferencer with no live branches returns
+zero rows and no continuation.
 
 Each branch has a `header` row with its fingerprint, incarnation, publication revision, persisted
-revision, tensor bytes, confirmed and assigned replica counts, and persistence stage. Stages are
+revision, state bytes, confirmed and assigned replica counts, and persistence stage. Stages are
 `PUBLISHED`, `PERSISTED` and, when at least one replica is assigned and all confirm the captured revision,
 `REPLICA_CONFIRMED`. Progress describes that captured generation; it does not hold up a read.
 
-Sections `tensor_1` onwards follow the `STATE` declaration order. Each row carries `input` and
-`output` port names, its `shape` as `VEC<U64>` and its `values` as `VEC<F32>`. Float bits are
-preserved. If any input or branch-key field is sensitive, the entire `values` cell is redacted;
-port names, shape and lifecycle metadata remain visible. There is no implicit leakage exception.
+The `state` table has one row per branch and one column per field of the state schema, named and
+typed as the schema declares it: a field `total ARRAY<F32, 2>` reads as `ARRAY<F32, 2>`, and an
+`F32` field as `F32`. Float bits are preserved. A `WHERE` condition reads a field as
+`state.<field>`, so `WHERE max(state.total) > 10.0` keeps the branches whose total holds an element
+above 10. A field declared `SENSITIVE` is a redacted cell, and when any input or branch-key field is
+sensitive every field's cell is redacted; lifecycle metadata remains visible. A condition can still
+read a redacted field. There is no implicit leakage exception.
 
-Complete row counts, `LIMIT` and continuation offsets count tensor rows. Header rows consume
-the reply's section and byte bounds separately. The owner charges for the tensor values, shape
-elements, port text, offsets and branch headers that the page builds. It reuses one publication
-charge as it copies tensors from one branch at a time. A page read through another node also sets
+Complete row counts, `LIMIT` and continuation offsets count the table's rows, one per branch. The
+owner charges for the field values or branch headers that the page builds. It reuses one
+publication charge as it copies the record of one branch at a time, and a filtered read also charges
+each record it keeps until it builds the page. A page read through another node also sets
 aside the Arrow bodies that carry its rows. A page therefore ends before a row
 the bulk memory left cannot hold, with complete counts and a continuation, and it always returns its
 first row: when the owner's bulk memory cannot hold even that row now, the read waits for room for
 it rather than being refused. A continuation names the complete selected
-publication cut, owner incarnations, committed revision and selector. Changed tensors, branch
+publication cut, owner incarnations, committed revision and selector. A changed record, branch
 membership, ownership or configuration make it stale. Start a new read after
 `stale_continuation`; do not combine rows from different cuts. During repartitioning, the
 installed claimant or its holder supplies each key exactly once. Reads leave inference,
@@ -1046,14 +1302,18 @@ guest's own verdict on the saved bytes reaches this policy, so no module, limit,
 replication failure can erase computation state through it. See
 [Recovering A Rejected Snapshot](wasm-processor-guests.md#recovering-a-rejected-snapshot).
 
-An `ATTACHED` WASM processor, the default, acknowledges an input only after the guest-state
-checkpoint that covers it is on the stable storage of the branch's owner and of every replica the
-schedule assigns the processor; relay fan-out acknowledges the input of a `DETACHED` one upstream.
-A checkpoint that cannot get there negatively acknowledges what it covers and recreates the branch's
-guest from its last completed checkpoint. `DESCRIBE WASM PROCESSOR` summarizes the committed
-binding and, per execution unit, the default state generation, the latest coordinated reset with its
-readiness, the recorded rejected-state recoveries by outcome and the counts of the owner's current
-checkpoint stages.
+An `ATTACHED` WASM processor, the default, acknowledges an input once the guest's state that
+reflects it is saved in the node's memory; relay fan-out acknowledges the input of a `DETACHED` one
+upstream. The replicas and the disk receive the newest state afterwards, as a window's or a
+deduplicator's, so no input waits for a copy and none is refused because one cannot be made. After a
+crash or an owner loss a branch continues from its newest copy, and inputs acknowledged since are
+not sent again; see [Recovery, Replay And
+Duplicates](wasm-processor-guests.md#recovery-replay-and-duplicates). A guest that cannot save
+negatively acknowledges what its callback decided, and the branch's next guest starts from the save
+before it. `DESCRIBE WASM PROCESSOR` summarizes the committed binding and, per execution unit, the
+default state generation, the latest coordinated reset with its readiness, the recorded
+rejected-state recoveries by outcome, the counts of the branches whose copies trail their newest
+save or whose latest save failed, and the published, persisted and replicated revisions.
 
 ### Read guest-state facts from Plexus
 
@@ -1069,20 +1329,22 @@ SHOW WASM PROCESSOR normalize_events STATE LIMIT 100 AFTER '<continuation>' FORM
 ```
 
 Every unit reports its owner and replicas, its default generation, its latest reset with the reset's
-request reference, scope, phase, reason, generation and readiness, and complete counts of its
-selected entries, checkpoint stages and recovery outcomes. Each selected branch with a checkpoint in
-its current lifetime or a recorded recovery has one entry, in branch order, named by a fixed-size
-opaque fingerprint rather than a branch value: its checkpoint's generation, committed and latest
-revision, stage and required and confirmed replica counts, and its recovery's refused generation,
-rejection, request and outcome. Required and confirmed replica counts are shown for checkpoints
-captured on the current owner; a restored checkpoint whose earlier boundary is unknown reports those
-counts as unknown. `LIMIT` bounds the entries of one reply, and a reply that stops early carries a
-continuation that `AFTER` resumes under the same committed schedule. `FORMAT JSONL` writes each
-typed record on its own line, with complete counts in the last record. The command's deadline
-ends the read and leaves any complete records already written available for use.
+request reference, scope, phase, reason, generation and readiness, complete counts of its selected
+entries, of the branches whose copies trail or whose latest save failed, and of recovery outcomes,
+and the newest published, persisted and replicated revisions among the selected branches. Each
+selected branch that runs in its unit or has a recorded recovery has one entry, in branch order,
+named by a fixed-size opaque fingerprint rather than a branch value: its generation, its published
+revision, which is its newest save in the owner's memory, its persisted revision, the
+replicated revision of each assigned replica and whether its latest save failed, and its recovery's
+refused generation, rejection, request and outcome. A revision that does not exist yet, such as that
+of a replica that has not reported to the current owner, is shown as absent. `LIMIT` bounds the
+entries of one reply, and a reply that stops early carries a continuation that `AFTER` resumes under
+the same committed schedule. `FORMAT JSONL` writes each typed record on its own line, with complete
+counts in the last record. The command's deadline ends the read and leaves any complete records
+already written available for use.
 
-Each entry with a checkpoint also carries the guest's own description of that checkpoint: the
-owner restores the committed checkpoint on a scratch instance, asks the guest's
+Each entry of a branch that runs also carries the guest's own description of its state: the owner
+restores the branch's newest save on a scratch instance, asks the guest's
 [`nervix_describe_state`](wasm-processor-guests.md#state-description) export for its sections, and
 discards the instance. The entry reports the generation and revision the render restored and each
 section's name, its fields and their types, and its row count, or the failed render's stage and
@@ -1095,7 +1357,7 @@ guest state branch=40238306d5ebf339fe640ae723e4705c5bb1743e39d0ec207ed8de19fead5
 guest section branch=40238306d5ebf339fe640ae723e4705c5bb1743e39d0ec207ed8de19fead54b1 name=counters rows=1 fields=count U32
 ```
 
-See [Checkpoints And Acknowledgements](wasm-processor-guests.md#checkpoints-and-acknowledgements) and
+See [Saves And Acknowledgements](wasm-processor-guests.md#saves-and-acknowledgements) and
 [WASM State And Recovery](wasm-state.md#observability).
 
 ### Reset guest state from Plexus
@@ -1119,10 +1381,12 @@ schema exactly. A selected branch must already be active; the command does not c
 The selected branch loses its previous guest computation state and starts from the guest's initial
 state. Sibling branches keep their state and continue processing.
 
-The normal client and CLI command path returns success only after the new generation is durable
-and its replacement execution is usable. Repeating the same command execution reference returns
-the retained outcome without creating another generation. A fresh command is a new reset. See
-[Command Completion](command-completion.md) for retry validity and expired references.
+The normal client and CLI command path returns success only after the new generation is committed
+and every fresh guest has started, with its first state saved in its owner's memory. It waits for no
+disk and no replica: a failover before the first copy starts the new lifetime empty too. Repeating
+the same command execution reference returns the retained outcome without creating another
+generation. A fresh command is a new reset. See [Command Completion](command-completion.md) for
+retry validity and expired references.
 
 ## Correlator
 
@@ -1179,23 +1443,24 @@ branch until its own `MAX TIME` passes.
 ### Inspect Pending Records
 
 ```plexus
-SHOW CORRELATOR correlate_orders STATE FOR ALL BRANCHES LIMIT 100 FORMAT JSON;
+SHOW CORRELATOR correlate_orders STATE left LIMIT 100 FORMAT JSON;
 ```
 
-`SHOW CORRELATOR <name> STATE` reads the records the correlator holds waiting for a match: a `left`
-section with the left side's fields and a `right` section with the right side's fields, each
+`SHOW CORRELATOR <name> STATE <left | right>` reads the records the correlator holds waiting for a
+match: `left` carries the left side's fields and `right` carries the right side's fields, each
 followed by `received_at`, when the record arrived, and `timeout_at`, `MAX TIME` later, when its
-`ON CORRELATION TIMEOUT` action applies unless a match arrives first. A side with no row on a page
-has no section. Each branch lists its left records, then its right records, each side in arrival
-order. The clauses, envelope, counts, redaction, continuation and refusals are those of
-[`SHOW REORDERER ... STATE`](#inspect-held-rows). A pending record keeps the batch it arrived in
+`ON CORRELATION TIMEOUT` action applies unless a match arrives first. Each branch lists its pending
+records on the requested side in arrival order. The clauses, envelope, redaction, continuation and
+refusals are those of [`SHOW REORDERER ... STATE`](#inspect-held-rows). A pending record keeps the batch it arrived in
 alive, so the byte count is the logical Arrow bytes of the batches the held records belong to, each
 batch counted once however many of its records are pending.
 
 `DESCRIBE CORRELATOR` reports the same `branches:`, `rows:` and `state bytes:` lines as
-`DESCRIBE REORDERER`, counting the records of both sides, and the same `persistent state: false` and
-`replicated state: false` lines: the records a correlator holds live only in its running branch
-tasks too, and no snapshot or replica keeps them.
+`DESCRIBE REORDERER`, counting the records of both sides. It also reports `persistent state: false`
+and `replicated state: false`: the records a correlator holds live only in its running branch tasks.
+No snapshot saves them and no replica copies them, so they are lost with their owner node, and a
+node's shutdown cuts them, as [Saving What The Node
+Holds](shutdown.md#saving-what-the-node-holds) describes.
 
 ## Reingestor
 
@@ -1362,7 +1627,7 @@ How the error ends decides what the row's source is told:
 | An arm handles it and ends with `RETHROW` | Not acknowledged, with the error's message as the reason |
 | No arm handles it, or the route writes none | Reported as `LOG` reports it, and not acknowledged, with the error's message as the reason |
 | The arm itself fails: its `WHERE` cannot be evaluated, or a record it sends cannot be constructed or is refused | The failure is reported as a runtime event and the row is not acknowledged, with that failure as the reason. What the arm sent before it failed stays sent, and no other arm is tried |
-| The node is dropped while the arm waits: its `WHERE` or a record's `SET` for a worker, a data-path permit or memory, or a record for room in its error relay | Released as done, as a drop releases everything the node holds. The arm ends there: what it sent before stays sent, it sends nothing more, and nothing is reported |
+| The node is dropped while the arm waits: its `WHERE` or a record's `SET` for a worker, a data-path permit or memory, or a record for room in its error relay | Released as done, as a drop releases everything a reingestor or an emitter holds, or, in a processor's branch, refused with the work the drop throws away, as the drop statements of the [Plexus Overview](./plexus-overview.md) say. The arm ends there: what it sent before stays sent, it sends nothing more, and nothing is reported |
 
 No arm is added that a route does not write, so dropping a row is always a written choice. `RETHROW`
 reports nothing by itself: a route that expects failures at a high rate returns them to its source
@@ -1401,12 +1666,14 @@ classes](./errors-and-diagnostics.md#the-message-error-record), `error.node` and
 name the node that failed, and `error.external_code`, when an outside system refused the row with a
 code of its own such as a PostgreSQL SQLSTATE, holds that code and is null otherwise.
 `error.payload`, an optional `SENSITIVE` `BYTES` value, holds the bytes a transport payload's codec
-refused (the value that failed, for a payload read value by value) or of a payload its `RATE LIMIT`
-refused, which only an ingestor's own arms receive, and is null otherwise;
+refused (the value that failed, for a payload read value by value), those of a payload its `RATE
+LIMIT` refused, or the body of an HTTP poll's answer its `ON RESPONSE` arms refuse or cannot read,
+which only an ingestor's own arms receive, and is null otherwise;
 see [Errors Before The Routes](ingestors.md#errors-before-the-routes).
-`error.retry_after` is an optional `DURATION`; a `THROTTLED` rate-limit error fills it with the
-allowance engine's wait for that payload's cost. Its `error.operation_index` names the limiting
-clause from 1. Both fields can be read in an arm's `WHERE` and `SET`.
+`error.retry_after` is an optional `DURATION`. In a `THROTTLED` rate-limit error it gives the
+time the allowance would take to refill enough for the refused payload. Its
+`error.operation_index` names the limiting clause from 1. Both fields can be read in an arm's
+`WHERE` and `SET`.
 `partial_output` is an all-optional view of the failed route output. An arm may also read the
 original `input` (or correlator `left` and `right`; a generator and a window's routes offer none)
 and the exact `relay_state` snapshot. Its `WHERE` and the `SET` of each `SEND TO` read the same

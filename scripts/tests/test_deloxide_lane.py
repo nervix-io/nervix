@@ -23,7 +23,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
-from scripts import deloxide_lane
+from scripts import build_parallelism, deloxide_lane
 from scripts.deloxide_lane import (
     Ended,
     Ending,
@@ -521,6 +521,15 @@ def quietly(function: Callable[[], int]) -> int:
             sys.stdout, sys.stderr = stdout, stderr
 
 
+def cargo_argv(launch: Launch) -> tuple[str, ...]:
+    """The Cargo command of a build launch, which runs it as a Cargo step of the sizing owner named
+    for the lane and the build."""
+    owner = (sys.executable, str(deloxide_lane.SIZING_OWNER), "cargo")
+    if launch.argv[:3] != owner or launch.argv[4:5] != ("--",):
+        raise AssertionError(f"{launch.name} does not run through the sizing owner: {launch.argv}")
+    return ("cargo", *launch.argv[5:])
+
+
 class InventoryTests(unittest.TestCase):
     def test_stressed_lifecycle_phases_are_complete_disjoint_and_bounded(self) -> None:
         inventory = deloxide_lane.load_inventory(REPOSITORY)
@@ -545,7 +554,7 @@ class InventoryTests(unittest.TestCase):
         for index, group in enumerate(identities):
             for other in identities[index + 1:]:
                 self.assertTrue(group.isdisjoint(other))
-        self.assertEqual([sum(scenario.runs for scenario in group) for group in groups], [414, 14, 6])
+        self.assertEqual([sum(scenario.runs for scenario in group) for group in groups], [419, 14, 6])
         for invocation, group in zip(phases, groups, strict=True):
             registered = inventory.workloads_of(invocation.id, "deloxide-stress")
             self.assertEqual(deloxide_lane.scenario_problems(invocation, registered, group), [])
@@ -737,11 +746,11 @@ class InventoryTests(unittest.TestCase):
                     self.assertEqual(counterpart.invariant, workload.invariant)
                     self.assertTrue(counterpart.coverage.startswith("Under scheduling stress: "))
         self.assertEqual(set(stressed), expected)
-        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-scenarios", "deloxide-stress")), 414)
+        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-scenarios", "deloxide-stress")), 419)
         self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-transaction-retention", "deloxide-stress")), 6)
         self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-endpoint-acknowledgement", "deloxide-stress")), 14)
         self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-paced-simulation", "deloxide-stress")), 36)
-        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-restore-scenarios", "deloxide-stress-restore")), 153)
+        self.assertEqual(sum(workload.examples or 0 for workload in inventory.workloads_of("stress-restore-scenarios", "deloxide-stress-restore")), 160)
         stress_ids = {workload.id for workload in inventory.workloads.values() if workload.id.startswith("stress.")}
         for path, owner in inventory.owners.items():
             with self.subTest(owner=path):
@@ -1610,10 +1619,10 @@ class LaneTests(unittest.TestCase):
         launches = {launch.name: launch for launch in processes.launches}
         self.assertEqual(list(launches), ["probes-build", "owner-tests-build", "scenarios-build", "probes", "owner-tests-owner.store", "scenarios-0"])
         build = launches["probes-build"]
-        self.assertEqual(build.argv[:5], ("cargo", "test", "--no-run", "--package", "nervix-deadlock"))
-        self.assertIn("deloxide-order", build.argv)
+        self.assertEqual(cargo_argv(build)[:5], ("cargo", "test", "--no-run", "--package", "nervix-deadlock"))
+        self.assertIn("deloxide-order", cargo_argv(build))
         self.assertEqual(build.environment["CARGO_TARGET_DIR"], str(self.fixture.target / "deloxide"))
-        self.assertEqual(launches["owner-tests-build"].argv[5:8], ("--features", "testing deloxide-order", "--lib"))
+        self.assertEqual(cargo_argv(launches["owner-tests-build"])[5:8], ("--features", "testing deloxide-order", "--lib"))
         probes = launches["probes"]
         self.assertEqual(probes.argv, (str(processes.executable("probes")),))
         self.assertEqual(probes.cwd, self.fixture.root / "crates/deadlock")
@@ -1647,8 +1656,8 @@ class LaneTests(unittest.TestCase):
         self.assertEqual(deloxide_lane.read_complete(lane.record.path, "deloxide-restore"), content)
         launches = {launch.name: launch for launch in processes.launches}
         self.assertEqual(list(launches), ["probes-build", "scenarios-build", "probes", "scenarios"])
-        self.assertEqual(launches["probes-build"].argv[5:8], ("--features", "deloxide", "--test"))
-        self.assertEqual(launches["scenarios-build"].argv[5:8], ("--features", "deloxide", "--test"))
+        self.assertEqual(cargo_argv(launches["probes-build"])[5:8], ("--features", "deloxide", "--test"))
+        self.assertEqual(cargo_argv(launches["scenarios-build"])[5:8], ("--features", "deloxide", "--test"))
 
         # An order build starts a fresh scenario process per feature whatever its selection's name.
         processes = ScriptedProcesses(fixture.root, "deloxide-order")
@@ -1658,8 +1667,72 @@ class LaneTests(unittest.TestCase):
             [launch.name for launch in processes.launches],
             ["probes-build", "scenarios-build", "probes", "scenarios-0"],
         )
-        self.assertEqual(processes.launches[0].argv[5:7], ("--features", "deloxide-order"))
+        self.assertEqual(cargo_argv(processes.launches[0])[5:7], ("--features", "deloxide-order"))
         self.assertEqual(record(lane)["feature"], "deloxide-order")
+
+    def test_every_build_is_a_cargo_step_of_the_sizing_owner(self) -> None:
+        # Right before each build starts, the owner measures the machine and sets the build's
+        # compiler count, so a lane on a busy machine starts no more compilers than it can take.
+        processes = ScriptedProcesses(self.fixture.root, "deloxide-order")
+        lane = self.fixture.lane(processes, "deloxide-order")
+        self.assertEqual(quietly(lane.execute), 0)
+        builds = [launch for launch in processes.launches if launch.stdout is not None]
+        self.assertEqual([build.name for build in builds], ["probes-build", "owner-tests-build", "scenarios-build"])
+        for build in builds:
+            self.assertEqual(
+                build.argv[:5],
+                (sys.executable, str(deloxide_lane.SIZING_OWNER), "cargo", f"deloxide lane (deloxide-order) {build.name}", "--"),
+            )
+            self.assertEqual(cargo_argv(build)[1:3], ("test", "--no-run"))
+        self.assertTrue(deloxide_lane.SIZING_OWNER.is_file())
+
+    def test_the_owner_sizes_a_server_build_holds_its_share_and_keeps_cargos_output(self) -> None:
+        processes = ScriptedProcesses(self.fixture.root, "deloxide-order")
+        lane = self.fixture.lane(processes, "deloxide-order")
+        self.assertEqual(quietly(lane.execute), 0)
+        build = next(launch for launch in processes.launches if launch.name == "owner-tests-build")
+        self.assertEqual(cargo_argv(build)[3:5], ("--package", "nervix-server"))
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+            cargo = scratch / "bin" / "cargo"
+            cargo.parent.mkdir()
+            # Cargo's stand-in reports the compiler count it was given and the shares held while it
+            # runs, as Cargo's one JSON message.
+            cargo.write_text(textwrap.dedent("""\
+                #!/bin/sh
+                shares=$(ls "$TMPDIR"/nervix-build-memory-*/share-*.lock 2>/dev/null | wc -l | tr -d ' ')
+                printf '{"jobs":"%s","shares":"%s","arguments":"%s"}\\n' "$CARGO_BUILD_JOBS" "$shares" "$*"
+            """))
+            cargo.chmod(0o755)
+            decisions = scratch / "decisions.log"
+            unset = {
+                build_parallelism.RUN_ENV,
+                build_parallelism.MODE_ENV,
+                build_parallelism.RECIPE_JOBS_ENV,
+                build_parallelism.CARGO_JOBS_ENV,
+                build_parallelism.RECORD_ENV,
+                "NERVIX_LINT_ADMISSION",
+            }
+            environment = {name: value for name, value in os.environ.items() if name not in unset}
+            environment["PATH"] = f"{cargo.parent}{os.pathsep}{os.environ.get('PATH', os.defpath)}"
+            environment["TMPDIR"] = str(scratch)
+            environment[build_parallelism.RECORD_ENV] = str(decisions)
+            completed = subprocess.run(
+                list(build.argv), cwd=self.fixture.root, env=environment, capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            self.assertEqual(completed.stdout.count("\n"), 1, completed.stdout)
+            message = json.loads(completed.stdout)
+            self.assertEqual(message["arguments"], " ".join(cargo_argv(build)[1:]))
+            self.assertTrue(message["jobs"].isdecimal() and int(message["jobs"]) >= 1, message)
+            self.assertEqual(message["shares"], "1")
+            [decision] = decisions.read_text().splitlines()
+            self.assertIn(f"step={build.argv[3]!r}", decision)
+            self.assertIn(f"memory_share_bytes={build_parallelism.LIBRARY_SHARE_BYTES}", decision)
+            self.assertIn(f"cargo_jobs={message['jobs']}", decision)
+            self.assertIn("decision=start", decision)
+            shares = scratch / f"nervix-build-memory-{os.getuid()}"
+            self.assertEqual(sorted(shares.glob("share-*")), [])
 
     def test_an_instrumented_run_builds_where_the_collector_chose_and_starts_through_its_runner(self) -> None:
         inventory = INVENTORY.replace('tags = ["@lane"]', 'tags = ["@lane"]\ndriver = "nervix-paced-simulation"')
@@ -1684,7 +1757,7 @@ class LaneTests(unittest.TestCase):
         self.assertEqual([measurement["kind"] for measurement in record(lane)["build_measurements"]], ["initial", "warm"])
         launches = {launch.name: launch for launch in processes.launches}
         for name in ("probes-build", "owner-tests-build", "scenarios-build", "conformance-build", "nervix-paced-simulation-build"):
-            self.assertEqual(launches[name].argv, launches[name + "-warm"].argv)
+            self.assertEqual(cargo_argv(launches[name]), cargo_argv(launches[name + "-warm"]))
             self.assertEqual(launches[name].environment, launches[name + "-warm"].environment)
             self.assertLess(processes.launches.index(launches[name + "-warm"]), processes.launches.index(probes))
         self.assertEqual(deloxide_lane.read_complete(lane.record.path, "deloxide")["verdict"], "complete")
@@ -1756,7 +1829,7 @@ class LaneTests(unittest.TestCase):
         self.assertEqual(deloxide_lane.read_complete(lane.record.path, "deloxide"), content)
         launches = {launch.name: launch for launch in processes.launches}
         self.assertEqual(
-            launches["conformance-build"].argv[3:8],
+            cargo_argv(launches["conformance-build"])[3:8],
             ("--package", "nervix-primitives", "--features", "native deloxide", "--lib"),
         )
         check = launches["conformance-primitive.debug"]

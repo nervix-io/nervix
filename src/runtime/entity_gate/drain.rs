@@ -21,11 +21,18 @@ use futures_util::stream::FuturesUnordered;
 use nervix_interconnect::{EntityDrainRequest, RemoteOperationFailure, RemoteOperationSubject};
 
 use super::*;
+use crate::runtime_drain_count::DrainCountObserver;
+
+mod planned_holds;
 
 #[derive(Default)]
 struct DrainOwners {
+    /// The controls of the held ingestors, which count the reads they have yet to finish.
+    ingestors: Vec<Arc<IngestorQuiesceControl>>,
     counters: Vec<Arc<NodeQuiesceCounters>>,
     roots: Vec<Arc<AckRootTracker>>,
+    /// What the relays hold in transit on this node, and the relays whose readers free room.
+    transits: Vec<Arc<RelayTransit>>,
     relays: Vec<RelayBoundaryFanout>,
 }
 
@@ -34,21 +41,49 @@ struct DrainMotion {
     node_work: usize,
     acknowledgements: usize,
     relay_transit: Vec<(u64, u64)>,
+    /// How often work entered a buffer of the held units that a force flush releases while the
+    /// drain observed them, which only rises.
+    buffered_admissions: u64,
 }
 
 impl DrainMotion {
     fn progressed_since(&self, before: &Self) -> bool {
         // The flush itself briefly counts as node work. A rise in that count alone cannot
         // drive another flush. Work handed on through relays, completed ACKs, and a fall in
-        // retained work can leave another participant with work that needs flushing.
+        // retained work can leave another participant with work that needs flushing. So can work
+        // that entered a buffer after the buffer's flush ran, such as a batch an ingestor hands
+        // its route, which leaves every count where it was.
         self.relay_batches != before.relay_batches
             || self.node_work < before.node_work
             || self.acknowledgements < before.acknowledgements
             || self.relay_transit != before.relay_transit
+            || self.buffered_admissions != before.buffered_admissions
     }
 }
 
 impl DrainOwners {
+    /// Registers with every count the drain for `purpose` reads, and with the count on which a unit
+    /// announces work that enters one of its buffers.
+    fn observe(&self, purpose: EntityGatePurpose) -> Vec<DrainCountObserver<'_>> {
+        let mut counts = Vec::new();
+        for control in &self.ingestors {
+            counts.push(control.reads_underway().observe());
+        }
+        for counters in &self.counters {
+            counts.push(counters.drain_count(purpose).observe());
+            if !purpose.keeps_parked_work() {
+                counts.push(counters.admitted_count().observe());
+            }
+        }
+        for roots in &self.roots {
+            counts.push(roots.drain_count(purpose.keeps_parked_work()).observe());
+        }
+        for transit in &self.transits {
+            counts.push(transit.drain_count().observe());
+        }
+        counts
+    }
+
     fn motion(&self, status: &EntityDrainStatus) -> DrainMotion {
         let obligations: usize = self
             .counters
@@ -64,10 +99,15 @@ impl DrainOwners {
             ),
             acknowledgements: status.outstanding_acks,
             relay_transit: self
-                .relays
+                .transits
                 .iter()
-                .map(|relay| relay.transit().drain_progress())
+                .map(|transit| transit.drain_progress())
                 .collect(),
+            buffered_admissions: self
+                .counters
+                .iter()
+                .map(|counter| counter.buffered_admissions())
+                .sum(),
         }
     }
 }
@@ -78,9 +118,12 @@ impl Runtime {
         &self,
         request: &EntityDrainRequest,
     ) -> Result<HeldEntityDrain, RemoteOperationFailure> {
+        // The question's own identity ends with the exchange that carried it here.
         let EntityDrainRequest {
-            coordination,
+            coordination: _,
+            gate: coordination,
             domain,
+            step,
         } = request;
         let operation = {
             let Some(hold) = self.inner.entity_gate_holds.get(coordination) else {
@@ -103,11 +146,12 @@ impl Runtime {
         Ok(HeldEntityDrain {
             coordination: coordination.clone(),
             operation,
+            step: *step,
         })
     }
 
-    /// Drives a registered gate until it drains or its owner ends the hold. Dropping this
-    /// future removes all registrations immediately. It does not end the gate itself.
+    /// Drives a registered gate until its drain reached the asked step or its owner ends the hold.
+    /// Dropping this future removes all registrations immediately. It does not end the gate itself.
     /// The caller supplies its existing authority check before each observation.
     pub(crate) async fn drain_held_entity_gate(
         &self,
@@ -122,6 +166,7 @@ impl Runtime {
         let HeldEntityDrain {
             coordination,
             operation,
+            step,
         } = &hold;
         let scope = operation.scope();
         let domain = &scope.domain;
@@ -145,23 +190,7 @@ impl Runtime {
                 .map(|flushes| flushes.observe_completions());
             let owners = self.entity_drain_owners(scope);
             let mut last_flush = None;
-            let counts = owners
-                .counters
-                .iter()
-                .map(|counter| counter.drain_count(purpose).observe())
-                .chain(
-                    owners
-                        .roots
-                        .iter()
-                        .map(|root| root.drain_count(purpose.keeps_parked_work()).observe()),
-                )
-                .chain(
-                    owners
-                        .relays
-                        .iter()
-                        .map(|relay| relay.transit().drain_count().observe()),
-                )
-                .collect::<Vec<_>>();
+            let counts = owners.observe(purpose);
             let consumer_releases = owners
                 .relays
                 .iter()
@@ -210,11 +239,11 @@ impl Runtime {
                     };
                     // Holding the registry entry joins the drained observation to the freeze
                     // and take-up of this exact lease while its release waits for the entry.
-                    self.read_held_entity_gate(coordination, current.value())
+                    self.read_held_entity_gate(coordination, current.value(), *step)
                         .map_err(|error| remote_failure(error.current_context().clone()))?
                 };
                 if status.is_drained() {
-                    tracing::trace!(%domain, %coordination, "entity gate drained");
+                    tracing::trace!(%domain, %coordination, ?step, "entity gate drained");
                     return Ok(status);
                 }
                 let motion = owners.motion(&status);
@@ -255,17 +284,34 @@ impl Runtime {
 
     fn entity_drain_owners(&self, scope: &EntityGateScope) -> DrainOwners {
         let mut owners = DrainOwners::default();
-        for relay in scope.relays.iter() {
-            let key = DomainNodeRef::node_in(scope.domain.clone(), ModelKind::Relay, relay.clone());
-            if let Some(fanout) = self.inner.relay_boundary_fanouts.get(&key) {
-                owners.relays.push(fanout.value().clone());
+        if scope.purpose == EntityGatePurpose::OwnershipHandoff {
+            let revision = self
+                .inner
+                .executions
+                .get(&scope.domain)
+                .map(|execution| execution.revision.clone());
+            self.move_relays(
+                &scope.domain,
+                &scope.relays,
+                &scope.targets,
+                revision.as_deref(),
+            )
+            .observe_with(&mut owners.transits, &mut owners.relays);
+        } else {
+            for relay in scope.relays.iter() {
+                let key =
+                    DomainNodeRef::node_in(scope.domain.clone(), ModelKind::Relay, relay.clone());
+                if let Some(fanout) = self.inner.relay_boundary_fanouts.get(&key) {
+                    owners.transits.push(fanout.value().transit().clone());
+                    owners.relays.push(fanout.value().clone());
+                }
             }
         }
-        for unit in self.entity_gate_units(&scope.domain, &scope.targets) {
+        let units = self.entity_gate_units(&scope.domain, &scope.targets);
+        owners.ingestors = self.ingestor_controls_of(&scope.domain, &units);
+        owners.counters = self.quiesce_counters_of(&scope.domain, &units);
+        for unit in units {
             let key = DomainNodeUnitRef::new(unit.node.in_domain(&scope.domain), unit.unit);
-            if let Some(counters) = self.inner.node_quiesce_counters.get(&key) {
-                owners.counters.push(counters.value().clone());
-            }
             if unit.node.kind == ModelKind::Ingestor
                 && let Some(roots) = self.inner.in_flight_by_ingestor.get(&key)
             {
@@ -275,3 +321,20 @@ impl Runtime {
         owners
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(
+        harness,
+        reason = "explores the drain beside the tasks that hold its rows"
+    )
+)]
+mod shuttle_tests;

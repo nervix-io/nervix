@@ -3,10 +3,14 @@
 Committed node capabilities are control-plane configuration. A retained outbound peer pool owns
 their coherent receive-bound publication; changing it replaces neither slots nor stream-release
 waiters. Relay sends read that retained publication after their existing target selection.
-`RelaySliceCursor` owns contiguous unadmitted ranges. Only confirmed admission advances its prefix,
-and the remote ACK owner admits the same registration range. Refusal and cancellation never
-reassign an admitted prefix. The publication/cursor Shuttle check explores a lowering publication
-racing stale sizing and admission; it observes owner operations, not ArcSwap internals or networks.
+`RelaySliceCursor` in `nervix-relay-slicing` owns contiguous unadmitted ranges and decides which part
+of a batch goes next: it judges a part against the bounds its receiver named, and halves one with more
+rows than either node describes at once. Only confirmed admission advances its prefix, and the remote
+ACK owner admits the same registration range. Refusal and cancellation never reassign an admitted
+prefix. The cursor is a synchronous decision over full-width row counts and sizes, and the Kani proofs
+`relay-part-fit`, `relay-part-cut`, `relay-part-admission` and `relay-part-bounds` prove it. The
+publication/cursor Shuttle check explores a lowering publication racing stale sizing and admission;
+it observes owner operations, not ArcSwap internals or networks.
 The real-transport tests and public native-client rolling scenarios cover the wire and row shares.
 
 *Plexus, the Nervix graph definition language.*
@@ -244,8 +248,8 @@ build pays for every one of those guards: the acquisition-order selection enters
 process-wide detector on each tracked acquisition and release, and the nodes of every scenario in
 one process share that detector, which is why a recurring pass takes guards in proportion to its
 live work and never to a fixed capacity.
-Record allocation and receiver batch watcher tasks reserve relay memory before creating their
-retained rows. A batch task multiplexes row progress and keepalive polls on its captured alive interval (100 milliseconds by default);
+Record allocation reserves relay memory before creating its retained rows, and a receiver batch
+watcher task takes the part of its delivery's grant that was charged for its rows. A batch task multiplexes row progress and keepalive polls on its captured alive interval (100 milliseconds by default);
 each row and the single task have fixed charges. The cadence remains shorter than a one-second
 ingestor ACK timeout while task cardinality stays bounded by admitted batches. Before admission, the
 delivering side reports the batch's records alive from inside the delivery itself: the task that
@@ -265,16 +269,23 @@ timer; it reads the interval once the work is pending and keeps it until the wor
 receiving side keeps the timing a delivery captured for that delivery's lifetime. An emitter's
 recurring beat reads it as each beat is armed, and a message-error route's beat when it is first
 armed and again after each beat fires or once nothing is buffered. A committed change therefore
-reaches a running owner at its next keepalive, or its next beat, with no rebuild. A receiver whose relay
-budget has no room for a batch's watches holds the unadmitted batch on its own channel lane and
-checks the budget again after the node's `--runtime-relay-memory-recheck` (10 milliseconds by
-default), or when the delivery's admission deadline arrives if that comes sooner. It polls the
+reaches a running owner at its next keepalive, or its next beat, with no rebuild.
+
+A receiver takes everything a delivery needs of its relay memory as one reservation, while the
+delivery holds nothing of that class. The grant divides the reservation between owners that never
+share a part: the body, whose own part also lends the room to decode it, and the watches of the rows
+the delivery registers. The watches' part moves by value from the grant through the delivery's
+admission to the batch task, which returns each watch's share as that watch ends. No step after the
+grant waits for the class, so a granted delivery never waits for memory that another granted
+delivery holds, and the handover adds no lock, no notification and no shared state beyond the
+budget's own atomic permit count.
+
+A sender storing a delivery's record acknowledgements waits for room inside the delivery's channel
+slot. It checks the budget again after the node's `--runtime-relay-memory-recheck` (10 milliseconds
+by default), or when the delivery's admission deadline arrives if that comes sooner. It polls the
 budget directly so each release into the class stays independent of the hold. It stays outside
 the budget's semaphore queue, whose released permits would otherwise go to the held charge
-ahead of the relay work that frees it. The batch task returns each watch's share as that watch
-ends, through its exclusively owned reservation, so the hold involves no shared state beyond the
-budget's own atomic permit count. A sender storing a delivery's record acknowledgements waits for
-room through the same hold, inside the delivery's channel slot, and a sender whose grant the
+ahead of the relay work that frees it. A sender whose grant the
 receiver refused for capacity, or whose send failed in transport, waits on its own retry timer
 before it asks again. Neither registers for a notification, so neither adds a wait-and-notify
 protocol: each ends on its own timer, the delivery's admission bound, its receiver leaving
@@ -488,8 +499,9 @@ updates. After a refusal, wait for the signal that can clear it. For an external
 recovery nothing can announce, the operation uses its own declared retry interval while a retry
 is pending. Include child completion as an input and preserve every announcement the waiter
 depends on. Committed state and typed interconnect messages carry live events. Give channels
-declared capacities and keep the cooperative budget call in each loop. File reloads may retain
-their approved periodic check alongside the watch.
+declared capacities and keep the cooperative budget call in each loop. A node reads its files
+again only when SIGHUP asks it to ([Node File Reload](node-file-reload.md)),
+so no file reload watches or polls them.
 
 A wait that keeps a future pinned across the passes of its `select!` polls that future only inside
 the `select!`. Outside it, the wait awaits nothing that future may itself be waiting for, such as a
@@ -498,6 +510,13 @@ the first task waiting for it, and a pinned future that the wait no longer polls
 for good, with the wait itself and every other reader of that state behind it. The wait drops such a
 future before it awaits what the future may wait for. The drain of an entity gate is an example: it
 ends its watch of the required former owners before its last read of membership.
+
+A step whose failure no input explains can still wait for an event. The publication of an observed
+partition topology is an example. A slow disk can make it miss its deadline, and nothing announces
+that the disk has recovered. Each try pauses ingestors, so a retry interval would pause them again
+at every interval. The leader has the cluster go through what the failed try waited for instead,
+with every ingestor running, and the end of such a rehearsal is the event
+([Topology publication and its retry](#topology-publication-and-its-retry)).
 
 [Declared timers](architecture-enforcement.md#declared-timers) describes the compiler check
 and the one-site expectations that track existing polls.
@@ -540,17 +559,17 @@ writer.
 | Node identity and remote dispatcher | The node runtime publishes this once after cluster join, when the authenticated interconnect and process incarnation are known. Relay boundaries created afterwards retain the same dispatcher handle. | Readers borrow the stable node identity, incarnation, transport, admission service, and ACK registry without a write-once lock or repeated name allocation. |
 | Relay owner state | Each relay boundary publishes its scheduled owners, one per unit, as one immutable table, its installed owner buffers, one per unit this node owns, its remote runtime-consumer set, and immutable branch-reset gate set. Schedule and relay lifecycle operations replace these values whole at their cutover points; an owner task deactivates only the buffer it installed. | A batch borrows the current owner and buffer of the unit its producer resolved at binding, then takes permits only from reset gates whose typed scope selects its branch. Multi-step ownership changes use the whole-relay dispatch gate described below so teardown cannot race an admitted dispatch. An entity swap that fails puts each previous consumer's registration and receiver back before its gate releases, a receiver for a registration the swap never withdrew reading the same audience without counting it twice; the production-owner Shuttle check `shuttle_a_batch_held_through_a_failed_swap_reaches_the_restored_consumer_once` races a publication with that restore. |
 | Relay branch parts | The owner task of each unit of a relay keeps the part of each branch it delivers, the branch's metric series, and follows the unit's parametrizer partition: it creates a part on a branch's first batch for the incarnation the partition's table on its node holds, and removes the part, retiring the branch's channels on its node, when the table no longer holds that incarnation. See [Relay branch parts](#relay-branch-parts). | `DESCRIBE RELAY ... WHERE`, the materialized reads of an unplaced graph and the console's dataflow graph read the parametrizer partition's branch table on their node without a lock. A batch for a branch the owner already holds reads no table. |
-| Subscription interest | The cluster live-state watcher rebuilds an immutable index from domain and relay to interested node incarnations and advertisement versions whenever gossip changes. | A relay owner performs borrowed lookups in one published index. It neither formats gossip keys nor waits on the gossip mutex per batch. Subscription creation waits until every live node has observed the exact subscriber incarnation and at least the current advertisement version before reporting success. |
+| Subscription interest | The cluster membership task rebuilds an immutable index from domain and relay to interested node incarnations and advertisement versions whenever gossip changes, or the runs the node's own probes find present. It lists the nodes gossip calls live and the present runs gossip lost. | A relay owner performs borrowed lookups in one published index. It neither formats gossip keys nor waits on the gossip mutex per batch. Subscription creation waits until every node that may own the relay, live by gossip or present by probes, has observed the exact subscriber incarnation and at least the current advertisement version before reporting success. |
 | Clock installation | Each domain-clock lifecycle on each node publishes the complete missing, stopped, uninstalled, unpaced, or paced installation. | A read validates its bound lifecycle generation against one installation, then advances that installation's nondecreasing timestamp watermark atomically. A same-generation replacement retains the watermark; a different generation cannot be clamped by a stale reader. |
 | Accepted clock progress | Each runtime domain publishes its newest accepted generation, tick id, logical boundary, and authority UTC observation through a watch. | The watch serializes comparison and replacement, so concurrent progress deliveries cannot regress the id or its authority UTC observation. Generation changes and stops publish absence. A session observer subscribes before reading, retains a sender for as long as its attachment lives, so removing the domain wakes it instead of closing its wait, and uses an execution snapshot only to add its serving node's logical reading to a tick frame. |
 | Clock delivery attachments | The single clock controller publishes an immutable domain index, and each locally held authority publishes its accepted receiver attachments through its own watch. Each attachment has an exact incarnation, installed revision and cancellation lifetime. Replacement cancels the preceding lifetime before publishing the new target; authority replacement or removal cancels every preceding target. | A producer retains its domain slot and registers its attachment version before reading availability and membership. It checks that version under the attachment value guard before pruning; a concurrent attachment preserves its notification and causes a fresh observation. The read phase shares that guard: its first overlapping duplicate invalidates the snapshot without replacing the lifetime, and later or idle duplicates send no redundant notification. A delayed handler cannot replace an accepted newer incarnation. An attachment wakes only that domain's producer, and cancelling a retained lifetime ends its in-flight request or retry. Inactive committed members retain only bounded attachment metadata, one incarnation per member name. No record, batch or acknowledgement path reaches the attachment table. The production-owner Shuttle checks explore attachment, replacement and stop racing observation, plus stale availability snapshots and delayed handlers; watch and cancellation remain outside Deloxide's detector. |
 | Committed domain installation | Each node's runtime counts its installations of the committed domain states through a watch. An installation advances the count only after it has inserted, updated, or removed every domain. | A session attach waits for the first count before it looks up a domain, so a node that is still starting never refuses a domain the cluster has. Because the count advances after the domains are in place, the wait never releases before they are observable. |
 | Session leadership | One owner per node publishes leadership as the node observes it: the serving node leads, another node leads with the endpoints discovery established for it, or no leader is known. It subscribes to the Raft leadership watch and to the gossip live set before it reads either, reads the leader from the watch it waits on, works the value out once per change of either, and publishes it only when it differs from the published value. | Every session follows that one value: it takes the first value and then each later one that differs from the one it took last, so a burst of changes costs it at most one message per distinct value and an idle session does no periodic work. A session that ends drops its subscription. The production-owner Shuttle checks explore an election and the endpoints that follow it racing the owner's pass, a burst of announcements that changes nothing, and sessions that subscribe during a change or end while they wait; the async watch waits remain outside Deloxide's detector. |
-| Application progress | Each node publishes its process incarnation's progress record through a watch. Its writers, the consensus applied revision, the runtime applicator and the domain clock installer, only advance a phase or record a runtime failure newer than the one it holds, and a write that changes nothing publishes nothing. The progress reports a node holds while it leads are a second watch over one map keyed by incarnation; each held report replaces it under the watch's lock, merging the incarnation's phases without moving one back, its failure without taking an earlier one, and keeping only the incarnations the availability view holds live besides the reporter. | A revision barrier subscribes to both watches before it reads the record or the held reports, so an advance or a report after that read wakes it. The reporter registers on the record watch and the Raft leadership watch before it reads, and keeps one report in flight carrying the record it read last. No record, batch or acknowledgement path reaches either watch. The production-owner Shuttle checks cover a waiting barrier and monotonic merging of racing reports; the async watch waits remain outside Deloxide's detector. |
+| Application progress | Each node publishes its process incarnation's progress record through a watch. Its writers, the consensus applied revision, the runtime applicator and the domain clock installer, only advance a phase or record a runtime failure newer than the one it holds, and a write that changes nothing publishes nothing. The progress reports a node holds while it leads are a second watch over one map keyed by incarnation; each held report replaces it under the watch's lock, merging the incarnation's phases without moving one back, its failure without taking an earlier one, and keeping only the incarnations the availability view holds live besides the reporter. | A revision barrier subscribes to both watches before it reads the record or the held reports, so an advance or a report after that read wakes it. A node that installed a revision another node failed waits on the same barrier for that node's part ([Waiting for another node's part](command-completion.md#waiting-for-another-nodes-part)). The reporter registers on the record watch and the Raft leadership watch before it reads, and keeps one report in flight carrying the record it read last. No record, batch or acknowledgement path reaches either watch. The production-owner Shuttle checks cover a waiting barrier and monotonic merging of racing reports; the async watch waits remain outside Deloxide's detector. |
 | Forced-recovery destination installation | A recovery subscribes to the domain installation watch before looking for its execution, and selects its matching node under the schedule application mutex. | The watch retains a publication racing the absence check; the mutex orders selection after graph construction, even when domain lifecycle publication occurred first. The existing preparation deadline bounds both waits. The mutex is released before checkpoint transfer and guest restoration. A production-owner Shuttle check explores installation racing selection; async mutex and watch waits remain outside Deloxide's detector. |
 | Runtime-state assignment | Each state placement publishes one packed atomic binding containing its generation and capability. Replication roles are a separate immutable published snapshot. A running ingestor unit commits its domain offsets through a published originator, which a rebinding of the offsets replaces under their assignment barrier while the unit keeps running on its node. | A per-message operation admits itself, compares the exact binding it was granted, and proceeds only while that generation still grants the required capability. It never takes the assignment barrier. A commit loads the unit's published originator once. Only a commit that a rebinding refused takes the barrier, to load what that rebinding left the unit with: a unit that keeps running holds the successor, under which the commit proceeds, and a unit the schedule stopped still holds its own superseded originator and stays refused. |
-| Ingestor quiesce decision | Each ingestor publishes the declared and pending modes, active causes, ingestor support, and derived intake decision as one value. Concurrent lifecycle changes derive their replacement from the current publication. | Polling and per-message intake make one load to decide whether to dispatch, suspend, skip, buffer, drop, or reject. An ingestor host retains its last observed publication across dispatch awaits; its change wait registers before comparing that publication with the current one, so an engagement or release in the gap wakes it. The retained-payload lock is reached only after the published decision selects buffering. |
-| Backup state snapshot | Branch lifecycle publications, Kafka offset commits and WASM checkpoints register on a per-domain atomic generation before changing their published state. After the domain is paused and drained, the owner closes that generation with a Release RMW and waits with Acquire loads for registered publishers to leave. It then serializes Kafka positions and branch lifecycle into the runtime state store and opens one database snapshot for those records and durable WASM saves. The closing RMW is in the release sequence that a publisher entering the next generation acquires. | A publisher that entered before the cut completes into the captured view; a publisher that enters after it waits for the next generation. An older periodic storage write cannot replace a newer forced publication. The backup reads the database snapshot off the record path and stages owned section bytes. A live backup does not close the generation and reports its weaker cut explicitly. The server's Shuttle and Loom checks drive this production fence. |
+| Ingestor quiesce decision | Each ingestor publishes the declared and pending modes, active causes, ingestor support, and derived intake decision as one value. Concurrent lifecycle changes derive their replacement from the current publication. | Polling and per-message intake make one load to decide whether to dispatch, suspend, skip, buffer, drop, or reject. An ingestor host retains its last observed publication across dispatch awaits; its change wait registers before comparing that publication with the current one, so an engagement or release in the gap wakes it. A loop counts the read it begins before it looks at the decision, which tells whoever suspends the ingestor [when it has stopped admitting](#when-an-ingestor-has-stopped-admitting). The retained-payload lock is reached only after the published decision selects buffering. |
+| Backup state snapshot | Branch lifecycle publications, Kafka offset commits and WASM saves register on a per-domain atomic generation before changing their published state. After the domain is paused and drained, the owner waits until no publisher is registered and closes that generation in the same read-modify-write, which acquires what each former publisher released as it left. New publishers go on entering until then, because the ones the owner waits for can need their worker threads. A guest's save and a parametrizer partition that lets a moved key go are the exceptions: they first read a count of the cuts that have asked, and while there is one they await the announcement that it ended. The owner then serializes Kafka positions and branch lifecycle into the runtime state store and opens one database snapshot for those records and the domain's other checkpoints. After that it retains each guest save the store does not hold yet from memory, and opens a second snapshot for the stored ones. The closing RMW is in the release sequence that a publisher entering the next generation acquires. | A publisher that entered before the cut completes into the captured view; a publisher that enters after it waits for the next generation. An older periodic storage write cannot replace a newer forced publication. The backup reads the database snapshots off the record path and stages owned section bytes. A live backup does not close the generation and reports its weaker cut explicitly. It reads the guests after the offsets too, and an input's offset moves only after its guest has saved, so no archived save is older than an offset from the same owner. The server's Shuttle and Loom checks drive this production fence. |
 | Restore state publication | The control plane stages checkpoints under a replicated authority, then admits one fixed-size storage job, validates a complete generation namespace and durably publishes its active pointer. It holds the consensus applied-state read guard through authority validation, synchronous storage mutation and runtime-handle clearing. The state store reuses its existing latest-snapshot installation mutex for staging, pointer publication and bounded cleanup. Checkpoint jobs retain their selected namespace and validate it under that barrier; entity replacement and purge also select the active namespace while holding the barrier. | A newer applied generation and the release of the start gate require the state-machine write guard. Every node therefore replaces a whole state set before `START` is available, and stale coordinators cannot mutate a running restored domain. The store retains authority and inventory for exact retry and monotonic rejection. Database readers select pointer, header and chunk values from one snapshot, which retains its complete set across bounded deletion of obsolete namespaces and unreferenced active chunk sets. Publication runs on stopped-domain lifecycle paths. The admitted maintenance loop also follows running checkpoint replacement and purge under the installation barrier; record delivery adds no lock. |
 | Metric series handles | Each relay, node, ingestor, emitter, or branch resolves its label set, internal series, and Prometheus child when its owning task or branch is created. | Recording uses the retained series directly. Counters update atomically; a histogram records through its already-resolved per-series accumulator without a registry lookup, key construction, or map guard. A node input folds a whole batch's delivery latencies in one kernel pass over the batch's high-watermark column before recording, so each latency series locks its accumulator and reads the wall clock once per batch rather than once per row, and its Prometheus child takes the batch in one flush. Whether a series was ever observed is an atomic flag set under that lock and read without it. Registration and removal stay on lifecycle paths. |
 | Connector interaction handles | `EmitterInteractionMetrics` resolves the exact emitter unit's attempt, outcome, payload and lifecycle children at installation. `IngestorInteractionMetrics` retains its unit's read, settlement, lifecycle and intake handles by value. Endpoint bindings retain the same unit's request children. The decode-rejection policy takes its counter separately by value. | A scope guard observes one emitter publish or due commit outcome and duration, including cancellation. Ingestor observations and per-request outcomes use their retained children directly. Only lifecycle and observation code access the registry. Inspection clones handles and releases registry guards before rendering. Emitter history stays in the process. Ingestor retirement withdraws the selected unit's intake series while siblings keep theirs. Recording adds no coordination protocol or tracked lock. |
@@ -679,7 +698,7 @@ capture and restore lifecycle locks remain tracked by Deloxide: the stored-branc
 in active and order selections and in the restore stress selection. Deloxide does not observe
 the mapping, CPU jobs or async admission; ordinary cancellation/refusal owner tests and complete
 Bolero byte comparisons cover those boundaries. The capture fence's Shuttle and Loom models
-retain ownership of its unchanged publication and ordering invariants.
+own its publication and ordering invariants.
 
 The backup coordinator waits for each node's admitted-work counters to reach zero, then orders one
 confirming force-flush generation across the cluster. A polled node starts a draining generation
@@ -847,7 +866,7 @@ its installation. Ingestion reads admission and time from that one publication; 
 read its generation; generators, processors, materialized relay tasks and subscriptions use the
 clock or lifecycle handle bound at startup. Each WASM state retains its unit assignment slot,
 which publishes state identity and checkpoint execution/replica owners together. A generation
-replacement or removal therefore fences a callback without a runtime registry lookup.
+replacement or removal therefore fences a save without a runtime registry lookup.
 
 Clock authority reconciliation binds a producer to its locally installed mapping, generation and
 authority fence before starting it. Each node's domain clock owner installs a committed
@@ -882,25 +901,54 @@ The concurrent map inventory records their lifecycle registration, observation a
 
 ### Server endpoint intake
 
-`EndpointIntakeRoutes` owns one immutable host-and-path table containing each domain's configured
-endpoint definitions and the ingestor lifetimes bound to them. Domain install or teardown, a stopping
-domain's withdrawal and its calling off, and ingestor bind or unbind derive a replacement from the
-current publication with `ArcSwap::rcu`. Concurrent
-writers retry against the latest complete table, preserving unrelated domains and ingestors. A
-passive installation publishes no endpoint definitions. The listening socket remains present on
-every node independently of this table.
+`EndpointIntakeRoutes` owns one immutable table. It holds the published routes by host and path,
+each with the one domain that owns it, that domain's definition and the seats of the ingestors it
+reaches, all of them that domain's. A hostname belongs to one domain, so a revision declares each
+host and path for one domain; where state from before that rule holds two, the first in name order
+owns the route, and a route that stays as it was keeps its owner. Beside the routes the table holds
+every seat whose ingestor goes on, whether a route shows it or not, with the definition its
+connections opened under. A seat goes on a route only once the route's owner is the ingestor's
+domain. Definitions and seats change apart. A revision publishes
+what all domains of the node declare in one step, at the end of the pass over them, and an
+ingestor's bind, hand-over or end changes the ingestor's own seats. The table derives from both
+what a route reaches. No route keeps a seat its definition no longer names, and no teardown, retry
+or called-off stop brings back a definition that the installed revision does not make. A passive
+execution declares nothing for the publication. The listening socket remains present on every node
+independently of this table.
+
+One change spans the table and the seats it lists, so changes take turns on a thread-blocking lock
+and each starts from the previous one's complete result, preserving unrelated domains and ingestors.
+The lock is a leaf: a change waits for nothing and takes no other Nervix lock while it has its turn.
+Requests and connections never take it.
+
+A hostname that the installed revision gives to other domains can stay with its previous owners for a
+while. The plan names it as held, with the domains that are parties to the change, the ingestors that
+answer it now and the ingestors of its next owners
+([Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains)). The
+publication that installs the revision keeps on it the routes its parties had. The next owners'
+sources bind in the table and reach none of them. `switch` then replaces the whole route set of every
+held hostname whose next owners all have a live source, again in one publication, so a request finds
+every path of the hostname in one set or in the other. A request or connection that resolved a route
+before keeps the seats it found there and never reaches one of the next owner's.
+
+The publication that ends a failed pass names the domains that do not run the revision yet, and the
+hostnames that pass to or from one of them ([Installation And
+Publication](./execution-plans.md#installation-and-publication)). Such a domain keeps its routes. On
+such a hostname every domain it passes between keeps its own, and an ingestor that the revision
+brings to the hostname reaches none of them. No hostname is prepared, so `switch` finds none before
+a pass succeeds. All other routes follow the revision at once.
 
 Endpoint definitions carry `EndpointKind` through activation and route publication. Its WebSockets
 variant carries the optional prepared signaling protocol, and request classification derives from
-that same kind. A retained route therefore retains its selected kind and signaling allocation
-alongside the intakes whose exact lifetimes it borrows. The existing route-table and acknowledgement
-Shuttle checks construct these typed definitions and exercise their publication and intake owners.
+that same kind. A retained route therefore retains its owner's kind and signaling allocation
+alongside the seats of the ingestors it reaches. The route-table and acknowledgement Shuttle checks
+construct these typed definitions and exercise their publication and intake owners.
 
 The table also records whether a revision installed it since the node started or the runtime last
-cleared it. A revision application marks it installed once every domain of the revision has
-published its definitions. A request reads the route and that state from the same load. A
-published route is served whatever the state. A missing route is unrouted, answered with 404, only
-in an installed table; before installation it is uninstalled, answered with 503.
+cleared it. The first pass that succeeds marks it installed: after a failed one, a missing route may
+still belong to a domain the pass did not reach. A request reads the route and that state from the
+same load. A published route is served whatever the state. A missing route is unrouted, answered
+with 404, only in an installed table; before installation it is uninstalled, answered with 503.
 
 An HTTP request resolves one route using borrowed host and path keys; only uppercase hosts need a
 normalization allocation. A WebSocket retains the resolved route and its signaling protocol from
@@ -908,31 +956,124 @@ upgrade through all later frames, including signaling data frames. Readers share
 allocation and borrow its prepared intakes; they do not clone route vectors, programs, codecs, or
 sender maps and do not return to a concurrent registry for each frame.
 
-Each ingestor lifetime publishes its optional intake through `ArcSwapOption`. It also owns a
-`TaskTracker` for request handoffs. A request borrows the published intake, registers a token, and
-then checks that admission to that tracker is open. The count and closed bit share one atomic
-state. Unbind closes admission permanently before publishing absence and withdrawing the exact
-ingestor allocation. A retained route refuses later requests, including after a replacement with
-the same identity starts. Configuration withdrawal removes the route, while ingestor withdrawal
-retains the endpoint definition so it can report unavailable intake.
+The signaling engine hands accepted data to the endpoint's per-connection intake through
+`WebsocketSignalingHost`. The intake keeps the frame charged while it waits for the answer and
+can service the same socket while a pause holds the frame. The route-table, acknowledgement and
+pause Shuttle checks exercise the downstream owners. The endpoint scenarios exercise the socket
+handoff and responses.
 
-The unit that stops its source waits for the closed tracker to empty before stopping its routes.
-An admitted request holds its token through decoding and the handoff to those routes. A request
+An ingestor has one seat on each route it reads. A seat is an allocation of its own, shared by every
+table that lists the route, and it publishes through `ArcSwap` who has it: a source of the ingestor,
+the stand-in such a source leaves, or nobody. The ingestor's sources take the seat in turn. A
+request or a connection that resolved the route holds the seat, so it reaches whichever source has
+it when its body or its next frame is complete. The seats and the ingestor's quiesce control have
+one lifetime, the ingestor's on this node, which no single source ends.
+
+Each source's intake lifetime owns a `TaskTracker` for request handoffs. A request reads the seat,
+registers a token with the intake it finds there, and then checks that admission to that tracker is
+open. The count and closed bit share one atomic state, so a close either counts the handoff or
+refuses it. A source gives its seats up before it closes. Whoever a closed source refuses therefore
+reads the seat again and finds what followed, and one that finds the same closed source there was
+cut by an enforced stop, which leaves nothing to follow. The end of an ingestor vacates its seats,
+closes the admission of whoever had them permanently and withdraws them. A vacated seat takes no
+later request, including after a replacement with the same identity starts. Configuration withdrawal
+removes the route, while ingestor withdrawal retains the endpoint definition so it can report
+unavailable intake.
+
+A request or a frame borrows an intake at every seat of its route before it dispatches to any. A
+vacated seat takes no part: the ingestors that are left decide what the client is told, and with
+none left it is refused.
+
+A payload that waits out a pause waits in the quiesce of every ingestor it was dispatched to, and
+one of these can end for good meanwhile. The end says which of two things happened. A stop leaves
+the ingestor in place without the payload, so its refusal counts in full and the client sends the
+payload again. An ingestor that gives its input up, as when a statement drops it, is owed nothing
+any more: its refusal counts only when no other ingestor of the route is left to tell the client
+what became of the payload. Counted beside the others' success, it would have the client repeat a
+payload they delivered.
+
+A source that stops hands over: a stand-in takes its seats, and then the source closes. The stand-in
+is a lifetime of the same identity whose intake holds the ingestor's quiesce control, request policy
+and counters, never its graph: what it admits the quiesce decides, retaining it in the pause buffer
+or refusing it as the mode declares, and nothing it admits is dispatched live. A request that
+resolved its route while the source ran and completed its body after the stop is decided the same
+way. While no cause holds the quiesce, because the pause has ended or there was none, a request or a
+WebSocket frame the stand-in takes waits in the pause buffer for the ingestor's next source, and
+`REJECT RETRY AFTER` refuses it with the declared delay. Such a request can arrive after the next
+source's replay loop found the buffer empty, so that loop registers for the buffer's retention
+notification before it looks at the buffer again and never misses one. That next source takes the
+stand-in's seat when it binds, without ending the stand-in, and its replay delivers what the quiesce
+kept, including what a request still holding the stand-in left there.
+
+A source that the node's termination cuts off closes without a stand-in. No statement replaces it, so
+nothing would take what a stand-in kept, and its clients are turned away instead.
+
+A connection goes on with the source that takes its seat. Its frames stay in order: it hands one
+frame over at a time, the quiesce keeps frames oldest first and counts one that is out for delivery
+as kept, and a source takes a frame live only while the quiesce keeps none.
+
+A frame can wait at several ingestors of its route, and each resumes on its own. All of them share
+one decision about the frame, an atomic that leaves its open state once. The first ingestor that
+takes the frame sets it to taken, and the others then keep it until they deliver it too. A client
+that sends its next frame sets it to called off, if no ingestor was first, and then none delivers
+the frame. The client is therefore told to send a frame again only where no ingestor delivers it.
+The decision carries no data and guards none: the payload stays with each quiesce's own claim.
+
+A connection stays only with the terms it opened under. Where the ingestor's next source replies to
+frames otherwise than the one before it, or a revision or the switch of a hostname gives the route
+another definition, such as another signaling protocol, the ingestor gets another seat on that route.
+The table that lists the new seat is published first, and only then does the first seat send its
+connections there. A frame that reaches the first seat is then refused for the whole route, so no
+other ingestor of the route takes a frame whose sender will send it again, and its connection closes
+with 1013. A client that connects again at once finds the new seat. On a route the ingestor's next
+source does not read, the stand-in gives its seat up. In both cases a request that is already on its
+way through the first seat still reaches the quiesce, whose payloads the next source replays. The
+end of the last ingestor that replies to a connection's frames changes its terms as well, since
+nothing would answer its client: while ingestors that send no reply are left on the route, its next
+frame is refused for the whole route in the same way.
+
+The ingestor's end removes its quiesce control, which discards what it kept, and ends its seats,
+whoever has them. That happens when a statement drops the ingestor or replaces it with another
+entity, when an applied schedule no longer runs it on this node, and when its domain stops or goes.
+An ingestor that ran on only for a hostname its domain gave up ends once the hostname passed on, or
+as soon as its copy stops. The expiry of an entity hold only releases the quiesce, so an alteration
+that outlasts its hold loses nothing the quiesce kept. That is the rule for [every ingestor
+unit](#what-a-pause-keeps-for-the-next-copy). A paused domain's rebuild leaves the domain's routes
+published from the stop of its execution to the publication that ends the installation. That one
+keeps a stand-in as long as the domain declares one of its routes, and ends it otherwise. A rebuild
+that ends without installing withdraws the domain's routes as a stop does and leaves each ingestor's
+quiesce, with what it kept, to the attempt that follows it. No attempt follows once the schedule
+lacks the domain or the ingestor, so applying that schedule ends the quiesce.
+
+The unit that stops its source waits for the closed tracker to empty before stopping its routes. An
+admitted request holds its token through decoding and the handoff to those routes. A request
 retained in a pause buffer gives ownership to that buffer. A response still waiting on a graph
-acknowledgement has already released its handoff token. The stop waits on the tracker without a
-deadline of its own. An enforced stop or the limit of node termination can interrupt the
-remaining handoffs. A planned retry follows the same upstream-first order as the first attempt.
-The route publication and handoff tracker are volatile data-plane state.
+acknowledgement has already released its handoff token. That wait belongs to the request, not to the
+source that delivered it, whether the source took the request live or replayed it from the pause
+buffer: an ordinary stop of the source leaves the answer to the graph, and only an enforced stop,
+the node's shutdown or a handoff of the ingestor ends the wait as interrupted. The stop waits on the
+tracker without a deadline of its own. An enforced stop or the limit of node termination can
+interrupt the remaining handoffs. A planned retry follows the same upstream-first order as the first
+attempt. The route publication and handoff tracker are volatile data-plane state.
 
-A stopping domain withdraws its routes once its intake holds. The table moves the domain's
-definitions and the bindings of its ingestors aside without ending their lifetimes: a request that
-resolved the route before keeps the intake it borrowed, so work it admitted finishes, while a later
-request finds no route and is answered 404. The stop's teardown ends the withdrawn lifetimes with
-the domain. A stop that is called off publishes the definitions again with every lifetime that has
-not ended, and a source bound meanwhile waits with them. Each route keeps its bindings in the order
-the table created them, a sequence a relaxed counter assigns for uniqueness alone. A binding
-published again returns to its place. An interrupted handoff makes the shared HTTP result
-uncertain. Otherwise the first failure stays the earliest acknowledged binding's.
+The token only keeps the routes alive while their unit ends. A drain that decides whether the unit
+may end at all, such as a domain's graceful stop, waits for the request through the item of the
+ingestor's work the request holds for the same time ([Node quiesce
+accounting](#node-quiesce-accounting)).
+
+A stopping domain's routes are withheld once its intake holds. The publication of the revision that
+stops it leaves the domain's definitions out and keeps the seats of its ingestors in the table
+without ending them: a request that resolved the route before keeps the intake it borrowed, so work
+it admitted finishes, while a later request finds no route and is answered 404. The stop's teardown
+ends those seats with the domain. The revision that calls the stop off publishes what the domain
+declares in that revision, with every seat that has not ended, that of a source bound meanwhile
+included. An endpoint dropped since the stop began does not come back. The routes come back also when
+that pass fails on another domain. If it failed before the stopped domain's turn, the ingestors still
+hold their intake, so a request is answered 503 until a pass gets that far. Each route keeps its
+seats in the order the table created them, so a seat published again returns to its place and an
+ingestor keeps its place through its next sources. An interrupted handoff makes the shared HTTP
+result uncertain. Otherwise the first failure stays that of the earliest acknowledged ingestor's
+seat.
 
 A request dispatches all bindings of its resolved endpoint concurrently before waiting for their
 combined result. One binding's downstream ACK cannot gate delivery to another binding. The
@@ -955,19 +1096,47 @@ events, assert exact capacity and independent completion order, race ACK against
 resolve a retained lifetime while preserving its replacement. Semaphore, cancellation-token and
 network waits are asynchronous and untracked by Deloxide. The tagged one-/three-node endpoint
 scenarios join the active, order and stressed lifecycle selections and reach the existing quiesce,
-entity-gate and root-lifecycle blocking owners; the restore selection retains its existing scope.
+entity-gate and root-lifecycle blocking owners and the lock the route table's changes take turns on;
+the restore selection retains its existing scope.
 The bounded outcome-body property checks the public projection separately.
 
-Unit regressions and the registered Bolero operation sequence exercise the production owner and
-retained lifetimes. Shuttle races whole-domain publication with resolution, unbind with admitted
-requests and replacement, domain teardown with retained routes, a stopping domain's withdrawal with
-a retained request, and a called-off stop's restoration with an unbind. These checks treat publication
-operations as opaque scheduling points. Both publications reuse the primitive boundary's existing
-implementation: no new memory-ordering protocol is introduced, and Loom does not model their
-internals. Listener ownership and network primitives retain their existing contracts; Turmoil is
-outside this owner's scope. Public scenarios cover one and three nodes, and the external chaos
-`endpoints` workload qualifies this owner against immutable images in the smoke and soak suites. The
-inventory ledger records the routing measurement and verification evidence.
+Unit regressions and a registered Bolero property exercise the production owner, its seats, retained
+lifetimes and what one request or frame borrows across a route. The property generates sequences of
+whole revisions, failed passes, held hostnames, switches, binds, hand-overs to a stand-in, stops and
+endings, with sources and definitions whose terms differ from the ones before them. After every step
+it compares each route with a reference that keeps only the facts and derives the route anew.
+Shuttle races a revision's publication with requests for two routes of a hostname, a switch with the
+same two requests, a switch with the end of a next owner's source, a hand-over with a switch, a
+switch that ends a connection with its next frames and its return, unbind with admitted requests and
+replacement, a hand-over with a request and with a frame that hold the stopping source's seat, a
+rebuild with a connection that follows its ingestor through it, a source on other terms with a
+connection that closes and opens again, the end of a connection's only replies with its frames, each
+of which reaches every ingestor or none, domain teardown with retained routes, a stopping domain's
+withdrawal with a retained request, and the publication that calls a stop off with an unbind.
+
+Further Shuttle checks drive the table together with the quiesce. One races a request the quiesce
+let in live with a pause that publishes itself in the domain's clock before the quiesce engages, so
+that the request takes its ingestion time wherever the pause lands. One races a request a stand-in
+keeps after the quiesce ended with the next source's replay loop, which it always wakes. Two race a
+connection's frames, with and without replies, with the replacement of its source inside a pause and
+outside one, the next source's bind and its replay, and find each frame delivered once and in order.
+One races a frame that waits at two ingestors with the drop of the first and the resume of the
+second, which alone delivers and answers it. One races the call-off of such a frame with the resume
+of both, and finds it delivered by both or by neither. The checks of
+`src/runtime/ingestors/endpoint_shuttle_tests.rs` race a domain's stop, graceful or enforced, with a
+request on its way into the graph, let in live or replayed after a pause.
+
+All of these checks treat publication operations as opaque scheduling points. The order the route
+table relies on, a seat's next occupant published before the previous one's closed bit, lies inside
+the publication and task-tracker implementations, and Loom does not model their internals. The
+intake's one memory-ordering claim, the [endpoint request admission
+fence](#endpoint-request-admission-fence), has a model of its own. Listener ownership and network
+primitives retain their existing contracts. The whole-node simulation passes a hostname on at a node
+that returns while the cluster's progress reaches it late or its leader changes ([Whole-Node
+Scenarios](./interconnect-simulation.md#whole-node-scenarios)). Public scenarios cover one and three
+nodes. The external chaos `endpoints` workload qualifies this owner against immutable images in the
+smoke and soak suites, and `hostname-handover` holds a returning node to one whole route set at
+every moment. The inventory ledger records the routing measurement and verification evidence.
 
 ## Emitter Construction Observations
 
@@ -1005,6 +1174,10 @@ release request encodes that row as an Arrow snapshot section, inline when it is
 the node's data-path semaphore otherwise, and asks the state task to confirm it before
 answering. The state task keeps applying input and handling requests while the encoding waits.
 
+A statement that deletes state rows evaluates its condition on a task of its own. The unit's task
+only finds the branches, and a branch's task only publishes its keys and removes the selected ones,
+each between two of its events. [State Changes](#state-changes) describes the steps.
+
 New owners serve the two planes from separate tasks. A processor unit's supervisor loop hands the
 unit's input to its branches and answers every `ProcessorNodeCommand`. A checkpoint, a handoff and
 a WASM reset's preparation drain that input before they are handled, which orders them within the
@@ -1014,11 +1187,11 @@ The heavy steps the unit's commands and its own schedule start run on tasks of t
 the loop:
 
 - a checkpoint's visit of every branch;
-- a WASM reset's preparation, which stops each branch the reset selects and builds its fresh guest,
-  and the confirmations its commit waits for: the replicas' copy of the recreated branch lifecycle
-  and each fresh branch's first save;
+- a WASM reset's preparation, which stops each branch the reset selects and builds its fresh guest;
 - a claimant's release of a key, which stops the key's branch, and its forget of a key whose branch
   runs here again ([Partition transitions and key claims](#partition-transitions-and-key-claims));
+- the save of the unit's lifecycle that installed claims and forgets wait for ([Settling an
+  installed claim](#settling-an-installed-claim), [Confirming a forget](#confirming-a-forget));
 - the branch stops of an expiry scan and of an eviction to the branch limit.
 
 When a step starts, the loop marks the branches it changes as changing, in their own entries of
@@ -1042,9 +1215,10 @@ release that fails leaves the key's branch where it was. While a step runs, the 
   for a running checkpoint or reset.
 - It wakes only for maintenance it can do now. A due wake comes before the unit's input, so a
   deadline whose work waits for a step would keep the unit from taking any input until that step
-  ended. A WASM reset offers and confirms the branch lifecycle it changes itself, so from its
-  preparation until it is complete the unit's lifecycle snapshot sets no wake, and the reset's end
-  wakes the unit to take the snapshot it skipped. The owner test
+  ended. A WASM reset takes the branches it selects out of the unit, and a lifecycle taken meanwhile
+  would leave them out, so from its preparation until its fresh branches have started the unit's
+  lifecycle snapshot and offers set no wake, and the reset's end wakes the unit to take the snapshot
+  it skipped. The owner test
   `a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_taking_sibling_input` holds a
   reset's preparation for several snapshot intervals while a sibling branch's batch arrives.
 
@@ -1082,6 +1256,10 @@ Once it waits, the loop answers its commands beside it:
   change the branch registry the build's lifetime was allocated from. A stop or a handoff waits for
   the build, which holds a batch the unit accepted.
 
+The save of the unit's lifecycle that an installed claim waits for ([Settling an installed
+claim](#settling-an-installed-claim)) runs on a task of its own from its start, and the loop takes
+its end as one more event. The unit's periodic lifecycle snapshot still runs in the loop.
+
 A build that waits leaves the loop because of how the executor grants capacity. It hands a freed
 place, or freed room, to the waiter first in line, and only that waiter's own progress uses it. So a
 build the loop stopped driving, while it handled a command that itself waits for capacity, could
@@ -1090,6 +1268,13 @@ hold what that command waits for.
 A WASM reset's rebuilds, its abort's restore of the branches it stopped and its commit's start of
 the fresh branches build branches whose guest their branch task instantiates later, so they wait for
 nothing in the loop and run there.
+
+A batch can also wait for a planned move. Before a branch takes a batch, the unit reports the
+batch's activity to the owner of its parametrizer partition, and an owner that [rests for a
+move](#moving-a-parametrizer-partition) answers only once the move ended. The loop parks that batch
+the way it parks one whose branch a step is changing. Until the move ends, or the unit is told to
+end, it answers the unit's reads, applies the steps that end, follows the partition's branch table
+and does its maintenance, and it takes nothing further from its relays or its commands.
 
 Data work still waits in the loop in one place: a batch handed to a branch whose input is full waits
 for room as backpressure, and the loop answers nothing meanwhile. [Primitives: Keep a processor unit
@@ -1104,27 +1289,46 @@ waits, as the unit's loop does beside an attempt; the event runs alone while it 
 - An inspection of a reorderer or a correlator is answered at once, from the ready copy of what the
   branch held as the event began ([State Inspection](./state-inspection.md#concurrency)). It never
   waits for the event's wait for a worker or for memory, and never sees part of the event.
-- A checkpoint that publishes nothing from the live state is answered at once: a reorderer's, a
-  correlator's and a junction's, and the backup cut of an inferencer, whose carried state the branch
-  published at the end of the last batch that advanced it, and of a WASM guest, whose last
-  callback's checkpoint already holds its state. A deduplicator's and a window's checkpoint, and a
-  handoff's checkpoint of an inferencer or a WASM guest, publish the live state, which holds part of
-  an event while one runs, so they wait for the event's end. A backup cut and a handoff send them
+- A checkpoint that publishes nothing from the live state is answered at once: a correlator's and a
+  junction's, and the backup cut of a reorderer, whose rows a backup leaves out, of an inferencer,
+  whose carried state the branch published at the end of the last batch that advanced it, and of a
+  WASM guest, whose state the branch saved at the end of its last callback. A deduplicator's and a
+  window's checkpoint, and a handoff's checkpoint of an inferencer or a WASM guest, publish the live
+  state, which holds part of an event while one runs, so they wait for the event's end. A handoff's
+  checkpoint of a reorderer publishes that the branch holds nothing, because the move cuts its rows,
+  and waits for the event's end too. A backup cut and a handoff send them
   only after their drain has waited for the batch in hand, so they wait at most for a tick, a flush
-  or a retry the branch began before. A checkpoint's own work, a WASM guest's save and its wait for
-  the replicas included, then runs as an event of its own, beside further commands.
+  or a retry the branch began before. A checkpoint's own work, a WASM guest's save included, then
+  runs as an event of its own, beside further commands.
 - A planned stop, a handoff, an eviction or a detach, waits for the event in hand, as backpressure,
   while the branch keeps answering inspections. The drop that destroys the processor waits for
   nothing: the branch throws the event away where it waits, releases as done everything its
   processor still holds and the input still queued for it, and the messages of the event it threw
-  away are refused, as the drop statements of the [Plexus Overview](./plexus-overview.md) say.
-- A deduplicator's, a window's or an inferencer's snapshot task asks for a publication of the whole
-  state of the branch, so the branch takes that request between two events.
+  away are refused, as the drop statements of the [Plexus Overview](./plexus-overview.md) say. A
+  retry of parked messages takes a message out of the processor's queue only once the state it
+  waits for was read, so a drop that arrives during the read, which can wait for another node,
+  finds the message among what the processor still holds.
+- A deduplicator's, a window's, an inferencer's or a reorderer's snapshot task asks for a
+  publication of the whole state of the branch, so the branch takes that request between two events.
+- A reorderer branch follows its unit's held-row ordering, one value the unit's handle publishes
+  for all of its branches: whether the key its rows were admitted under ended. The unit publishes
+  an end only when a change replaces the key, before it hands the unit over or, for a domain
+  pause, before the node's part of the pause drains, and takes it back when the domain runs on
+  without the change. The branch waits for a change between two events, as for a command, and
+  keeps the value beside its own state, so no batch reads the shared value. As the key ends it
+  releases the rows it holds, in that key's order, as an event of its own beside its commands, and
+  it releases each later batch right after taking it, while the batch still counts as work in
+  motion; a force flush and the finalizing flush of a stop read the value too, so a branch that
+  takes the stop before it sees the end still releases its rows. No other processor's branch waits
+  for the value.
 
 The branch keeps at most three commands for the end of its event: a checkpoint, a stop and the end
 of its command channel. The unit asks a branch for one checkpoint at a time and waits for its
 answer, and stops a branch once, so the bound is never exceeded; a full queue would only leave
-further commands in the channel until the event ends.
+further commands in the channel until the event ends. Beside them it keeps one change of its state,
+which it applies after the commands. One statement at a time works on a unit and waits for the change
+it handed over or withdraws it, so a second change only ever replaces a withdrawn one. A branch that
+stops lets the change go, and the statement learns at once that nothing was changed.
 
 A reingestor's task answers its drop apart from the batch it runs. The batch waits for a data
 worker, a data-path permit or memory while its input predicates and its routes' programs run, for
@@ -1139,6 +1343,19 @@ held memory. A drop that comes while the task still waits for its domain's routi
 task's relay delivered to it. A stop and a force flush still wait for the batch in hand, which they
 order behind in the data stream.
 
+An emitter's task answers its drop apart from the work it runs, and every wait of its loop ends at
+the drop. While the task waits for input, publishes, retries, commits or reopens its client, its
+buffer and its connector hold every record, and the drop releases them there: the buffer takes a
+batch before the batch's publish begins. A reopen ends at the work cancellation the drop raises, and
+the loop ends with it, so a reopen the drop ended counts no failed reconnect and publishes no retry.
+Other rows are in hand, outside both: those of a batch that waits for required materialized state,
+or for a data worker, a data-path permit or memory while the emitter's source filter, ordering
+group, route or envelope runs, and those an error arm has not answered yet, the rows of a failed or
+given-up publish included. The step that waits answers none of the rows it holds before its wait
+ends, so it releases exactly those as done, and the report counts each record once. A stop still
+waits for the batch in hand, and terminal teardown still races the whole task, as
+[Emitter payload assembly](#emitter-payload-assembly) describes.
+
 A parametrized entry point, the supervisor of an ingestor's or a reingestor's keyed route, answers
 its commands apart from its data work. It hands each accepted batch to its branch on a dispatch task
 of its own, so a hand-over waiting for room in a full relay waits beside the supervisor, and the
@@ -1147,18 +1364,36 @@ and a quiesced backup ask for. A new key's branch build waits for nothing there:
 branch has no processors, and a relay part opens its materialized state on the dispatch task at
 its first batch. So the supervisor builds inline, and holds no heavy work of its own.
 
+A branch whose lifetime its partition ends while a dispatch delivers it keeps that dispatch and
+the batches queued behind it. The partition ends a lifetime as its limit retires the least recently
+used branch, as its TTL expires it, or as it creates the key anew. The supervisor ends the branch
+once no dispatch holds it: when the branch's last dispatch completes with nothing queued behind it,
+or when the next queued batch takes its turn, and that batch and the ones behind it go to the
+key's new lifetime, placed again if the table no longer holds the key. A batch of the key's new
+lifetime that arrives meanwhile waits behind the dispatch in hand, so the key keeps its order.
+Ending the branch while a dispatch holds it would refuse the batch in hand and every batch behind
+it, and an acknowledging source would send each of their whole batches again, to every path that
+had already taken them. Whether a dispatch holds a branch is the branch's own state: the lock on its
+runtime, which only the supervisor and the dispatches it starts take, and which the supervisor reads
+between its own steps. While the dispatch waits for room, the relay holds the retired branch's
+batches as it holds every removed branch's, and the parametrizer's count does not include the
+branch (see [Relay branch parts](#relay-branch-parts)).
+
 A checkpoint is answered once every hand-over the entry point accepted before the request has been
 handed on, the dispatches in hand and the batches queued behind them alike. Hand-overs accepted
 after the request do not delay the answer, so input that keeps arriving behind a full relay never
 holds a checkpoint back. The wait for the earlier ones is the contract both callers rely on: they
 stop the entry point's input before they ask, and they treat the answer as the point where
-everything it accepted has been handed on. A planned move's drain sees an acknowledged hand-over
-through its acknowledgement root, but not an unacknowledged one (`MODE NO ACK` input, an endpoint
-request that waits for no reply), whose batch carries no root once the supervisor has it. For that
-input the checkpoint's wait is what keeps the move from capturing, and the successor from
-starting, while the old owner still holds an accepted batch, so a key's batches never reach its
-relay out of order. A planned move therefore still waits behind a slow consumer, as backpressure,
-until a batch waiting for room in a relay can be carried with the move.
+everything it accepted has been handed on. Every hand-over carries its node's count of the batch:
+the route counts a batch while it buffers it, the hand-over takes up that count before the route
+lowers its own, and the dispatch releases it once the root relay holds the batch. A drain therefore
+sees a hand-over, acknowledged or not (`MODE NO ACK` input, an endpoint request that waits for no
+reply), while it waits in the supervisor's channel or behind its branch's dispatch in hand, and
+never reads the node as holding nothing in between. For a planned move the checkpoint's wait also
+keeps the move from capturing, and the successor from starting, while the old owner still holds an
+accepted batch, so a key's batches never reach its relay out of order. A planned move therefore
+still waits behind a slow consumer, as backpressure, until a batch waiting for room in a relay can
+be carried with the move.
 
 The supervisor holds one checkpoint request at a time. It marks the request's place in the order
 of admissions, counts the hand-overs admitted before it, and answers once each of them has left:
@@ -1175,12 +1410,57 @@ not repeatedly acquire the registry guard.
 
 The runtime closes intake and the affected boundary gates, then requests a force flush and
 confirms the admission hold. Each participant registers with the affected owners and reads the
-work counts. When those owners see work leave, they wake the participant to read again and flush
-what remains. The participant sends updated counts for timeout diagnostics and publishes its
-ownership freeze when the local scope drains. Capture requires both the held operation and its
-own coordination identity's freeze. The observation retains the operation's registry guard through
-publication, so release cannot withdraw its hold between observing drain and publishing capture
-readiness.
+work counts. When those owners see work leave, or arrive where a flush releases it, they wake the
+participant to read again and flush what remains. The participant sends updated counts for timeout
+diagnostics.
+
+When a batch can arrive from another cluster node, the coordinator asks for the drain in two steps, so
+that no participant freezes while another one can still hand a batch on to it. A participant that
+answers the first step has handed on what it held and freezes nothing. The second step is asked once
+every participant answered the first. The reading that then finds the local scope drained publishes
+the ownership freeze. Capture requires both the held operation and its own coordination identity's
+freeze. The observation retains the operation's registry guard through publication, so release cannot
+withdraw its hold between observing drain and publishing capture readiness.
+
+A move's reading covers every relay its units read, also one the hold leaves open because its rows
+stay inside this node. It reads the counts in the order a batch passes them: what each relay holds
+in transit, what is queued for each moved unit, the reads a moved ingestor began before the hold and
+has [yet to finish](#when-an-ingestor-has-stopped-admitting), then the work each unit has in hand.
+Each owner counts a batch before the one behind it lets go, so a batch that moves on during the
+reading shows up further down. A batch can also leave a unit for the next relay behind the reading's
+back. The admission sequences of those relays, read before and after everything else, show that one,
+and it counts as a relay batch still moving. The task that reads a unit's relays registers its
+queues with the unit's work counters, so the reading counts that unit's own backlog and never the
+one another reader of the same relay has.
+
+What a graph node's error arms buffer until their route flushes counts as the graph node's work, from
+before the failed row lets go until the error relay accepted the record. While a drain waits for that
+work, the task that buffers the records sends each one on as it comes, because the flush the drain
+asked for may have run before. The task serves every unit of the graph node on this node, so the drain
+of one partition reads that count too, after the partition's own.
+
+A timer of a processor's branch can release rows while no input arrives. The branch counts a due
+timer as work before it looks at the freeze again. The drain publishes the freeze, updates the same
+count by a read-modify-write that changes nothing, and then reads everything once more. So either the
+timer's work shows in that second reading, or the branch sees the freeze and leaves the timer to the
+unit's next owner. `loom_counted_work_shows_in_a_drains_reading_or_sees_what_the_drain_published`
+exercises the two updates of the count over the production counter. The freeze itself is published
+through an `ArcSwap`, which no model opens. A second reading that finds work lifts the freeze again
+before the drain goes on, because the rows a timer releases can be meant for another unit that froze
+with it.
+
+A unit that moves can also be asked to forget keys that other partitions took over, and it still
+takes that request while it is frozen. It counts the forget as its work in the same way, and refuses
+it once it is frozen, as [Confirming a forget](#confirming-a-forget) explains.
+
+A hold closes and observes only the relays it names, so a held graph node can still take a batch in
+from another relay after it flushed, as when the node in front of it moves too and the relay between
+them runs on another cluster node. Work therefore arrives at two moments: as it enters a route's
+flush buffer or what a processor collects or buffers for its routes, and as a batch a graph node
+took in from a relay leaves the node's hands. The second moment covers what nothing else announces:
+a batch a reingestor or an emitter collects, the messages an emitter counts apart, and a row a WASM
+guest keeps, which no count shows. The update that counts the batch as gone also tells whether a
+drain observes the node, so without one the arrival costs nothing more.
 
 Relay consumers reuse the notification that wakes publishers when a queue frees room. The relay
 transit, quiesce and acknowledgement counts hold the observer bit in their existing atomic word.
@@ -1193,7 +1473,11 @@ generation requires evidence that work moved since the last flush. This lets a p
 retry finish on its own wake.
 
 The force-flush and quiesce checks cover completion visibility. Freeze checks cover publication
-and wakeup order.
+and wakeup order. `shuttle_a_held_gate_flushes_every_batch_handed_to_a_route_around_its_flush` covers
+a batch an ingestor hands its route around the route's flush, which moves between two counts of one
+unit and changes neither total.
+`shuttle_a_held_gate_flushes_every_record_its_graph_node_takes_in_around_its_flush` covers records a
+graph node takes in from a relay around its flush and keeps where no count shows them.
 The ownership drain reads force-flush obligations before admitted-work counts. Acquiring a
 completed flush therefore makes a parked message that the flush resumed visible to that drain.
 `loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion` exercises the production
@@ -1205,39 +1489,221 @@ registers that path in the active, order and lifecycle-stress selections; async 
 and deadlines remain outside
 tracked blocking-lock detection.
 
+### Topology publication and its retry
+
+The leader's watcher of an inherited parametrizer, or of an ingestor whose instances follow a
+topic's partitions, publishes a topology in one try. A try goes through these steps:
+
+1. It plans the new schedule. When the planner refuses it, or a cluster node that hands state over
+   or takes it over is not available, the try fails here and no ingestor was paused.
+2. It takes its turn. While the publication of another watcher hands over a graph node that this one
+   would hand over too, no try is made: the pass waits until the other one ended and plans again.
+3. It closes the entity gates of every graph node the change replaces, on every available cluster
+   node, and waits until they drained. Closing and draining share one entity gate deadline.
+4. It hands over the units the new layout regroups: they drain, the nodes that own them capture
+   their state, and the nodes that take them over prepare it. The whole handoff has an entity gate
+   deadline of its own.
+5. It commits the topology, provided that everything the plan read still holds.
+6. It applies the new schedule, activates the prepared units and releases the gates.
+
+A try that fails in steps 3 to 5 aborts its handoff and releases its gates, and the ingestors go on
+under the previous layout. Every step after the commit only applies what was committed.
+
+The turns matter to an ingestor that feeds several inherited parametrizers. Each of them has a
+watcher, and a grown topic gives all of these watchers the same units to hand over. A cluster node
+refuses to prepare a unit that another handoff holds, so two tries made at once could each win one
+unit and lose another, and both would fail on a healthy cluster. A turn ends with its try, however
+that ended. Publications that hand over no common graph node go on beside each other.
+
+One failed try leaves one of three things behind, and the watcher keeps it until a topology is
+published, until none is left to publish, or until a changed input starts afresh:
+
+- *An input changed under the try.* The next pass makes another first try. A change that decides
+  starts that pass at once. A commit can also overtake a try and decide nothing, and then the next
+  poll of the topics starts the pass.
+- *The inputs refuse the try* (step 1). Only a changed input starts one.
+- *The try failed behind its gates.* A rehearsal task runs. When it ends, one more try follows. When
+  that one fails behind its gates too, only a changed input starts another.
+
+The inputs are the observed topology, the leader's tenure, the committed records the plan reads and
+the member runs placement counts on. The watcher compares them by value, because an announcement can
+concern another domain. It compares only what can decide a try: what a graph node executes and not
+its labels, where a unit runs and not which generation of a WASM guest's state it holds, and no
+resource of the domain. An edit of the rest would otherwise start a try that fails like the one
+before it. The watcher marks every announcement seen before it reads the inputs, so a change that
+lands under a pass, or between a reading and the wait after it, ends that wait. The poll of the
+topics goes on beside all this. A pass it starts makes a try only if one of these events allowed it.
+
+The rehearsal runs in rounds. The leader waits until it can commit, asks every node to finish what
+the change's graph nodes hold there, and then has the nodes do the disk work of the handoff in the
+order of the handoff: what follows one another there follows one another here. It measures the two
+parts against the deadline as it stands when the round begins, and the rehearsal ends with the first
+round whose parts both fitted while the leader could commit. No timer ends a round. A round that is
+too slow ends when the slow part does, and the next one begins at once. The rehearsal is a task the
+watcher owns. A first try on new inputs withdraws it and does not wait for its end, and a watcher
+that ends waits until its rehearsal ended.
+
+On slow storage a handoff takes as long as the reads and the writes that follow one another,
+whatever their size, so a rehearsal goes through as many of them in a row:
+
+- *The state of the old units is divided.* Every new unit gets its share of one old unit after
+  another, and has one checkpoint of it on stable storage before it turns to the next. The new units
+  do so beside each other and do not wait for each other. The leader asks another node for each of
+  these captures with a request of its own, and the replication connection to a node has room for
+  six at a time. With many units the captures queue there, so a rehearsal has no more copies under
+  way on another node either.
+- *The nodes take the new units over.* A unit goes to its owner first and then to one replica after
+  another, and each node prepares one unit at a time. It reads the unit's shares of all old units:
+  its own ones side by side, and those of another node one checkpoint after another, because the
+  bulk connection to a node has one stream for saved state. It then writes the checkpoints it merged
+  from them one after another, and at last its record of the unit.
+
+Every write waits for stable storage, that of empty state included. A reorderer's branches hand over
+that they hold no rows, so a rehearsal writes that for each of them and does not copy the rows they
+saved. Only one try follows the round that fits, so a round should not be shorter than the handoff.
+The processor's work is what it leaves out: nothing is merged in a rehearsal, the reads take a
+share's average size, and a small write stands in for each merged checkpoint.
+
+What a rehearsal cannot show is work that ends only while records keep coming. A correlator's record
+leaves when its partner arrives or its `MAX TIME` is over, and a flush moves neither it nor what a
+WASM guest keeps back from one. Where the change keeps the partition count, its drain also waits for
+the rows that `REQUIRED WAIT` parked. Behind closed gates no newer record comes. When such work does
+not end within the deadline, both tries fail and the topology waits for a changed input.
+
+`shuttle_a_changed_input_allows_the_next_try_whenever_it_arrives` and
+`shuttle_a_fitting_rehearsal_allows_one_more_try_and_other_announcements_none` explore the
+production loop with a watcher whose poll never comes due, so an event the loop missed leaves it
+waiting and fails the check.
+`shuttle_publications_of_a_common_graph_node_take_turns_and_each_gets_one` explores the turns of
+three publications, one of which ends beside the wait of the others. The waits are asynchronous and
+stay outside tracked blocking-lock detection.
+
 ### Domain drain questions
 
 A node holds a question about a whole domain the same way: the drain of a paused domain, a step of
-a backup cut's drain, or a drop's report. It registers with every owner of the domain's work on the
-node and only then reads the domain, and reads again when an owner announces that work left. The
-owners are the node's quiesce counts, the domain's acknowledgement roots, its relays' transit and
-consumer releases, its generator activity, what its emitters hold and the publishes they wait to
-see confirmed, its ingestors' quiesce publications, its emitters' retry status and its force-flush
-completions. Generator activity, emitter holds and confirmation waits are counts with the same
-observer bit, so a generator, emitter or confirmation that ends without an observer performs no
-extra atomic operation or notification. An emitter's buffers each add to and withdraw from the
-unit's held count only their own share, and a buffer that ends withdraws its share as it is
-dropped. An emitter's retry status announces only a retry that ends, as its failure clears or a
-failure without a retry replaces it, never a healthy publish.
-A newly applied revision, or an emitter task that registers or retires its counts, makes the
-question register afresh, because an emitter task registers its counts once it runs, which can
-follow the revision that started it.
+a backup cut's drain, a drop's report, or a step of a stop's drain. It registers with every owner of
+the domain's work on the node and only then reads the domain, and reads again when an owner
+announces that work left. The owners are the node's quiesce counts, the domain's acknowledgement
+roots, its relays' transit and consumer releases, its generator activity, what its emitters hold and
+the publishes they wait to see confirmed, its ingestors' quiesce publications and the reads they
+have underway, its emitters' retry status and its force-flush completions. Generator activity, reads
+underway, emitter holds and confirmation waits are counts with the same observer bit, so a
+generator, read, emitter or confirmation that ends without an observer performs no extra atomic
+operation or notification. An emitter's buffers each add to and withdraw from the unit's held count
+only their own share, and a buffer that ends withdraws its share as it is dropped. An emitter's
+retry status announces a retry that begins, as a failure with a retry replaces one without, and one
+that ends, as its failure clears or a failure without a retry replaces it, never a healthy publish:
+a stop tells what a retry holds from work in motion, so the records an emitter hands to its retry
+schedule turn into held work without any count falling. A newly applied revision, or an emitter task
+that registers or retires its counts, makes the question register afresh, because an emitter task
+registers its counts once it runs, which can follow the revision that started it.
+
+The questions differ in the acknowledgement roots they wait for. A paused domain's drain waits for
+every root, and a backup cut's for every root apart from those whose pending shares all wait on
+`REQUIRED WAIT`. A stop's steps and a node's save wait only for the roots that resolved and whose
+owner has yet to confirm the outcome, the [acknowledgements on their
+way](#acknowledgements-on-their-way). What an unresolved root waits for shows with whatever holds it,
+in motion or held, so a stop neither counts it twice nor waits for held work through it.
 
 While the node holds any work of the domain, the question requests a force-flush generation unless
-one is running, and another only once work moved since the previous one. A paused domain's drain
-and the first step of a cut's drain stand: the node announces each new reading until the
-coordinator withdraws the question, and keeps releasing the work that reaches it after its own part
-drained, because another node's flush can still send it some. The other questions answer once they
+one is running, and another only once work moved since the previous one: a count of work fell, a
+relay took or handed on a batch, or work arrived where a flush releases it (a route's flush buffer,
+what a processor collects or buffers for its routes, an emitter's buffer, or wherever else a graph
+node keeps a batch it took in from a relay), which also wakes the
+question. The last counts although the node's work stays where it was: a batch an ingestor hands
+its route moves between two counts of the same node through no relay, and a batch a relay hands a
+processor or an emitter that already ran the generation waits in its buffer for the next one. Such
+an arrival counts, and wakes anything, only while a drain observes the count it changes, which its
+update reads in the same word, so with no drain registered it costs the hot path nothing beyond the
+update; work that arrived before the question registered is in the work its first reading holds, or in
+place for its first flush, and
+a question that registers afresh compares no motion with an earlier flush. A flush's own work in
+hand neither wakes the question nor counts, so a generation that moved nothing earns no other. A
+paused domain's drain,
+the first step of a cut's drain and the release step of a stop's drain stand: the node announces
+each new reading until the coordinator withdraws the question, and keeps releasing the work that
+reaches it after its own part drained, because another node's flush can still send it some. A
+stop's release step releases nothing until the node applied the stop, and the application of the
+stopping record's revision makes it begin. The other questions answer once they
 reach their state. A paused domain's question and a drop's report first wait for the node to apply
 the runtime revision they name, so neither is answered from a state older than the pause or the
 drop.
 
+One question names graph nodes instead of the whole domain: deliver what they hold, for a hold on
+another node that waits until an ingestor's records are finished ([Planned Ownership Handoffs And
+Failover](control-plane.md#planned-ownership-handoffs-and-failover)). It registers with the counts of
+those graph nodes' units, the transit of the relays they read and what their emitters hold, stands
+until its coordinator withdraws it and announces no reading, because its coordinator reads what is
+left from the ingestor's own node. It has those units flush at once and again whenever something moved
+in them since, even when their counts show no work, since a row inside a WASM guest shows in none.
+Only the participants of those units owe that flush, and each is asked on its own. One that has not
+begun the flush it already owes covers the request with it, one that is flushing flushes once more
+when it finishes, and none waits for another. An emitter retrying a destination that is down
+therefore holds up its own flush alone, whether or not the question names it. The domain's own
+generation ends once no participant owes it, whatever newer flush of its unit one of them owes. Every
+participant waits on one announcement of both kinds, and one that is asked for nothing waits on. A
+unit that a planned move holds on the node is left out: the move's own drain flushes it and freezes it
+once it holds nothing, and a frozen unit finishes no flush until the move ends.
+
+Another question that names graph nodes is answered once what they held on the node as it arrived is
+finished. The leader asks it when it [rehearses a topology
+publication](#topology-publication-and-its-retry). Nothing is closed for it, so the counts of a busy
+unit may never fall to zero, and each part tells what was there first in its own way:
+
+- *Planned moves.* The node first waits until every planned move that holds one of those graph nodes
+  there let go of it. It takes the holds as they are registered when the question arrives, those that
+  still close or drain their gates included, and waits for the end of each. A cluster node of the
+  handoff is asked about every graph node handed over, also about one it runs no unit of yet, because
+  it takes no unit over while an earlier move holds the graph node there.
+- *Records the ingestors read.* It waits for the older roots of each ingestor unit
+  ([Acknowledgement state](#acknowledgement-state)), which cover the records' rows on every node.
+  Records read in `MODE NO ACK` begin no root. Only the parts below follow them, and those can miss a
+  batch that a processor took from its relay and has not handed to its branch yet.
+- *Batches in the relays.* A relay counts the batches it took in and those it handed on. The
+  question reads the first total once and waits until the second reaches it.
+- *Rows the units buffer.* It asks each unit for one flush and waits until every participant it
+  asked finished a flush that began after the request, or ended.
+- *Failed publishes.* An emitter that cannot reach its destination finishes its flush without
+  publishing, and records its retry before that. The question therefore looks at the retry after the
+  flush, and waits until the emitter holds no message its destination did not take.
+
+A row that one unit's flush sends on would rest in the next unit until that unit's cadence. The
+leader therefore keeps the delivery question above standing beside this one, for as long as one
+entity gate deadline.
+
 The production-owner Shuttle checks
 `shuttle_a_paused_domain_question_announces_its_part_drained_once_its_last_work_leaves`,
 `shuttle_a_paused_domain_question_waits_for_the_pausing_revision`,
-`shuttle_a_cancelled_paused_domain_question_leaves_no_registration` and
-`shuttle_a_burst_of_releases_costs_one_more_read` explore the registration before the read, a
-release between the read and the wait, the revision wait, withdrawal and coalescing. The counts
+`shuttle_a_cancelled_paused_domain_question_leaves_no_registration`,
+`shuttle_a_burst_of_releases_costs_one_more_read`,
+`shuttle_a_delivery_question_delivers_every_row_that_arrives_around_its_flushes` and
+`shuttle_a_cancelled_delivery_question_leaves_no_registration` explore the registration before the
+read, a release between the read and the wait, a row that arrives around a flush, the revision wait,
+withdrawal and coalescing. `shuttle_a_request_for_a_unit_is_covered_by_a_flush_that_begins_after_it`
+explores a request that falls into a flush under way. Three checks run the wait for what the graph
+nodes held beside the owners that let go of it and take more in:
+`shuttle_the_wait_ends_with_the_last_of_what_the_node_held_while_it_keeps_newer_work`,
+`shuttle_the_wait_outlasts_every_planned_move_and_what_it_paused` and
+`shuttle_a_failed_publish_holds_the_wait_up_from_the_flush_to_the_end_of_the_retry`.
+
+A node's save waits for every domain it runs with one registration of this kind for each domain,
+made afresh before each look at them, so work that leaves any of them wakes the save's next look.
+The registration also follows the count of schedule applications that ended on the node, those that
+failed part way included. An application can replace what a domain ran, so the save's domains drain
+again after each.
+The report a node owes a stop's owner waits for an announcement of every change of the node's stop
+ledgers, registered before it reads its own, and a completed stop's teardown waits for the count of
+the publishes on the wire, with the same observer bit. The Shuttle checks
+`shuttle_a_stop_release_question_announces_its_node_quiet_once_its_last_publish_ends`,
+`shuttle_a_stop_release_question_announces_its_node_quiet_once_its_last_acknowledgement_arrives`,
+`shuttle_a_stop_release_question_reads_again_when_an_emitter_begins_a_retry`,
+`shuttle_a_stop_settle_question_answers_once_the_confirming_generation_completes`,
+`shuttle_a_held_stop_report_answers_once_the_teardown_ends`,
+`shuttle_a_teardown_waits_for_every_publish_on_the_wire_to_end`,
+`shuttle_a_cancelled_stop_question_leaves_no_registration`,
+`shuttle_a_saving_node_looks_again_when_work_leaves_any_of_its_domains` and
+`shuttle_a_save_waits_for_every_transport_confirmation_to_end` explore those waits over their
+production owners. The counts
 publish no new value across locations, so the memory-ordering claims stay those of the drain count's
 Loom models. The observer lock is the drain count's existing one, which only registration and
 cancellation take; announcements, revision and leadership waits are asynchronous and stay outside
@@ -1416,6 +1882,14 @@ tracks the floors' lock, which the lane's refused-commit shutdown workloads reac
 the rejection of the refused batch and at the commit that reads it again; the mock-cluster
 regressions and the one- and three-node broker restart scenario own the driver evidence.
 
+The same lock keeps which partitions a [read hold](./connector-contract.md#read-budgets-and-rate-limit-holds)
+paused, from the job that pauses them to the job that resumes them, and whether the driver refused to
+pause one the group assigned. A connector worker takes it to record the partitions before it asks the
+driver to pause them, both as the hold starts and for each assignment during it, to note a refusal,
+and again to read and to forget them as it resumes them. The ingestor takes it to read that note
+before it polls a consumer it already paused. The job of a hold that was stopped may hold the lock
+beside the ingestor, which then waits no longer than it takes to copy one set of partition numbers.
+
 ### Kafka producer retention
 
 A Kafka emitter counts the records its producer holds itself, because librdkafka's own out-queue
@@ -1443,13 +1917,34 @@ A partitioned processor has one supervisor and local branch handles per `NodeUni
 parametrizer partition holds the one mutable branch registry for the partition. It serializes
 place requests in arrival order, publishes one immutable revision for each removal and creation,
 and supplies one view per cluster node through typed interconnect messages. Only the partition
-owner changes the registry and table behind its async mutex. Followers read immutable published
-views; there is no synchronous shared owner operation for Loom to model. An entry point waits
-with one source record and its acknowledgement while a new key is placed; later records in an
-already accepted input stay behind it. For each output relay, the ingestor keeps consecutive runs
-of each key in source order, so records for A, B and A cannot become an A batch followed by a B
-batch before this wait. Relays may deliver different branches in another order after their entry
-points admit them.
+owner changes the registry and table behind its async mutex, and it never holds that mutex while
+another partition answers [a claim](#partition-transitions-and-key-claims). Followers read immutable
+published views; there is no synchronous shared owner operation for Loom to model.
+
+The owner tells every follower about a change before it answers the request that caused it, and it
+holds its mutex meanwhile, so other placements and activity reports of the partition wait for the
+followers too. What it tells them therefore travels on
+[stream slots of its own](interconnect.md#traffic-and-resource-isolation), which no waiting
+placement or report can hold. The owner records the table revision each follower confirmed. A
+follower that confirmed the revision a change follows gets the change alone, and every other one
+gets the complete table: one that missed a change because its request ended early, one that was out
+of reach, one that enrolled or was rescheduled, and one that holds the table of the owner's earlier
+run. The record changes only when a follower answers, so news that was cut short at any point leaves
+its follower behind, and the partition's next request or its maintenance brings it the complete
+table. A complete table replaces a view only when no other news arrived while its pages were
+fetched, so one that arrives late never takes back later news. A follower that is out of reach holds
+nobody up, nor does one whose node answers that it runs no graph, and one that fails does not keep
+the news from the others.
+
+An entry point waits with one source record and its acknowledgement while a new key is placed; later
+records in an already accepted input stay behind it. For each output relay, the ingestor keeps
+consecutive runs of each key in source order, so records for A, B and A cannot become an A batch
+followed by a B batch before this wait. Relays may deliver different branches in another order after
+their entry points admit them. A processor unit waits for the owner in the same way before it hands a
+batch to its branch. A stop ends both waits, as [Branch-Owned Runtime](branch-owned-runtime.md)
+describes: the stop's signal is an input of every wait for an owner, beside the owner's answer, the
+retry after a failure and the end of a [planned move](#moving-a-parametrizer-partition).
+
 A processor follows the published incarnation and never
 chooses its own capacity victim or expires a branch. Its retained
 template names that exact unit for state, quiesce accounting and ownership freezes. Domain routing
@@ -1495,9 +1990,10 @@ releases keys directly. When the keyspace changes, the task marks it dirty and p
 publishes an immutable generation whose key allocations are shared with the live keyspace.
 
 Snapshot persistence, replication, ownership handoff, and a replacement branch task read the last
-published generation. They never read or lock the live keyspace. Publication occurs during the
-replication cadence, before a handoff checkpoint, and when the branch stops, so snapshot encoding
-can proceed while the current task continues processing rows.
+published generation. They never read or lock the live keyspace. Publication follows the first
+change after the previous one, at most once every publication interval, and occurs before a
+handoff checkpoint and when the branch stops, so snapshot encoding can proceed while the current
+task continues processing rows.
 
 Each generation names the incarnation of the branch its keys belong to. When the parametrizer
 partition removes the branch, its task drops every key and publishes a generation without keys,
@@ -1550,20 +2046,28 @@ is a synchronous decision over two full-width incarnations, and the Kani proofs
 ### Periodically snapshotted branch state
 
 `ReplicatedBranchState<C>` is the shared data-plane owner for the published state of a
-deduplicator, window or stateful inferencer branch. Its snapshot codec selects the immutable published value and
-implements persistence; the owner retains the placement, `PublishedGenerations`,
-`CheckpointReplication` and branch checkpoint-catalog registration together. Publishing replaces
-the generation before recording its revision in the catalog, and persistence advances only after
-the codec's write succeeds. Dropping the state drops its exact catalog registration. The concrete
-deduplicator, window and inferencer state types are specializations of this carrier, with no additional
-allocation or shared handle. Their live state, snapshot codecs, branch-incarnation checks and
-restore/rebuild logic remain with their processor owners.
+deduplicator, window, stateful inferencer, reorderer or WASM processor branch. Its snapshot codec
+selects the immutable published value and implements persistence; the owner retains the placement,
+`PublishedGenerations`, `CheckpointReplication` and branch checkpoint-catalog registration together.
+Publishing replaces the generation before recording its revision in the catalog, and persistence
+advances only after the codec's write succeeds. Dropping the state drops its exact catalog
+registration. The concrete deduplicator, window, inferencer, reorderer and WASM guest state types
+are specializations of this carrier, with no additional allocation or shared handle. Their live
+state, snapshot codecs, branch-incarnation checks and restore/rebuild logic remain with their
+processor owners.
 
 `PublishedBranchState` selects the concrete state at composition and forwards publication and
-persistence to that owner. The shared writer in `state_replication/tasks.rs` requests a dirty
-branch's publication at the replication cadence, persists at the snapshot cadence and persists its
-last publication when the branch stops, even when its task is already gone. A window codec keeps
-its resident or quota-owned segmented write; the deduplicator keeps its resident key checkpoint.
+persistence to that owner. The shared writer in `state_replication/tasks.rs` is woken by the
+branch's own signal: once when the branch's live state turns dirty after a publication, and at
+every publication. The branch task sets the dirty mark and clears it as it publishes; only that
+task writes the mark, so a change while the state is already dirty costs one load and no wake, and
+the wake's own synchronization orders the mark before the writer reads it. The writer requests a
+dirty branch's publication no sooner than `--runtime-state-publication-interval` (1 second by
+default) after the previous request, persists a publication it has not saved at the snapshot
+cadence, and persists its last publication when the branch stops, even when its task is already
+gone. A clean branch whose publication is saved holds no timer. A window codec and a reorderer codec
+keep their resident or quota-owned segmented write; the deduplicator keeps its resident key
+checkpoint.
 Neither a snapshot nor a replica takes the live branch state from its task.
 
 A stateful inferencer publishes the native tensor generation after each admitted batch that
@@ -1575,13 +2079,94 @@ generation before its exact replication route retires. Restoration validates the
 model identity and branch incarnation before installing native tensors into a new session. See
 [Inferencer State And Recovery](./inferencer-state.md) for the carried state's contract.
 
+A WASM branch publishes the bytes its guest saved after every callback, without copying them. These
+publications run ahead of the offers: publishing marks the branch changed, and only the first
+publication after an offer wakes the snapshot task, so the saves in between cost neither a catalog
+change nor a wake. When the branch's publication is due, the task has nothing to ask of the branch
+task. It clears the mark with a swap, then reads the newest save, and records that revision in the
+catalog, which offers it. A save made before the read is covered by this offer, and one made after
+the swap sets the mark again and wakes the task for the next. Written counts as offered, so a stored
+checkpoint is replaced at most once per offer, and the one a replica was described stays in the
+store while the replica fetches it.
+
+Three owners ask for a write of a guest's newest save: the snapshot task, a replica's request for
+the branch's checkpoint, and a handoff's capture. Each first takes the one write permit the branch's
+state owns, and reads the newest save only once it holds it. The permit is an async mutex scoped to
+that branch's state, never to a node. It goes with the save into the storage job, so a caller that
+stops waiting neither frees the permit nor starts a second write beside the first, and a wait for it
+ends with the job before it. The branch task never takes it. A branch therefore holds its newest
+save and at most the one being written, and each save counts in the node's state memory for as long
+as anything still reads it.
+
+A reorderer branch publishes the rows it holds. Its task keeps them in one buffer for each output
+route, and each buffer keeps an immutable journal of its batches, which a [state
+read](#processor-state-inspection-requests) uses as well. Taking a batch in, or releasing rows, only
+sets the dirty mark. When the snapshot task asks, the branch task takes a journal copy at the end of
+its event: a few pointers, whatever the branch holds, and nothing is encoded there. Every batch
+reaches every route, and a route releases everything it holds at once, so what each route holds is
+the end of what the fullest route holds. The publication therefore keeps one list of batches, each
+with its rows, metadata, order keys, arrival sequence and received time, and for each route only how
+many of the newest batches it holds and when its flush is due. It also carries the arrival sequence
+the branch's next row takes, and the branch's incarnation. A branch that holds nothing publishes
+that once, and then nothing until it holds a row again, so a reorderer whose routes release every
+batch at once writes and sends nothing.
+
+The snapshot task encodes the publication as two sealed containers, the rows and beside them their
+order, behind a header and the route table. Rows that fit one snapshot section are encoded in
+memory. More are sealed in bounded portions on quota-owned disk and published in segments, as a
+window's are. A replica and a handoff read the copy from the owner's state store alone, never from
+an encoding in memory, so a copy larger than a memory class still reaches them. A restored branch
+opens both containers, builds its typed order keys from the second and frees it, and keeps the rows
+in the columns of the first. A domain can start again at an earlier time than the copy was taken at.
+A row received later than that then counts as received as the branch continues, and no route's flush
+is due later than one armed at that moment, so rows of a later time never hold back the rows that
+arrive behind them.
+
+A planned operation refuses the rows it cuts to their sources, so no copy may bring such a row back:
+
+- A branch that ends in a planned way, by a stop, a move, a change of the partition count or an
+  alteration, publishes that it holds nothing. The snapshot task has stored that empty copy before
+  the branch refuses its first row.
+- A handoff's checkpoint publishes the empty copy, and the branch publishes nothing more while its
+  unit is frozen. When the move is abandoned, the next publication holds the rows again.
+- An evicted branch publishes the empty copy before its replication route retires, and a branch of a
+  later lifetime of the key withdraws what an earlier one published.
+
+An enforced stop is a disruption, so the branch leaves its last copy as it is and the rows of that
+copy continue after `START`. The committed ending decides this, never which task ends first: a
+branch also ends by itself, as soon as the stopped clock refuses to be read, and it then publishes
+nothing either. The ending is installed before the clock stops, and it stays readable while the
+domain is stopped, so a node that first learns of the stop after its report was committed decides
+the same.
+
+A copy can also be older than the partition's list of branches, because a node recovers the two
+apart. A parametrized branch that a restore continued with rows therefore holds them back until its
+unit has found the branch in that list, or until input reaches the branch, which proves the same.
+The unit compares its branches with the list once its restore is complete, whenever the list
+changes, and at its maintenance cadence. It confirms the branches the list names through a one-time
+signal of each branch, and ends the others with their rows. A unit that hands its branches over
+while one of them still waits compares them once more, so an order key that ends with the unit
+releases the rows of every branch the list names. The unit finds the waiting branches in its own
+registry, so nothing else is keyed by branch. [Held Rows When A Node Is
+Lost](./processors.md#held-rows-when-a-node-is-lost) describes the contract, and the [reorderer
+state qualification
+ledger](https://github.com/nervix-io/nervix/blob/main/tests/reorderer-state-qualification-ledger.md)
+names the evidence for each guarantee.
+
+Every checkpoint writer sleeps until its next save, one snapshot interval after the previous one,
+and wakes when this node installs the cluster parameters, the announcement of which it subscribes
+to before it reads the interval, so a changed interval starts a fresh period and an unrelated
+change never postpones a save. No writer wakes in between only to look at the interval.
+
 `StateSnapshotTasks`, `CheckpointWriter` and `SnapshotCadence` also provide the task lifetime,
 domain tracking, periodic cadence and final-write signal for Kafka domain offsets. Offsets keep
 their own commit and start-coordination owner: their writer captures offsets directly and takes
 the existing initialization guard for its final write. They do not pass through a branch
 publication request or acquire a synthetic branch lifetime. A new periodically snapshotted branch
 kind specializes the shared carrier with its codec and restore logic and joins the existing typed
-composition and state routes.
+composition and state routes. The state of a branch that begins is placed in the [owner
+history](#checkpoint-replication) of the node's own run of the unit, never in the committed
+owner's.
 
 ### Window and WASM state
 
@@ -1614,7 +2199,7 @@ Each window generation carries its copy kind. A branch that stops or hands over 
 copy, once more even when the window has not changed since its last publication, and a running
 branch publishes running copies stamped with the domain time of their publication. The snapshot
 task persists a running copy on its interval, except the first after a final copy or the first of
-a branch lifetime, which it persists at its next replication poll, so the stored copy does not
+a branch lifetime, which it persists as soon as it is published, so the stored copy does not
 stay marked final while the window confirms rows it does not hold. A restore that continues any
 branch from a running copy counts those branches and the oldest copy's domain time in
 `WindowRecoveries`, never a branch key, and reports them once; see [Window Acknowledgements And
@@ -1623,57 +2208,97 @@ The branch lifecycle and window checkpoint carry the same incarnation, assigned 
 appears. A restore whose incarnations differ begins with empty window state and marks it
 for publication, so a delayed checkpoint from the preceding lifetime cannot restore its panes.
 
-A WASM guest instance likewise belongs to one branch task. At the end of every guest callback the
-task asks the guest to save its computation state and checkpoints the returned buffer: it writes it
-to stable storage, waits for the replicas the checkpoint names, and only then publishes it as the
-committed checkpoint a recreated instance restores. The branch runs no further callback until that
-checkpoint completes or fails. The publications retain the saved buffer rather than copying it for
-every persistence or replication reader. Input buffered by the guest host and ACK tokens remain
+A WASM guest instance likewise belongs to one branch task. At the end of every guest callback that
+succeeds the task asks the guest to save its computation state, publishes the returned buffer as the
+branch's newest save, and releases the acknowledgements the callback held back. The branch runs its
+next callback at once: the replicas and the disk receive the newest save afterwards, as
+[Periodically snapshotted branch state](#periodically-snapshotted-branch-state) describes. A
+recreated instance, a write, a guest-state description and a backup retain the published buffer
+rather than copying it. Input buffered by the guest host and ACK tokens remain
 execution state and are never included in a guest save. See
-[WASM State And Recovery](./wasm-state.md#the-checkpoint) for the checkpoint's stages.
+[WASM State And Recovery](./wasm-state.md#the-save) for the stages of a save.
 
-Each branch publishes checkpoint revision, boundary, and stage together through one immutable
-observation. An inspection read samples that publication and replica progress without taking the
-branch task's execution lane or advancing durability. A failure before guest state was captured is
-an explicit observation without a new revision; any earlier committed checkpoint remains the
-restore source. The published observation contains no guest bytes.
+An inspection read samples the newest save's revision, the persisted revision and each replica's
+progress without taking the branch task's execution lane, and without offering or writing anything.
+A save that failed is one flag beside the publication, which the next successful save clears; the
+publication before it remains the restore source. An inspection carries no guest bytes.
 
 Every branch save is addressed by the guest-state generation in the committed schedule. Forced
 recovery publishes a new generation with the replacement schedule, so a late save, replica
 installation, or recovered checkpoint from the generation it replaced cannot address current
-state. The state store performs durable guest-state writes as ordinary blocking calls, on the
-runtime's blocking threads; the async worker that owns the branch never performs that storage
-operation synchronously.
+state. The state store writes guest saves as ordinary blocking calls, on the runtime's blocking
+threads; no async worker performs that storage operation synchronously.
 
 A coordinated reset enters the selected branch task through its existing supervisor command lane.
 That lane is the serialization point with input callbacks, timeout callbacks, branch eviction, and
 task replacement. Preparation takes ownership of the selected task, reaches its stop boundary, and
 keeps the handoff only until either pre-publication abort restores it or generation publication
 makes it obsolete. Sibling branch tasks keep their own lanes and continue running. After
-publication, the supervisor creates fresh tasks and waits for their initial checkpoints before it
-drops the retained old tasks and accepts completion.
+publication, the supervisor publishes each fresh guest's state as the first save of the new
+generation, starts the branch's fresh task and drops the retained old one, and then accepts
+completion. It waits for no replica and no write.
 
 ### Checkpoint replication
 
 Every replicated runtime state owns its replication: the domain offsets of a Kafka ingestor, the
-state of a deduplicator, window or WASM processor branch, the tensors of an inferencer branch, a
-materialized relay, an entity's branch-aggregated metrics, and the branch lifecycle of a
-branch-keyed entity. Which of them a graph node keeps comes from the one declaration of each kind's
+state of a deduplicator, window or WASM processor branch, the tensors of an inferencer branch, the
+rows a reorderer branch holds, a materialized relay, an entity's branch-aggregated metrics, and the
+branch lifecycle of a branch-keyed entity. Which of them a graph node keeps comes from the one
+declaration of each kind's
 state, which [What Each Graph Node Keeps](control-plane.md#what-each-graph-node-keeps) describes.
-A state that declaration holds without a replica, such as the rows a reorderer holds, has no
+A state that declaration holds without a replica, such as the records a correlator holds, has no
 replication, and no task polls or offers it. On the node that owns
 a placement, the replication records the highest revision each replica reported holding on its
 stable storage, and offers the placement's newest checkpoint to the replicas that do not hold it
-yet. On a replica, it carries the owner's announcements to the task that keeps the replica's copy
-current. It lives and ends with the state it replicates, so a WASM checkpoint or a Kafka offset
-commit offers its revision through the state it already holds, and no checkpoint, commit,
-offer enters a node-wide announcement or progress map. State installation publishes a resolved
-route containing the actual state handle and the unit's existing assignment slot. Assignment,
-replica polls, materialized publication and freeze state use domain, node and unit keys; an owner
-swap retires only the moved unit's route and retained state. Frames select
+yet and take offers. On a replica, it carries the owner's offers to the task that keeps the
+replica's copy current. It lives and ends with the state it replicates, so a branch's newest
+publication or a Kafka offset commit offers its revision through the state it already holds, and no
+checkpoint, commit, offer enters a node-wide announcement or progress map. State installation
+publishes a resolved route containing the actual state handle and the unit's existing assignment
+slot. Assignment, replica tasks, materialized publication and freeze state use domain, node and unit
+keys; an owner swap retires only the moved unit's route and retained state. Frames select
 that route from one immutable publication, never from the state, execution or identity registries.
 An announcer retains its selected route for its whole lifetime and reads the current primary and
 replica set from the assignment slot.
+
+A reported checkpoint carries both its committed owner history and its local revision. The owner
+history is ordered by the Raft log: a change of owner, a removed and recreated unit, or a newly
+committed run of its owner starts a later history. A write that changes only replicas keeps the same
+history. Replica progress is cleared when that history changes, and a late
+acknowledgement from the old history cannot confirm a new one. The state key still names the same
+placement. This lets an owner restore from its local save and publish a lower numbered checkpoint
+without waiting for its old local counter to pass a replica's copy from the previous run.
+
+A node keeps two owner histories of each unit. One is the committed owner's, which assignments,
+replicas and reads name. The other is the history in which the node's own run of the unit forms its
+state, and everything the run saves is placed in it, a branch's state as well as the unit's
+lifecycle, which lists its branches. While the node owns the unit, both are one handle, so whatever
+the run holds and saves follows its owner into a later history. A node installs the histories of a
+newly committed schedule before it stops the units that schedule gives to other nodes. From then on
+the two differ, until the node runs the unit again: the committed owner's goes on, and the run
+stays in its own. A parametrizer partition's owner keeps the handle of its run beside its registry,
+because the service of the partition epoch before still decides and saves when the next epoch has
+begun, possibly on another node.
+
+Every lifecycle is saved in one place, whichever task saves it: a unit's loop, an entry point, a
+handover, a backup or a partition's owner. The save writes the store, then replaces the lifecycle
+the node holds, then wakes the restores on this node that wait for one, and then offers it to the
+replicas. A lifecycle of a later owner stays where it is, in the store and in memory. The save fails
+then and wakes nobody, so the unit does not count its lifecycle as stored and settles no claim by
+it. A partition's owner that was replaced still tells its followers what it decided, because they
+run the schedule in which it is the owner, but it settles no claimed key. A lifecycle that enters
+the node's memory reads its run's history again afterwards, so one that is held just as a later
+history of the same owner begins ends up in that history. The offers between two saves follow the
+same rule and store nothing.
+
+A node that goes on owning a unit in a later history takes what replicates the unit there in a fixed
+order: the unit's assignment, the history its placements carry, its routes, and the lifecycle it
+holds. An owner drops an offer made in another history than the assignment names, so the assignment
+goes first. A route reads the history once more after its publication, and a replication never goes
+back to an earlier history, so a route published at that moment is not left behind. What the replicas
+confirmed belongs to the earlier history, and so does an offer that was just starting. A unit saves
+and offers its lifecycle only when the lifecycle's number changes, so the node offers the one it
+holds again in the later history.
 
 Branch-aggregate byte capture keeps the narrow `lifecycle_call` expectation for scanning the
 metrics inventory at an explicit snapshot boundary. Each placement retains one encoded snapshot
@@ -1694,43 +2319,90 @@ path adds a shared hot-path lock or a new
 wait-and-notify protocol; Deloxide sees the existing state-store installation lock but cannot see
 stream scheduling or async memory admission.
 
-A replica's progress only rises. Acknowledgements travel independently, and a replica acknowledges
-what it holds again whenever it is offered a checkpoint, so an acknowledgement of an older revision
-can arrive after a newer one; it leaves the newer one in place. The registered [Kani
+A replica's progress only rises within one owner history. Acknowledgements travel independently,
+and a replica acknowledges what it holds again whenever it is offered a checkpoint, and whenever an
+owner that missed an acknowledgement is back, so an acknowledgement of an older revision can arrive
+after a newer one; it leaves the newer one in place.
+The registered [Kani
 proofs](./kani-proofs.md), `just test-kani replica-progress`, check that bookkeeping for every
 sequence of up to four reports over three replicas with full-width revisions: a report changes the
 progress exactly when it raises a replica's highest revision or is its first, and the replicas
 counted as holding a requested revision, and those still awaited, are exactly the selected ones
 whose highest report meets it or does not. They cover the reports the ledger receives, not their
-arrival or the storage of the checkpoints they name. Each wait for replicas registers for
-the next report before it reads the progress: a WASM checkpoint waiting for the replicas its
-boundary names, a Kafka offset commit waiting for its replica quorum, and a WASM state reset waiting
-for the branch lifecycle that authorizes its first checkpoint. The reset wait retains its route,
-follows the current replica assignment and rejects loss of identity or primary ownership. A
-checkpoint promised to replicas never confirms with fewer replicas, using the same typed boundary
-as a guest checkpoint. `--runtime-replica-confirmation-recheck` (100 milliseconds by default)
-sets how often the guest checkpoint and reset wait observe assignment changes between reports.
-A report that lands between the read and the wait still wakes the waiter immediately.
+arrival or the storage of the checkpoints they name. A Kafka offset commit is the one operation that
+waits for replicas: it registers for the next report before it reads the progress, so a report that
+lands between the read and the wait still wakes it immediately. No branch state waits for one.
+
+This node announces every state assignment it publishes to whoever follows a unit's owner or its
+replicas, such as the task that waits for a unit's first replica, and each subscribes to those
+announcements before it reads the assignment. The announcement belongs to the assignment itself
+rather than to an installed execution revision, because a domain's stop and an unplaced revision
+change assignments without installing one. A schedule a node installs publishes a new assignment for
+each unit of a domain it changes, so a replica task that waits for this node's next schedule follows
+its own unit's assignment.
 
 One announcer at a time offers a placement's revision. An offer raises the revision the running
-announcer offers or, with none running, starts one. The announcer sends the revision to the
-replicas that lag behind it and waits for `--runtime-checkpoint-announcement-retry` (100
-milliseconds by default) before trying again. It ends in the same step that finds every replica
-the committed schedule assigns holding it, so a revision offered while it ends is
-either sent by that step or starts the next announcer. It also ends when this node stops being the
-placement's primary, when the replicated state goes away, and when the runtime stops. An announcer
-whose task ends before it finished hands its announcement back to the next offer.
+announcer offers or, with none running, starts one. The announcer offers the revision once to each
+replica that takes offers, lags behind it and was not offered it yet, and ends in the same step
+that finds nobody left to offer it to, so a revision offered while it ends is either sent by that
+step or starts the next announcer. Nothing offers a revision again on a timer: the dispatcher sends
+an offer until it is delivered or the replica leaves, and a replica that cannot take an offer says
+so. An offer, or an offer of an entity's changed branches, that ends because membership dropped the
+replica is made again, with the newest revision, once membership lists the replica as live again;
+membership wakes that wait. It also ends when this node stops being the placement's primary, when the replicated state goes
+away, and when the runtime stops. An announcer whose task ends before it finished hands its
+announcement back to the next offer.
 
-The runtime's checkpoint announcement task owner cancels both dispatch and retry waits when it
+The way back is as reliable as the offer. `src/runtime/state_replication/replica_acknowledgement.rs`
+delivers a replica's acknowledgements for every kind of state. It sends one until the owner takes it.
+When membership drops the owner first, it waits until membership lists the owner as live again, and
+then acknowledges the newest revision the replica holds. Membership wakes that wait. Without the
+second send a Kafka offset commit would wait for good, because the owner offers a revision once and
+has no newer one to offer while the commit waits. The replica task of a single state waits inside its
+own loop, as only the owner can give it a newer copy. The task of a branch-keyed entity goes on
+meanwhile: each of its acknowledgements waits in a task of its own that ends with the replica task.
+No more of them wait than the copies the replica had installed when the owner left, because it
+fetches nothing from an owner that is away. Being told to stop ends only the wait for the owner's
+return. A send to an owner that is still a member runs to its end.
+
+Whether a replica takes a placement's offers is a protocol of its own. A replica that cannot take an
+offer, because it has not installed the schedule that names the offering node its owner yet, keeps
+no copy of the state yet, or its store failed a write, answers that it is not ready, and the owner
+offers it nothing more. When the cause clears, installing the schedule or starting the replica task,
+the replica says it is ready again, and the owner offers it its newest revision. Each switch carries
+the replica run's incarnation and a number that run raises at every switch, so a late switch never
+overrides a newer one, and a switch of a later run replaces every switch of an earlier one. A
+replica that never declined says nothing, and an owner starts with every replica ready. The branch
+states of a branch-keyed entity share the readiness of the entity's branch lifecycle: a replica
+says it is ready or not for the lifecycle, and the owner offers the entity's branch checkpoints only
+to the replicas that take the lifecycle's offers. A replica keeps the owners it declined in a map
+keyed by the placement it declined, never by a branch, touched only while it declines and when it
+is ready again; offers it takes never reach it.
+
+A replica's requests to its owner are sent until the owner answers them: one that fails on the way
+is sent again at once when a new connection to the owner exists, with no timer while none does, and
+after the interconnect's shared back-off while the connection that carried the failure stays. The
+owner leaving or its run ending, and a failure no later send avoids, end them. A copy that arrives
+damaged or that the replica's store fails to take is reported and never fetched again: the replica
+declines the placement's offers from then on.
+
+The owner of a node's metric totals saves and offers totals that changed at most once every
+publication interval while the placement has replicas, and its offer describes the stored copy
+whole, revision, length and digest, so the replica fetches it without describing it first. Metric
+recording marks the totals changed with one load while they are marked already; the recording that
+marks them wakes the writer.
+
+The runtime's checkpoint announcement task owner cancels dispatch waits when it
 closes after domain drain. It joins every cancelled task before withdrawing replication routes,
 so shutdown releases the task's exact retained state without waiting for a remote dispatch to end.
 
-The snapshot task of a deduplicator or window branch has the runtime as its owner too, because it
-outlives its branch task: once that task is gone, stopped, or ended at once by an enforced stop or
-by the limit of the node's termination, the snapshot task still writes what the branch published
-last. The checkpoint writer of the state a scheduled node's placement keeps, a materialized relay's
-records, a Kafka ingestor's domain offsets or a node's branch-aggregated state, has the same owner,
-because it makes its last write only after every task that changes that state has ended. The
+The snapshot task of a deduplicator, window, stateful inferencer or WASM processor branch has the
+runtime as its owner too, because it outlives its branch task: once that task is gone, stopped, or
+ended at once by the limit of the node's termination, the snapshot task still writes what the branch
+published last. Only an enforced stop has it end without that write, which leaves the last snapshot
+as it was. The checkpoint writer of the state a scheduled node's placement keeps, a materialized
+relay's records, a Kafka ingestor's domain offsets or a node's branch-aggregated state, has the same
+owner, because it makes its last write only after every task that changes that state has ended. The
 placement keeps a handle that holds the writer's task and a drop guard over a cancellation token:
 the domain's stop drops the guard once those tasks have ended, a placement dropped without its stop
 drops it as it goes, and either tells the writer to make its last write, while a reassignment that
@@ -1761,62 +2433,266 @@ may finish on that exact state. On a replica, announcements of a lifecycle or on
 use the published entity lifecycle, which the entity's replica task retains. An announcement of an
 entity a node holds no state for wakes nothing and creates no state.
 
+The states and the lifecycle a node holds end with the identity they were kept under, together with
+their routes, on an owner and on a replica alike. An application of a running domain's schedule ends
+those of every identity it replaced as its last step, and a unit that leaves the schedule takes its
+own with it. So a unit whose earlier identity returns registers a lifecycle, states and routes anew,
+and its replicas are offered them; an entry that outlived its route would be found again and offered
+to nobody. A swap withdraws the units its revision no longer names only once nothing of it can fail:
+until then a restore finds their states, lifecycles and routes where they were.
+
+A deduplicator's key, a reorderer's order and a stateful inferencer's model belong to the identity
+too, and a swap replaces them in place. A node that only keeps the copy of such a unit then starts
+the unit's replica task again. A new key or order gives the unit another lifecycle, which a task that
+follows the previous one never asks for. A new model leaves the lifecycle as it is. The new task
+reads the owner's whole catalog, so it finds the state such a model starts as well.
+
 A replica installs the checkpoint of a parametrized branch only while the branch lifecycle it holds
 names the branch. Unparametrized work has no branch key, and no partition decides that it exists, so
 a replica installs its checkpoint before it holds any lifecycle. A forced recovery, though,
-continues only the branches a surviving lifecycle names. A processor offers its lifecycle to its
-replicas at once when one of its branches appears, rather than on its next lifecycle snapshot, if
-it is a WASM processor, whose branch acknowledges nothing before its replicas hold its checkpoint,
-or an unparametrized processor, so that a promoted replica continues its work from the copy it
-holds even before the owner's first lifecycle snapshot.
-Each lifecycle checkpoint a node holds is decoded once into the set of branches it names, so
-installing a branch checkpoint looks its branch up in that set, through the lifecycle handle the
-replica task retains, instead of copying and decoding the lifecycle each time. A replica's copy of
-a branch checkpoint lives in its state store, written there chunk by chunk as it arrives; holding
-it records only the newer revision in an immutable publication owned by the entity lifecycle, and
-no payload stays in memory. Lifecycle pruning visits only that entity's passive revisions without
-acquiring a registry shard. Catch-up steps and installation read the assignment slot the lifecycle
-retains. Cold assignment cleanup also discards superseded passive revisions. Cold promotion
-consumes the passive revision and reads the copy from the store under one `restore_metadata`
-charge of its exact length; non-branch handoff snapshots keep their revision and length in a cold
-recovery registry the same way.
+continues only the branches a surviving lifecycle names. An unparametrized processor offers its
+lifecycle to its replicas as its one branch appears, rather than on its next lifecycle snapshot, so
+that a promoted replica continues its work from the copy it holds even before the owner's first
+lifecycle snapshot. Each lifecycle checkpoint a node holds is decoded once into the set of branches
+it names, so installing a branch checkpoint looks its branch up in that set, through the lifecycle
+handle the replica task retains, instead of copying and decoding the lifecycle each time. A
+replica's copy of a branch checkpoint lives in its state store, written there chunk by chunk as it
+arrives; holding it records only the newer revision in an immutable publication owned by the entity
+lifecycle, and no payload stays in memory. Lifecycle pruning visits only that entity's passive
+revisions without acquiring a registry shard. Catch-up steps and installation read the assignment
+slot the lifecycle retains. Cold assignment cleanup also discards superseded passive revisions. Cold
+promotion consumes the passive revision and reads the copy from the store under one
+`restore_metadata` charge of its exact length; non-branch handoff snapshots keep their revision and
+length in a cold recovery registry the same way.
+
+### Naming a new branch to its replicas
+
+A branch's state reaches a replica only after a lifecycle names the branch, and a promoted replica
+continues only the branches its lifecycles name: the registry of the branch's parametrizer partition
+decides which branches live, and every unit removes the others with their state. So two owners name
+a new branch to their replicas as it appears, rather than leaving it to their next lifecycle
+snapshot: the owner of the processor unit whose branches publish state, with the unit's lifecycle,
+and the owner of the parametrizer partition, with the partition's registry. Each offers its newest
+lifecycle at once for the first branch that appears, and at most once every publication interval
+after that: the branches that appear within an interval of an offer share the next one. A replica
+therefore holds a new branch's state, and a registry that keeps the branch alive, within about one
+publication interval of the branch's first change, and a failover loses no more of a new branch than
+of an established one.
+
+The unit's loop owns the unit's offers. The partition owner offers from a task of its own, which its
+maintenance task starts and ends with itself. That task waits for the count of the branches the
+partition's table has created, which the owner advances as it publishes each creation, a claimed
+key's included, and takes the owner's lock only when an offer is due.
+
+An owner stores each lifecycle before it offers it, as its lifecycle snapshot does, so a revision a
+replica holds is never one the owner could reuse with other contents after a restart. An offer
+carries the owner's whole lifecycle, which names every branch it holds, so its size, and that of the
+write before it, grows with the owner's branches and not with how many appeared. That is why
+branches share an offer: while branches keep appearing, an owner writes its lifecycle at most once
+every publication interval. Each owner still saves its lifecycle on its own cadence as well, and an
+offer that finds its newest lifecycle already saved does not write it again. A branch whose state a
+claim brought from another partition appears in its new unit the same way.
+
+An owner that owes no offer holds no timer, so an established branch's input arms none. An owner
+without a replica forms no lifecycle for its new branches and offers them once a state assignment
+gives it its first replica. One task for the owner waits for that assignment and reports it through
+a channel only the owner reads, because the unit's loop would otherwise register with the node's
+one announcement channel for every batch it takes. The task registers for the next assignment
+before it reads the current one, so it never misses the one that brings a replica. The Shuttle check
+`shuttle_an_assignment_racing_the_wait_for_a_first_replica_is_never_missed` holds that order.
+
+An unparametrized processor offers its lifecycle as its one branch is installed instead, as
+described above, and its unit makes no offers of its own.
+
+### Moving a parametrizer partition
+
+A planned move, such as a node's drain, copies the registry of a parametrizer partition, and the
+partition's next owner starts from that copy alone. The hold of a move keeps work from a moved unit
+by closing the relays the unit reads. A parametrizer reads none, and entry points, processors and
+other partitions on any node go on asking its owner. So the owner itself rests: from the copy to the
+end of the move it places, claims, releases, forgets, expires and evicts no branch, and it records
+no activity. The copy then names everything the owner decided, and a move that is given up leaves
+the owner exactly as it was.
+
+The rest begins with the copy. The copy takes the partition's
+[turn to claim](#partition-transitions-and-key-claims) first and the owner's lock second, so it
+names every decision made before it, one in progress and a claim under way included. In the same
+step it marks the unit as copied in the freeze the hold put on it. The release of the hold lifts the
+freeze and that mark with it, so the rest needs no end of its own, and a copy that is asked for
+twice changes nothing. The freeze outlives the owner, so an owner that the node builds again during
+the move rests as well.
+
+Every decision locks the owner first and learns there whether the owner decides, rests, or was
+replaced while the question waited. A claim learns it once, at the start of its turn: the owner is
+neither copied nor replaced before the turn ends. An owner that was replaced decides nothing either,
+because nobody would ask for its answer again. No move copies it, because it does not know what the
+owner in its place decided.
+
+A resting owner answers a question with `NotReady`, naming the unit that moves and the node that
+runs it. Whoever asked keeps what it holds and asks again once the move ended:
+
+- **An entry point** keeps the record that asks for a new branch, or whose activity it reports, with
+  its acknowledgement, and the records behind it wait with it. That is the backpressure of a planned
+  move. No record is refused, dropped or sent again. Records of keys the partition knows wait as
+  well: the next owner counts a branch's idle time from the activity in the copy, and would end a
+  branch in use if the old owner had gone on taking its activity. A route that ends with a change of
+  its running domain waits the move out too, because such a change refuses nothing. That wait can
+  outlast the move when the change was committed first and the node still applies it: the node
+  installs the next owner only after that change, so the route goes on asking the former owner until
+  that owner's node leaves the cluster. [Let a server finish dropping an ingestor after a partition
+  moved meanwhile](https://app.clickup.com/t/1k5v1m797r2) closes this gap. A route that leaves with
+  its domain asks once more, and if the owner still rests, the node's own branch table decides about
+  the record.
+- **A processor unit** parks the batch whose activity it reports, as [Control Commands Beside Data
+  Work](#control-commands-beside-data-work) describes. The unit holds keys of the moving partition
+  alone, so no other partition waits with it. A unit that is told to end meanwhile waits for the
+  move no longer, because its node can be waiting for that very end before it installs the next
+  owner. When it hands over, or its processor is dropped, it asks once more and then gives the batch
+  to its branch without a recorded activity, so the branch's idle time runs on from the activity its
+  owner recorded last. When it stops with its domain, the node's own branch table decides, as for a
+  route.
+- **A partition that claims a key** from a resting one is refused at once like everyone else, so it
+  holds its turn to claim through no other partition's move, and two partitions that claim from each
+  other can both be copied. A claim that a record asked for passes the refusal on and adds the name
+  of its own node, and the entry point waits for that move. A claim of the maintenance pass is tried
+  again at the next pass.
+- **The owner's maintenance pass** looks again after one expiration scan interval, which also gives
+  the reports that waited for the move time to arrive before the next scan.
+
+A committed move and one that is given up end the wait in different ways, so an asker waits for
+whichever comes first. A committed move gives the partition its next owner through a schedule. A
+node that applies one first installs the next owner of every partition the schedule moves, in every
+domain whose execution goes on. Only then does it change anything else, in any domain. Dropping an
+entity, stopping one that is replaced or fencing a relay can each wait for a batch or a record that
+waits for one of these owners. The node also changes its domains one after another, so a domain that
+cannot take its change keeps those after it from theirs. When the rest of the change fails and the
+node goes back to what it ran, the service stays: the committed schedule names that owner whatever
+becomes of this attempt, and other nodes may have been told already what it decided.
+
+A move that is given up changes no schedule, and only the nodes that take part in it hear that its
+hold ended. The asker therefore also follows the node whose owner rests, which counts the holds it
+releases ([Following Handoff Releases](./interconnect.md#following-handoff-releases)). When the
+resting partition was asked for a key that another one claims, the asker follows the node of the
+claiming partition as well, which counts the changes of its partition services. Only that node asks
+for the key, and it can install the next owner later than the asker's node does. When the partition
+count change ends there, it asks for the key no more, and counts that too. Either way it has to
+reach the node whose owner rests, because every live node that runs graphs learns of a new branch
+before its place is answered. So it is the one that tells the asker of the holds released there. The
+asker itself needs a connection to the node it asked and to no other.
+
+The asker begins to watch one of these after another: the services of its own node first, those of
+the claiming node next, and the released holds last. It asks again after each, because the move can
+have ended before the asker watched. Once it watches them all, it asks only after something changed.
+
+To watch another node the asker needs that node's first answer. It waits for this answer only after
+a question that was refused although it watched everything before. So the next question needs the
+same node, and whatever sends that question elsewhere, such as the partition's next owner, ends the
+wait. The wait therefore depends on no connection that the next question can do without. A question
+that finds no connection to its node waits for one. When the connection breaks before the answer
+arrives, the question fails, and the asker asks again at its retry cadence, whichever owner its node
+names by then. When a node it follows has left the cluster, the asker takes the refusal like any
+other: it reports it and asks again at that cadence.
+
+A node that stops goes on installing the committed schedule and ending the holds of planned moves
+until everything it runs rests, so what waits for a move on it goes on as it does on any node
+([Saving What The Node Holds](shutdown.md#saving-what-the-node-holds)). A node cut off from the
+cluster's majority learns of neither end of a move, so what waits there goes on once the node
+reaches the majority again.
+
+The Shuttle checks
+`shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner` and
+`shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` race two places,
+one beside the copy and one after it, against the end of the move.
+`shuttle_a_stop_ends_a_routes_wait_for_a_planned_move` races the end of a route against its wait for
+a move, and `shuttle_a_units_end_takes_back_a_batch_that_waits_for_a_move` races each signal that
+ends a processor unit against the wait of a batch the unit set aside. The owner tests beside them
+hold the registry to the copy for each decision named above. They also end a unit in every way while
+its batch waits, and install a partition's next owner while the change of its own domain, or of
+another one, still waits or fails. A key that has to be claimed from the moving partition goes to
+that owner in these tests too, also when its record waits on another node than the claiming
+partition's, one that cannot reach the node the partition leaves. While the next owner gives no
+answer to such a claim, the claiming node finishes the change all the same, or puts back what it
+changed when the change fails. A key asks again as soon as its own node, or the claiming
+partition's, has other services, although the node that the partition left cannot be reached any
+more. It also asks again once the claiming partition left the count change, although the move goes
+on.
+`tests/features/cluster/parametrizer_partition_move.feature` drains a node while new and known keys
+arrive, stops the drained node, and stops the leader that drains it.
 
 ### Replica catch-up
 
 A replica keeps each branch-keyed entity it replicates current through one replica task: the
-entity's branch lifecycle and, for a deduplicator, window or WASM processor, the state of every
-branch. The task retains the entity's lifecycle handle and alone owns what it learned: the owner's
-catalog as far as it read it, the revision this node holds of each branch it looked at, and the
-branches it still has to fetch or acknowledge. Nothing else reads or changes that record, so it
-takes no lock.
+entity's branch lifecycle and, for a deduplicator, window, reorderer or WASM processor or an
+inferencer that declares state, the state of every branch. The task retains the entity's lifecycle
+handle and alone owns what it learned: the owner's
+catalog as far as it read it, the revision this node holds of the state each branch it looked at
+had, and the branches it still has to fetch or acknowledge. Nothing else reads or changes that
+record, so it takes no lock.
 
 The owner keeps, with each entity's lifecycle, a catalog of the newest replicable revision of every
 branch state it owns. A branch state registers when it is created, records every revision it offers
-its replicas, each generation a deduplicator or window branch publishes and each WASM checkpoint on
-the owner's stable storage, and leaves the catalog when it goes away. A branch state that another
-one of the same branch replaced neither changes nor removes its successor's entry. The catalog is
-one immutable value that each change replaces by a read-copy-update, so recording a revision never
-waits for a reader and a reader never waits for a branch. Every change is numbered, and a replica
-asks for the changes after the cursor its previous read returned. A cursor of another catalog, a
-cursor older than the oldest removal the catalog kept, or no cursor at all restarts the listing
-from the catalog's beginning. A listing is paged within the replication frame budget, accounting for both entry layout and
-variable branch keys while preserving ordered cursor progress.
+its replicas, each generation a deduplicator, window, inferencer or reorderer branch publishes and
+each guest save the snapshot task offers, and leaves the catalog when it goes away. The state of a
+WASM branch stays registered on its owner after the branch was evicted, because its key continues
+from it there. A branch state that another one of the same branch replaced neither changes nor
+removes its successor's entry. The catalog is one immutable value that each change replaces by a
+read-copy-update, so recording a revision never waits for a reader and a reader never waits for a
+branch. Every change is numbered, and a replica asks for the changes after the cursor its previous
+read returned. A cursor of another catalog, a cursor older than the oldest removal the catalog kept,
+or no cursor at all restarts the listing from the catalog's beginning. A listing is paged within the
+replication frame budget, accounting for both entry layout and variable branch keys while preserving
+ordered cursor progress.
 
-A round runs when the task starts, when the owner announces a checkpoint, and once every replication
-poll interval. It synchronizes the lifecycle, reads the catalog's changes, and looks only at the
+The catalog and each announcement include the owner's committed history beside the local revision. A
+later history wins even when its local revision is lower. When the same owner continues through a
+new committed placement, it reannounces the unit's lifecycle and idle branches in the new history so
+replicas revisit them without waiting for another input. A former owner's stored copies, the
+lifecycle it saved last among them, retain its earlier history when it rejoins as a replica;
+catch-up replaces them with the current owner's.
+
+A round runs when the task starts and when the owner offers a checkpoint or what changed among the
+entity's branches. It synchronizes the lifecycle, reads the catalog's changes, and looks only at the
 branches that changed, that the lifecycle names for the first time, that the owner announced, or
-whose earlier step failed. The task reads what this node holds of a branch once, from its own copy,
-and keeps that current itself. A round in which no branch changed therefore sends two requests to
-the owner, reaches no shared map for any branch on either node, and does no work per branch, however
-many branches the entity has. The branches that changed are fetched and installed at most 16 at a
-time.
+whose earlier step failed. It takes those branches in the order of their keys, unparametrized work
+first, so its requests never follow the order of a hash map, which every process draws anew.
+A request of the round whose owner leaves the live set waits for the owner's return, which
+membership announces, and is sent again, so the round still reaches everything the owner holds. The
+task's stop ends that wait and with it the round.
+
+Each node installs a schedule on its own, so an owner can start the state of a reset while a replica's
+node is still busy with an earlier schedule, or is cut off. The replica can therefore read of that
+state in the catalog before its node installs the schedule that names it. It copies only states its
+schedule names, and the owner has nothing more to offer for a branch that gets no further input, so
+the branch waits in the task's record for the next schedule this node installs, which starts a round
+as well. A branch waits in the same way when this node installs another schedule while the round
+fetches its checkpoint. An entity swap that fails, for example, puts the preceding schedule back, and
+the node refuses the checkpoint. The swap is repeated, and its schedule names the state again.
+
+The task sees such a schedule by the assignment it publishes for the task's unit. It looks at that
+assignment before each round, so a schedule installed while a round runs starts the next one.
+`shuttle_a_schedule_racing_a_replicas_round_is_never_missed` checks this for the wait and the task's
+record, and `a_schedule_installed_while_a_round_runs_starts_the_next_one` for the task itself.
+Without a waiting branch no schedule starts a round.
+
+The owner offers what changed among an entity's branches through one task for the entity, woken by
+every change of its catalog. It offers each replica that takes the entity's offers the newest
+lifecycle revision and how far the catalog reached, at most once every publication interval, and an
+entity whose branches do not change holds no timer. A round that such an offer alone starts asks
+the owner for the lifecycle only when this replica holds an older one, and reads the catalog only
+when its cursor is behind the one offered, so an offer of nothing new costs one message. The task
+reads what this node holds of a branch's state once, from its own copy, and keeps that current
+itself. A reset starts a new state of the branch, whose revisions begin again at one. The task has
+recorded nothing of that state yet, so it reads this node's copy of it first, and never takes a
+revision of the ended state for one of the new state. A round in which no branch changed therefore
+sends two requests to the owner, reaches no shared map for any branch on either node, and does no
+work per branch, however many branches the entity has. The branches that changed are fetched and
+installed at most 16 at a time.
 
 The owner's announcements of the entity's lifecycle and branch checkpoints are left with the
 entity's lifecycle handle on the replica, the newest one of each, under a short lock that belongs to
 that one entity and is never held across an await, and each wakes the task. The task takes them all
 at the start of its next round, so an announcement that lands while a round runs is taken by the
-next one, and one of a revision the replica already holds is acknowledged again. An announcement
-that is lost delays a checkpoint by at most one poll interval.
+next one, and one of a revision the replica already holds is acknowledged again.
 
 ### Relay branch parts
 
@@ -1913,11 +2789,34 @@ bounded group conversion, even if a later publication replaces or reclaims the g
 They retain one stored chunk and one charged group at a time and publish no runtime state.
 Running and paused backup capture continues to borrow current row views under the assignment barrier.
 
-The required-wait observation creates its notification before reading dependencies. The primitive
-boundary registers a `notify_waiters` observer at future creation, so an update after the read and
-before its first poll still wakes it. Broadcast publication occurs once after each changed batch
-and after a deletion. Periodic rechecks also cover remote changes; they do not establish the local
-wake invariant.
+A message that `REQUIRED WAIT` holds waits for the inputs its read consulted, and nothing else wakes
+it. For each dependency the read consults the units that may hold the key's row: the key's unit and
+the unit its previous partition count placed it in, or every unit of the relay while the key's
+origin decides. A unit this node keeps is followed through its installed states, which its
+publication announces whenever a state is installed, ended or reclaimed, and through the branches of
+each state the read consulted, which the state announces once a branch's first row or its removal is
+published, or a snapshot of another branch generation or a later owner run is installed. A newer row
+of a branch that already holds one announces nothing. A unit another node owns is followed through
+this node's held question to that owner ([Awaited Materialized
+Units](interconnect.md#awaited-materialized-units)). A read that a dispatch fence held back waits
+for the fence to lift, one whose branch an unplaced relay's partition view did not show waits for
+the view, and every wait follows the domain's installed revisions, which move where a key's row
+lies. The node-wide wake of every parked message on any change is gone, and so is its timer.
+
+The wait registers before the read it waits after. A read that finds a required row absent takes the
+scope of what it consulted; a registration that covers that scope was made before the read, so the
+message waits on it, and otherwise the waiter registers on the scope and reads again. A message
+whose row is present takes no registration, so the read of a ready message pays nothing, and the
+update path notifies only when which branches hold a row changes: the state counts each change once
+it is published, and a waiter takes the count before it reads and waits past it. The count is the
+node's own rather than the branch generation, which a snapshot of a later owner run may set back to
+a number seen before with other branches. A burst of changes wakes the waiter once, and every wake
+reads the dependencies again from the first declaration. A branch task keeps one registration for
+all the messages it parked and drops it once none waits, which withdraws its units from the question
+to their owners. The scope is the relay unit, not the key: a branch's first row wakes the messages
+parked for the unit's other branches too, which read again and wait again. Moving the wake into each
+branch's own part narrows it to the key ([Branch Ownership
+06](https://app.clickup.com/t/86bd1z3bd)).
 
 The registered `materialized-publication-lifetimes` property exercises bounded updates, captures,
 deletes and rebinding, then restores every captured schema, logical value, watermark and branch.
@@ -1971,12 +2870,15 @@ Groups fill by the same section bounds the seals charge, so a page's plan and it
 The owner tests hold every rule against the most its step holds at once, which the test build's
 allocator measures on the step's thread. Periodic writers select their namespace before executor
 admission, write one 64 KiB database chunk per batch, synchronize the chunks, then synchronize the
-replacement checkpoint header. A queued writer whose namespace was replaced is inert, and a
-pinned reader continues through the same database snapshot. Replica installation rejects a lower
-revision before clearing its current entries.
-An incoming materialized snapshot releases its response stream at EOF, before local verification
-or Arrow decoding. Those local operations retain their own staging and memory admission; they do
-not keep Snapshot request or connection-stream permits while waiting for executor work.
+replacement checkpoint header. A relay's writer also saves between its intervals when the relay's
+unit waits to see a revision stored, as after it gave rows away. Such a save moves no regular one and
+offers nothing to the replicas ([Confirming a forget](#confirming-a-forget)). A queued writer whose
+namespace was replaced is inert, and a pinned reader continues through the same database snapshot.
+Replica installation rejects a lower revision
+before clearing its current entries. An incoming materialized snapshot releases its response stream
+at EOF, before local verification or Arrow decoding. Those local operations retain their own staging
+and memory admission; they do not keep Snapshot request or connection-stream permits while waiting
+for executor work.
 
 Metadata and Arrow decoding retain encoded input charged to the bulk pool. Additional scratch
 admission cannot wait behind those inputs: it refuses without queueing and releases the input,
@@ -2026,9 +2928,10 @@ native decoding separately. It builds a replacement table directly from archived
 cancellation between entries, and publishes only under the replica's existing assignment token.
 A failed conversion changes no installed offsets; rebinding rejects a delayed installer. No new
 concurrent map, per-record lock, or atomic ordering is introduced by this transfer path.
-An unchanged poll repeats the held revision through the existing replica assignment admission.
-This recovers a lost acknowledgement without encoding another checkpoint, while promotion or
-replacement prevents a retained poll from reporting progress through its former token.
+A round that finds nothing newer acknowledges the held revision again through the existing replica
+assignment admission, without encoding another checkpoint. An acknowledgement that sets out again
+once the owner is back passes the same admission, so promotion or replacement prevents a retained
+task from reporting progress through its former token.
 The quorum wait for both committed and reset Kafka offsets has no deadline of its own. The
 offset-state owner supplies the register-before-read wait mechanism, and the wait completes on the
 replica report that satisfies the quorum: a replica that is slow while it lives costs the commit
@@ -2064,7 +2967,7 @@ correlator holds keeps its share active.
 | --- | --- | --- | --- |
 | Junction | Pass-through | A row that `FROM … WHERE`, `FILTER WHERE` or every route's `WHERE` leaves out is answered at the node, any other row once every route that keeps it has handed its output to the route's relay | The input row's shares, or descendants of them when several routes keep the row |
 | Deduplicator | Pass-through | A duplicate is answered at the node as it is admitted, a first occurrence as a junction's row | As from a junction |
-| Reorderer | Pass-through | A held row keeps its share, active, until `MAX TIME` or its route's flush releases it, and is then answered as a junction's row | As from a junction |
+| Reorderer | Pass-through | A held row keeps its share, active, until `MAX TIME` or its route's flush releases it, and is then answered as a junction's row | As from a junction. A held row that a branch continues with after its node was lost carries the share of a new root of its own, started at the restore: the share it had belonged to a source that was answered already or sends the row again |
 | Correlator | Pass-through | A waiting record keeps its share, active, until it pairs or its `MAX TIME` passes. A waiting record that matched an arriving record but was not chosen, and a record a `DROP` timeout ends, are answered at the node | A pair carries the merged shares of exactly the left and right records it joins, and a timed-out record that `SEND TO` sends on carries its own |
 | Reingestor | Pass-through | Once its route has handed a descendant of the row's share to the entry point of the row's new branch | A descendant of the incoming row's share, in its new branch |
 | Inferencer | Pass-through | As a junction's row. In every mode, `STATE` included, each output row comes from exactly one admitted input row | As from a junction |
@@ -2103,9 +3006,10 @@ reserved raw representation stays inside the encoding's owner. That state record
 still count against ownership handoff; a message parked on materialized `REQUIRED WAIT` does not
 keep a handoff blocked. Its processor holds one park guard per retained message and drops it before
 it acknowledges, so the acknowledgement removes the share the holder owns. A processor keeps a
-parked message's guard while it re-evaluates the message and drops it only when the message leaves
-its park: a message whose dependency is still absent returns to its queue with the same guard, so
-the re-evaluation publishes no progress and makes no share active. A window holds no share to park:
+parked message in its queue, with its guard, while it reads the message's dependencies again, and
+takes it out only once they decided what becomes of it. A message whose dependency is still absent
+never left its park, so the re-evaluation publishes no progress and makes no share active, and
+whatever ends the read early finds the message where it waited. A window holds no share to park:
 it completes each row's acknowledgement as it admits the row, and each window result starts a new
 root on the domain's root tracker, as a generator's row does, which nothing waits on and which a
 drain counts only while it is in motion. A WASM guest's output row that carries no input starts its
@@ -2125,10 +3029,28 @@ overcount but cannot let handoff miss active work. Exactly one terminal transiti
 one-shot sender from its slot and releases that guard before notifying the waiter. ACK trees,
 shares, and trackers are volatile hot-path state and are never persisted.
 
+A tracker keeps current counts. Alone it tells only when nothing is outstanding, which the tracker
+of a running ingestor may never show. A wait for the ingestor's *older roots*, those its tracker
+counts as the wait opens, therefore gives the newer ones a group. While the wait is open, every root
+the ingestor begins joins the group, and the older roots are those the tracker counts beyond the
+group. A root of the group changes the tracker's count and the group's own under one short lock, and
+the wait compares the two under the same lock, so it never sees one change without the other. An
+older root takes no lock: its release finds the count observed, as it does for a drain, and wakes
+the wait to compare again. A tracker has at most one open wait, and others take their turn in the
+order they came. A root whose group ended stays in it for its own bookkeeping and counts as an older
+one for the next wait, which it wakes as it leaves. With no wait open, a root that begins reads one
+flag nobody writes, kept away from the counts every root writes, and a release does what it did
+before. The lock makes the comparison exact, so the wait claims nothing about memory ordering.
+`shuttle_the_wait_ends_with_the_last_older_root_while_newer_ones_begin`,
+`shuttle_a_root_of_an_ended_wait_wakes_the_next_one` and
+`shuttle_roots_that_park_beside_a_wait_keep_every_count_exact` explore it. The wait keeps two
+blocking locks, one for the open group and one for its counts, and nobody holds both. The Deloxide
+lane's `deloxide_older_roots_beside_new_ones` has several threads meet at them.
+
 A WASM branch holds back the success of the inputs a guest callback decided with one more attached
-share per input. The branch task owns those shares for the length of the callback's checkpoint and
-resolves them itself: it releases them when the checkpoint completes and negatively acknowledges
-them when it fails. Holding them needs no lock and no shared registry. The inputs the guest has not
+share per input. The branch task owns those shares until the guest has saved and resolves them
+itself: it releases them once the save is in memory and negatively acknowledges them when the guest
+cannot save. Holding them needs no lock and no shared registry. The inputs the guest has not
 decided yet stay with the branch, which owns their shares alone; only its instance can decide them,
 so dropping them with the branch answers each one negatively, once, with the reason, whichever way
 the branch ended.
@@ -2379,6 +3301,34 @@ same reason: a batch that left an input collector for an output buffer was admit
 the move. Overcounting only delays a drain, while undercounting lets one conclude early, so the
 ordering is chosen in that direction. The counts are hot-path scalars and are never persisted.
 
+An ingestor's host counts input nothing acknowledges as admitted work of its unit: a batch, a
+payload, a poll's answer, or a payload its pause buffer hands back. The rows such an intake leaves
+in the open ingest group stay counted until a flush handed every one of them to its route's channel,
+because nothing presents them again. A drain that stopped counting once a payload was decoded could
+end the domain's clock, or replace the unit's graph, under a row still on its way. The count of the
+intake that opened the group stays with the group, so an open group counts as one item however many
+intakes filled it. What quiesces a unit makes its open group due at once, and the host flushes the
+group before it waits for input or for another attempt at its transport, so a drain waits for
+neither. The rate limiter judges each payload as part of intake. It consumes excess as a
+throttled refusal, leaving the admitted work to finish through the planned operation.
+
+A request an ingestor lets in is the ingestor's work until the last of its rows is handed to the
+ingestor's routes, however long its body takes to decode or a route takes to accept it. An endpoint
+request holds one item in either mode, whether it goes in live or is replayed from the pause buffer,
+and so does a client batch. A graceful stop waits for no acknowledgement root that has yet to
+resolve, so the
+item is all that tells it of a request that waits for a data-path permit or for room in a route:
+without it the stop would end the domain under the request, whose sender would hear that processing
+failed. The item ends before the request waits for its acknowledgement. From there the graph counts
+the request's rows, and the roots keep the request for the drains that wait for them, while a stop,
+which waits for no held work, does not wait for a request whose rows are held. The item begins
+before the decision that lets the request in is read, as the [client
+batch](#client-batch-admission-fence) and [endpoint request](#endpoint-request-admission-fence)
+admission fences describe. A drain therefore reaches the admitted count by read-modify-write once
+the intake is quiesced. A stop's observation, which reads whether each ingestor still admits and
+then what every node holds, reads the count that way. The other drains start after their side
+quiesced the intake, and join each count they registered with that way before they read it.
+
 A local drain reads these counts together with the domain's relays, ingestors, generators,
 acknowledgement roots and emitters, and work keeps moving between them while it reads. No single
 order of reads follows every move. A node that takes a batch from a relay counts it before the relay
@@ -2406,9 +3356,10 @@ reads the counts by read-modify-write never finds them at zero between a batch's
 and its transport's confirmation. An unresolved root keeps holding them itself, unless it waits only
 on `REQUIRED WAIT` state, which a drain does not wait for, and a completion that dropped before its
 root resolved has the counts released as the root resolves. The same terminal transition also
-counts the root as confirming on its trackers until that completion drops, which a stopping node's
-save reads to let every confirmation its resolved roots started finish without waiting for the
-roots that held work keeps unresolved. See
+counts the root as confirming on its trackers until that completion drops. A domain's stop and a
+stopping node's save read that count, so they let every confirmation that a resolved root started
+finish, without waiting for the roots that held work keeps unresolved; see [Acknowledgements On Their
+Way](#acknowledgements-on-their-way) and
 [Confirmed acknowledgements](./connector-contract.md#confirmed-acknowledgements).
 
 An independently settled transport, currently RabbitMQ, gives every delivery in a parallel batch
@@ -2450,8 +3401,81 @@ The ingestor route task, ingestor branch maintenance loop, and processor branch 
 observation before deciding which force-flush and deadline arms to enable. Their wake contract is
 therefore the watch owner's registration order, checked by
 `shuttle_an_ownership_handoff_freeze_observation_registers_before_its_read` against the production
-release path. Other data-plane waits on `watch` subscribe before their deciding read, or use an
+release path.
+
+A planned move freezes a unit once it holds nothing and keeps it frozen until the whole hold has
+drained, while later steps of the same hold still drain on the same node. A force-flush generation
+ends only once every participant answered it, and a drain starts the next one only after that, so a
+frozen participant that kept its obligation would hold back every later flush of the domain. A
+frozen ingestor route or processor branch that holds nothing therefore answers a generation at once,
+releasing nothing and leaving its parked messages parked; the route also needs an empty input
+channel, since a flush takes in what the channel holds first. One that still holds output publishes
+nothing into a state that may be captured and keeps its obligation until it thaws.
+`a_frozen_branch_answers_a_force_flush_at_once_only_once_it_holds_nothing` and
+`a_frozen_ingestor_route_answers_a_force_flush_at_once_only_while_it_holds_nothing` hold both
+cases. Other data-plane waits on `watch` subscribe before their deciding read, or use an
 existing receiver whose `borrow` leaves a subsequent `changed` able to see an intervening send.
+
+### Acknowledgements on their way
+
+A record is finished only once its source knows that it is. An emitter on node B delivers a record
+that a Kafka ingestor on node A read. B has nothing of the record left, and A has yet to hear of it.
+For that moment no relay, graph node or emitter holds the record, so none of the counts above shows
+it. A stop that rested then would end the ingestor before it could commit the offset, and the broker
+would deliver a finished record again after `START`.
+
+A confirmed root covers that time on every node. An ingestor host creates one for each payload of a
+broker, as described above. The node that takes in a row another node forwarded creates one for the
+row: the watch that sends the row's outcome back drops the root's completion only after the
+forwarding node queued that outcome. Each tracker keeps two totals of its confirmed roots that only
+rise, those that resolved and those whose owner confirmed the outcome. Their difference is the
+acknowledgements on their way, which a stop's view and a node's save show as one count for the whole
+domain on that node. The resolved total is part of the view's motion as well, beside the relays'
+admission sequences, so a root that resolved and was confirmed between two views changes the motion
+even though neither view shows it.
+
+Three orders keep such a view exact:
+
+- **Answer, then let go.** Whoever holds a row answers for it before its count of the row falls, and
+  a view reads the roots after every count of work. A view that finds the holder at rest therefore
+  finds the answer on its way or in the motion. The delivery that takes a forwarded row in holds a
+  share of the row as well, and answers it before the relay's count of the delivery falls. The view
+  must not overlook the row itself either, so it reads the relays before the graph nodes, as the
+  local drain does: a node counts a batch before it takes the batch from its relay.
+- **Confirmed, then resolved.** A reading takes the confirmed total before the resolved one, so it
+  never counts a confirmation without the resolution before it.
+- **Apply, then settle.** The forwarding node applies an outcome some time after it queued it. In
+  between, the sender's count has fallen and nothing on the forwarding node shows the outcome. The
+  settling step of a stop therefore first waits until the application applied everything that had
+  arrived, as [Waiting Until Received Envelopes Are
+  Applied](./interconnect.md#waiting-until-received-envelopes-are-applied) describes.
+
+The owner of a stop asks every node to settle only after every node's confirming view was quiet.
+Take an acknowledgement that leaves node B for node A. If it set out before B's confirming view, that
+view found it confirmed, so A had queued it before A was asked to settle, and it shows on A. If it
+set out later, B's motion changed or B's settled view still shows it, and the round starts again. The
+same holds for every node a row passed on its way, and a graph has no loops, so it holds for the way
+back to the source. A node's save has no such round across nodes: it answers only for what set out
+from the node itself.
+
+A row that arrives with an acknowledgement costs its receiving node two more updates of the domain's
+counts than a root that releases them as it resolves, and one more reference to the row's own root.
+Nothing is allocated for it. A reading costs two loads, and only a drain reads.
+
+`shuttle_a_stop_rests_only_once_the_source_of_a_delivered_record_confirmed_it` runs the owner's rounds
+over two runtimes and the real receive queue while one record crosses, or a retry delivers it, and its
+acknowledgement returns. A stop that overlooks the acknowledgement rests only when a whole round passes
+while the acknowledgement stays where it is, so each schedule picks a party that takes long, or none.
+`shuttle_a_stops_view_never_overlooks_an_acknowledgement_on_its_way` holds the first order for a graph
+node. For a delivery, `shuttle_a_view_finds_a_forwarded_row_gone_only_once_the_node_answered_it` holds
+it beside a consumer, and the unit test `a_delivery_answers_for_its_row_before_the_relay_lets_go_of_it`
+reads a view in the very moment the relay's count falls.
+`shuttle_a_stops_view_never_overlooks_a_batch_a_graph_node_takes_from_its_relay` holds the order in
+which the view reads relays and graph nodes, and the Loom models of `src/runtime_ack/loom_models.rs`
+hold the memory orders of the first two. `tests/features/cluster/stop_acknowledgements.feature` holds
+back an acknowledgement at each step of its way through three nodes and requires the `STOP` to wait, and
+the [Stopped Confirmations](./cluster-chaos.md#stopped-confirmations) chaos scenario stops a domain over
+a slow link.
 
 ### Partition transitions and key claims
 
@@ -2478,7 +3502,8 @@ and a materialized relay's holding unit has a state task but no owner task.
 Each unit's owner publishes its holdings as one immutable value, replaced when the set changes,
 never per record: every key it holds that the current count places in another unit, keyed by
 fingerprint in a persistent ordered map, with that unit; the keys it claimed in the epoch; the
-claims it has in flight; and the keys whose input it parks. The last count changes when a key's
+claims it has in flight; and the keys whose input it parks. A key it gave away stays among those it
+holds until its node [has stored that](#confirming-a-forget). The last count changes when a key's
 first input parks and when its parked input is released, never for a further input of a key that
 already waits, so a parked batch publishes nothing. Claimants read catalog pages from that
 publication and DESCRIBE PARAMETRIZER and the leader's retirement read the counts; neither reaches
@@ -2489,25 +3514,31 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
 
 1. The claimant parks the first input of a key it does not hold while the key may lie elsewhere,
    reading its catalog first when it has not: one page at a time from every other unit of the
-   previous count. Parked input counts against the unit's bound, the capacity of its input relay's
-   owner buffers; a full claimant takes no further input, so the relays hold the rest back. Parked
-   input keeps its quiesce work, so a drain waits for the claim, and a unit that stops before its
-   claims settle refuses what it parked so that its sources send it again. A materialized relay's
-   unit of the current count does not wait for a batch: its state task reads its catalog when it
-   starts and claims every row the catalog names, since a row is read far more often than it is
-   written and a row moved only by its next write could hold the transition open until its TTL.
-   At most as many of those claims as the unit parks batches are in flight at once, and a batch for
-   a key whose claim is in flight waits for that claim.
+   previous count. Parked input counts against the unit's bound: one batch for a processor's unit,
+   and the capacity of the relay's owner buffers for a materialized relay's unit. A full claimant
+   takes no further input, so the relays hold the rest back. Once its claim has started a key's
+   branch (step 3), the key's input gives its place back and counts against a second bound of the
+   same size: the claimant is also full when more of that input waits than the bound allows. So a
+   unit never parks more than twice its bound. Parked input keeps its quiesce work, so a drain waits
+   for the claim. A unit that stops refuses the input of every key whose state still lies in its
+   holder, so that its sources send it again, and runs the input of a key whose branch its claim has
+   started. A materialized relay's unit of the current count does not wait for a batch: its state
+   task reads its catalog when it starts and claims every row the catalog names, since a row is read
+   far more often than it is written and a row moved only by its next write could hold the transition
+   open until its TTL. At most as many of those claims as the unit parks batches are in flight at
+   once, and a batch for a key whose claim is in flight waits for that claim.
 2. The claimant asks the holder to release the key. A processor holder stops the key's branch with
    a handoff, which drains its pending work and persists its final state, keeps the key in its
    lifecycle as a released slot, and answers with the key's lifetime and the descriptor of each
-   checkpoint. Batches the branch held for `REQUIRED WAIT` are refused, since their
-   acknowledgements cannot move between nodes. A materialized holder answers with the key's row.
-   The request encodes a captured row outside the holder's state loop. Before sending the encoded
-   row, the state task checks the current row. If the partition expired, evicted or forgot the row, the
-   request finds it absent. If the row or its origin has changed, the request encodes the current
-   capture. The holder refreshes the row's retention when it confirms the release. Stopping the
-   state task or retiring its transition ends its outstanding encoding waits.
+   checkpoint. Every release names the start of the holder's part in the transition, a number that
+   grows with each start of the unit's task across the nodes that run it, and the claimant keeps it
+   with the branch as the claim's origin. Batches the branch held for `REQUIRED WAIT` are refused,
+   since their acknowledgements cannot move between nodes. A materialized holder answers with the
+   key's row. The request encodes a captured row outside the holder's state loop. Before sending the
+   encoded row, the state task checks the current row. If the partition expired, evicted or forgot
+   the row, the request finds it absent. If the row or its origin has changed, the request encodes
+   the current capture. The holder refreshes the row's retention when it confirms the release.
+   Stopping the state task or retiring its transition ends its outstanding encoding waits.
 3. A processor claimant fetches each checkpoint through `FetchStateCheckpoint` on the bulk pool,
    writes it under its own placement as the placement's newest revision, and builds the branch as
    a restored lifetime with the holder's incarnation. The build reopens the branch's retained state
@@ -2517,41 +3548,266 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    reports the built branch back through the unit's commands. Meanwhile the unit answers its
    commands and takes its other keys' input, the key's input stays parked, and further claims
    build beside it. The claimant then starts the branch, persists its lifecycle and runs the
-   parked input in arrival order. A materialized claimant takes the released row as one Arrow section of
+   parked input in arrival order; [Settling an installed claim](#settling-an-installed-claim)
+   describes that save. A materialized claimant takes the released row as one Arrow section of
    the relay's schema, installs it in its state task before anything else of the key, and applies
    the parked batches in arrival order, keeping each key's latest record by timestamp.
 4. Only then does the claimant ask the holder to forget the key: a processor claimant once its
-   lifecycle is persisted, a materialized claimant once the revision of its state that holds the row
-   is persisted on its node. The holder drops the slot or the row and the key's state.
+   lifecycle is persisted, a materialized claimant once its replicas were offered a revision of its
+   state that holds the row, which its node has stored by then. The materialized state announces
+   every raise of what is stored and of what was offered, and a state task with a claimed row not yet
+   offered wakes on it, so the holder is asked the moment the checkpoint writer's regular save has
+   the row. The task marks an announcement as seen right before it reads what is stored and offered,
+   so a raise that lands while it is busy wakes it for another look. While the claimant's node keeps
+   the forgets back for a [quiesced backup](#a-quiesced-backup-keeps-the-forgets-back), the claimant
+   leaves this step for later. One request can name several keys of the holder, up to the payload
+   bound of a command: every row that one save of a materialized claimant stored, or every key a
+   restarted processor claimant still has to have forgotten. A holder [frozen for a planned
+   move](#a-planned-move-of-a-holder-keeps-its-released-keys) refuses it. Otherwise the holder drops
+   the slots or the rows and the keys' state, and confirms the request once its own node has stored
+   that; [Confirming a forget](#confirming-a-forget) describes that save.
 
 Release and forget are idempotent, and the holder keeps a released key's state until it is told to
-forget it, so a failure of either side between the steps loses nothing: a claimant that fails
-retries the claim, and a holder that restarted restores the released key as a live branch and
-releases it again. A released slot or row expires by the branch TTL counted from its release. Claim
-results reach the claimant's supervisor or state task through its own command channel, so a unit
-keeps answering its holders' requests while its own claims are in flight and two units claiming
-from each other cannot deadlock. A claimed branch's build that waits for capacity reports the same
-way, and the end of the unit's moves (its stop, its handoff or its retired transition) ends that
-wait. A retained branch that resumes once its origin is confirmed builds the same way, and a
-forget or the expiry of its released slot while the build waits drops what was built: the key's
-location then resolves as if the slot had never been retained. A failed step is tried again after the runtime's reconnect backoff,
-which grows with each failure; each request is bounded by the partition-transition request's
-deadline.
+forget it, so a failure of either side between the steps loses nothing: a claimant whose step fails
+takes it again, a claimant that restarted without the key claims it again, and a holder that
+restarted before it was asked to forget the key restores the released key as a live branch and
+releases it again. A holder that restarts between that request and its save brings the key back as
+well. It has confirmed nothing, so the claimant asks again. A released slot or row leaves without a
+forget only once no partition of the parametrizer holds the key's branch any more. Claim results
+reach the claimant's supervisor or state task through its own command channel, so a unit keeps
+answering its holders' requests while its own claims are in flight and two units claiming from each
+other cannot deadlock. A claimed branch's build that waits for capacity reports the same way, and
+the end of the unit's moves (its stop, its handoff or its retired transition) ends that wait. A
+retained branch that resumes once its origin is confirmed builds the same way, and a forget or the
+expiry of its released slot while the build waits drops what was built: the key's location then
+resolves as if the slot had never been retained.
+
+A failed claim step of a processor's or a relay's unit waits for what can end its failure, with no
+timer. Each attempt subscribes, before it reads anything, to the domain's installed revisions and to
+the node's published state assignments, so what arrives while the attempt runs takes the step again.
+A topology that changed under the step, or a unit the installed revision gives no owner, waits for
+the next installed revision. A state identity not published yet waits for the next published state
+assignment. A request that fails on the way is sent again by the transport once a connection to the
+owner can carry it ([Sending A Request Again](interconnect.md#sending-a-request-again)), as is the
+fetch of a released checkpoint. One whose owner's run ended is taken again at once for the owner's
+next run. One whose owner left waits for the owner's return, since membership can drop an owner for
+a moment without any change of the schedule, or for the revision that names the unit's next owner,
+whichever comes first. Each attempt of a request has no deadline of its own: it waits as long as the
+holder and the connection to it live. A holder that refused the step as not ready or unknown, or
+holders that hold indistinguishable copies of the key, are waited for until what they publish about
+the transition changes: on this node's own holdings registry when this node owns the holder, and
+through the node's held question to the holder's owner otherwise ([Awaited Partition
+Holdings](interconnect.md#awaited-partition-holdings)). A holder that a planned move gave to another
+node is waited for there, once that node refused the step as well. Every other failure fails the same
+way however often it is taken: a request this node cannot send because it has no interconnect, which a
+node attaches as it joins, before any graph runs, a refusal the holder failed, an answer of another
+kind, a key or a placement this node cannot read, a fetched checkpoint or row that does not decode
+or install, a lookup larger than its whole memory class. The step reports it once, at `error`, and
+is not taken again; the key's parked input stays parked, holding the unit's input back once its
+bound is full. A save that installed claims or forgets wait for is not taken again either when it
+fails: it is reported once, and they wait for the unit's next snapshot. The end of the unit's moves
+ends every step that waits.
+
+A parametrizer's own partitions move the lifetimes of their keys by the same steps, with no
+checkpoint to fetch. Each partition has one turn to claim, which a place request for a key another
+partition may hold, or a maintenance pass over the claim catalog, takes first. Whoever has the turn
+waits for the other partition without holding its own partition's owner. It takes the owner only to
+read the registry, to admit the released lifetime, to tell its followers and to note that the other
+partition forgot the key. So an owner goes on answering claims, places and reports while its own
+claim waits, and two partitions that claim from each other both finish, as when a count grows from
+four to six and keys move both ways. Whatever replaces a partition's service or ends it, and a copy
+of the registry for a planned move or a backup, takes the turn before the owner, so none of them
+meets a half-done claim of that partition. A maintenance pass keeps the turn for all its keys. It
+ends after the key in hand once its node begins a quiesced backup's copy, which needs the turn. An
+installation that leaves the partition with its owner takes the owner alone. So does a node that
+puts back the branch limit and the idle lifetime that a failed schedule set on such a partition.
+Neither waits for the answer of another partition. A claim under way can wait for that answer as
+long as the other partition's node cannot be reached, and the rest of the schedule, other domains
+included, would wait for that node too. The claim ends in the same owner, which it reads anew at
+each step.
+
+The claiming partition asks the owner that its node's service of the other partition names, as every
+question about that partition does. A node installs these services before the domain's execution and
+before the rest of a planned move ([Moving a parametrizer
+partition](#moving-a-parametrizer-partition)). So the claim finds the owner while the node still
+builds the domain, and the next owner while the node still installs the move. Only a key of
+inherited partitions has to be looked up first, in every partition that the domain's execution
+names, so its claim begins once the node has built the domain. The partition that may hold a key
+stays scheduled for as long as the transition lasts, and only that partition can say that it holds
+nothing. So a node that cannot name its owner yet, or cannot look the key up yet, refuses the place,
+and the entry point asks again.
+
+A place request holds a shared stream slot while its partition claims the key, and a processor's
+holder may need such a slot to report activity before it can answer a claim. So the claims between
+partition owners and the claims on a processor's or a relay's state travel as two different
+requests, each on [stream slots](interconnect.md#traffic-and-resource-isolation) the other cannot
+take.
+
+A new key that needs the room of another branch takes the turn as well, since a request that already
+waits may be for that very branch. So a full partition serves both in the order they came.
+
+A follower that saw a branch leave its former partition before it saw the branch in the new one
+would drop the branch's state. So the former partition keeps a key until every running follower has
+the claimant's table, and a maintenance pass starts only then. A step of a claim can fail, or end
+with the request it belongs to, before every follower answered. The owner's record then shows who
+has yet to confirm it, and the partition's next step or its maintenance brings them the complete
+table.
+
+An owner that was replaced settles no step of a claim once the store keeps the later owner's
+registry, however many followers have its table. As the claimant it takes over no further key and has
+none forgotten, because no stored registry names what it took over. So the former partition keeps each
+key for the later owner to claim. As the holder it refuses, and the claimant asks the later owner.
+
+A partition releases only a key it holds outside its place. An older record can confirm an inherited
+key there after the claimant located it. The partition then answers that it holds nothing for the
+claimant, as it would have if the claimant had looked later. So a released key counts as pending until
+it is forgotten, and no partition leaves a transition while it keeps one. A released key does not
+expire in the partition that released it, since the claimant counts its lifetime once it admitted the
+key.
+
+A claimant repeats a forget whose answer it never received. By then an older record may have begun a
+new branch of the key there, so a partition forgets only a key it released or still holds outside its
+place.
+
+The forget of a processor's or a materialized relay's unit can come as late, and a quiesced backup
+[holds it back](#a-quiesced-backup-keeps-the-forgets-back) as well. An older record of an inherited
+key may have brought the key back to that unit by then, and no other unit has what the record says.
+So the unit answers the forget and keeps the key when both of these hold:
+
+- Input has confirmed the key in the unit.
+- The table of the unit's own partition names the key, and not as draining. For a processor it has to
+  name the very branch that runs in the unit.
+
+A timer's record can confirm a key as well, but it belongs to the branch that was taken over. The
+partition gave that branch away, so the unit still forgets it. A partition answers a release and a
+place request only once every running follower has its table. So the unit's node knows of either
+before the forget or the older record reaches the unit. A node that does not know the table cannot
+tell whose the key is, and its unit keeps it.
+
+A unit that keeps the key [confirms the forget](#confirming-a-forget) no sooner than any other. Its
+node can have stored only what was taken over, and a crash would bring that back.
+
+Only the claimant's entry for the key remembers a forget it still owes. So a branch that was taken
+over stays in the claimant until its former partition has forgotten it. Until then:
+
+- It does not expire there.
+- It makes no room for another key. A full claimant places that key all the same, and holds more than
+  its share. The next new key or maintenance pass after the forget brings it back to its share.
+- The record that asked for it finds it. A place request can fail after the claim, as when a follower
+  does not answer, and its record then asks again.
+
+A claimant whose followers are behind brings them up to date before it takes over another branch. So a
+follower that does not answer leaves one branch waiting to be forgotten, and not one for every key
+that asks.
+
+A claimant that left the transition has nobody left to ask, and the key leaves it like any other.
 
 A materialized read of a key whose row may still lie in its holder reads the key's unit under the
 current count, then the holder, then the current unit again. The holder's row is the value that was
 current before the claim, so the read is ordered before the claim's first write; `REQUIRED SKIP`
 and defaults apply only once all three reads miss.
 
-A key that never reappears expires by TTL in its holding unit. While a transition lasts the leader
-reads every unit's holdings and, once no unit holds or claims a key, commits the retired epoch. No
-unit gains a key outside its partition after that read, so a claim started later finds no state.
+A key that never reappears expires by TTL, and its state leaves the unit that holds it. The
+parametrizer's partition that still holds the key's lifetime receives none of the key's new records,
+so it cannot tell whether the key is idle:
+
+- Where the count decides a key's place, the key does not expire in its former partition. The new one
+  takes over every key its catalog names, with or without a record, and expires it there.
+- An inherited key counts as pending until input of the current epoch confirms where it lies. While
+  none arrives, no partition claims it either, so only its expiry lets the transition settle, and it
+  expires where it is held. An expiry scan passes over the keys a partition holds outside their place
+  while a record of one may still be on its way:
+  - Until one TTL has passed since the partition's first scan in the transition. The reader of a new
+    external partition may only be starting, so an idle time that began before the change shows
+    nothing. An owner built again, as after a restart or a move, counts from its own first scan.
+  - If a claimant took one of them over since the scan before. An entry point places one key after
+    another, and each may have to be claimed first, so a record can wait behind other keys. Every key
+    leaves once, so this ends.
+
+  A record that arrives after its key expired begins the key afresh, as it does without a transition.
+
+#### A Quiesced Backup Keeps The Forgets Back
+
+A quiesced backup copies every node's state, and each node copies its own in its own time. If a node
+copied before it took a key over, and the key's holder copied after it forgot the key, neither copy
+would have the key. So a node begins no forget from the moment it begins its copy until the domain
+leaves the pause. A forget begun before that moment goes on, also when a failed request has to be
+sent again: its key was stored on the node before the copy began, so the node's own copy has the key.
+Any other key is still in its holder when the holder copies. The coordinator resumes the domain only
+after every copy ended or the cut failed, so no copy is taken without the hold. [Keys That Move
+During The Cut](./backup-and-restore-architecture.md#keys-that-move-during-the-cut) gives the
+backup's side.
+
+The hold is a mark in the domain clock's publication, which the node sets once per pause, before it
+saves anything for the copy. No node tells another. A unit reads the mark without a lock before it
+begins a forget:
+
+- **A partition of the parametrizer** begins no maintenance pass during the hold and ends a running
+  one after the key in hand. It still takes a key over for a record that asks, as a processor's timer
+  can cause, answers the record, and goes on owing the forget. The end of the hold wakes its
+  maintenance at once, and leaves its next regular pass where it was.
+- **A materialized relay's unit** begins no claim that no record waits for, and finishes those under
+  way. It keeps a list of the rows whose holders it has yet to ask, and no task waits for any of
+  them, so a hold costs no memory for each row that moves. The end of the hold wakes the unit's state
+  task, which asks for the forgets it owes and goes on with the claims.
+- **A processor's unit** claims only keys that a record waits for, and goes on doing so. The task
+  that asks for the forget waits for the end of the hold, before it builds its request.
+
+A unit that ends during the hold leaves the keys with their holders, as after any failure between the
+steps, and whoever runs the unit next settles them.
+
+Once the domain runs again, an older record can reach the former unit of an inherited key before the
+held-back forget does. The forget then leaves the key there, like any forget that comes late.
+
+Only an outdated copy of an inherited key is still dropped at once. A claimant finds such copies when
+the key lies in several units, and it claims the newest. A lookup finds only keys that a unit has
+held since it began, and none that it took over later. So the newest copy was in its holder before
+the pause began, and it stays there like any other key.
+
+The mark begins with the copy and not with the pause. During the drain before the copies, a former
+partition may refuse an older record of an inherited key until it has forgotten the key, and that
+record is part of what the drain waits for. A cut `WITHOUT PAUSE` and an alteration's pause set no
+mark.
+
+The end of the pause removes the mark, whatever follows: a resume, a stop, or the end of the domain
+on this node. A node that learns of the end of one pause only together with the next one keeps the
+mark until that next pause ends. Holding longer than needed delays a forget and loses nothing.
+
+`shuttle_a_key_taken_over_around_a_pause_is_in_one_of_the_two_copies` and
+`shuttle_a_key_demanded_around_a_pause_is_in_one_of_the_two_copies` race a takeover, begun by the
+maintenance or by a record, against the pause and the copies of both partitions. They copy the
+former partition once more after the takeover went as far as the hold lets it, which is what a slow
+node does. Either copy of it and the copy of the claimant have two keys between them: the one the
+takeover moves, and one whose forget the claimant still owes since before it restarted. A claimant
+goes through its table in the order of the table's hash seed. The model fixes that seed, so that two
+runs of one schedule go the same way.
+`shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies` does the same with two rows of
+a materialized relay, one of which a record waits for.
+
+#### The End Of A Transition
+
+While a transition lasts the leader reads every unit's holdings and, once no unit holds or claims a
+key, commits the retired epoch. No unit gains a key outside its partition after that read, so a claim
+started later finds no state. No forget waits for its save then either, since a key counts as held
+until its holder has stored that it is gone.
 Every node then ends the transition in place, as a dynamic schedule update that neither gates a
 relay nor stops a task that keeps its unit: each such unit's supervisor or state task drops its
 claims, runs or applies the input it parked in arrival order, since a key no unit holds begins
 where it waits, withdraws its holdings and refuses later claim steps as not ready; each holding
 unit, which holds nothing, ends with its placement tasks. A count change while a transition lasts
-is refused, so every key has exactly one unit that may hold it outside its partition.
+is refused, so a direct parametrizer's key has exactly one unit that may hold it outside its
+partition. An inherited key can lie in several, and a claim takes its newest copy.
+
+The owner of each parametrizer partition the revision keeps drops at once everything it kept for the
+transition: how the previous count placed keys, its holdings and its claim catalog. It goes on with
+its registry, table and maintenance as an owner that never was in one, so it places a new key without
+asking another partition. Nodes end a transition one after another, and a claimant on a node that has
+yet to may still ask such an owner. It answers that it holds nothing for the claimant, since a
+refusal would hold back the claimant's record. A partition that only the previous count had leaves
+the installed services, and answers those claimants until the cluster activates the revision.
+`shuttle_a_partition_leaving_its_transition_never_refuses_a_late_claimant` and
+`shuttle_a_partition_set_aside_by_a_retirement_never_refuses_a_late_claimant` race each end against
+every step of such a claimant.
 
 Inherited parametrizers commit the observed external set, grouping, epoch and instance placement as
 one schedule. The leader captures the source configurations and its tenure before observing the
@@ -2594,6 +3850,356 @@ beside their existing tracked lifecycle, offset and installation locks. The rest
 enters the restore-stress selection. Broker I/O, async discovery and immutable origin publication
 remain outside Deloxide's lock detector; real-broker scenarios, the publication Shuttle check and
 the registered representation properties provide their complementary evidence.
+
+### Settling an installed claim
+
+Once a processor claimant has started a claimed key's branch, only its stored lifecycle is missing.
+Until a stored lifecycle names the key, the key's input stays parked, input that arrives meanwhile
+included, and the holder keeps the key. A crash before then brings the unit back without the key.
+The key's next input claims it again, and the holder's copy replaces the one the claimant had
+stored, so the effect of any input that had run would be lost with it. A crash after then restores
+the key here with everything its branch stored.
+
+That holds for a claimant whose server crashes and starts again on the same node. It does not cover
+two other failures:
+
+- **The claimant's host loses power.** The save is buffered, as every save of a lifecycle is, so the
+  host can come back with an older lifecycle after the holder forgot the key. The key's branch then
+  begins with the key's next input and goes on from the checkpoint the claimant stored for it.
+- **The claimant's node is lost for good.** The lifecycle is stored on that node alone, and its
+  replicas fetch it and the claimed state afterwards, on their own cadence. The key's state is lost
+  when they have not done so yet, because the holder has already given its copy up. A
+  [separate task](https://app.clickup.com/t/1k5v1m7944m) makes the forget wait for the claimant's
+  replicas too.
+
+The save runs on a task of its own, so that even a large lifecycle does not hold back the unit's
+reads and commands. The unit also goes on taking its other keys' input until more input of installed
+claims waits than their bound allows. One save runs at a time. It covers every claim that installed
+before it started, and a claim that installs while it runs waits for the next one. The save takes
+its working set from the bulk memory class and waits for room there. A save that fails is reported
+and not repeated: its claims wait for the unit's next periodic snapshot, or for the save of a claim
+that installs before that. A lifecycle that needs more memory than the whole class has cannot be
+saved this way, so the unit's own snapshot, which takes no charge, falls due at once and stores it.
+
+The save puts the lifecycle in the node's memory before it writes the store. A unit started again in
+the same process goes on from the lifecycle in memory, so that one must never be older than the
+stored one. The save announces nothing: the unit's periodic snapshot and its paced offers publish
+the lifecycle to the replicas on their own cadence. A replica that asks in between gets it, because
+the replicas take the claimed key's state only once a lifecycle names the key. A snapshot or an
+offer that stores a lifecycle naming the key settles its claim just as well. A running WASM reset
+holds the save back, as it does the snapshots.
+
+A later history of the same owner can begin while the save waits for its place. The lifecycle the
+node holds goes on into that history, and the one the save brings follows it there. Left in the
+earlier history, it would lose to the lifecycle before it. The history can also begin while the
+store writes. The lifecycle held before the save may have gone on into it and been stored there
+already, for a replica that asked or for a backup, and a crash would bring that one back. So once it
+has written, the save looks at the unit's history again, and it ends only after the store keeps the
+newest lifecycle of the unit in the history the unit is in then. The store can also keep another
+lifecycle instead of the save's. A later one of the same unit names the claimed keys too and settles
+their claims. One of a later owner settles nothing: that owner never learned of the claims, so their
+holders keep the keys.
+
+The unit ends the branches its partition's table does not name, but not the branch of a claim that
+still waits. A node can miss a publication of that table, and ending the branch would lose the state
+the claim has just brought. The key's first input reads a table that does not name the key again
+from the partition's owner before it runs, and the unit then compares the branch as well.
+
+The end of the unit gives up a save that still waits for its place and waits for one that writes.
+The unit then stores its lifecycle itself and runs the input of the claims it had installed with the
+rest of its work in motion, before its branches stop or are handed over. It asks its partition's
+owner nothing, because a domain's teardown takes the execution, which names the owner, out of the
+node before the units end. It goes by its node's table instead, and refuses the input of a claim
+whose branch that table does not name. The input of a claim still in flight is refused too, since
+the key's state lies in its holder. When the lifecycle cannot be stored, the input of the installed
+claims is refused as well: a stop does not wait for a failing store.
+
+A unit that ended after that save, and before the holder was told to forget the key, still owes the
+forget. A unit of a direct parametrizer that restores a key the previous count placed in another
+unit therefore reads its catalog at its start, without waiting for input. Before it tells a holder
+that still names one of its keys to forget it, it makes sure of two things:
+
+- **The branch is one it claimed.** It can also be an outdated copy from an earlier transition,
+  which the unit gave away and now brings back from an older lifecycle, while the key's newest state
+  lies in the unit that took it. The table of the unit's own partition tells the two apart: the
+  partition stores and publishes a key's lifetime before any record of the key reaches the unit, so
+  the unit never claimed a copy whose lifetime the table does not name. The unit compares at its
+  start, ends such a copy before it takes input, and claims the key from its holder with the key's
+  next input. It reads the table of the epoch it runs in, because an activation starts the unit
+  before the node routes by the new revision.
+- **A lifecycle it stored itself names the key.** The one it restored may be held in memory alone.
+
+A key stays undecided, and its holder is told nothing, until the unit's node knows the table. A unit
+that restores no such key reads nothing at its start. The next input of an inherited key locates its
+copies, and the unit has the older ones forgotten then.
+
+The lifecycle a unit stored before it [confirmed a forget](#confirming-a-forget) no longer names the
+key. An outdated copy can therefore only come from an older one: the copy of a replica that was
+promoted before it had fetched the newest, or the one a host kept that lost power. Outside a
+transition a unit needs no table to know such a copy. A transition ends only once no unit holds a
+key its partition count places in another one, so a key that the restored lifecycle names, and that
+the count places elsewhere, goes on in that other unit or has ended there. The unit leaves such a
+key out as it restores, and the next lifecycle it stores no longer names it. The external producer
+of an inherited parametrizer places its keys, so a unit of one restores every key its lifecycle
+names.
+
+Only a unit that starts from an older lifecycle while a transition is open can thus bring an
+outdated copy back beside a holder of the key. When the open count places the key in the unit again,
+the unit's partition takes over the key's lifetime soon after its own start. If the node learns the
+table only after that, the unit cannot tell the outdated copy from one it claimed.
+
+`shuttle_a_claimed_keys_input_and_forget_follow_a_stored_lifecycle_that_names_it` races two claims
+with the saves they wait for over the production moves. Two scenarios kill every node before the
+units' next periodic snapshots. In `A key that moved to a new partition keeps the window row it
+saved there when every node is killed`, the claimant has just settled its claim. In `A key that
+moves away and back keeps its newest window row when every node is killed in between`, the change is
+over, and a later one gives the key back to its former holder. The external chaos scenario
+[moved-branch](./cluster-chaos.md#moved-branch) repeats the first crash on the packaged image, while
+another key still has to move.
+`shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins` races the save's step into the
+node's memory with the beginning of a later owner history, and so does
+`shuttle_a_units_first_saved_lifecycle_is_held_as_a_later_owner_history_begins` on a node that held
+no lifecycle before. Both cover the save beside the loop and the loop's own.
+`shuttle_a_first_lifecycle_saved_as_a_later_owner_history_begins_is_held_and_offered_in_it` races
+the whole save with the whole installation of a later history of the same owner, on a node that has no
+route for the lifecycle yet.
+`shuttle_a_lifecycle_stored_as_a_later_owner_history_begins_is_the_one_the_store_keeps` races either
+save with that installation and with a replica's question, which has the lifecycle before it stored
+in the later history.
+`shuttle_a_lost_units_last_lifecycle_never_replaces_the_new_owners` races the last save of a unit its
+node lost with the first lifecycle the node installs for the new owner. The scenario `A branch that
+began while its former owner was away outlives the new owner` and the external chaos scenario
+[replaced-owner](./cluster-chaos.md#replaced-owner) bring a former owner back as the replica of its
+successor and then lose the successor.
+
+### Confirming a forget
+
+A holder that is asked to forget keys drops them in memory at once. It confirms the request only
+once its own node has stored a state without them. Until then a crash brings the unit back with the
+keys, as live branches or as rows, and the claimant asks again, since nobody answered it. After the
+confirmation the claimant never asks again. A copy that came back then would keep the transition
+open for as long as the key lives, so no restart of the holder's server may bring one back.
+
+Every forget waits for a stored state that leaves its keys out:
+
+- **A processor** waits for the next lifecycle its unit stores, through the same save that
+  [installed claims](#settling-an-installed-claim) wait for. The unit's loop starts it right after
+  the forget. Forgets that arrive while a save runs share the next one. The unit's periodic
+  snapshot and a paced offer confirm a forget just as well.
+- **A materialized relay** waits until the revision of its state without the rows is persisted, and
+  asks the checkpoint writer to save at once instead of at its next interval. The writer saves one
+  checkpoint at a time, so all the forgets that arrive during a save share the next one, however
+  many rows move. A revision that is persisted already asks for nothing.
+
+The request waits on the task that serves it. The unit's loop or the relay's state task only drops
+the keys and hands that task the wait, so a save holds back neither the unit's input nor its other
+commands. A forget of a key the holder no longer has waits as well: a claimant repeats a forget
+whose answer it never received, and the one before may have dropped the key in memory alone. A save
+that fails confirms nothing and is not repeated. Its forgets wait for whatever stores the state
+next, at the latest the unit's or the writer's next interval. When the unit's moves end first, the
+request is refused as not ready and the claimant asks again.
+
+A [quiesced backup](#a-quiesced-backup-keeps-the-forgets-back) that copies the holder's node keeps
+back only what the unit asks of others. A forget it was asked for is confirmed during the copy too.
+
+A key stays in the holder's published holdings until a stored state leaves it out. So the transition
+lasts for as long as a crash could bring a key back, and a claimant that restarts between its own
+save and the holder's still finds the holder in its catalog. This holds for the forgotten keys only.
+When a record shows during such a save that another inherited key goes on in the holder, that key
+leaves the published holdings at once. A unit that still found it there would take over the branch
+that runs the record.
+
+The save is made for the holder's own node, and the holder's replicas hear nothing of it. A replica
+drops its copy of a key's state, or of a row, once it learns that the holder no longer has it. Until
+the claimant's replicas have fetched the state from the claimant, that copy can be the last one
+beside the claimant's own. So the replicas learn of a forget when they would without this save:
+
+- **A processor** keeps two lifecycles in memory while they differ: the newest one, which its node
+  stores and which the unit goes on from when it starts again, and the one its replicas are told of.
+  A save that only forgets wait for replaces the first alone. Everything else that saves or
+  publishes a lifecycle replaces both: the unit's periodic snapshot, a paced offer, a reset, the
+  unit's end, and a save that an installed claim waits for as well. A replica that asks gets the
+  lifecycle the replicas are told of. While the store already keeps the newer one, the answer is
+  read from memory. A lifecycle that is too large for a save beside the loop waits for the periodic
+  snapshot in its own time when only forgets wait for it.
+- **A materialized relay's** checkpoint writer stores the records when it is asked to, and offers
+  the replicas nothing. Its next regular save, or its last one as the relay ends, offers them the
+  newest stored revision, also when nothing changed since that was stored. What the unit asks for
+  puts no regular save off.
+
+A unit can be holder and claimant at once, as when a count grows from three to five. Its save for
+its forgets can then store a row it has just claimed. That row does not count as claimed yet: the
+claimant asks for its forget once the revision with the row was offered to its own replicas, as every
+materialized claimant does.
+
+After a crash the store alone is left, and it does not say whether the replicas were told of the
+lifecycle it keeps. A unit of a parametrizer with several partitions, or in a transition, may have
+given keys away, so it publishes the lifecycle it restored once more with its first periodic
+snapshot, although nothing changed since. A relay's replicas are offered its restored records with
+the writer's first regular save, because a crash begins a later history of the owner. If the unit
+claims a row again that its restored records already hold, they are offered those records at once,
+before the row's holder is asked to forget it.
+
+A [planned move](#ownership-handoff-drain-before-freeze) of the holder's unit is no crash, but it
+raises the same question. The move freezes the unit and captures its stored state, and the next
+owner starts from exactly that. A frozen unit [refuses a
+forget](#a-planned-move-of-a-holder-keeps-its-released-keys) for this reason, and a forget that began
+before the freeze has to be over by the capture. Otherwise its key would come back at the next owner,
+although its forget was confirmed, and the save for it could replace the captured revision before the
+next owner has fetched it, which would fail the move. So the unit counts a forget as its own work
+until its keys are dropped, and the move captures the unit only after that. For a processor the
+count ends once the branch's stop runs, because the capture waits for every step of the unit that
+still runs.
+
+A forgotten key thus stays gone when the holder's server crashes and starts again on the same node.
+Two other failures can still bring an outdated copy back:
+
+- **The holder's host loses power.** A processor's save is buffered, as every save of a lifecycle
+  is. A relay's checkpoint is synchronized before it counts as persisted, so its rows stay gone.
+- **The holder's node is lost for good.** Its replicas hear of the forget with the holder's next
+  regular save, and one that is promoted before that returns with the keys. A [separate
+  task](https://app.clickup.com/t/1k5v1m772wz) closes that.
+
+`shuttle_a_forget_is_confirmed_only_once_the_stored_lifecycle_no_longer_names_its_key` and
+`shuttle_a_materialized_holder_confirms_a_forget_only_once_the_stored_rows_lack_its_row` race
+repeated requests with the saves they wait for and with the holder's own interval.
+`shuttle_a_planned_move_captures_no_row_whose_forget_its_materialized_holder_confirms` races a
+forget of several rows with the drain, the freeze and the capture of a planned move. In the scenario
+`A partition returns without the keys it gave away when only its server is killed`, the claimants
+run on, so nobody asks a second time, and another key still has to move. The external chaos scenario
+[moved-branch](./cluster-chaos.md#moved-branch) does the same on the packaged image with `--fault
+holder-crash`. The waits are asynchronous, so Deloxide does not observe them.
+
+### A Planned Move Of A Holder Keeps Its Released Keys
+
+A planned move can begin while a claim of one of the unit's keys is still settling. The move captures
+the unit once it is frozen, released keys included. If the holder forgot a key after that, its next
+owner would bring the released copy back, and the claimant, told that it is gone, would never ask for
+it again. A frozen holder therefore refuses to forget as not ready, and the claimant's step waits for
+what the unit publishes next. The unit's next owner publishes what the unit holds as it starts
+there. After a cancelled move the unit goes on where it was and holds what it held, so it publishes
+that once more when its freeze ends, provided it refused a forget meanwhile. A frozen holder still
+releases keys, because the input parked for such a key can be what another unit's move waits for.
+
+The owner test `a_frozen_holder_gives_a_key_away_and_forgets_it_only_once_its_freeze_ends` holds a
+processor's unit to this rule, and one that names a row in place of a key does the same for a relay's.
+`a_step_whose_holder_moved_waits_for_what_the_holders_next_owner_publishes` holds the claimant's wait
+to the holder's next owner.
+
+### State changes
+
+`DELETE ... STATE` changes rows that live tasks own ([Changing
+State](./state-inspection.md#changing-state)). It reaches them through the commands those tasks
+already take, and it holds nothing while it waits. The task of the statement's run on the owner works
+in pages of at most 1,024 branches, which it takes from the published branch table of the unit's
+partition in fingerprint order. The partition's owner tells a follower of its next change only, so a
+node that returned has no table while the partition is quiet. A page then asks the owner for the
+table while it also waits for one to be published. After a failure it asks again once
+`OWNERSHIP_HANDOFF_POLL_INTERVAL` has passed.
+
+One page at a time works on a unit: each page waits for the unit's turn, an asynchronous lock that is
+first come, first served and that no data path takes. The unit's task holds a guard beside that lock
+while it runs. Its drop, however the task ends, ends whatever the page waits for.
+
+For a deduplicator, a page goes through these steps:
+
+1. **Find.** The page sends the branches to the unit's supervisor as one read. The supervisor answers
+   from its own registry with the running part of each branch. It keeps the read while a branch is not
+   settled, because it is restored, built, stopped, claimed or released right now, and looks again
+   after each of its events, since it alone makes those changes.
+2. **Publish.** The page asks each branch to publish its keys as they are. The branch drops expired
+   keys first and publishes only when something changed since its last publication.
+3. **Judge.** The page evaluates the condition over those generations on its own task, behind the
+   data-path semaphore, and waits for a permit and for memory there. The branches go on with their
+   messages. Rows of several branches share an evaluation of at most 1,024 rows.
+4. **Remove.** The page hands each branch the keys to forget. The branch removes the ones it still
+   has, publishes what is left and answers with their number.
+
+Steps 2 and 4 are events of the branch: it applies them between two batches, after a checkpoint or a
+stop that arrived before, and answers its other commands beside them. Without a condition a page
+skips the steps 2 and 3, and a condition that reads only the branch key is judged once per branch.
+
+A materialized relay's rows are published already, so a page judges them first and then asks the
+unit's state task to remove the selected records in one command between two batches. The task
+compares each record with the one that was judged. Any record it still has for the branch goes with
+the judged one, unless a newer record replaced it, which stays.
+
+**Withdrawing a change.** Each removal is a ticket with two sides. The owner of the state claims it
+before it touches a row, and the statement can withdraw it until then, so exactly one of them
+decides. A cancelled statement withdraws what no branch began and waits for what a branch began. A
+branch that ends before it claims a ticket drops it, which tells the statement that nothing changed.
+The page then looks for the branch once more, only to learn how it ended. A branch its partition
+removed is gone with its state, and one that runs in its place by now is a later lifetime of the key,
+which began without it. A branch whose task ended by itself is in the same lifetime still, whether
+the ended task's slot is in place, the branch's next task runs, or neither. That one goes on with the
+keys the ended task published, so the page names it as interrupted. It names a branch it finds without
+a task from the start the same way. A page changes no branch a second time. What a branch that runs
+anew remembers is newer than the statement's turn there.
+
+**Moves, alterations and stops.** The steps 2 and 4 count as the unit's own work, so whatever drains
+the unit, a planned move, an alteration or a stop, waits for the step a page is at. It never waits
+for a further one: while a drain is registered with the unit's work count a page begins no step, and
+the end of the last registration wakes it. Otherwise a statement with many branches could keep that
+count above zero for as long as it runs. A step that passed the check just before a drain registered
+is the last one.
+
+A commit and a planned move drain the unit once and replace its task afterwards. A step that began in
+between would end half done with that task, and the statement would have to name branches that nothing
+is wrong with. Both hold the unit on its node until they are done, so a page begins no step while such
+a hold stands, and the end of the hold wakes it. A page reads the holds again once it counted its
+step. A hold is registered before its drain reads the count, so either the page sees the hold and
+takes the step back, or the drain sees the step. A unit frozen for a planned move begins no step
+either, so nothing is published after the state was captured for the next owner.
+
+Finding and judging hold no such count, so nothing waits for a condition. A page whose unit ends
+reports how far it came, and the unit's next task goes on behind that branch.
+
+A page finds a unit's branches in the tables of its parametrizer's partitions, and a node keeps those
+in place through every schedule change. A change that fails puts back only the partitions it had
+replaced, each in one step, so no page and no reader meets a moment without a table.
+
+A page begins no step while its domain is paused or stopping, or while its node saves its state,
+although the unit still runs then. Whoever brought the domain to rest counts on what it read of its
+work, so the page waits for the next revision this node applies, looks at the domain again, and goes
+on once it runs. It looks once more after it counted its step as the unit's work. If the domain came
+to rest in between, the page takes the step back and waits. If not, the step was counted first, and
+the drain sees it.
+
+**Partition transitions.** A key's state is then found under one of five conditions, which the unit's
+task decides for each key from its own records and from what the units that held the key before told
+the statement:
+
+- The unit still has the state, and no unit settled the branch: the page changes it.
+- The unit gave the state away, or took it over from a unit that had settled the branch: the page
+  leaves it alone. The claim's origin and the start under which the holder settled the branch tell
+  the two apart. A holder that settled it at that start or an earlier one did so before it released
+  the state.
+- The state is the unit's own, which only a key that inherits its partition can have in two units at
+  once: a record of the key reached the unit's present task while no other unit had a state to give
+  away. The page changes it unless a page of this very unit did, whatever another unit did with the
+  state it has.
+- The holder said that the state had left it, and it has not arrived: the unit asks for the key as
+  the key's next row would, without parking an input, and the page waits for the claim to settle.
+- The key moves right now: the page waits, woken by the task's own events. A branch that a
+  processor claimed moves until a stored lifecycle of its unit names it.
+
+A key can be claimed for a statement while no input of it waits, so nothing counts the claim as the
+unit's work, and a planned move can freeze the unit before the state arrives. A frozen unit takes no
+claimed key in, whoever asked for it: the move may have captured its state already, and the old unit
+would be told to forget a key the next owner never gets. The claim's report waits for the end of the
+freeze instead. When the move is called off, the unit takes the key in then. When the move completes,
+the report ends with the unit's task, and the old unit still holds the key for the next owner. The
+same holds for a relay's records, which a unit claims at its start without an input or a statement.
+
+The decision is a synchronous function of `nervix-branches` with [proofs of its
+own](./kani-proofs.md#the-registered-families). A relay changes a claimed record only once the
+holder has forgotten its copy, because a read that finds no record in the current unit continues
+with that copy.
+
+A unit no statement runs against pays one check of an empty slot in each turn of its loop. The branch
+keeps the change beside its other commands and pays nothing for it while there is none.
+`just bench-state-units` measures the path of a batch through each of the two units while no
+statement runs.
 
 ## Ordering Fences
 
@@ -2645,15 +4251,20 @@ quiescence path. A producer takes its ingress channel only after its dispatch pe
 channel belongs to the route it read the owner from. A delivery to the former owner none of whose
 sends started an exchange holds nothing on that owner: it leaves at once and releases its permits,
 and its producer, holding the rows with their acknowledgements untouched, waits at the closed gate,
-then hands them to the unit's owner on the published route, its own owner buffer when the unit
-moved to its node. A producer whose own branch ended meanwhile fails the rows instead. A route
-change that retires a channel before a delivery sent anything on it does the same while the change
-holds the unit's gate; with no change in progress the delivery fails as before. Each further delivery follows another route change, so a producer never loops on a
-retired route. Remote admission that may have reached the former owner reconciles by cancellation.
-The receiver's answer or the end of its run can resolve the attempt. After a forced swap withdraws
-the exact route, failed local health probes also let the delivery give back its permits while
-cancellation continues. Unconfirmed deliveries fail their record ACKs for ingestor retry. Work
-confirmed as admitted keeps its acknowledgement obligation. The owner tests
+then hands them to the unit's owner on the published route, its own owner buffer when the unit moved
+to its node. A producer whose own branch ended meanwhile fails the rows instead. A route change that
+retires a channel before a delivery sent anything on it does the same while the change holds the
+unit's gate; with no change in progress the delivery fails as before. Each further delivery follows
+another route change, so a producer never loops on a retired route. Remote admission that may have
+reached the former owner reconciles by cancellation. The receiver's answer or the end of its run can
+resolve the attempt. After a forced swap withdraws the exact route, failed local health probes also
+let the delivery give back its permits while cancellation continues. An answer that the delivery was
+cancelled before its admission leaves its rows with no owner, so the producer carries them on to the
+published route in the same way, which is how a live owner that runs no graph gives back what it
+holds. The receiver starts the watches of a batch's records only once it has admitted the batch, so
+a cancelled delivery leaves nothing behind that could fail them. Unconfirmed deliveries fail their
+record ACKs for ingestor retry. Work confirmed as admitted keeps its acknowledgement obligation. The
+owner tests
 `a_batch_forwarded_to_a_departed_owner_follows_the_route_that_replaces_it`,
 `a_batch_waiting_to_store_its_records_follows_the_route_that_replaces_its_departed_owner`,
 `a_batch_held_before_its_grant_follows_the_route_that_replaces_its_departed_owner`,
@@ -2663,6 +4274,25 @@ confirmed as admitted keeps its acknowledgement obligation. The owner tests
 loopback cluster whose former owner nothing routes to, and the three-node `failover_forwarding`
 Cucumber scenario forwards an acknowledged post to a stopped owner while the forwarding node's
 failover installation is held.
+`a_batch_a_live_owner_never_admitted_follows_the_route_that_replaces_it`,
+`a_batch_a_live_owner_admitted_does_not_follow_the_route_that_replaces_it`,
+`a_producer_that_ends_fails_the_rows_a_live_owner_never_admitted` and
+`an_owner_watches_no_record_of_a_batch_it_never_admitted` drive it over authenticated transports to
+a former owner that is live, and the three-node `unloadable_graph` Cucumber scenario posts an
+unacknowledged record to a relay whose owner runs no graph while that relay's work moves.
+
+The new owner learns of the change on its own, and the gates of the forwarding node say nothing
+about how far the new owner has come. A relay's owner table therefore keeps the committed revision
+that installed it, a delivery to the unit's owner names that revision, and the receiver compares it
+with its own table and with the newest revision it has applied, as [Cancellation And Branch
+Changes](interconnect.md#cancellation-and-branch-changes) describes. The receiver reads its applied
+revision before the table it judges with it, so a delivery that arrives as this node becomes the
+owner is never refused by a table older than the revision it was compared with. It asks again at the
+delivery's retry cadence, so the comparison adds no state another task waits on. The owner tests
+`a_remote_ingress_waits_for_the_change_its_route_came_from`,
+`a_remote_ingress_that_followed_a_replaced_route_is_refused_at_once` and
+`a_remote_ingress_that_followed_a_change_since_undone_is_refused` cover a receiver that is behind,
+one that is ahead, and one that reached two revisions in one step.
 
 The production channel-owner Shuttle check
 `shuttle_forced_routing_fence_cancels_racing_bindings_until_successor_publication` races first-use
@@ -2687,8 +4317,12 @@ routes while that permit is live.
 
 Every engagement of a dispatch gate states what it holds back
 (`RelayDispatchGateHold`). Producers wait at any engaged gate. The hand-on of what the relay already
-accepted, an owner's fan-out and a routed delivery, waits only at an engagement that changes the
-routes it reads, which the local schedule swap makes. A coordinated hold (an alteration, a partition
+accepted, an owner's fan-out, a routed delivery and a batch another node delivered to the owner
+here, waits only at an engagement that changes the routes it reads, which the local schedule swap
+makes. A batch another node hands to a relay here, routed to its consumers or delivered to its
+owner, counts as the relay's work on this node from before this node reports its admission, which
+ends the sender's count, until it reached the consumers or the owner's buffer, so no drain reads the
+relay empty while the batch is between the two nodes. A coordinated hold (an alteration, a partition
 change or an ownership handoff) waits for the relays to empty before any node changes a route, so it
 holds producers only and the relays empty by delivering. A fan-out that meets the swap's engagement
 waits for it and then reads the routes the swap published; nothing the swap waits for waits for that
@@ -2702,6 +4336,36 @@ it gives its permits back and waits again, building the batch's acknowledgement 
 room is its own. The hand-on flag follows the same protocol as the producer flag: an engagement
 stores it before its fence reads the dispatch count with a read-modify-write, and a hand-on raises
 the count with a read-modify-write before it reads the flag.
+
+A coordinated hold, and a WASM state reset's gate, engage their cluster nodes one after another,
+each once the one before has confirmed its part, and a cluster node confirms once no batch keeps a
+permit of the gates it closed. A producer that delivers to the owner of a relay unit on another
+cluster node keeps its own node's permit until the owner admits the batch, and the owner admits the
+batches of one sender one after another, each once the one before has entered the relay. Once the
+owner's gate is closed, an earlier batch can wait at it, and the producer's next batch behind it,
+with the permit its own node's fence waits for. The hold therefore engages every cluster node that
+hands batches to the owner of a relay it closes before that owner, while what the node still sends
+can enter the relay.
+
+Only owners take batches in, so the cluster nodes that own none of the closed relays go first, in
+name order. That covers a sender the committed schedule does not name: a node that still answers a
+hostname for its previous owner runs an ingestor that the schedule dropped ([Hostnames That Pass
+Between Domains](./execution-plans.md#hostnames-that-pass-between-domains)). Such an ingestor runs on
+through an ownership handoff. For an alteration or a partition change, a node ends it before closing
+any gate of its own (`Runtime::end_released_ingestors`), so the ingestor's last batches enter relays
+that are still open.
+
+Among the owners the coordinator reads who hands batches to whom from the schedule the hold covers,
+unit by unit, so a partition that runs beside the partition it writes into orders nothing, and a
+graph node that runs on every cluster node hands batches from each of them. Every other owner keeps
+name order.
+
+Owners that hand batches to each other, directly or through others, cannot each go after the others.
+Once every owner still to go waits for another, the first by name goes that only such owners hand
+batches to, so an owner outside them still goes before the one it hands batches to. Such a hold can
+still wait out its deadline, and so can one where an owner sends batches that the committed schedule
+does not name. Both end once a sender waits for its turn before it takes a permit, which is the
+relay channel's work in [Relay Capacity 02](https://app.clickup.com/t/86bd1z226).
 
 A local schedule swap engages its holds upstream first, because every part it stops delivers what
 it holds before it ends, with no limit of its own. Before any engagement it stops the generator
@@ -2738,14 +4402,96 @@ shared locks nor wait for the reset.
 ### Client batch admission fence
 
 A client batch is validated before it is dispatched, and a quiesce can engage in between. The
-request intake therefore tracks the batch's ACK root with the ingestor's drain accounting first,
-and only then reads the quiesce publication. Either the read comes before the engagement, so the
-drain that follows counts the root and waits for it, or the read observes the engagement and the
-batch is refused with its root resolved before anything was dispatched under it. No batch can be
-dispatched after a drain concluded that the ingestor held no admitted work. The admission tracks the
-root with a read-modify-write, and the drain reads each root count with a read-modify-write after
-the engagement published, so one side observes the other in the C11 memory model, not only on
-processors whose read-modify-writes are full barriers.
+request intake therefore first tracks the batch's ACK root with the ingestor's drain accounting and
+counts the batch among the ingestor's work, and only then reads the quiesce publication. Either the
+read comes before the engagement, so the drain that follows counts the batch and waits for it, or
+the read observes the engagement and the batch is refused with its root resolved before anything was
+dispatched under it. No batch can be dispatched after a drain concluded that the ingestor held no
+admitted work. A stop's drain reads the work alone, which the batch holds until its rows are handed
+to the ingestor's routes, and the drains that wait for acknowledgements read the roots as well. The
+admission raises each count with a read-modify-write, and a drain reaches each count it waits for
+with a read-modify-write after the engagement published, so one side observes the other in the C11
+memory model, not only on processors whose read-modify-writes are full barriers.
+
+A batch that is still being validated is not admitted, so no drain waits for it, and its ingestor's
+stop ends the validation. The worker polls the stop signal beside the decoding and beside the
+computation of the batch's rate-limit cost, and refuses the batch as the fence would. An admitted
+batch is work a stop waits for. An enforced stop of the domain cuts its way into the graph, and the
+worker then reports it as of unknown outcome, because some of its rows can be in the graph already.
+A batch that costs more than its ingestor's `RATE LIMIT` can ever admit passes the same fence and
+counts until the ingestor's own arms have handled its rejection. An enforced stop cuts those arms,
+and the batch is still answered as rejected.
+
+An ingestor's host takes in input nothing acknowledges by the same order, with its unit's work count
+in place of a root. It counts the input before it reads the quiesce publication it takes the input
+in under, and it counts a payload its pause buffer hands back before the payload leaves the buffer.
+A drain that finds nothing in hand after its engagement published therefore leaves the input to the
+decision that engagement published. That is enough where the decision keeps the input out of the
+graph. Acknowledged input is counted the same way until its acknowledgement roots stand for it.
+
+### When an ingestor has stopped admitting
+
+An ingestor has stopped admitting once nothing it reads enters its graph any more. What quiesces it
+decides when that is:
+
+- A pause that buffers, drops, rejects or sheds what the ingestor goes on reading keeps that input
+  out of the graph. The ingestor has stopped admitting as soon as the decision is published.
+- A pause that suspends the ingestor, a planned move, a domain stop and a shutdown send on what the
+  ingestor had already read. Its loop may still wait inside a read when the decision is published, or
+  hold what the read just returned, and that still enters the graph. The ingestor has stopped
+  admitting once every read it began before the suspension has ended.
+
+An ingestor's loop counts each read, or each poll of a paced ingestor, before it asks its transport.
+Only then does it look at the published decision, and a suspended ingestor withdraws the count and
+asks nothing. Whoever suspends the ingestor publishes the decision first and reads the count
+afterwards. Both sides update the count by read-modify-write, so either the drain sees the read, or
+the loop sees the suspension.
+
+A read lasts until the host has taken in everything the read returned, and ends at once when it
+returned nothing. The host counts what it takes in as its unit's work before the read ends, so a
+drain that looks at the reads first and at the work second misses neither. The read covers nothing
+that comes after the intake: no acknowledgement, no confirmation on the transport and no wait before
+another attempt, including a pre-read [`RATE LIMIT` allowance](#ingestor-rate-limit-allowances)
+wait. A drain waits for the answer to a read the loop has already
+[cancelled](./connector-contract.md#interrupted-reads) and for the intake or refusal of what it
+returned.
+
+Every operation that waits for an ingestor asks this one question. A domain stop, a shutdown's save,
+a backup's cut and a paused domain's drain ask whether the ingestor has stopped admitting. An entity
+gate, which an alteration and a planned move hold, counts the reads still underway as work of the
+ingestor's unit. A paused domain also waits for the rows the ingestor took in and has not handed on,
+which no acknowledgement root shows. The count wakes a waiting drain when a read ends. Counting
+costs a loop two updates of one atomic word and one look at the decision for each read, whatever the
+read returns. The loop of an endpoint ingestor reads nothing: a request comes to it, through the
+[admission fence](#client-batch-admission-fence) above or the endpoint's own.
+
+The Shuttle checks `shuttle_a_drain_waits_for_what_a_broker_unit_is_reading`,
+`shuttle_a_drain_waits_for_what_an_acknowledging_unit_is_reading`,
+`shuttle_a_drain_waits_for_what_a_polled_unit_is_reading` and
+`shuttle_a_drain_meets_a_unit_that_reads_through_its_pause` hold every one of those operations to it
+over both production loops, and `shuttle_an_operation_finds_a_row_on_its_way_out_of_a_read` holds
+each to the order of its two looks. No drain waits for the reads of an ingestor whose pause lets it
+read on, so there only the count of what the host has in hand keeps the drain waiting.
+`shuttle_a_pause_finds_a_payload_in_hand_or_decides_on_it` holds the host to it: the pause
+decides on every payload that a look at the paused ingestor does not find in hand. It cannot show
+whether the host counts a payload before it looks at the decision. Shuttle yields at every
+cooperative budget check, so there the host always sees a newer decision before it sends the
+payload on. Two [memory-ordering models](#memory-ordering-models) cover the counts themselves:
+`runtime.ingestor-read.suspension-fence` a read that begins as the ingestor is suspended, and
+`runtime.local-drain.taken-in-row` a row on its way from its read to the unit's work.
+
+### Endpoint request admission fence
+
+A complete endpoint request is let in by the client batch's rule. A first look at the quiesce
+publication settles a request that is kept or refused, which never counts: every fall of a count
+wakes the drain that observes it, and such a request moves no work. A request that look would let in
+counts among its ingestor's work and then reads the publication again, and only the second read lets
+it in. Either the drain that follows an engagement counts the request and waits until its rows are
+handed to the ingestor's routes, or the second read observes the engagement and the request follows
+the ingestor's `ON QUIESCE` mode with nothing dispatched. A request replayed from the pause buffer
+counts before the read that decides whether it is delivered now, or stays kept for the pause that
+engaged meanwhile. The request counts itself, and a drain reaches the count after the engagement
+published, with a read-modify-write each, as for a client batch.
 
 ### Assignment generations
 
@@ -2782,8 +4528,17 @@ it:
   so a new decision always ends the wait, and the host then decides on the payload again; the
   ingestor's stop ends it as well, leaving its positions unconfirmed. While it waits, the host
   polls the transport's hold hook beside it, and the payload counts in its unit's admitted work
-  until it reached its graph, so a drain, a handoff and a graceful stop wait for it. The race holds
-  no lock and no guard across an await
+  until a flush handed its rows to their routes, so a drain, a handoff and a graceful stop wait for
+  it. The race holds no lock and no guard across an await
+- what an ingestor unit's source has in hand is cut by an enforced stop of its domain, and otherwise
+  only with the source's whole task, when the limit of the node's termination passes. Each unit has
+  one cancellation token for the enforced stop, its cut, which the teardown cancels once, after it
+  signalled the unit's stop. The ingestor host polls the token beside every intake, replay and
+  flush, and a client ingestor's worker beside the dispatch of every admitted batch. The work is
+  polled first, so work that completes in that poll counts as done. Work that is cut is dropped as a
+  whole, which returns its place, its memory and its count. The wait has no limit and holds no
+  guard. Each operation takes the token's own lock briefly as it begins, waits and ends, and only
+  the giving of the cut contends for it, because one task drives a unit's source
 - one processor branch serializes its own batches, while other branches remain
   independent
 - accepted branch input and programs that cannot run inline wait for a permit of their CPU
@@ -2802,15 +4557,16 @@ it:
 - one inbound relay attempt serializes its small receipt, admission, rejection, and cancellation
   transition within the interconnect's quotas and deadline
 - snapshot construction and state installation serialize per placement, off the row path
-- a WASM branch waits for its own checkpoint after each guest callback, bounded by the checkpoint
-  deadline. The state store's durability barrier lets one writer at a time run a storage
+- writes of one WASM branch's saves follow each other on the one permit the branch's state owns, off
+  the record path, each bounded by the storage job before it; see [Periodically snapshotted branch
+  state](#periodically-snapshotted-branch-state)
+- the state store's durability barrier lets one writer at a time run a storage
   synchronization for every writer waiting, through one atomic runner slot and a ticket watermark;
   it holds no lock across that wait, and the synchronization runs as an ordinary blocking call on
   the runtime's blocking threads. The round of a synchronization belongs to the storage job that
   flushes: it frees the runner slot and
   records its outcome when that job ends, so a writer that stops waiting neither frees the slot
-  while the flush still runs nor loses a failed flush. Replica
-  progress reaches the waiting branch through the replication of its own state.
+  while the flush still runs nor loses a failed flush
 - one placement's replication changes its announcement, its replicas' reported progress and the
   handover between its announcers under a lock scoped to that placement, taken by its originator,
   its one announcer and its replicas' acknowledgements, and never held across an await; see
@@ -2819,9 +4575,10 @@ it:
   lock scoped to that entity, one newest announcement per branch, and taken all at once by the
   entity's one replica task, never across an await; see [Replica catch-up](#replica-catch-up)
 - an ACK root locks only its single terminal sender transition
-- a Kafka consumer-group ingestor's rejected-partition floors sit behind one lock per consumer, taken
-  once per rejection, once per acknowledged batch while a floor is outstanding, and once per
-  rebalance, never across an await or a driver call that waits on the broker; see
+- a Kafka consumer-group ingestor's rejected-partition floors and the partitions its read hold paused
+  sit behind one lock per consumer, taken once per rejection, once per acknowledged batch while a
+  floor is outstanding, as a rebalance is taken and applied, and as a hold starts, pauses or resumes
+  the consumer, never across an await or a driver call that waits on the broker; see
   [Kafka ingestor rejection floors](#kafka-ingestor-rejection-floors)
 
 These sites are accepted for the contract and bound named above. A lock that merely makes shared
@@ -2981,8 +4738,9 @@ models retain that publication claim. The execution Shuttle checks retain orderi
 backpressure, immediate queued charge release and running charge ownership, and
 `shuttle_submission_racing_worker_exit_never_strands_an_admitted_job` explores the submit/drain
 boundary through the production pool. The ordinary owner regression drains a backlog while its
-submitter futures remain unpolled, and the panic regression requires a successor to finish after its
-predecessor reports `JobPanicked`.
+submitter futures remain unpolled. A job's panic ends the process, which only a real process can
+show: the real-process panic scenarios cover a job behind a CPU semaphore and on the blocking
+threads.
 
 ### Source contracts
 
@@ -4020,7 +5778,7 @@ and comes back from, even when the model refuses a message; a job that panics lo
 loads it again for its next batch. The previous tensor generation remains installed until all
 successor state and public output tensors of a message validate; successor tensors move from ONNX
 output handles into the next generation without Arrow decoding. Route timers dispatch the already
-constructed results and never invoke the model. INITIAL tensors are prepared before publication and
+constructed results and never invoke the model. INITIALIZE records are prepared before publication and
 shared immutably by new branches. No tracked lock or shared-map protocol is involved: Deloxide,
 Shuttle, Loom and Turmoil do not observe the opaque native operator. The ordinary public scenarios
 in `inferencer_state.feature` and `inferencer_admission.feature` exercise ordered, interleaved
@@ -4185,24 +5943,26 @@ that admission spin waits use. A check may claim an ordering around an opaque pr
 its relevant calls have visible scheduling points. Shuttle cannot interrupt an arbitrary instruction
 inside it, and a check never claims the primitive's own memory safety.
 
-A lost wakeup lives between a waiter's read of some state and its registration for the
-notification a publisher sends after changing that state. Shuttle's own `Notify` keeps its waiter
-registration behind a real lock and its `watch` channel reads its version without a scheduling
-point, so no schedule could place a publication in that window, and a read followed by a
-registration looked safe in a check even though a release between the two is lost in production.
-The boundary's `Notify` and `watch` channel keep Tokio's semantics and take a scheduling point
-immediately before each registration, each notification and each read of the version that
-registers or decides, and the atomic waker's adapter takes one before and after each registration
-and wake. Tokio's `Notify` registers a future for `notify_waiters` when the future is
-created, and for `notify_one` only when it is first polled or enabled; `notify_one` without a
-registered waiter stores one permit; a waiter a single notification chose passes it on when it is
-dropped before it observed it. A `watch` receiver marks the current version as seen when it
-subscribes. The conformance checks of `crates/primitives/src/tests` run the same scripts against
-Tokio and against the adapters, and the Shuttle checks there show that a publication between a read
-and the registration is reached: each broken order deadlocks in some explored schedule and the
-correct one never does. The ownership-handoff checks separately exercise release-before-wake and
-register-before-read on the production freeze owner. Reversing the latter order deadlocks under
-both random and PCT schedules, and the failing schedule replays.
+A lost wakeup lives between a waiter's read of some state and its registration for the notification
+a publisher sends after changing that state. Shuttle's own `Notify` keeps its waiter registration
+behind a real lock and its `watch` channel reads its version without a scheduling point, so no
+schedule could place a publication in that window, and a read followed by a registration looked safe
+in a check even though a release between the two is lost in production. Its `broadcast` channel has
+no implementation, so a check that reached a send on one panicked. The boundary's `Notify`, `watch`
+and `broadcast` keep Tokio's semantics and take a scheduling point immediately before each
+registration, each notification, each broadcast send and each read of the version that registers or
+decides, and the atomic waker's adapter takes one before and after each registration and wake.
+Tokio's `Notify` registers a future for `notify_waiters` when the future is created, and for
+`notify_one` only when it is first polled or enabled; `notify_one` without a registered waiter
+stores one permit; a waiter a single notification chose passes it on when it is dropped before it
+observed it. A `watch` receiver marks the current version as seen when it subscribes, and a
+`broadcast` receiver takes only the values sent after it subscribed. The conformance checks of
+`crates/primitives/src/tests` run the same scripts against Tokio and against the adapters, and the
+Shuttle checks there show that a publication between a read and the registration is reached: each
+broken order deadlocks in some explored schedule and the correct one never does. The
+ownership-handoff checks separately exercise release-before-wake and register-before-read on the
+production freeze owner. Reversing the latter order deadlocks under both random and PCT schedules,
+and the failing schedule replays.
 
 Shuttle explores sequentially consistent schedules. It cannot prove that a chosen `Relaxed`,
 `Acquire`, or `Release` ordering is sufficient on weak-memory hardware; a claim that depends on one
@@ -4336,11 +6096,26 @@ terminal teardown takes the turn through `finish_installations` and keeps it. Ke
 caller can check the shutdown just before drain support ends and ask for the turn only after
 teardown has taken it, and a turn given back would let that caller begin a section while the runtime
 stops. The check found exactly that schedule while `finish_installations` still released the turn.
+
+A stopping node's save keeps the turn through `save_ending_installations` instead, before it stops
+any execution, and teardown then finds it kept. The work the save waits for can itself wait for an
+installation, so the save drains without the turn, takes it only once everything rests, and then
+looks without waiting: when it finds work in motion, or an application that ended meanwhile, it
+gives the turn back and drains on ([Saving What The Node
+Holds](shutdown.md#saving-what-the-node-holds)).
+`shuttle_a_save_lets_installations_begin_until_its_node_rests_and_none_afterwards` in
+`src/application/runtime_admission_shuttle_tests.rs` races the production save against an
+installation that a record the node holds waits for, against another one that installs a domain with
+a record of its own, and against a third that asks for the turn once the save told the domains to
+stop. The save never keeps the first one waiting, stops no domain in which a record is still in
+motion, leaves none running, and lets the third one never begin. A save that drains under the turn
+is a deadlock, which Shuttle reports.
+
 `shuttle_an_installation_whose_caller_goes_away_ends_before_the_next_turn_and_the_runtime_stop` in
 `src/application/runtime_admission_shuttle_tests.rs` explores two callers racing that teardown, one
 of which goes away at any moment while it waits for the turn or for its section. Every section that
 began ends, two sections never overlap, none begins after the runtime stopped, and the runtime stops
-only after the last section ended. This is a control-plane ordering check without a memory-ordering
+only after the last section ended. Both are control-plane ordering checks without a memory-ordering
 claim. The turn is an async mutex, outside Deloxide's tracked-lock detection. The owner test in
 `src/application/session_service/tests/abandoned_installation.rs` and the public
 `@abandoned_installation` scenario cover the stopped domain's teardown that a dropped drain-status
@@ -4402,21 +6177,32 @@ A family of names means each member runs independently through the recipe.
 
 | Protocol | Invariant and check |
 | --- | --- |
-| Application progress (`src/application/completion/progress.rs` and `src/application/completion/shuttle_tests.rs`) | `shuttle_a_barrier_that_observes_before_it_reads_sees_every_racing_report_and_advance` requires an advance or report racing a barrier's observation to wake that barrier. `shuttle_racing_reports_of_one_incarnation_keep_its_newest_progress` requires late reports to preserve every phase's newest revision. `shuttle_a_held_record_answer_sees_an_advance_that_races_it` requires an advance between a held record answer's read and its wait to answer it, leaving no waiter. `shuttle_an_owed_report_reaches_the_leader_once_after_its_link_returns` races an advance against the link to the leader returning: the leader ends up holding the newest record, and no tenure is answered the same record twice. `shuttle_the_leaders_held_view_answers_every_racing_report_with_the_newest_view` races two reports against a follower's held view exchange: each answer carries the newest view, and the two reports cost at most two answers. `shuttle_barriers_sharing_a_followers_exchanges_all_complete_and_leave_no_waiter_behind` runs two barriers on a follower over one view exchange and one record exchange per node: both complete, and once the exchanges end neither answering node holds a waiter. `shuttle_an_election_between_a_barriers_read_and_its_wait_ends_the_wait` requires an election racing a barrier that knows no leader to end its wait. All drive the production watch owners, the leader's view, the exchanges and the barrier, with model leadership and availability in place of consensus and gossip. |
+| Application progress (`src/application/completion/progress.rs` and `src/application/completion/shuttle_tests.rs`) | `shuttle_a_barrier_that_observes_before_it_reads_sees_every_racing_report_and_advance` requires an advance or report racing a barrier's observation to wake that barrier. `shuttle_racing_reports_of_one_incarnation_keep_its_newest_progress` requires late reports to preserve every phase's newest revision. `shuttle_a_late_refusal_never_hides_the_graphs_an_incarnation_prepared_since` races a late report that an incarnation runs no graph against its report of a prepared revision and a waiter: the waiter always learns that the incarnation runs graphs, and the late report does not take that back. `shuttle_a_held_record_answer_sees_an_advance_that_races_it` requires an advance between a held record answer's read and its wait to answer it, leaving no waiter. `shuttle_an_owed_report_reaches_the_leader_once_after_its_link_returns` races an advance against the link to the leader returning: the leader ends up holding the newest record, and no tenure is answered the same record twice. `shuttle_the_leaders_held_view_answers_every_racing_report_with_the_newest_view` races two reports against a follower's held view exchange: each answer carries the newest view, and the two reports cost at most two answers. `shuttle_barriers_sharing_a_followers_exchanges_all_complete_and_leave_no_waiter_behind` runs two barriers on a follower over one view exchange and one record exchange per node: both complete, and once the exchanges end neither answering node holds a waiter. `shuttle_an_election_between_a_barriers_read_and_its_wait_ends_the_wait` requires an election racing a barrier that knows no leader to end its wait. All drive the production watch owners, the leader's view, the exchanges and the barrier, with model leadership and availability in place of consensus and gossip. |
+| Leadership of a node without graphs (`src/application/leadership_hand_over.rs`) | `shuttle_a_leader_without_graphs_hands_over_once_whatever_it_learns_last` lets a node find that it cannot build its graphs, win an election, see a voter live and hold that voter's report of a prepared revision in any order: whichever comes last wakes the task, which asks the voters exactly once to elect that voter. It drives the production task and progress state, with model leadership and availability in place of consensus and gossip. |
 | Rounds of a wait for a committed change (`src/application/completion/rounds.rs` and `src/application/completion/rounds_shuttle_tests.rs`) | `shuttle_a_report_between_two_rounds_is_seen_by_the_next_and_no_round_begins_before_its_predecessors_deadline` races a follower's readiness report against a wait whose rounds the check's clock may end once: the wait completes, a report that lands between two rounds is seen by the next round's first read, and no round begins before its predecessor's deadline expired, so the wait begins at most one round more than the clock's expiries. `shuttle_an_election_before_a_round_ends_the_wait_without_that_round` races an election against a wait for a follower that never becomes ready, with the leader read before every round and with an unconditional first round: the wait ends naming the new leader and begins no round once its leader read observed the election. Both drive the production round driver, revision barrier, progress state and readiness classification, with model leadership and availability in place of consensus and gossip. |
+| A node's wait for another node's part of a revision (`src/application/runtime_reconciliation.rs` and `src/application/runtime_reconciliation/shuttle_tests.rs`) | `shuttle_a_recovery_racing_a_healthy_nodes_wait_is_followed_by_exactly_one_more_attempt` races the report of a node whose next try of a failed revision succeeds against the other node's wait, alone and beside an election that hides the live nodes for a while: whichever input shows the recovery last ends the wait, and exactly one more attempt begins, which applies the revision. `shuttle_the_failing_nodes_departure_racing_a_healthy_nodes_wait_ends_it` lets the failing node leave the live nodes instead, with the same end. `shuttle_an_election_or_another_failure_alone_begins_no_attempt` races an election and one more failure against the wait: once both landed, the node is at rest again and began no attempt. The changes set out as the first attempt meets the failure and, in a second case, as a pass of the wait read the live nodes, so that a change also lands after the pass read what it changes and before the wait blocks. No timer stands behind the wait, so a lost wake is a deadlock the model reports. The checks drive the production supervisor, revision barriers and progress state, with model leadership and availability in place of consensus and gossip. The production leadership watch reads OpenRaft's own channel, which no model replaces; a consensus owner test holds a new subscription to what follows it. |
 | Authority delivery attachments (`src/application/domain_clock/attachments/tests.rs`) | `shuttle_attachment_replacement_and_stop_wake_the_exact_delivery_lifetime` checks that replacement and stop cancel the selected lifetime. `shuttle_an_attachment_survives_a_preceding_availability_snapshot` and `shuttle_a_duplicate_attachment_survives_a_preceding_availability_snapshot` require an attachment accepted during observation to survive the earlier availability read. These checks drive the production attachment owner; network delivery remains outside their scope. |
-| Waiter registration and cancellation (`crates/primitives/src/tests/shuttle_races.rs`) | `shuttle_reaches_a_notify_waiters_published_between_a_read_and_the_registration` and `shuttle_reaches_a_send_between_a_read_and_the_subscription` require a waiter that reads before it registers to deadlock in some schedule, which shows the scheduler reaches a publication between the read and the registration; `shuttle_registering_before_reading_never_misses_a_notify_waiters` and `shuttle_subscribing_before_reading_never_misses_a_send` require the correct order never to lose one. `shuttle_reaches_a_wake_between_a_read_and_the_waker_registration` and `shuttle_registering_the_waker_before_reading_never_misses_a_wake` hold an atomic waker to the same pair. `shuttle_a_notify_one_between_a_read_and_the_registration_is_kept_as_the_permit` shows a single notification's permit makes the other order correct for `notify_one`, and `shuttle_a_waiter_cancelled_as_it_is_notified_passes_the_notification_on` requires the surviving waiter to complete however a cancellation and a notification interleave. |
+| Waiter registration and cancellation (`crates/primitives/src/tests/shuttle_races.rs`) | `shuttle_reaches_a_notify_waiters_published_between_a_read_and_the_registration` and `shuttle_reaches_a_send_between_a_read_and_the_subscription` require a waiter that reads before it registers to deadlock in some schedule, which shows the scheduler reaches a publication between the read and the registration; `shuttle_registering_before_reading_never_misses_a_notify_waiters` and `shuttle_subscribing_before_reading_never_misses_a_send` require the correct order never to lose one. `shuttle_reaches_a_broadcast_between_a_read_and_the_subscription` and `shuttle_subscribing_before_reading_never_misses_a_broadcast` hold the `broadcast` channel to the same pair, and `shuttle_reaches_a_wake_between_a_read_and_the_waker_registration` and `shuttle_registering_the_waker_before_reading_never_misses_a_wake` an atomic waker. `shuttle_a_notify_one_between_a_read_and_the_registration_is_kept_as_the_permit` shows a single notification's permit makes the other order correct for `notify_one`, and `shuttle_a_waiter_cancelled_as_it_is_notified_passes_the_notification_on` requires the surviving waiter to complete however a cancellation and a notification interleave. |
 | Execution budgets and blocking jobs (`crates/execution/src/tests.rs` and `crates/execution/src/cpu_semaphore_checks.rs`) | `shuttle_saturated_class_keeps_live_reservations_within_each_class_capacity` keeps live reservations within each class capacity, including optional state-read retention while the live relay class is full; `shuttle_occupied_connector_leaves_ordinary_blocking_and_consensus_execution_untouched` keeps a held connector call from holding back an ordinary blocking call or the consensus lane; `shuttle_a_job_that_finds_every_permit_held_waits_until_one_frees` holds every job that finds its semaphore's permits held, however many already wait, until one frees; `shuttle_a_waiting_job_takes_the_freed_permit_ahead_of_a_later_job` grants the freed permit to the job that waited for it before a job that asks after it; `shuttle_a_withdrawn_waiting_job_gives_its_place_and_charge_to_the_job_after_it` returns a withdrawn waiter's charge, holding no permit, and hands its place to the job waiting after it; `shuttle_a_running_job_observes_cancellation_and_keeps_its_charge_and_permit_until_exit` balances a running job's charge and permit across cancellation; `shuttle_a_withdrawn_carrying_job_racing_its_permit_runs_or_hands_its_state_back` requires a carrying job whose caller withdraws it as a permit frees either to run, taking its state with it, or to hand its state back, never both and never neither; `shuttle_an_owner_sees_its_job_begin_and_end_waiting_for_a_permit` checks the owner's wait count; `shuttle_every_held_permit_of_one_semaphore_leaves_the_others_running` keeps each semaphore's permits independent; `shuttle_a_growing_job_that_ran_short_waits_for_its_charge_holding_nothing` grants a charge queued behind a growing job the room the job gave back before it waits for its larger charge; `shuttle_connector_admission_is_fifo_and_withdraws_a_cancelled_waiter` checks arrival order and withdrawal from the node-wide connector semaphore; `shuttle_consensus_storage_preserves_admission_order_and_returns_every_permit` checks ordered consensus admissions and permit return; `shuttle_submission_racing_worker_exit_never_strands_an_admitted_job` explores the consensus lane's submit/drain boundary. |
 | Force-flush obligations (`src/runtime/force_flush.rs`) | `shuttle_two_participant_generation_waits_for_every_obligation` prevents completion before all participants live at publication complete and redelivers a dropped, unhandled completion; `shuttle_stale_completions_never_clear_a_newer_generation` prevents an old completion from clearing new work; `shuttle_published_generation_wakes_a_waiting_participant` catches a lost publication wakeup; `shuttle_participant_lifecycle_balances_obligations_through_close` balances `pending()` across subscribe, request, participant drop, and close. |
+| What a running node held (`src/runtime/domain_drain/rehearsal.rs` and `src/runtime/domain_drain/rehearsal/shuttle_tests.rs`) | `shuttle_the_wait_ends_with_the_last_of_what_the_node_held_while_it_keeps_newer_work` releases a record, a relay's batch and an emitter's message around the wait's registrations and readings while a newer record and batch stay: the wait ends once all three left and never before. `shuttle_the_wait_outlasts_every_planned_move_and_what_it_paused` lets two planned moves go of their units at any moment, one of which had paused a record: the wait outlasts both and the record. `shuttle_a_failed_publish_holds_the_wait_up_from_the_flush_to_the_end_of_the_retry` has the flush the wait asks an emitter for find its destination down, and lets the destination come back at any moment after that: the wait ends once the retry is over and never before, and asks each unit for one flush. |
+| Topology publication retry (`src/application/partition_topology/retry.rs` and `src/application/partition_topology/retry/shuttle_tests.rs`) | Both checks run the watcher's production loop with a poll that never comes due, so a lost event leaves the loop waiting and fails the check. `shuttle_a_changed_input_allows_the_next_try_whenever_it_arrives` changes the inputs twice and lets a rehearsal fit, each at any moment: the loop reaches the inputs that can be published and tries the others at most twice each. `shuttle_a_fitting_rehearsal_allows_one_more_try_and_other_announcements_none` announces another domain's changes beside a rehearsal that fits, and once more right before the change that decides: the rehearsal allows exactly one more try, the announcements none, and the change is not missed behind them. |
+| Topology publication turns (`src/application/partition_topology/turns.rs` and `src/application/partition_topology/turns/shuttle_tests.rs`) | `shuttle_publications_of_a_common_graph_node_take_turns_and_each_gets_one` lets three watchers publish that share graph nodes in a chain: no two that share one publish at once, each one comes to its turn, and every turn ends. A turn whose end wakes nobody leaves a watcher waiting and fails the check. |
 | Ingestor intake (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestor_quiesce.rs`) | `shuttle_broker_ingestor_observes_engagement_during_dispatch`, `shuttle_paced_ingestor_observes_engagement_during_dispatch`, and `shuttle_request_ingestor_observes_engagement_during_dispatch` exercise host-loop engagement for memory pressure, entity gate, handoff, and shutdown: after engagement returns, no further payload dispatches, and a change during dispatch is observed. `shuttle_an_open_control_answers_intake_without_waiting_on_retained_payloads` keeps the open decision independent of a retained-payload lock. `shuttle_a_new_quiesce_ends_a_delivery_waiting_for_a_data_path_permit` and `shuttle_a_shutdown_ends_a_delivery_waiting_for_a_data_path_permit` race the engagement or the stop against a retained payload's delivery waiting for a data-path permit that never frees: the waiter registers before it reads, so the delivery always ends, and its payload is back at the front of the buffer counted as it was. `shuttle_a_new_quiesce_decides_again_on_a_live_payload_waiting_for_a_data_path_permit` and `shuttle_a_stop_ends_a_live_payload_waiting_for_a_data_path_permit` race a `BUFFER` engagement or the stop against a live payload waiting for such a permit: the wait always ends, a new decision becomes the one the payload is decided under next and its buffer retains it, counted with its bytes, and a stop leaves nothing retained. `shuttle_a_payload_racing_the_stop_of_a_paused_buffering_ingestor_is_retained_for_the_cut_or_dispatched` races a domain stop's intake engagement against a payload a paused `BUFFER` ingestor receives: a payload decided under the pause is retained and stays counted for the stop's teardown to discard and report, one decided once the stop holds dispatches and is never retained, nothing retained replays while the stop holds, polling ends and endpoint admission refuses, and a stop called off replays everything the pause retained. |
 | Broker ingestor confirmation (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector.rs`, `src/runtime/ingestors/connector_acknowledgement.rs`, `src/runtime_ack.rs`) | `shuttle_a_drain_waits_for_the_transport_to_confirm_a_resolved_batch` lets a drain read the domain's ownership-handoff count at any point while the graph resolves the two confirmed roots of one batch in either order and the ingestor's transport takes a round trip to confirm the batch. Whenever the drain reads no outstanding work, every batch whose roots resolved has been confirmed, and the count returns to zero once it is. The check fails under a batch acknowledgement that releases the last root before the loop drops it, and under a root released as it resolves. |
 | Refused payload confirmation (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector.rs`, `src/runtime/ingestors/connector_acknowledgement.rs`, `src/runtime_ack.rs`) | `shuttle_a_drain_waits_for_the_transport_to_confirm_a_batch_with_a_refused_payload` hands the broker loop a batch of one payload its codec refused, and a batch whose refused payload a dispatched one follows. The host consumes the refused payload through the production `BatchRoots`, which resolves its confirmed root at once, while the graph resolves the dispatched root, the ingestor's transport takes a round trip to confirm the batch, and a drain reads the domain's ownership-handoff count at any point. Whenever the drain reads no outstanding work, every batch whose roots resolved has been confirmed; the batch is confirmed and never rejected, and the count returns to zero once it is. The check fails under a consumed root whose completion is released as it resolves. |
 | Broker ingestor reconnect (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector.rs`) | `shuttle_a_reconnect_discards_rejections_the_broker_redelivers` loses the connection of a `broker_redelivered` ingestor at any point, once or twice, while the host loop acknowledges two messages one at a time. The host never asks a connection to acknowledge or reject a delivery of a lost one. Every message is acknowledged exactly once, on the connection that delivered it, and each rejection a lost connection failed is discarded and counted exactly once. The check fails under a loop that retries the failed rejection after the reconnect. |
 | Broker ingestor read interruption (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector_read.rs`, `src/runtime/ingestors/connector.rs`) | `shuttle_an_interrupted_broker_read_hands_the_host_every_message_it_took` lets a stop, or a suspension of intake, meet the broker loop at any point while its ingestor gathers a batch of up to three messages from a transport that delivers two. The host cancels the read and awaits it rather than dropping it: every message the ingestor took reaches the host's intake exactly once, and before the ingestor is suspended or closed, and the ingestor is never asked to read, suspend or close while a read the host dropped is still in flight. The check fails under a loop that drops the read it stops waiting for. |
+| Unacknowledged intake accounting (`src/runtime/ingestors/composition_shuttle_tests.rs`; `src/runtime/ingestors/connector.rs`, `src/runtime/ingest_group.rs`) | `shuttle_a_payload_a_composed_unit_read_stays_in_hand_until_its_route_holds_it` composes a unit through the production path, hands it one payload its transport never presents again, and reads the unit's admitted work at any point while a stop of its domain engages and is called off. Once a reading found the payload, every later one finds it until its route holds its row. `shuttle_a_stops_drain_finds_a_replayed_payload_or_leaves_it_retained` engages the stop around the replay of a payload an ended pause had retained. When the stop's drain first reads no admitted work, the payload has reached its route or is still retained; no row reaches the route afterwards while the stop lasts, and the payload arrives exactly once after the stop is called off. The first check fails under a group that stops counting once its payload is decoded, and the second under a replay that counts nothing. |
+| What a pause kept for the next copy (`src/runtime/ingestors/kept_payload_shuttle_tests.rs`; `src/runtime/entity_gate.rs`, `src/runtime/ingestor_start.rs`, `src/runtime/ingestor_quiesce.rs`, `src/runtime/ingestors/connector.rs`, `src/runtime/ingestors/connector_retained.rs`) | Each check starts a unit through the production path, and a pause of it retains three payloads. `shuttle_what_a_pause_kept_for_a_unit_reaches_its_next_copy` and `shuttle_what_a_pause_kept_for_a_unit_that_acknowledges_reaches_its_next_copy` end the hold behind the pause at any point while the copy stops and the next one starts. The next copy delivers every retained payload exactly once, in the order they arrived and before the payload it reads itself; nothing is dropped and nothing stays behind. In the first check nothing acknowledges what the unit reads, and one more payload that the first copy read as the pause ended arrives too. `shuttle_what_a_pause_kept_goes_ahead_of_what_its_unit_reads_as_the_pause_ends` lets one more payload reach the running copy as the pause ends, and it arrives after the retained ones. These three decode in the loop and in a job of its own, for which the loop waits. `shuttle_a_batch_that_meets_the_end_of_its_pause_keeps_its_order` ends the pause at any point while the host takes in an acknowledged batch of three payloads, which arrive in their order. The checks fail under a hold release or a stop of the copy that ends the control, under a copy that starts with a control of its own, under a host that takes in what it has in hand ahead of what is retained, and under a stop that cuts unacknowledged input the copy has begun to decode. |
+| The last read of a quiesced ingestor (`src/runtime/ingestors/intake_drain_shuttle_tests.rs`; `src/runtime/ingestor_quiesce_reads.rs`, `src/runtime/ingestors/connector.rs`, `src/runtime/ingestors/connector_paced.rs`) | Each check composes a unit through the production path, presents one payload to its transport and begins one of six planned operations meanwhile: a domain stop, a shutdown, the rebuild of a paused domain, a backup's cut, an alteration or a planned move. The host sees the payload as soon as the unit took it, or only after the operation's drain looked at the node once, as when a connector decodes a whole answer on the loop's own task. The check drives that operation's production drain, and requires that no row reaches the route after the drain first found nothing left. Once the operation is called off, the payload arrives exactly once. `shuttle_a_drain_waits_for_what_a_broker_unit_is_reading` covers a Kafka and a NATS subject unit whose pause suspends them, `shuttle_a_drain_waits_for_what_an_acknowledging_unit_is_reading` a Kafka unit that waits for acknowledgements and an MQTT unit whose pause retains what it goes on reading, `shuttle_a_drain_waits_for_what_a_polled_unit_is_reading` a paced HTTP request unit, and `shuttle_a_drain_meets_a_unit_that_reads_through_its_pause` a NATS subject and an HTTP request unit whose pause already retained the payload. `shuttle_an_operation_finds_a_row_on_its_way_out_of_a_read` moves rows from their reads' count to the unit's work while the operation looks at the node again and again, and requires that no look finds nothing. `shuttle_a_pause_finds_a_payload_in_hand_or_decides_on_it` hands the host of a NATS subject unit, and of an MQTT unit that waits for acknowledgements, payloads while a pause begins that lets the unit read on, and requires that no row of a payload reaches the route once a look at the paused unit found nothing in hand. |
 | Broker ingestor rate-limit hold (`src/runtime/ingestors/connector_shuttle_tests.rs`; `src/runtime/ingestors/connector_read.rs`, `src/runtime/ingestors/connector.rs`) | `shuttle_a_spent_allowance_holds_the_broker_loop_back_through_a_quiesce_until_it_returns_or_the_ingestor_stops` runs the production broker loop while the allowance is spent and a message waits in the transport. The connector services the transport without taking the message. A quiesce change cancels that service, brings the loop back to ask for its budget again and starts fresh maintenance while the allowance remains spent. After the allowance returns, the service ends and the loop reads the waiting message. A stop cancels maintenance and closes the connector before the hold's deadline. The check observes the order of maintenance, read and close across those transitions. |
 | Relay dispatch gate and fan-out (`src/runtime/relay_channel_shuttle_tests.rs`) | `shuttle_dispatch_permits_never_overlap_a_quiescent_lease_and_release_frees_every_waiter`, `shuttle_overlapping_gate_leases_all_release_before_dispatch_resumes`, `shuttle_expired_gate_fence_frees_every_waiter_without_reporting_quiescence`, `shuttle_canceled_dispatch_returns_its_permit_to_the_gate_fence`, and `shuttle_dispatches_parked_behind_a_lease_wake_only_on_its_release` hold the fence, lease, expiry, cancellation, and waiter contract; in-flight dispatches drain before quiescence. `shuttle_capacity_shrink_keeps_buffered_batches_and_wakes_publishers_after_the_drain`, `shuttle_capacity_growth_admits_waiting_publishers_without_a_take`, `shuttle_publishers_wait_for_the_slowest_consumer_and_skip_consumers_that_leave`, and `shuttle_losing_every_consumer_delivers_or_returns_the_waiting_batch` keep queued batches across capacity changes, release waiting publishers, and return or deliver each batch when receivers leave. |
-| Relay owner fan-out (`src/runtime/relay_boundary_shuttle_tests.rs`) | `shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged` races an owner's fan-out against a swap that moves one of two attached consumers: the fan-out completes before the fence and reaches both, or waits for the swap and reaches the staying sibling, and the ingestor ACK completes either way; the batch is never refused. `shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_delivery` races a batch another node routed here against an attached consumer registering here: every consumer the batch reaches holds a share of its own, so one that fails the batch fails the ingestor ACK. `shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buffer` races three producers into a relay whose owner buffer holds one batch, its owner handing batches on one at a time, and a swap that holds producers and hand-on: the swap's fence always completes, because a producer waits for room outside the gates, and every batch then reaches the consumer exactly once and is acknowledged. |
+| Relay owner fan-out (`src/runtime/relay_boundary_shuttle_tests.rs`) | `shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged` races an owner's fan-out against a swap that moves one of two attached consumers: the fan-out completes before the fence and reaches both, or waits for the swap and reaches the staying sibling, and the ingestor ACK completes either way; the batch is never refused. `shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_delivery` races a batch another node routed here against an attached consumer registering here: every consumer the batch reaches holds a share of its own, so one that fails the batch fails the ingestor ACK. `shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buffer` races three producers into a relay whose owner buffer holds one batch, its owner handing batches on one at a time, and a swap that holds producers and hand-on: the swap's fence always completes, because a producer waits for room outside the gates, and every batch then reaches the consumer exactly once and is acknowledged. `shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_hold` races a batch another node delivered to the relay's owner here against a hold that waits for the relay to empty and the owner's hand-on: from the report of its admission until the consumer takes it, every reading of the relay counts the batch, and the consumer takes it while the hold stays engaged. |
+| Hold engagement across a relay's writer and owner (`src/runtime/relay_boundary_hold_shuttle_tests.rs`) | `shuttle_a_hold_engages_while_a_writer_on_another_cluster_node_sends_into_a_relay_it_closes` races a hold that engages on the cluster node of a relay's writer and on the relay's owner, one after the other in the order the gate decides, against the writer's batches: each keeps the writer's permit until the owner admits it, the owner admits the next one only once the one before has entered its buffer of one batch, and the owner hands batches on one at a time. Whichever of the two cluster nodes comes first by name, the writer's engages first and both fences complete, and every batch then reaches the consumer exactly once and is acknowledged. The check models the writer's channel and the owner's receiving lane; the gates, the owner buffer, owner ingress, fan-out and the order are the production ones. |
 | Local drain observation (`src/runtime/local_drain_shuttle_tests.rs`) | `shuttle_a_batch_published_while_a_drain_observes_is_never_missing_from_it`, `shuttle_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it`, and `shuttle_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it` race a batch moving from a node into a relay, from a relay into a consumer's node, and from a relay's transit into its consumer's queue against one drain observation of the production read order: the observation shows the batch, or the relay's admission when the move went against the order of its reads. `shuttle_a_message_a_flush_resumed_is_seen_by_a_drain_that_sees_the_flush_complete` races a force flush that resumes a parked message and completes its obligation against the observation: one that sees the obligation complete sees the message as admitted work. |
+| A drain beside an owner with more work (`src/runtime_drain_count/shuttle_tests.rs`; `src/runtime_drain_count.rs`) | `shuttle_an_owner_with_more_work_to_start_lets_a_drain_end_and_goes_on_after_it` has an owner start one item after another that nobody waits for, as a statement's pages do, while a drain registers with the count: the drain waits for the work it found and at most the one item whose start it raced, and the owner goes on once the drain has ended. |
+| Changes of state rows (`src/runtime/state_change/shuttle_tests.rs`; `src/runtime/state_change/{mod,keys,records,branch,lookup}.rs`) | Each check runs a page of a delete over the production unit: the supervisor and branch tasks of a deduplicator, or the state task of a materialized relay. `shuttle_a_statement_and_the_owner_of_the_state_agree_on_every_change` races the withdrawal of a change with its beginning: exactly one side decides, and the statement learns which. `shuttle_a_branch_forgets_the_chosen_key_and_none_that_arrives_beside_the_change` races a batch with the removal: the chosen key goes, a key that arrives stays, and the batch is settled once. `shuttle_a_change_that_meets_the_end_of_its_branch_is_applied_before_it_or_not_at_all` races the end of the branch, and `shuttle_a_branch_its_partition_removes_during_a_statement_is_changed_or_absent` its removal by the partition. `shuttle_a_statement_called_off_half_way_leaves_exactly_the_rest_to_the_next_one` has two statements delete the same keys beside an arriving record and calls one off: it counts exactly the keys that went by then, and the other one the rest. `shuttle_a_statement_beside_a_planned_move_changes_each_branch_once` hands the unit over in the middle. `shuttle_a_commit_waits_for_no_further_step_of_a_statement_and_ends_it_truthfully` holds and drains the unit for a commit and then ends it: the drain waits for the step in hand, none begins while the hold stands, and the statement counts exactly the keys that went before. `shuttle_a_statement_waits_while_its_domain_rests_and_goes_on_after_it` pauses the domain: once the unit has no work left, its state stays as it is, and the statement goes on by itself after the pause. `shuttle_a_statement_whose_domain_stops_reports_no_branch_it_did_not_reach` stops it, so the unit and its branches end with their clock: the statement learns that the unit ended, reports none of its branches as failed, and counts exactly the keys that went. `shuttle_a_statement_drops_the_record_it_judged_and_never_a_newer_one` races a newer record, `shuttle_a_record_whose_branch_is_removed_during_a_statement_goes_once` the removal of the record's branch, and `shuttle_a_relay_that_ends_during_a_statement_keeps_exactly_the_records_not_counted` the end of the state task. `shuttle_a_record_that_moves_beside_a_statement_is_dropped_or_left_to_its_new_unit` races the claim of a record by the unit its key belongs to now: the record is dropped where it was and the claim finds none, or it moves as it was and is left to that unit, never counted and kept. The owner tests in `src/runtime/state_change/keys_tests.rs` play a unit in which the task of one branch ends beside the statement, or had ended before it: the page names the branch while its keys are still there, leaves it alone once another lifetime of its key began, and changes no branch a second time. One of them holds the unit for a commit: the page asks no branch for anything until the hold ended. |
 | Relay subscription definitions (`src/runtime/relay_subscription.rs`) | `shuttle_an_attachment_racing_a_redefinition_is_refused_or_closed_by_it` races a subscriber's attachment against a redeclaration of the relay with a field that became sensitive: the attachment is refused, or the redeclaration closes the receiver it attached, so no subscriber describes rows by a replaced definition. |
 | Memory class order (`src/runtime/materialized_snapshot_tests.rs` and `src/application/observation/inspection_pages_tests.rs`) | `shuttle_a_transferred_open_and_a_state_read_holder_that_needs_bulk_both_end` opens a container another node transferred beside work that holds the whole state-read class and then needs the whole bulk class, and `shuttle_a_census_read_and_a_state_read_holder_that_needs_bulk_both_end` runs a state read that keeps a census beside the same work. Whichever takes room first, both end with every charge returned: neither holds bulk memory while it waits for state-read room, and the read never waits for room of a class while it holds part of it. |
 | Restores beside each other (`src/runtime/window_state/restore_tests.rs` and `src/runtime/state_replication/unit_restore_tests.rs`) | `shuttle_windows_restored_beside_each_other_all_end` restores three windows, and `shuttle_relays_prepared_beside_each_other_all_end` prepares two relays of two units each, in a state-read class that holds one window or one unit. Whichever takes room first, every window and every unit restores whole and every charge is returned: no restore waits for room of the class while it holds part of it. The first check fails under a window that takes each section's share as it opens the section, and the second under a prepared unit that keeps the room it was opened in. |
@@ -4427,34 +6213,59 @@ A family of names means each member runs independently through the recipe.
 | Client producer credit (`src/application/session/producers_shuttle_tests.rs`) | `shuttle_a_credit_waiting_for_room_racing_its_producers_release_hands_its_pump_one_outcome` races a credit waiting for room in a full `intake` pool against room freeing and the producer's release: the pump receives one outcome, a charge of exactly the credit's bytes or none, and the pool gets every byte back. `shuttle_a_credit_whose_pump_stops_returns_its_memory_whichever_comes_first` races the same wait against the pump's stop: a charge that finds the pump gone, or is dropped with its queue, returns its bytes. |
 | Assignment authority and state updates (`src/runtime/state_store_shuttle_tests.rs`, `materialized_state.rs`, `kafka_offset_state.rs`, `kafka_offset_state/unit_originator.rs`) | `shuttle_a_rebind_yields_until_the_operation_admitted_under_its_replaced_binding_finishes` and `shuttle_no_operation_admitted_under_a_superseded_binding_outlives_its_superseding_rebind` fence admitted work even when generations reuse an even or odd counter. `shuttle_snapshot_installation_never_overlaps_origination_or_a_capture` keeps exclusive installation apart from originators and captures. `shuttle_an_originator_update_proceeds_while_the_assignment_barrier_is_held` and `shuttle_a_committed_offset_proceeds_while_the_assignment_barrier_is_held` keep ordinary admitted updates, and a commit's wait for its replica quorum, independent of a capture's barrier. `shuttle_a_kept_unit_commits_through_every_rebind_of_its_offsets` has a unit that keeps running hold the successor of every rebind before that rebind's barrier is released, so no commit of it is refused, and `shuttle_a_stopped_unit_never_replaces_what_its_successor_committed` keeps a unit no rebind hands a successor refused. |
 | ACK tree (`src/runtime_ack.rs`) | The `shuttle_tests` checks `concurrent_attachment_and_final_ack_leave_exact_tracking`, `concurrent_wait_and_active_ack_exempt_the_remaining_root`, `concurrent_wait_release_and_completion_leave_no_tracking`, `attachment_losing_its_reservation_to_completion_resolves_no_share`, `attachment_losing_its_reservation_to_completion_parks_no_share`, `wait_release_racing_the_last_active_ack_holds_domain_and_ingestor_handoff_once`, `attachment_racing_the_last_active_share_into_wait_publishes_one_active_share`, and `parked_remote_progress_survives_a_racing_heartbeat_and_resumes_once` keep pending, active, and handoff counts exact across attachment, `REQUIRED WAIT`, and remote progress. `concurrent_success_and_failure_choose_one_terminal_transition`, `fan_out_across_ingestors_with_a_failing_root_resolves_each_root_once_with_exact_counts`, and `parked_and_fanned_out_roots_hold_exact_counts_at_every_quiescent_point` require one terminal result per root, one observed completion, and zero outstanding counts after resolution. `a_confirmed_root_stays_counted_until_its_owner_confirms_and_releases_once` races a confirmed root's resolution with its owner taking the resolution and dropping its completion: a resolution the owner holds keeps the root counted and counted as confirming, and the counts, the confirming one included, are released exactly once, after both. |
+| Older acknowledgement roots (`src/runtime_ack/older_roots.rs` and `src/runtime_ack/older_roots/shuttle_tests.rs`) | `shuttle_the_wait_ends_with_the_last_older_root_while_newer_ones_begin` finishes the root a wait is for while others begin, one of which stays: the wait ends once the older root finished and never before. `shuttle_a_root_of_an_ended_wait_wakes_the_next_one` withdraws a wait at any moment and lets a root that joined it finish: the next wait counts that root as an older one and ends. `shuttle_roots_that_park_beside_a_wait_keep_every_count_exact` parks and finishes roots on both sides of a wait: the tracker's counts and the group's stay exact, and a wait that accepts parked roots ends although one stays parked. |
 | Forwarded acknowledgement sweep (`src/runtime/remote_dispatch_shuttle_tests.rs`) | `shuttle_a_terminal_outcome_racing_the_final_sweep_resolves_the_share_once` races the receiver's terminal outcome against the sweep that gives up a forwarded share whose receiver run ended: exactly one of them removes it, and the root delivers that one's outcome. `shuttle_a_report_racing_the_sweep_of_an_ended_run_never_keeps_its_share` races a report against the same sweep: whether the report reached the share first or found it removed, the sweep fails the share of an ended run once. `shuttle_a_first_claim_racing_a_sweep_is_counted_by_that_sweep_or_the_next` registers and admits a share of an already ended run beside a sweep, which gives it up or leaves it to the next sweep, which does. `shuttle_a_sweep_waits_for_no_position_a_side_has_not_claimed` holds an unclaimed position's guard while a sweep and a report complete, and the share of a live run stays pending. `shuttle_retained_deliveries_keep_their_policy_and_late_sweeps_skip_missed_ticks` races a longer installed policy against the sweeps of a delivery that never reports admission, which still ends at the admission bound it captured. |
-| Entity gate and node quiesce (`src/runtime/entity_gate_shuttle_tests.rs`) | `shuttle_an_entity_gate_hold_fences_every_relay_and_admits_no_work_until_it_is_released` requires admitted work to drain before quiescence and prevents new admission while closed. `shuttle_a_work_item_parked_for_materialized_state_is_never_missing_from_a_drain` and `shuttle_every_node_quiesce_gauge_withdraws_exactly_what_it_contributed` keep parked, buffered, and branch work counted without underflow and back to zero. `shuttle_every_engagement_waiter_wakes_and_exactly_one_release_takes_the_hold`, `shuttle_a_hold_dropped_before_its_fence_completes_reopens_every_relay_it_engaged`, and `shuttle_a_failed_engagement_wakes_every_waiter_with_its_failure` cover release, drop, and failure. `shuttle_releasing_an_ownership_handoff_wakes_every_waiter_frozen_by_it` holds release-before-wake; `shuttle_an_ownership_handoff_freeze_observation_registers_before_its_read` holds register-before-read against that release. `shuttle_taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused` races the coordinator that takes a planned move's hold up with the deadline that ends a hold nobody took up: the hold is kept past the deadline or refused, never both, and its release always ends the task that waits for its end. `shuttle_an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release` races the releases and reconciliations that ask for the end of a settled hold with its coordinator taking it up: one of them waits for that end, and the hold lasts until it is released. A stopping runtime ends a lease through the same exact-instance release and an interrupted engagement through the same failure that these checks cover; `runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop` and `runtime_shutdown_ends_an_engagement_still_waiting_for_its_relays` cover that teardown reaches them, and `a_stopped_runtime_refuses_a_new_entity_gate_engagement` that a stopped runtime engages nothing. |
+| Acknowledgements on their way (`src/application/domain_stop/drain/shuttle_tests.rs`, `src/runtime/domain_stop/shuttle_tests.rs`, `crates/interconnect/src/connection/incoming/shuttle_checks.rs`) | `shuttle_a_stop_rests_only_once_the_source_of_a_delivered_record_confirmed_it` passes one row from the node of its ingestor to the node of its emitter, or lets a retry there deliver it, and passes its acknowledgement back, through the production roots, work counts and receive queue, while the owner's release, confirming and settling steps ask both nodes at once. Each schedule picks a party that takes long, or none: the watch that sends the outcome, the receive queue, the application, the source or the settling question. When the production rest rule lets a round rest, the ingestor has confirmed the row, unless the retry still holds it. The check fails when a settling step reads before the application applied what had arrived, when a forwarded row's root releases its counts as it resolves, and when the motion leaves out the acknowledgements that resolved. `shuttle_a_stops_view_never_overlooks_an_acknowledgement_on_its_way` reads views while a holder answers for its row and lets go of it, and requires every quiet view to follow the confirmation. `shuttle_a_stops_view_never_overlooks_a_batch_a_graph_node_takes_from_its_relay` lets a graph node take a batch from its relay while a view reads, and requires the view to find the batch at one of the two; it fails when the view reads the graph nodes first. `shuttle_a_view_finds_a_forwarded_row_gone_only_once_the_node_answered_it` delivers a forwarded row to a relay with and without a consumer, and requires that nothing sets out from the node after a view found the row gone. `shuttle_a_wait_ends_only_after_everything_that_had_arrived_was_applied` and `shuttle_a_wait_ends_when_the_applications_end_goes` hold the receive queue's wait against senders and an application that run at the same time. |
+| Entity gate and node quiesce (`src/runtime/entity_gate_shuttle_tests.rs`) | `shuttle_an_entity_gate_hold_fences_every_relay_and_admits_no_work_until_it_is_released` requires admitted work to drain before quiescence and prevents new admission while closed. `shuttle_a_work_item_parked_for_materialized_state_is_never_missing_from_a_drain` and `shuttle_every_node_quiesce_gauge_withdraws_exactly_what_it_contributed` keep parked, buffered, and branch work counted without underflow and back to zero. `shuttle_every_engagement_waiter_wakes_and_exactly_one_release_takes_the_hold`, `shuttle_a_hold_dropped_before_its_fence_completes_reopens_every_relay_it_engaged`, and `shuttle_a_failed_engagement_wakes_every_waiter_with_its_failure` cover release, drop, and failure. `shuttle_releasing_an_ownership_handoff_wakes_every_waiter_frozen_by_it` holds release-before-wake; `shuttle_an_ownership_handoff_freeze_observation_registers_before_its_read` holds register-before-read against that release. `shuttle_taking_up_a_hold_as_its_deadline_ends_it_either_keeps_it_or_is_refused` races the coordinator that takes a planned move's hold up with the deadline that ends a hold nobody took up: the hold is kept past the deadline or refused, never both, and its release always ends the task that waits for its end. `shuttle_an_asked_end_is_asked_once_and_leaves_the_hold_to_its_release` races the releases and reconciliations that ask for the end of a settled hold with its coordinator taking it up: one of them waits for that end, and the hold lasts until it is released. `shuttle_a_batch_passing_between_moved_junctions_is_taken_in_before_the_freeze` races a planned move's drain with a batch that leaves one moved junction, passes through the relay the hold leaves open and reaches the next one: whichever of the relay, the second junction's queue and its work holds the batch, the drain sees it, and both junctions freeze only after it was taken in. `shuttle_a_timer_racing_the_freeze_leaves_no_batch_at_a_frozen_junction` lets a timer of the first junction fall due as the drain settles: either the junction sees its freeze and leaves the timer alone, or the drain lifts the freeze until the second junction has taken in what the timer released. `shuttle_a_wait_for_the_end_of_a_hold_registers_before_its_read` holds register-before-read for the wait with which a destination's preparation for the leader waits until a hold a former coordinator left over the same unit has ended. A stopping runtime ends a lease through the same exact-instance release and an interrupted engagement through the same failure that these checks cover; `runtime_shutdown_ends_an_entity_gate_lease_held_past_its_stop` and `runtime_shutdown_ends_an_engagement_still_waiting_for_its_relays` cover that teardown reaches them, and `a_stopped_runtime_refuses_a_new_entity_gate_engagement` that a stopped runtime engages nothing. |
+| Commands that wait for other commands (`crates/interconnect/src/connection/stream_slots/branch_ownership_shuttle_checks.rs`) | Each check lets two nodes ask each other over the production stream slots until every slot they ask on is taken, while whoever has to answer needs a command of its own first. `shuttle_two_owners_publish_to_each_other_while_placements_hold_every_shared_stream` sends the owners' news to their followers, `shuttle_two_owners_claim_keys_from_each_other_while_placements_hold_every_shared_stream` has the two partitions take keys over from each other, each step of which is answered only after such news, and `shuttle_two_processors_claim_keys_from_each_other_while_they_report_activity` sends claims on processor state whose holders report activity first. Every request is answered in every schedule. With one group of slots for all of them, each check ends with every task waiting, which Shuttle reports as a deadlock. |
+| Followers of a parametrizer partition (`src/runtime/parametrizer_partition/followers.rs`, `follower_round_shuttle_tests.rs`) | `shuttle_late_news_of_rounds_cut_short_never_takes_back_later_news` cuts two rounds of a partition owner's news short once a change has left the owner's node or the pages of a complete table are on their way, and completes two more rounds while what is left of the first two arrives at any point. After each complete round the follower's view equals the owner's table, and nothing that arrives later changes it. `shuttle_a_follower_that_runs_its_first_graphs_is_never_left_behind` lets a follower's node, which ran no graph, begin to run graphs and read the owner's table by itself during two rounds. No round fails, the follower ends with the owner's present table wherever the start falls, and the owner's own look finds out that it runs graphs. |
+| Entry point branch retirement (`src/runtime/branch_runtime/retirement_shuttle_tests.rs`) | `shuttle_a_lifetime_its_partition_ends_while_a_dispatch_delivers_it_refuses_no_batch` races a parametrizer partition's publication, which ends a key's branch lifetime and creates the key anew, against the production entry point supervisor, the dispatches it starts for the key's rows and the relay's reader. Whichever comes first, no row's acknowledgement fails, and every row reaches the relay once, in order: a dispatch that still delivers the old branch keeps its row and the rows queued behind it, and the supervisor ends the branch only once no dispatch holds it. |
+| Entity gate drain (`src/runtime/entity_gate/drain/shuttle_tests.rs`) | `shuttle_an_alteration_drains_a_row_its_branch_takes_in_after_a_flush` and `shuttle_a_planned_move_drains_a_row_its_branch_takes_in_after_a_flush` race the production drain with a supervisor that hands a counted row to its branch task, and with that task's registration for force flushes. Whatever flush the branch answers before it holds the row, another one follows and the drain ends. |
 | Interconnect slots and membership (`crates/interconnect/src/connection/stream_slots/shuttle_checks.rs`, `request/shuttle_checks.rs`) | `management_drain_stops_leasing_and_waits_for_every_leased_slot`, `commands_drain_stops_leasing_and_waits_for_every_leased_slot`, `replication_drain_stops_leasing_and_waits_for_every_leased_slot`, `bulk_drain_stops_leasing_and_waits_for_every_leased_slot`, and `relay_drain_stops_leasing_and_waits_for_every_leased_slot` keep partition and subquota reservations isolated, forbid leases after drain starts, and wait for every lease to return. `racing_registrations_lose_no_handler_and_publish_each_name_once` prevents a lost handler registration and duplicate name. `a_membership_change_between_a_callers_check_and_its_wait_is_never_lost` prevents a missed discovery wakeup. |
 | Peer runs (`crates/interconnect/src/connection/relay_owner.rs`, `relay_owner_tests.rs`) | `shuttle_a_wait_for_a_runs_end_is_never_missed_when_its_next_run_binds` and `shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_peer` race a delivery's wait for the end of the receiver run that admitted it against the transport republishing the peer runs twice, as it does: once for another connection to the same run, which wakes the wait without ending it, and once for the run's end, a connection binding the receiver's next run or membership retiring the receiver. The wait registers before it reads the published runs, so the republication that ends its run always wakes it, and it never ends while that run is still bound. |
 | Shutdown (`src/application/shutdown.rs`) | `shuttle_racing_stop_requests_accept_exactly_one` retains the first stop request. `shuttle_phases_only_advance_and_every_completion_waiter_observes_the_one_outcome` keeps the order of the phases and of terminal teardown's steps, and one completion. `shuttle_what_the_runtime_stop_relies_on_ends_only_after_it_and_every_step_wait_ends` moves terminal teardown through its steps beside a task that waits for the signal that ends what the runtime's stop relies on and one that waits for the end of each step: the signal is never observed before the runtime's step has ended, and no wait for a step misses its end. |
 | Brokered emitter confirmation window (`crates/connector/src/confirmation_window_shuttle_tests.rs`) | Each check hands records to the production `ConfirmationWindow` while broker tasks answer them concurrently through channels of their own, each recording when its answer could be read, and the check notes which answers were given before the publish began to end. `shuttle_a_failure_settles_every_answer_its_broker_gave_before_it` ends the publish with the driver's failure: every record whose answer was given before it is delivered or rejected as answered, and a failed answer leaves its record unresolved. `shuttle_answers_racing_a_full_window_settle_each_record_exactly_once` hands five records through a window of two whose answers arrive in any order: the window holds fewer than two answers after each hand-over, and every record is settled exactly once as its answer says. `shuttle_an_expired_oldest_settles_the_answers_given_before_it` lets a check-triggered timeout expire the publish's deadlines at any point among the answers, which a Shuttle timeout does before it polls the answer: a missed deadline still settles every answer given before it, the oldest's own included. `shuttle_a_failed_oldest_answer_settles_the_younger_answers_given_before_it` ends the publish with the oldest's failed answer and still settles a younger answer given before the end. `shuttle_driver_backpressure_settles_below_max_in_flight` hands five records through MAX eight with a driver capacity of two, requests the oldest answer on demand as that capacity fills, and checks exact complete settlement and the driver-capacity bound while broker answers race those waits. `shuttle_a_give_up_settles_every_answer_its_driver_gives` ends the publish with the driver's failure through `fail_once_given_up`, with no deadline passing, while each broker task answers before or after the give-up: every record is settled exactly once as its answer says, and both confirmed records are delivered. `shuttle_an_expired_give_up_settles_the_answers_given_before_it` lets a check-triggered timeout expire the give-up's bound at any point among the answers: every answer given before the give-up began is still settled, and none twice. |
 | Kafka producer retention (`crates/connectors/kafka/src/topic/delivery_shuttle_tests.rs`) | `shuttle_the_count_holds_every_record_until_its_report_is_served` hands three records to a task that serves their delivery reports as librdkafka's polling thread does, counting after each hand-over: no count exceeds the records handed over or misses a record whose report was not yet being served, and the count returns to zero once every report was served. `shuttle_a_publish_that_reads_a_report_finds_its_record_no_longer_retained` serves a confirmed record's report while the publish awaits it: a publish that reads the report never finds the record still counted. `shuttle_a_finish_waits_for_the_last_report_and_no_longer` starts a finish's wait before, while or after a task serves the reports of three records: the wait ends, and only once every report was being served and the count is zero. `shuttle_a_finish_after_one_that_stopped_waiting_is_woken_by_the_last_report` drops a wait it polled once before it starts the next, which still ends with the last report. |
+| Kafka control turn and read holds (`crates/connectors/kafka/src/topic/ingestor_control_shuttle_tests.rs`; `crates/connectors/kafka/src/topic/ingestor_control.rs`, `ingestor_allowance.rs`) | `shuttle_a_cancelled_read_leaves_its_rebalance_ordered_before_the_next_read` drops a read while a worker applies the rebalance it took: the next read waits for that native change and submits no second one. `shuttle_a_hold_or_read_stopped_anywhere_leaves_the_next_read_no_paused_partition` lets the host stop a hold, a read and a second hold at any point while the group moves one partition away and returns it beside another: a hold polls its consumer only while every assigned partition is paused, and the read after the last hold finds none paused. `shuttle_a_hold_pauses_anew_after_a_rebalance_whose_failure_nobody_saw` adds a driver that refuses the pause of the last assignment, which a stopped hold does not see: the next hold pauses again before it polls. `shuttle_a_hold_pauses_anew_after_an_acknowledgement_ended_a_failed_rebalance` finishes that rebalance on behalf of an acknowledgement between the holds, and the next hold still pauses again. The fake driver keeps a partition paused through its revocation, as librdkafka does; the broker, the native calls and the wakes are outside the claim. |
 | MQTT read cancellation (`crates/connectors/mqtt/src/topic/ingestor_shuttle_tests.rs`; `crates/connectors/mqtt/src/topic/ingestor.rs`) | `shuttle_a_cancelled_read_hands_over_every_publish_the_broker_delivered` lets the host cancel an MQTT read at any point while a broker task delivers two publishes, or three that fill the batch, into the connection through the ingestor's publish seam, which retains the reply of an interrupted wait for the next read. Every publish the broker delivered reaches the host exactly once and in order, from the read or from the connection's next read, and a batch that is not full ends only because the host cancelled it. `shuttle_a_read_whose_batch_timeout_races_the_cancellation_hands_over_every_publish` also lets a clock expire the batch timeout at any point: every publish still reaches the host exactly once. The first check fails under a gathering that ignores the host's cancellation until its batch timeout passes. |
 | MQTT ingestor connection (`crates/connectors/mqtt/src/topic/ingestor/driver_shuttle_tests.rs`; `crates/connectors/mqtt/src/topic/ingestor/driver.rs`) | The fake event loop supplies an ordered stream and writes requested acknowledgements. `shuttle_an_acknowledgement_returns_once_the_loop_wrote_every_acknowledgement_it_requested` confirms all writes. `shuttle_an_acknowledgement_stays_writable_while_reads_are_paused` holds a later publish in the fake broker stream, writes the first acknowledgement and reads the remaining publishes in order. `shuttle_a_cancelled_demand_reuses_its_reply` withdraws then resumes interest while a publish arrives. `shuttle_admitted_publishes_keep_order_while_the_first_acknowledgement_is_written` verifies stream order, and `shuttle_an_acknowledgement_whose_connection_ends_fails_with_the_loss` checks the typed connection failure or confirms a completed write. `shuttle_a_cancelled_discard_preserves_acknowledgement_and_batch_order` requires acknowledgements in order and a single size outcome across cancellation. The grant and refusal checks read publishes that precede the subscription answer. |
 | SQS receive cancellation (`crates/connectors/sqs/src/queue/ingestor_shuttle_tests.rs`; `crates/connectors/sqs/src/queue/ingestor.rs`) | `shuttle_a_cancelled_read_hands_over_every_message_its_receives_took` lets the host cancel an SQS read at any point while a service task answers its receives through the ingestor's receive seam: a receive that brings a message, or one that brings nothing and a second that brings a message. Every message the service took off the queue for a receive reaches the host, and a cancelled read sends at most the one receive it had already decided to send. `shuttle_a_cancelled_read_waits_for_an_unanswered_receive_only_until_its_budget` lets a service take the read's receive and never answer it while the host cancels the read and a clock expires its deadlines at any point: the read ends only after the host cancelled it, with the typed unanswered-receive failure, or interrupted before it sent a receive. The first check fails under a read that abandons the receive it has in flight when the host cancels it. |
 | TLS trust shared by a client's connections (`crates/connector/src/tls/replacement_ca/shuttle_tests.rs`; `crates/connector/src/tls/replacement_ca.rs`) | `shuttle_connections_opening_at_once_never_share_the_trust_of_another_reading` opens two connections at once of one TLS client that reads its host's trust store for each of them, one that read the store before it changed and one after, at any point of their readings' publication. Whichever finding is published pairs a configuration with the anchors it was made from, each connection keeps a configuration of its own reading, and a later connection that reads the store as it is now shares only a configuration of those anchors. The publication is one complete immutable value that a connection compares with its own reading, so a finding that loses the race costs the next connection one more configuration and never another store's trust. Reading the store, rustls and the handshake are outside the claim; the owner tests replace a child process's real trust store between connections. |
 | Redis command pool minimum (`crates/connectors/redis/src/pubsub/pool_minimum/shuttle_tests.rs`; `crates/connectors/redis/src/pubsub/pool_minimum.rs`) | `shuttle_a_connection_closing_while_the_keeper_reads_its_pool_is_restored` closes one of a pool's connections and signals its keeper at any point while the production keeper reads the pool, decides and waits; `shuttle_connections_closing_together_are_all_restored` closes two of three at once, one of them possibly while a restoration is in progress. The keeper registers for the closure signal before it reads the pool, so a closure after its reading wakes the wait that follows, and the pool returns to its minimum after the last closure in every schedule; a closure the keeper slept through leaves the check waiting forever, which fails it. The scripted pool stands in for `bb8`, whose checkouts and accounting are outside the claim; the Redis owner tests run the keeper against a counting Redis stand-in. |
+| Dropping an emitter (`src/runtime/emitter_task/drop_tests.rs`) | `shuttle_a_drop_racing_a_batch_the_emitter_prepares_accounts_for_each_record_once` races a client emitter's drop and the release of a full data path against a batch whose source filter waits for that data path, on its way through the route into the emitter's buffer and a publish that waits for a consumer. Wherever the drop finds the batch, it counts each record once, the source hears each record done, a second consumer's share of it stays that consumer's to answer, and no program is left waiting for a permit. |
 | Emitter batch payloads (`src/runtime/emitter_record_writes_shuttle_tests.rs`) | `shuttle_a_retried_payload_acknowledges_each_fanned_in_member_once_after_every_emitter` and `shuttle_a_sibling_failure_resolves_each_fanned_in_member_once_despite_a_retry` fan two ingestor messages out to a batching emitter and a sibling: each ingestor acknowledgement completes once, successfully only after both emitters confirmed it, and the retry writes the retained payload's first bytes and hands the connector its envelope unchanged. `shuttle_a_cancelled_attempt_leaves_each_member_to_resolve_once` cuts an attempt short at any point and requires the next one to write only unanswered payloads and deliver each rejected member's message error once. `shuttle_a_drain_never_finds_the_emitter_empty_while_a_member_is_retained` races a drain's reads against a stalled write and the force flush that repeats it. `shuttle_a_stop_never_leaves_out_a_member_its_source_was_not_answered_for` races a stop's reads of both counts against the answers that resolve a batch one member at a time: each member the count leaves out has been answered, and the emitter never reads as holding nothing before it lets the batch go. |
-| Client ingestors (`src/runtime/client_ingestor_shuttle_tests.rs`) | `shuttle_a_batch_racing_a_quiesce_is_either_counted_by_its_drain_or_refused_undispatched` races the admission fence against an engagement and its drain: no batch is dispatched after the drain concluded. `shuttle_a_batch_racing_the_stop_is_either_counted_by_its_drain_or_refused_undispatched` races it against a domain stop's intake engagement, under a `BUFFER` mode the stop does not consult, and the stop's drain: a batch is either counted, so the drain waits for it, or refused with its root resolved, none is retained, and a stop called off admits batches again. `shuttle_a_closing_producer_answers_every_admitted_batch_once_before_its_release` and `shuttle_an_ending_endpoint_answers_every_batch_once_and_ends_its_producer_last` race a close or an endpoint end against the worker's admission reports and the batches' acknowledgements: every batch is answered exactly once, a close answers each with its real outcome before the release, and an end reports no admitted batch as not admitted and comes last. `shuttle_a_detach_racing_a_clearance_admits_only_a_cleared_batch_and_returns_its_slot` races a forwarded producer's detach against the clearance of its batch while a local producer waits for the window's one slot: the forwarded batch reaches the worker only after its clearance was recorded, and the local batch is admitted whichever comes first, so no slot leaks. `shuttle_an_end_racing_clearances_reports_a_batch_not_admitted_exactly_when_the_worker_never_took_it` races an endpoint end against the clearance of two batches while the worker holds the first without reporting it: each batch is answered once, not admitted exactly when the worker never took it, whether it was still being cleared or cleared and waiting for the worker, and of unknown outcome when it did. |
+| Client ingestors (`src/runtime/client_ingestor_shuttle_tests.rs`) | `shuttle_a_batch_racing_a_quiesce_is_either_counted_by_its_drain_or_refused_undispatched` races the admission fence against an engagement and its drain: no batch is dispatched after the drain concluded. `shuttle_a_batch_racing_the_stop_is_either_counted_by_its_drain_or_refused_undispatched` races it against a domain stop's intake engagement, under a `BUFFER` mode the stop does not consult, and the stop's drain: a batch is either counted, so the drain waits for it, or refused with its root resolved, none is retained, and a stop called off admits batches again. `shuttle_a_closing_producer_answers_every_admitted_batch_once_before_its_release` and `shuttle_an_ending_endpoint_answers_every_batch_once_and_ends_its_producer_last` race a close or an endpoint end against the worker's admission reports and the batches' acknowledgements: every batch is answered exactly once, a close answers each with its real outcome before the release, and an end reports no admitted batch as not admitted and comes last. `shuttle_a_detach_racing_a_clearance_admits_only_a_cleared_batch_and_returns_its_slot` races a forwarded producer's detach against the clearance of its batch while a local producer waits for the window's one slot: the forwarded batch reaches the worker only after its clearance was recorded, and the local batch is admitted whichever comes first, so no slot leaks. `shuttle_an_end_racing_clearances_reports_a_batch_not_admitted_exactly_when_the_worker_never_took_it` races an endpoint end against the clearance of two batches while the worker holds the first without reporting it: each batch is answered once, not admitted exactly when the worker never took it, whether it was still being cleared or cleared and waiting for the worker, and of unknown outcome when it did. `shuttle_a_stop_counts_an_admitted_batch_until_its_rows_are_in_the_graph` runs the production admission of one batch, from its validation to the ingestor's route, while a stop holds the domain's intake and reads the node until nothing is in motion there: by then the rows of a batch it let in have entered the graph, and no row of a refused one ever does. `shuttle_an_enforced_stop_answers_every_batch_a_worker_has_once_and_leaves_none_in_hand` runs the worker with two batches of one producer and a route that has no room, so nothing but the unit's cut ends the way of an admitted batch into the graph, while the teardown of an enforced stop ends the unit: every batch is answered exactly once, none as completed, none stays counted, and no row enters the graph afterwards. |
+| Endpoint requests and a stop (`src/runtime/ingestors/endpoint_shuttle_tests.rs`) | `shuttle_a_stop_counts_a_request_let_in_before_it_until_its_row_is_in_the_graph` sends one request through the published route of a composed HTTP endpoint ingestor, in each mode, while a stop holds the domain's intake and reads the node until nothing is in motion there: by then the row of a request it let in has entered the graph, and a request that is refused leaves none. The route withholds the row's acknowledgement throughout, so a request that stayed counted until its acknowledgement would keep the stop from coming to rest. `shuttle_a_stop_counts_a_replayed_request_until_its_row_is_in_the_graph` does the same for a request a pause kept, which the ingestor replays while the stop arrives. `shuttle_an_enforced_stop_answers_a_request_in_hand_and_lets_none_of_it_in_afterwards` and `shuttle_an_enforced_stop_answers_a_replayed_request_and_lets_none_of_it_in_afterwards` send the same requests to an ingestor whose route has no room and run the teardown of an enforced stop at any point: the sender hears that the outcome is unknown or that nothing took the request in, the request no longer counts, and no row of it enters the graph afterwards. |
+| An enforced stop and a unit's source (`src/runtime/ingestors/enforced_stop_shuttle_tests.rs`; `src/runtime/ingestors/connector.rs`, `src/runtime/ingestor_start.rs`) | `shuttle_an_enforced_stop_ends_a_composed_unit_with_a_payload_it_read` composes a unit through the production path, under an acknowledged and an unacknowledged mode, hands it one payload while its route has no room, and runs the teardown of an enforced stop at any point. Nothing but the unit's cut ends the payload's wait, so the teardown would never return without it. The unit closes its connector once, the payload no longer counts, and no row of it enters the graph afterwards. `shuttle_an_enforced_stop_ends_a_composed_unit_with_a_payload_a_pause_retained` does the same for a payload a pause retained, which the unit replays while the stop arrives. |
 | Rust client submission slots (`crates/client-core/src/producer/slots_shuttle_tests.rs`) | `shuttle_a_wait_racing_its_resolution_takes_the_outcome_once_and_returns_the_credit`, `shuttle_a_cancelled_wait_loses_neither_the_outcome_nor_the_credit`, and `shuttle_a_release_racing_its_resolution_returns_the_credit_exactly_once` race a submission's resolution against the application's wait, an aborted wait followed by a new one, and a release: the outcome is taken at most once, a cancelled wait leaves it retrievable, and the credit comes back exactly once. |
 | Rust client attachment recovery (`crates/client-core/src/producer.rs`, `consumer.rs`) | `shuttle_close_fences_a_producer_restore_started_on_the_same_exchange` and `shuttle_close_fences_a_consumer_restore_started_on_the_same_exchange` race close against beginning restoration. `shuttle_close_fences_a_producer_restore_interrupted_by_another_loss` and `shuttle_close_fences_a_consumer_restore_interrupted_by_another_loss` race close against another loss while restoring. Each check uses the production lifecycle owner and requires the final phase to remain closed, with subsequent restoration refused. `shuttle_a_reply_racing_the_end_of_its_exchange_reports_the_gap_once` races a consumer's reply against the end of its exchange: the interruption is reported once, whichever observes the end first. `shuttle_a_read_parked_while_its_consumer_closes_does_not_outlive_the_close` races a read that parks for delivery against the close: the read ends with the close. `shuttle_a_submission_racing_its_producers_end_observes_the_end` races a submission's wait against its producer's end, and `shuttle_a_reader_racing_a_reported_gap_takes_it_without_another_change` (`subscriptions.rs`) races the application's next read against a subscription event the follower reports: each waiter subscribes before it reads, so neither waits for a later change. |
+| Rust client unsent batches (`crates/client-core/src/producer.rs`, `producer/unsent_shuttle_tests.rs`) | `shuttle_a_batch_racing_the_loss_of_its_session_follows_its_producer` races two submissions against the loss of their session and the restoration of their producer on another exchange. Losing a session takes fewer steps than sending a batch, so each schedule chooses how many frames the first server reads before the loss; it also chooses whether that server admits every batch or refuses the first one because the ingestor moves away or because the producer is ending. Each batch ends completed, having entered the graph of one server once, or of unknown outcome, having been sent on the lost exchange and never on the new one: no batch is reported not admitted while its producer goes on. `shuttle_a_close_racing_the_restoration_ends_the_unsent_batch` races the application's close against the same loss, starting it before the loss, after it, during the restoration or after that: the batch always ends, and neither server admitted one that is reported not admitted. A sleep passes at once in the model, so the model takes the producer through its restoration itself, under the client's reconnect lock. The owner tests in `tests/producers.rs` and `tests/session/unsent_batches.rs` cover the recovery a waiting batch starts, the order in which a new session restores, and a restoration whose caller stopped waiting for it. |
 | Rust client exchange ending (`crates/client-core/src/exchange.rs`, `exchange/shuttle_tests.rs`) | `shuttle_a_closed_request_registry_ends_its_silent_reader` races the production frame reader and a subscription event waiter against closing the request registry. The open registry alone owns its closure sender. Its reader registers once before waiting for frames, so closure before registration or during a silent transport wait ends the reader and wakes the event waiter without a transport frame. The reader finishes routing before ending that exact generation. No request-registry lookup is added per row or frame; the observer lives with the reader. |
 | Rust client domain clock restoration (`crates/client-core/src/domain_clock.rs`) | `shuttle_a_detach_racing_a_restoration_leaves_no_attachment_of_its_clock` races a detach of an interrupted clock against the production restoration decision, with a modeled session that serves both in the order it receives them and applies each reply through the production owner: once the detach is answered the session holds no attachment of the clock and the client does not follow it, whether the restoration attached first, waited for the detach, or found the clock released. `shuttle_a_reader_racing_the_end_of_its_session_reads_the_interruption_before_restoring` races the end of the session holding an attachment against the production decision of a reader waiting for clock events, which registers for the next change and then decides under one lock between an unread event, a restoration and a wait: the reader reads the interruption, found unread or after the end woke it, and never decides to restore the clock while the interruption is unread. It fails under a decision that reads the unread events and the clocks awaiting restoration under two acquisitions, which lets the end land between them. |
 | Rust client subscription restoration (`crates/client-core/src/subscriptions.rs`) | `shuttle_a_restoration_ended_for_good_racing_a_deletion_releases_the_name` races the application's deletion of a subscription against the production owner ending its restoration for good, as the restoration follower does when the server refuses it because its relay is gone or was redefined: whichever lands first, the deletion never asks the server about a subscription nothing opened, the deleted subscription leaves no event for the application, and its name opens again once the deletion completes. |
+| Partition transitions of a parametrizer (`src/runtime/parametrizer_partition/transition_shuttle_tests.rs`) | `shuttle_a_partition_leaving_its_transition_never_refuses_a_late_claimant` races a partition owner that the retired count keeps, as it leaves the transition, against a claimant that locates a key, reads the catalog, releases and forgets. `shuttle_a_partition_set_aside_by_a_retirement_never_refuses_a_late_claimant` races the same claimant against a partition the retired count drops, whose service moves from the installed ones to those set aside. Every step finds the partition and hears that it holds nothing, wherever the end lands, and no step drains or removes a branch the partition keeps. `shuttle_a_claim_never_takes_the_branch_an_older_record_got` races an older record of an inherited key against a claimant that takes the key over from the record's partition and repeats its forget: the record is refused while the key waits to be forgotten, and the branch it gets otherwise is neither given away nor forgotten. `shuttle_a_key_taken_over_around_a_pause_is_in_one_of_the_two_copies` races the maintenance of a partition, which has one key to take over and still owes the forget of another since before it restarted, against a pause and the copies of both partitions. The former partition is copied beside the takeover and once more after it: each time its copy and the new partition's have both keys between them, and after the resume each key is in its new partition alone. `shuttle_a_key_demanded_around_a_pause_is_in_one_of_the_two_copies` does the same with a record that asks for the key. |
+| Settled claims and confirmed forgets of moved keys (`src/runtime/processor_partition_moves_shuttle_tests.rs`, `src/runtime/relay_forget_shuttle_tests.rs`) | `shuttle_a_claimed_keys_input_and_forget_follow_a_stored_lifecycle_that_names_it` races two claims against the saves they wait for: a claimed key's input runs, and its holder is asked to forget the key, only once a stored lifecycle of the claimant names it. `shuttle_a_forget_is_confirmed_only_once_the_stored_lifecycle_no_longer_names_its_key` races two requests to forget two keys, one of which both requests name, against the saves they wait for and the holder's own snapshot: both requests are confirmed, neither while the stored lifecycle names one of its keys, and a key stays in the published holdings for as long as the stored lifecycle names it. `shuttle_a_materialized_holder_confirms_a_forget_only_once_the_stored_rows_lack_its_row` holds a relay's rows and its checkpoint writer, which saves when it is asked and on its interval, to the same. `shuttle_a_planned_move_captures_no_row_whose_forget_its_materialized_holder_confirms` races a forget of several rows with a planned move of the holding relay unit: the captured rows lack every row of a confirmed forget and hold every row of a refused one, nothing changes them while the move holds the unit, and a refused forget is taken once the move is given up. |
+| Rows that move between a materialized relay's units (`src/runtime/relay_state_task_tests.rs`, `src/runtime/materialized_partition_moves.rs`) | `shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies` runs the state tasks of two units, of which one takes two rows over from the other, one of them for a record, against a pause and the copies of both units. The former unit is copied beside the takeovers and once more after the demanded row moved: each time its copy and the new unit's have both rows between them, and after the resume the new unit alone holds both. `shuttle_a_claimed_row_is_forgotten_whenever_its_node_stores_it` races a node that stores revision after revision and offers each to the replicas, the claimed row in the last one, against the unit that installs the row and then waits: the unit goes on in every order and has the row's holder forget it. |
 | Relay branch following (`src/runtime/relay_branch_following_shuttle_tests.rs`, `src/runtime/relay_state_task_tests.rs`) | `shuttle_an_observer_reads_every_table_publication_whole_and_never_an_older_one` races a parametrizer partition's publications, which create a branch, remove one and create it again, against an observer that reads the node's table throughout: every read is a table the owner published whole and never older than one the observer read before. `shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_removed` races the publication of a branch's removal against the relay owner's fan-out of a batch of that branch: once the owner has followed the removal it holds no part of the branch, and the branch's channels on the node have ended, whether the batch made a part the removal ended or came after the removal and ended its own channels. `shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed` races the same removal against a materialized relay unit's write of the branch's row: once the unit has followed the removal it holds no row of the branch. |
+| Moving parametrizer partition (`src/runtime/parametrizer_partition/planned_move.rs`, `planned_move_shuttle_tests.rs`) | `shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner` races the places of two entry points, each for a new key, against the production copy and installation of a planned move, on a source and a destination node. The first races the copy. The second starts after it, and the schedule is installed once an owner answered it, while it begins to watch the move, asks again or waits: whichever owner answers, the partition's next owner knows both branches, and a place that met the resting owner is woken by the installed schedule alone, before the hold ends. `shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` races the same two places against the copy and the release of the hold: the owner changes nothing while the move holds the copy, the owner that stays knows both branches, and a waiter no release wakes is a deadlock. Neither sends anything between nodes; the owner tests connect a second node. |
+| Handoff releases of a followed node (`src/runtime/handoff_releases.rs`, `handoff_releases_shuttle_tests.rs`) | `shuttle_a_release_reaches_a_waiter_that_joined_while_another_left` lets one waiter leave the node it follows, before the node's first answer or after it, while another joins, and then releases a hold: the later waiter learns of exactly that release, whether it joined the follower that was about to leave or started one of its own. `shuttle_a_release_reaches_a_waiter_through_a_node_that_follows_for_it` puts a node between the two, which follows the other one for the waiter and stops once it has answered, unless the next question is there by then: the waiter also learns of a release that happened while nobody followed that node. Each follower asks the next node directly; the owner tests carry the questions between two and three nodes and restart the asked one. |
+| Partition services of a failed schedule (`src/runtime/parametrizer_partition/install.rs`, `install_shuttle_tests.rs`) | `shuttle_a_service_put_back_by_a_failed_schedule_is_found_all_along` races a look for the service of a partition epoch against the rollback of a schedule that had begun the next epoch and set that service aside. The service is back in its place before it leaves the one it was set aside in, and a look that finds it in neither looks at the first place once more, so neither a question nor the partition's maintenance ever takes the partition for gone. |
 | Kafka canonical starts (`src/runtime/kafka_start.rs`, `src/runtime/kafka_offset_state.rs`) | `shuttle_a_start_racing_ownership_capture_finishes_before_the_cut_or_is_refused` exercises startup admission and capture under the same cold mutex and published ownership freeze. `shuttle_pending_start_seeds_survive_commits_acknowledgements_and_late_candidates` retains another unit's exact seed while the coordinator commits, an adopter releases its slice and a delayed initializer offers a different cut. These checks cover owner interleavings; the mutex and offer publication are outside ordinary record commits. |
-| Checkpoint replication (`src/runtime/kafka_offset_state.rs`, `src/runtime/state_replication/checkpoint_announcement_shuttle_tests.rs`) | `shuttle_a_replica_acknowledgement_racing_the_quorum_wait_is_never_missed` races a Kafka offset commit's replica quorum wait against its replica's acknowledgement: the wait registers before it reads, so the acknowledgement always wakes it, and the wait has no deadline that could end it instead. `shuttle_an_offer_racing_the_end_of_an_announcement_is_always_announced` races a second offer against the announcer of the first finding its replica caught up: the second revision is always announced and acknowledged. `shuttle_a_retired_replication_ends_its_announcer` ends an announcer whose replicated state goes away while its replica never acknowledges. `shuttle_an_announcement_racing_the_replica_wait_is_never_missed` races an owner's announcement against the replica task's synchronization and wait: an announcement that lands before the wait is kept as its permit. `shuttle_checkpoint_announcement_close_cancels_pending_dispatch` exercises the production task owner with close racing the first poll and close after dispatch starts: both cancel a dispatch that never becomes ready and release its retained announcer. |
+| Checkpoint replication (`src/runtime/kafka_offset_state.rs`, `src/runtime/state_replication/checkpoint_announcement_shuttle_tests.rs`, `src/runtime/state_replication/replica_acknowledgement_shuttle_tests.rs`) | `shuttle_a_replica_acknowledgement_racing_the_quorum_wait_is_never_missed` races a Kafka offset commit's replica quorum wait against its replica's acknowledgement: the wait registers before it reads, so the acknowledgement always wakes it, and the wait has no deadline that could end it instead. `shuttle_an_offer_racing_the_end_of_an_announcement_is_always_announced` races a second offer against the announcer of the first finding its replica caught up: the second revision is always announced and acknowledged. `shuttle_a_replica_ready_again_is_offered_the_newest_revision` races a replica that declined the owner's offers saying it is ready again against the announcer of one revision and the offer of a newer one: whichever comes first, an announcer offers the replica the newest revision after its switch, and the replica ends up holding it. `shuttle_a_retired_replication_ends_its_announcer` ends an announcer whose replicated state goes away while its replica never acknowledges. `shuttle_an_announcement_racing_the_replica_wait_is_never_missed` races an owner's announcement against the replica task's synchronization and wait: an announcement that lands before the wait is kept as its permit. `shuttle_checkpoint_announcement_close_cancels_pending_dispatch` exercises the production task owner with close racing the first poll and close after dispatch starts: both cancel a dispatch that never becomes ready and release its retained announcer. `shuttle_an_owner_that_missed_an_acknowledgement_learns_of_the_newest_copy_once_it_is_back` drops the owner from membership and names it again while its replica acknowledges a revision and installs a newer one: the owner's wait for the replica always ends, and an owner that missed the acknowledgement learns of the newer revision. `shuttle_a_stopped_replica_waits_no_longer_for_an_owner_that_never_returns` and `shuttle_a_stop_racing_the_return_of_the_owner_ends_the_acknowledgement` tell the replica to stop while its owner is away, and while it returns: the acknowledgement always ends. |
 | Snapshot task and checkpoint writer ownership (`src/runtime/state_replication/tasks_shuttle_tests.rs`) | `shuttle_a_closed_snapshot_task_owner_is_waited_for_until_every_task_has_written` races a runtime closing the production task owner against three branches: one that stops in time, one ended at its stop grace that drops what it held, and one that never tells its snapshot task anything. The wait returns only once every task has made its last write, and a task that waited for its branch alone would hang it, which Shuttle reports as a deadlock. `shuttle_a_stopping_domain_waits_for_its_own_snapshot_tasks_and_keeps_late_ones` races a domain's stop against one branch of it that stops in time, one ended at its grace, a branch of another domain that keeps running until the stop returns, and a branch of the stopping domain that appears and stops while the stop waits and removes the domain's tracker. The stop returns only once both ended branches have written and never waits for the other domain's task, which would hang it; the late task is waited for by that stop or by the next one, which fails if a stop removes a tracker a starting task joined. `shuttle_a_stopping_domain_waits_for_the_checkpoint_writers_it_tells_and_the_ones_dropped` races a domain's stop, which tells one of its placements' checkpoint writers to write, against a placement dropped without its stop, a placement a reassignment aborts, and another domain's writer that keeps running until the runtime closes. The stop returns only once the told and the dropped writers have made their last write, never waits for the other domain's writer, which would hang it, and the aborted writer never writes although its guard goes away after the abort; the closing runtime then has the other domain's writer write. The task body stands in for the write; the trackers, the token and the map's shard locks are all Shuttle's, so registration, removal and cancellation interleave under the exploration. |
-| Resolved state replication (`src/runtime/state_replication/routing_shuttle_tests.rs`) | `shuttle_state_replacement_and_retirement_fence_frames_in_flight` exercises the production routing owner: a frame can complete only on its selected lifetime, never change a successor, and cannot enter a route after retirement. ArcSwap internals remain opaque; this check covers owner use and scheduling, with no new Nervix-owned memory-ordering claim. |
+| Resolved state replication (`src/runtime/state_replication/routing_shuttle_tests.rs`) | `shuttle_state_replacement_and_retirement_fence_frames_in_flight` exercises the production routing owner: a frame can complete only on its selected lifetime, never change a successor, and cannot enter a route after retirement. `shuttle_a_route_published_as_later_owner_histories_begin_replicates_in_the_last_one` races the publication of a state's route against two later histories of its owner: whichever comes first, the state offers its checkpoints in the last one. ArcSwap internals remain opaque; these checks cover owner use and scheduling, with no new Nervix-owned memory-ordering claim. |
+| Branch publication wake (`src/runtime/published_generation_shuttle_tests.rs`) | `shuttle_a_generation_published_ahead_of_its_offer_is_always_offered` races a branch that publishes three generations ahead of their offers against the snapshot task that registers for the wake, takes the mark away and offers the newest generation: the task ends having offered the last one and never offers an older one after a newer one. A publication whose wake or mark was lost would leave the task waiting, which Shuttle reports as a deadlock. `shuttle_a_branch_change_racing_the_snapshot_task_wait_is_never_missed` races a branch task that changes its live state twice, marking it dirty, and publishes when asked, against the snapshot task that registers for the wake, reads the mark and asks for a publication while it is dirty: the snapshot task ends having had the last change published, and the last publication leaves the state clean. A missed wake would leave it waiting while the state is dirty, which Shuttle reports as a deadlock. |
+| Guest saves (`src/runtime/wasm_state_shuttle_tests.rs`; `src/runtime/wasm_state.rs`, `src/runtime/state_replication/state_sync_answer.rs`) | The checks run the production state of one WASM branch over a real store. `shuttle_guest_saves_reach_the_disk_whole_and_in_order` races three saves against the production snapshot task, a replica that asks twice and a reader of the disk: every copy is one whole save, none is older than the copy read before it, and the stop leaves the last save on the disk. `shuttle_replicas_fetch_the_save_they_were_described_while_the_guest_goes_on` has two replicas each ask for the state and fetch the revision they were described while the guest saves twice more, and neither answer replaces the copy the other is about to fetch. `shuttle_a_branch_holds_its_newest_save_and_at_most_the_one_being_written` counts the saves in the node's state memory while two replicas ask and a third leaves in the middle of its answer: never more than two, and one once every answer ended. `shuttle_an_evicted_branch_answers_its_replica_and_returns_from_its_last_save` races a branch leaving its unit against a replica's request and the key's return: the replica gets the last save, nothing of the branch stays in memory while it is away, and the returned key goes on from that save. `shuttle_a_reset_never_shows_an_ended_lifetimes_save` races a reset against a task of the lifetime it ends: the new lifetime's memory and disk only ever hold the fresh guest's first save. |
+| Stops that find an open branch question (`src/runtime/processor_unit_steps_tests.rs`, `src/runtime/route_teardown_tests.rs`, `src/runtime/branch_runtime/owner_question/shuttle_tests.rs`, `src/runtime/processor_branch_task_tests.rs`) | `shuttle_a_stop_ends_a_units_question_about_a_branch_wherever_it_waits` and `shuttle_a_stop_ends_a_routes_question_about_a_branch_wherever_it_waits` race a domain's teardown, which takes the domain's plan from the node and then tells the unit or the route to stop, with a batch whose branch the unit or the route still asks the partition's owner about. The model has no owner to ask, so every question fails and is asked again at once, and one that missed the stop would run into the check's step limit. Wherever the stop finds the question, it ends: a batch whose branch the node's table names runs, any other goes back to its source, and a route that ends no longer holds up the task that feeds it. `shuttle_a_stop_ends_a_question_the_owner_never_answers` races the same teardown, and an enforced stop, with a route's question that stays open: only the stop can end that one, so a missed stop is a deadlock. `shuttle_a_stop_ends_a_routes_wait_for_a_planned_move` races the stop of a domain whose plan is still on the node, and an enforced stop, with a route whose question every answer refuses because the partition's owner rests for a planned move. No move ends in the model, so here too only the stop can end the wait. `shuttle_a_units_end_takes_back_a_batch_that_waits_for_a_move` races the stop of a domain, and a handover or a drop, with a processor unit that set a batch aside for such a move: the unit takes the batch back once it is told to stop or to end, and not before. |
 | Removed deduplicator branch (`src/runtime/deduplicator_branch_removal_tests.rs`) | `shuttle_a_branch_keys_next_lifetime_never_sees_the_removed_branchs_keys` drives the production unit steps, dispatch and deduplicator branch task: the partition removes a branch while its key's next record arrives and a reader keeps resolving the state the node holds for the key. Whenever the removed branch ends, the next record waits for that end, the node holds neither an entry nor a route of the removed branch once the unit applied the removal, the next branch remembers its own record alone, and no publication shows one lifetime's keys as another's. |
-| Replica catch-up announcements (`src/runtime/branch_lifecycle_state_shuttle_tests.rs`) | `shuttle_an_announced_branch_racing_the_replica_round_is_never_missed` races an owner's announcement of a branch checkpoint against the replica task taking the pending announcements and waiting for the next: the task takes it whether it lands before the take, between the take and the wait, or during the wait. `shuttle_announcements_of_one_branch_keep_the_newest_pending` delivers two announcements of one branch in either order while the task takes them: an older one never replaces a newer one still pending. |
-| Backup capture, restore publication and reclamation (`src/runtime/backup_capture_fence.rs`, `src/runtime/branch_state_capture_shuttle_tests.rs`, `crates/consensus/src/restore.rs`, `materialized_state.rs`) | `shuttle_backup_cut_includes_pre_cut_branch_publication` includes every registered publication before a cut. `shuttle_a_forced_deduplicator_publication_holds_every_key_acknowledged_before_the_cut` and `shuttle_a_forced_window_publication_holds_every_step_acknowledged_before_the_cut` race a branch task's admissions or window steps against the cut's checkpoint request over the branch task's own command and input channels: once the task answers, the keyspace or window the capture reads holds every change acknowledged before the cut asked. `shuttle_a_forced_window_publication_holds_every_row_confirmed_before_the_cut` races a source that sends each row under a fresh acknowledgement root, and waits for the window to confirm it, against the same checkpoint request: the window the capture reads holds every row the window confirmed before the cut asked. The cut waits for the first acknowledged change and then races the second, because an unwaited cut reads before any acknowledgement in almost every schedule and bounds nothing. `shuttle_backup_cut_includes_pre_cut_branch_publication` explores random and PCT schedules only, since its publisher and its cut each spin while waiting for the other. Restored deduplicator and window checkpoints install through the same staged publisher and domain handle clear as the other kinds, so the restore checks below hold their installation order too; the unit test `a_restored_domain_drops_its_deduplicator_and_window_handles` requires that clear to drop both kinds' handles of the restored domain and only its own. `shuttle_restore_publication_and_handle_clear_precede_resume_and_fence_delayed_publishers` drives the applied-state authority guard against a successor generation and RESUME, requiring complete publication and cleared handles before activation. `shuttle_materialized_capture_names_exactly_its_branch_generation` races capture with an update and eviction. `shuttle_replica_synchronization_preserves_the_restored_materialized_revision` races delayed and current owner snapshots. `shuttle_restore_reclamation_holds_the_revision_through_queued_installation` races the reclamation guard with a successor generation and queued installer, requiring the borrowed revision to stay fixed through deletion and preserving the current installation. They register in the shared Shuttle inventory and use its exploration, nondeterminism and replay contract. |
-| Domain clock (`src/runtime/domain_clock.rs`) | `shuttle_lifecycle_tests::concurrent_reads_of_one_installed_generation_never_decrease` checks the nondecreasing watermark; `a_clock_bound_to_a_replaced_generation_is_refused_by_revalidation` rejects a superseded generation; `readers_never_observe_an_installation_older_than_one_they_observed` prevents publication regression. `shuttle_delivery_sends_state_before_ticks_without_regressing_progress` explores the production observer and attachment delivery order across accepted ticks, same-generation unassignment and reassignment, and a generation change. `shuttle_an_attach_waiting_for_the_first_installation_observes_its_domains` races an attach's wait and lookup against the node's first installation of the committed domains and requires the lookup to find the domain and its clock. `a_logical_waiter_wakes_when_its_generation_stops`, `a_logical_waiter_wakes_when_its_generation_is_replaced`, `a_logical_waiter_wakes_when_its_domain_is_removed`, and `a_logical_waiter_wakes_when_a_replacement_mapping_reaches_its_deadline` cover each lifecycle wakeup. |
+| Copies of held rows (`src/runtime/reorderer/held_copy.rs`, `src/runtime/reorderer/held_copy_shuttle_tests.rs`) | `shuttle_a_stored_copy_of_held_rows_shows_the_end_of_one_event` lets a reorderer branch of two routes take and release batches while the checkpoint writer asks for its copies and reads each one batch at a time: every stored copy holds exactly what both routes held at the end of one event, no copy shows an earlier event than the copy before it, and the writer ends having stored the last event. A missed wake would leave it waiting for a changed branch, which Shuttle reports as a deadlock. `shuttle_no_copy_holds_a_row_a_graceful_end_refused` ends a branch gracefully, through the production end of its snapshot task, while the writer asks for, reads or stores a copy: the source hears that its row was refused only once the last stored copy holds no row, and nothing is stored after that. |
+| Replica catch-up announcements and the held lifecycle (`src/runtime/branch_lifecycle_state_shuttle_tests.rs`) | `shuttle_an_announced_branch_racing_the_replica_round_is_never_missed` races an owner's announcement of a branch checkpoint against the replica task taking the pending announcements and waiting for the next: the task takes it whether it lands before the take, between the take and the wait, or during the wait. `shuttle_announcements_of_one_branch_keep_the_newest_pending` delivers two announcements of one branch in either order while the task takes them: an older one never replaces a newer one still pending. `shuttle_a_saved_lifecycle_is_held_as_a_later_owner_history_begins` races a unit's save, which holds the lifecycle it formed, against the installation of a later history of the same owner, which carries the lifecycles held so far into it: the node ends up holding the saved lifecycle in the later history, never the one before it, and its replicas are told of the saved one, or still of the one before it where the save was made for forgets alone. |
+| A replica's wait for its node's next schedule (`src/runtime/state_replication/assignment_watch_shuttle_tests.rs`) | `shuttle_a_schedule_racing_a_replicas_round_is_never_missed` installs the schedule of a reset while the replica task runs the round that reads of the reset's new state, through the production wait and the production record of the entity's branch checkpoints. Whether the schedule lands before the task looks at its unit's assignment, while the round runs, before the wait or during it, the task fetches the checkpoint its owner catalogued once. A missed schedule would leave the task waiting, which Shuttle reports as a deadlock. The unit test `a_schedule_installed_while_a_round_runs_starts_the_next_one` holds the production task to the order the check relies on: it looks at the assignment before each round. |
+| A unit's lifecycle in a later history of its owner (`src/runtime/state_replication/lifecycle_saves_shuttle_tests.rs`) | `shuttle_a_first_lifecycle_saved_as_a_later_owner_history_begins_is_held_and_offered_in_it` and `shuttle_a_lifecycle_saved_as_a_later_owner_history_begins_is_held_and_offered_in_it` race the production save against the production installation of a later history of the same owner, before the node holds any lifecycle of the unit and after it held one: the node ends up holding the saved lifecycle in the later history, and a replica that asks is offered it there. `shuttle_a_lifecycle_stored_as_a_later_owner_history_begins_is_the_one_the_store_keeps` races a save of the unit's loop and one beside it against the same installation and against a replica's question, which has the lifecycle held before stored in the later history: once the save has ended, the store keeps the saved lifecycle, whatever it is asked to keep after that. `shuttle_an_offer_made_as_a_later_owner_history_begins_finds_its_assignment_in_it` races an offer against the same installation: an offer made in the later history finds the unit's assignment in it, so its announcer does not drop it. `shuttle_a_lifecycle_is_announced_to_a_waiting_restore_once_it_can_be_read` races the production save against a restore that waits for a lifecycle: the save announces the lifecycle only once the restore can read it. |
+| Backup capture, restore publication and reclamation (`src/runtime/backup_capture_fence.rs`, `src/runtime/branch_state_capture_shuttle_tests.rs`, `crates/consensus/src/restore.rs`, `materialized_state.rs`) | `shuttle_backup_cut_includes_pre_cut_branch_publication` includes every registered publication before a cut. `shuttle_a_cut_that_waits_for_a_publication_holds_up_no_other_one` has a publisher that leaves only once a second one has published, as a guest that gave up its worker thread while it saves goes on only once a thread is free, and requires a cut that waits for the first to let the second in. `shuttle_a_cut_waits_for_the_one_before_it` overlaps two cuts of one domain, as when a backup is taken again before the last one's job has seen that nobody awaits it, and requires them to read one after the other. `shuttle_a_save_that_begins_after_a_cut_asked_is_not_in_it` has a guest save once a cut has asked for its instant, while an earlier publisher keeps the cut waiting, and requires the save to stay out of the cut and to follow as soon as the cut has ended. `shuttle_a_forced_deduplicator_publication_holds_every_key_acknowledged_before_the_cut` and `shuttle_a_forced_window_publication_holds_every_step_acknowledged_before_the_cut` race a branch task's admissions or window steps against the cut's checkpoint request over the branch task's own command and input channels: once the task answers, the keyspace or window the capture reads holds every change acknowledged before the cut asked. `shuttle_a_forced_window_publication_holds_every_row_confirmed_before_the_cut` races a source that sends each row under a fresh acknowledgement root, and waits for the window to confirm it, against the same checkpoint request: the window the capture reads holds every row the window confirmed before the cut asked. The cut waits for the first acknowledged change and then races the second, because an unwaited cut reads before any acknowledgement in almost every schedule and bounds nothing. The fence's four checks explore random and PCT schedules only, since a publisher and a cut each spin while waiting for the other. Restored deduplicator and window checkpoints install through the same staged publisher and domain handle clear as the other kinds, so the restore checks below hold their installation order too; the unit test `a_restored_domain_drops_its_deduplicator_and_window_handles` requires that clear to drop both kinds' handles of the restored domain and only its own. `shuttle_restore_publication_and_handle_clear_precede_resume_and_fence_delayed_publishers` drives the applied-state authority guard against a successor generation and RESUME, requiring complete publication and cleared handles before activation. `shuttle_materialized_capture_names_exactly_its_branch_generation` races capture with an update and eviction. `shuttle_replica_synchronization_preserves_the_restored_materialized_revision` races delayed and current owner snapshots. `shuttle_restore_reclamation_holds_the_revision_through_queued_installation` races the reclamation guard with a successor generation and queued installer, requiring the borrowed revision to stay fixed through deletion and preserving the current installation. They register in the shared Shuttle inventory and use its exploration, nondeterminism and replay contract. |
+| Domain clock (`src/runtime/domain_clock.rs`) | `shuttle_lifecycle_tests::concurrent_reads_of_one_installed_generation_never_decrease` checks the nondecreasing watermark; `a_clock_bound_to_a_replaced_generation_is_refused_by_revalidation` rejects a superseded generation; `readers_never_observe_an_installation_older_than_one_they_observed` prevents publication regression. `shuttle_delivery_sends_state_before_ticks_without_regressing_progress` explores the production observer and attachment delivery order across accepted ticks, same-generation unassignment and reassignment, and a generation change. `shuttle_an_attach_waiting_for_the_first_installation_observes_its_domains` races an attach's wait and lookup against the node's first installation of the committed domains and requires the lookup to find the domain and its clock. `a_logical_waiter_wakes_when_its_generation_stops`, `a_logical_waiter_wakes_when_its_generation_is_replaced`, `a_logical_waiter_wakes_when_its_domain_is_removed`, and `a_logical_waiter_wakes_when_a_replacement_mapping_reaches_its_deadline` cover each lifecycle wakeup. `shuttle_the_hold_of_a_capture_ends_with_its_pause_and_wakes_its_waiter` races the mark of a backup's copy against the pause that ends and a task that waits for the end: the waiter never sleeps on a hold that is over, and no mark outlives its pause. |
+| Copies a node loads once for every user (`src/runtime/shared_loads.rs` and `src/runtime/shared_loads/tests.rs`) | `shuttle_concurrent_first_uses_of_a_key_share_one_load` races first uses of one key: exactly one of them loads it, and every other waits for that load without holding anything and then takes the copy it left. `shuttle_a_withdrawn_load_hands_its_key_to_a_waiting_use` withdraws a load while another use waits for it: the waiting use wakes and loads the key itself, and no use is left waiting. `shuttle_a_release_racing_a_new_use_never_leaves_a_released_copy_named` races the release of a copy's last holder against a new use of its key: the new use takes the live copy or loads a fresh one, and the map never names a copy that is gone. The checks drive the production map, with plain values standing for a model's session or a unit's guest figures; reference counts are real in every mode, so the checks claim nothing about their ordering. |
+| A held count that only grows (`crates/execution/src/held.rs`) | `shuttle_raises_racing_from_several_tasks_count_the_largest_size_once` races raises of one `HeldGrowth` from three tasks, as the branches running one model session each read its pool as their jobs end: whatever the order, the count keeps the largest size raised, the raises add exactly that size to the line and the total between them, and the guard's drop takes all of it back. |
 
 RabbitMQ's production batch reader has two registered Shuttle checks:
 `shuttle_a_cancelled_read_hands_over_every_delivery_once_and_in_order` and
@@ -4481,8 +6292,11 @@ checks are the interleaving evidence of the
 [connector delivery standard](./connector-contract.md#connector-delivery-standard). A change that
 adds a protocol on those paths adds its check beside them.
 
-The checks of WASM checkpoint holds and the durability barrier use the same runner and replay
-contract. Among them, `shuttle_an_abandoned_writers_synchronization_keeps_the_barrier_until_it_ends`
+The checks of WASM acknowledgement holds (`src/runtime/wasm_checkpoint_shuttle_tests.rs`), of guest
+saves against their writes, replica rounds, evictions and resets
+(`src/runtime/wasm_state_shuttle_tests.rs`), and of the durability barrier use the same runner and
+replay contract. Among them,
+`shuttle_an_abandoned_writers_synchronization_keeps_the_barrier_until_it_ends`
 and `shuttle_an_abandoned_writers_failed_synchronization_still_refuses_what_it_covered` hold a
 synchronization round to the storage job that runs it: a writer that stops waiting frees neither the
 barrier nor the round's failure. Their state semantics live in the WASM state documentation; they do not turn Shuttle
@@ -4591,9 +6405,10 @@ protocol rules out.
 Loom's own limits bound every claim. It does not model every relaxed behavior the C11 model
 permits, and an operation inside a third-party dependency, such as a `triomphe` reference count or
 an `arc-swap` publication, is invisible to it and excluded from the claim rather than given a
-fictional model. The client batch admission fence reads its quiesce decision from such a
-publication, so its model checks the root counts the admission and the drain reach by
-read-modify-write, and the publication's own ordering stays outside the claim. A relay's
+fictional model. The client batch and endpoint request admission fences and the fence of an
+ingestor's read take their quiesce decision from such a publication, so their models check the
+counts that the admission or the read and the drain reach by read-modify-write, and the
+publication's own ordering stays outside the claim. A relay's
 subscription definition is another: an attachment and a redefinition each put a sequentially
 consistent fence between their own write and the read of the other's, but the attachment's write is
 its registration in the fan-out's consumer list, an `arc-swap` publication, so the protocol has no
@@ -4625,17 +6440,26 @@ against reports and announcements.
 | `runtime.relay-fanout.admission-wakeup` | A consumer that frees room a waiting publisher needs either admits it or wakes it: the publisher raises the waiting count before it reads the admission count, the consumer lowers the admission count before it reads the waiting count, and both reach the admission count by read-modify-write, so one observes the other | `loom_a_consumer_freeing_room_admits_or_wakes_the_publisher_waiting_for_it` (`src/runtime/relay_channel_loom_models.rs`); fails when `let admitted = self.admitted.fetch_add(0, Ordering::AcqRel);` weakened to `let admitted = self.admitted.load(Ordering::Acquire);` |
 | `runtime.relay-fanout.audience-ending` | A receiver published while its audience's parent ends is observed by that ending or observes the ending itself. Registration, resize and ending meet through read-modify-writes of the capacity word. The relaxed publication witness is read before joining the registering thread; ArcSwap and queue internals are opaque | `loom_an_audience_registering_as_its_parent_ends_is_seen_or_observes_the_ending` (`src/runtime/relay_channel_loom_models.rs`); fails when the registration becomes an acquire load, or the resize or ending becomes a release store |
 | `runtime.state-assignment.admission-fence` | An operation admitted under a runtime-state binding that a rebind supersedes either observes the new binding and is refused, or finishes before the rebind returns with everything it did visible to the rebinding side: the operation counts itself in before it reads the binding, the rebind publishes the binding before it reads the count, both reach the count by read-modify-write, and finishing releases what the read acquires | `loom_an_operation_admitted_under_a_superseded_binding_never_outlives_its_rebind` (`src/runtime/state_store_loom_models.rs`); fails when `while admitted.fetch_add(0, Ordering::AcqRel) != 0 {` weakened to `while admitted.load(Ordering::Acquire) != 0 {` or `.fetch_sub(1, Ordering::Release)` weakened to `.fetch_sub(1, Ordering::Relaxed)` |
-| `runtime.client-ingestor.admission-fence` | A client batch whose admission races a quiesce is either counted by the drain that follows the quiesce or refused before anything is dispatched under it: the admission tracks its root by read-modify-write before it reads the quiesce publication, the quiesce publishes before the drain reads the root counts, and the drain reads each count by read-modify-write, so one side observes the other | `loom_a_client_batch_racing_a_quiesce_is_counted_by_its_drain_or_refused` (`src/runtime/client_ingestor_loom_models.rs`); fails when `self.outstanding.fetch_add(0, Ordering::AcqRel)` weakened to `self.outstanding.load(Ordering::Acquire)` or `self.ownership_handoff_outstanding.fetch_add(0, Ordering::AcqRel)` weakened to `self.ownership_handoff_outstanding.load(Ordering::Acquire)` |
+| `runtime.client-ingestor.admission-fence` | A client batch whose admission races a quiesce is either counted by the drain that follows the quiesce or refused before anything is dispatched under it: the admission tracks its root by read-modify-write before it reads the quiesce publication, the quiesce publishes before the drain reads the root counts, and the drain reads each count by read-modify-write, so one side observes the other | `loom_a_client_batch_racing_a_quiesce_is_counted_by_its_drain_or_refused` (`src/runtime/client_ingestor_loom_models.rs`); fails when `self.outstanding.read()` weakened to `self.outstanding.load(Ordering::Acquire)` or `self.ownership_handoff_outstanding.read()` weakened to `self.ownership_handoff_outstanding.load(Ordering::Acquire)` |
+| `runtime.client-ingestor.stop-fence` | A client batch whose admission races a stop is either in the work the stop's drain reads or refused before anything is dispatched under it: the admission counts the batch among its ingestor's work by read-modify-write before it reads the quiesce publication, the stop publishes its quiesce before its drain reads the work, and the drain reads it by read-modify-write, so one side observes the other. A stop's drain waits for no root that has yet to resolve, so the work is all that tells it of the batch | `loom_a_client_batch_racing_a_stop_is_work_its_drain_counts_or_refused` (`src/runtime/client_ingestor_loom_models.rs`); fails when `self.admitted.read()` weakened to `self.admitted.load(Ordering::Acquire)` |
+| `runtime.endpoint-request.admission-fence` | An endpoint request whose admission races a quiesce is either counted by the drain that follows the quiesce or kept out of the graph: the admission counts the request among its ingestor's work by read-modify-write before the read of the quiesce publication that lets it in, the quiesce publishes before the drain reads the work, and the drain reads it by read-modify-write, so one side observes the other | `loom_an_endpoint_request_racing_a_quiesce_is_counted_by_its_drain_or_kept_out` (`src/runtime/ingestor_quiesce_endpoint_loom_models.rs`); fails when `self.admitted.read()` weakened to `self.admitted.load(Ordering::Acquire)` |
+| `runtime.ingestor-read.suspension-fence` | A read an ingestor's loop begins while the ingestor is being suspended is either counted by the drain that follows the suspension or never begins: the loop counts its read by read-modify-write before it looks at the quiesce publication, the suspension publishes before the drain reads the count, and the drain reads it by read-modify-write, so one side observes the other. A poll of a paced ingestor begins through the same step | `loom_a_read_racing_a_suspension_is_counted_by_its_drain_or_never_begins` (`src/runtime/ingestor_quiesce_reads_loom_models.rs`); fails when `self.reads.read()` in `src/runtime/ingestor_quiesce_reads.rs` weakened to `self.reads.load(Ordering::Acquire)` |
 | `runtime.local-drain.moving-batch` | A batch a node publishes into a relay while a drain observes the domain is never missing from the observation: the relay admits the batch before the node lets it go, the observation reads every relay's admission sequence before and after the node's count, and acquiring the node's release makes the admission visible to the closing read | `loom_a_batch_published_while_a_drain_observes_is_never_missing_from_it` (`src/runtime/local_drain_loom_models.rs`); fails when `self.admitted.load(Ordering::Acquire)` weakened to `self.admitted.load(Ordering::Relaxed)` |
 | `runtime.local-drain.taken-batch` | A batch a consumer takes from a relay while a drain observes the domain is never missing from the observation: the consumer's node counts the batch before the consumer returns the relay's admission, the observation reads the relay before the node, and returning the admission releases the node's count to the observation that acquires it | `loom_a_batch_a_consumer_takes_while_a_drain_observes_is_never_missing_from_it` (`src/runtime/local_drain_loom_models.rs`); fails when the consumer queue's return of an admission is weakened from `AcqRel` to `Relaxed` |
 | `runtime.local-drain.handed-on-batch` | A batch a relay's owner hands on to its consumer while a drain observes the domain is never missing from the observation: the consumer admits the batch before the owner hands it on, the observation reads the relay's transit before its consumers' queues, and handing on releases the consumer's admission to the observation that acquires it | `loom_a_batch_its_owner_hands_on_while_a_drain_observes_is_never_missing_from_it` (`src/runtime/local_drain_loom_models.rs`); fails when `self.handed_on.fetch_add(1, Ordering::Release);` weakened to `self.handed_on.fetch_add(1, Ordering::Relaxed);` |
+| `runtime.local-drain.taken-in-row` | A row an ingestor takes in from a read while a drain observes the domain is never missing from the observation: the ingestor counts the row as its work before the read ends, the observation reads the unfinished reads before the nodes' work, and ending the read releases the row's count to the observation that acquires it | `loom_a_row_an_ingestor_takes_in_while_a_drain_observes_is_never_missing_from_it` (`src/runtime/local_drain_loom_models.rs`); fails when `self.word.fetch_sub(items, Ordering::AcqRel)` in `src/runtime_drain_count.rs` weakened to `self.word.fetch_sub(items, Ordering::Relaxed)` |
 | `runtime.local-drain.flush-completion` | A message a force flush resumed is admitted work to a drain observation that sees the flush complete: the participant resumes the message before it completes its obligation, the observation reads the obligations before the node's work, and acquiring the completion makes the resumed message visible | `loom_a_message_a_flush_resumed_is_seen_by_a_drain_that_sees_the_flush_complete` (`src/runtime/local_drain_loom_models.rs`); fails when `self.force_flushes.load(Ordering::Acquire)` weakened to `self.force_flushes.load(Ordering::Relaxed)` |
+| `runtime.local-drain.buffered-arrival` | A batch a route takes into a buffer a force flush releases while a drain observes the node's admitted work, and whose arrival ends before the drain arms its next wake (the window between two of a drain's passes, in which no wake of it is armed, so the arrival's announcement reaches nothing), is in the work the drain's synchronized reading holds, and when the arrival saw the registration the reading also reads its count: the arrival counts itself before it publishes the arrival with a second update of the work-count word, which the drain's synchronization acquires. The drain registers as the domain drain does, with the node's admitted work and then the relay's transit, before it arms any wake. With no drain registered, the arrival counts nothing beyond the work. Notification is outside every Loom model, so the model holds the arrival in that window rather than relying on its wake | `loom_an_arrival_in_a_flushed_buffer_is_counted_by_a_drain_or_wakes_it` (`src/runtime/local_drain_loom_models.rs`); fails when `self.word.fetch_add(0, Ordering::AcqRel);` in `src/runtime_drain_count.rs` weakened to `self.word.fetch_add(0, Ordering::Relaxed);` |
+| `runtime.local-drain.kept-arrival` | A batch a node took in from a relay that leaves the node's hands while a drain observes the node's admitted work, and has left them before the drain arms its next wake, is either still in the work the drain's synchronized reading holds, or, when the leaving saw the registration, its arrival is read: the leaving counts the arrival before it publishes the arrival with a second update of the work-count word, which the drain's synchronization acquires. A batch that left before the drain registered is in place for the drain's first flush. Notification is outside every Loom model, so the model holds the leaving in that window rather than relying on its wake | `loom_a_batch_that_left_a_nodes_hands_is_counted_for_the_drain_that_reads_after_it` (`src/runtime/local_drain_loom_models.rs`); fails when `self.word.fetch_add(0, Ordering::AcqRel);` in `src/runtime_drain_count.rs` weakened to `self.word.fetch_add(0, Ordering::Relaxed);` |
+| `runtime.acknowledgement.confirmed-after-resolved` | A reading of a tracker's confirmed roots never counts a confirmation without the resolution before it: a root's resolution is counted before its owner confirms it, the count of the confirmation releases the resolution, and a reading acquires the confirmed total before it reads the resolved one | `loom_a_reading_never_counts_a_confirmation_without_its_resolution` (`src/runtime_ack/loom_models.rs`); fails when `self.confirmed.hand_on(Ordering::Release)` in `src/runtime_ack.rs` weakened to `self.confirmed.hand_on(Ordering::Relaxed)` |
+| `runtime.acknowledgement.answered-before-let-go` | A reader that finds a row's holder at rest finds the row's answer on its way to its source: the holder answers for the row, which counts the root's resolution, before it lets go of the work the row was, and the reader acquires that work count before it reads the tracker. The channel that hands the outcome to its owner stays opaque | `loom_a_reader_that_finds_a_rows_holder_at_rest_finds_the_answer_on_its_way` (`src/runtime_ack/loom_models.rs`); fails when `self.word.fetch_sub(items, Ordering::AcqRel)` in `src/runtime_drain_count.rs` weakened to `self.word.fetch_sub(items, Ordering::Relaxed)` |
 | `runtime.ownership-handoff.flush-completion` | The ownership handoff's drain sees either an unfinished flush or the admitted message it resumed: it acquires flush completion before it reads admitted work. Parked work is retained for transfer and does not hold this drain | `loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion` (`src/runtime/local_drain_loom_models.rs`); fails when `self.force_flushes.load(Ordering::Acquire)` in `src/runtime/entity_gate.rs` weakened to `self.force_flushes.load(Ordering::Relaxed)` |
+| `runtime.entity-drain.own-work` | Work a unit starts by itself, such as a timer that fell due or a forget of keys it gave away, either shows in the reading a planned move's drain makes after it published the unit's freeze, or the unit finds itself frozen: the unit counts the work before it looks at the freeze, the drain publishes the freeze before it updates the same count, and both reach the count by read-modify-write, so one observes the other. An ingestor's host relies on the same order, with the quiesce decision in place of the freeze: it counts the input it takes in before it reads the decision. A flag stands for the freeze and the decision, whose `ArcSwap` stays opaque | `loom_counted_work_shows_in_a_drains_reading_or_sees_what_the_drain_published` (`src/runtime_drain_count/loom_models.rs`); fails when the drain's update of the count is weakened from `AcqRel` to `Relaxed` |
 | `server.state-assignment.drained-publication` | A state-assignment drain observes every write an operation admitted under the superseded assignment completed before it returns; `ArcSwap` internals stay opaque | `loom_assignment_drain_observes_every_completed_materialized_publication` (`src/runtime/state_store_loom_models.rs`); fails when `.fetch_sub(1, Ordering::Release)` in `src/runtime/state_store.rs` weakened to `.fetch_sub(1, Ordering::Relaxed)` |
 | `interconnect.relay.irreversible-admission` | Concurrent runtime admission and transport cancellation choose exactly one irreversible relay verdict, and a later participant cannot overwrite the winner | `loom_admission_and_cancellation_choose_one_irreversible_verdict` (`crates/interconnect/src/connection/relay_admission_choice.rs`); fails when the verdict's `compare_exchange` from pending is weakened to a `swap` |
 | `runtime.kafka-offset-state.snapshot-revision` | A Kafka offset snapshot stamped with a commit's revision encodes that commit's offset: the commit stores the partition's offset before it advances the revision, the snapshot reads the revision before the offsets, and advancing releases what reading the revision acquires | `loom_a_snapshot_carrying_a_commits_revision_carries_its_offset` (`src/runtime/kafka_offset_state.rs`); fails when `LsmSequence::advance` is weakened from `SeqCst` to `Relaxed` |
-| `server.backup.cut-includes-publication` | A quiesced backup cut waits for every branch state publication that registered before the cut closed, then reads every write those publications completed: closing and registering are read-modify-writes of one word, a publication leaves with a release and the cut's wait acquires | `loom_a_cut_includes_every_registered_publication` (`src/runtime/backup_capture_fence.rs`); fails when a publication's leaving is weakened from `Release` to `Relaxed`, or the cut's wait from `Acquire` to `Relaxed` |
-| `server.backup.cut-generation` | A branch state publisher that enters after a backup cut acquires the cut generation and sees the coordinator's writes before it: reopening extends the closing release sequence, and a publisher's registration acquires it | `loom_a_publisher_acquires_the_cut_generation` (`src/runtime/backup_capture_fence.rs`); fails when the registration is weakened from `AcqRel` to `Release`, or the closing from `Release` to `Relaxed` |
+| `server.backup.cut-includes-publication` | A quiesced backup cut waits for every branch state publication that registered before the cut closed, then reads every write those publications completed: closing and registering are read-modify-writes of one word, a publication leaves with a release and the closing, which succeeds only when none is registered, acquires | `loom_a_cut_includes_every_registered_publication` (`src/runtime/backup_capture_fence.rs`); fails when a publication's leaving is weakened from `Release` to `Relaxed`, or the closing from `AcqRel` to `Release` |
+| `server.backup.cut-generation` | A branch state publisher that enters after a backup cut acquires the cut generation and sees the coordinator's writes before it: reopening extends the closing release sequence, and a publisher's registration acquires it | `loom_a_publisher_acquires_the_cut_generation` (`src/runtime/backup_capture_fence.rs`); fails when the registration is weakened from `AcqRel` to `Release`, or the closing from `AcqRel` to `Acquire` |
 | `harness.loom.coroutine-stack` | A model body and the participants it spawns run debug frames with allocation instrumentation on the coroutine stacks they request, while Loom's coordinator only starts and joins the body | `loom_model_coroutines_support_instrumented_debug_frames` (`crates/model-harness/src/loom.rs`); fails when the stack request is cut to `4_096` |
 
 The cancellation protocol these models check is the bounded executor's. `Cancellation::armed`
@@ -4655,11 +6479,23 @@ policy an entity declares and startup label derivation add no hot-path shared st
 concurrent map or memory-ordering protocol: a unit's host keeps the intake its entity declares as a
 copied value for its whole lifetime. The registered `composition_shuttle_tests` compose units through
 the production path under each read policy and explore a pause that meets the read, the dispatch and
-the replay, and the rebinds that replace a replica of a running unit's domain offsets while it commits
-them through its host handle. OTEL entities delegate to one private encoder.
+the replay, a domain stop that meets an unacknowledged intake or a replay, and the rebinds that
+replace a replica of a running unit's domain offsets while it commits them through its host handle.
+OTEL entities delegate to one private encoder.
 The HTTP and WebSockets endpoint wrappers share an intake owner whose drop still ends the exact
 binding lifetime. Their existing host Shuttle checks and lifecycle Deloxide lanes remain the
 concurrency evidence; moving these owners requires current inventory paths, not a new protocol model.
+The client producer hands its batches to the same request intake, and
+`shuttle_each_request_gets_its_own_acknowledgement_through_the_shared_intake` drives that production
+intake with an HTTP request and a client batch at once, decided differently, and holds each sender to
+the outcome of its own acknowledgement root. The end of a connector's instance is its host's to
+publish: `shuttle_a_connectors_instance_ends_for_it_only_after_its_host_loop_closed_it` explores a
+host loop that reads, takes a message in and meets a stop at any point while a task of its connector
+waits on the token of its handle's `cancellation` service. The token is cancelled only after the loop
+has closed the instance and let its host go, so a connector that watches the token never cuts work a
+planned stop still waits for.
+[One lifecycle on both sides](./connector-contract.md#one-lifecycle-on-both-sides) states the
+contract these checks hold.
 
 ## Independent Ingestor Units
 
@@ -4680,6 +6516,54 @@ workloads exercise real start, stop, drain and failover beside the unit-local tr
 checkpoint locks. These are lifecycle and interleaving claims; no new cross-location memory-ordering
 protocol is introduced. The concurrent-map ledger records preparation, observation and retirement
 frequency for each affected registry, including the execution-owned immutable MQTT client cache.
+
+### What a pause keeps for the next copy
+
+A unit's quiesce control, with the payloads its `ON QUIESCE` mode retained, lasts as long as the
+node runs the unit. A copy of the unit only borrows it. When a statement replaces the copy, the copy
+that stops leaves the control registered with everything in it, and the next one takes it over with
+the mode of its own definition. The same holds when a copy stops before it has delivered what an
+earlier pause retained.
+
+The end of a hold ends the pause and nothing else. A hold ends at its deadline,
+`ENTITY_GATE_DEADLINE`, whether or not the next copy runs by then. The release takes the hold's
+cause off the exact control the hold engaged. It reads no registry and decides nothing from the
+copies that run, so it cannot race the stop of one copy or the start of the next. A copy that starts
+later finds an open control and replays what it retains.
+
+A control ends once, with its unit, and whoever ends it reports how many payloads it discarded:
+
+| The unit ends because | Where the count is reported |
+| --- | --- |
+| a statement drops its ingestor, or replaces it with one of another entity | in the statement's answer, as retained payloads |
+| its domain stops | in the answer of the `STOP`, as `discarded with the ingestor session` |
+| its node shuts down | in the warning about what the shutdown cut, of kind `ingestor_pause_buffer` |
+| an applied schedule no longer runs it on this node, because another node owns it now or its ingestor has fewer instances | in a warning on this node, with the ingestor and the unit |
+
+A changed unit layout withdraws the metric series of the units it stops, but for the four of a
+control that goes on, which it writes until its unit leaves the node. Those leave with the unit.
+
+What a pause retained goes ahead of everything the unit reads after it. The loops replay before they
+read, but a pause can also end while a loop has input in hand that it read last. The host therefore
+delivers what the control still retains first, and only then reads the decision it takes the input
+in under. A pause that begins meanwhile ends that delivery and decides on the input behind what is
+still retained, and a stop ends it too. One decision takes in the whole of an acknowledged batch, so
+a pause that ends between two of its messages lets neither pass the other. Such a batch is
+dispatched as ingest groups of its own, so the host first hands on the rows a replay left in the
+open group.
+
+A copy that stops can have input in hand that nothing acknowledges and that its transport therefore
+never presents again. The host hands it to the control as a pause would, behind everything retained
+and within the bound and the overflow policy of a `BUFFER ... ON OVERFLOW` mode, and the next copy
+delivers it. Input of which some messages were already decoded is work in motion instead. The copy
+delivers the rest of it before it ends, as it does with a payload it replays, because the next copy
+could not tell which part is missing. What still ends with the copy is a polled answer whose body is
+arriving, and input not decoded yet that meets any other mode, a stop of the domain, a shutdown or
+an ownership handoff. An acknowledged batch stays unconfirmed, and its transport presents it again.
+
+The checks in `src/runtime/ingestors/kept_payload_shuttle_tests.rs` hold these rules over the
+production loop, host, control and hold release; see [Protocols and their
+checks](#protocols-and-their-checks).
 
 ## Independent Emitter Instances
 
@@ -4774,24 +6658,40 @@ borrow it exclusively, so the allowance takes no lock and publishes nothing; the
 program-rejection counters are children the unit resolves when it starts and withdraws with its
 other series. No shared map is reached by a read, a payload or a hold.
 
-A wait for the allowance is a deadline on the boundary's timer, after which its owner asks the
-allowance again. The broker loop holds before a read while the allowance admits nothing, and ends
-the hold at once for a quiesce change or a stop, servicing its ingest group's flush cadence
-meanwhile; an intake that holds a payload already read ends for a stop and leaves the batch's
-positions unconfirmed. `shuttle_a_spent_allowance_holds_the_broker_loop_back_through_a_quiesce_until_it_returns_or_the_ingestor_stops`
-explores that protocol over the production loop. The allowance's own exclusive transactions keep
-the engine's Shuttle and Loom evidence, and `rate-limit-capacity` holds the read budget's capacity
-equal to what admission takes at the same instant. The host path is async and takes no tracked
-lock, so the Deloxide detector does not see it.
+A source-holding broker loop may wait for allowance before starting a read. Its timer ends at the
+allowance deadline or an intake change, and the loop services its ingest group's flush cadence
+meanwhile. The read count starts only when the loop asks the transport. At intake an excess
+payload becomes a `THROTTLED` refusal, so the read and its batch settlement can finish without
+waiting for allowance. A client producer's worker applies the same immediate decision to each
+batch it takes.
 
-Kafka's allowance maintenance executes each native pause and single stream poll through the
-existing per-consumer connector control turn. The driver wakes the held future for its next
-poll. A host stop or quiesce ends the future, and a subsequent read waits through the same
-control turn before reopening paused partitions. Settlement and teardown also wait for a
-poll that may still be in flight. The held stream can reach the existing rejection-floor
-lock when a real broker rebalance runs its callback. The active, order and stressed
-`kafka-allowance-rebalance` workloads exercise that callback during the hold. Pause bookkeeping
-and native wake delivery are outside detector evidence.
+`shuttle_a_spent_allowance_holds_the_broker_loop_back_through_a_quiesce_until_it_returns_or_the_ingestor_stops`
+exercises the pre-read wait. `shuttle_planned_operations_settle_an_excess_payload_once` covers
+a read that reaches its rate-limit decision while a planned operation drains the unit. The
+allowance's exclusive transactions keep the engine's Shuttle and Loom evidence.
+`rate-limit-capacity` holds the read budget's capacity equal to what admission takes at the same
+instant. The host path is async and takes no tracked lock.
+
+Kafka's allowance maintenance pauses the consumer's fetches in one job of the existing per-consumer
+connector control turn and then polls the driver's stream on the ingestor's own task, as a read does,
+so what wakes the held future costs no job. A rebalance the stream yields takes one more job, which
+applies it and pauses the partitions it assigned. A host stop or quiesce ends the future at any point
+and leaves a job it started running. The hold therefore notes that its pauses are changing before it
+admits a job, and that they are settled only once it saw the job end; a later read or hold that finds
+them changing takes the same control turn and resumes or pauses them anew. An acknowledgement or a
+rejection can finish a rebalance the hold left behind, so a refused pause is noted with the consumer
+rather than told to whoever waited for the job.
+`shuttle_a_hold_or_read_stopped_anywhere_leaves_the_next_read_no_paused_partition`,
+`shuttle_a_hold_pauses_anew_after_a_rebalance_whose_failure_nobody_saw` and
+`shuttle_a_hold_pauses_anew_after_an_acknowledgement_ended_a_failed_rebalance` explore that protocol
+over the production control turn, hold and consumer context.
+
+The held stream reaches the existing rejection-floor lock when a real broker rebalance runs its
+callback, and the jobs reach it as they record what they paused. The active, order and stressed
+`kafka-allowance-rebalance` workloads exercise both during the hold, with a quiet driver and with one
+that logs. Native wake delivery is outside detector evidence, and so is a pause that meets the driver
+starting the same partition: that race is between the driver's own threads, and the regression in
+Nervix's fork of librdkafka owns it.
 
 ### Ingestor Acknowledgement Observations
 
@@ -4981,7 +6881,9 @@ a side released since its base outnumbers what it holds, that copy rebuilds the 
 held, so a reader walks at most three entries or changes for each one held, and a rebuild costs a
 constant amortized over the releases that start it. An entry is a row view and its arrival time,
 never an acknowledgement, so what a copy keeps alive changes no outcome; a copy keeps only the views
-a reader still copies from alive. `just bench-processor-branches` measures what a branch task spends
+a reader still copies from alive, and a reorderer branch's newest publication, which is such a copy,
+the views of the batches it lists. `just bench-processor-branches` measures what a branch task
+spends
 on each batch, a reorderer's and a correlator's included, and what the ready copy adds to a batch
 alone.
 

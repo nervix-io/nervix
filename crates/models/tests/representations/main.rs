@@ -5,10 +5,13 @@
 //! - **Owns.** The Bolero properties over the vocabulary's text, serde and archived forms: names,
 //!   external names, timestamps, domain-clock values, JSON paths, batch limits, SQS receive
 //!   windows, what a stop's teardown cut, identities, node prerequisite records, emitter envelopes,
-//!   error arms, and whole Models and statements as they are archived.
+//!   error arms, and whole Models and statements as they are archived, and the Arrow data type
+//!   each declared type is carried as.
 //!   Each form has a round-trip property over its valid domain and, where its input can be
 //!   malformed, a separate property over arbitrary input.
-//! - **Depends on.** The vocabulary and the generators of `nervix-arbitrary`.
+//! - **Depends on.** The vocabulary and the generators of `nervix-arbitrary`, and for the Arrow
+//!   property the vocabulary's `arrow` feature. That property is built only with the feature, as
+//!   its Bolero registration declares; the other properties build and run without it.
 //! - **Must not know.** The language, persistence owners above the vocabulary, or runtime state.
 
 #![cfg_attr(
@@ -16,6 +19,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+#[cfg(feature = "arrow")]
+mod arrow_types;
 mod batch_limits;
 mod domain_clock;
 mod envelopes;

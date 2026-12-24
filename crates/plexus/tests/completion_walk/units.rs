@@ -289,6 +289,24 @@ fn repeated_label_keys_are_distinct_literals_that_complete_the_metadata_grammar(
 }
 
 #[test]
+fn repeated_http_statuses_are_distinct_so_every_arm_status_can_match() {
+    let materializer = Materializer::new();
+    let first = materializer
+        .materialize("http_status", 0)
+        .assured("the declared HTTP status placeholder has a literal filler");
+    let second = materializer
+        .materialize("http_status", 1)
+        .assured("a repeated HTTP status placeholder has a distinct literal filler");
+    assert_ne!(first.text, second.text);
+    let source = format!(
+        "ALTER HTTP REQUEST EMITTER nx_emitter SET ON RESPONSE {}, {} MISCONFIGURED ON RESPONSE \
+         ANY OK;",
+        first.text, second.text
+    );
+    assert_eq!(Grammar::Client.parse(&source), ParseOutcome::Accepted);
+}
+
+#[test]
 fn repeated_names_are_distinct_so_a_statement_does_not_name_two_things_alike() {
     let materializer = Materializer::new();
     assert_eq!(
@@ -389,6 +407,8 @@ fn every_registered_filler_lexes() {
     for label in [
         "batch_size",
         "byte_size_literal",
+        "decimal_precision",
+        "decimal_scale",
         "column_name",
         "config_key",
         "config_value",
@@ -396,6 +416,7 @@ fn every_registered_filler_lexes() {
         "duration_unit",
         "error_arm_number",
         "hostname",
+        "http_status",
         "iceberg_location",
         "instance_index",
         "local_path",
@@ -407,7 +428,6 @@ fn every_registered_filler_lexes() {
         "string_literal",
         "time_rate",
         "timestamp",
-        "reorder_by",
         "key_expression",
         "timestamp_expression",
         "value_expression",

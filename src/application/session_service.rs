@@ -24,10 +24,10 @@ use nervix_client_wire::{
 use nervix_consensus::{Administrator, CommandExecutionTransactionTarget, Proposer};
 use nervix_interconnect::Transport;
 use nervix_models::{
-    BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, Model, ModelIndex,
-    ModelKind, ModelName, NodeRef, PlacementPolicy, RelayQuestion, ReportedError,
-    RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus, SemanticReference,
-    Setting, Statement, TransactionPosition,
+    BuiltinFunctionScope, CodecDirection, CommandExecutionReference, DomainName, KeyedProcessor,
+    Model, ModelIndex, ModelKind, ModelName, NodeRef, PlacementPolicy, RelayQuestion,
+    ReportedError, RequestedResourceVersion, ResourceId, ResourceName, ResourceVersionStatus,
+    SchemaField, SemanticReference, Setting, Statement, TransactionPosition,
 };
 use nervix_plexus::{
     Token, Word,
@@ -59,6 +59,7 @@ use super::{
     configured_choices::{ConfiguredChoices, ConfiguredQuery},
     describe_output::placement_runtime_node_ref_suggestions,
     model_mutation::command_error,
+    observability_http::ObservedNode,
     resource::{
         ResourceUploadExecutions, completed_resource_version_suggestions,
         resource_named_before_version, resource_ref_suggestions, resource_version_suggestions,
@@ -66,7 +67,7 @@ use super::{
     restore::ServerRestoreArchives,
     runtime_admission::RuntimeAdmission,
     service_tasks::ServiceTasks,
-    session::admission::{CancelledBeforeAdmission, RequestAdmission},
+    session::admission::{CallingOff, CancelledBeforeAdmission, RequestAdmission},
     statement_grammar::with_statement_grammar,
     subscription::{
         SessionCommandOperation, SessionSubscriptions, SessionView, SubscriptionInterests,
@@ -75,14 +76,10 @@ use super::{
     tls::HttpsListenerCertificates,
     transaction::{SessionTransactionBindingError, TransactionRecovery},
 };
-use crate::{
-    cluster,
-    registry::{Registry, RegistryError},
-    resource::ResourceStore,
-    runtime::Runtime,
-};
+use crate::{cluster, registry::RegistryError, resource::ResourceStore, runtime::Runtime};
 
 mod runtime_application;
+mod state_table_completion;
 
 pub(in crate::application) use runtime_application::ApplicationBound;
 
@@ -204,8 +201,6 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) consensus: Proposer,
     /// Membership changes requested by authenticated cluster commands.
     pub(in crate::application) consensus_administrator: Administrator,
-    /// Also held by the application and by the registry reconciliation tasks it spawns.
-    pub(in crate::application) registry: Arc<Registry>,
     /// Also held by the application startup that opened it, and published by the runtime.
     pub(in crate::application) resource_store: StdArc<ResourceStore>,
     /// Also held by the HTTPS server, which reads the current certificate on every accept, and by
@@ -230,6 +225,10 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) subscription_sampler: SubscriptionSampler,
     pub(in crate::application) interconnect: Transport,
     pub(in crate::application) drain_peers: super::entity_gate::DrainPeers,
+    /// The ends of the holds this node coordinates or takes part in, which go on while it saves.
+    pub(in crate::application) hold_endings: super::entity_gate::HoldEndings,
+    /// The runs of state changes other nodes asked this node for.
+    pub(in crate::application) state_change_runs: super::state_change::StateChangeRuns,
     /// The exchanges this node keeps open with other nodes for its revision barriers, shared by
     /// every barrier of the node. Also held by the task that keeps them open.
     pub(in crate::application) completion_exchanges: super::completion::CompletionExchanges,
@@ -298,6 +297,18 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) continuations: crate::state_inspection_cursor::ContinuationSeal,
 }
 
+impl SessionServiceInner {
+    /// What the probes of this node are answered from.
+    pub(in crate::application) fn observed_node(&self) -> ObservedNode {
+        ObservedNode {
+            consensus: self.consensus.observer(),
+            initialization: self.initialization.clone(),
+            runtime_admission: self.runtime_admission.clone(),
+            runtime: self.runtime.clone(),
+        }
+    }
+}
+
 pub(in crate::application) fn error_response(
     kind: &str,
     diagnostics: &[ParseDiagnostic],
@@ -359,12 +370,11 @@ pub(in crate::application) fn create_registry_error_response(
             }
         }
         RegistryError::NotFound { .. }
-        | RegistryError::StoredModelKindMismatch { .. }
         | RegistryError::DeleteInUse { .. }
         | RegistryError::InvalidModel { .. } => {
             failed_at(format!("{err}"), find_identifier_span(query, model_id))
         }
-        RegistryError::DeduplicatorKey { .. } => {
+        RegistryError::ProcessorKey { .. } => {
             failed_at(format!("{err:#}"), find_identifier_span(query, model_id))
         }
         RegistryError::MissingReference { reference, .. } => {
@@ -385,6 +395,11 @@ pub(in crate::application) fn create_registry_error_response(
         RegistryError::IngestorEndpointTypeMismatch { endpoint, .. } => failed_at(
             format!("{err}"),
             find_identifier_span(query, &ModelName::from(endpoint)),
+        ),
+        // The vhost that claims another domain's hostname is what the statement got wrong.
+        RegistryError::HostnameServedByAnotherDomain { vhost, .. } => failed_at(
+            format!("{err}"),
+            find_identifier_span(query, &ModelName::from(vhost)),
         ),
         // The refused key is the frame beneath the binding's context.
         RegistryError::IngestorClientConfig { client, .. }
@@ -607,15 +622,36 @@ impl CompletionSnapshot<'_> {
             SemanticReference::RelayField(relay_name) => {
                 self.relay_field_candidates(&relay_name, &prefix)
             }
-            SemanticReference::DeduplicatorInputField(name) => {
-                let node = NodeRef::new(ModelKind::Deduplicator, &name);
-                let Some(Model::Deduplicator(deduplicator)) = self.models.get(&node) else {
-                    return Vec::new();
+            SemanticReference::KeyInputField(processor) => {
+                let inputs = match &processor {
+                    KeyedProcessor::Deduplicator(name) => {
+                        let node = NodeRef::new(ModelKind::Deduplicator, name);
+                        let Some(Model::Deduplicator(deduplicator)) = self.models.get(&node) else {
+                            return Vec::new();
+                        };
+                        &deduplicator.from
+                    }
+                    KeyedProcessor::Reorderer(name) => {
+                        let node = NodeRef::new(ModelKind::Reorderer, name);
+                        let Some(Model::Reorderer(reorderer)) = self.models.get(&node) else {
+                            return Vec::new();
+                        };
+                        &reorderer.from
+                    }
                 };
-                let Some(relay) = deduplicator.from.first() else {
+                let Some(relay) = inputs.first() else {
                     return Vec::new();
                 };
                 self.relay_field_candidates(relay, &prefix)
+            }
+            SemanticReference::StateTableBranchField(target) => {
+                self.state_table_branch_field_candidates(&target, &prefix)
+            }
+            SemanticReference::StateTableColumn { target, table } => {
+                self.state_table_column_candidates(&target, &table, &prefix)
+            }
+            SemanticReference::StateTableOrderingKeyField(reorderer) => {
+                self.state_table_ordering_key_candidates(&reorderer, &prefix)
             }
             SemanticReference::BuiltinFunction(scope) => {
                 let mut names = FunctionName::ordinary_completion_names();
@@ -679,19 +715,27 @@ impl CompletionSnapshot<'_> {
 impl CompletionSnapshot<'_> {
     /// The fields of the relay's declared schema whose names start with `prefix`.
     fn relay_field_candidates(&self, name: &nervix_models::RelayName, prefix: &str) -> Vec<String> {
-        let Some(relay) = self.models.relay(name) else {
+        let Some(fields) = self.relay_schema_fields(name) else {
             return Vec::new();
         };
-        let node = NodeRef::new(ModelKind::Schema, &relay.schema);
-        let Some(Model::Schema(schema)) = self.models.get(&node) else {
-            return Vec::new();
-        };
-        schema
-            .fields
+        fields
             .iter()
             .filter(|field| field.name.as_str().starts_with(prefix))
             .map(|field| field.name.to_string())
             .collect()
+    }
+
+    fn relay_schema_fields(&self, name: &nervix_models::RelayName) -> Option<&[SchemaField]> {
+        let relay = self.models.relay(name)?;
+        self.schema_fields(&relay.schema)
+    }
+
+    fn schema_fields(&self, name: &nervix_models::SchemaName) -> Option<&[SchemaField]> {
+        let node = NodeRef::new(ModelKind::Schema, name);
+        let Model::Schema(schema) = self.models.get(&node)? else {
+            return None;
+        };
+        Some(&schema.fields)
     }
 
     /// The codecs that work in `direction`, by the rule the decoding- and encoding-codec choices
@@ -1456,17 +1500,12 @@ impl SessionServiceImpl {
                 )
             })
             .map_err(|_| ChoiceStatus::StaleContext)?;
-        let models = self
-            .inner
-            .registry
-            .resulting_models(domain, &queued.models)
-            .inspect_err(|error| {
-                nervix_recovery::Reported::reported(
-                    Err::<(), _>(error),
-                    "resolve configured choices",
-                )
-            })
-            .map_err(|_| ChoiceStatus::LookupFailed)?;
+        // A node that has not installed an admitted revision yet has no Models to offer choices
+        // from, and says so rather than wait inside an interactive lookup.
+        let Some(view) = self.inner.runtime_admission.registry_view() else {
+            return Err(ChoiceStatus::LookupFailed);
+        };
+        let models = view.resulting_models(domain, &queued.models);
         let resources = self.inner.consensus.current_resources().await;
         let staged_resources = queued.resource_suggestions("");
         let resolved = ConfiguredChoices::new(domain.clone(), models, resources, staged_resources)
@@ -1534,13 +1573,13 @@ impl SessionServiceImpl {
             }
             let models = if selected_exists {
                 match domain.as_ref() {
-                    Some(selected) => match self
-                        .inner
-                        .registry
-                        .resulting_models(selected, &queued.models)
-                    {
-                        Ok(models) => models.into_iter().collect::<ModelIndex<_>>(),
-                        Err(_) => {
+                    // Without an admitted revision there are no Models to complete from yet.
+                    Some(selected) => match self.inner.runtime_admission.registry_view() {
+                        Some(view) => view
+                            .resulting_models(selected, &queued.models)
+                            .into_iter()
+                            .collect::<ModelIndex<_>>(),
+                        None => {
                             return SuggestOutcome {
                                 status: SuggestionStatus::LookupFailed,
                                 continuation: None,
@@ -1711,6 +1750,15 @@ impl SessionServiceImpl {
                 )
             )
         });
+        // A change of state rows may wait for a unit without an owner, and its answer says how far
+        // it came, so a cancellation calls it off and leaves the answer to it.
+        let answers_its_cancellation = matches!(
+            client_statements.as_slice(),
+            [parsed] if matches!(
+                parsed.statement,
+                ClientStatement::Server(Statement::DeleteState(_))
+            )
+        );
         // A request that only inspects a transaction reads it rather than changing it, so it
         // takes none of the durable admission, replay and queue-position fencing a transaction
         // request needs, even while the session has one attached.
@@ -1965,12 +2013,15 @@ impl SessionServiceImpl {
                 origin: CommandOrigin::Recovered,
             },
             None => {
-                if !describes_summaries_only {
+                if answers_its_cancellation {
+                    admission.admit_answering()?;
+                } else if !describes_summaries_only {
                     admission.admit()?;
                 }
                 let result = Box::pin(self.process_session_command_operations(
                     operations,
                     subscriptions,
+                    CallingOff::WithRequest(admission),
                     output,
                 ))
                 .await;

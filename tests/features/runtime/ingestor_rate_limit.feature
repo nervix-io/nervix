@@ -3,12 +3,11 @@ Feature: Ingestor rate limits
   An unkeyed RATE LIMIT caps how fast an ingestor admits payloads, counted one each or measured by
   an expression over what the transport knows before decoding. Every clause is one allowance that
   holds at most its BURST and refills at its count per period, starting full when the ingestor's
-  execution starts. An ingestor whose entity and mode can hold its source back stops taking
-  payloads while an allowance is spent and loses none of them; an on-demand source is asked for no
-  more than the allowance admits now. An ingestor whose source cannot wait consumes a payload that
-  cannot be admitted now as a THROTTLED error. A payload whose cost exceeds a clause's BURST, or
-  whose measure fails, is consumed as a rejection with operation rate_limit, offered to the
-  ingestor's own error arms.
+  execution starts. An ingestor that can hold its source back uses the allowance to budget its
+  next read. A measured limit can judge the exact charge once it reads the payload. An ingestor
+  consumes an already-read payload that exceeds the current allowance as a THROTTLED error. A
+  payload whose cost exceeds a clause's BURST, or whose measure fails, is also refused. The
+  ingestor offers each refusal to its own error arms with operation rate_limit.
 
   Every timing check records an instant before the ingestor could admit its first payload and
   requires the n-th arrival no sooner than the allowance permits after it, which a loaded host can
@@ -346,6 +345,95 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
+  Scenario Outline: A RabbitMQ ingestor refuses an already-read excess payload before <operation> on <cluster_size> nodes
+    Given RabbitMQ is running
+    And Kafka is running
+    And the production sticky scheduler is configured
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And RabbitMQ queue "rate_refused_{{test_id}}" exists
+    And Kafka topic "rate_refused_out_{{test_id}}" exists with 1 partitions
+    And Kafka topic "rate_refused_out_{{test_id}}" is observed
+    When these Plexus commands are executed
+      """
+      CREATE SCHEMA order_row (seq I64);
+      CREATE WIRE JSON SCHEMA order_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC order_codec FROM WIRE SCHEMA order_wire TO SCHEMA order_row;
+      CREATE RELAY orders SCHEMA order_row UNPARAMETRIZED;
+      CREATE RABBITMQ CLIENT rabbit_main CONFIG { 'addr' = '{{rabbitmq_addr}}' }
+        INGESTOR { 'max_message_size' = 1048576 };
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE RABBITMQ QUEUE INGESTOR limited
+        FROM rabbit_main QUEUE 'rate_refused_{{test_id}}' MODE NO ACK
+        RATE LIMIT 1 OF payload.bytes PER 1m BURST 14
+        ON QUIESCE SUSPEND DECODE USING order_codec
+        TO orders INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER published FROM orders ATTACHED
+        TO kafka_main TOPIC 'rate_refused_out_{{test_id}}'
+          MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ENCODE USING order_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    Then within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      ready: true
+      """
+    And the last command output owner is saved as placeholder "rate_source_owner"
+    And <select_destination>
+    # Each payload uses nine bytes. The first leaves five, so the source can read the second,
+    # but it would take another four minutes before the allowance could admit it.
+    When RabbitMQ messages are published to queue "rate_refused_{{test_id}}"
+      """
+      [{"seq":1},{"seq":2}]
+      """
+    Then node "{{rate_source_owner}}" observability metric "nervix_ingestor_read_payloads_total" with labels eventually equals 2
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    And node "{{rate_source_owner}}" observability metric "nervix_ingestor_rate_limit_throttled_total" with labels eventually equals 1
+      """
+      domain="{{domain}}"
+      ingestor="limited"
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      <change>
+      """
+    Then the last command output contains
+      """
+      <confirmed_change>
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      <after_change>
+      """
+    Then within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      ready: true
+      """
+    When RabbitMQ messages are published to queue "rate_refused_{{test_id}}"
+      """
+      [{"seq":3}]
+      """
+    Then within "60s" the observed broker receives exactly these payloads
+      """
+      {"seq":1}
+      {"seq":3}
+      """
+
+    Examples:
+      | cluster_size | operation     | select_destination                                                                             | change                                                                                                                 | confirmed_change                                              | after_change     |
+      | 1            | a stop        | the last command output owner is saved as placeholder "rate_followup_node"                     | STOP;                                                                                                                  | stopped domain '{{domain}}': every message in motion finished | START;           |
+      | 3            | a stop        | the last command output owner is saved as placeholder "rate_followup_node"                     | STOP;                                                                                                                  | stopped domain '{{domain}}': every message in motion finished | START;           |
+      | 1            | an alteration | the last command output owner is saved as placeholder "rate_followup_node"                     | ALTER RABBITMQ QUEUE INGESTOR limited SET RATE LIMIT 1 OF payload.bytes PER 1m BURST 15; SHOW CREATE INGESTOR limited; | RATE LIMIT 1 OF payload.bytes PER 1m BURST 15                 | DESCRIBE DOMAIN; |
+      | 3            | an alteration | the last command output owner is saved as placeholder "rate_followup_node"                     | ALTER RABBITMQ QUEUE INGESTOR limited SET RATE LIMIT 1 OF payload.bytes PER 1m BURST 15; SHOW CREATE INGESTOR limited; | RATE LIMIT 1 OF payload.bytes PER 1m BURST 15                 | DESCRIBE DOMAIN; |
+      | 3            | a move        | a node other than placeholder "rate_source_owner" is saved as placeholder "rate_followup_node" | RELOCATE INGESTOR limited ONTO NODE {{rate_followup_node}} IGNORE PREFERENCES; DESCRIBE INGESTOR limited;              | {{rate_followup_node}}                                        | DESCRIBE DOMAIN; |
+
   Scenario Outline: An MQTT topic in NO ACK consumes an unhandled throttled payload
     Given MQTT is running
     And a <cluster_size> node nervix cluster is started
@@ -415,6 +503,87 @@ Feature: Ingestor rate limits
     Then within "30s" the relay subscription receives payloads containing all fragments
       """
       "seq":4
+      """
+
+    Examples:
+      | cluster_size |
+      | 1            |
+      | 3            |
+
+  Scenario Outline: A Kafka ingestor in ACK PARALLEL confirms the positions of a mixed rate-limited batch on <cluster_size> nodes
+    Given Kafka is running
+    And a <cluster_size> node nervix cluster is started
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    And Kafka topic "rate_mixed_{{test_id}}" exists with 1 partitions
+    And Kafka topic "rate_mixed_out_{{test_id}}" exists with 1 partitions
+    And Kafka topic "rate_mixed_out_{{test_id}}" is observed
+    When these Kafka messages are rapidly published to topic "rate_mixed_{{test_id}}"
+      """
+      {"seq":1}
+      {"seq":20}
+      {"seq":3}
+      """
+    And these Plexus commands are executed
+      """
+      CREATE SCHEMA event (seq I64);
+      CREATE WIRE JSON SCHEMA event_wire MODE STRICT (seq integer);
+      CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event;
+      CREATE RELAY events SCHEMA event UNPARAMETRIZED;
+      CREATE SCHEMA rate_error (class STRING, clause U32 OPTIONAL, retry_is_positive BOOL OPTIONAL);
+      CREATE RELAY refusals SCHEMA rate_error UNPARAMETRIZED;
+      CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '{{kafka_addr}}' };
+      CREATE KAFKA TOPIC INGESTOR limited
+        FROM kafka_main TOPIC 'rate_mixed_{{test_id}}'
+        OFFSET BY CONSUMER GROUP 'rate_mixed_{{test_id}}' START AT EARLIEST
+        MODE ACK PARALLEL MAX 3 BATCH TIMEOUT 200ms ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+        RATE LIMIT 1 OF payload.bytes PER 1h BURST 18
+        ON QUIESCE SUSPEND DECODE USING event_codec
+        ON THROTTLED ERROR SEND TO refusals
+          SET class = error.class, clause = error.operation_index, retry_is_positive = error.retry_after > 1s
+        TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER published FROM events ATTACHED
+        TO kafka_main TOPIC 'rate_mixed_out_{{test_id}}'
+          MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+          ENCODE USING event_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      CREATE SUBSCRIPTION reported TO refusals;
+      START;
+      """
+    # The first and last records cost nine bytes each. The middle record costs ten and the first
+    # left only nine, so the middle record is refused without spending what the last one needs.
+    Then within "30s" DESCRIBE INGESTOR "limited" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 1
+      """
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "class":"throttled" | "clause":1 | "retry_is_positive":true
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      STOP;
+      """
+    Then the last command output contains
+      """
+      stopped domain '{{domain}}': every message in motion finished
+      """
+    And within "30s" Kafka consumer group "rate_mixed_{{test_id}}" next offset for topic "rate_mixed_{{test_id}}" partition 0 is "at least 3"
+    When these Plexus commands are executed on the leader node
+      """
+      START;
+      """
+    And these Kafka messages are rapidly published to topic "rate_mixed_{{test_id}}"
+      """
+      {"seq":4}
+      """
+    Then within "60s" the observed broker receives exactly these payloads
+      """
+      {"seq":1}
+      {"seq":3}
+      {"seq":4}
       """
 
     Examples:
@@ -530,25 +699,27 @@ Feature: Ingestor rate limits
     When the rate limit start is recorded
     And these Kafka messages are rapidly published to topic "rate_group_{{test_id}}"
       """
-      {"seq":1}
+      {"seq":10}
       {"seq":2}
       """
     Then Kafka consumer group "rate_group_{{test_id}}" keeps its single stable member for "9s"
     And within "45s" the relay subscription receives one payload for each fragment set and records their arrivals
       """
-      "seq":1
+      "seq":10
       "seq":2
       """
-    And arrival 2 came no sooner than "<second_arrival>" after the recorded rate limit start
+    And arrival 2 came no sooner than "15s" after the recorded rate limit start
     And within "30s" Kafka consumer group "rate_group_{{test_id}}" next offset for topic "rate_group_{{test_id}}" partition 0 is "at least 2"
     And the relay subscription does not receive a payload within "1s"
 
+    # For the measured limit the ten-byte first payload costs two units, exhausting the burst.
+    # The nine-byte second payload costs one and fits when the next read becomes possible.
     Examples:
-      | cluster_size | allowance                           | second_arrival |
-      | 1            | 1 PER 15s BURST 1                   | 15s            |
-      | 3            | 1 PER 15s BURST 1                   | 15s            |
-      | 1            | 9 OF payload.bytes PER 15s BURST 10 | 13333ms        |
-      | 3            | 9 OF payload.bytes PER 15s BURST 10 | 13333ms        |
+      | cluster_size | allowance                                               |
+      | 1            | 1 PER 15s BURST 1                                       |
+      | 3            | 1 PER 15s BURST 1                                       |
+      | 1            | 1 OF payload.bytes - (CAST::< U64 >(8)) PER 15s BURST 2 |
+      | 3            | 1 OF payload.bytes - (CAST::< U64 >(8)) PER 15s BURST 2 |
 
   # A held consumer's group service is due half of max.poll.interval.ms after its last poll, the
   # cadence on which the Kafka driver wakes a consumer that waits for records. The 7.5-second hold
@@ -610,6 +781,10 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
+  # The held consumer calls its driver once to pause fetching, once for each rebalance it takes part
+  # in and once to resume. A driver told to log writes lines while the consumer waits, and each one
+  # wakes the consumer, so a wait that called the driver at each wake would call it without end and
+  # never reach the group's request.
   @kafka_allowance_rebalance @deloxide_stress
   Scenario Outline: A rate-limited Kafka ingestor pauses a partition that leaves and returns during a hold
     Given Kafka is running
@@ -628,7 +803,7 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
-        'max.poll.interval.ms' = '6000'
+        'max.poll.interval.ms' = '6000'<driver_logging>
       } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '500' };
       CREATE KAFKA TOPIC INGESTOR limited
         FROM kafka_main TOPIC 'rate_rebalance_{{test_id}}'
@@ -648,12 +823,19 @@ Feature: Ingestor rate limits
       {"seq":2}
       """
     Then within "5s" Kafka consumer group "rate_rebalance_{{test_id}}" next offset for topic "rate_rebalance_{{test_id}}" partition 0 is "at least 1"
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" saves the number of connector calls as placeholder "calls_before_rebalance"
     When an external member joins Kafka consumer group "rate_rebalance_{{test_id}}" on topic "rate_rebalance_{{test_id}}"
     Then within "10s" the external member of Kafka consumer group "rate_rebalance_{{test_id}}" holds topic "rate_rebalance_{{test_id}}" partition 0
     And within "5s" Kafka consumer group "rate_rebalance_{{test_id}}" eventually has 2 consumers
     When the external member leaves Kafka consumer group "rate_rebalance_{{test_id}}"
     Then within "5s" Kafka consumer group "rate_rebalance_{{test_id}}" eventually has 1 consumers
     And Kafka consumer group "rate_rebalance_{{test_id}}" keeps its single stable member for "9s"
+    And node "{{ingestor_owner}}" submitted at most 20 connector calls since it saved placeholder "calls_before_rebalance"
     And within "45s" the relay subscription receives one payload for each fragment set and records their arrivals
       """
       "seq":1
@@ -664,9 +846,11 @@ Feature: Ingestor rate limits
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | driver_logging                 |
+      | 1            |                                |
+      | 3            |                                |
+      | 1            | , 'debug' = 'cgrp,topic,fetch' |
+      | 3            | , 'debug' = 'cgrp,topic,fetch' |
 
   Scenario Outline: Layered per-second and per-minute clauses each hold a Kafka ingestor to their own allowance
     Given Kafka is running
@@ -739,7 +923,7 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
-  Scenario Outline: A RabbitMQ ACK SEQUENTIAL ingestor limited in bytes holds each payload longer than its ACK TIMEOUT without timing it out
+  Scenario Outline: A RabbitMQ ACK SEQUENTIAL ingestor settles excess byte charges after a pre-read allowance wait
     Given RabbitMQ is running
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
@@ -764,35 +948,33 @@ Feature: Ingestor rate limits
       CREATE RABBITMQ QUEUE INGESTOR byte_limited
         FROM rabbit_main QUEUE 'rate_bytes_{{test_id}}'
         MODE ACK SEQUENTIAL ACK TIMEOUT 3s RETRY POLICY BACKOFF 200ms MAX 1s
-        RATE LIMIT 9 OF payload.bytes PER 5s BURST 9
+        RATE LIMIT 1 OF payload.bytes PER 5s BURST 9
         ON QUIESCE SUSPEND DECODE USING event_codec
         TO events INHERIT ALL SET bytes = payload.bytes UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
       """
-    And the rate limit start is recorded
     And these Plexus commands are executed
       """
       START;
       """
-    # Each nine-byte payload spends the whole nine-byte burst, which refills in 5s: longer than the
-    # 3s ACK TIMEOUT, which starts only once a payload is admitted.
-    Then within "90s" the relay subscription receives one payload for each fragment set and records their arrivals
+    # The first payload spends the entire burst. Even one byte takes longer to refill than the
+    # ACK timeout. The next read can start after that refill, and both excess payloads are refused.
+    Then within "30s" DESCRIBE INGESTOR "byte_limited" on the leader node contains
       """
-      "bytes":9 | "seq":1
-      "bytes":9 | "seq":2
-      "bytes":9 | "seq":3
-      """
-    And arrival 2 came no sooner than "5s" after the recorded rate limit start
-    And arrival 3 came no sooner than "10s" after the recorded rate limit start
-    When these Plexus commands are executed
-      """
-      DESCRIBE INGESTOR byte_limited;
-      """
-    Then the last command output contains
-      """
-      rate limit: 9 OF payload.bytes PER 5s BURST 9
+      nervix_ingestor_rate_limit_throttled_total: 2
       """
     And the last command output owner is saved as placeholder "ingestor_owner"
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "bytes":9 | "seq":1
+      """
+    And node "{{ingestor_owner}}" observability metric "nervix_ingestor_rate_limit_held_total" with labels eventually equals 1
+      """
+      domain="{{domain}}"
+      ingestor="byte_limited"
+      connector="RABBITMQ"
+      entity="QUEUE"
+      """
     And node "{{ingestor_owner}}" observability metric "nervix_ingestor_ack_outcomes_total" with labels eventually equals 3
       """
       domain="{{domain}}"
@@ -881,7 +1063,7 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
-  Scenario Outline: A client producer's batches wait in its queue for a row allowance while its admission stays open
+  Scenario Outline: A client producer refuses an excess batch while its admission stays open on <cluster_size> nodes
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -891,7 +1073,7 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA order_in UNPARAMETRIZED;
       CREATE CLIENT PRODUCER INGESTOR row_limited FROM SCHEMA order_in
         MODE ACK PARALLEL MAX 4 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
-        RATE LIMIT 2 OF payload.rows PER 1s BURST 4
+        RATE LIMIT 1 OF payload.rows PER 1m BURST 4
         ON QUIESCE SUSPEND TIMESTAMP NOW
         TO events INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;
       CREATE SUBSCRIPTION observations TO events;
@@ -899,44 +1081,31 @@ Feature: Ingestor rate limits
       """
     And client "app" is connected to the leader node
     When client "app" opens producer "orders" on ingestor "row_limited" expecting fields "region STRING, order_id STRING, amount I64"
-    And the rate limit start is recorded
     And producer "orders" submits batch "first" with rows
       | region | order_id | amount |
       | eu     | o-1      | 1      |
       | eu     | o-2      | 2      |
       | eu     | o-3      | 3      |
       | eu     | o-4      | 4      |
-    And producer "orders" submits batch "second" with rows
+    Then batch "first" completes
+    When producer "orders" submits batch "second" with rows
       | region | order_id | amount |
       | us     | o-5      | 5      |
       | us     | o-6      | 6      |
       | us     | o-7      | 7      |
       | us     | o-8      | 8      |
-    And producer "orders" submits batch "third" with rows
-      | region | order_id | amount |
-      | ap     | o-9      | 9      |
-      | ap     | o-10     | 10     |
-      | ap     | o-11     | 11     |
-      | ap     | o-12     | 12     |
-    Then producer "orders" eventually reports admission "open"
-    # The client delivers each batch from a task of its own, so the three may arrive in any order.
-    # Whichever arrives first spends the burst of four rows, and the allowance returns two rows a
-    # second, so the next four-row batch completes no sooner than 2s and the last no sooner than 4s.
-    And batches "first, second, third" complete no sooner than "0s, 2s, 4s" after the recorded rate limit start, in completion order
+    Then batch "second" fails processing because "rejected"
+    And producer "orders" eventually reports admission "open"
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       "order_id":"o-1"
       "order_id":"o-2"
       "order_id":"o-3"
       "order_id":"o-4"
-      "order_id":"o-5"
-      "order_id":"o-6"
-      "order_id":"o-7"
-      "order_id":"o-8"
-      "order_id":"o-9"
-      "order_id":"o-10"
-      "order_id":"o-11"
-      "order_id":"o-12"
+      """
+    And within "30s" DESCRIBE INGESTOR "row_limited" on the leader node contains
+      """
+      nervix_ingestor_rate_limit_throttled_total: 1
       """
 
     Examples:
@@ -1247,12 +1416,12 @@ Feature: Ingestor rate limits
       """
 
     Examples:
-      | entity              | body                                        | quiesce                                | refusal                                                                                                |
-      | HTTP ENDPOINT       | http_ingress MODE NO ACK                    | BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE | HTTP ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT       |
-      | HTTP ENDPOINT       | http_ingress MODE ACK MAX 8 ACK TIMEOUT 5s  | REJECT RETRY AFTER 5s                  | HTTP ENDPOINT ingestors in MODE ACK cannot hold their source back, so they take no RATE LIMIT          |
-      | WEBSOCKETS ENDPOINT | ws_ingress MODE NO ACK                      | REJECT RETRY AFTER 5s                  | WEBSOCKETS ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT |
-      | HTTP REQUEST        | http_main METHOD 'GET' EVERY 1s MODE NO ACK | SUSPEND                                | HTTP REQUEST ingestors read on their EVERY cadence, so they take no RATE LIMIT                         |
-      | PROMETHEUS QUERY    | prom_main QUERY 'up' EVERY 15s MODE NO ACK  | SUSPEND                                | PROMETHEUS QUERY ingestors read on their EVERY cadence, so they take no RATE LIMIT                     |
+      | entity              | body                                                                                 | quiesce                                | refusal                                                                                                |
+      | HTTP ENDPOINT       | http_ingress MODE NO ACK                                                             | BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE | HTTP ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT       |
+      | HTTP ENDPOINT       | http_ingress MODE ACK MAX 8 ACK TIMEOUT 5s                                           | REJECT RETRY AFTER 5s                  | HTTP ENDPOINT ingestors in MODE ACK cannot hold their source back, so they take no RATE LIMIT          |
+      | WEBSOCKETS ENDPOINT | ws_ingress MODE NO ACK                                                               | REJECT RETRY AFTER 5s                  | WEBSOCKETS ENDPOINT ingestors in MODE NO ACK cannot hold their source back, so they take no RATE LIMIT |
+      | HTTP REQUEST        | http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s MODE NO ACK | SUSPEND                                | HTTP REQUEST ingestors read on their EVERY cadence, so they take no RATE LIMIT                         |
+      | PROMETHEUS QUERY    | prom_main QUERY 'up' EVERY 15s MODE NO ACK                                           | SUSPEND                                | PROMETHEUS QUERY ingestors read on their EVERY cadence, so they take no RATE LIMIT                     |
 
   Scenario: An alteration keeps a RATE LIMIT when RabbitMQ switches to MODE NO ACK
     Given a 1 node nervix cluster is started

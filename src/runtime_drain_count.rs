@@ -17,8 +17,9 @@ use nervix_primitives::sync::{
     blocking::Mutex,
 };
 
-/// The high bit indicates an observer. Each count totals in-memory objects, or, in a
-/// relay's handed-on sequence, admits a billion batches a second for over 290 years.
+/// The high bit indicates an observer. Each count totals in-memory objects, or, in a relay's
+/// handed-on sequence and a tracker's sequence of confirmed roots, admits a billion a second for
+/// over 290 years.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -57,20 +58,85 @@ impl DrainCount {
         self.load_sequence(ordering).arch_into()
     }
 
-    /// Whether a drain is registered with this count, for checks that a drain which ended or was
-    /// cancelled left nothing armed.
-    #[cfg(all(test, feature = "shuttle"))]
+    /// Whether a drain is registered with this count.
     pub(crate) fn is_observed(&self) -> bool {
         self.word.load(Ordering::Acquire) & OBSERVED != 0
+    }
+
+    /// Waits until no drain is registered with this count.
+    ///
+    /// An owner that has more work to start, none of which anybody waits for, starts it after this
+    /// wait. A drain then waits for the work it found and never for what the owner had yet to start.
+    pub(crate) async fn unobserved(&self) {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // Registered before the read, so a drain that ends after it wakes this wait.
+            let changed = self.observers.changed.notified();
+            if !self.is_observed() {
+                return;
+            }
+            changed.await;
+        }
+    }
+
+    /// Orders what this thread did before with every update of the count: an update that came first
+    /// shows in the loads that follow, and one that comes later acquires what this thread did.
+    pub(crate) fn synchronize(&self) {
+        self.word.fetch_add(0, Ordering::AcqRel);
     }
 
     pub(crate) fn add(&self, items: usize) {
         self.word.fetch_add(items.arch_into(), Ordering::AcqRel);
     }
 
-    pub(crate) fn subtract(&self, items: usize) {
+    /// Adds `items` that entered a buffer a force flush releases, and announces the arrival. With no
+    /// drain observing, it costs what [`Self::add`] costs, and work that arrived before a drain
+    /// registered is in the work its first reading holds.
+    pub(crate) fn add_announced(&self, items: usize, arrivals: &AtomicU64) {
+        let previous = self.word.fetch_add(items.arch_into(), Ordering::AcqRel);
+        self.announce_arrival(previous, arrivals);
+    }
+
+    /// Subtracts `items` that leave their owner's hands for a place where a force flush finds them,
+    /// and announces the arrival there. With no drain observing, it costs what [`Self::subtract`]
+    /// costs, and what left before a drain registered is in place for the drain's first flush.
+    pub(crate) fn subtract_announced(&self, items: usize, arrivals: &AtomicU64) {
         let previous = self.withdraw(items);
-        self.notify_if_observed(previous);
+        self.announce_arrival(previous, arrivals);
+    }
+
+    /// Counts an arrival in `arrivals` and wakes the drain when one observed the count at the update
+    /// that found `previous`. A drain whose flush ran before the work arrived tells the arrival by
+    /// the change of `arrivals`, and flushes again.
+    fn announce_arrival(&self, previous: u64, arrivals: &AtomicU64) {
+        if previous & OBSERVED == 0 {
+            return;
+        }
+        // A standalone count of arrivals while a drain observes: a billion arrivals a second take
+        // over five centuries to reach its limit.
+        arrivals.fetch_add(1, Ordering::Relaxed);
+        // Publishes the arrival in this word: a drain whose synchronized reading reaches this
+        // update reads the arrival's count too, and a drain whose reading precedes it registered
+        // its wake before this update, which the notification below then reaches.
+        self.synchronize();
+        self.announce();
+    }
+
+    pub(crate) fn subtract(&self, items: usize) {
+        if self.subtract_unannounced(items) {
+            self.announce();
+        }
+    }
+
+    /// Subtracts as [`Self::subtract`] does, and answers whether the count is observed. The caller
+    /// then owes its observers [`Self::announce`], which it can put off until it let go of a lock.
+    pub(crate) fn subtract_unannounced(&self, items: usize) -> bool {
+        self.withdraw(items) & OBSERVED != 0
+    }
+
+    /// Wakes whoever observes the count, for a release that found it observed.
+    pub(crate) fn announce(&self) {
+        self.observers.changed.notify_waiters();
     }
 
     fn withdraw(&self, items: usize) -> u64 {
@@ -86,15 +152,12 @@ impl DrainCount {
         self.word.fetch_sub(1, Ordering::AcqRel);
     }
 
-    /// The relay's handed-on sequence increases as work leaves it.
+    /// A sequence of work that left its owner increases: the batches a relay handed on, or the
+    /// resolved roots whose owner confirmed the outcome.
     pub(crate) fn hand_on(&self, ordering: Ordering) {
         let previous = self.word.fetch_add(1, ordering);
-        self.notify_if_observed(previous);
-    }
-
-    fn notify_if_observed(&self, previous: u64) {
         if previous & OBSERVED != 0 {
-            self.observers.changed.notify_waiters();
+            self.announce();
         }
     }
 
@@ -129,7 +192,7 @@ impl DrainCountObserver<'_> {
     /// After registering for the next wake, acquire any release that came before the wait's
     /// observation. The following count load can then use the owner's ordinary read order.
     pub(crate) fn synchronize(&self) {
-        self.0.word.fetch_add(0, Ordering::AcqRel);
+        self.0.synchronize();
     }
 }
 
@@ -141,9 +204,13 @@ impl Drop for DrainCountObserver<'_> {
     fn drop(&mut self) {
         let mut observers = self.0.observers.registrations.lock();
         *observers -= 1;
-        if *observers == 0 {
-            self.0.word.fetch_and(!OBSERVED, Ordering::AcqRel);
+        if *observers > 0 {
+            return;
         }
+        self.0.word.fetch_and(!OBSERVED, Ordering::AcqRel);
+        drop(observers);
+        // Whoever waits in `DrainCount::unobserved` goes on now.
+        self.0.observers.changed.notify_waiters();
     }
 }
 

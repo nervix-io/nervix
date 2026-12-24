@@ -39,7 +39,10 @@ impl OneProcessorBranch {
             .get_mut(&node)
             .assured("the fixture declares its one processor");
         shape(processor);
-        if processor.kind == ModelKind::Deduplicator {
+        if matches!(
+            processor.kind,
+            ModelKind::Deduplicator | ModelKind::Reorderer
+        ) {
             publish_state_identity(
                 &runtime,
                 &domain,
@@ -196,11 +199,24 @@ struct KeyedRow {
 
 /// The key parts of every key test, in written order: a field that may hold null, and a
 /// division that fails on a zero divisor.
-fn keyed_row_keys() -> Vec<nervix_models::Expression> {
-    vec![
-        expression("input.region"),
-        expression("input.value / input.divisor"),
-    ]
+/// The reorderer key of `keyed_row_schema` rows: their region, then their value divided by their
+/// divisor, which fails a row whose divisor is zero.
+fn keyed_row_key_plan() -> crate::registry::ProcessorKeyPlan {
+    test_key_plan(
+        "SET region = input.region, quotient = input.value / input.divisor",
+        &[
+            OptionalTestField {
+                name: "region",
+                ty: ParseAsType::String,
+                optional: true,
+            },
+            OptionalTestField {
+                name: "quotient",
+                ty: ParseAsType::I64,
+                optional: false,
+            },
+        ],
+    )
 }
 
 fn keyed_row_schema() -> Arc<CompiledSchema> {
@@ -415,12 +431,11 @@ async fn a_row_whose_deduplication_key_fails_is_refused_alone_and_a_null_key_par
 async fn a_row_whose_order_key_fails_is_refused_alone_and_never_held() {
     let mut node = OneProcessorBranch::new(|processor| {
         processor.kind = ModelKind::Reorderer;
-        let order_by = keyed_row_keys();
+        let order_by = keyed_row_key_plan();
         let program = compile_reorderer_program(
             &named("node"),
-            &[named("incoming")],
             &order_by,
-            keyed_row_schema().arrow_schema(),
+            &keyed_row_schema(),
             None,
             nervix_vm::VmSettings::default(),
         )
@@ -438,6 +453,7 @@ async fn a_row_whose_order_key_fails_is_refused_alone_and_never_held() {
                     compiled_program: None,
                 }],
             },
+            held_schemas: Arc::new(HeldRowSchemas::new(keyed_row_schema(), &order_by)),
             order_by,
             max_time: Duration::from_secs(3600),
             compiled_program: Some(program),
@@ -549,16 +565,18 @@ fn reorderer_held_rows(node: &OneProcessorBranch) -> u64 {
         .sum::<u64>()
 }
 
+/// A key that ends with its unit leaves nothing held: the branch's finalizing flush releases every
+/// row its reorderer holds, though neither MAX TIME nor the route's flush is due, and answers each
+/// row's acknowledgement as the release dispatches it.
 #[nervix_primitives::test]
-async fn reorderer_deadline_failure_removes_the_rows_whose_acks_it_answers() {
+async fn rows_held_under_an_ending_key_are_released_by_the_finalizing_flush() {
     let mut node = OneProcessorBranch::new(|processor| {
         processor.kind = ModelKind::Reorderer;
-        let order_by = vec![expression("input.value")];
+        let order_by = test_inherited_key_plan("value", ParseAsType::I64);
         let program = compile_reorderer_program(
             &named("node"),
-            &[named("incoming")],
             &order_by,
-            test_schema(&[("value", ParseAsType::I64)]).arrow_schema(),
+            &test_schema(&[("value", ParseAsType::I64)]),
             None,
             nervix_vm::VmSettings::default(),
         )
@@ -572,6 +590,72 @@ async fn reorderer_deadline_failure_removes_the_rows_whose_acks_it_answers() {
             output_routes: RelayProcessorOutputsTemplate {
                 routes: vec![route],
             },
+            held_schemas: Arc::new(HeldRowSchemas::new(
+                test_schema(&[("value", ParseAsType::I64)]),
+                &order_by,
+            )),
+            order_by,
+            max_time: Duration::from_secs(3600),
+            compiled_program: Some(program),
+        };
+    })
+    .await;
+    let (acks, completion) = AckSet::root();
+    node.hand(value_batch(acks)).await;
+    assert_eq!(reorderer_held_rows(&node), 1);
+    let snapshot = node
+        .branch
+        .domain_clock
+        .snapshot()
+        .assured("the test domain is running");
+    // A force flush that keeps the key keeps the row: it is due neither by MAX TIME nor by the
+    // route's flush.
+    node.branch
+        .force_flush(HeldRowOrdering::Continues, &snapshot)
+        .await;
+    assert_eq!(reorderer_held_rows(&node), 1);
+
+    node.branch
+        .force_flush(HeldRowOrdering::Ends, &snapshot)
+        .await;
+    assert_eq!(
+        reorderer_held_rows(&node),
+        0,
+        "the ending key releases the row"
+    );
+    let outcome = completion.wait().await;
+    assert!(
+        !matches!(outcome, AckOutcome::NoAck(ref reason) if reason.contains("cut")),
+        "the released row is dispatched, not cut: {outcome:?}"
+    );
+}
+
+#[nervix_primitives::test]
+async fn reorderer_deadline_failure_removes_the_rows_whose_acks_it_answers() {
+    let mut node = OneProcessorBranch::new(|processor| {
+        processor.kind = ModelKind::Reorderer;
+        let order_by = test_inherited_key_plan("value", ParseAsType::I64);
+        let program = compile_reorderer_program(
+            &named("node"),
+            &order_by,
+            &test_schema(&[("value", ParseAsType::I64)]),
+            None,
+            nervix_vm::VmSettings::default(),
+        )
+        .assured("the reorderer key compiles");
+        let mut route = pass_through_route("ordered");
+        route.flush_policy = Some(RuntimeFlushPolicy::Each {
+            interval: Duration::from_secs(3600),
+            max_batch_size: 1024 * 1024,
+        });
+        processor.operation = RelayProcessorOperationTemplate::Reorderer {
+            output_routes: RelayProcessorOutputsTemplate {
+                routes: vec![route],
+            },
+            held_schemas: Arc::new(HeldRowSchemas::new(
+                test_schema(&[("value", ParseAsType::I64)]),
+                &order_by,
+            )),
             order_by,
             max_time: Duration::from_secs(3600),
             compiled_program: Some(program),
@@ -668,9 +752,14 @@ async fn an_input_filter_without_its_program_fails_the_batch_as_an_internal_erro
 async fn a_reorderer_without_its_by_program_fails_the_batch_as_an_internal_error() {
     let (message, outcome) = report_of_one_batch(|processor| {
         processor.kind = ModelKind::Reorderer;
+        let order_by = test_inherited_key_plan("value", ParseAsType::I64);
         processor.operation = RelayProcessorOperationTemplate::Reorderer {
             output_routes: RelayProcessorOutputsTemplate { routes: Vec::new() },
-            order_by: Vec::new(),
+            held_schemas: Arc::new(HeldRowSchemas::new(
+                test_schema(&[("value", ParseAsType::I64)]),
+                &order_by,
+            )),
+            order_by,
             max_time: Duration::from_secs(60),
             compiled_program: None,
         };
@@ -816,7 +905,9 @@ async fn a_buffered_route_refused_during_force_flush_answers_its_input() {
         .domain_clock
         .snapshot()
         .assured("the test domain clock is running");
-    node.branch.force_flush(&snapshot).await;
+    node.branch
+        .force_flush(HeldRowOrdering::Continues, &snapshot)
+        .await;
 
     let expected = "junction 'node' internal error in domain 'default': failed to forward output \
                     to relay 'outgoing': this branch holds no part of the relay";

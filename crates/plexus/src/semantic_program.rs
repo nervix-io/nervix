@@ -37,8 +37,9 @@ use crate::{
 
 type Span = SimpleSpan<usize>;
 
-/// The call head whose punctuation and declared-type expectations stay visible in a statement.
-pub(crate) const CONVERSION_HEAD: &str = "conversion_head";
+/// The head of a call that takes a written type, a conversion, a JSON value read or a total, whose
+/// punctuation and declared-type expectations stay visible in a statement.
+pub(crate) const TYPED_CALL_HEAD: &str = "typed_call_head";
 
 /// A plain word an expression reads where a keyword may also stand: any word but a keyword the
 /// expression grammar reserves. It names a scope, a type, a call or a bare field.
@@ -90,6 +91,21 @@ fn name<'src, N: Clone + 'static>(
     })
 }
 
+/// The name of a total whose call chooses its result type, `SUM`, `AVG` or `mean` in any case, as
+/// the author wrote it. None of the three is reserved, so each is also a name of its own.
+fn total_name<'src>()
+-> impl Parser<'src, &'src [Token], BuiltinFunctionName, extra::Err<ParseError<'src>>> + Clone {
+    select! {
+        Token::Word(Word::KnownWord {
+            iden: Identifier::Sum | Identifier::Avg | Identifier::Mean,
+            raw,
+        }) => raw,
+    }
+    .try_map(|raw: String, span| {
+        BuiltinFunctionName::parse(&raw).map_err(|error| Rich::custom(span, error.to_string()))
+    })
+}
+
 /// Parse a name written after a scope's `.` or after `udf::` as the named concept `N`, validated
 /// by the name type's own constructor.
 fn qualified_name<'src, N: Clone + 'static>(
@@ -100,24 +116,51 @@ fn qualified_name<'src, N: Clone + 'static>(
     })
 }
 
-fn parse_scope<'src>(name: &str, span: Span) -> Result<FieldScope, ParseError<'src>> {
+/// A field written bare where a keyword may also stand, as a `SET` or `DEFAULT` assignment writes
+/// its target: a word the expression grammar does not reserve, or any name between backticks.
+/// `label` names the reference for completion.
+pub(crate) fn bare_field_name<'src>(
+    label: &'static str,
+) -> impl Parser<'src, &'src [Token], FieldName, extra::Err<ParseError<'src>>> + Clone {
+    name(FieldName::parse).labelled(label)
+}
+
+/// A field written after a scope's `.`, where no keyword can stand: any word, or any name between
+/// backticks. `label` names the reference for completion.
+pub(crate) fn qualified_field_name<'src>(
+    label: &'static str,
+) -> impl Parser<'src, &'src [Token], FieldName, extra::Err<ParseError<'src>>> + Clone {
+    qualified_name(FieldName::parse).labelled(label)
+}
+
+/// The scope a word written before a field's `.` names, in any case, if it names one. A
+/// `relay_state` reference names its relay too, so its scope is read with the relay.
+pub(crate) fn named_scope(name: &str) -> Option<FieldScope> {
     match name.to_ascii_lowercase().as_str() {
-        "message" => Ok(FieldScope::Message),
-        "input" => Ok(FieldScope::Input),
-        "output" => Ok(FieldScope::Output),
-        "branch" => Ok(FieldScope::Branch),
-        "left" => Ok(FieldScope::Left),
-        "right" => Ok(FieldScope::Right),
-        "metadata" => Ok(FieldScope::Metadata),
-        "payload" => Ok(FieldScope::Payload),
-        nervix_models::NODE_SCOPE => Ok(FieldScope::Node),
-        "partial_output" => Ok(FieldScope::PartialOutput),
-        "error" => Ok(FieldScope::Error),
-        _ => Err(Rich::custom(
+        "message" => Some(FieldScope::Message),
+        "input" => Some(FieldScope::Input),
+        "output" => Some(FieldScope::Output),
+        "branch" => Some(FieldScope::Branch),
+        "left" => Some(FieldScope::Left),
+        "right" => Some(FieldScope::Right),
+        "metadata" => Some(FieldScope::Metadata),
+        "payload" => Some(FieldScope::Payload),
+        nervix_models::NODE_SCOPE => Some(FieldScope::Node),
+        "partial_output" => Some(FieldScope::PartialOutput),
+        "error" => Some(FieldScope::Error),
+        "state" => Some(FieldScope::State),
+        nervix_models::ORDERING_KEY_SCOPE => Some(FieldScope::OrderingKey),
+        _ => None,
+    }
+}
+
+fn parse_scope<'src>(name: &str, span: Span) -> Result<FieldScope, ParseError<'src>> {
+    named_scope(name).ok_or_else(|| {
+        Rich::custom(
             span,
             format!("'{name}' is not an expression scope; relay names cannot qualify fields"),
-        )),
-    }
+        )
+    })
 }
 
 fn field_reference<'src>()
@@ -314,6 +357,19 @@ pub(crate) fn type_argument<'src>()
         .then_ignore(tok(Token::Gt))
 }
 
+/// The head of a call that may write its result type: `name`, an optional `::<type>`, then the `(`
+/// that opens its arguments. Conversions and JSON value reads share it, so completion offers `(` and
+/// `::<` after each of their names and the declared types after `::<`.
+fn typed_call_head<'src, T>(
+    name: impl Parser<'src, &'src [Token], T, extra::Err<ParseError<'src>>> + Clone,
+) -> impl Parser<'src, &'src [Token], (T, Option<ParseAsType>), extra::Err<ParseError<'src>>> + Clone
+{
+    name.then(type_argument().or_not())
+        .then_ignore(tok(Token::LParen))
+        .labelled(TYPED_CALL_HEAD)
+        .as_context()
+}
+
 /// The prefix, arithmetic, comparison and logical operators, from the tightest binding to the
 /// loosest. `set` reads the set of an `IN` test.
 fn operator_ladder<'src>(
@@ -481,12 +537,29 @@ fn expression<'src>()
                 function,
                 arguments,
             });
+        // `SUM`, `AVG` and `mean` choose their result type: the type written after the name as
+        // `::<TYPE>`, or the type of the declared field the whole call fills.
+        let total_call = typed_call_head(total_name().labelled("ref:expression_function"))
+            .then(
+                expression
+                    .clone()
+                    .separated_by(tok(Token::Comma))
+                    .allow_trailing()
+                    .collect::<Vec<_>>()
+                    .then_ignore(tok(Token::RParen)),
+            )
+            .map(|((function, result_type), arguments)| Expression::Call {
+                function,
+                arguments,
+                result_type,
+            });
         let function_call = name(BuiltinFunctionName::parse)
             .labelled("ref:expression_function")
             .then(arguments.clone())
             .map(|(function, arguments)| Expression::Call {
                 function,
                 arguments,
+                result_type: None,
             });
         let array = expression
             .clone()
@@ -527,50 +600,45 @@ fn expression<'src>()
                 then_result: Box::new(then_result),
                 else_result: Box::new(else_result),
             });
-        let conversion = choice((
+        let conversion = typed_call_head(choice((
             kw(Identifier::Cast).to(ConversionFunction::Cast),
             kw(Identifier::TryCast).to(ConversionFunction::TryCast),
             kw(Identifier::Parse).to(ConversionFunction::Parse),
             kw(Identifier::TryParse).to(ConversionFunction::TryParse),
-        ))
-        .then(type_argument().or_not())
-        .then_ignore(tok(Token::LParen))
-        .labelled(CONVERSION_HEAD)
-        .as_context()
+        )))
         .then(expression.clone().then_ignore(tok(Token::RParen)))
         .map(|((function, target), expression)| Expression::Conversion {
             expression: Box::new(expression),
             function,
             target,
         });
-        // `JSON_VALUE(<document>, '<path>' AS <type>)` and its tolerant form read one value
-        // of a declared type, and `JSON_EXISTS(<document>, '<path>')` tests for one.
-        let json_source = tok(Token::LParen)
-            .ignore_then(expression.clone())
-            .then_ignore(tok(Token::Comma))
-            .then(json_path());
-        let json_read = json_source
+        // `JSON_VALUE[::<type>](<document>, '<path>')` and its tolerant form read one value, of the
+        // type written or of the field the read fills, and `JSON_EXISTS(<document>, '<path>')` tests
+        // for one.
+        let json_arguments = expression
             .clone()
-            .then_ignore(kw(Identifier::As))
-            .then(declared_type())
+            .then_ignore(tok(Token::Comma))
+            .then(json_path())
             .then_ignore(tok(Token::RParen));
-        let json_value = kw(Identifier::JsonValue)
-            .ignore_then(json_read.clone())
-            .map(|((document, path), target)| Expression::JsonValue {
+        let json_value = typed_call_head(kw(Identifier::JsonValue))
+            .then(json_arguments.clone())
+            .map(|(((), target), (document, path))| Expression::JsonValue {
                 document: Box::new(document),
                 path,
                 target,
             });
-        let try_json_value = kw(Identifier::TryJsonValue).ignore_then(json_read).map(
-            |((document, path), target)| Expression::TryJsonValue {
-                document: Box::new(document),
-                path,
-                target,
-            },
-        );
+        let try_json_value = typed_call_head(kw(Identifier::TryJsonValue))
+            .then(json_arguments.clone())
+            .map(
+                |(((), target), (document, path))| Expression::TryJsonValue {
+                    document: Box::new(document),
+                    path,
+                    target,
+                },
+            );
         let json_exists = kw(Identifier::JsonExists)
-            .ignore_then(json_source)
-            .then_ignore(tok(Token::RParen))
+            .ignore_then(tok(Token::LParen))
+            .ignore_then(json_arguments)
             .map(|(document, path)| Expression::JsonExists {
                 document: Box::new(document),
                 path,
@@ -578,6 +646,7 @@ fn expression<'src>()
         let atom = choice((
             literal,
             udf_call,
+            total_call,
             function_call,
             array,
             if_expression,
@@ -981,24 +1050,6 @@ pub(crate) fn read_expression_prefix(
     read_prefix(expression(), tokens)
 }
 
-/// Reads the comma-separated expressions at the front of `tokens`, going on past a comma only where
-/// `separator` accepts it.
-pub(crate) fn read_expression_list_prefix<'src, S>(
-    tokens: &'src [Token],
-    separator: S,
-) -> Result<Prefix<Vec<Expression>>, Vec<ParseError<'src>>>
-where
-    S: Parser<'src, &'src [Token], (), extra::Err<ParseError<'src>>> + Clone + 'src,
-{
-    read_prefix(
-        expression()
-            .separated_by(separator)
-            .at_least(1)
-            .collect::<Vec<_>>(),
-        tokens,
-    )
-}
-
 /// Reads the route construction at the front of `tokens`, which begin just after the keyword of its
 /// first clause, `first`. A list it holds goes on past a comma only where `separator` accepts it.
 pub(crate) fn read_route_construction_prefix<'src, S>(
@@ -1099,9 +1150,12 @@ pub(crate) fn open_builtin_calls(tokens: &[Token]) -> Vec<BuiltinFunctionName> {
 
 /// The builtin a call whose arguments open at `open` in `tokens` names, when the grammar reads a
 /// builtin call there: a name [`name`] accepts as a builtin's, which neither a scope's `.` nor
-/// `udf::` qualifies.
+/// `udf::` qualifies, or a total's name with the type written after it.
 fn builtin_called_before(tokens: &[Token], open: usize) -> Option<BuiltinFunctionName> {
     let name_at = open.checked_sub(1)?;
+    if let Some(Token::Gt) = tokens.get(name_at) {
+        return total_called_before(tokens, name_at);
+    }
     if let Some(qualifier_at) = name_at.checked_sub(1)
         && let Some(Token::Dot | Token::DoubleColon) = tokens.get(qualifier_at)
     {
@@ -1110,6 +1164,37 @@ fn builtin_called_before(tokens: &[Token], open: usize) -> Option<BuiltinFunctio
     let called = tokens.get(name_at)?;
     name(BuiltinFunctionName::parse)
         .parse(std::slice::from_ref(called))
+        .into_output()
+}
+
+/// The total a call names whose written type, `::<TYPE>`, ends with the `>` at `close` in `tokens`.
+fn total_called_before(tokens: &[Token], close: usize) -> Option<BuiltinFunctionName> {
+    let mut nesting = 0_usize;
+    let mut at = close;
+    loop {
+        match tokens.get(at)? {
+            Token::Gt => {
+                nesting = nesting
+                    .checked_add(1)
+                    .assured("a written type nests fewer angle brackets than it has tokens");
+            }
+            Token::Lt => {
+                nesting = nesting.checked_sub(1)?;
+                if nesting == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        at = at.checked_sub(1)?;
+    }
+    let colons_at = at.checked_sub(1)?;
+    let Some(Token::DoubleColon) = tokens.get(colons_at) else {
+        return None;
+    };
+    let name_at = colons_at.checked_sub(1)?;
+    total_name()
+        .parse(std::slice::from_ref(tokens.get(name_at)?))
         .into_output()
 }
 
@@ -1226,14 +1311,21 @@ mod tests {
         );
         assert_eq!(open("`count`("), ["count"]);
         assert_eq!(open("abs(("), ["abs"]);
+        assert_eq!(open("coalesce(SUM::<I64>("), ["coalesce", "sum"]);
+        assert_eq!(open("mean::<VEC<ARRAY<F64, 2>>>("), ["mean"]);
+        assert_eq!(open("AVG::<F64>(input.x) + avg("), ["avg"]);
         for closed_or_not_a_call in [
             "COUNT(input.x) + ",
             "(",
             "udf::scale(",
             "input.x IN (",
             "TRY_CAST(",
+            "TRY_CAST::<I64>(",
             "JSON_VALUE(",
             "relay_state.limits.ceiling(",
+            "abs::<I64>(",
+            "input.x > 1 AND input.y < (",
+            "SUM::<I64>(input.x) > CAST::<I64>(",
         ] {
             assert!(
                 open(closed_or_not_a_call).is_empty(),
@@ -1550,6 +1642,86 @@ mod tests {
         }
     }
 
+    fn total(
+        function: &str,
+        arguments: Vec<Expression>,
+        result_type: Option<ParseAsType>,
+    ) -> Expression {
+        Expression::Call {
+            function: BuiltinFunctionName::parse(function)
+                .assured("each total spells a valid name"),
+            arguments,
+            result_type,
+        }
+    }
+
+    #[test]
+    fn parses_each_total_with_a_written_or_omitted_result_type() {
+        for spelling in ["SUM", "sum", "Avg", "AVG", "mean", "MeAn"] {
+            let function = spelling.to_ascii_lowercase();
+            assert_eq!(
+                parsed(&format!("{spelling}(input.small)")),
+                total(&function, vec![field("small")], None)
+            );
+            assert_eq!(
+                parsed(&format!("{spelling}::<int64>(input.small)")),
+                total(&function, vec![field("small")], Some(ParseAsType::I64))
+            );
+            assert_eq!(
+                parsed(&format!("{spelling}::<F32>(input.small) > CAST::<F32>(1)")),
+                binary(
+                    BinaryOperator::GreaterThan,
+                    total(&function, vec![field("small")], Some(ParseAsType::F32)),
+                    cast(Expression::Literal(Literal::I64(1)), ParseAsType::F32),
+                )
+            );
+        }
+        assert_eq!(
+            parsed("sum::<U16>(CAST::<VEC<U16>>(input.counts))"),
+            total(
+                "sum",
+                vec![cast(field("counts"), vec_of(ParseAsType::U16))],
+                Some(ParseAsType::U16)
+            )
+        );
+    }
+
+    #[test]
+    fn a_total_is_also_a_name_and_only_a_total_takes_a_written_result_type() {
+        assert_eq!(
+            parsed("sum + mean"),
+            binary(
+                BinaryOperator::Add,
+                Expression::Field(FieldReference::bare(
+                    FieldName::parse("sum").assured("sum is a valid field name")
+                )),
+                Expression::Field(FieldReference::bare(
+                    FieldName::parse("mean").assured("mean is a valid field name")
+                )),
+            )
+        );
+        assert_eq!(
+            parsed("input.avg"),
+            Expression::Field(FieldReference::scoped(
+                FieldScope::Input,
+                FieldName::parse("avg").assured("avg is a valid field name")
+            ))
+        );
+        for source in [
+            "abs::<I64>(input.small)",
+            "count::<I64>(input.small)",
+            "SUM::<I64> input.small",
+            "SUM::<I64(input.small)",
+            "SUM::<>(input.small)",
+            "SUM::<NUMBER>(input.small)",
+            "AVG::<F64>(input.small",
+            "`sum`::<I64>(input.small)",
+            "udf::sum::<I64>(input.small)",
+        ] {
+            assert!(parse_expression(source).is_err(), "{source}");
+        }
+    }
+
     #[test]
     fn a_conversion_takes_the_whole_expression_inside_its_parentheses() {
         let sum = binary(BinaryOperator::Add, field("low"), field("high"));
@@ -1595,7 +1767,7 @@ mod tests {
         JsonPath::parse(text).expect("test paths are valid")
     }
 
-    fn json_value(document: Expression, path: &str, target: ParseAsType) -> Expression {
+    fn json_value(document: Expression, path: &str, target: Option<ParseAsType>) -> Expression {
         Expression::JsonValue {
             document: Box::new(document),
             path: json_path(path),
@@ -1604,47 +1776,59 @@ mod tests {
     }
 
     #[test]
-    fn parses_json_extractions_of_declared_scalar_and_collection_types() {
+    fn parses_json_extractions_with_and_without_a_written_type() {
         assert_eq!(
-            parsed("JSON_VALUE(input.doc, '$.count' AS I64)"),
-            json_value(field("doc"), "$.count", ParseAsType::I64)
+            parsed("JSON_VALUE(input.doc, '$.count')"),
+            json_value(field("doc"), "$.count", None)
         );
         assert_eq!(
-            parsed("json_value(input.doc, '$.tags' as vec<string>)"),
+            parsed("JSON_VALUE::<I64>(input.doc, '$.count')"),
+            json_value(field("doc"), "$.count", Some(ParseAsType::I64))
+        );
+        assert_eq!(
+            parsed("json_value :: < vec<string> > (input.doc, '$.tags')"),
             json_value(
                 field("doc"),
                 "$.tags",
-                ParseAsType::Vec {
+                Some(ParseAsType::Vec {
                     element: Box::new(ParseAsType::String),
-                },
+                }),
             )
         );
         assert_eq!(
             parsed(
-                r#"TRY_JSON_VALUE(CAST::<STRING>(input.doc), '$["odd key"][0]' AS VEC<VEC<INT32>>)"#
+                r#"TRY_JSON_VALUE::<VEC<VEC<INT32>>>(CAST::<STRING>(input.doc), '$["odd key"][0]')"#
             ),
             Expression::TryJsonValue {
                 document: Box::new(cast(field("doc"), ParseAsType::String)),
                 path: json_path(r#"$["odd key"][0]"#),
-                target: ParseAsType::Vec {
+                target: Some(ParseAsType::Vec {
                     element: Box::new(ParseAsType::Vec {
                         element: Box::new(ParseAsType::I32),
                     }),
-                },
+                }),
             }
         );
         assert_eq!(
-            parsed("JSON_VALUE(input.doc, '$.m' AS ARRAY<F32, 2, 3>)"),
+            parsed(r#"try_json_value(input.doc, '$["odd key"][0]')"#),
+            Expression::TryJsonValue {
+                document: Box::new(field("doc")),
+                path: json_path(r#"$["odd key"][0]"#),
+                target: None,
+            }
+        );
+        assert_eq!(
+            parsed("JSON_VALUE::<ARRAY<F32, 2, 3>>(input.doc, '$.m')"),
             json_value(
                 field("doc"),
                 "$.m",
-                ParseAsType::Array {
+                Some(ParseAsType::Array {
                     element: Box::new(ParseAsType::Array {
                         element: Box::new(ParseAsType::F32),
                         len: std::num::NonZeroU32::new(3).expect("three is positive"),
                     }),
                     len: std::num::NonZeroU32::new(2).expect("two is positive"),
-                },
+                }),
             )
         );
         assert_eq!(
@@ -1665,30 +1849,32 @@ mod tests {
             }
         );
         assert_eq!(
-            parsed("CAST::<STRING>(JSON_VALUE(input.doc, '$.n' AS I64))"),
+            parsed("CAST::<STRING>(JSON_VALUE::<I64>(input.doc, '$.n'))"),
             cast(
-                json_value(field("doc"), "$.n", ParseAsType::I64),
+                json_value(field("doc"), "$.n", Some(ParseAsType::I64)),
                 ParseAsType::String
             )
         );
     }
 
     #[test]
-    fn rejects_json_extractions_without_their_path_or_declared_type() {
+    fn rejects_json_extractions_without_their_path_or_with_a_malformed_type() {
         for source in [
             "JSON_VALUE(input.doc)",
-            "JSON_VALUE(input.doc, '$.a')",
-            "JSON_VALUE(input.doc, input.path AS I64)",
-            "JSON_VALUE(input.doc '$.a' AS I64)",
-            "JSON_VALUE(input.doc, '$.a' AS VEC<I64)",
-            "JSON_VALUE(input.doc, '$.a' AS VEC)",
-            "JSON_VALUE(input.doc, '$.a' AS ARRAY<I64>)",
-            "JSON_VALUE(input.doc, '$.a' AS ARRAY<I64, 0>)",
-            "JSON_VALUE(input.doc, '$.a' AS ARRAY<I64, 2147483648>)",
-            "JSON_VALUE(input.doc, '$.a' AS I64",
-            "TRY_JSON_VALUE(input.doc, '$.a')",
+            "JSON_VALUE::<I64>(input.doc)",
+            "JSON_VALUE(input.doc, input.path)",
+            "JSON_VALUE(input.doc '$.a')",
+            "JSON_VALUE::<VEC<I64>(input.doc, '$.a')",
+            "JSON_VALUE::<VEC>(input.doc, '$.a')",
+            "JSON_VALUE::<ARRAY<I64>>(input.doc, '$.a')",
+            "JSON_VALUE::<ARRAY<I64, 0>>(input.doc, '$.a')",
+            "JSON_VALUE::<ARRAY<I64, 2147483648>>(input.doc, '$.a')",
+            "JSON_VALUE::<>(input.doc, '$.a')",
+            "JSON_VALUE::<I64>",
+            "JSON_VALUE(input.doc, '$.a'",
+            "TRY_JSON_VALUE::<I64>(input.doc)",
             "JSON_EXISTS(input.doc)",
-            "JSON_EXISTS(input.doc, '$.a' AS BOOL)",
+            "JSON_EXISTS::<BOOL>(input.doc, '$.a')",
             "JSON_EXISTS input.doc, '$.a'",
         ] {
             assert!(
@@ -1696,7 +1882,7 @@ mod tests {
                 "`{source}` must be rejected"
             );
         }
-        let error = parse_expression("JSON_VALUE(input.doc, '$.a[-1]' AS I64)")
+        let error = parse_expression("JSON_VALUE(input.doc, '$.a[-1]')")
             .expect_err("a malformed path must be rejected");
         assert!(
             error
@@ -1704,7 +1890,7 @@ mod tests {
                 .contains("invalid JSON path '$.a[-1]': expected an array index"),
             "{error}"
         );
-        let error = parse_expression("JSON_VALUE(input.doc, '$.a' AS ARRAY<I64, 0>)")
+        let error = parse_expression("JSON_VALUE::<ARRAY<I64, 0>>(input.doc, '$.a')")
             .expect_err("a zero-length array must be rejected");
         assert!(
             error
@@ -1730,9 +1916,11 @@ mod tests {
     #[test]
     fn a_rendered_json_extraction_reparses_to_the_same_expression() {
         for source in [
-            "JSON_VALUE(input.doc, '$.count' AS I64)",
-            r#"TRY_JSON_VALUE(input.doc, $path$$["it's"]$path$ AS VEC<ARRAY<F64, 2>>)"#,
-            r#"CAST::<STRING>(JSON_VALUE(input.doc, '$["odd key"].y[3]' AS ARRAY<U8, 2, 2>))"#,
+            "JSON_VALUE(input.doc, '$.count')",
+            "JSON_VALUE::<I64>(input.doc, '$.count')",
+            r#"TRY_JSON_VALUE::<VEC<ARRAY<F64, 2>>>(input.doc, $path$$["it's"]$path$)"#,
+            r#"TRY_JSON_VALUE(input.doc, $path$$["it's"]$path$)"#,
+            r#"CAST::<STRING>(JSON_VALUE::<ARRAY<U8, 2, 2>>(input.doc, '$["odd key"].y[3]'))"#,
             "JSON_EXISTS(coalesce(input.doc, '{}'), '$.a.b')",
             "NOT JSON_EXISTS(input.doc, '$')",
         ] {
@@ -1810,6 +1998,7 @@ mod tests {
                     cast(field("pair"), array_of(ParseAsType::F32, 2)),
                     Expression::Literal(Literal::I64(0)),
                 ],
+                result_type: None,
             }
         );
         // The inner conversion supplies the operand of the outer conversion.
@@ -2010,8 +2199,8 @@ mod tests {
             "case when input.a then 1 end > 0",
             "if input.flag then 1 else 2 end > 0",
             "TRY_PARSE::<I64>(input.raw) IN (1, 2) AND input.c NOT IN ()",
-            "JSON_EXISTS(input.doc, '$.a') AND json_value(input.doc, '$.n' AS I64) > \
-             Try_Json_Value(input.doc, '$.m' AS VEC<I64>) IS NOT DISTINCT FROM NULL",
+            "JSON_EXISTS(input.doc, '$.a') AND json_value::<i64>(input.doc, '$.n') > \
+             Try_Json_Value::<VEC<I64>>(input.doc, '$.m') IS NOT DISTINCT FROM NULL",
             "udf::mask(input.a) = input.b",
         ] {
             assert!(
@@ -2026,6 +2215,7 @@ mod tests {
         let call = |function: &str, arguments: Vec<Expression>| Expression::Call {
             function: BuiltinFunctionName::parse(function).expect("test functions are valid names"),
             arguments,
+            result_type: None,
         };
         assert_eq!(
             read_at_every_entry_point("first(input.sum) > min(input.last, input.max)"),
@@ -2060,7 +2250,6 @@ mod tests {
             "leak",
             "sensitive",
             "invoke",
-            "as",
             "cast",
             "try_cast",
             "parse",
@@ -2114,6 +2303,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn as_names_a_field_wherever_an_expression_writes_a_name() {
+        assert_eq!(
+            read_at_every_entry_point("as = 1"),
+            Some(binary(BinaryOperator::Equal, bare_field("as"), integer(1)))
+        );
+        assert_eq!(
+            read_at_every_entry_point("input.as = 1"),
+            Some(binary(BinaryOperator::Equal, field("as"), integer(1)))
+        );
     }
 
     fn duration(nanoseconds: i64) -> Expression {

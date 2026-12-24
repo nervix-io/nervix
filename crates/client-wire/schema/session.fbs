@@ -1041,10 +1041,20 @@ table ListFieldType {
   element: FieldType (required);
 }
 
+/// A DECIMAL<precision, scale> field: `precision` digits in all, `scale` of them after the point.
+/// Each value of the field travels as a DecimalCell whose width the precision decides.
+table DecimalFieldType {
+  /// From 1 to 76.
+  precision: ubyte;
+  /// From 0 to the precision.
+  scale: ubyte;
+}
+
 union FieldTypeShape {
   ScalarFieldType,
   FixedListFieldType,
-  ListFieldType
+  ListFieldType,
+  DecimalFieldType
 }
 
 table FieldType {
@@ -1145,6 +1155,14 @@ table DurationCell {
   nanoseconds: long;
 }
 
+/// A DECIMAL value as its unscaled integer, the value times ten to its field's scale, in two's
+/// complement little-endian order: 16 bytes for a field whose precision is at most 38, 32 bytes
+/// above it. The integer has no more digits than the field's precision. The field's type gives
+/// the precision and the scale, which the cell does not repeat.
+table DecimalCell {
+  unscaled: [ubyte] (required);
+}
+
 /// A fixed-length or variable-length list value.
 table ListCell {
   elements: [Cell] (required);
@@ -1168,7 +1186,8 @@ union CellValue {
   DatetimeCell,
   ListCell,
   BytesCell,
-  DurationCell
+  DurationCell,
+  DecimalCell
 }
 
 table Cell {
@@ -1739,8 +1758,6 @@ table StatementOutcome {
 
 /// The pinned module a WASM processor's guest state belongs to.
 table WasmStateBinding { resource: string (required); version: ulong; file: string (required); }
-/// The progress of a branch's latest checkpoint through its durability boundary.
-enum WasmCheckpointStage : ubyte { Empty, Captured, LocallyDurable, ReplicaConfirmed, Failed }
 enum WasmResetPhase : ubyte { Publishing, Ready }
 /// The operation that requested a coordinated guest-state lifetime change.
 enum WasmResetReason : ubyte { Operator, Transaction, Guest, RejectedSnapshot }
@@ -1757,13 +1774,22 @@ table WasmAllBranchesScope {}
 union WasmStateScope { WasmUnparametrizedScope, WasmBranchScope, WasmAllBranchesScope }
 /// The latest coordinated reset, the generation it published for its scope and its readiness.
 table WasmResetFacts { request: string (required); scope: WasmStateScope (required); phase: WasmResetPhase = null; reason: WasmResetReason = null; generation: ulong; readiness: WasmResetReadiness = null; }
-/// Every selected checkpoint of the current lifetimes by stage, including those beyond the page.
-table WasmCheckpointCounts { total: ulong; empty: ulong; captured: ulong; locally_durable: ulong; awaiting_replicas: ulong; replica_confirmed: ulong; failed: ulong; }
+/// Every selected branch's save in the current lifetimes, including those beyond the page: all of
+/// them, those that saved nothing yet, those whose newest save is not on the owner's disk or not on
+/// every replica yet, and those whose guest could not save after its last callback. One branch may
+/// count under several.
+table WasmCheckpointCounts { total: ulong; empty: ulong; awaiting_storage: ulong; awaiting_replicas: ulong; failed: ulong; }
+/// One scheduled replica of a WASM processor's unit and the newest revision it reported on its disk.
+table WasmReplicaFacts { node: string (required); replicated_revision: ulong = null; }
+/// The newest revisions among one unit's selected branches. Every branch counts its saves on its
+/// own, so each figure is a maximum over them.
+table WasmProgressFacts { published_revision: ulong = null; persisted_revision: ulong = null; replicas: [WasmReplicaFacts] (required); }
 /// Every selected rejected-state recovery by what its attempt achieved.
 table WasmRecoveryCounts { attempted: ulong; recovered: ulong; failed: ulong; }
-/// A branch's checkpoint in its current lifetime. Revisions are absent until the guest saved one,
-/// and replica counts until the checkpoint names its durability boundary.
-table WasmCheckpointFacts { generation: ulong; committed_revision: ulong = null; latest_revision: ulong = null; stage: WasmCheckpointStage = null; required_replicas: uint = null; confirmed_replicas: uint = null; }
+/// A branch's newest save in its current lifetime: its revision in the owner's memory, on the owner's
+/// disk and on each scheduled replica, each absent until one is held there. `latest_save_failed`
+/// says that the guest could not save after its last callback.
+table WasmCheckpointFacts { generation: ulong; published_revision: ulong = null; persisted_revision: ulong = null; replicas: [WasmReplicaFacts] (required); latest_save_failed: bool; }
 /// The recovery recorded for a branch's refused lifetime.
 table WasmRecoveryFacts { generation: ulong; rejection: WasmSavedStateRejection = null; request: string (required); outcome: WasmRecoveryOutcome = null; }
 /// One section a guest described of its state: its name, its fields with their types and
@@ -1772,23 +1798,25 @@ table WasmRecoveryFacts { generation: ulong; rejection: WasmSavedStateRejection 
 table WasmGuestStateSection { name: string (required); fields: [RowField] (required); rows: ulong; }
 /// The sections a guest described, in its order; none when it describes no state.
 table WasmGuestStateSections { sections: [WasmGuestStateSection] (required); }
-/// The lifecycle stage of the scratch instance at which a render of a committed checkpoint failed.
+/// The lifecycle stage of the scratch instance at which a render of a branch's newest save failed.
 enum WasmGuestStateRenderStage : ubyte { ModuleCompilation, Instantiation, Initialization, SnapshotEnvelopeDecoding, ApplicationStateRestoration, StateRestore, StateDescription }
 /// A render that failed at `stage`, with its complete diagnostic.
 table WasmGuestStateRenderFailure { stage: WasmGuestStateRenderStage = null; diagnostic: string (required); }
-/// What rendering a committed checkpoint on a scratch instance produced.
+/// What rendering a branch's newest save on a scratch instance produced.
 union WasmGuestStateRender { WasmGuestStateSections, WasmGuestStateRenderFailure }
-/// What a guest described of a branch's committed checkpoint, with the lifetime and the committed
-/// revision its render restored; the revision is absent while the lifetime has committed nothing.
+/// What a guest described of a branch's newest save, with the lifetime and the revision its render
+/// restored; the revision is absent while the lifetime has saved nothing.
 table WasmGuestStateDescription { generation: ulong; revision: ulong = null; render: WasmGuestStateRender (required); }
 /// One selected branch, absent for the unparametrized execution, with at least one of its facts. Only
 /// an entry with a checkpoint carries a guest-state description.
 table WasmBranchStateFacts { branch: Fingerprint; checkpoint: WasmCheckpointFacts; recovery: WasmRecoveryFacts; description: WasmGuestStateDescription; }
 /// One unit's guest-state lifetimes and complete counts over the selection.
-table WasmUnitStateFacts { default_generation: ulong; reset: WasmResetFacts; entries: ulong; checkpoints: WasmCheckpointCounts (required); recoveries: WasmRecoveryCounts (required); }
+table WasmUnitStateFacts { default_generation: ulong; reset: WasmResetFacts; entries: ulong; checkpoints: WasmCheckpointCounts (required); progress: WasmProgressFacts (required); recoveries: WasmRecoveryCounts (required); }
 /// The captured state a read was served from.
 enum StateInspectionStage : ubyte { Live, Stored }
-enum StateInspectionRejection : ubyte { UnknownEntity, NotMaterialized, InvalidSelection, InvalidLimit, StaleContinuation, OwnerUnavailable, NotReady, Deadline, ReplyTooLarge }
+enum StateInspectionRejection : ubyte { UnknownEntity, NotMaterialized, InvalidSelection, InvalidLimit, StaleContinuation, OwnerUnavailable, NotReady, Deadline, ReplyTooLarge, UnknownTable, UnknownColumn, InvalidCondition }
+enum StateTableColumnScope : ubyte { Partition, Branch, State, OrderingKey }
+table StateTableColumn { scope: StateTableColumnScope = null; field: RowField (required); }
 table ResidentStateMemory { private_bytes: ulong; shared_input_bytes: ulong; }
 table StateInspectionCounts { branches: ulong; rows: ulong; bytes: ulong; resident_memory: ResidentStateMemory; }
 table StateInspectionOrigin { node: string (required); incarnation: ulong; fingerprint: [ubyte] (required); generation: ulong; revision: ulong; stage: StateInspectionStage = null; }
@@ -1798,8 +1826,10 @@ table StateWatermarkColumns { low: uint; high: uint; }
 table StateInspectionSection { name: string (required); schema: RowSchema (required); frames: [StateRowFrame] (required); omitted_rows: ulong; watermarks: StateWatermarkColumns; }
 table StateInspectionUnit { unit: PlacementUnit (required); owner: string (required); replicas: [string] (required); origin: StateInspectionOrigin (required); counts: StateInspectionCounts (required); sections: [StateInspectionSection] (required); }
 table StateInspectionPage { counts: StateInspectionCounts (required); unit_count: ulong; units: [StateInspectionUnit] (required); continuation: string; }
-table StateInspectionRefused { reason: StateInspectionRejection = null; }
-union StateInspectionResult { StateInspectionPage, StateInspectionRefused }
+/// One flat table page returned by `SHOW ... STATE <table>`.
+table StateTablePage { name: string (required); columns: [StateTableColumn] (required); frames: [StateRowFrame] (required); rows: ulong; continuation: string; }
+table StateInspectionRefused { reason: StateInspectionRejection = null; detail: string; }
+union StateInspectionResult { StateInspectionPage, StateTablePage, StateInspectionRefused }
 table DomainNodeInspectionEntity { domain: string (required); node: NodeRef (required); }
 table ClusterLicenseInspectionEntity {}
 /// Every operation of the cluster that waits, as SHOW OPERATIONS answers.
@@ -1835,8 +1865,10 @@ table WasmStateRecord { body: WasmStateRecordBody (required); }
 
 /// One scheduled replica of an inferencer unit and the newest revision it reported.
 table InferencerReplicaFacts { node: string (required); replicated_revision: ulong = null; }
-/// What an inferencer unit's owner reports of the state the unit carries.
-table InferencerUnitFacts { branches: ulong; state_bytes: ulong; published_revision: ulong = null; persisted_revision: ulong = null; replicas: [InferencerReplicaFacts] (required); }
+/// What an inferencer unit's owner reports of the state the unit carries, of the loaded model
+/// sessions its branches run with the native memory they hold, each session once, and of the
+/// working memory of their runs in progress.
+table InferencerUnitFacts { branches: ulong; state_bytes: ulong; sessions: ulong; session_bytes: ulong; run_bytes: ulong; published_revision: ulong = null; persisted_revision: ulong = null; replicas: [InferencerReplicaFacts] (required); }
 /// A unit's state summary: its counts, an inferencer unit's facts, or the typed refusal that takes
 /// their place when the unit's owner cannot answer.
 union DescribeUnitResult { StateInspectionCounts, InferencerUnitFacts, StateInspectionRefused }
@@ -1894,12 +1926,12 @@ table NodeGpuDevices { devices: [NodeGpuDevice] (required); driver: NodeTextDete
 table NodeNoGpuDevice {}
 union NodeGpuInventory { NodeGpuDevices, NodeNoGpuDevice, NodeUndetected }
 table NodeOnnxRuntime { version: NodeTextDetection (required); providers: NodeProvidersDetection (required); cuda: NodeCudaRegistration = null; }
-union NodeOnnxDetection { NodeOnnxRuntime, NodeUndetected }
 table NodeDetectedProperties {
   architecture: string (required);
   cpu_model: NodeTextDetection (required);
   gpus: NodeGpuInventory (required);
-  onnx: NodeOnnxDetection (required);
+  /// The ONNX Runtime the node loaded at startup: every node loads it before it serves.
+  onnx: NodeOnnxRuntime (required);
 }
 table NodeTagEntry { key: string (required); value: string (required); }
 table NodeInspectionRecord {
@@ -1920,7 +1952,7 @@ table NodeLoss {
 }
 /// A kind of holder of the batches a node's graphs hold. Each has one line of the node's held
 /// memory.
-enum NodeHeldMemoryHolder : ubyte { Ingest, Buffers, Relays, WaitingForRoom, Deliveries, Emitters, Generators, State }
+enum NodeHeldMemoryHolder : ubyte { Ingest, Buffers, Relays, WaitingForRoom, Deliveries, Emitters, Generators, State, Sessions, Runs, Guests }
 /// What holders of one kind hold on a node now, in bytes.
 table NodeHeldMemoryLine { holder: NodeHeldMemoryHolder = null; bytes: ulong = null; }
 /// What a node's graphs held when the node that answered asked it: the total, every buffer that
@@ -1947,6 +1979,26 @@ table NodeInspectionRow {
   held_memory: NodeHeldMemory;
 }
 table NodeInspection { nodes: [NodeInspectionRow] (required); }
+
+/// A committed runtime revision whose graphs a node could not load.
+table RefusedGraphs {
+  revision: ulong = null;
+  /// The first domain, in name order, whose entities do not build into a graph on the node.
+  domain: string (required);
+  /// Why they do not, as the node describes it. Display text only.
+  reason: string (required);
+}
+/// The committed graphs a node loaded since it started.
+table NodeGraphs {
+  /// The runtime revision whose graphs the node loaded last. Absent until it loads its first
+  /// ones: the node runs no graph.
+  loaded_revision: ulong = null;
+  /// The newest revision whose graphs the node could not load. Absent once it loaded the graphs of
+  /// that revision or of a later one.
+  refused: RefusedGraphs;
+}
+/// What a cluster status says of the node that answered it.
+table ClusterStatus { node: string (required); graphs: NodeGraphs (required); }
 
 // An exact metadata read under its captured committed acceptance policy.
 table LabelEntry { key: string (required); value: string (required); }
@@ -2115,6 +2167,110 @@ table StopReport {
   nodes: [NodeStopReport] (required);
 }
 
+// ---------------------------------------------------------------------------------------------
+// State change report
+// ---------------------------------------------------------------------------------------------
+
+/// What a statement does with the rows it selects in a state table.
+enum StateChangeOperation : ubyte {
+  /// DELETE: the rows go.
+  Delete
+}
+
+/// Why a statement did not finish its change of a partition.
+enum StateChangeCancellation : ubyte {
+  /// The client cancelled the statement, or its session ended.
+  Requested,
+  /// The statement's CANCEL AFTER passed.
+  LimitPassed,
+  /// A change of the domain redefined or removed the graph node, or gave its parametrizer other
+  /// partitions.
+  TargetChanged
+}
+
+/// Why a branch, or a partition as a whole, could not be changed.
+enum StateChangeFailure : ubyte {
+  /// The condition could not be evaluated on a row of the branch, so none of its rows changed.
+  ConditionFailed,
+  /// A row of the branch needs more memory for the condition than the node can ever give one
+  /// evaluation, so none of the branch's rows changed.
+  RowsTooLarge,
+  /// The branch's task ended before the change was done, so whether its rows changed is not
+  /// known.
+  Interrupted,
+  /// The node that runs the partition refused the change.
+  Refused
+}
+
+/// Every branch of the partition was changed as the statement asks.
+table PartitionChangeApplied {}
+
+/// The statement ended before it reached every branch. The branches it changed stay changed.
+table PartitionChangeCancelled {
+  /// Required.
+  cause: StateChangeCancellation = null;
+}
+
+/// At least one branch could not be changed, and the statement reached all the others. With the
+/// reason Refused the partition's node refused the change instead, and the branches it had not
+/// reached stay as they were.
+table PartitionChangeFailed {
+  /// Required. The first such branch's reason, or Refused.
+  failure: StateChangeFailure = null;
+}
+
+/// How a statement's change of one partition ended.
+union PartitionChangeOutcome {
+  PartitionChangeApplied,
+  PartitionChangeCancelled,
+  PartitionChangeFailed
+}
+
+/// What a statement changed in one execution unit of the graph node.
+table PartitionStateChange {
+  unit: PlacementUnit (required);
+  /// Branches the statement reached, whether or not it selected a row of theirs. An
+  /// unparametrized graph node counts as one.
+  branches_examined: ulong;
+  /// Branches of which at least one row changed.
+  branches_changed: ulong;
+  rows_changed: ulong;
+  /// Selected rows the statement left alone because a message that brought them is still in
+  /// flight.
+  rows_in_flight: ulong;
+  outcome: PartitionChangeOutcome (required);
+}
+
+/// A branch on which a change went wrong. A branch key can be sensitive, so its fingerprint names
+/// the branch.
+table FailedBranchChange {
+  /// The unit that ran the branch when the change went wrong.
+  unit: PlacementUnit (required);
+  /// Absent for the one execution of an unparametrized graph node.
+  branch: Fingerprint;
+  /// Required.
+  failure: StateChangeFailure = null;
+}
+
+/// What a statement that changes a state table did, whether or not it finished.
+table StateChangeReport {
+  /// The graph node whose state the statement changed.
+  entity: NodeRef (required);
+  /// The state table of that kind of graph node, by the name its statements use. A field called
+  /// `table` would take the name of a method the Go generator gives every table.
+  state_table: string (required);
+  /// Required.
+  operation: StateChangeOperation = null;
+  /// One entry for each execution unit that holds state of the graph node, in strictly ascending
+  /// unit order: by the unit's kind, then by its number.
+  partitions: [PartitionStateChange] (required);
+  /// The first branches on which the change went wrong, at most 100, in strictly ascending order of
+  /// their unit and then of their fingerprint, an absent one first.
+  failed_branches: [FailedBranchChange] (required);
+  /// How many more branches the change went wrong on. Zero unless failed_branches names 100.
+  failed_branches_not_shown: ulong;
+}
+
 table CommandOutcome {
   /// The execution_reference of the request.
   execution_reference: string (required);
@@ -2153,6 +2309,11 @@ table CommandOutcome {
   drop_report: DropReport;
   /// Present when the command was a STOP whose stop ended. The message renders it too.
   stop_report: StopReport;
+  /// Present when the command changed the rows of a state table, also when it was cancelled or
+  /// failed on some of them. The message renders it too.
+  state_change: StateChangeReport;
+  /// Present when the command was SHOW CLUSTER STATUS. The message renders it too.
+  cluster_status: ClusterStatus;
 }
 
 table TransactionAttached {

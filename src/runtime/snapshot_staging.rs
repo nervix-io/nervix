@@ -24,6 +24,8 @@
 )]
 
 mod encoding;
+#[cfg(all(test, feature = "testing"))]
+mod fault_tests;
 mod mapped;
 mod pieces;
 
@@ -43,6 +45,7 @@ use thiserror::Error;
 
 pub(in crate::runtime) use self::mapped::MappedArtifact;
 pub(crate) use self::pieces::{StagedPieces, StagedPiecesMark};
+use crate::node_files::{NodeFile, NodeFileOperation as Op, NodeFileReader, NodeFiles};
 
 /// Why a snapshot or an artifact could not be staged or read back.
 #[derive(Debug, Error)]
@@ -119,6 +122,8 @@ pub(in crate::runtime) struct SnapshotStaging {
     executor: Executor,
     limits: SnapshotStagingLimits,
     quota: nervix_primitives::sync::Arc<StagingQuota>,
+    /// The node's handle on its own files, which every staging file operation runs through.
+    files: NodeFiles,
 }
 
 #[derive(Debug)]
@@ -127,10 +132,23 @@ struct StagingQuota {
 }
 
 impl SnapshotStaging {
+    /// A staging area no node owns, as a unit test builds one: a fault of its storage keeps its
+    /// ordinary error.
+    #[cfg(test)]
     pub(in crate::runtime) fn new(
         root: PathBuf,
         executor: Executor,
         limits: SnapshotStagingLimits,
+    ) -> Self {
+        Self::new_for_node(root, executor, limits, NodeFiles::unowned())
+    }
+
+    /// The staging area of a node, whose storage faults reach the node's owner through `files`.
+    pub(in crate::runtime) fn new_for_node(
+        root: PathBuf,
+        executor: Executor,
+        limits: SnapshotStagingLimits,
+        files: NodeFiles,
     ) -> Self {
         let blocks = limits.staging_bytes.div_ceil(STAGING_PERMIT_BYTES);
         // A configured quota beyond what this platform can count in permits becomes the largest
@@ -145,6 +163,7 @@ impl SnapshotStaging {
                     nervix_primitives::sync::Semaphore::new(permits),
                 ),
             }),
+            files,
         }
     }
 
@@ -211,6 +230,7 @@ impl SnapshotStaging {
     ) -> Result<StagedSnapshotWriter, Report<SnapshotStagingError>> {
         let root = self.root.clone();
         let executor = self.executor.clone();
+        let files = self.files.clone();
         let file = executor
             .run_blocking(
                 self.executor.charge_nothing(MemoryClass::Bulk),
@@ -218,10 +238,16 @@ impl SnapshotStaging {
                     if cancellation.is_cancelled() {
                         return Err(Report::new(SnapshotStagingError::Cancelled));
                     }
-                    std::fs::create_dir_all(&root)
+                    files
+                        .attempt(NodeFile::StagingDirectory, Op::Create, || {
+                            std::fs::create_dir_all(&root)
+                        })
                         .map_err(Report::new)
                         .change_context(SnapshotStagingError::Create)?;
-                    tempfile::NamedTempFile::new_in(&root)
+                    files
+                        .attempt(NodeFile::StagedArtifact, Op::Create, || {
+                            tempfile::NamedTempFile::new_in(&root)
+                        })
                         .map_err(Report::new)
                         .change_context(SnapshotStagingError::Create)
                 },
@@ -234,6 +260,7 @@ impl SnapshotStaging {
             written: 0,
             declared: length,
             executor,
+            files: self.files.clone(),
             _reservation: reservation,
         })
     }
@@ -246,6 +273,7 @@ pub(crate) struct StagedSnapshotWriter {
     written: u64,
     declared: u64,
     executor: Executor,
+    files: NodeFiles,
     /// Held for as long as the staged bytes exist, so the quota is released when the staged file
     /// is dropped or promoted, and not before.
     _reservation: OwnedSemaphorePermit,
@@ -289,6 +317,7 @@ impl StagedSnapshotWriter {
             .hasher
             .take()
             .assured("a staging writer holds its hasher between completed storage jobs");
+        let files = self.files.clone();
         let write = self
             .executor
             .run_blocking(reservation, move |_charge, cancellation| {
@@ -297,7 +326,10 @@ impl StagedSnapshotWriter {
                 let result = if cancellation.is_cancelled() {
                     Err(Report::new(SnapshotStagingError::Cancelled))
                 } else {
-                    match file.write_all(chunk.as_ref()) {
+                    // NamedTempFile's Write implementation hides the operating system error code.
+                    match files.attempt(NodeFile::StagedArtifact, Op::Write, || {
+                        file.as_file_mut().write_all(chunk.as_ref())
+                    }) {
                         Ok(()) => {
                             hasher.update(chunk.as_ref());
                             Ok(())
@@ -347,6 +379,7 @@ impl StagedSnapshotWriter {
             .assured("an unfinished staging writer owns its hasher");
         let executor = self.executor.clone();
         let length = self.declared;
+        let files = self.files.clone();
         let file = executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 if cancellation.is_cancelled() {
@@ -356,12 +389,16 @@ impl StagedSnapshotWriter {
                     return Err(Report::new(SnapshotStagingError::DigestMismatch));
                 }
                 let mut file = file;
-                file.as_file_mut()
-                    .sync_all()
+                files
+                    .attempt(NodeFile::StagedArtifact, Op::Sync, || {
+                        file.as_file_mut().sync_all()
+                    })
                     .map_err(Report::new)
                     .change_context(SnapshotStagingError::Write)?;
-                file.as_file_mut()
-                    .seek(SeekFrom::Start(0))
+                files
+                    .attempt(NodeFile::StagedArtifact, Op::Seek, || {
+                        file.as_file_mut().seek(SeekFrom::Start(0))
+                    })
                     .map_err(Report::new)
                     .change_context(SnapshotStagingError::Read)?;
                 Ok(file)
@@ -374,6 +411,7 @@ impl StagedSnapshotWriter {
             length,
             rewound: false,
             executor,
+            files: self.files.clone(),
             _reservation: self._reservation,
         })
     }
@@ -402,14 +440,17 @@ impl StagedSnapshotWriter {
             .take()
             .assured("an unfinished staging writer owns its hasher");
         let executor = self.executor.clone();
+        let files = self.files.clone();
         let file = executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 if cancellation.is_cancelled() {
                     return Err(Report::new(SnapshotStagingError::Cancelled));
                 }
                 let mut file = file;
-                file.as_file_mut()
-                    .sync_all()
+                files
+                    .attempt(NodeFile::StagedArtifact, Op::Sync, || {
+                        file.as_file_mut().sync_all()
+                    })
                     .map_err(Report::new)
                     .change_context(SnapshotStagingError::Write)?;
                 Ok(file)
@@ -421,6 +462,7 @@ impl StagedSnapshotWriter {
             length: self.declared,
             digest: *hasher.finalize().as_bytes(),
             executor,
+            files: self.files.clone(),
             _reservation: self._reservation,
         })
     }
@@ -434,6 +476,7 @@ pub(crate) struct StagedArtifact {
     length: u64,
     digest: [u8; 32],
     executor: Executor,
+    files: NodeFiles,
     /// Held for as long as the artifact exists, so the quota is released when it is dropped.
     _reservation: OwnedSemaphorePermit,
 }
@@ -449,7 +492,10 @@ impl StagedArtifact {
         self.digest
     }
 
-    /// The file the artifact is staged in, which readers open for as long as the artifact lives.
+    /// The file the artifact is staged in. A reader opens it through [`Self::open_at`], and only
+    /// another owner of the node's files, such as the resource store installing a restored version
+    /// from one section, reads it by path, so a fault of the staging disk always reaches the
+    /// node's owner.
     pub(crate) fn path(&self) -> &std::path::Path {
         self.file.path()
     }
@@ -470,19 +516,23 @@ impl StagedArtifact {
         // Opening the file allocates nothing the job could be charged for.
         let reservation = executor.charge_nothing(MemoryClass::Bulk);
         let path = self.file.path().to_path_buf();
+        let files = self.files.clone();
         let file = executor
             .run_blocking(reservation, move |_charge, cancellation| {
                 if cancellation.is_cancelled() {
                     return Err(Report::new(SnapshotStagingError::Cancelled));
                 }
-                std::fs::File::open(path)
+                files
+                    .attempt(NodeFile::StagedArtifact, Op::Open, || {
+                        std::fs::File::open(&path)
+                    })
                     .map_err(Report::new)
                     .change_context(SnapshotStagingError::Read)
             })
             .await
             .change_context(SnapshotStagingError::Execution)??;
         Ok(StagedArtifactReader {
-            file: Some(file),
+            file: Some(self.files.reader(NodeFile::StagedArtifact, file)),
             remaining: self.length,
             executor: executor.clone(),
         })
@@ -491,14 +541,14 @@ impl StagedArtifact {
 
 /// One sequential reader over a staged artifact.
 pub(crate) struct StagedArtifactReader {
-    file: Option<std::fs::File>,
+    file: Option<NodeFileReader<std::fs::File>>,
     remaining: u64,
     executor: Executor,
 }
 
 /// One file that finished an artifact read, returned with what it produced.
 struct ArtifactRead {
-    file: std::fs::File,
+    file: NodeFileReader<std::fs::File>,
     result: Result<ChargedBytes, Report<SnapshotStagingError>>,
 }
 
@@ -578,7 +628,7 @@ impl StagedArtifactReader {
 }
 
 fn read_artifact_chunk(
-    file: &mut std::fs::File,
+    file: &mut NodeFileReader<std::fs::File>,
     charge: nervix_execution::Reservation,
     length: u64,
 ) -> Result<ChargedBytes, Report<SnapshotStagingError>> {
@@ -598,6 +648,7 @@ pub(in crate::runtime) struct StagedSnapshot {
     /// Whether the next read starts again from the first byte, after a rewind.
     rewound: bool,
     executor: Executor,
+    files: NodeFiles,
     _reservation: OwnedSemaphorePermit,
 }
 
@@ -670,16 +721,21 @@ impl StagedSnapshot {
             .assured("a staged snapshot holds its file between completed storage jobs");
         let block_bound = self.executor.limits().bulk_chunk_bytes.as_u64();
         let rewound = std::mem::take(&mut self.rewound);
+        let files = self.files.clone();
         let read = self
             .executor
             .run_blocking(reservation, move |charge, cancellation| {
                 let mut file = file;
                 let result = if cancellation.is_cancelled() {
                     Err(Report::new(SnapshotStagingError::Cancelled))
-                } else if rewound && let Err(error) = file.as_file_mut().seek(SeekFrom::Start(0)) {
+                } else if rewound
+                    && let Err(error) = files.attempt(NodeFile::StagedArtifact, Op::Seek, || {
+                        file.as_file_mut().seek(SeekFrom::Start(0))
+                    })
+                {
                     Err(Report::new(error).change_context(SnapshotStagingError::Read))
                 } else {
-                    read_exact(&mut file, charge, length, block_bound, cancellation)
+                    read_exact(&files, &mut file, charge, length, block_bound, cancellation)
                 };
                 StagedRead { file, result }
             })
@@ -693,6 +749,7 @@ impl StagedSnapshot {
 }
 
 fn read_exact(
+    files: &NodeFiles,
     file: &mut tempfile::NamedTempFile,
     charge: nervix_execution::Reservation,
     length: u64,
@@ -710,9 +767,10 @@ fn read_exact(
             .change_context(SnapshotStagingError::Cancelled)?;
         let wanted = usize::try_from(remaining.min(block.len().arch_into()))
             .verified("the wanted count is capped at the block length, which is a usize");
-        let read = file
-            .as_file_mut()
-            .read(&mut block[..wanted])
+        let read = files
+            .attempt(NodeFile::StagedArtifact, Op::Read, || {
+                file.as_file_mut().read(&mut block[..wanted])
+            })
             .map_err(Report::new)
             .change_context(SnapshotStagingError::Read)?;
         if read == 0 {

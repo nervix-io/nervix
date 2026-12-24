@@ -27,11 +27,24 @@ use nervix_primitives::sync::{
 use super::EndpointRequestPlan;
 use crate::metrics::EndpointIntakeOutcome;
 
+#[derive(Clone)]
 pub(super) enum EndpointRequestPolicy {
     NoAck,
     Ack(EndpointRequestWindow),
 }
 
+/// Whether an endpoint ingestor replies to the frames it takes. A client learns it when it
+/// connects, so a connection goes on only with copies of an ingestor that reply alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EndpointReplies {
+    /// `MODE ACK` replies to every frame with its outcome.
+    Acknowledged,
+    /// `MODE NO ACK` replies to none.
+    Unanswered,
+}
+
+/// An acknowledged ingestor's response window. A copy of it shares the window's capacity.
+#[derive(Clone)]
 pub(super) struct EndpointRequestWindow {
     capacity: Arc<EndpointRequestCapacity>,
     max: usize,
@@ -71,6 +84,14 @@ impl EndpointRequestPolicy {
             }),
         }
     }
+
+    pub(super) fn replies(&self) -> EndpointReplies {
+        match self {
+            Self::NoAck => EndpointReplies::Unanswered,
+            Self::Ack(_) => EndpointReplies::Acknowledged,
+        }
+    }
+
     pub(super) fn has_capacity(&self) -> bool {
         match self {
             Self::NoAck => true,
@@ -202,6 +223,9 @@ pub(crate) enum EndpointAdmissionRefusal {
     PauseExpired,
     /// The intake ended before the buffered request entered the graph.
     IntakeEnded,
+    /// The ingestor gave this input up before the buffered request entered the graph, so it never
+    /// takes the request.
+    InputRetired,
 }
 
 impl EndpointAdmissionRefusal {
@@ -210,7 +234,7 @@ impl EndpointAdmissionRefusal {
     /// request's.
     fn submission(self) -> ClientSubmissionRefusal {
         match self {
-            Self::Suspended | Self::PauseExpired | Self::IntakeEnded => {
+            Self::Suspended | Self::PauseExpired | Self::IntakeEnded | Self::InputRetired => {
                 ClientSubmissionRefusal::Suspended
             }
             Self::WindowFull | Self::UnfoldingRefused | Self::PauseBufferFull => {
@@ -275,7 +299,9 @@ impl EndpointRequestOutcome {
                 EndpointIntakeOutcome::NotAdmitted
             }
             Self::NotAdmitted(
-                EndpointAdmissionRefusal::PauseExpired | EndpointAdmissionRefusal::IntakeEnded,
+                EndpointAdmissionRefusal::PauseExpired
+                | EndpointAdmissionRefusal::IntakeEnded
+                | EndpointAdmissionRefusal::InputRetired,
             ) => EndpointIntakeOutcome::NotAdmitted,
             Self::ProcessingFailed(_) | Self::Interrupted => {
                 EndpointIntakeOutcome::ProcessingFailed

@@ -159,33 +159,6 @@ fn tenant_parametrization() -> ResolvedParametrization {
     test_named_parametrization("test_branch", &[("tenant", ParseAsType::String)])
 }
 
-/// The domain revision that schedules the parametrizer `test_branch` and its key schema, as a
-/// node resolves a computed key's partition through it.
-fn tenant_parametrizer_schedule() -> Vec<NodeSchedule> {
-    vec![
-        scheduled_model(nervix_models::Model::Schema(CreateSchema {
-            labels: Default::default(),
-            name: named("test_branch_schema"),
-            fields: vec![nervix_models::SchemaField {
-                name: named("tenant"),
-                ty: ParseAsType::String,
-                optional: false,
-                sensitive: false,
-            }],
-        })),
-        scheduled_model(nervix_models::Model::Parametrizer(
-            nervix_models::CreateParametrizer {
-                labels: Default::default(),
-                name: named("test_branch"),
-                schema: named("test_branch_schema"),
-                ttl: "5m".to_string(),
-                partitions: nervix_models::ParametrizerPartitions::ONE,
-                max_branches: nonzero!(1024u64),
-            },
-        )),
-    ]
-}
-
 #[nervix_primitives::test]
 async fn the_console_lists_the_branches_the_partition_table_holds_for_the_relay() {
     let runtime = Runtime::default();
@@ -341,7 +314,7 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
     let absent = domain("absent");
     let stream = match runtime
         .handle_remote_stream_payload_with_owner_ingress(
-            payload(RelayPayloadRoute::Ingress, &absent),
+            payload(RelayPayloadRoute::Ingress { installed_by: None }, &absent),
             true,
         )
         .await

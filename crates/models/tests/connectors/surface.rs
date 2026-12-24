@@ -91,6 +91,7 @@ fn source_surface(kind: IngestorEntityKind) -> IngestorSurface {
                 ("METHOD", true),
                 ("HEADERS", false),
                 ("MAX BODY SIZE", false),
+                ("ON RESPONSE", true),
                 ("EVERY", true),
             ],
         ),
@@ -265,7 +266,12 @@ fn emitter_surface(kind: EmitterEntityKind) -> EmitterSurface {
         },
         EmitterEntityKind::Http(HttpEmitterEntity::Request) => unlocated(
             ConnectorKind::Http,
-            &[("METHOD", true), ("PATH", true), ("HEADERS", false)],
+            &[
+                ("METHOD", true),
+                ("PATH", true),
+                ("HEADERS", false),
+                ("ON RESPONSE", true),
+            ],
         ),
         EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic) => EmitterSurface {
             envelope: &[
@@ -521,9 +527,26 @@ fn every_option_example_writes_its_keywords_and_defaults_are_declared_values_or_
         let examples = option.examples();
         assert!(!examples.is_empty(), "{entity} {}", option.keywords);
         for example in examples {
+            // Arms that test a body come after the clause that says how they read one: the one
+            // value a statement opens before its option's keywords.
+            let opening = match option.form {
+                OptionForm::Choice(choices)
+                    if choices.iter().any(|choice| {
+                        choice.example == example
+                            && choice.value == Some(nervix_models::OptionValue::ResponseBodyArms)
+                    }) =>
+                {
+                    nervix_models::HTTP_RESPONSE_FORMAT_CLAUSE
+                }
+                OptionForm::Choice(_) | OptionForm::Value { .. } => option.keywords,
+            };
             assert!(
-                example.starts_with(&format!("{} ", option.keywords)),
-                "{entity}: {example} does not open with {}",
+                example.starts_with(&format!("{opening} ")),
+                "{entity}: {example} does not open with {opening}"
+            );
+            assert!(
+                format!(" {example}").contains(&format!(" {} ", option.keywords)),
+                "{entity}: {example} does not write {}",
                 option.keywords
             );
         }
@@ -766,8 +789,11 @@ fn the_runtime_capabilities_of_a_pair_are_its_modes_options_metadata_batching_an
             "METHOD",
             "PATH",
             "HEADERS",
+            "ON RESPONSE <statuses>",
+            "ON RESPONSE WHERE JAQ",
             "error.external_code",
-            "STALLED PEER timeout_ms"
+            "STALLED PEER timeout_ms",
+            "STALLED PEER idle_timeout_ms"
         ]
     );
 }

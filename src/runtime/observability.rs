@@ -217,6 +217,30 @@ impl Runtime {
         );
     }
 
+    /// Count `branches` branches of `window` that ended after a restore brought them back, because
+    /// their parametrizer partition's list of branches does not name them.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "one processor restore compares its branches with their partition's list once"
+        )
+    )]
+    pub(super) fn observe_lost_window_branches(
+        &self,
+        domain: &DomainName,
+        window: &ModelName,
+        branches: usize,
+    ) {
+        let dispatcher = self.inner.remote_dispatcher.load();
+        self.inner.metrics.record_lost_window_branches(
+            domain,
+            window,
+            dispatcher.as_deref().map(RemoteDispatcher::local_node_id),
+            branches,
+        );
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -441,6 +465,7 @@ impl Runtime {
             return BranchMetricsMark::default();
         }
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind,
@@ -545,6 +570,10 @@ impl Runtime {
                 .metrics
                 .describe_global_target(domain, kind, identifier.clone()),
         };
+        if let Ok(kind) = kind.to_ascii_lowercase().parse::<ModelKind>() {
+            let node = NodeRef::new(kind, identifier.clone());
+            lines.extend(self.describe_state_changes(domain, &node));
+        }
         if kind.eq_ignore_ascii_case(ModelKind::Emitter.as_str()) {
             let key = DomainNodeRef::node_in(domain.clone(), ModelKind::Emitter, identifier);
             let mut destination = self.inner.metrics.describe_emitter_interactions(&key);
@@ -565,6 +594,7 @@ impl Runtime {
     ) -> Vec<String> {
         let identifier = ModelName::from(ingestor);
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -585,44 +615,66 @@ impl Runtime {
             .describe_global_units(domain, "INGESTOR", &identifier, &units)
     }
 
-    /// Read the current generation's checkpoints without taking ownership or advancing their
-    /// durability boundary. A prior generation still held during reset or handoff is excluded.
-    pub(crate) fn inspect_wasm_processor_state_for(
+    /// What the live guests of each unit of `processor` this node executes hold now.
+    pub(crate) fn wasm_unit_guests_for(
         &self,
         domain: &DomainName,
-        processor: impl Into<ModelName>,
-    ) -> Vec<WasmCheckpointInspection> {
-        let processor = processor.into();
-        let mut checkpoints = Vec::new();
-        self.visit_wasm_processor_checkpoints(domain, &processor, |_, state| {
-            checkpoints.push(state.inspection())
-        });
-        checkpoints.sort_by_key(|checkpoint| checkpoint.branch);
-        checkpoints
+        processor: &ModelName,
+    ) -> std::collections::BTreeMap<Unit, nervix_models::WasmUnitGuests> {
+        let mut figures = std::collections::BTreeMap::new();
+        let Some(execution) = self.inner.executions.get(domain) else {
+            return figures;
+        };
+        let entity = NodeRef::new(ModelKind::WasmProcessor, processor.clone());
+        let Some(scheduled) = execution.revision.nodes.get(&entity) else {
+            return figures;
+        };
+        let dispatcher = self.inner.remote_dispatcher.load_full();
+        let local = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
+        for unit in scheduled.units.keys().copied() {
+            if !Self::scheduled_unit_executes_locally(scheduled, unit, local) {
+                continue;
+            }
+            let key = super::wasm_processor::WasmGuestUnit {
+                domain: domain.clone(),
+                processor: processor.clone(),
+                unit,
+            };
+            let (guests, bytes) = match self.inner.wasm_guests.loaded(&key) {
+                Some(tally) => (tally.value().guests(), tally.value().bytes()),
+                None => (0, 0),
+            };
+            figures.insert(unit, nervix_models::WasmUnitGuests { guests, bytes });
+        }
+        figures
     }
 
-    pub(crate) fn inspect_inherited_wasm_processor_state_for(
+    /// The checkpoints of the current lifetimes of `processor`'s branches on this node, by the unit
+    /// that holds each. It takes no ownership and starts no copy, and a lifetime still held during
+    /// a reset or a handoff is left out.
+    pub(crate) fn wasm_checkpoints_by_unit(
         &self,
         domain: &DomainName,
         processor: &ModelName,
     ) -> std::collections::BTreeMap<Unit, Vec<WasmCheckpointInspection>> {
         let mut units = std::collections::BTreeMap::<Unit, Vec<WasmCheckpointInspection>>::new();
-        self.visit_wasm_processor_checkpoints(domain, processor, |unit, state| {
-            units.entry(unit).or_default().push(state.inspection());
+        self.visit_wasm_processor_checkpoints(domain, processor, |placement, observed| {
+            units
+                .entry(placement.unit)
+                .or_default()
+                .push(observed.checkpoint);
         });
-        for checkpoints in units.values_mut() {
-            checkpoints.sort_by_key(|checkpoint| checkpoint.branch);
-        }
         units
     }
 
-    /// Visits the replicated state of every current-lifetime checkpoint of `processor`'s branches
-    /// whose unit executes on this node, with the unit its placement names.
+    /// Visits every current-lifetime checkpoint of `processor`'s branches whose unit executes on
+    /// this node, with its placement. A branch that left its unit has no checkpoint to visit: its
+    /// newest save is on the disk alone.
     pub(super) fn visit_wasm_processor_checkpoints(
         &self,
         domain: &DomainName,
         processor: &ModelName,
-        mut visit: impl FnMut(Unit, &ReplicatedWasmProcessorState),
+        mut visit: impl FnMut(&RuntimeStatePlacement, ObservedGuestState),
     ) {
         let Some(execution) = self.inner.executions.get(domain) else {
             return;
@@ -634,7 +686,7 @@ impl Runtime {
         let dispatcher = self.inner.remote_dispatcher.load_full();
         let local = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
         for state in self.inner.replicated_wasm_processor_states.iter() {
-            let placement = &state.placement;
+            let placement = state.placement();
             if &placement.domain != domain
                 || placement.kind != ModelKind::WasmProcessor
                 || &placement.identifier != processor
@@ -644,17 +696,19 @@ impl Runtime {
                 continue;
             }
             let branch = placement.branch_key.as_ref().map(BranchKey::fingerprint);
-            let Some(generations) = scheduled
-                .units
-                .get(&placement.unit)
-                .and_then(|unit| unit.wasm_state_generations.as_ref())
-            else {
+            let Some(unit) = scheduled.units.get(&placement.unit) else {
+                continue;
+            };
+            let Some(generations) = unit.wasm_state_generations.as_ref() else {
                 continue;
             };
             if generations.of_branch(branch.as_ref()) != state.generation() {
                 continue;
             }
-            visit(placement.unit, &state);
+            let Some(observed) = state.observe(&unit.replica_nodes()) else {
+                continue;
+            };
+            visit(placement, observed);
         }
     }
 
@@ -955,6 +1009,7 @@ impl Runtime {
             &identifier,
         )? {
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: domain.clone(),
                 state: RuntimeState::BranchAggregated,
                 kind,
@@ -1361,6 +1416,7 @@ mod tests {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("redis_notifications");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -1376,6 +1432,7 @@ mod tests {
                 db,
                 Executor::default(),
                 RestoreStagingMaxBytes::default_value(&()).as_u64(),
+                nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
             )
             .expect("state store should open");
             let metrics = RuntimeMetrics::default();
@@ -1433,6 +1490,7 @@ mod tests {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("redis_notifications");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -1447,6 +1505,7 @@ mod tests {
             db.clone(),
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         let persisted_metrics = RuntimeMetrics::default();
@@ -1540,6 +1599,7 @@ mod tests {
             })
         };
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -1570,7 +1630,7 @@ mod tests {
             .persist_latest_snapshot(&placement, 7, &payload)
             .assured("the prepared checkpoint is written before activation");
         let state = runtime
-            .replicated_branch_aggregated_state(placement, Some(owner.clone()))
+            .replicated_branch_aggregated_state(placement, Some(owner.clone()), true)
             .assured("the new instance installs the prepared checkpoint");
         let route = resolve_route(&runtime.inner.metrics);
 
@@ -1593,6 +1653,7 @@ mod tests {
         let domain = domain("default");
         let ingestor = named::<IngestorName>("redis_notifications");
         let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: domain.clone(),
             state: RuntimeState::BranchAggregated,
             kind: ModelKind::Ingestor,
@@ -1607,6 +1668,7 @@ mod tests {
             db.clone(),
             Executor::default(),
             RestoreStagingMaxBytes::default_value(&()).as_u64(),
+            nervix_models::LocalDatabaseFailures::unowned(nervix_models::LocalDatabase::Node),
         )
         .expect("state store should open");
         let persisted_metrics = RuntimeMetrics::default();

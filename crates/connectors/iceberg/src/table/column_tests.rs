@@ -106,6 +106,7 @@ fn fixture_emitter(
         staged_batches: Vec::new(),
         staged_rows: 0,
         staged_bytes: 0,
+        staging_removal_hold: ConfiguredStagingRemovalHold::default(),
     }
 }
 
@@ -346,7 +347,9 @@ async fn a_nullable_mapping_into_a_required_column_fails_the_commit_instead_of_w
 
     assert_eq!(
         refused.current_context(),
-        &EmitterWriteError::Misconfigured { connector: ICEBERG }
+        &EmitterWriteError::Misconfigured {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     assert_eq!(
         description(&refused),
@@ -451,7 +454,9 @@ async fn a_mapped_column_deleted_after_open_fails_the_commit_naming_it() {
 
     assert_eq!(
         refused.current_context(),
-        &EmitterWriteError::Misconfigured { connector: ICEBERG }
+        &EmitterWriteError::Misconfigured {
+            connector: IcebergTableEmitter::connector_name()
+        }
     );
     assert_eq!(
         description(&refused),

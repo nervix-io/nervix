@@ -493,10 +493,11 @@ Feature: JAQ transformation
         CREATE HTTP CLIENT http_main
         CONFIG {
           'endpoint' = '{{mock_http_addr}}/http/{{test_id}}',
-          'timeout_ms' = 5000
-        } INGESTOR { 'idle_timeout_ms' = 5000 };
+          'timeout_ms' = 5000,
+          'idle_timeout_ms' = 5000
+        };
         CREATE HTTP REQUEST INGESTOR http_notifications
-        FROM http_main METHOD 'GET' EVERY 1s
+        FROM http_main METHOD 'GET' ON RESPONSE 2xx OK ON RESPONSE ANY RETRY EVERY 1s
         MODE NO ACK ON QUIESCE SUSPEND DECODE USING notification_codec
         TO notifications
         INHERIT ALL

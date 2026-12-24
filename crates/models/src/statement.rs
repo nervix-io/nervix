@@ -128,6 +128,7 @@ pub enum Statement {
     ShowRelayMaterializedState(ShowRelayMaterializedState),
     ShowProcessorState(ShowProcessorState),
     ShowWasmProcessorState(ShowWasmProcessorState),
+    DeleteState(crate::DeleteState),
     ShowClusterStatus(ShowClusterStatus),
     ShowTransactions(ShowTransactions),
     DescribeTransaction(DescribeTransaction),
@@ -240,6 +241,7 @@ impl Statement {
             | Self::ShowRelayMaterializedState(_)
             | Self::ShowProcessorState(_)
             | Self::ShowWasmProcessorState(_)
+            | Self::DeleteState(_)
             | Self::ShowClusterStatus(_)
             | Self::ShowNodes(_)
             | Self::ShowTransactions(_)
@@ -532,26 +534,38 @@ pub struct ShowEmitters;
 )]
 pub struct ShowRelayMaterializedState {
     pub relay: RelayName,
-    pub selection: Option<crate::StateBranchSelection>,
+    pub table: FieldName,
+    pub where_clause: Option<crate::Expression>,
     pub page: Option<StateInspectionPageRequest>,
     pub format: InspectionFormat,
 }
 
-/// `SHOW REORDERER <name> STATE` or `SHOW CORRELATOR <name> STATE`: a bounded read of the rows a
-/// processor's branch tasks hold, with the clauses every state inspection takes.
+/// `SHOW <processor kind> <name> STATE <table>`: a bounded read of one state table of a stateful
+/// processor, optionally filtered with `WHERE`.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct ShowProcessorState {
     pub processor: StateInspectedProcessor,
-    pub selection: Option<crate::StateBranchSelection>,
+    pub table: FieldName,
+    pub where_clause: Option<crate::Expression>,
     pub page: Option<StateInspectionPageRequest>,
     pub format: InspectionFormat,
 }
 
-/// A stateful processor that `SHOW <kind> <name> STATE` reads, named with its kind.
+/// A stateful processor whose state tables a statement reads or changes as `<kind> <name> STATE`,
+/// named with its kind.
 #[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
 )]
 pub enum StateInspectedProcessor {
     Inferencer(InferencerName),
@@ -559,6 +573,28 @@ pub enum StateInspectedProcessor {
     Correlator(CorrelatorName),
     Deduplicator(DeduplicatorName),
     WindowProcessor(WindowProcessorName),
+}
+
+impl StateInspectedProcessor {
+    pub const fn model_kind(&self) -> ModelKind {
+        match self {
+            Self::Inferencer(_) => ModelKind::Inferencer,
+            Self::Reorderer(_) => ModelKind::Reorderer,
+            Self::Correlator(_) => ModelKind::Correlator,
+            Self::Deduplicator(_) => ModelKind::Deduplicator,
+            Self::WindowProcessor(_) => ModelKind::WindowProcessor,
+        }
+    }
+
+    pub fn node_ref(&self) -> NodeRef {
+        match self {
+            Self::Inferencer(name) => NodeRef::new(ModelKind::Inferencer, name.clone()),
+            Self::Reorderer(name) => NodeRef::new(ModelKind::Reorderer, name.clone()),
+            Self::Correlator(name) => NodeRef::new(ModelKind::Correlator, name.clone()),
+            Self::Deduplicator(name) => NodeRef::new(ModelKind::Deduplicator, name.clone()),
+            Self::WindowProcessor(name) => NodeRef::new(ModelKind::WindowProcessor, name.clone()),
+        }
+    }
 }
 
 #[derive(
@@ -1524,16 +1560,18 @@ impl Model {
         }
     }
 
-    /// Whether this model keeps durable state per branch key: a deduplicator, window or WASM
-    /// processor, an inferencer that declares state, or a materialized relay. A change of its
-    /// parametrizer's partition count moves that state between the model's units.
+    /// Whether this model keeps durable state per branch key that a change of its parametrizer's
+    /// partition count moves between the model's units: a deduplicator, window or WASM processor,
+    /// an inferencer that declares state, or a materialized relay. The rows a reorderer holds are
+    /// durable too, but such a change cuts them, as every planned operation does until Graceful
+    /// Lifecycle 05 (<https://app.clickup.com/t/86bd1jrzn>) carries them along.
     pub fn keeps_state_per_key(&self) -> bool {
         match self {
             Self::Deduplicator(_)
             | Self::WindowProcessor(_)
             | Self::WasmProcessor(_)
             | Self::Parametrizer(_) => true,
-            Self::Inferencer(inferencer) => !inferencer.state.is_empty(),
+            Self::Inferencer(inferencer) => inferencer.state.is_some(),
             Self::Relay(relay) => relay.materialized_state.is_some(),
             _ => false,
         }

@@ -78,6 +78,7 @@ fn shuttle_a_forced_inferencer_publication_holds_every_row_acknowledged_before_t
         let tensors = tensors.clone();
         shuttle::future::block_on(async move {
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: nervix_models::DomainName::parse("inference").assured("a valid domain"),
                 state: RuntimeState::Inferencer {
                     schema: nervix_models::SchemaFingerprint::from_digest([7; 32]),
@@ -241,6 +242,8 @@ fn bolero_native_snapshot_projection_preserves_tensor_shapes_and_float_bits() {
                 bytes_per_branch: u64::try_from(values.len() * size_of::<f32>())
                     .expect("the bounded tensor fits"),
                 bindings: vec![InferencerStatePortPlan {
+                    field: nervix_models::FieldName::parse("total").expect("a fixture field"),
+                    sensitive: false,
                     input: "state_in".into(),
                     output: "state_out".into(),
                     schema: tensor_schema,
@@ -302,6 +305,7 @@ fn shuttle_inferencer_publication_keeps_captured_tensors_stable_through_handoff_
         let second = second.clone();
         shuttle::future::block_on(async move {
             let placement = RuntimeStatePlacement {
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
                 domain: nervix_models::DomainName::parse("inference").expect("valid domain"),
                 state: RuntimeState::Inferencer {
                     schema: SchemaFingerprint::from_digest([7; 32]),
@@ -450,6 +454,8 @@ async fn a_released_branch_its_partition_removes_leaves_no_tensors() {
     let plan = InferencerStatePlan {
         bytes_per_branch: 8,
         bindings: vec![InferencerStatePortPlan {
+            field: nervix_models::FieldName::parse("total").expect("a fixture field"),
+            sensitive: false,
             input: "state_in".into(),
             output: "state_out".into(),
             schema: schema(&[2]),
@@ -473,6 +479,7 @@ async fn a_released_branch_its_partition_removes_leaves_no_tensors() {
             unit,
         ),
         ScheduledStateAssignment {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
             identity: ScheduledStateIdentity {
                 schema_fingerprint: schema,
                 inferencer_model: Some(model),
@@ -482,6 +489,7 @@ async fn a_released_branch_its_partition_removes_leaves_no_tensors() {
         },
     );
     let placed = |key: &str| RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: domain.clone(),
         state: RuntimeState::Inferencer { schema, model },
         kind: nervix_models::ModelKind::Inferencer,
@@ -563,11 +571,13 @@ async fn a_released_branch_its_partition_removes_leaves_no_tensors() {
     );
 }
 
-/// The plan of one carried tensor of two values, which starts at zeros.
+/// The plan of one carried field `total` of two values, which starts at zeros.
 fn running_total_plan() -> InferencerStatePlan {
     InferencerStatePlan {
         bytes_per_branch: 8,
         bindings: vec![InferencerStatePortPlan {
+            field: nervix_models::FieldName::parse("total").expect("a fixture field"),
+            sensitive: false,
             input: "state_in".into(),
             output: "state_out".into(),
             schema: schema(&[2]),
@@ -595,6 +605,7 @@ fn prepared_state(plan: InferencerStatePlan, line: &HeldLine) -> PreparedState {
 /// Where the branch of `key` keeps the tensors of the test inferencer.
 fn carried_placement(key: &str) -> RuntimeStatePlacement {
     RuntimeStatePlacement {
+        checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
         domain: nervix_models::DomainName::parse("inference").expect("a valid domain"),
         state: RuntimeState::Inferencer {
             schema: nervix_models::SchemaFingerprint::from_digest([7; 32]),

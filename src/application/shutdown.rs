@@ -33,8 +33,11 @@ use nervix_primitives::{
 };
 use tracing::info;
 
+mod fatal;
 mod settings;
-pub use settings::{ShutdownSettings, ShutdownTimeout, TaskGracePeriod};
+use fatal::FatalAction;
+pub(in crate::application) use fatal::{FatalCause, FatalReport, PublicListenerKind, ServiceEnd};
+pub use settings::{FatalShutdownTimeout, ShutdownSettings, ShutdownTimeout, TaskGracePeriod};
 
 /// The shutdown timeout's default, which the application's argument tests compare with: how long a
 /// stopping node's work may take to move to other nodes once the node has saved it.
@@ -327,6 +330,7 @@ struct ShutdownCoordinatorInner {
     task_grace_period: Duration,
     /// How long the moves may take once the node has saved what it holds.
     timeout: Duration,
+    fatal: fatal::FatalShutdown,
     state: watch::Sender<CoordinatorState>,
     stop_requested: CancellationToken,
     admission_shutdown: CancellationToken,
@@ -360,8 +364,7 @@ impl std::fmt::Debug for ShutdownCoordinator {
 
 impl Default for ShutdownCoordinator {
     fn default() -> Self {
-        let settings = ShutdownSettings::default();
-        Self::new(settings.shutdown_timeout(), settings.task_grace_period())
+        Self::from_settings(ShutdownSettings::default())
     }
 }
 
@@ -369,11 +372,28 @@ impl ShutdownCoordinator {
     /// A coordinator whose moves, once a stop is requested and the node has saved what it holds,
     /// must finish within `timeout`, and whose tasks each have `task_grace_period` to stop.
     pub fn new(timeout: Duration, task_grace_period: Duration) -> Self {
+        Self::with_timeouts(
+            timeout,
+            task_grace_period,
+            ShutdownSettings::default().fatal_shutdown_timeout(),
+        )
+    }
+
+    pub(in crate::application) fn from_settings(settings: ShutdownSettings) -> Self {
+        Self::with_timeouts(
+            settings.shutdown_timeout(),
+            settings.task_grace_period(),
+            settings.fatal_shutdown_timeout(),
+        )
+    }
+
+    fn with_timeouts(timeout: Duration, task_grace_period: Duration, fatal: Duration) -> Self {
         let (state, _) = watch::channel(CoordinatorState::Serving);
         Self {
             inner: Arc::new(ShutdownCoordinatorInner {
                 task_grace_period,
                 timeout,
+                fatal: fatal::FatalShutdown::new(fatal),
                 state,
                 stop_requested: CancellationToken::new(),
                 admission_shutdown: CancellationToken::new(),
@@ -381,6 +401,58 @@ impl ShutdownCoordinator {
                 drain_support_shutdown: CancellationToken::new(),
                 runtime_support_shutdown: CancellationToken::new(),
             }),
+        }
+    }
+
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    pub(in crate::application) fn fatal_process_reports(
+        &self,
+    ) -> nervix_primitives::sync::blocking::mpsc::Receiver<FatalReport> {
+        self.inner.fatal.install_process()
+    }
+
+    pub(in crate::application) fn fatal_report(&self) -> Option<FatalReport> {
+        self.inner.fatal.present()
+    }
+
+    pub(in crate::application) fn stop_after_fatal_service_failure(&self, cause: FatalCause) {
+        let first = self.inner.fatal.record(cause, FatalAction::Graceful);
+        self.request_stop();
+        if first {
+            tracing::error!(%cause, "fatal service failure; stopping this node");
+        }
+    }
+
+    /// Requires the process to exit at once for `cause`. Returns whether `cause` is the node's
+    /// first fatal failure.
+    pub(in crate::application) fn require_immediate_fatal_exit(&self, cause: FatalCause) -> bool {
+        self.inner.fatal.record(cause, FatalAction::Immediate)
+    }
+
+    /// The handle every owner of the node's own files runs its storage operations through. A
+    /// fault of that storage is the node's immediate fatal cause.
+    pub(in crate::application) fn node_files(&self) -> crate::node_files::NodeFiles {
+        let shutdown = self.clone();
+        crate::node_files::NodeFiles::owned_by(move |fault| {
+            shutdown.stop_after_node_file_fault(fault);
+        })
+    }
+
+    /// Records a storage fault in a node-owned file as an immediate fatal cause, without starting
+    /// the graceful stop, whose save would write to the storage that just failed. In a process the
+    /// native watchdog ends, the thread that saw the fault waits for that end instead of returning
+    /// to work that would touch the failed storage again. A node sharing its process records the
+    /// cause and returns, and the operation reports its ordinary error.
+    fn stop_after_node_file_fault(&self, fault: crate::node_files::NodeFileFault) {
+        let cause = FatalCause::NodeFile(fault);
+        self.inner.fatal.record(cause, FatalAction::Immediate);
+        tracing::error!(%cause, "a node-owned file failed; ending this process without saving");
+        #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+        if self.inner.fatal.supervises_process() {
+            loop {
+                // The native watchdog exits the process even if this thread is never woken.
+                nervix_primitives::thread::park();
+            }
         }
     }
 
@@ -667,6 +739,56 @@ mod tests {
 
     fn coordinator_with_timeout(timeout: Duration) -> ShutdownCoordinator {
         ShutdownCoordinator::new(timeout, ShutdownSettings::default().task_grace_period())
+    }
+
+    /// A node that shares its process records a storage fault in its own files as the immediate
+    /// fatal cause, starts no graceful stop that would save to the failed storage, and returns the
+    /// ordinary error to the operation that saw it.
+    #[nervix_primitives::test]
+    async fn a_storage_fault_in_a_node_owned_file_requires_an_immediate_exit() {
+        use crate::node_files::{NodeFile, NodeFileOperation};
+
+        let coordinator = coordinator_with_timeout(Duration::from_secs(30));
+        let files = coordinator.node_files();
+        let error = files
+            .attempt(NodeFile::ResourceManifest, NodeFileOperation::Read, || {
+                Err::<(), _>(std::io::Error::from_raw_os_error(libc::EIO))
+            })
+            .expect_err("the failed read returns its error to the in-process node");
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+
+        let report = coordinator
+            .fatal_report()
+            .expect("the storage fault is the node's fatal cause");
+        let FatalCause::NodeFile(fault) = report.primary else {
+            panic!("the primary cause names the node-owned file: {report:?}");
+        };
+        assert_eq!(fault.file, NodeFile::ResourceManifest);
+        assert_eq!(fault.operation, NodeFileOperation::Read);
+        assert_eq!(report.immediate, Some(report.primary));
+        assert_eq!(
+            coordinator.request(),
+            None,
+            "no graceful stop saves to the failed storage"
+        );
+        assert_eq!(
+            report.primary.to_string(),
+            format!(
+                "node-owned file failed: read of resource manifest: {}",
+                std::io::Error::from_raw_os_error(libc::EIO)
+            )
+        );
+
+        drop(
+            files.attempt(NodeFile::ResourceContent, NodeFileOperation::Read, || {
+                Err::<(), _>(std::io::Error::from_raw_os_error(libc::ENOENT))
+            }),
+        );
+        assert_eq!(
+            coordinator.fatal_report(),
+            Some(report),
+            "an ordinary absence changes nothing"
+        );
     }
 
     #[nervix_primitives::test(start_paused = true)]

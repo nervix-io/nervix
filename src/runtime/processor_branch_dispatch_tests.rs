@@ -48,12 +48,16 @@ async fn report_of_dispatched_input(
     )
     .expect("one test row forms a relay batch");
 
+    let (_domain, stop) = watch::channel(false);
     dispatch_processor_node_input(
         ProcessorNodeDispatchContext {
             runtime_handle: runtime,
             domain,
             template: &template,
             domain_clock,
+            held_rows: &continuing_held_rows(),
+            told_to_end: &CancellationToken::new(),
+            stop: &stop,
         },
         instances,
         input_relay,
@@ -117,6 +121,8 @@ async fn processor_input_for_a_branch_task_that_stopped_fails_as_an_internal_err
             commands,
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            continued_copy: None,
+            claimed: None,
         }),
     );
 

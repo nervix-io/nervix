@@ -1,9 +1,11 @@
-//! The interconnect requests through which a replica asks the owner of the runtime state it keeps.
+//! The interconnect requests through which another node asks the owner of the runtime state it
+//! keeps or waits for.
 //!
 //! Layer: edges.
 //!
 //! - **Owns.** Decoding a replica's state synchronization and branch checkpoint listing requests,
-//!   refusing a placement this node is not assigned, and encoding the answer.
+//!   refusing a placement this node is not assigned, and encoding the answer, and the held question
+//!   through which a node waiting for rows of materialized relay units asks their owner.
 //! - **Depends on.** The runtime's answers and the interconnect's typed requests.
 //! - **Must not know.** How the runtime keeps, catalogues or encodes the state it answers from.
 
@@ -15,15 +17,17 @@
 use error_stack::ResultExt as _;
 use nervix_interconnect::{
     BranchCheckpointListingRequest, BranchCheckpointListingResponse, DescribeKafkaOffsets,
-    FetchStateCheckpoint, KafkaStartRequest, RemoteOperationFailure, RemoteOperationSubject,
-    StateSyncRequest, StateSyncResponse, SyncKafkaOffsets,
+    FetchStateCheckpoint, KafkaStartRequest, MaterializedUnitsAwaitedRequest,
+    RemoteOperationFailure, RemoteOperationSubject, StateSyncRequest, StateSyncResponse,
+    SyncKafkaOffsets,
 };
 
 use super::{AppError, session_service::SessionServiceImpl};
 use crate::runtime::RuntimeStatePlacement;
 
 impl SessionServiceImpl {
-    /// Answer the replicas that ask this node for the runtime state it owns.
+    /// Answer the replicas that ask this node for the runtime state it owns, and the nodes whose
+    /// waiters ask which branches of materialized relay units this node owns hold a row.
     pub(super) fn register_state_replication_interconnect_handlers(
         &self,
     ) -> error_stack::Result<(), AppError> {
@@ -81,6 +85,7 @@ impl SessionServiceImpl {
                 let service = state_sync_service.clone();
                 async move {
                     let subject = RemoteOperationSubject::state(&request.placement);
+                    let after = request.after;
                     let placement = match RuntimeStatePlacement::from_remote(request.placement) {
                         Ok(placement) => placement,
                         Err(reason) => {
@@ -101,26 +106,17 @@ impl SessionServiceImpl {
                             result: Err(RemoteOperationFailure::rejected(subject)),
                         };
                     };
-                    let snapshot = service
+                    let answered = service
                         .inner
                         .runtime
-                        .answer_state_sync_request(admitted, request.after_lsm)
+                        .answer_state_sync_request(admitted, after)
                         .await;
-                    let described = match snapshot {
-                        Ok(Some(source)) => Ok(Some(
-                            service
-                                .inner
-                                .runtime
-                                .describe_checkpoint_source(&source)
-                                .await,
-                        )),
+                    let result = match answered {
+                        Ok(Some(source)) => Ok(Some(source.describe().await)),
                         Ok(None) => Ok(None),
-                        Err(error) => Err(error),
+                        Err(error) => Err(error.current_context().as_remote_failure(subject)),
                     };
-                    StateSyncResponse {
-                        result: described
-                            .map_err(|error| error.current_context().as_remote_failure(subject)),
-                    }
+                    StateSyncResponse { result }
                 }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;
@@ -159,6 +155,21 @@ impl SessionServiceImpl {
                     BranchCheckpointListingResponse {
                         result: Ok(listing),
                     }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+
+        let units_awaited_service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<MaterializedUnitsAwaitedRequest, _, _>(move |_context, request| {
+                let service = units_awaited_service.clone();
+                async move {
+                    service
+                        .inner
+                        .runtime
+                        .materialized_units_changed(request)
+                        .await
                 }
             })
             .change_context(AppError::RegisterInterconnectRequestHandler)?;

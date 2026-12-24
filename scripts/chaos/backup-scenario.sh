@@ -4,6 +4,9 @@
 # packaged cluster and that graph are ready. The backup fault and fresh-cluster restore scenarios
 # reuse its archive, verification, restore and traffic steps.
 
+# shellcheck source=utc-time.sh
+source "${script_dir}/utc-time.sh"
+
 backup_fail() {
     printf 'backup chaos failure: %s\n' "$*" >&2
     return 1
@@ -29,8 +32,9 @@ backup_graph_fixture() {
 }
 
 # Backs DOMAIN up through the packaged CLI on cli_host into ARCHIVE, a file directly under
-# ARCHIVE_DIR, and writes the CLI's JSON report to REPORT. Further CLI options follow. Returns the
-# CLI's exit status; judging the report is the caller's.
+# ARCHIVE_DIR, and writes the CLI's JSON report to REPORT. Further CLI options follow. The operator
+# gives the backup backup_cut_timeout, 30 seconds unless the caller sets it. Returns the CLI's exit
+# status; judging the report is the caller's.
 backup_archive_domain() {
     local archive_dir="$1"
     local domain="$2"
@@ -42,7 +46,7 @@ backup_archive_domain() {
         nervix-cli --server "http://${cli_host}:47391" \
         --domain "${domain}" --password "${CHAOS_PASSWORD}" \
         backup domain "${domain}" --output "/chaos-backup/${archive##*/}" \
-        --timeout 30s --format json "$@" >"${report}"
+        --timeout "${backup_cut_timeout:-30s}" --format json "$@" >"${report}"
 }
 
 # Requires the backup REPORT to name one domain with a completed quiesced cut.
@@ -90,6 +94,19 @@ backup_state_projection='[.domains[0].runtime_state[] |
     {kind,owner_kind,entity,schema_fingerprint,revision,branches,positions}] |
     sort_by(.kind,.owner_kind,.entity,.schema_fingerprint)'
 
+# Streams the archive to the packaged server through the same path as the public restore command.
+backup_restore_domain() {
+    local archive_dir="$1"
+    local archive="$2"
+    local target="$3"
+    compose run --rm --no-deps --user "$(id -u):$(id -g)" \
+        -v "${archive_dir}:/chaos-backup:ro" admin \
+        nervix-cli --server "http://${cli_host}:47391" \
+        --domain chaos_baseline --password "${CHAOS_PASSWORD}" \
+        restore domain chaos_baseline --as "${target}" \
+        --input "/chaos-backup/${archive##*/}" --format json
+}
+
 # Restores ARCHIVE, described in DESCRIPTION, as the stopped domain TARGET, backs TARGET up again and
 # requires its public checkpoint identities, revisions, branch counts and exact source positions to
 # equal the archive's. The restore report, the re-export's archive, report and description, and
@@ -105,12 +122,7 @@ backup_verify_restore() {
     local restored_description="$8"
     local expected_state="$9"
     local restored_state="${10}"
-    compose run --rm --no-deps --user "$(id -u):$(id -g)" \
-        -v "${archive_dir}:/chaos-backup:ro" admin \
-        nervix-cli --server "http://${cli_host}:47391" \
-        --domain chaos_baseline --password "${CHAOS_PASSWORD}" \
-        restore domain chaos_baseline --as "${target}" \
-        --input "/chaos-backup/${archive##*/}" --format json \
+    backup_restore_domain "${archive_dir}" "${archive}" "${target}" \
         >"${restore_report}" \
         || backup_fail 'the packaged CLI could not publish the complete restored generation'
     jq -e '.domains | length == 1' "${restore_report}" >/dev/null \
@@ -138,9 +150,9 @@ backup_cut_window() {
     local report="$1"
     backup_engaged_at="$(jq -r '.domains[0].cut.engaged_at' "${report}")"
     backup_released_at="$(jq -r '.domains[0].cut.released_at' "${report}")"
-    backup_engaged_ms="$(date -u -d "${backup_engaged_at}" +%s%3N)" \
+    backup_engaged_ms="$(utc_epoch_ms "${backup_engaged_at}")" \
         || backup_fail 'the cut engagement time cannot be parsed'
-    backup_released_ms="$(date -u -d "${backup_released_at}" +%s%3N)" \
+    backup_released_ms="$(utc_epoch_ms "${backup_released_at}")" \
         || backup_fail 'the cut release time cannot be parsed'
     ((backup_released_ms >= backup_engaged_ms)) || backup_fail 'the cut release precedes engagement'
 }

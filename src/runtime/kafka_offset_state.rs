@@ -300,7 +300,9 @@ pub(super) struct ReplicatedKafkaOffsetState {
     /// slots without it.
     offsets: ArcSwap<KafkaOffsetTable>,
     current_lsm: LsmSequence,
+    installed_lineage: AtomicU64,
     last_persisted_lsm: AtomicU64,
+    last_persisted_lineage: AtomicU64,
     /// What each replica reported holding and the offer of the newest offsets to them while this
     /// node originates the offsets, and the owner's announcements while it replicates them.
     replication: CheckpointReplication,
@@ -319,6 +321,7 @@ pub struct KafkaOffsetStateRead {
 /// may move the shared slots forward; an offset included ahead of this revision is sent again by
 /// the next capture, as it is for an ordinary checkpoint.
 pub(super) struct CapturedKafkaOffsets {
+    pub(super) lineage: nervix_models::CheckpointLineage,
     pub(super) lsm: u64,
     table: StdArc<KafkaOffsetTable>,
 }
@@ -364,8 +367,10 @@ impl ReplicatedKafkaOffsetState {
     ) -> error_stack::Result<Self, RuntimePersistenceError> {
         let mut offsets = KafkaOffsetTable::default();
         let mut current_lsm = 0;
+        let mut installed_lineage = nervix_models::CheckpointLineage::new(0);
         if let Some(initial) = initial {
             current_lsm = initial.lsm;
+            installed_lineage = initial.lineage;
             offsets = KafkaOffsetTable::decode(&initial.payload)?;
         }
         Ok(Self {
@@ -373,7 +378,9 @@ impl ReplicatedKafkaOffsetState {
             assignment: StateAssignmentAuthority::default(),
             offsets: ArcSwap::from_pointee(offsets),
             current_lsm: LsmSequence::restored(current_lsm),
+            installed_lineage: AtomicU64::new(installed_lineage.raft_index()),
             last_persisted_lsm: AtomicU64::new(current_lsm),
+            last_persisted_lineage: AtomicU64::new(installed_lineage.raft_index()),
             replication: CheckpointReplication::new(),
             start: super::kafka_start::KafkaStartCoordination::default(),
         })
@@ -510,17 +517,61 @@ impl KafkaOffsetStateRead {
         self.state.current_lsm.current()
     }
 
+    pub(super) fn current_revision(&self) -> nervix_models::CheckpointRevision {
+        self.state
+            .assignment
+            .serialize(|| self.current_revision_locked())
+    }
+
+    fn current_revision_locked(&self) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(
+            nervix_models::CheckpointLineage::new(
+                self.state.installed_lineage.load(Ordering::SeqCst),
+            ),
+            self.current_lsm(),
+        )
+    }
+
     /// Check the revision before retaining a topology, without encoding an unchanged checkpoint.
-    pub(super) fn capture_after(&self, after_lsm: Option<u64>) -> Option<CapturedKafkaOffsets> {
+    pub(super) fn capture_after(
+        &self,
+        after: Option<nervix_models::CheckpointRevision>,
+    ) -> Option<CapturedKafkaOffsets> {
         self.state.assignment.serialize(|| {
-            let lsm = self.current_lsm();
-            if after_lsm.is_some_and(|after| lsm <= after) {
-                return None;
-            }
-            Some(CapturedKafkaOffsets {
-                lsm,
-                table: self.state.offsets.load_full(),
-            })
+            self.capture_after_locked(after, self.state.placement.checkpoint_lineage.current())
+        })
+    }
+
+    /// A replica serves the history of the copy it installed, even when a later owner is now
+    /// committed for the placement. Only the active owner may stamp its live offsets anew.
+    pub(super) fn capture_after_installed(
+        &self,
+        after: Option<nervix_models::CheckpointRevision>,
+    ) -> Option<CapturedKafkaOffsets> {
+        self.state.assignment.serialize(|| {
+            self.capture_after_locked(
+                after,
+                nervix_models::CheckpointLineage::new(
+                    self.state.installed_lineage.load(Ordering::SeqCst),
+                ),
+            )
+        })
+    }
+
+    fn capture_after_locked(
+        &self,
+        after: Option<nervix_models::CheckpointRevision>,
+        lineage: nervix_models::CheckpointLineage,
+    ) -> Option<CapturedKafkaOffsets> {
+        let lsm = self.current_lsm();
+        if after.is_some_and(|after| nervix_models::CheckpointRevision::new(lineage, lsm) <= after)
+        {
+            return None;
+        }
+        Some(CapturedKafkaOffsets {
+            lineage,
+            lsm,
+            table: self.state.offsets.load_full(),
         })
     }
 
@@ -535,7 +586,11 @@ impl KafkaOffsetStateRead {
         self.state.assignment.serialize(|| {
             let lsm = self.state.current_lsm.current();
             let payload = self.state.offsets.load().encode()?;
-            Ok(PersistedRuntimeStateEntry { lsm, payload })
+            Ok(PersistedRuntimeStateEntry {
+                lineage: self.state.placement.checkpoint_lineage.current(),
+                lsm,
+                payload,
+            })
         })
     }
 
@@ -729,13 +784,16 @@ impl KafkaOffsetSnapshotInstaller {
     }
 
     /// Report the installed revision only while this assignment still grants replica authority.
-    /// A poll reuses this report when no transfer is needed, so a lost acknowledgement is retried.
-    pub(super) fn acknowledged_revision(&self) -> error_stack::Result<u64, StateReplicationError> {
+    /// A synchronization that needs no transfer reports it too, and so does an acknowledgement
+    /// that sets out again because the owner missed it.
+    pub(super) fn acknowledged_revision(
+        &self,
+    ) -> error_stack::Result<nervix_models::CheckpointRevision, StateReplicationError> {
         self.read
             .state
             .assignment
             .authorize(self.assignment, StateCapability::InstallSnapshot, || {
-                self.read.current_lsm()
+                self.read.current_revision_locked()
             })
             .change_context(StateReplicationError::Capture {
                 placement: self.read.placement().clone(),
@@ -744,11 +802,11 @@ impl KafkaOffsetSnapshotInstaller {
 
     pub(super) fn install_cancellable_snapshot(
         &self,
-        lsm: u64,
+        revision: nervix_models::CheckpointRevision,
         payload: &[u8],
         cancellation: &nervix_execution::Cancellation,
     ) -> error_stack::Result<(), StateReplicationError> {
-        self.install_checked_snapshot(lsm, payload, || {
+        self.install_checked_snapshot(revision, payload, || {
             cancellation
                 .check()
                 .change_context(RuntimePersistenceError::Cancelled)
@@ -763,7 +821,7 @@ impl KafkaOffsetSnapshotInstaller {
     )]
     fn install_checked_snapshot(
         &self,
-        lsm: u64,
+        revision: nervix_models::CheckpointRevision,
         payload: &[u8],
         mut check: impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
     ) -> error_stack::Result<(), StateReplicationError> {
@@ -775,7 +833,7 @@ impl KafkaOffsetSnapshotInstaller {
         check().change_context(StateReplicationError::Capture {
             placement: self.read.placement().clone(),
         })?;
-        self.install_table(lsm, table)
+        self.install_table(revision, table)
             .change_context(StateReplicationError::Capture {
                 placement: self.read.placement().clone(),
             })
@@ -783,15 +841,21 @@ impl KafkaOffsetSnapshotInstaller {
 
     fn install_table(
         &self,
-        lsm: u64,
+        revision: nervix_models::CheckpointRevision,
         table: KafkaOffsetTable,
     ) -> error_stack::Result<(), RuntimeStateOperationError> {
         let state = &self.read.state;
         state
             .assignment
             .authorize_exclusive(self.assignment, StateCapability::InstallSnapshot, || {
+                if revision <= self.read.current_revision_locked() {
+                    return;
+                }
                 state.offsets.store(StdArc::new(table));
-                state.current_lsm.adopt(lsm);
+                state
+                    .installed_lineage
+                    .store(revision.lineage.raft_index(), Ordering::SeqCst);
+                state.current_lsm.adopt(revision.lsm);
             })
             .change_context(RuntimeStateOperationError::Authority)
     }
@@ -804,19 +868,33 @@ impl KafkaOffsetStatePersistence {
 
     /// Whether this state holds a revision it has not persisted yet.
     pub(super) fn is_dirty(&self) -> bool {
-        self.read.state.current_lsm.current()
-            > self.read.state.last_persisted_lsm.load(Ordering::SeqCst)
+        nervix_models::CheckpointRevision::new(
+            self.read.placement().checkpoint_lineage.current(),
+            self.read.current_lsm(),
+        ) > self.last_persisted_revision()
     }
 
-    pub(super) fn last_persisted_lsm(&self) -> u64 {
-        self.read.state.last_persisted_lsm.load(Ordering::SeqCst)
+    pub(super) fn last_persisted_revision(&self) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(
+            nervix_models::CheckpointLineage::new(
+                self.read
+                    .state
+                    .last_persisted_lineage
+                    .load(Ordering::SeqCst),
+            ),
+            self.read.state.last_persisted_lsm.load(Ordering::SeqCst),
+        )
     }
 
-    pub(super) fn record_persisted(&self, lsm: u64) {
+    pub(super) fn record_persisted(&self, revision: nervix_models::CheckpointRevision) {
+        self.read
+            .state
+            .last_persisted_lineage
+            .store(revision.lineage.raft_index(), Ordering::SeqCst);
         self.read
             .state
             .last_persisted_lsm
-            .fetch_max(lsm, Ordering::SeqCst);
+            .store(revision.lsm, Ordering::SeqCst);
     }
 }
 
@@ -1163,6 +1241,7 @@ impl CapturedKafkaOffsets {
         check: impl FnMut() -> error_stack::Result<(), RuntimePersistenceError>,
     ) -> error_stack::Result<PersistedRuntimeStateEntry, RuntimePersistenceError> {
         Ok(PersistedRuntimeStateEntry {
+            lineage: self.lineage,
             lsm: self.lsm,
             payload: self.table.encode_with(check)?,
         })
@@ -1210,6 +1289,7 @@ impl CapturedKafkaOffsets {
             }
         }
         Ok(PersistedRuntimeStateEntry {
+            lineage: self.lineage,
             lsm: self.lsm,
             payload: seed.encode_with(check)?,
         })
@@ -1592,7 +1672,7 @@ mod tests {
         let first_report = installer
             .acknowledged_revision()
             .assured("the installed replica can report progress");
-        assert_eq!(first_report, revision);
+        assert_eq!(first_report, checkpoint_revision(revision));
         // The first report is lost before the primary receives it. A later poll asks for only
         // changes, so the primary has no checkpoint to send back.
         assert!(
@@ -1605,7 +1685,7 @@ mod tests {
         assert!(
             originator
                 .read()
-                .capture_after(Some(installer.read().current_lsm()))
+                .capture_after(Some(installer.read().current_revision()))
                 .is_none()
         );
         let repeated_report = installer
@@ -1614,7 +1694,11 @@ mod tests {
         originator
             .read()
             .replication()
-            .record(&replica, repeated_report);
+            .set_lineage(repeated_report.lineage);
+        originator
+            .read()
+            .replication()
+            .record_in_line(&replica, repeated_report);
         assert!(
             originator
                 .read()
@@ -1641,6 +1725,7 @@ mod tests {
             ReplicatedKafkaOffsetState::new(
                 offset_placement(),
                 Some(PersistedRuntimeStateEntry {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 7,
                     payload: payload(vec![position(0, 9)]),
                 }),
@@ -1661,7 +1746,7 @@ mod tests {
         for cancel_at in [3, 4] {
             let mut checked = 0;
             let cancelled = installer
-                .install_checked_snapshot(8, &next, || {
+                .install_checked_snapshot(checkpoint_revision(8), &next, || {
                     checked += 1;
                     if checked == cancel_at {
                         return Err(Report::new(RuntimePersistenceError::Cancelled));
@@ -1677,7 +1762,7 @@ mod tests {
             assert_eq!(installer.read().next_offset("events", 1), None);
         }
         let invalid = installer
-            .install_checked_snapshot(8, &next[..next.len() - 1], || Ok(()))
+            .install_checked_snapshot(checkpoint_revision(8), &next[..next.len() - 1], || Ok(()))
             .err()
             .assured("a truncated current checkpoint is refused");
         assert!(matches!(
@@ -1688,6 +1773,7 @@ mod tests {
         let invalid_load = ReplicatedKafkaOffsetState::new(
             offset_placement(),
             Some(PersistedRuntimeStateEntry {
+                lineage: nervix_models::CheckpointLineage::new(0),
                 lsm: 8,
                 payload: next[..next.len() - 1].to_vec(),
             }),
@@ -1727,6 +1813,7 @@ mod tests {
             ReplicatedKafkaOffsetState::new(
                 offset_placement(),
                 Some(PersistedRuntimeStateEntry {
+                    lineage: nervix_models::CheckpointLineage::new(0),
                     lsm: 7,
                     payload: KafkaOffsetTable::from_offsets(positions)
                         .encode()
@@ -1744,7 +1831,12 @@ mod tests {
         )
         .originator
         .assured("the owner can originate offsets");
-        assert!(originator.read().capture_after(Some(7)).is_none());
+        assert!(
+            originator
+                .read()
+                .capture_after(Some(checkpoint_revision(7)))
+                .is_none()
+        );
         originator
             .apply_committed_offset(&DomainOffsetPosition {
                 topic: topic.clone(),
@@ -1754,7 +1846,7 @@ mod tests {
             .assured("the owner commits a new position");
         let captured = originator
             .read()
-            .capture_after(Some(7))
+            .capture_after(Some(checkpoint_revision(7)))
             .assured("the checkpoint advanced");
         let lsm = captured.lsm;
         let (maximum, scratch) = captured.bounds().assured("the native encoding is bounded");
@@ -1806,7 +1898,11 @@ mod tests {
         let restored = Arc::new(
             ReplicatedKafkaOffsetState::new(
                 offset_placement(),
-                Some(PersistedRuntimeStateEntry { lsm, payload }),
+                Some(PersistedRuntimeStateEntry {
+                    lineage: nervix_models::CheckpointLineage::new(0),
+                    lsm,
+                    payload,
+                }),
             )
             .assured("the streamed current checkpoint loads"),
         );
@@ -1823,7 +1919,7 @@ mod tests {
             );
         }
         assert_eq!(read.current_lsm(), lsm);
-        assert!(read.capture_after(Some(lsm)).is_none());
+        assert!(read.capture_after(Some(checkpoint_revision(lsm))).is_none());
     }
 
     #[nervix_primitives::test]
@@ -1861,19 +1957,19 @@ mod tests {
             .take()
             .assured("node-2 is assigned as the replica");
         installer
-            .install_checked_snapshot(1, &payload(2), || Ok(()))
+            .install_checked_snapshot(checkpoint_revision(1), &payload(2), || Ok(()))
             .assured("the initial replica snapshot is valid");
         assert_eq!(
             installer
                 .acknowledged_revision()
                 .assured("an unchanged replica reports the revision it holds"),
-            1
+            checkpoint_revision(1)
         );
         assert_eq!(
             installer
                 .acknowledged_revision()
                 .assured("a lost acknowledgement can be repeated without a transfer"),
-            1
+            checkpoint_revision(1)
         );
 
         let delayed_installer = installer.clone();
@@ -1885,7 +1981,11 @@ mod tests {
             release_rx
                 .await
                 .assured("the test retains the delayed-response release sender");
-            delayed_installer.install_checked_snapshot(2, &delayed_payload, || Ok(()))
+            delayed_installer.install_checked_snapshot(
+                checkpoint_revision(2),
+                &delayed_payload,
+                || Ok(()),
+            )
         });
         response_received_rx
             .await
@@ -1965,7 +2065,11 @@ mod tests {
                 let state = Arc::new(
                     ReplicatedKafkaOffsetState::new(
                         offset_placement(),
-                        Some(PersistedRuntimeStateEntry { lsm, payload }),
+                        Some(PersistedRuntimeStateEntry {
+                            lineage: nervix_models::CheckpointLineage::new(0),
+                            lsm,
+                            payload,
+                        }),
                     )
                     .assured("a stored generated offset table loads"),
                 );
@@ -2057,8 +2161,64 @@ mod tests {
             });
     }
 
+    fn checkpoint_revision(lsm: u64) -> nervix_models::CheckpointRevision {
+        nervix_models::CheckpointRevision::new(nervix_models::CheckpointLineage::new(0), lsm)
+    }
+
+    #[test]
+    fn a_restarted_offset_owner_offers_its_new_history_even_below_the_replica_number() {
+        let placement = offset_placement();
+        placement
+            .checkpoint_lineage
+            .store(nervix_models::CheckpointLineage::new(11));
+        let saved = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(10),
+            lsm: 2,
+            payload: KafkaOffsetTable::default()
+                .encode()
+                .assured("empty offsets encode"),
+        };
+        let state = Arc::new(
+            ReplicatedKafkaOffsetState::new(placement, Some(saved))
+                .assured("the restarted owner restores its saved offsets"),
+        );
+        let read = ReplicatedKafkaOffsetState::read(&state);
+        let captured = read
+            .capture_after(Some(nervix_models::CheckpointRevision::new(
+                nervix_models::CheckpointLineage::new(10),
+                50,
+            )))
+            .assured("the new history advances the replica's old high number");
+        assert_eq!(captured.lineage, nervix_models::CheckpointLineage::new(11));
+        assert_eq!(captured.lsm, 2);
+        let former_copy = read
+            .capture_after_installed(Some(nervix_models::CheckpointRevision::new(
+                nervix_models::CheckpointLineage::new(10),
+                1,
+            )))
+            .assured("a replica can still describe the actual old copy it installed");
+        assert_eq!(
+            former_copy.lineage,
+            nervix_models::CheckpointLineage::new(10)
+        );
+        assert!(
+            read.capture_after_installed(Some(nervix_models::CheckpointRevision::new(
+                nervix_models::CheckpointLineage::new(11),
+                0,
+            )))
+            .is_none()
+        );
+        assert_eq!(
+            read.latest_snapshot()
+                .assured("the owner snapshots offsets")
+                .revision(),
+            nervix_models::CheckpointRevision::new(nervix_models::CheckpointLineage::new(11), 2)
+        );
+    }
+
     fn offset_placement() -> RuntimeStatePlacement {
         RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
             domain: DomainName::parse("default")
                 .assured("the test domain name satisfies the domain grammar"),
             state: RuntimeState::KafkaOffset,

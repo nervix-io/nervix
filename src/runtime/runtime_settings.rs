@@ -22,7 +22,9 @@ use fjall::Database;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_dns::DnsResolver;
 use nervix_execution::Executor;
-use nervix_models::{NodeCapabilities, Setting, SettingDefinition};
+use nervix_models::{
+    LocalDatabase, LocalDatabaseFailures, NodeCapabilities, Setting, SettingDefinition,
+};
 use ubyte::ByteUnit;
 
 use crate::ConfiguredFaultInjection;
@@ -150,12 +152,16 @@ pub(crate) struct RuntimeEnvironment {
     pub(crate) dns: Option<DnsResolver>,
     /// The node database the runtime persists its state in, absent for a runtime that keeps none.
     pub(crate) db: Option<Database>,
+    /// Reports the node database's genuine failures, which stop the node.
+    pub(crate) database_failures: LocalDatabaseFailures,
     /// The unpublished restore checkpoint bytes the runtime's state store may stage in that
     /// database, as the node resolved them against the database's volume.
     pub(crate) restore_staging_max_bytes: ByteUnit,
     pub(crate) fault_injection: ConfiguredFaultInjection,
     /// Where the runtime stages local temporary files.
     pub(crate) temp_dir: PathBuf,
+    /// The node's handle on the files it owns, which the runtime's snapshot staging uses.
+    pub(crate) node_files: crate::node_files::NodeFiles,
     /// How long a listener of this node waits after an accept failed for a reason of its own, the
     /// node's `listener-accept-retry-delay`, which a connector's listening socket takes too.
     pub(crate) listener_accept_retry_delay: Setting<nervix_interconnect::AcceptRetryDelay>,
@@ -177,9 +183,11 @@ impl RuntimeEnvironment {
             outward_tls: nervix_tls::OutwardTlsPolicy::default(),
             dns: None,
             db: None,
+            database_failures: LocalDatabaseFailures::unowned(LocalDatabase::Node),
             restore_staging_max_bytes: RestoreStagingMaxBytes::default_value(&()),
             fault_injection: ConfiguredFaultInjection::default(),
             temp_dir,
+            node_files: crate::node_files::NodeFiles::unowned(),
             listener_accept_retry_delay: Setting::resolve(None, &())
                 .assured("the listener accept retry delay's default is positive"),
         }

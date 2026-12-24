@@ -4,13 +4,15 @@
 //! Layer: edges.
 //!
 //! - **Owns.** The detection input of the composition root, and running the host's probes as
-//!   plain blocking calls within the node detection timeout: a probe that fails is recorded as
-//!   undetected with its reason, and the probes that have not answered by the timeout are reported
-//!   instead of properties. A probe that never returns can hold a lock the whole process needs,
-//!   such as the dynamic loader's while it opens a library, so its caller stops the node, and no
-//!   probe begins before every probe runs on a thread of its own.
-//! - **Depends on.** The capacity module's hardware probes, the inferencer's ONNX Runtime probe,
-//!   the bounded executor and the vocabulary's property types.
+//!   plain blocking calls within the node detection timeout: a CPU model or GPU probe that fails is
+//!   recorded as undetected with its reason; the ONNX Runtime probe loads the library every node
+//!   loads before it serves, so a node whose ONNX Runtime does not load gets no properties, nor do
+//!   the probes that have not answered by the timeout, which are reported instead. A probe that
+//!   never returns can hold a lock the whole process needs, such as the dynamic loader's while it
+//!   opens a library, so its caller stops the node, and no probe begins before every probe runs on
+//!   a thread of its own.
+//! - **Depends on.** The capacity module's hardware probes, the inferencer's startup load of ONNX
+//!   Runtime, the bounded executor and the vocabulary's property types.
 //! - **Must not know.** Consensus, how the record is published, or what placement does with it.
 
 #![cfg_attr(
@@ -23,11 +25,10 @@ use std::{fmt, time::Duration};
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{
-    ADMISSION_TOKEN_BYTES, AdmissionError, Cancellation, Cancelled, Executor, MemoryClass,
-    Reservation,
+    AdmissionError, Cancellation, Cancelled, Executor, MemoryClass, Reservation,
 };
 use nervix_models::{
-    Detected, GpuInventory, NodeProperties, OnnxRuntimeDetection, PropertyText, UndetectedReason,
+    Detected, GpuInventory, NodeProperties, OnnxRuntime, PropertyText, UndetectedReason,
 };
 use nervix_primitives::{
     sync::{Arc, blocking::mpsc, watch},
@@ -38,6 +39,7 @@ use thiserror::Error;
 use tracing::info;
 
 use super::startup::STORAGE_JOB_RESERVATION_BYTES;
+use crate::runtime::OnnxRuntimeLoad;
 
 /// Where a node's properties come from.
 #[derive(Debug, Clone, Default)]
@@ -46,7 +48,9 @@ pub enum NodeDetection {
     #[default]
     Host,
     /// These properties, which the composition root supplies in place of detection, as a test
-    /// harness supplies a double.
+    /// harness supplies a double. They replace what the node reports, not what it loads: the node
+    /// still loads ONNX Runtime before it serves, as every node does, except a simulated node, which
+    /// shares its process with the simulation and loads no native library.
     Supplied(NodeProperties),
 }
 
@@ -108,6 +112,10 @@ pub(in crate::application) enum NodeDetectionError {
     /// may hold a lock the rest of the process needs, so the node cannot go on starting.
     #[error("{probes} did not answer")]
     Unfinished { probes: UnfinishedProbes },
+    /// The ONNX Runtime probe answered, and the library every node loads before it serves did not
+    /// load: the cause beneath says why.
+    #[error("ONNX Runtime did not load")]
+    OnnxRuntimeUnavailable,
 }
 
 /// Why a host probe answered nothing.
@@ -121,15 +129,26 @@ enum ProbeError {
 
 impl NodeDetection {
     /// The node's properties: the supplied ones, or what this host's probes report within
-    /// `timeout`. A probe that fails leaves its property undetected with the reason; a probe still
-    /// running when `timeout` passes leaves the node without properties.
+    /// `timeout`. A CPU model or GPU probe that fails leaves its property undetected with the
+    /// reason; ONNX Runtime that does not load, or a probe still running when `timeout` passes,
+    /// leaves the node without properties. A node with supplied properties loads ONNX Runtime all
+    /// the same, within `timeout`, unless it is simulated.
     pub(in crate::application) async fn detect(
         &self,
         executor: &Executor,
         timeout: Duration,
     ) -> Result<NodeProperties, Report<NodeDetectionError>> {
         match self {
-            Self::Supplied(properties) => Ok(properties.clone()),
+            Self::Supplied(properties) => {
+                #[cfg(not(feature = "turmoil"))]
+                HostDetection::load_onnx_runtime(
+                    executor,
+                    timeout,
+                    crate::runtime::load_onnx_runtime,
+                )
+                .await?;
+                Ok(properties.clone())
+            }
             Self::Host => HostDetection::run(executor, timeout, HostProbes::of_this_host()).await,
         }
     }
@@ -146,16 +165,17 @@ struct HostProbes<C, G, O> {
 type ThisHostProbes = HostProbes<
     fn() -> Detected<PropertyText>,
     fn() -> GpuInventory,
-    fn(&Cancellation) -> Result<OnnxRuntimeDetection, Cancelled>,
+    fn(&Reservation, &Cancellation) -> Result<OnnxRuntimeLoad, Cancelled>,
 >;
 
 impl ThisHostProbes {
-    /// The capacity module's CPU model and GPU probes and the inferencer's ONNX Runtime probe.
+    /// The capacity module's CPU model and GPU probes and the inferencer's startup load of ONNX
+    /// Runtime.
     fn of_this_host() -> Self {
         HostProbes {
             cpu_model: crate::capacity::detect_cpu_model,
             gpus: crate::capacity::detect_gpus,
-            onnx: crate::runtime::probe_onnx_runtime,
+            onnx: crate::runtime::load_onnx_runtime,
         }
     }
 }
@@ -163,11 +183,12 @@ impl ThisHostProbes {
 /// What each probe is charged, taken from the bulk class in one admission.
 ///
 /// A probe's libraries allocate what they need themselves, so its charge only admits it: the CPU
-/// model and GPU probes as a small startup job is admitted, and the ONNX Runtime probe with the
-/// admission token alone, since ONNX Runtime allocates what the probe loads itself, which no
-/// transient budget can stand for. A probe keeps its charge until it ends, and no probe begins
-/// before every probe runs ([`ProbeStart`]), so the three are admitted together: probes holding
-/// their charges while the last one waits for room could otherwise wait for that room for good.
+/// model and GPU probes as a small startup job is admitted. The ONNX Runtime probe is charged one
+/// bulk chunk, the buffer it reads the library image through ahead of the loader; ONNX Runtime
+/// allocates what it loads itself, which no transient budget can stand for. A probe keeps its
+/// charge until it ends, and no probe begins before every probe runs ([`ProbeStart`]), so the three
+/// are admitted together: probes holding their charges while the last one waits for room could
+/// otherwise wait for that room for good.
 struct ProbeCharges {
     cpu_model: Reservation,
     gpus: Reservation,
@@ -185,21 +206,29 @@ impl ProbeCharges {
         )
     )]
     const LIBRARY_PROBE_BYTES: u64 = STORAGE_JOB_RESERVATION_BYTES;
-    /// The charges of all three probes.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::constant(
-            fixed,
-            reason = "the probes are admitted together: the CPU model and GPU probes' charges \
-                      beside the ONNX Runtime probe's admission token"
-        )
-    )]
-    const BYTES: u64 =
-        Self::LIBRARY_PROBE_BYTES + Self::LIBRARY_PROBE_BYTES + ADMISSION_TOKEN_BYTES;
+
+    /// The charge of the ONNX Runtime probe: the executor's bulk chunk, the buffer it reads the
+    /// library image through.
+    fn onnx_bytes(executor: &Executor) -> u64 {
+        executor.limits().bulk_chunk_bytes.as_u64()
+    }
+
+    /// The charges of all three probes: the CPU model and GPU probes' beside the ONNX Runtime
+    /// probe's.
+    fn bytes(executor: &Executor) -> u64 {
+        let libraries = Self::LIBRARY_PROBE_BYTES
+            .checked_add(Self::LIBRARY_PROBE_BYTES)
+            .assured("two small startup job charges have a size");
+        libraries
+            .checked_add(Self::onnx_bytes(executor))
+            .assured("two small startup job charges beside one bulk chunk have a size")
+    }
 
     /// Admits every probe in one charge, waiting for room while the bulk class has none.
     async fn admit(executor: &Executor) -> Result<Self, Report<AdmissionError>> {
-        let charge = executor.reserve(MemoryClass::Bulk, Self::BYTES).await?;
+        let charge = executor
+            .reserve(MemoryClass::Bulk, Self::bytes(executor))
+            .await?;
         let (cpu_model, others) = charge
             .split(Self::LIBRARY_PROBE_BYTES)
             .assured("the probes' charge holds the CPU model probe's");
@@ -298,7 +327,9 @@ impl HostDetection {
     where
         C: FnOnce() -> Detected<PropertyText> + Send + 'static,
         G: FnOnce() -> GpuInventory + Send + 'static,
-        O: FnOnce(&Cancellation) -> Result<OnnxRuntimeDetection, Cancelled> + Send + 'static,
+        O: FnOnce(&Reservation, &Cancellation) -> Result<OnnxRuntimeLoad, Cancelled>
+            + Send
+            + 'static,
     {
         let started = Instant::now();
         let admitted = nervix_primitives::declare_timer!(
@@ -309,7 +340,7 @@ impl HostDetection {
         .await;
         let charges = match admitted {
             Ok(Ok(charges)) => charges,
-            Ok(Err(refusal)) => return Ok(ProbeAnswers::unadmitted(&refusal)),
+            Ok(Err(refusal)) => return Err(ProbeAnswers::unadmitted(refusal)),
             // The probes were not admitted in time, so none of them answered.
             Err(_) => return ProbeAnswers::unanswered().into_properties(),
         };
@@ -332,7 +363,7 @@ impl HostDetection {
                     HostProbe::CpuModel,
                     charges.cpu_model,
                     start.ticket(),
-                    move |_| Ok(cpu_model()),
+                    move |_, _| Ok(cpu_model()),
                 ),
             )
         );
@@ -346,7 +377,7 @@ impl HostDetection {
                     HostProbe::Gpu,
                     charges.gpus,
                     start.ticket(),
-                    move |_| Ok(gpus()),
+                    move |_, _| Ok(gpus()),
                 ),
             )
         );
@@ -381,6 +412,68 @@ impl HostDetection {
         answers.into_properties()
     }
 
+    /// Loads ONNX Runtime alone, as a node whose composition root supplies its properties does: they
+    /// replace what the node reports, never what it loads. `load` runs as the host's ONNX Runtime
+    /// probe does, a plain blocking call within `timeout`, and its refusal or an unfinished load
+    /// stops the start just as it does there.
+    #[cfg(not(feature = "turmoil"))]
+    async fn load_onnx_runtime<O>(
+        executor: &Executor,
+        timeout: Duration,
+        load: O,
+    ) -> Result<OnnxRuntime, Report<NodeDetectionError>>
+    where
+        O: FnOnce(&Reservation, &Cancellation) -> Result<OnnxRuntimeLoad, Cancelled>
+            + Send
+            + 'static,
+    {
+        let started = Instant::now();
+        let admitted = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(
+                timeout,
+                executor.reserve(MemoryClass::Bulk, ProbeCharges::onnx_bytes(executor)),
+            )
+        )
+        .await;
+        let charge = match admitted {
+            Ok(Ok(charge)) => charge,
+            Ok(Err(refusal)) => {
+                return Err(refusal.change_context(NodeDetectionError::OnnxRuntimeUnavailable));
+            }
+            // The load was not admitted in time, so it never answered.
+            Err(_) => return ProbeAnswers::onnx_runtime(None),
+        };
+        let remaining = timeout
+            .checked_sub(started.elapsed())
+            .unwrap_or(Duration::ZERO);
+        let mut start = ProbeStart::new();
+        let loaded = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(
+                remaining,
+                Self::probe(
+                    executor,
+                    HostProbe::OnnxRuntime,
+                    charge,
+                    start.ticket(),
+                    load,
+                ),
+            )
+        );
+        let begin = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            nervix_primitives::time::timeout(remaining, start.once_every_probe_runs())
+        );
+        let (loaded, began) = futures_util::future::join(loaded, begin).await;
+        began.discarded("a load still waiting to begin when the timeout passes stays unanswered");
+        // A load the timeout passed answered nothing, as one that never began.
+        ProbeAnswers::onnx_runtime(loaded.unwrap_or_default())
+    }
+
     /// Runs one probe as a plain blocking call that holds `charge` and begins once every probe of
     /// `ticket`'s start runs on its own thread: it uses little CPU and may never return, so it holds
     /// no permit other work needs. Nothing when the start ended first, and the probe never began.
@@ -389,14 +482,14 @@ impl HostDetection {
         probe: HostProbe,
         charge: Reservation,
         ticket: ProbeTicket,
-        run: impl FnOnce(&Cancellation) -> Result<T, Cancelled> + Send + 'static,
+        run: impl FnOnce(&Reservation, &Cancellation) -> Result<T, Cancelled> + Send + 'static,
     ) -> Option<Result<T, Report<ProbeError>>> {
         let ran = executor
-            .run_blocking(charge, move |_charge, cancellation| {
+            .run_blocking(charge, move |charge, cancellation| {
                 if !ticket.wait_for_every_probe() {
                     return None;
                 }
-                Some(run(cancellation))
+                Some(run(&charge, cancellation))
             })
             .await;
         match ran {
@@ -415,7 +508,7 @@ impl HostDetection {
 struct ProbeAnswers {
     cpu_model: Option<Result<Detected<PropertyText>, Report<ProbeError>>>,
     gpus: Option<Result<GpuInventory, Report<ProbeError>>>,
-    onnx: Option<Result<OnnxRuntimeDetection, Report<ProbeError>>>,
+    onnx: Option<Result<OnnxRuntimeLoad, Report<ProbeError>>>,
 }
 
 impl ProbeAnswers {
@@ -428,32 +521,48 @@ impl ProbeAnswers {
         }
     }
 
-    /// The properties of a node whose probes the bulk class refused outright, as it refuses only a
-    /// charge larger than the whole class or one asked of a closed executor: no probe ran, so each
-    /// property is undetected, as a failed probe's is. Nothing runs yet, so logging is safe.
-    fn unadmitted(refusal: &Report<AdmissionError>) -> NodeProperties {
-        info!(
-            error = %format_args!("{refusal:#}"),
-            "the host's probes were not admitted, so no property was detected"
-        );
-        NodeProperties {
-            architecture: Self::architecture(),
-            cpu_model: Detected::Undetected(UndetectedReason::DetectionFailed),
-            gpus: GpuInventory::Undetected(UndetectedReason::DetectionFailed),
-            onnx: OnnxRuntimeDetection::Undetected(UndetectedReason::DetectionFailed),
+    /// Why a node whose probes the bulk class refused outright, as it refuses only a charge larger
+    /// than the whole class or one asked of a closed executor, gets no properties: no probe ran,
+    /// so ONNX Runtime, which every node loads, did not load.
+    fn unadmitted(refusal: Report<AdmissionError>) -> Report<NodeDetectionError> {
+        refusal.change_context(NodeDetectionError::OnnxRuntimeUnavailable)
+    }
+
+    /// What the ONNX Runtime probe's `answer` gives the node: the runtime it loaded, the refusal
+    /// of a library that did not load, or the unfinished probe while it still ran.
+    fn onnx_runtime(
+        answer: Option<Result<OnnxRuntimeLoad, Report<ProbeError>>>,
+    ) -> Result<OnnxRuntime, Report<NodeDetectionError>> {
+        match answer {
+            Some(Ok(OnnxRuntimeLoad::Loaded(runtime))) => Ok(runtime),
+            Some(Ok(OnnxRuntimeLoad::Refused(refusal))) => {
+                Err(refusal.change_context(NodeDetectionError::OnnxRuntimeUnavailable))
+            }
+            Some(Err(failure)) => {
+                Err(failure.change_context(NodeDetectionError::OnnxRuntimeUnavailable))
+            }
+            None => {
+                let probes = UnfinishedProbes::of([HostProbe::OnnxRuntime])
+                    .assured("one named probe is a set of unfinished probes");
+                Err(Report::new(NodeDetectionError::Unfinished { probes }))
+            }
         }
     }
 
-    /// The node's properties when every probe answered, with a failed probe's property undetected,
-    /// or the probes that did not answer. Nothing is logged while a probe may still run: it can hold
-    /// the dynamic loader's lock, which a thread's first log line waits for.
+    /// The node's properties when every probe answered, with a failed CPU model or GPU probe's
+    /// property undetected; the refusal of ONNX Runtime that did not load; or the probes that did
+    /// not answer. Nothing is logged while a probe may still run: it can hold the dynamic loader's
+    /// lock, which a thread's first log line waits for.
     fn into_properties(self) -> Result<NodeProperties, Report<NodeDetectionError>> {
         match self {
             Self {
                 cpu_model: Some(cpu_model),
                 gpus: Some(gpus),
                 onnx: Some(onnx),
-            } => Ok(Self::answered(cpu_model, gpus, onnx)),
+            } => {
+                let onnx = Self::onnx_runtime(Some(onnx))?;
+                Ok(Self::answered(cpu_model, gpus, onnx))
+            }
             unfinished => {
                 let probes = UnfinishedProbes::of(unfinished.unanswered_probes())
                     .verified("the arm above took the answers in which every probe answered");
@@ -462,11 +571,12 @@ impl ProbeAnswers {
         }
     }
 
-    /// The properties of probes that all answered, logging each one that failed.
+    /// The properties of probes that all answered, with the ONNX Runtime the node loaded, logging
+    /// each CPU model or GPU probe that failed.
     fn answered(
         cpu_model: Result<Detected<PropertyText>, Report<ProbeError>>,
         gpus: Result<GpuInventory, Report<ProbeError>>,
-        onnx: Result<OnnxRuntimeDetection, Report<ProbeError>>,
+        onnx: OnnxRuntime,
     ) -> NodeProperties {
         let cpu_model = match cpu_model {
             Ok(cpu_model) => cpu_model,
@@ -480,13 +590,6 @@ impl ProbeAnswers {
             Err(error) => {
                 info!(error = %format_args!("{error:#}"), "the GPUs were not detected");
                 GpuInventory::Undetected(UndetectedReason::DetectionFailed)
-            }
-        };
-        let onnx = match onnx {
-            Ok(onnx) => onnx,
-            Err(error) => {
-                info!(error = %format_args!("{error:#}"), "the ONNX Runtime was not detected");
-                OnnxRuntimeDetection::Undetected(UndetectedReason::DetectionFailed)
             }
         };
         NodeProperties {
@@ -526,16 +629,35 @@ mod tests {
         task::Poll,
     };
 
-    use super::*;
-    use crate::runtime::single_worker_executor;
+    use nervix_models::CudaProviderRegistration;
 
+    use super::*;
+    use crate::runtime::{OnnxEnvironmentError, single_worker_executor};
+
+    /// A loaded ONNX Runtime that reports nothing about itself and has no CUDA provider.
+    fn runtime() -> OnnxRuntime {
+        OnnxRuntime {
+            version: Detected::Undetected(UndetectedReason::NotReported),
+            providers: Detected::Undetected(UndetectedReason::QueryFailed),
+            cuda: CudaProviderRegistration::NotInLibrary,
+        }
+    }
+
+    #[cfg(not(feature = "turmoil"))]
     fn supplied() -> NodeProperties {
         NodeProperties {
             architecture: PropertyText::new("aarch64").assured("short printable text"),
             cpu_model: Detected::Undetected(UndetectedReason::NotReported),
             gpus: GpuInventory::Undetected(UndetectedReason::DriverUnavailable),
-            onnx: OnnxRuntimeDetection::Undetected(UndetectedReason::LibraryUnavailable),
+            onnx: runtime(),
         }
+    }
+
+    /// The refusal of a library that did not load.
+    fn refused() -> OnnxRuntimeLoad {
+        OnnxRuntimeLoad::Refused(Report::new(OnnxEnvironmentError::LoadLibrary {
+            library: std::path::PathBuf::from("/missing/libonnxruntime.so"),
+        }))
     }
 
     /// Every byte of `executor`'s bulk memory, held until the returned charge drops, so every
@@ -547,15 +669,60 @@ mod tests {
             .expect("an idle class admits its whole capacity")
     }
 
+    /// Supplied properties replace what a node reports, not what it loads: the node still loads
+    /// ONNX Runtime, and its record holds the supplied properties.
+    #[cfg(not(feature = "turmoil"))]
     #[nervix_primitives::test]
-    async fn supplied_properties_are_the_node_s_without_probing_the_host() {
+    async fn supplied_properties_are_the_node_s_and_the_node_still_loads_onnx_runtime() {
         let executor = single_worker_executor();
         let properties = NodeDetection::Supplied(supplied())
-            .detect(&executor, Duration::from_millis(1))
+            .detect(&executor, Duration::from_secs(60))
             .await
-            .expect("supplied properties need no probe");
+            .expect("the test process loads ONNX Runtime from ORT_DYLIB_PATH");
         assert_eq!(properties, supplied());
-        assert_eq!(executor.snapshot().bulk_memory.granted, 0);
+        crate::runtime::onnx_environment()
+            .expect("detection loaded the process's ONNX Runtime environment");
+        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
+    }
+
+    /// A node with supplied properties whose ONNX Runtime does not load gets no properties: the
+    /// refusal names the library, and a load the timeout passes is named unfinished.
+    #[cfg(not(feature = "turmoil"))]
+    #[nervix_primitives::test]
+    async fn a_supplied_node_without_onnx_runtime_gets_no_properties() {
+        let executor = single_worker_executor();
+        let refusal =
+            HostDetection::load_onnx_runtime(&executor, Duration::from_secs(60), |_, _| {
+                Ok(refused())
+            })
+            .await
+            .expect_err("a library that did not load refuses the start");
+        assert!(
+            matches!(
+                refusal.current_context(),
+                NodeDetectionError::OnnxRuntimeUnavailable
+            ),
+            "{refusal:#}"
+        );
+        assert_eq!(
+            format!("{refusal:#}"),
+            "ONNX Runtime did not load: could not load the ONNX Runtime library \
+             /missing/libonnxruntime.so"
+        );
+
+        let held = held_bulk_memory(&executor);
+        let unfinished =
+            HostDetection::load_onnx_runtime(&executor, Duration::from_millis(50), |_, _| {
+                Ok(OnnxRuntimeLoad::Loaded(runtime()))
+            })
+            .await
+            .expect_err("no load is admitted while the bulk class is full");
+        assert_eq!(
+            format!("{unfinished:#}"),
+            "the ONNX Runtime probe did not answer"
+        );
+        drop(held);
+        assert_eq!(executor.snapshot().bulk_memory.reserved_bytes, 0);
     }
 
     /// A probe still running when the timeout passes may hold a lock the whole process needs, so
@@ -568,7 +735,9 @@ mod tests {
             .detect(&executor, Duration::from_millis(50))
             .await
             .expect_err("no probe is admitted while the bulk class is full");
-        let NodeDetectionError::Unfinished { probes } = refusal.current_context();
+        let NodeDetectionError::Unfinished { probes } = refusal.current_context() else {
+            panic!("the probes had not answered: {refusal:#}");
+        };
         assert_eq!(
             Some(probes.clone()),
             UnfinishedProbes::of([HostProbe::CpuModel, HostProbe::Gpu, HostProbe::OnnxRuntime])
@@ -603,28 +772,68 @@ mod tests {
         assert_eq!(UnfinishedProbes::of([]), None);
     }
 
-    /// Every probe answers within the timeout: detection gives the node properties.
+    /// Every probe answers within the timeout and ONNX Runtime loaded: detection gives the node
+    /// properties, a failed CPU model or GPU probe's undetected.
     #[test]
     fn answers_from_every_probe_are_the_node_s_properties() {
         let answers = ProbeAnswers {
-            cpu_model: Some(Ok(Detected::Undetected(UndetectedReason::NotReported))),
+            cpu_model: Some(Err(Report::new(ProbeError::Execution {
+                probe: HostProbe::CpuModel,
+            }))),
             gpus: Some(Ok(GpuInventory::Undetected(
                 UndetectedReason::LibraryUnavailable,
             ))),
-            onnx: Some(Err(Report::new(ProbeError::Execution {
-                probe: HostProbe::OnnxRuntime,
-            }))),
+            onnx: Some(Ok(OnnxRuntimeLoad::Loaded(runtime()))),
         };
         let properties = answers.into_properties().expect("every probe answered");
         assert_eq!(properties.architecture.as_str(), std::env::consts::ARCH);
         assert_eq!(
+            properties.cpu_model,
+            Detected::Undetected(UndetectedReason::DetectionFailed)
+        );
+        assert_eq!(
             properties.gpus,
             GpuInventory::Undetected(UndetectedReason::LibraryUnavailable)
         );
-        assert_eq!(
-            properties.onnx,
-            OnnxRuntimeDetection::Undetected(UndetectedReason::DetectionFailed)
-        );
+        assert_eq!(properties.onnx, runtime());
+    }
+
+    /// ONNX Runtime that did not load, or whose probe failed, gives the node no properties: every
+    /// node loads it before it serves, and the refusal keeps the cause.
+    #[test]
+    fn onnx_runtime_that_did_not_load_gives_the_node_no_properties() {
+        for (onnx, cause) in [
+            (
+                Ok(refused()),
+                "could not load the ONNX Runtime library /missing/libonnxruntime.so",
+            ),
+            (
+                Err(Report::new(ProbeError::Execution {
+                    probe: HostProbe::OnnxRuntime,
+                })),
+                "the node's bounded execution did not run the ONNX Runtime probe",
+            ),
+        ] {
+            let answers = ProbeAnswers {
+                cpu_model: Some(Ok(Detected::Undetected(UndetectedReason::NotReported))),
+                gpus: Some(Ok(GpuInventory::NoDevice)),
+                onnx: Some(onnx),
+            };
+            let refusal = answers
+                .into_properties()
+                .expect_err("a node without ONNX Runtime does not start");
+            assert!(
+                matches!(
+                    refusal.current_context(),
+                    NodeDetectionError::OnnxRuntimeUnavailable
+                ),
+                "{refusal:#}"
+            );
+            assert_eq!(
+                format!("{refusal:#}"),
+                format!("ONNX Runtime did not load: {cause}")
+            );
+        }
     }
 
     /// One probe without an answer is enough to give the node no properties, and only it is named.
@@ -633,9 +842,7 @@ mod tests {
         let answers = ProbeAnswers {
             cpu_model: Some(Ok(Detected::Undetected(UndetectedReason::NotReported))),
             gpus: None,
-            onnx: Some(Ok(OnnxRuntimeDetection::Undetected(
-                UndetectedReason::LibraryUnavailable,
-            ))),
+            onnx: Some(Ok(OnnxRuntimeLoad::Loaded(runtime()))),
         };
         let refusal = answers
             .into_properties()
@@ -657,6 +864,7 @@ mod tests {
             "a full bulk class holds the probes back"
         );
         drop(held);
+        // The ONNX Runtime probe answered and loaded the library, or the node would get none.
         let properties = detection
             .await
             .expect("every probe answers once the room frees");
@@ -668,11 +876,6 @@ mod tests {
             (
                 "GPU",
                 properties.gpus == GpuInventory::Undetected(UndetectedReason::DetectionFailed),
-            ),
-            (
-                "ONNX Runtime",
-                properties.onnx
-                    == OnnxRuntimeDetection::Undetected(UndetectedReason::DetectionFailed),
             ),
         ] {
             assert!(
@@ -715,8 +918,8 @@ mod tests {
         drop(never_running);
     }
 
-    /// A probe whose own call reports a cancellation, or whose job fails, answers with that
-    /// failure, and a probe whose start ended before every probe ran answers nothing.
+    /// A probe whose own call reports a cancellation answers with that failure, and a probe whose
+    /// start ended before every probe ran answers nothing.
     #[nervix_primitives::test]
     async fn a_probe_answers_its_failure_and_nothing_once_its_start_ended() {
         let executor = Executor::default();
@@ -727,7 +930,7 @@ mod tests {
             HostProbe::OnnxRuntime,
             admission(&executor).await,
             start.ticket(),
-            |_| Err::<(), _>(Cancelled),
+            |_, _| Err::<(), _>(Cancelled),
         );
         let (cancelled, ()) =
             futures_util::future::join(cancelled, start.once_every_probe_runs()).await;
@@ -744,36 +947,13 @@ mod tests {
             "{failure:#}"
         );
 
-        let mut start = ProbeStart::new();
-        let panicked = HostDetection::probe(
-            &executor,
-            HostProbe::Gpu,
-            admission(&executor).await,
-            start.ticket(),
-            |_| -> Result<(), Cancelled> { panic!("the probe's library aborted its call") },
-        );
-        let (panicked, ()) =
-            futures_util::future::join(panicked, start.once_every_probe_runs()).await;
-        let failure = panicked
-            .expect("the probe began")
-            .expect_err("the probe's job panicked");
-        assert!(
-            matches!(
-                failure.current_context(),
-                ProbeError::Execution {
-                    probe: HostProbe::Gpu
-                }
-            ),
-            "{failure:#}"
-        );
-
         let mut ended = ProbeStart::new();
         let alone = HostDetection::probe(
             &executor,
             HostProbe::CpuModel,
             admission(&executor).await,
             ended.ticket(),
-            |_| Ok(()),
+            |_, _| Ok(()),
         );
         let never_running = ended.ticket();
         drop(ended);
@@ -784,15 +964,19 @@ mod tests {
         drop(never_running);
     }
 
-    /// A bulk class too small for the probes' one charge refuses it outright: no probe runs, and
-    /// every property is undetected, as a probe the executor does not run leaves its own.
+    /// A bulk class too small for the probes' one charge refuses it outright: no probe runs, so
+    /// ONNX Runtime, which every node loads, did not load, and the node gets no properties.
     #[nervix_primitives::test]
-    async fn probes_the_bulk_class_refuses_outright_leave_every_property_undetected() {
+    async fn probes_the_bulk_class_refuses_outright_leave_the_node_without_onnx_runtime() {
         let defaults = nervix_execution::ExecutionConfig::default();
         let small = ubyte::ByteUnit::Kibibyte(1);
+        let probes_bytes = ProbeCharges::LIBRARY_PROBE_BYTES
+            .checked_mul(2)
+            .and_then(|libraries| libraries.checked_add(small.as_u64()))
+            .expect("two small charges and one small bulk chunk have a size");
         let config = nervix_execution::ExecutionConfig {
             budgets: nervix_execution::MemoryBudgets {
-                bulk: ubyte::ByteUnit::Byte(ProbeCharges::BYTES - 1),
+                bulk: ubyte::ByteUnit::Byte(probes_bytes - 1),
                 ..defaults.budgets
             },
             limits: nervix_execution::OperationLimits {
@@ -805,21 +989,17 @@ mod tests {
             ..defaults
         };
         let executor = Executor::new(config).expect("the bulk class holds its small operations");
-        let properties = NodeDetection::Host
+        assert_eq!(ProbeCharges::bytes(&executor), probes_bytes);
+        let refusal = NodeDetection::Host
             .detect(&executor, Duration::from_secs(60))
             .await
-            .expect("a refused charge leaves the properties undetected");
-        assert_eq!(
-            properties.cpu_model,
-            Detected::Undetected(UndetectedReason::DetectionFailed)
-        );
-        assert_eq!(
-            properties.gpus,
-            GpuInventory::Undetected(UndetectedReason::DetectionFailed)
-        );
-        assert_eq!(
-            properties.onnx,
-            OnnxRuntimeDetection::Undetected(UndetectedReason::DetectionFailed)
+            .expect_err("a refused charge runs no probe, so ONNX Runtime does not load");
+        assert!(
+            matches!(
+                refusal.current_context(),
+                NodeDetectionError::OnnxRuntimeUnavailable
+            ),
+            "{refusal:#}"
         );
         assert_eq!(executor.snapshot().bulk_memory.refused, 1);
     }
@@ -1026,10 +1206,8 @@ mod tests {
                     StuckLibrary::load(&path);
                     GpuInventory::Undetected(UndetectedReason::LibraryUnavailable)
                 },
-                onnx: |_: &Cancellation| -> Result<OnnxRuntimeDetection, Cancelled> {
-                    Ok(OnnxRuntimeDetection::Undetected(
-                        UndetectedReason::LibraryUnavailable,
-                    ))
+                onnx: |_: &Reservation, _: &Cancellation| -> Result<OnnxRuntimeLoad, Cancelled> {
+                    Ok(OnnxRuntimeLoad::Loaded(super::runtime()))
                 },
             };
             let detection = async {
@@ -1060,7 +1238,9 @@ mod tests {
                 "the stuck probe had not entered the loader when detection ended"
             );
             let refusal = detected.expect_err("the busy and the stuck probe do not answer");
-            let NodeDetectionError::Unfinished { probes } = refusal.current_context();
+            let NodeDetectionError::Unfinished { probes } = refusal.current_context() else {
+                panic!("the busy and the stuck probe had not answered: {refusal:#}");
+            };
             let named = |probe| probes.first == probe || probes.later.contains(&probe);
             assert!(named(HostProbe::Gpu), "{refusal:#}");
             assert!(named(HostProbe::CpuModel), "{refusal:#}");

@@ -205,6 +205,14 @@ impl DomainSchedule {
         self
     }
 
+    /// The Models this schedule commits, one for each of its nodes.
+    pub fn models(&self) -> crate::ModelIndex {
+        self.nodes
+            .values()
+            .map(|node| node.config.as_ref().clone())
+            .collect()
+    }
+
     /// Installs the source observations and shared grouping this schedule commits.
     #[must_use]
     pub fn with_partition_topology(mut self, topology: crate::PartitionTopology) -> Self {
@@ -446,9 +454,8 @@ impl ScheduledNode {
         )
     }
 
-    /// Whether this node keeps durable state per branch key, which a change of its parametrizer's
-    /// partition count moves between its units: a deduplicator, window or WASM processor, an
-    /// inferencer that declares state, or a materialized relay.
+    /// Whether this node keeps durable state per branch key that a change of its parametrizer's
+    /// partition count moves between its units, as [`Model::keeps_state_per_key`] says.
     pub fn keeps_state_per_key(&self) -> bool {
         Model::keeps_state_per_key(self.config.as_ref())
     }

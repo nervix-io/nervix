@@ -28,11 +28,6 @@ pub(super) enum IngestionTimeError {
         domain: DomainName,
         ingestor: IngestorName,
     },
-    #[error("domain '{domain}' is paused; ingestor '{ingestor}' cannot accept events")]
-    Paused {
-        domain: DomainName,
-        ingestor: IngestorName,
-    },
     #[error(
         "paced domain '{domain}' requires ingestor '{ingestor}' to declare TIMESTAMP NOW or \
          TIMESTAMP AT <field>"
@@ -200,15 +195,7 @@ impl DomainClockLifecycle {
             domain: domain.clone(),
             ingestor: ingestor.clone(),
         };
-        let snapshot = match self.ingestion_read().change_context(context())? {
-            super::domain_clock::DomainIngestionRead::Paused => {
-                return Err(Report::new(IngestionTimeError::Paused {
-                    domain: domain.clone(),
-                    ingestor: ingestor.clone(),
-                }));
-            }
-            super::domain_clock::DomainIngestionRead::Available(snapshot) => snapshot,
-        };
+        let snapshot = self.ingestion_read().change_context(context())?;
         Ok(IngestionTime {
             domain,
             ingestor,
@@ -451,15 +438,41 @@ mod tests {
             error.downcast_ref::<DomainClockAccessError>(),
             Some(DomainClockAccessError::Stopped { .. })
         ));
-        state.status = DomainStatus::Paused;
-        runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
-        let error = runtime
-            .ingestion_time(&domain, &ingestor)
-            .err()
-            .assured("domain is paused");
-        assert!(matches!(
-            error.current_context(),
-            IngestionTimeError::Paused { .. }
+    }
+
+    /// A pause holds a domain's new intake through its ingestors' quiesce and lets the work they
+    /// admitted before it run on. That work still takes its ingestion time while the domain is
+    /// paused, from the generation the pause keeps installed, and the time goes on from where it
+    /// was.
+    #[test]
+    fn a_pause_gives_admitted_work_its_ingestion_time() {
+        let runtime = Runtime::new();
+        let domain = domain("paced");
+        let ingestor = named("source");
+        let mut state = paced_domain_state(domain.as_str());
+        state.start_version = 1;
+        state.clock = Some(DomainClockState::new(
+            Timestamp::now(),
+            Timestamp::from_unix_nanos(0),
+            DomainTimeRate::ONE,
         ));
+        runtime.sync_domains(&BTreeMap::from([(domain.clone(), state.clone())]));
+        let before_pause = runtime
+            .ingestion_time(&domain, &ingestor)
+            .assured("a running domain gives its ingestors their ingestion time")
+            .now();
+
+        state.status = DomainStatus::Paused;
+        state.clock = None;
+        runtime.sync_domains(&BTreeMap::from([(domain.clone(), state)]));
+        let during_pause = runtime
+            .ingestion_time(&domain, &ingestor)
+            .assured("a paused domain gives the work its ingestors admitted its ingestion time")
+            .now();
+        assert!(
+            during_pause >= before_pause,
+            "the ingestion time during the pause, {during_pause:?}, went back from the time \
+             before it, {before_pause:?}"
+        );
     }
 }

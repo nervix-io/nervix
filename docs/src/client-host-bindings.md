@@ -69,8 +69,13 @@ leaving sibling calls and their shared parent token intact.
 Cancelling a waiter never rolls back admitted work. Prepare a durable command once and execute
 the same handle again to recover an uncertain, cancelled or expired attempt. Session-local
 subscription and clock commands have no durable outcome identity: a repeat can be refused after
-the first took effect, so the application inspects its state or events. Cancelling a producer
+the first took effect, so the application inspects its state or events. A `DELETE ... STATE` has none
+either. After its wait was cancelled it goes on until it is done, its `CANCEL AFTER` passes or its
+session closes, the session's next command waits behind it, and executing it again deletes the rows
+that match then. Cancelling a producer
 outcome wait leaves its submission with the producer; releasing a delivery never settles it.
+Cancelling a call that has just reopened the session leaves the session's restoration running, so
+every subscription, clock, producer and consumer the session held is opened there again.
 The endpoint distinctions are specified in
 [Client Ingestors And Emitters](client-io-architecture.md#completion-attempts-and-replay).
 
@@ -114,7 +119,7 @@ connection/request/retry/backup waits, the HTTP/2 keepalive interval and timeout
 connection receive windows, the call queue, header list, send buffer, reset-stream, data frame
 budget and empty DATA frame limits, and the connection attempt delay. Connect reads its snapshot;
 keep the draft unmodified during that call and free it afterwards. An HTTPS start requires HTTPS on
-every seed and redirect. [Manual B-1 through B-17](client-implementation-manual.md#using-the-c-abi)
+every seed and redirect. [Manual B-1 through B-18](client-implementation-manual.md#using-the-c-abi)
 specify the application's recovery, cancellation, ownership and settlement duties.
 
 ## Failure Projection
@@ -140,6 +145,7 @@ never on rendered text. An uncertain command failure retains its execution refer
 | `Closed` | `NX_ERROR_CLOSED` | `ClosedError` | `ClosedException` |
 | `Interrupted` | `NX_ERROR_INTERRUPTED` | `ConsumerInterruptedError` | `ConsumerInterruptedException` |
 | `ReopenRequired` | `NX_ERROR_REOPEN_REQUIRED` | `ReopenRequiredError` | `ReopenRequiredException` |
+| `Fatal` | `NX_ERROR_FATAL` | `FatalError` | `FatalException` |
 
 Python and Ruby subclasses inherit `ClientError`; Java subclasses inherit `ClientException`.
 They expose the classified kind, complete message, optional execution reference and optional
@@ -160,6 +166,38 @@ refusal remains interrupted until restoration succeeds or the application delete
 bounded session event queue's overflow is a failure of the wait, distinct from a subscription's
 consumer-overflow event. Endpoint interruption, reopening and uncertain settlement retain the
 Rust client's own meanings.
+
+### Fatal Client Errors
+
+A panic in the client is a defect in the Nervix client, never an outcome of a call, and the client
+never ends the application's process for it: the application may want to clean up before it
+stops. The session the panic happened in is poisoned instead. That session is the one a host
+connected together with everything opened on it: its producers, consumers and deliveries, and
+its commands and events. The call that was running, every call waiting on the session and every
+later call on it fail with the fatal kind, `Fatal`, and another session in the same process keeps
+working. A fatal client error is never expected. Once one is raised, the process should stop.
+
+Each binding catches a panic at its own entry and nowhere else. Every exported function and
+method runs under `nervix_client_host::enter`, or `enter_infallible` for a C function with no
+failure to report, and the session's blocking call runs under the same boundary. Each of them
+declares `nervix::panic_boundary(client, ...)` to the [enforced
+check](./errors-and-diagnostics.md#panics-end-the-process). The boundary covers a panic in the
+client's own work and one in the binding's code that converts the application's values, such as
+Ruby turning an array into a batch. A panic in a task the session runs in the background, such as
+its exchange reader, a feeder or a follower, poisons the session as it unwinds through the task,
+and the exchange then ends every request waiting on it with the fatal failure.
+
+| Host | A panic, or a call on a poisoned session |
+| --- | --- |
+| C and C++ | A function that returns `nx_error *` returns `NX_ERROR_FATAL`. A function that returns a plain value, such as a count, a flag, a kind or a handle, returns a neutral value instead (0, false, NULL or a fixed kind) and poisons the session, so the next call on that session that can fail returns `NX_ERROR_FATAL`. |
+| Python | `FatalError`, from any method or getter. |
+| Ruby | `FatalError`, from any method; a panic in work run without the GVL never crosses Ruby's C frames. |
+| JVM | `FatalException`, from any native call; a panic in JNI's own part of a call throws it too. |
+| Rust | `ClientError::Fatal` for every waiting and later call, beneath `ProducerError::Fatal` where a producer is handed a batch. A batch the producer already held gets its outcome: not admitted when it was never sent, unknown when it was sent. A panic in a call the application itself awaits keeps unwinding into the application, as Rust panics do. |
+
+A call on a value that belongs to no session, such as a batch the application built, fails with
+the fatal kind and poisons nothing. Nothing is installed process-wide: no binding sets a panic hook
+or changes how the host reports an uncaught error.
 
 A followed domain clock is an immutable snapshot of the latest state the session received.
 After an attach, the host can read the generation and mapping from its reply before any tick;
@@ -195,9 +233,10 @@ and acknowledgement boundaries.
 
 PyCapsules share Arrow array buffers across the language boundary; this does not remove IPC encoding
 or transport copies. Ruby and Java bulk arrays copy, while their retained native buffer views
-borrow. Widths, float bits, signed DATETIME and DURATION nanoseconds, embedded NULs and non-UTF-8
-bytes survive their declared mappings; Java uses a `long`'s bits for unsigned 64-bit values. No
-binding introduces row-map payloads, implicit numeric conversions or per-cell callbacks from Rust.
+borrow. Widths, float bits, signed DATETIME and DURATION nanoseconds, every digit of a DECIMAL,
+embedded NULs and non-UTF-8 bytes survive their declared mappings; Java uses a `long`'s bits for
+unsigned 64-bit values. No binding introduces row-map payloads, implicit numeric conversions or
+per-cell callbacks from Rust.
 
 ## Typed Inspection
 
@@ -211,6 +250,22 @@ Pointer/length accessors preserve empty values and embedded NUL bytes. No bindin
 typed result from the display message. The registered host suites exercise exact values, staged
 inspection and revert, and views retained after their outcome is released.
 
+`Outcome::node_inspection()` supplies an independently retained `NodeInspection` for `SHOW NODES`:
+the node names in order and the lossless JSON of the verified envelope, the one projection of a
+node's held memory. Each held-memory line names its holder there by its schema name, such as
+`"State"`. No binding derives a figure from the display message. The registered host suites hold every
+node's `State` line to the figure the text of the same reply shows, after a materialized relay keeps
+a row.
+
+`Outcome::cluster_status()` supplies an independently retained `ClusterStatus` for
+`SHOW CLUSTER STATUS`: the node that answered, the revision whose graphs it loaded, the refused
+revision with its domain and reason, and the lossless JSON of the same envelope. An absent loaded
+revision stays absent in every host, never zero, because it says the node runs no graph. Python and
+Ruby objects share the retained view, Java reads a copied record whose revisions keep unsigned bits,
+and C borrows names from a handle it frees. No binding derives the status from the display message.
+Each binding's owner test reads a node that refused its graphs and one that loaded them, and the
+registered host suites hold the typed node and revision to the text of the same reply.
+
 `Outcome::drop_report()` and `Outcome::stop_report()` supply independently retained views of the
 typed reports a `DROP` and a `STOP` return beside their text. Every native binding exposes the same
 facts: each dropped entity with its kind, its name and a full-width count per discarded kind, and the
@@ -223,17 +278,30 @@ derives either report from the display message. The registered host property reb
 reports from the views, the JVM and Python properties read them back through JNI and pyo3, and the
 Ruby and C owner tests read every variant.
 
+`Outcome::state_change()` supplies the retained report of a statement that changed state rows, which
+an outcome carries whether or not the statement finished. Every native binding exposes the same
+facts: the graph node's kind and name, the table, the operation, each partition with its four
+full-width counts and its outcome, cancellation and failure, the named failed branches with their
+32-byte fingerprints, and the count of those not shown. A partition of a graph node that runs as one
+unit, and the branch of one without branches, are absent in the host's own way, never zero. The
+registered host property rebuilds the complete report from the views, the JVM and Python properties
+read it back through JNI and pyo3, and the Ruby and C owner tests read every variant.
+
 `Outcome::state_inspection()` supplies the existing owned `Inspection`. Its state is the
 verified `StateInspection`, and its cached JSON is that envelope's lossless serialization.
-Bindings retain this owner for page/refusal, entity, complete counts, unit identity, ordered
-replicas, captured origin, section and opaque continuation access. They add no second inspection
+Bindings retain this owner for flat `Table` (`StateTablePage`: table name, returned row count,
+scoped `InspectionColumn` entries with `InspectionColumnScope`, flat schema, verified unparametrized
+`InspectionFrame` handles, and opaque continuation), unit/section `Page` (`StateInspectionPage`:
+complete counts, unit identity, ordered replicas, captured origin, section and opaque continuation),
+and typed `Rejected` (`reason` plus optional `rejection_detail`). They add no second inspection
 representation and derive no typed value from display text. A `SHOW WASM PROCESSOR ... STATE` page
-uses the same page and unit views, and its units have no sections; the bindings have no typed WASM
+uses the unit/section page views, and its units have no sections; the bindings have no typed WASM
 views, so its pinned module and each unit's guest-state facts are read from the lossless JSON.
 
-The same views carry inferencer `header` and `tensor_1` onwards sections. Shape and values keep
-their declared list and F32 types; a sensitive inference values cell remains redacted as a whole.
-No host adds an inferencer-specific inspection object or parses a tensor from display text.
+`SHOW INFERENCER ... STATE <table>` returns `header` or `state` through the same flat table views
+(`inspection.table()`). Each state field keeps its declared `F32` or fixed-size `ARRAY` type; a
+redacted field cell remains redacted. No host adds an inferencer-specific inspection object or
+parses a value from display text.
 
 An inspection entity is a domain node, the cluster license or the cluster's waiting operations.
 Domain and entity-name accessors are optional: they retain their values for a domain node and are
@@ -446,7 +514,7 @@ Installation stays in the recipes: no test runs Cargo, a compiler or a package m
 | --- | --- | --- |
 | Host suite | One library behaves as its guide documents, in its host's idiom: values and typed failures, refused subscription and clock restorations with cause/message/wait and subsequent recovery, context managers, try-with-resources and blocks, `__repr__`, `toString` and `inspect`, equality and hashing, optional values, threads and cancellation from another thread, lifetimes under collection, packaging, and a reference to every public member | How another runtime reads the protocol, conversions of generated values, and whether a referenced member's whole behaviour is asserted |
 | Conformance probe | Every runtime prints one expected report on one and three nodes: typed rows and operation outcomes for every runtime, the independent Go and TypeScript clients included, and attached clocks, generations and producer and consumer exchange for every binding host | The library surface and host idioms beyond that report |
-| Bolero property | A conversion its owner performs keeps every bounded generated value: the shared host's Arrow interface, the C, JNI and Ruby column and field boundaries, the typed inspection views, and the drop and stop report views with their Python and Java projections | Behaviour against a cluster |
+| Bolero property | A conversion its owner performs keeps every bounded generated value: the shared host's Arrow interface, the C, JNI and Ruby column and field boundaries, the typed inspection views, and the drop, stop and state change report views with their Python and Java projections | Behaviour against a cluster |
 | Binding owner test | What a live cluster cannot provoke on demand, such as a domain-removed clock end or a settlement whose answer was lost | That an application reaches it through the published API in a separate process |
 
 ### Limits Of The Suites

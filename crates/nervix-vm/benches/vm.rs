@@ -772,7 +772,7 @@ fn compile_text_transform() -> Arc<CompiledProgram> {
 
 fn compile_list() -> Arc<CompiledProgram> {
     let program = parse_program(
-        "SET total = sum(input.values), first_value = first(input.values), last_value = \
+        "SET total = sum::<I64>(input.values), first_value = first(input.values), last_value = \
          last(input.values), nth_value = nth(input.values, input.index), value_count = \
          count(input.values)",
     )
@@ -805,7 +805,8 @@ fn compile_ragged_collection() -> Arc<CompiledProgram> {
     compile_numeric_program(
         "SET ranged = list_range(input.values, 0, 2), member = contains(input.values, \
          input.index), shared = overlap(input.values, input.values), least = min(input.values), \
-         average = mean(input.values), distance_value = distance(input.values, input.values)",
+         average = mean::<F64>(input.values), distance_value = distance(input.values, \
+         input.values)",
         collection_schema(),
         &[
             ("ranged", DataType::List(item)),
@@ -2699,28 +2700,28 @@ fn json_extraction_benches(c: &mut Criterion) {
     let programs = [
         JsonProgram {
             name: "one_field",
-            source: "SET customer_id = JSON_VALUE(input.doc, '$.customer.id' AS I64)",
+            source: "SET customer_id = JSON_VALUE::<I64>(input.doc, '$.customer.id')",
             outputs: vec![("customer_id", DataType::Int64)],
         },
         JsonProgram {
             name: "four_fields_one_column",
-            source: "SET customer_id = JSON_VALUE(input.doc, '$.customer.id' AS I64), amount = \
-                     JSON_VALUE(input.doc, '$.amount' AS F64), paid = JSON_VALUE(input.doc, \
-                     '$.paid' AS BOOL), country = JSON_VALUE(input.doc, '$.shipping.country' AS \
-                     STRING)",
+            source: "SET customer_id = JSON_VALUE::<I64>(input.doc, '$.customer.id'), amount = \
+                     JSON_VALUE::<F64>(input.doc, '$.amount'), paid = \
+                     JSON_VALUE::<BOOL>(input.doc, '$.paid'), country = \
+                     JSON_VALUE::<STRING>(input.doc, '$.shipping.country')",
             outputs: four_fields.to_vec(),
         },
         JsonProgram {
             name: "four_fields_four_columns",
-            source: "SET customer_id = JSON_VALUE(input.doc, '$.customer.id' AS I64), amount = \
-                     JSON_VALUE(input.doc_b, '$.amount' AS F64), paid = JSON_VALUE(input.doc_c, \
-                     '$.paid' AS BOOL), country = JSON_VALUE(input.doc_d, '$.shipping.country' AS \
-                     STRING)",
+            source: "SET customer_id = JSON_VALUE::<I64>(input.doc, '$.customer.id'), amount = \
+                     JSON_VALUE::<F64>(input.doc_b, '$.amount'), paid = \
+                     JSON_VALUE::<BOOL>(input.doc_c, '$.paid'), country = \
+                     JSON_VALUE::<STRING>(input.doc_d, '$.shipping.country')",
             outputs: four_fields.to_vec(),
         },
         JsonProgram {
             name: "string_vector",
-            source: "SET tags = JSON_VALUE(input.doc, '$.tags' AS VEC<STRING>)",
+            source: "SET tags = JSON_VALUE::<VEC<STRING>>(input.doc, '$.tags')",
             outputs: vec![("tags", tags_type)],
         },
     ];

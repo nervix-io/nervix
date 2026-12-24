@@ -12,7 +12,7 @@
 
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, DomainName, DomainNodeRef,
-    ParametrizerName, RestoreStep, Unit,
+    DomainNodeUnitRef, ParametrizerName, RestoreStep, Unit,
 };
 
 use super::{DomainResumeBoundary, StandaloneTransactionBoundary, StartPlacementBoundary};
@@ -22,6 +22,8 @@ use super::{DomainResumeBoundary, StandaloneTransactionBoundary, StartPlacementB
 pub(super) enum CommandPausePoint {
     /// The owner's answer to a count read of one unit of an inspected entity.
     StateCountAnswer(DomainNodeRef, Unit),
+    /// The next page of a statement's change of one unit's state, before it takes the unit's turn.
+    StateChange(DomainNodeUnitRef),
     /// One owner's holdings answer to an operator's parametrizer description.
     ParametrizerHoldingsAnswer {
         domain: DomainName,
@@ -54,13 +56,30 @@ pub(super) enum CommandPausePoint {
     Admission(ClusterNodeName),
     ClientInspectionAdmission(DomainName),
     RuntimeInstallation(ClusterNodeName),
+    /// A node's installation of a revision, after it applied the first domain the revision changes
+    /// and before it goes on to the next one or publishes anything further.
+    RuntimeInstallationDomain(ClusterNodeName),
+    /// A node's build of the registry view of an admitted revision, after it built one domain and
+    /// before it builds the next or publishes the view.
+    RegistryViewBuild(ClusterNodeName),
     /// A command's confirmation that every live HTTPS listener installed its runtime revision.
     HttpsListenerConfirmation(ClusterNodeName),
     BackgroundReconciliation(ClusterNodeName),
     DomainTeardown(DomainName),
+    /// The teardown of the next rebuild of a domain that one node begins.
+    NodeDomainTeardown {
+        node: ClusterNodeName,
+        domain: DomainName,
+    },
     InitialClusterParameters(ClusterNodeName),
     ForcedRecoveryMissingSchedule(ClusterNodeName),
     RuntimePreparation(ClusterNodeName),
+    /// The start of a domain's ingestors on one node, once the revision that runs the domain is
+    /// prepared.
+    RuntimeActivation {
+        node: ClusterNodeName,
+        domain: DomainName,
+    },
     RuntimeReadiness {
         node: ClusterNodeName,
         domain: DomainName,
@@ -108,9 +127,19 @@ pub(super) enum CommandPausePoint {
     MaterializedRowRelease(DomainNodeRef),
     MaterializedRowTake(DomainNodeRef),
     MaterializedCheckpointSeal(DomainNodeRef),
+    /// The units of an entity, each before it asks another unit for a key that moved to it.
+    PartitionTakeover(DomainNodeRef),
+    /// A participant holding a coordinator's request for the hold of a planned move, before it
+    /// judges whether that coordinator leads.
+    PlannedMoveHoldRequest {
+        domain: DomainName,
+        participant: ClusterNodeName,
+    },
     OwnershipHandoffCommit(DomainName),
     OwnershipHandoffActivation(DomainName),
     OwnershipHandoffRelease(DomainName),
+    /// A leader's watcher about to ask the brokers for the partitions of a domain's sources.
+    PartitionObservationPass(DomainName),
     /// A leader's watcher holding the changed partition topology it observed for a domain, before
     /// it publishes it.
     PartitionObservationPublication(DomainName),

@@ -117,8 +117,8 @@ enum SubmissionState {
         session: String,
         request: RequestId,
     },
-    /// A raw batch whose credit the server did not grant. It was never sent, and is answered as
-    /// the Rust client answers such a batch.
+    /// A raw batch whose credit the server did not grant. It was never sent, and its outcome is
+    /// that refusal: no client holds the batch of a raw session for the next producer.
     CreditRefused(Answered),
 }
 
@@ -338,6 +338,17 @@ fn column(field: &SchemaField, cells: &[&str]) -> ArrayRef {
             }
             StdArc::new(Int32Array::from(values))
         }
+        ParseAsType::U32 => {
+            let mut values = Vec::with_capacity(cells.len());
+            for cell in cells {
+                let value = optional_cell(cell).map(|text| {
+                    text.parse::<u32>()
+                        .expect("a U32 cell holds an unsigned integer")
+                });
+                values.push(value);
+            }
+            StdArc::new(arrow_array::UInt32Array::from(values))
+        }
         ParseAsType::F64 => {
             let mut values = Vec::with_capacity(cells.len());
             for cell in cells {
@@ -358,7 +369,43 @@ fn column(field: &SchemaField, cells: &[&str]) -> ArrayRef {
             }
             StdArc::new(BooleanArray::from(values))
         }
+        ParseAsType::Decimal(decimal) => {
+            // A cell is decimal text, read exactly under the field's digits, and the column holds
+            // its unscaled integers in the width the digits take.
+            let mut values = Vec::with_capacity(cells.len());
+            for cell in cells {
+                let value = optional_cell(cell).map(|text| {
+                    nervix_models::DecimalValue::read(&text, decimal.digits())
+                        .unwrap_or_else(|refusal| panic!("'{text}' is no {decimal}: {refusal}"))
+                        .unscaled()
+                });
+                values.push(value);
+            }
+            decimal_column(*decimal, values)
+        }
         other => panic!("the harness builds no column of type {other:?}"),
+    }
+}
+
+/// A column of `decimal` holding `values`, unscaled integers Arrow takes whatever their digits.
+fn decimal_column(
+    decimal: nervix_models::DecimalType,
+    values: Vec<Option<nervix_models::i256>>,
+) -> ArrayRef {
+    match decimal.width() {
+        nervix_models::DecimalWidth::Bits128 => {
+            let narrow = values
+                .into_iter()
+                .map(|value| value.map(|value| value.as_i128()))
+                .collect::<Vec<_>>();
+            StdArc::new(
+                arrow_array::Decimal128Array::from(narrow)
+                    .with_data_type(decimal.arrow_data_type()),
+            )
+        }
+        nervix_models::DecimalWidth::Bits256 => StdArc::new(
+            arrow_array::Decimal256Array::from(values).with_data_type(decimal.arrow_data_type()),
+        ),
     }
 }
 
@@ -426,6 +473,23 @@ fn defective_body(fields: &[SchemaField], kind: &str) -> Bytes {
         "two record batches" => {
             let batch = RecordBatch::new_empty(StdArc::new(SchemaField::arrow_schema(fields)));
             arrow_stream(&[batch.clone(), batch])
+        }
+        // One row whose every decimal field holds ten to its precision, one digit more than the
+        // field holds, which Arrow builds and writes without checking.
+        "with a decimal beyond its digits" => {
+            let mut columns = Vec::with_capacity(fields.len());
+            for field in fields {
+                let ParseAsType::Decimal(decimal) = &field.ty else {
+                    panic!("this defect is written for a schema of decimal fields only");
+                };
+                let beyond = nervix_models::i256::from_i128(10)
+                    .checked_pow(u32::from(decimal.precision()))
+                    .expect("ten to a precision of at most 76 fits 256 bits");
+                columns.push(decimal_column(*decimal, vec![Some(beyond)]));
+            }
+            let schema = StdArc::new(SchemaField::arrow_schema(fields));
+            let batch = RecordBatch::try_new(schema, columns).expect("the columns make one batch");
+            arrow_stream(&[batch])
         }
         other => panic!("unknown defective batch kind '{other}'"),
     }
@@ -1093,6 +1157,30 @@ async fn when_producer_submits_rows(
     #[step] step: &Step,
 ) {
     submit_rows(world, producer, batch, step, CreditUse::Exact).await;
+}
+
+/// Submits the rows of the step's table `count` times, each time once the batch before it
+/// completed, so whatever takes the rows takes every batch on its own.
+#[when(expr = "producer {string} completes {int} batches one after another, each with rows")]
+async fn when_producer_completes_batches_one_after_another(
+    world: &mut ScenarioWorld,
+    producer: String,
+    count: usize,
+    #[step] step: &Step,
+) {
+    for position in 1..=count {
+        nervix_primitives::task::consume_budget().await;
+        let batch = format!("{producer} {position} of {count}");
+        submit_rows(
+            world,
+            producer.clone(),
+            batch.clone(),
+            step,
+            CreditUse::Exact,
+        )
+        .await;
+        assert_outcome(world, batch, "completed", "").await;
+    }
 }
 
 #[when(expr = "producer {string} submits batch {string} naming no granted credit with rows")]

@@ -13,9 +13,9 @@
 
 use leptos::prelude::*;
 use nervix_models::{
-    HttpIngestorEntity, IngestDeliveryKind, IngestQuiesceKind, IngestQuiesceOverflow,
-    IngestorEntityKind, OptionDeclaration, OptionForm, OptionPresence, WebsocketsIngestorEntity,
-    WebsocketsUpgradeHeader,
+    HTTP_RESPONSE_ARM_CLAUSE, HttpIngestorEntity, IngestDeliveryKind, IngestQuiesceKind,
+    IngestQuiesceOverflow, IngestorEntityKind, OptionDeclaration, OptionForm, OptionPresence,
+    WebsocketsIngestorEntity, WebsocketsUpgradeHeader,
 };
 
 use super::{
@@ -26,6 +26,7 @@ use super::{
     ingestor_source_draft::{
         IngestorEntityDraft, RateLimitDraft, RequestHeaderDraft, TRANSPORT_PARTITION_INSTANCES,
     },
+    response_arms::{ResponseArmsEditor, ResponseArmsOwner},
 };
 
 #[derive(Clone, Copy)]
@@ -176,6 +177,7 @@ enum EntityOptionField {
     Scalar(IngestorField),
     RequestHeaders,
     UpgradeHeaders,
+    ResponseArms,
 }
 
 impl EntityOptionField {
@@ -188,6 +190,14 @@ impl EntityOptionField {
                     }
                     Some(IngestorEntityKind::Websockets(WebsocketsIngestorEntity::Connection)) => {
                         Some(Self::UpgradeHeaders)
+                    }
+                    _ => None,
+                };
+            }
+            HTTP_RESPONSE_ARM_CLAUSE => {
+                return match kind {
+                    Some(IngestorEntityKind::Http(HttpIngestorEntity::Request)) => {
+                        Some(Self::ResponseArms)
                     }
                     _ => None,
                 };
@@ -361,6 +371,7 @@ fn EntityValueEditor(
         }.into_any(),
         Some(EntityOptionField::UpgradeHeaders) => view! { <UpgradeHeadersEditor signals=signals /> }.into_any(),
         Some(EntityOptionField::RequestHeaders) => view! { <RequestHeadersEditor signals=signals /> }.into_any(),
+        Some(EntityOptionField::ResponseArms) => view! { <ResponseArmsEditor signals=signals owner=ResponseArmsOwner::Ingestor /> }.into_any(),
         None => ().into_any(),
     }
 }
@@ -403,7 +414,7 @@ fn EntityOptionEditor(signals: CreateSignals, option: OptionDeclaration) -> impl
                                 data-session=(keywords == "SESSION").then_some(key.clone())
                                 data-qos=(keywords == "QOS").then_some(key)
                                 class:active=move || signals.ingestor.get().source.chosen_option(keywords) == Some(choice.name)
-                                disabled=move || signals.progress.get().is_pending()
+                                disabled=move || signals.progress.get().is_pending() || !signals.ingestor.get().source.choice_enabled(keywords, choice.name)
                                 on:click=move |_| {
                                     signals.ingestor.update(|draft| draft.source.choose_option(keywords, choice.name));
                                     signals.edit();

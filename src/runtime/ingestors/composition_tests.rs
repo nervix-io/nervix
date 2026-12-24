@@ -3,7 +3,7 @@
 //! Layer: test harness.
 //! - **Owns.** The checks that a composed unit opens its own instance, takes in what its connector
 //!   reads, is refused by a node without its resolver and is first polled, each as its entity
-//!   declares.
+//!   declares, and that a pause costs a polled unit no beat that is still due when it ends.
 //! - **Depends on.** The production composition path and host, the scripted connectors of each
 //!   declared entity, and the composing-node fixture.
 //! - **Must not know.** Broker drivers or how a host loop drives an instance.
@@ -97,6 +97,7 @@ async fn a_composed_unit_has_the_intake_its_entity_declares() {
                 IngestorIntakePolicy {
                     quiesced: QuiescedIntake::$quiesced,
                     flushes_each: $flushes_each,
+                    flushes_each_replay: $flushes_each,
                     value_limit: None,
                 },
                 "{}",
@@ -133,6 +134,7 @@ async fn a_composed_unit_has_the_intake_its_entity_declares() {
                 IngestorIntakePolicy {
                     quiesced: QuiescedIntake::Decided,
                     flushes_each: false,
+                    flushes_each_replay: true,
                     value_limit: None,
                 },
                 "{}",
@@ -373,6 +375,78 @@ async fn the_first_poll_is_due_when_the_entity_declares_it() {
     }
     assert_first_poll_due!(FakeHttpRequest, Duration::ZERO);
     assert_first_poll_due!(FakePrometheusQuery, every.as_duration());
+}
+
+/// A beat that falls due during a pause is still due when the pause ends, and the unit polls for it
+/// then. Its loop finds the beat and the end of the pause at the same time, and whichever it looks
+/// at first, the end of the pause interrupts no poll that starts after it.
+#[nervix_primitives::test]
+async fn a_poll_that_fell_due_during_a_pause_runs_once_the_pause_ends() {
+    const PAUSES: usize = 16;
+    type Plan = FakeStartPlan<FakeHttpRequest, PacedLoop>;
+
+    /// Waits until the unit has started `polls` polls.
+    async fn polled(observations: &Mutex<IngestorObservations>, polls: usize) {
+        nervix_primitives::time::timeout(Duration::from_secs(10), async {
+            while observations.lock().paced_polls.len() < polls {
+                nervix_primitives::task::consume_budget().await;
+                nervix_primitives::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the unit polls for the beat its clock has reached");
+    }
+
+    let every: DomainClockPeriod = "200ms".parse().assured("a positive fixture cadence");
+    let mut node = ComposingNode::resolving().await;
+    let (messages, ingestor) = channel();
+    let observations = ingestor.observations.clone();
+    let (shutdown, shutdown_rx) = watch::channel(false);
+    let quiesce = node.quiesce(IngestQuiesceMode::Suspend);
+    let mut beat = node.hold_clock();
+    let mut beats = vec![beat];
+    let start = node
+        .compose(Plan::opening(ingestor).polled_every(every))
+        .await;
+    let HostedUnit { instance, host } =
+        node.host::<Plan>(start, quiesce.clone(), shutdown_rx.clone());
+    let running = nervix_primitives::task::spawn(instance.start(host, shutdown_rx).run);
+
+    for pause in 0..=PAUSES {
+        if pause > 0 {
+            node.clock_waiter().await;
+            quiesce.engage(IngestorQuiesceCause::EntityHold);
+            beat = beat
+                .checked_add(every.as_duration())
+                .assured("the fixture's instants fit a timestamp");
+            beats.push(beat);
+            node.hold_clock_at(beat);
+            quiesce.release(IngestorQuiesceCause::EntityHold);
+        }
+        polled(&observations, beats.len()).await;
+        messages
+            .send(message(7))
+            .await
+            .expect("the unit's connector keeps its transport");
+        assert_eq!(
+            nervix_primitives::time::timeout(Duration::from_secs(10), node.delivered(1))
+                .await
+                .expect("nothing interrupts the poll that started after the pause"),
+            [7],
+            "after {pause} pauses"
+        );
+    }
+
+    shutdown.send_replace(true);
+    running.await.expect("the loop ends when its unit stops");
+    drop(messages);
+    let polled: Vec<Timestamp> = observations
+        .lock()
+        .paced_polls
+        .iter()
+        .map(|(due_at, _)| *due_at)
+        .collect();
+    assert_eq!(polled, beats);
 }
 
 /// Only the unit's own instance exists, so each unit opens the one its global index selects.

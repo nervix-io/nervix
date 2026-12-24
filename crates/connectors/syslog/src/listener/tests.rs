@@ -866,6 +866,16 @@ async fn a_failed_accept_keeps_an_established_connection_and_rebinds() {
         source: std::io::Error::other("accept failed"),
     }));
     assert!(failure.contains::<SyslogListenerError>());
+    // The ingestor names its connector as the vocabulary spells it, as every connector does.
+    let syslog = nervix_models::ConnectorKind::Syslog.keyword();
+    assert_eq!(
+        failure.current_context(),
+        &IngestorError::Read { connector: syslog }
+    );
+    assert_eq!(
+        failure.current_context().to_string(),
+        format!("failed to read from {syslog} ingestor")
+    );
     assert!(ingestor.needs_resume());
 
     let blocker = TcpListener::bind(ingestor.bind_addr)
@@ -876,6 +886,10 @@ async fn a_failed_accept_keeps_an_established_connection_and_rebinds() {
         .await
         .expect_err("rebinding must report a transient error while the port is busy");
     assert!(retry_failure.contains::<SyslogListenerError>());
+    assert_eq!(
+        retry_failure.current_context(),
+        &IngestorError::Resume { connector: syslog }
+    );
     assert!(ingestor.needs_resume());
 
     client

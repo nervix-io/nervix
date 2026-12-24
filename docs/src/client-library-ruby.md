@@ -7,7 +7,7 @@ process. A Ruby program connects to Nervix, executes Plexus, reads subscriptions
 and server notices, publishes through client ingestors, and consumes client emitters with the
 Rust client's recovery. The
 [Client Implementation Manual](client-implementation-manual.md#using-the-ruby-gem) states the host
-rules R-1 to R-5.
+rules R-1 to R-6.
 
 Every example is included from `tests/client_conformance/ruby/suite`, a minitest suite over the
 gem. Cluster examples use the real graph in `tests/features/runtime/client_suites.feature`.
@@ -96,7 +96,8 @@ including the disposition, message, diagnostics and execution reference. A serve
 
 An exception does not roll back an admitted command. Keep its `Execution` and execute that same
 object again to recover the outcome under the same identity. Preparing again would create another
-command.
+command. A `DELETE ... STATE` keeps no outcome, and executing it again deletes again: see [Read What
+A State Change Did](#read-what-a-state-change-did).
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/commands_test.rb:recover}}
@@ -141,6 +142,18 @@ each live node's held memory and committed records.
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:node_inspection}}
 ```
 
+### Read The Cluster Status
+
+`outcome.cluster_status` holds a `ClusterStatus` after `SHOW CLUSTER STATUS`, and is `nil`
+otherwise. It describes the `node` that answered. `loaded_revision` is `nil` while that node has
+loaded no committed graph since it started and runs none. `refused` holds a `RefusedGraphs` while a
+newer revision does not build on the node, with its `revision`, the `domain` and the `reason`.
+`json` is one lossless document of the same facts. The status outlives the outcome.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:cluster_status}}
+```
+
 ### Read Drop And Stop Reports
 
 `outcome.drop_report` holds a `DropReport` after a `DROP`, or the `COMMIT` of a transaction, that
@@ -165,40 +178,77 @@ Reports](client-session-protocol.md#drop-and-stop-reports)).
 {{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:stop_report}}
 ```
 
+### Read What A State Change Did
+
+`outcome.state_change` holds a `StateChangeReport` after a `DELETE ... STATE <table>` that began,
+also when it was cancelled or failed on part of the table, and is `nil` otherwise. The disposition is
+`COMPLETED` only when every partition was changed as asked; otherwise it is `FAILED`, and what the
+report counts as changed stays changed. Each `PartitionStateChange` has its `partition`, or `nil` for
+a graph node that runs as one unit, how many branches the statement examined and changed, how many
+rows it changed, how many it left alone because a message that brought them is still in flight, and
+its `outcome` with the `cancellation` or the `failure` behind it. `failed_branches` names at most a
+hundred branches by fingerprint, each with a `StateChangeFailure` constant, and
+`failed_branches_not_shown` counts the others ([Changing State](state-inspection.md#changing-state)).
+The report outlives the outcome.
+
+A token, a deadline or a Ruby interrupt ends only your wait. The statement goes on, and the session's
+next command waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed.
+The cluster keeps no outcome of it: executing the same `Execution` again deletes the rows that match
+then, and a `SHOW` with the same condition lists what is left. A statement that meets a stopped
+domain or a partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where
+that must end.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:state_change}}
+```
+
 ### Inspect Materialized State
 
-`outcome.state_inspection` returns an independently retained inspection, or `nil` when the
-command returned no inspection. Check `rejection` against `InspectionRejection` before using
-page fields. A refusal has no counts or units; a successful empty page has zero counts.
-`json` preserves the complete typed envelope.
+`outcome.state_inspection` returns an independently retained `Inspection`, or `nil` when the
+command returned no inspection. Check `rejection` against `InspectionRejection` (and optional
+`rejection_detail`, which lists offered tables on `UNKNOWN_TABLE` or columns on `UNKNOWN_COLUMN`)
+before reading result fields. A refusal has `table == nil`, `counts == nil`, and no units. `json`
+preserves the complete typed envelope.
 
-`DESCRIBE LICENSE;` uses this envelope for cluster scope: `entity_kind` is `'LICENSE'`, while
+`SHOW ... STATE <table> [WHERE <condition>]` for materialized relays, deduplicators, reorderers,
+correlators, window processors and inferencers returns an `InspectionTable` in `inspection.table`
+(`name`, `rows`, `columns` with `InspectionColumnScope` / `name` / `display_name`, flat `schema`,
+`frames`, and optional `continuation`). Unfiltered totals and resident memory stay in `DESCRIBE`.
+
+`DESCRIBE LICENSE;` and `SHOW OPERATIONS;` use the unit/section page view (`counts`, `units`,
+`sections`) on the same envelope. For `DESCRIBE LICENSE;`, `entity_kind` is `'LICENSE'`, while
 `domain` and `entity_name` are `nil`. Its unit's `summary`, `capabilities` and `transitions`
-sections describe the answering node's committed policy: one summary row, one row per catalog
-capability, and one row per condition under a committed licensing transition. Each fact is a typed
-column of its section, under the names [Cluster Licensing](node-settings.md#cluster-licensing)
-lists. The command also works without selecting a domain.
+sections describe the answering node's committed policy; `SHOW OPERATIONS;` uses `entity_kind`
+`'OPERATIONS'` with `operations` and `waits` sections.
 
-`SHOW OPERATIONS;` uses it too, with `entity_kind` `'OPERATIONS'`: its `operations` section has one row per request that
-still waits and its `waits` section one per entity an operation waits for, as
-[Ending A Waiting Operation By Hand](domains-and-time.md#ending-a-waiting-operation-by-hand) lists.
+`SHOW INFERENCER <name> STATE <table>` returns `header` (publication and persistence/replica
+progress) or `state` (one row per branch with one column per field of the inferencer's state
+schema, typed as the schema declares it, with bit-exact `F32` values) as flat tables in
+`inspection.table`. A field declared sensitive is a redacted cell, and every field's cell is
+redacted when any input or branch-key field is sensitive. See
+[Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
 
-`SHOW INFERENCER <name> STATE` uses the same inspection objects. Its `header` section
-identifies each returned branch publication and its persistence/replica progress; `tensor_1`,
-`tensor_2` and subsequent sections carry input/output ports, `VEC<U64>` shape and bit-exact
-`VEC<F32>` values. The whole values cell is redacted when any input or branch-key field is sensitive.
-See [Inspect Carried Inference State](processors.md#inspect-carried-inference-state).
-
-Complete `counts` cover the selected cut. Units carry their own counts, owner, ordered
-replicas, captured origin, `InspectionUnitKind` and `index`. `InspectionStage` distinguishes live and stored
-state. Sections expose schemas, omitted rows and positional watermark columns. Resume the opaque
-`continuation` with `AFTER` and the same selection; `STALE_CONTINUATION` requires a new read.
+For page results, `counts` cover the selected cut, units carry their own counts, owner, ordered
+replicas, captured origin, `InspectionUnitKind` and `index`, `InspectionStage` distinguishes live
+and stored state, and sections expose schemas, omitted rows and positional watermark columns.
+Resume an opaque `continuation` with `AFTER` and the same table and `WHERE` condition (or selector
+for WASM); `STALE_CONTINUATION` requires a new read.
 
 Each `InspectionFrame` retains one verified Row frame and schema. Its `frame` is a read-only `IO::Buffer`. It and its derived slices keep the native frame alive after parent objects are closed or collected.
 These are exact session Row/Cell bytes, including types, nulls and redaction; they are not Arrow IPC.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:inspection}}
+```
+
+A reorderer's `pending` table ends with the key each held row is ordered by, in columns of scope
+`InspectionColumnScope::ORDERING_KEY`. Their `display_name` is `ordering_key.<field>`, and each
+keeps its key schema's field name even when the held row has a field of the same name, which stays
+`state.<field>`. A `WHERE` condition reads them the same way. See
+[Inspect Held Rows](processors.md#inspect-held-rows).
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:ordering_key}}
 ```
 
 
@@ -228,7 +278,9 @@ and a schema describing the rows and branch key.
 
 `next_event` reads the next event of any subscription the session holds. Branch on its `kind`. For
 `ROWS`, columns contain Ruby integers, floats, booleans, strings and binary strings. A `DATETIME` is
-an integer of nanoseconds since the Unix epoch, and a `DURATION` an integer of signed nanoseconds.
+an integer of nanoseconds since the Unix epoch, and a `DURATION` an integer of signed nanoseconds. A
+`DECIMAL` is a `BigDecimal` holding exactly its number; its field's `Level` names its `precision`
+and `scale`, and `fixed` copies its unscaled integers, 16 bytes each up to 38 digits and 32 above.
 Null is `nil`; a withheld sensitive value is `NX::REDACTED`. `states` distinguishes them. The branch
 key has its own `Part`.
 
@@ -363,6 +415,14 @@ An endpoint open takes an immutable snapshot before waiting, so later edits cann
 {{#include ../../tests/client_conformance/ruby/suite/boundary/columns_test.rb:fields}}
 ```
 
+A `DECIMAL` field names its digits: `add_decimal` adds one, and `element_decimal` adds one as the
+element of a list. Digits no decimal declares, more than 76 or a scale above the precision, raise
+`InvalidArgumentError`, and so does a bare `NX::FieldType::DECIMAL` level, which names none.
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/boundary/columns_test.rb:decimal_fields}}
+```
+
 `open_ingestor` validates those fields against the endpoint and requests bounded batch and byte
 credit. A producer exposes its schema, generation, contract, grant, policy, state and reopen reason.
 
@@ -379,7 +439,9 @@ An open refusal is a `RejectedError` with a typed `open_refusal` (R-4).
 `BatchBuilder` copies every input and validates the complete batch at `finish`. Supply presence
 states, offsets and fixed or variable data for each type level; integer widths and floating-point
 bits are preserved. A `DURATION` field is `NX::FieldType::DURATION`, and `fixed` takes its signed
-nanoseconds packed with `q*`.
+nanoseconds packed with `q*`. A `DECIMAL` column takes each value's unscaled integer, the number
+times ten to its scale, as 16 bytes up to 38 digits and 32 above in native byte order, and `finish`
+refuses a value with more digits than its field holds before anything is sent.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/boundary/columns_test.rb:build_batch}}
@@ -403,7 +465,9 @@ for and takes their outcome. A batch beyond the grant waits for credit, so suppl
 ```
 
 After session loss an admitted submission may be `OUTCOME_UNKNOWN`. The client restores the
-producer but never resends that batch; decide your recovery using its typed uncertainty.
+producer but never resends that batch; decide your recovery using its typed uncertainty. A batch the
+client had not sent when the session ended stays with its producer. The client reopens the session
+for it without another call and sends it there.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/endpoints_test.rb:outcome_unknown}}
@@ -484,6 +548,11 @@ message. `execution_reference` identifies a command interrupted before its outco
 | `ClosedError` | Open a new session or endpoint. |
 | `ConsumerInterruptedError` | Continue reading the restored consumer; earlier references expired. |
 | `ReopenRequiredError` | Inspect `reopen` and open the endpoint under its current contract. |
+| `FatalError` | A defect in the Nervix client poisoned the session: every call on it, and on what was opened on it, raises `FatalError`. Release what you hold, and stop the process. |
+
+A fatal error is never expected. The gem never ends the interpreter for one: another session keeps
+working, and the program can clean up before it stops ([Fatal Client
+Errors](./client-host-bindings.md#fatal-client-errors)).
 
 Enum constants are ordinary integer values. Immutable grants and policies compare and hash by
 value and have an `inspect` that names their fields:

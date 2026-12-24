@@ -10,11 +10,15 @@
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
 
+#[path = "cluster_status_tests.rs"]
+mod cluster_status;
 #[path = "command_report_tests.rs"]
 mod command_reports;
 #[path = "inspection_tests.rs"]
 mod inspection;
 mod server;
+#[path = "state_change_tests.rs"]
+mod state_change;
 
 use std::{
     ffi::CStr,
@@ -133,6 +137,13 @@ fn field(raw: &str, ty: ParseAsType) -> SchemaField {
     }
 }
 
+fn decimal(precision: u64, scale: u64) -> ParseAsType {
+    ParseAsType::Decimal(
+        nervix_models::DecimalType::new(precision, scale)
+            .assured("the test's digits are within the bounds"),
+    )
+}
+
 fn list(element: ParseAsType) -> ParseAsType {
     ParseAsType::Vec {
         element: Box::new(element),
@@ -224,6 +235,7 @@ fn every_failure_kind_raises_its_exception() {
             "ReopenRequiredError",
             "REOPEN_REQUIRED",
         ),
+        (FailureKind::Fatal, "FatalError", "FATAL"),
     ];
     for (kind, class, member) in kinds {
         let reference = CommandExecutionReference::parse("cer-test-reference")
@@ -414,6 +426,63 @@ fn opened_producer() -> ReplyBody {
 }
 
 #[test]
+fn a_panic_in_a_call_poisons_its_session_and_raises_fatal_error() {
+    let mut server = TestServer::start();
+    let script = Script::new();
+    let address = server.address.to_string();
+    script.set("address", |py| {
+        Ok(address.into_pyobject(py)?.into_any().unbind())
+    });
+    script.run(c"session = nx.Session(f'http://{address}', domain='sim')");
+    let mut exchange = server.next_exchange();
+
+    // A panic in a call on the session, as the binding's boundary meets it.
+    let raised_fatal = Python::attach(|py| -> PyResult<bool> {
+        let globals = script.globals.bind(py);
+        let session = globals
+            .get_item("session")?
+            .assured("the script bound the session");
+        let boundary = session
+            .cast::<crate::session::Session>()?
+            .borrow()
+            .boundary();
+        let called = crate::errors::guarded(boundary, || -> PyResult<()> {
+            panic!("injected panic in a call on the session")
+        });
+        match called {
+            Ok(()) => Ok(false),
+            Err(error) => Ok(error.is_instance_of::<crate::errors::FatalError>(py)),
+        }
+    })
+    .assured("the script's globals hold the session");
+    assert!(raised_fatal, "a panic in a call raises FatalError");
+
+    // Every later call on the poisoned session raises it too, and another session still opens.
+    script.run(
+        c"
+try:
+    session.prepare('SHOW DOMAINS')
+except nx.FatalError as error:
+    assert error.kind == nx.FailureKind.FATAL, error.kind
+    assert 'a call of the Python binding' in error.message, error.message
+else:
+    raise AssertionError('a call on a poisoned session raised nothing')
+other = nx.Session(f'http://{address}', domain='sim')
+",
+    );
+    let mut other = server.next_exchange();
+    script.run(
+        c"
+import gc
+del session, other
+gc.collect()
+",
+    );
+    server.ends(&mut exchange);
+    server.ends(&mut other);
+}
+
+#[test]
 fn a_producer_outlives_its_session() {
     let mut server = TestServer::start();
     let script = Script::new();
@@ -541,6 +610,9 @@ fn a_pycapsule_round_trip_keeps_every_column_kind_at_its_bounds() {
         field("pair", pair),
         field("nested", list(list(ParseAsType::U8))),
         field("wait", ParseAsType::Duration),
+        field("price", decimal(10, 2)),
+        field("notional", decimal(76, 76)),
+        field("fees", list(decimal(39, 0))),
     ];
     let mut retyped = fields.clone();
     retyped[0].ty = ParseAsType::U16;
@@ -548,7 +620,11 @@ fn a_pycapsule_round_trip_keeps_every_column_kind_at_its_bounds() {
     let retyped = host::Schema::of_fields(retyped);
     run_with(
         c"
-import ctypes, struct
+import ctypes, struct, sys
+from decimal import Decimal
+
+def words(value, width):
+    return value.to_bytes(width, sys.byteorder, signed=True)
 
 builder = nx.BatchBuilder(schema, 2)
 fixed = [
@@ -578,6 +654,10 @@ builder.offsets(16, 0, [0, 2, 3])
 builder.offsets(16, 1, [0, 1, 1, 3])
 builder.fixed(16, 2, bytes([255, 0, 7]))
 builder.fixed(17, 0, struct.pack('=2q', -2**63, 2**63 - 1))
+builder.fixed(18, 0, words(1990, 16) + words(1 - 10**10, 16))
+builder.fixed(19, 0, words(10**76 - 1, 32) + words(-1, 32))
+builder.offsets(20, 0, [0, 0, 2])
+builder.fixed(20, 1, words(1 - 10**39, 32) + words(0, 32))
 batch = builder.finish()
 columns = len(schema.fields)
 expected = [batch.column(index) for index in range(columns)]
@@ -586,6 +666,11 @@ assert expected[14] == [['a', 'bc'], []], expected[14]
 assert expected[15] == [[-2**63, 2**63 - 1], [0, -1]], expected[15]
 assert expected[16] == [[[255], []], [[0, 7]]], expected[16]
 assert expected[17] == [-2**63, 2**63 - 1], expected[17]
+assert [str(value) for value in expected[18]] == ['19.90', '-99999999.99'], expected[18]
+largest = (Decimal('0.' + '9' * 76), Decimal((1, (1,), -76)))
+assert expected[19] == list(largest), expected[19]
+assert expected[19][1].as_tuple() == (1, (1,), -76), expected[19]
+assert expected[20] == [[], [Decimal(-(10**39 - 1)), Decimal(0)]], expected[20]
 
 # Every capsule carries the name the interface gives what it holds.
 is_valid = ctypes.pythonapi.PyCapsule_IsValid

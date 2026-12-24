@@ -34,15 +34,16 @@ use apache_avro::{
 };
 use arch_into::ArchInto as _;
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, BooleanArray, DurationNanosecondArray, FixedSizeListArray,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray,
-    RecordBatch, RecordBatchOptions, StringArray, TimestampNanosecondArray, UInt8Array,
-    UInt16Array, UInt32Array, UInt64Array,
+    Array, ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Decimal256Array,
+    DurationNanosecondArray, FixedSizeListArray, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, ListArray, RecordBatch, RecordBatchOptions, StringArray,
+    TimestampNanosecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
     builder::{
-        ArrayBuilder, BinaryBuilder, BooleanBuilder, DurationNanosecondBuilder,
-        FixedSizeListBuilder, Float32Builder, Float64Builder, Int8Builder, Int16Builder,
-        Int32Builder, Int64Builder, ListBuilder, StringBuilder, TimestampNanosecondBuilder,
-        UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder, make_builder,
+        ArrayBuilder, BinaryBuilder, BooleanBuilder, Decimal128Builder, Decimal256Builder,
+        DurationNanosecondBuilder, FixedSizeListBuilder, Float32Builder, Float64Builder,
+        Int8Builder, Int16Builder, Int32Builder, Int64Builder, ListBuilder, StringBuilder,
+        TimestampNanosecondBuilder, UInt8Builder, UInt16Builder, UInt32Builder, UInt64Builder,
+        make_builder,
     },
     make_array, new_empty_array,
 };
@@ -57,6 +58,7 @@ use arrow_select::{
     take::take,
 };
 use base64_simd::AsOut as _;
+use bigdecimal::num_bigint::BigInt;
 use chrono::{DateTime, FixedOffset};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -67,9 +69,9 @@ use nervix_duration_interchange::{Form as DurationForm, Iso8601, WireValue, Writ
 use nervix_jaq::{CompiledJaqProgram, JaqNativeFormat, JaqProgramError, JaqStreamingFormat};
 use nervix_models::{
     AvroType, CborType, CodecEncodingRule, CodecJaqTransformations, CodecName, CreateCodec,
-    DurationValue, JsonType, ModelName, ParseAsType, PayloadSizeLimit, RemoteRuntimeElementValue,
-    RemoteRuntimeRecordMetadata, RemoteRuntimeValue, ResolvedCodecWireFormat, Timestamp,
-    WireSchemaStrictness,
+    DecimalType, DecimalValue, DecimalWidth, DurationValue, JsonType, ModelName, ParseAsType,
+    PayloadSizeLimit, RemoteDecimal, RemoteRuntimeElementValue, RemoteRuntimeRecordMetadata,
+    RemoteRuntimeValue, ResolvedCodecWireFormat, Timestamp, WireSchemaStrictness, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_wasm::{WasmProcessorField, WasmProcessorSchema, WasmProcessorType};
@@ -83,7 +85,9 @@ use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     ser::{SerializeMap, SerializeSeq},
 };
-use serde_json::{Map as JsonMap, Number as JsonNumber, Value as JsonValue};
+#[cfg(test)]
+use serde_json::Map as JsonMap;
+use serde_json::{Number as JsonNumber, Value as JsonValue};
 use simd_json::{BorrowedValue, KnownKey, prelude::*};
 use thiserror::Error;
 
@@ -99,24 +103,28 @@ mod client_batch;
 pub(crate) mod codec_properties;
 #[cfg(test)]
 pub(crate) mod crafted_streams;
+mod decimal_digits;
 mod duration;
 #[cfg(test)]
 mod duration_codec_properties;
+mod exact_json;
 #[cfg(test)]
 pub(crate) mod generated_batches;
 mod held_claims;
 mod ipc_stream;
 mod payload_decoding;
+mod protobuf_decimal;
 mod representation_memory;
 mod syslog;
+mod transformation;
 #[cfg(test)]
 mod transforming_codec_properties;
 
-#[cfg(test)]
-pub(crate) use arrow_body::write_ipc_stream;
 pub(crate) use arrow_body::{
     ArrowBodyError, SNAPSHOT_SECTION_KEPT_BYTES_PER_ENCODED_BYTE, SectionDecoding, SectionEncoding,
 };
+#[cfg(test)]
+pub(crate) use arrow_body::{granted_relay_body, write_ipc_stream};
 pub(crate) use batch_container::{
     BatchContainerError, BatchMember, BatchMemberEncoding, BoundedBatchEncoding,
 };
@@ -141,6 +149,7 @@ pub(crate) use representation_memory::{
 pub struct CompiledSchema {
     fields: Vec<CompiledSchemaField>,
     arrow_schema: StdArc<ArrowSchema>,
+    has_decimals: bool,
 }
 
 impl nervix_vm::AssignmentTypes for CompiledSchema {
@@ -437,6 +446,9 @@ pub enum RuntimeValue {
     String(String),
     Datetime(DateTime<FixedOffset>),
     Duration(DurationValue),
+    /// A `DECIMAL`, boxed so the values of every other type keep their size. One number of one
+    /// decimal type has one unscaled integer, so equal decimals are equal values and equal keys.
+    Decimal(Box<DecimalValue>),
     F32(OrderedFloat<f32>),
     F64(OrderedFloat<f64>),
     Array(Vec<RuntimeValue>),
@@ -449,6 +461,10 @@ pub enum RuntimeValue {
 pub enum RemoteRuntimeValueError {
     #[error("a remote datetime value is not RFC 3339 text")]
     Datetime,
+    /// A remote decimal whose digits no decimal declares, or whose unscaled integer holds more
+    /// digits than its precision; the refusal lies beneath.
+    #[error("a remote decimal value is not a value of its digits")]
+    Decimal,
 }
 
 /// Why a runtime value is not a value of a declared type. Neither variant carries the value, which
@@ -462,6 +478,12 @@ pub(crate) enum RuntimeValueTypeError {
     },
     #[error("expected a fixed array of {expected} elements, found {actual}")]
     ArrayLength { expected: u32, actual: usize },
+    /// A decimal of other digits than its declared type's: each decimal type is a type of its own.
+    #[error("expected {expected}, found {actual}")]
+    DecimalDigits {
+        expected: DecimalType,
+        actual: DecimalType,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -480,10 +502,21 @@ enum SerializableRuntimeValue {
     Datetime(String),
     /// A `DURATION`, as its signed count of nanoseconds.
     Duration(i64),
+    /// A `DECIMAL`, as its digits and its canonical text, boxed so every other value keeps its size.
+    Decimal(Box<SerializableDecimal>),
     F32(f32),
     F64(f64),
     Array(Vec<SerializableRuntimeValue>),
     Vec(Vec<SerializableRuntimeValue>),
+}
+
+/// A decimal's serialized form: its digits and its canonical text, every digit of its scale
+/// written, which reads back exactly as the value under those digits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct SerializableDecimal {
+    precision: u8,
+    scale: u8,
+    value: String,
 }
 
 /// Why CBOR's header inspection could not finish before value decoding.
@@ -514,6 +547,8 @@ pub enum CodecError {
         #[source]
         source: simd_json::Error,
     },
+    #[error("failed to parse json payload for codec '{codec}'")]
+    JsonSyntax { codec: String },
     #[error("failed to encode json payload for codec '{codec}'")]
     JsonEncode {
         codec: String,
@@ -641,6 +676,7 @@ impl CodecError {
             | Self::EncodeField { field, .. } => Some(field),
             Self::InvalidCodec { .. }
             | Self::JsonDecode { .. }
+            | Self::JsonSyntax { .. }
             | Self::JsonEncode { .. }
             | Self::ColumnarJsonEncode { .. }
             | Self::CborDecode { .. }
@@ -702,10 +738,6 @@ pub(crate) enum CodecContractError {
         found: String,
         expected: String,
     },
-    /// The job that unfolded a payload behind the data-path semaphore panicked; the executor's
-    /// report of it is the cause beneath.
-    #[error("the payload's unfolding panicked behind the data-path semaphore")]
-    UnfoldingPanicked,
     /// A codec with an ON INGESTION program decodes a payload value by value through its
     /// payload decoding, never in one call.
     #[error("a codec with an ON INGESTION program decodes a payload through its payload decoding")]
@@ -743,6 +775,8 @@ pub(crate) enum FieldDecodeError {
     },
     #[error("CBOR tag is not a schemaful value")]
     CborTag,
+    #[error("CBOR decimal needs two items: an integer exponent and an integer or bignum mantissa")]
+    CborDecimalShape,
     #[error("CBOR map key must be text")]
     CborNonTextKey,
     #[error("CBOR map has duplicate key '{key}'")]
@@ -777,6 +811,10 @@ pub(crate) enum FieldEncodeError {
     RequiredNull,
     #[error("field is not a {expected} column")]
     ColumnType { expected: ParseAsType },
+    #[error("the decimal value does not fit {digits}")]
+    DecimalValue { digits: DecimalType },
+    #[error("the wire schema has no decimal type for this value")]
+    DecimalWireType,
     /// The field's rule cannot write the `DURATION`; the conversion's refusal lies beneath.
     #[error("the DURATION does not fit its rule")]
     DurationWrite,
@@ -829,7 +867,10 @@ impl CompiledSchema {
                 .iter()
                 .map(|field| WasmProcessorField {
                     name: field.name.clone(),
-                    ty: WasmProcessorType::from(&field.ty),
+                    ty: WasmProcessorType::try_from(&field.ty).assured(
+                        "the registry refuses a WASM processor whose schemas hold a DECIMAL \
+                         before any plan is built from its Model",
+                    ),
                     optional: field.optional,
                 })
                 .collect(),
@@ -988,6 +1029,7 @@ fn test_runtime_value_arrow_type(
             Some("+00:00".into()),
         )),
         RuntimeValue::Duration(_) => Ok(ArrowDataType::Duration(ArrowTimeUnit::Nanosecond)),
+        RuntimeValue::Decimal(value) => Ok(DecimalType::from(value.digits()).arrow_data_type()),
         RuntimeValue::F32(_) => Ok(ArrowDataType::Float32),
         RuntimeValue::F64(_) => Ok(ArrowDataType::Float64),
         RuntimeValue::Array(values) => {
@@ -1063,17 +1105,6 @@ impl CompiledCodec {
     /// `field` of this codec's schema failing to decode because of `issue`.
     fn field_decode_failure(&self, field: &str, issue: FieldDecodeError) -> Report<CodecError> {
         Report::new(issue).change_context(self.parse_field(field))
-    }
-
-    /// The job that unfolded a payload through this codec behind the node's data-path semaphore
-    /// panicking, with the executor's report of it beneath.
-    pub(crate) fn unfolding_panicked<C: error_stack::Context>(
-        &self,
-        panic: Report<C>,
-    ) -> Report<CodecError> {
-        panic
-            .change_context(CodecContractError::UnfoldingPanicked)
-            .change_context(self.invalid())
     }
 
     /// Whether this codec reads a payload in pieces: a JAQ JSON or CBOR codec with an ON INGESTION
@@ -1267,15 +1298,16 @@ impl CompiledCodecBatchEncoder<'_> {
             }
             CompiledWireSchema::Avro(wire_schema) => {
                 let value = row.to_avro_record(wire_schema)?;
-                let datum = GenericDatumWriter::builder(&wire_schema.schema)
+                let encode_error = |source| {
+                    Report::new(CodecError::AvroEncode {
+                        codec: codec.to_string(),
+                        source,
+                    })
+                };
+                let writer = GenericDatumWriter::builder(&wire_schema.schema)
                     .build()
-                    .and_then(|writer| writer.write_value_to_vec(value))
-                    .map_err(|source| {
-                        Report::new(CodecError::AvroEncode {
-                            codec: codec.to_string(),
-                            source,
-                        })
-                    })?;
+                    .map_err(encode_error)?;
+                let datum = writer.write_value_to_vec(value).map_err(encode_error)?;
                 write_payload(codec, output, &datum)?;
             }
             CompiledWireSchema::JaqNative(native) => {
@@ -1284,10 +1316,8 @@ impl CompiledCodecBatchEncoder<'_> {
                         .codec
                         .contract_violation(CodecContractError::JaqNativeOnEmittingRequired));
                 };
-                let value = run_jaq_transformation(self.codec, program, row.to_json_value()?)?;
-                native
-                    .format
-                    .write_value_into(&value, output)
+                row.transform(program)?
+                    .write(native.format, output)
                     .change_context_lazy(|| CodecError::JaqNativeEncode {
                         codec: codec.to_string(),
                     })?;
@@ -1298,8 +1328,9 @@ impl CompiledCodecBatchEncoder<'_> {
                         .codec
                         .contract_violation(CodecContractError::ProtobufOnEmittingRequired));
                 };
-                let value = run_jaq_transformation(self.codec, program, row.to_json_value()?)?;
-                let encoded = encode_protobuf_payload(&protobuf.message, &value)
+                let encoded = row
+                    .transform(program)?
+                    .protobuf(&protobuf.message)
                     .change_context_lazy(|| CodecError::ProtobufEncode {
                         codec: codec.to_string(),
                     })?;
@@ -1383,8 +1414,9 @@ fn offsets_bytes<T>(offsets: &[T]) -> u64 {
 /// another type holds nothing this measure knows of.
 fn column_builder_bytes(builder: &mut dyn ArrayBuilder, data_type: &ArrowDataType) -> u64 {
     use arrow_array::types::{
-        DurationNanosecondType, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-        Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type, UInt32Type, UInt64Type,
+        Decimal128Type, Decimal256Type, DurationNanosecondType, Float32Type, Float64Type, Int8Type,
+        Int16Type, Int32Type, Int64Type, TimestampNanosecondType, UInt8Type, UInt16Type,
+        UInt32Type, UInt64Type,
     };
     match data_type {
         ArrowDataType::UInt8 => primitive_builder_bytes::<UInt8Type>(builder),
@@ -1403,6 +1435,8 @@ fn column_builder_bytes(builder: &mut dyn ArrayBuilder, data_type: &ArrowDataTyp
         ArrowDataType::Duration(ArrowTimeUnit::Nanosecond) => {
             primitive_builder_bytes::<DurationNanosecondType>(builder)
         }
+        ArrowDataType::Decimal128(_, _) => primitive_builder_bytes::<Decimal128Type>(builder),
+        ArrowDataType::Decimal256(_, _) => primitive_builder_bytes::<Decimal256Type>(builder),
         ArrowDataType::Boolean => boolean_builder_bytes(builder),
         ArrowDataType::Utf8 => string_builder_bytes(builder),
         ArrowDataType::Binary => binary_builder_bytes(builder),
@@ -1868,9 +1902,12 @@ impl RuntimeRecordBatch {
                 rows: self.batch.num_rows(),
             }));
         }
-        let mut json = JsonMap::new();
         let mut fields = self.schema_ref().fields().iter().collect::<Vec<_>>();
         fields.sort_by(|left, right| left.name().cmp(right.name()));
+        let mut bytes = Vec::new();
+        let mut serializer = serde_json::Serializer::new(&mut bytes);
+        let encode_error = |source| Report::new(RuntimeSchemaError::JsonRowEncode { source });
+        let mut json = serializer.serialize_map(None).map_err(encode_error)?;
         for field in fields {
             let column = self
                 .batch
@@ -1880,16 +1917,19 @@ impl RuntimeRecordBatch {
                 continue;
             }
             let ty = parse_as_type_from_arrow(field.data_type())?;
-            let value = if ty.contains_bytes() {
-                json_value_from_binary_arrow(column.as_ref(), &ty, row, field.name())?
+            let written = if ty.contains_bytes() {
+                let value = json_value_from_binary_arrow(column.as_ref(), &ty, row, field.name())?;
+                json.serialize_entry(field.name(), &value)
             } else {
-                self.value(row, field.name())?
-                    .verified("the checked field is not null")
-                    .to_json_value()
+                let value = self
+                    .value(row, field.name())?
+                    .verified("the checked field is not null");
+                json.serialize_entry(field.name(), &JsonRowValue(&value))
             };
-            json.insert(field.name().clone(), value);
+            written.map_err(encode_error)?;
         }
-        Ok(JsonValue::Object(json).to_string())
+        SerializeMap::end(json).map_err(encode_error)?;
+        Ok(String::from_utf8(bytes).verified("the JSON writer emits valid UTF-8"))
     }
 
     pub(crate) fn slice(
@@ -2536,6 +2576,8 @@ pub enum RuntimeValueKind {
     Datetime,
     #[strum(serialize = "DURATION")]
     Duration,
+    #[strum(serialize = "DECIMAL")]
+    Decimal,
     #[strum(serialize = "F32")]
     F32,
     #[strum(serialize = "F64")]
@@ -2897,6 +2939,23 @@ pub enum RuntimeSchemaError {
         expected: ParseAsType,
         found: RuntimeValueKind,
     },
+    /// A codec without a native decimal type reached a `DECIMAL` field.
+    #[error("{location} is a DECIMAL, which this codec format does not read or write")]
+    CodecDecimal { location: RuntimeValueLocation },
+    /// The decoded number falls outside the field's decimal precision or scale.
+    #[error("{location} does not fit {digits}")]
+    WireDecimal {
+        location: RuntimeValueLocation,
+        digits: DecimalType,
+    },
+    /// A decimal column holds a value with more digits than its type's precision, which Arrow does
+    /// not check when it builds a column.
+    #[error("field '{field}' holds a value at row {row} with more digits than {expected}")]
+    DecimalOutsideDigits {
+        field: String,
+        row: usize,
+        expected: DecimalType,
+    },
     /// A codec reached a `DURATION` field its rules give no form; the registry refuses a schemaful
     /// codec whose `DURATION` field has no rule before any of it is compiled.
     #[error("{location} is a DURATION its codec declares no rule for")]
@@ -2959,6 +3018,15 @@ pub enum RuntimeSchemaError {
         #[source]
         source: chrono::ParseError,
     },
+    /// A serialized decimal whose digits no decimal declares, or whose text is no value of its
+    /// digits; the refusal lies beneath.
+    #[error("runtime DECIMAL is not a value of its digits")]
+    InvalidRuntimeDecimal,
+    #[error("the row could not be written as JSON")]
+    JsonRowEncode {
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("failed to decode protobuf message '{message}'")]
     ProtobufDecode {
         message: String,
@@ -2978,6 +3046,8 @@ pub enum RuntimeSchemaError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("protobuf field '{field}' cannot carry this number exactly")]
+    ProtobufInexactNumber { field: String },
     #[error("invalid SYSLOG header at byte {position}: {issue}")]
     InvalidSyslogHeader {
         position: usize,
@@ -3021,6 +3091,14 @@ pub(crate) fn parse_as_type_from_arrow(
         ArrowDataType::Binary => Ok(ParseAsType::Bytes),
         ArrowDataType::Timestamp(ArrowTimeUnit::Nanosecond, _) => Ok(ParseAsType::Datetime),
         ArrowDataType::Duration(ArrowTimeUnit::Nanosecond) => Ok(ParseAsType::Duration),
+        decimal @ (ArrowDataType::Decimal128(_, _) | ArrowDataType::Decimal256(_, _)) => {
+            match DecimalType::of_arrow(decimal) {
+                Some(decimal) => Ok(ParseAsType::Decimal(decimal)),
+                None => Err(Report::new(RuntimeSchemaError::UnsupportedArrowType {
+                    data_type: decimal.clone(),
+                })),
+            }
+        }
         ArrowDataType::Float32 => Ok(ParseAsType::F32),
         ArrowDataType::Float64 => Ok(ParseAsType::F64),
         ArrowDataType::List(element) => Ok(ParseAsType::Vec {
@@ -3106,6 +3184,7 @@ impl RuntimeValue {
             Self::String(_) => RuntimeValueKind::String,
             Self::Datetime(_) => RuntimeValueKind::Datetime,
             Self::Duration(_) => RuntimeValueKind::Duration,
+            Self::Decimal(_) => RuntimeValueKind::Decimal,
             Self::F32(_) => RuntimeValueKind::F32,
             Self::F64(_) => RuntimeValueKind::F64,
             Self::Array(_) => RuntimeValueKind::Array,
@@ -3135,6 +3214,16 @@ impl RuntimeValue {
             | (Self::String(_), ParseAsType::String)
             | (Self::Datetime(_), ParseAsType::Datetime)
             | (Self::Duration(_), ParseAsType::Duration) => return Ok(()),
+            (Self::Decimal(value), ParseAsType::Decimal(expected)) => {
+                let actual = DecimalType::from(value.digits());
+                if actual != *expected {
+                    return Err(Report::new(RuntimeValueTypeError::DecimalDigits {
+                        expected: *expected,
+                        actual,
+                    }));
+                }
+                return Ok(());
+            }
             (Self::Array(elements), ParseAsType::Array { element, len }) => {
                 let length = usize::try_from(len.get())
                     .assured("a u32 fixed-list length fits every supported target");
@@ -3174,6 +3263,7 @@ impl RuntimeValue {
             Self::String(v) => RemoteRuntimeValue::String(v.clone()),
             Self::Datetime(v) => RemoteRuntimeValue::Datetime(v.to_rfc3339()),
             Self::Duration(v) => RemoteRuntimeValue::Duration(v.nanoseconds()),
+            Self::Decimal(v) => RemoteRuntimeValue::Decimal(Box::new(RemoteDecimal::of(**v))),
             Self::F32(v) => RemoteRuntimeValue::F32(v.into_inner()),
             Self::F64(v) => RemoteRuntimeValue::F64(v.into_inner()),
             Self::Array(v) => {
@@ -3205,6 +3295,7 @@ impl RuntimeValue {
             RemoteRuntimeValue::String(v) => Self::String(v),
             RemoteRuntimeValue::Datetime(v) => Self::Datetime(Self::remote_datetime(&v)?),
             RemoteRuntimeValue::Duration(v) => Self::Duration(DurationValue::from_nanoseconds(v)),
+            RemoteRuntimeValue::Decimal(v) => Self::Decimal(Box::new(Self::remote_decimal(&v)?)),
             RemoteRuntimeValue::F32(v) => Self::F32(OrderedFloat(v)),
             RemoteRuntimeValue::F64(v) => Self::F64(OrderedFloat(v)),
             RemoteRuntimeValue::Array(v) => Self::Array(Self::from_remote_elements(v)?),
@@ -3219,6 +3310,16 @@ impl RuntimeValue {
     ) -> error_stack::Result<DateTime<FixedOffset>, RemoteRuntimeValueError> {
         DateTime::parse_from_rfc3339(text)
             .map_err(|error| Report::new(RemoteRuntimeValueError::Datetime).attach_printable(error))
+    }
+
+    /// The decimal a remote value carries, read back rather than trusted: digits no decimal
+    /// declares, or an unscaled integer with more digits than its precision, fail here.
+    fn remote_decimal(
+        decimal: &RemoteDecimal,
+    ) -> error_stack::Result<DecimalValue, RemoteRuntimeValueError> {
+        decimal.value().map_err(|refusal| {
+            Report::new(refusal).change_context(RemoteRuntimeValueError::Decimal)
+        })
     }
 
     /// The elements of a remote array or list, in their order.
@@ -3246,6 +3347,9 @@ impl RuntimeValue {
             Self::String(v) => RemoteRuntimeElementValue::String(v.clone()),
             Self::Datetime(v) => RemoteRuntimeElementValue::Datetime(v.to_rfc3339()),
             Self::Duration(v) => RemoteRuntimeElementValue::Duration(v.nanoseconds()),
+            Self::Decimal(v) => {
+                RemoteRuntimeElementValue::Decimal(Box::new(RemoteDecimal::of(**v)))
+            }
             Self::F32(v) => RemoteRuntimeElementValue::F32(v.into_inner()),
             Self::F64(v) => RemoteRuntimeElementValue::F64(v.into_inner()),
             Self::Array(values) => RemoteRuntimeElementValue::Array(
@@ -3275,6 +3379,9 @@ impl RuntimeValue {
             RemoteRuntimeElementValue::Duration(v) => {
                 Self::Duration(DurationValue::from_nanoseconds(v))
             }
+            RemoteRuntimeElementValue::Decimal(v) => {
+                Self::Decimal(Box::new(Self::remote_decimal(&v)?))
+            }
             RemoteRuntimeElementValue::F32(v) => Self::F32(OrderedFloat(v)),
             RemoteRuntimeElementValue::F64(v) => Self::F64(OrderedFloat(v)),
             RemoteRuntimeElementValue::Array(values) => {
@@ -3292,6 +3399,14 @@ impl RuntimeValue {
             Self::String(v) => v.clone(),
             Self::Datetime(v) => v.to_rfc3339(),
             Self::Duration(v) => v.to_string(),
+            Self::Decimal(v) => {
+                let text = v.to_string();
+                if text.contains('.') {
+                    text.trim_end_matches('0').trim_end_matches('.').to_string()
+                } else {
+                    text
+                }
+            }
             other => other.to_json_value().to_string(),
         }
     }
@@ -3315,7 +3430,8 @@ impl RuntimeValue {
             | Self::Bool(_)
             | Self::String(_)
             | Self::Datetime(_)
-            | Self::Duration(_) => true,
+            | Self::Duration(_)
+            | Self::Decimal(_) => true,
         }
     }
 
@@ -3351,6 +3467,7 @@ impl RuntimeValue {
             Self::String(v) => JsonValue::String(v.clone()),
             Self::Datetime(v) => JsonValue::String(v.to_rfc3339()),
             Self::Duration(v) => JsonValue::String(v.to_string()),
+            Self::Decimal(v) => JsonValue::String(v.to_string()),
             Self::F32(v) => Self::json_float(f64::from(v.into_inner())),
             Self::F64(v) => Self::json_float(v.into_inner()),
             Self::Array(values) | Self::Vec(values) => {
@@ -3358,6 +3475,34 @@ impl RuntimeValue {
             }
         }
     }
+}
+
+/// The JSON of a row cell, including decimals as numbers at every list depth.
+struct JsonRowValue<'a>(&'a RuntimeValue);
+
+impl Serialize for JsonRowValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            RuntimeValue::Decimal(value) => serialize_json_decimal(value, serializer),
+            RuntimeValue::Array(values) | RuntimeValue::Vec(values) => {
+                let mut sequence = serializer.serialize_seq(Some(values.len()))?;
+                for value in values {
+                    sequence.serialize_element(&Self(value))?;
+                }
+                sequence.end()
+            }
+            value => value.to_json_value().serialize(serializer),
+        }
+    }
+}
+
+fn serialize_json_decimal<S: Serializer>(
+    decimal: &DecimalValue,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    let number = serde_json::value::RawValue::from_string(decimal.to_string())
+        .map_err(serde::ser::Error::custom)?;
+    number.serialize(serializer)
 }
 
 impl Serialize for RuntimeValue {
@@ -3396,6 +3541,11 @@ impl From<&RuntimeValue> for SerializableRuntimeValue {
             RuntimeValue::String(v) => Self::String(v.clone()),
             RuntimeValue::Datetime(v) => Self::Datetime(v.to_rfc3339()),
             RuntimeValue::Duration(v) => Self::Duration(v.nanoseconds()),
+            RuntimeValue::Decimal(v) => Self::Decimal(Box::new(SerializableDecimal {
+                precision: v.digits().precision(),
+                scale: v.digits().scale(),
+                value: v.to_string(),
+            })),
             RuntimeValue::F32(v) => Self::F32(v.into_inner()),
             RuntimeValue::F64(v) => Self::F64(v.into_inner()),
             RuntimeValue::Array(values) => Self::Array(values.iter().map(Self::from).collect()),
@@ -3431,6 +3581,19 @@ impl TryFrom<SerializableRuntimeValue> for RuntimeValue {
             SerializableRuntimeValue::Duration(v) => {
                 Ok(Self::Duration(DurationValue::from_nanoseconds(v)))
             }
+            SerializableRuntimeValue::Decimal(decimal) => {
+                let digits = DecimalType::new(decimal.precision.into(), decimal.scale.into())
+                    .map_err(|refusal| {
+                        Report::new(refusal)
+                            .change_context(RuntimeSchemaError::InvalidRuntimeDecimal)
+                    })?;
+                let value =
+                    DecimalValue::read(&decimal.value, digits.digits()).map_err(|refusal| {
+                        Report::new(refusal)
+                            .change_context(RuntimeSchemaError::InvalidRuntimeDecimal)
+                    })?;
+                Ok(Self::Decimal(Box::new(value)))
+            }
             SerializableRuntimeValue::F32(v) => Ok(Self::F32(OrderedFloat(v))),
             SerializableRuntimeValue::F64(v) => Ok(Self::F64(OrderedFloat(v))),
             SerializableRuntimeValue::Array(values) => Ok(Self::Array(
@@ -3465,9 +3628,11 @@ pub fn compile_schema<'a>(schema: impl Into<nervix_models::SchemaRef<'a>>) -> Co
         .iter()
         .map(|field| ArrowField::new(&field.name, field.ty.arrow_data_type(), field.optional))
         .collect::<Vec<_>>();
+    let has_decimals = fields.iter().any(|field| field.ty.holds_decimal());
     CompiledSchema {
         fields,
         arrow_schema: StdArc::new(ArrowSchema::new(arrow_fields)),
+        has_decimals,
     }
 }
 
@@ -3922,8 +4087,44 @@ impl<'a> ArrowCodecValue<'a> {
                 let array = self.encoded_array::<BinaryArray>()?;
                 Ok(AvroValue::Bytes(array.value(self.row_index).to_vec()))
             }
+            AvroType::Decimal(digits) => {
+                let value = self.decimal_value(*digits)?;
+                let bytes = value.unscaled().to_be_bytes();
+                // Keep the first byte that contributes a bit, including the sign bit for the
+                // two's complement representation. A single byte represents zero.
+                let padding = bytes
+                    .windows(2)
+                    .take_while(|pair| {
+                        matches!(pair, [0x00, next] if next & 0x80 == 0)
+                            || matches!(pair, [0xff, next] if next & 0x80 != 0)
+                    })
+                    .count();
+                Ok(AvroValue::Decimal(apache_avro::Decimal::from(
+                    &bytes[padding..],
+                )))
+            }
             AvroType::Array(item) => self.to_avro_array(item, duration),
         }
+    }
+
+    fn decimal_value(&self, digits: DecimalType) -> error_stack::Result<DecimalValue, CodecError> {
+        let expected = ParseAsType::Decimal(digits);
+        if *self.ty != expected {
+            return Err(self.encode_failure(FieldEncodeError::ColumnType { expected }));
+        }
+        let unscaled = match digits.width() {
+            DecimalWidth::Bits128 => {
+                let array = self.encoded_array::<Decimal128Array>()?;
+                i256::from_i128(array.value(self.row_index))
+            }
+            DecimalWidth::Bits256 => {
+                let array = self.encoded_array::<Decimal256Array>()?;
+                array.value(self.row_index)
+            }
+        };
+        DecimalValue::new(unscaled, digits.digits())
+            .change_context(FieldEncodeError::DecimalValue { digits })
+            .change_context_lazy(|| self.encode_context())
     }
 
     /// This `DURATION` as the Avro value its form writes: a `long`, a `double` or ISO 8601 text.
@@ -4106,6 +4307,25 @@ impl Serialize for ArrowCodecValue<'_> {
                     .map_err(serde::ser::Error::custom)?;
                 serializer.collect_str(&Iso8601(array.value(self.row_index)))
             }
+            ParseAsType::Decimal(digits) => {
+                let decimal = self
+                    .decimal_value(*digits)
+                    .map_err(serde::ser::Error::custom)?;
+                serialize_json_decimal(&decimal, serializer)
+            }
+            ParseAsType::F32 if self.codec.schema.has_decimals => {
+                let array = self
+                    .typed::<Float32Array>()
+                    .map_err(serde::ser::Error::custom)?;
+                nervix_jaq::ExactJsonFloat(f64::from(array.value(self.row_index)))
+                    .serialize(serializer)
+            }
+            ParseAsType::F64 if self.codec.schema.has_decimals => {
+                let array = self
+                    .typed::<Float64Array>()
+                    .map_err(serde::ser::Error::custom)?;
+                nervix_jaq::ExactJsonFloat(array.value(self.row_index)).serialize(serializer)
+            }
             ParseAsType::F32 => serialize_primitive!(Float32Array, serialize_f32),
             ParseAsType::F64 => serialize_primitive!(Float64Array, serialize_f64),
             ParseAsType::Array { .. } | ParseAsType::Vec { .. } => self
@@ -4172,6 +4392,9 @@ fn decode_json(
     decoder: &mut JsonDecoder,
     builder: &mut RuntimeRecordBatchBuilder,
 ) -> error_stack::Result<(), CodecError> {
+    if codec.schema.has_decimals {
+        return exact_json::decode_wire(codec, wire_schema, payload, decoder, builder);
+    }
     decoder.input.clear();
     decoder.input.extend_from_slice(payload);
     let value = simd_json::to_borrowed_value_with_buffers(
@@ -4251,14 +4474,21 @@ pub(crate) fn decode_protobuf_payload(
     message: &MessageDescriptor,
     payload: &[u8],
 ) -> error_stack::Result<JsonValue, RuntimeSchemaError> {
+    let decoded = decode_protobuf_message(message, payload)?;
+    protobuf_message_to_json(message.full_name(), &decoded)
+}
+
+fn decode_protobuf_message(
+    message: &MessageDescriptor,
+    payload: &[u8],
+) -> error_stack::Result<DynamicMessage, RuntimeSchemaError> {
     let message_name = message.full_name().to_string();
-    let message = DynamicMessage::decode(message.clone(), payload).map_err(|source| {
+    DynamicMessage::decode(message.clone(), payload).map_err(|source| {
         Report::new(RuntimeSchemaError::ProtobufDecode {
-            message: message_name.clone(),
+            message: message_name,
             source,
         })
-    })?;
-    protobuf_message_to_json(&message_name, &message)
+    })
 }
 
 /// Encode a JSON value as protobuf bytes for `message`.
@@ -4274,28 +4504,44 @@ pub(crate) fn encode_protobuf_payload(
             source,
         })
     })?;
-    let mut deserializer = serde_json::Deserializer::from_slice(&encoded_json);
+    let decoded = parse_protobuf_json(message, &encoded_json)?;
+    encode_protobuf_message(&decoded, &message_name)
+}
+
+fn parse_protobuf_json(
+    descriptor: &MessageDescriptor,
+    input: &[u8],
+) -> error_stack::Result<DynamicMessage, RuntimeSchemaError> {
+    let message_name = descriptor.full_name();
+    let mut deserializer = serde_json::Deserializer::from_slice(input);
     let options = ProtobufDeserializeOptions::new().deny_unknown_fields(true);
     let message =
-        DynamicMessage::deserialize_with_options(message.clone(), &mut deserializer, &options)
+        DynamicMessage::deserialize_with_options(descriptor.clone(), &mut deserializer, &options)
             .map_err(|source| {
-                Report::new(RuntimeSchemaError::ProtobufJson {
-                    message: message_name.clone(),
-                    operation: ProtobufJsonOperation::DeserializeMessage,
-                    source,
-                })
-            })?;
+            Report::new(RuntimeSchemaError::ProtobufJson {
+                message: message_name.to_string(),
+                operation: ProtobufJsonOperation::DeserializeMessage,
+                source,
+            })
+        })?;
     deserializer.end().map_err(|source| {
         Report::new(RuntimeSchemaError::ProtobufJson {
-            message: message_name.clone(),
+            message: message_name.to_string(),
             operation: ProtobufJsonOperation::FinishMessage,
             source,
         })
     })?;
+    Ok(message)
+}
+
+fn encode_protobuf_message(
+    message: &DynamicMessage,
+    message_name: &str,
+) -> error_stack::Result<Vec<u8>, RuntimeSchemaError> {
     let mut encoded = Vec::new();
     message.encode(&mut encoded).map_err(|source| {
         Report::new(RuntimeSchemaError::ProtobufEncode {
-            message: message_name,
+            message: message_name.to_string(),
             source,
         })
     })?;
@@ -4368,18 +4614,6 @@ fn decode_json_value(
     Ok(())
 }
 
-fn run_jaq_transformation(
-    codec: &CompiledCodec,
-    program: &CompiledJaqProgram,
-    input: JsonValue,
-) -> error_stack::Result<JsonValue, CodecError> {
-    program
-        .run_single(input)
-        .change_context_lazy(|| CodecError::JaqTransform {
-            codec: codec.name.as_str().to_string(),
-        })
-}
-
 fn decode_avro(
     codec: &CompiledCodec,
     wire_schema: &CompiledAvroWireSchema,
@@ -4387,15 +4621,16 @@ fn decode_avro(
     builder: &mut RuntimeRecordBatchBuilder,
 ) -> error_stack::Result<(), CodecError> {
     let mut cursor = Cursor::new(payload);
-    let value = GenericDatumReader::builder(&wire_schema.schema)
+    let decode_error = |source| {
+        Report::new(CodecError::AvroDecode {
+            codec: codec.name.as_str().to_string(),
+            source,
+        })
+    };
+    let reader = GenericDatumReader::builder(&wire_schema.schema)
         .build()
-        .and_then(|reader| reader.read_value(&mut cursor))
-        .map_err(|source| {
-            Report::new(CodecError::AvroDecode {
-                codec: codec.name.as_str().to_string(),
-                source,
-            })
-        })?;
+        .map_err(decode_error)?;
+    let value = reader.read_value(&mut cursor).map_err(decode_error)?;
     let AvroValue::Record(values) = value else {
         return Err(Report::new(CodecError::ExpectedObject {
             codec: codec.name.as_str().to_string(),
@@ -4523,6 +4758,9 @@ fn append_json_value_to_arrow(
                 None
             }
         ),
+        ParseAsType::Decimal(_) => Err(Report::new(RuntimeSchemaError::CodecDecimal {
+            location: location.to_runtime_location(),
+        })),
         // A JAQ or protobuf program's JSON view writes a DURATION as ISO 8601 text, whatever rule
         // the codec declares.
         ParseAsType::Duration => {
@@ -4728,6 +4966,9 @@ fn append_borrowed_json_value_to_arrow(
                 .append_value(value);
             Ok(())
         }
+        ParseAsType::Decimal(_) => Err(Report::new(RuntimeSchemaError::CodecDecimal {
+            location: location.to_runtime_location(),
+        })),
         ParseAsType::Duration => {
             let Some(wire_value) = borrowed_json_duration_value(value) else {
                 return Err(incompatible());
@@ -4876,6 +5117,37 @@ fn avro_duration_value(value: &AvroValue) -> Option<WireValue<'_>> {
     }
 }
 
+/// Appends the exact value a native wire decimal names, held to the field's digits before it
+/// enters Arrow.
+fn append_wire_decimal(
+    builder: &mut dyn ArrayBuilder,
+    digits: DecimalType,
+    coefficient: BigInt,
+    scale: i128,
+    location: &RuntimeValueLocationRef<'_>,
+) -> error_stack::Result<(), RuntimeSchemaError> {
+    let value = DecimalValue::from_coefficient(coefficient, scale, digits.digits())
+        .change_context_lazy(|| RuntimeSchemaError::WireDecimal {
+            location: location.to_runtime_location(),
+            digits,
+        })?;
+    let expected = digits.arrow_data_type();
+    match digits.width() {
+        DecimalWidth::Bits128 => {
+            let unscaled = value
+                .unscaled_i128()
+                .verified("a decimal of up to 38 digits fits i128");
+            typed_arrow_builder::<Decimal128Builder>(builder, &expected, location)?
+                .append_value(unscaled);
+        }
+        DecimalWidth::Bits256 => {
+            typed_arrow_builder::<Decimal256Builder>(builder, &expected, location)?
+                .append_value(value.unscaled());
+        }
+    }
+    Ok(())
+}
+
 fn append_avro_value_to_arrow(
     builder: &mut dyn ArrayBuilder,
     ty: &ParseAsType,
@@ -4953,6 +5225,18 @@ fn append_avro_value_to_arrow(
                 _ => return Err(incompatible()),
             }
             Ok(())
+        }
+        ParseAsType::Decimal(digits) => {
+            let AvroValue::Decimal(value) = value else {
+                return Err(incompatible());
+            };
+            append_wire_decimal(
+                builder,
+                *digits,
+                BigInt::from(value.clone()),
+                i128::from(digits.scale()),
+                location,
+            )
         }
         ParseAsType::Duration => {
             let Some(wire_value) = avro_duration_value(value) else {
@@ -5163,6 +5447,10 @@ fn append_placeholder_to_arrow(
         ParseAsType::Bytes => append!(BinaryBuilder, []),
         ParseAsType::Datetime => append!(TimestampNanosecondBuilder, 0),
         ParseAsType::Duration => append!(DurationNanosecondBuilder, 0),
+        ParseAsType::Decimal(decimal) => match decimal.width() {
+            DecimalWidth::Bits128 => append!(Decimal128Builder, 0),
+            DecimalWidth::Bits256 => append!(Decimal256Builder, i256::ZERO),
+        },
         ParseAsType::F32 => append!(Float32Builder, 0.0),
         ParseAsType::F64 => append!(Float64Builder, 0.0),
         ParseAsType::Array { element, len } => {
@@ -5273,6 +5561,30 @@ fn append_runtime_value_to_arrow(
             RuntimeValue::Duration,
             |value: &DurationValue| Some(value.nanoseconds())
         ),
+        ParseAsType::Decimal(decimal) => {
+            // A decimal of other digits than the field's is no value of its type.
+            if let Some(RuntimeValue::Decimal(value)) = value
+                && DecimalType::from(value.digits()) != *decimal
+            {
+                return Err(Report::new(RuntimeSchemaError::RuntimeValueTypeMismatch {
+                    location: location.to_runtime_location(),
+                    expected: ty.clone(),
+                    found: RuntimeValueKind::Decimal,
+                }));
+            }
+            match decimal.width() {
+                DecimalWidth::Bits128 => append_primitive!(
+                    Decimal128Builder,
+                    RuntimeValue::Decimal,
+                    |value: &DecimalValue| value.unscaled_i128()
+                ),
+                DecimalWidth::Bits256 => append_primitive!(
+                    Decimal256Builder,
+                    RuntimeValue::Decimal,
+                    |value: &DecimalValue| Some(value.unscaled())
+                ),
+            }
+        }
         ParseAsType::F32 => {
             append_primitive!(Float32Builder, RuntimeValue::F32, |value: &OrderedFloat<
                 f32,
@@ -5488,6 +5800,24 @@ pub(crate) fn runtime_value_from_arrow_array(
                 typed_arrow_array::<DurationNanosecondArray>(array, ty, field)?.value(row_index),
             ),
         ))),
+        ParseAsType::Decimal(decimal) => {
+            let unscaled = match decimal.width() {
+                DecimalWidth::Bits128 => i256::from_i128(
+                    typed_arrow_array::<Decimal128Array>(array, ty, field)?.value(row_index),
+                ),
+                DecimalWidth::Bits256 => {
+                    typed_arrow_array::<Decimal256Array>(array, ty, field)?.value(row_index)
+                }
+            };
+            let Ok(value) = DecimalValue::new(unscaled, decimal.digits()) else {
+                return Err(Report::new(RuntimeSchemaError::DecimalOutsideDigits {
+                    field: field.to_string(),
+                    row: row_index,
+                    expected: *decimal,
+                }));
+            };
+            Ok(Some(RuntimeValue::Decimal(Box::new(value))))
+        }
         ParseAsType::F32 => Ok(Some(RuntimeValue::F32(OrderedFloat(
             typed_arrow_array::<Float32Array>(array, ty, field)?.value(row_index),
         )))),
@@ -5637,6 +5967,7 @@ impl CompiledAvroWireSchema {
                     | AvroType::Int
                     | AvroType::Float
                     | AvroType::Bytes
+                    | AvroType::Decimal(_)
                     | AvroType::Array(_) => None,
                 };
                 (
@@ -5679,12 +6010,18 @@ impl CompiledAvroWireSchema {
         })
     }
 
-    /// One field type's schema: a primitive type's name, or an array of its declared items.
+    /// One field or array item's Avro schema.
     fn type_declaration(ty: &AvroType) -> JsonValue {
         match ty {
             AvroType::Array(item) => serde_json::json!({
                 "type": "array",
                 "items": Self::type_declaration(item),
+            }),
+            AvroType::Decimal(digits) => serde_json::json!({
+                "type": "bytes",
+                "logicalType": "decimal",
+                "precision": digits.precision(),
+                "scale": digits.scale(),
             }),
             primitive => JsonValue::String(primitive.to_string()),
         }
@@ -5713,6 +6050,15 @@ mod tests {
         for<'a> <N as TryFrom<&'a str>>::Error: std::fmt::Debug,
     {
         N::try_from(raw).expect("valid name")
+    }
+
+    /// A text and a list were the widest payloads of these enums before a `DECIMAL` joined them, so
+    /// an enum of just those two has the size they had.
+    #[test]
+    fn a_decimal_makes_no_runtime_value_larger() {
+        let before = size_of::<Result<String, Vec<RuntimeValue>>>();
+        assert_eq!(size_of::<RuntimeValue>(), before);
+        assert_eq!(size_of::<SerializableRuntimeValue>(), before);
     }
 
     #[test]
@@ -7438,27 +7784,6 @@ mod tests {
                 format!("codec 'orders_codec' failed to encode field 'amount': {reason}")
             );
         }
-    }
-
-    #[test]
-    fn an_unfolding_that_panicked_keeps_its_failure_beneath_the_codec() {
-        let codec = compiled_syslog_codec();
-
-        let report = codec.unfolding_panicked(Report::new(io::Error::other("the worker stopped")));
-
-        assert!(matches!(
-            report.current_context(),
-            CodecError::InvalidCodec { codec } if codec == "syslog_codec"
-        ));
-        assert!(matches!(
-            report.downcast_ref::<CodecContractError>(),
-            Some(CodecContractError::UnfoldingPanicked)
-        ));
-        assert_eq!(
-            format!("{report:#}"),
-            "codec 'syslog_codec' is incompatible: the payload's unfolding panicked behind the \
-             data-path semaphore: the worker stopped"
-        );
     }
 
     /// One field of an Avro codec fixture: its name, internal type and optionality, and the wire

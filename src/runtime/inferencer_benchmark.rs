@@ -25,8 +25,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     AckMode, Assignment, AssignmentTarget, ClusterNodeName, CreateInferencer, CreateSchema,
     DomainConfig, DomainName, DomainNodeRef, DomainPace, DomainStartPoint, DomainState,
-    DomainStatus, ErrorArms, FieldName, FlushPolicy, InferencerModelFingerprint,
-    InferencerStateBinding, InferencerStateInitial, InferencerTensorDeclaration,
+    DomainStatus, ErrorArms, FieldName, FlushPolicy, InferencerInputSource,
+    InferencerModelFingerprint, InferencerStateDeclaration, InferencerStateInitial,
+    InferencerStateInitialization, InferencerStateSave, InferencerTensorDeclaration,
     InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
     InferencerTensorRepresentation, InferencerTensorSchema, InferencerWorkingMemory, Model,
     ModelKind, ModelName, NodeParametrization, ParseAsType, ProcessorInputs, ProcessorOutput,
@@ -51,14 +52,28 @@ use crate::{
 pub(in crate::runtime) struct InferencerFixtureModel {
     /// The file under the fixture resource's `models/` directory.
     pub(in crate::runtime) file: &'static str,
+    /// What the branch's session keeps between runs.
+    pub(in crate::runtime) working_memory: InferencerWorkingMemory,
     /// The input relay's fields; every `INPUTS` mapping reads one of them by its tensor's name.
     pub(in crate::runtime) input_fields: Vec<(&'static str, ParseAsType)>,
     pub(in crate::runtime) inputs: Vec<(&'static str, Vec<InferencerTensorDimension>)>,
-    pub(in crate::runtime) state: Vec<(&'static str, &'static str, Vec<InferencerTensorDimension>)>,
+    /// Each carried field of the state schema `carried`, the model input that reads it whole, the
+    /// model output `SAVE` takes its next value from, and its fixed axes; every field starts as
+    /// zeros.
+    pub(in crate::runtime) state: Vec<CarriedFixtureField>,
     pub(in crate::runtime) outputs: Vec<(&'static str, Vec<InferencerTensorDimension>)>,
     /// Each route writes every output tensor to its own relay, under the tensor's name.
     pub(in crate::runtime) routes: Vec<(&'static str, FlushPolicy)>,
 }
+
+/// One carried field of a fixture inferencer: its name, the model input that reads it, the model
+/// output that holds its next value, and its fixed axes.
+pub(in crate::runtime) type CarriedFixtureField = (
+    &'static str,
+    &'static str,
+    &'static str,
+    Vec<InferencerTensorDimension>,
+);
 
 /// One unparametrized inferencer branch, its input relay schema, and a receiver downstream of each
 /// route's relay.
@@ -123,6 +138,8 @@ impl InferencerBranchFixture {
     /// Plan, bind and instantiate the inferencer `model` describes, as a published plan revision
     /// does, against a resource store holding the generated ONNX fixtures.
     pub(in crate::runtime) async fn new(model: InferencerFixtureModel) -> Self {
+        // The fixture's runtime stands for a node's, which loaded ONNX Runtime when it started.
+        crate::runtime::loaded_onnx_environment();
         let runtime = Runtime::new();
         let domain = name::<DomainName>("inference");
         runtime.sync_domains(&BTreeMap::from([(
@@ -276,26 +293,45 @@ impl InferencerBranchFixture {
             resource,
             resource_version: 1,
             file: format!("models/{}", model.file),
-            working_memory: InferencerWorkingMemory::Released,
+            working_memory: model.working_memory,
             inputs: model
                 .inputs
                 .iter()
                 .map(|(tensor, dimensions)| InferencerTensorMapping {
                     tensor: (*tensor).to_owned(),
                     schema: dense(dimensions.clone()),
-                    expression: input_field(tensor),
+                    source: InferencerInputSource::Expression(input_field(tensor)),
                 })
+                .chain(model.state.iter().map(|(field, input, _, dimensions)| {
+                    InferencerTensorMapping {
+                        tensor: (*input).to_owned(),
+                        schema: dense(dimensions.clone()),
+                        source: InferencerInputSource::State(name(field)),
+                    }
+                }))
                 .collect(),
-            state: model
-                .state
-                .iter()
-                .map(|(input, output, dimensions)| InferencerStateBinding {
-                    input: (*input).to_owned(),
-                    output: (*output).to_owned(),
-                    schema: dense(dimensions.clone()),
-                    initial: InferencerStateInitial::Zeros,
-                })
-                .collect(),
+            state: (!model.state.is_empty()).then(|| InferencerStateDeclaration {
+                schema: name("carried"),
+                initialize: model
+                    .state
+                    .iter()
+                    .map(|(field, ..)| InferencerStateInitialization {
+                        field: name(field),
+                        value: InferencerStateInitial::Zeros,
+                    })
+                    .collect(),
+                save: model
+                    .state
+                    .iter()
+                    .map(|(field, _, output, dimensions)| InferencerStateSave {
+                        field: name(field),
+                        output: InferencerTensorDeclaration {
+                            tensor: (*output).to_owned(),
+                            schema: dense(dimensions.clone()),
+                        },
+                    })
+                    .collect(),
+            }),
             output_schema: model
                 .outputs
                 .iter()
@@ -311,10 +347,13 @@ impl InferencerBranchFixture {
         });
         if !model.state.is_empty() {
             // Schedule application publishes the identity a stateful branch's replicated state is
-            // keyed by before any branch binds it; a fixture branch needs the same.
+            // keyed by, with the checkpoint lineage of the owner run the schedule committed, before
+            // any branch binds it; a fixture branch needs the same. Outside unit tests a branch
+            // opens no state whose lineage names no committed run, so the fixture names the first.
             runtime.publish_state_assignment(
                 DomainNodeRef::node_in(domain.clone(), ModelKind::Inferencer, processor.clone()),
                 super::ScheduledStateAssignment {
+                    checkpoint_lineage: nervix_models::CheckpointLineage::new(1),
                     identity: super::ScheduledStateIdentity {
                         schema_fingerprint: SchemaFingerprint::from_digest([1; 32]),
                         inferencer_model: Some(InferencerModelFingerprint::from_digest([2; 32])),
@@ -324,11 +363,33 @@ impl InferencerBranchFixture {
                 },
             );
         }
-        let specs = parametrized_node_specs_from_models(std::iter::once(PlannedModel {
-            kind: ModelKind::Inferencer,
-            identifier: processor.clone(),
-            model: inferencer,
-        }));
+        // The state schema the plan lays the carried fields out by, one field per carried tensor.
+        let carried = Model::Schema(CreateSchema {
+            labels: Default::default(),
+            name: name("carried"),
+            fields: model
+                .state
+                .iter()
+                .map(|(field, _, _, dimensions)| SchemaField {
+                    name: name(field),
+                    ty: dense(dimensions.clone()).message_type(),
+                    optional: false,
+                    sensitive: false,
+                })
+                .collect(),
+        });
+        let specs = parametrized_node_specs_from_models(
+            std::iter::once(PlannedModel {
+                kind: ModelKind::Schema,
+                identifier: name("carried"),
+                model: carried,
+            })
+            .chain(std::iter::once(PlannedModel {
+                kind: ModelKind::Inferencer,
+                identifier: processor.clone(),
+                model: inferencer,
+            })),
+        );
         let spec = specs
             .processors
             .first()
@@ -441,6 +502,9 @@ pub enum InferencerBenchmarkCase {
     Batched,
     /// A per-message model that carries `STATE`: `running_sum`.
     Stateful,
+    /// The model of [`Self::OneByOne`] in a session that retains its working memory, whose pool is
+    /// counted as it grows.
+    OneByOneRetained,
 }
 
 /// One inferencer branch whose single `FLUSH IMMEDIATE` route is drained after every admitted
@@ -463,17 +527,27 @@ impl InferencerBenchmark {
             )
         };
         let routes = vec![("scored", FlushPolicy::Immediate)];
+        let working_memory = match case {
+            InferencerBenchmarkCase::OneByOneRetained => InferencerWorkingMemory::Retained,
+            InferencerBenchmarkCase::OneByOne
+            | InferencerBenchmarkCase::Batched
+            | InferencerBenchmarkCase::Stateful => InferencerWorkingMemory::Released,
+        };
         let model = match case {
-            InferencerBenchmarkCase::OneByOne => InferencerFixtureModel {
-                file: "simple_score.onnx",
-                input_fields: vec![("features", pair())],
-                inputs: vec![("features", vec![fixed(2)])],
-                state: Vec::new(),
-                outputs: vec![("score", vec![fixed(1)])],
-                routes,
-            },
+            InferencerBenchmarkCase::OneByOne | InferencerBenchmarkCase::OneByOneRetained => {
+                InferencerFixtureModel {
+                    file: "simple_score.onnx",
+                    working_memory,
+                    input_fields: vec![("features", pair())],
+                    inputs: vec![("features", vec![fixed(2)])],
+                    state: Vec::new(),
+                    outputs: vec![("score", vec![fixed(1)])],
+                    routes,
+                }
+            }
             InferencerBenchmarkCase::Batched => InferencerFixtureModel {
                 file: "batch_score.onnx",
+                working_memory,
                 input_fields: vec![("features", pair()), ("mask", pair())],
                 inputs: vec![
                     ("features", vec![InferencerTensorDimension::Batch, fixed(2)]),
@@ -485,9 +559,10 @@ impl InferencerBenchmark {
             },
             InferencerBenchmarkCase::Stateful => InferencerFixtureModel {
                 file: "running_sum.onnx",
+                working_memory,
                 input_fields: vec![("features", pair())],
                 inputs: vec![("features", vec![fixed(2)])],
-                state: vec![("state_in", "state_out", vec![fixed(2)])],
+                state: vec![("total", "state_in", "state_out", vec![fixed(2)])],
                 outputs: vec![("score", vec![fixed(1)])],
                 routes,
             },
@@ -538,5 +613,120 @@ impl InferencerBenchmark {
 
     pub async fn stop(self) {
         self.fixture.stop().await;
+    }
+}
+
+/// Which load of a model one measurement makes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InferencerLoadCase {
+    /// The first branch of a model on a node, whose load loads the node's session of the model.
+    First,
+    /// A later branch of a model whose session the node already holds, which binds to it.
+    Later,
+}
+
+/// Branches of `table_score`, whose model holds a 4 MiB table, bound to its session as a branch's
+/// first batch binds it, for measuring what that batch waits for.
+pub struct InferencerLoadBenchmark {
+    runtime: Runtime,
+    prepared: Arc<super::inferencer::PreparedInference>,
+    identity: super::inferencer::ModelIdentity,
+    path: PathBuf,
+    metrics: crate::metrics::InferencerStateMetrics,
+    /// The node's sessions, which `_retained` keeps the table model's session in.
+    models: super::inferencer::LoadedModels,
+    _retained: super::inferencer::InferenceSession,
+    /// A node that holds no session of the table model, as a first load finds it.
+    unloaded: super::inferencer::LoadedModels,
+}
+
+impl InferencerLoadBenchmark {
+    pub async fn new() -> Self {
+        // The fixture's runtime stands for a node's, which loaded ONNX Runtime when it started.
+        crate::runtime::loaded_onnx_environment();
+        let runtime = Runtime::new();
+        let fixed = |size: u32| {
+            InferencerTensorDimension::Fixed(
+                std::num::NonZeroU32::new(size).verified("fixture axes are positive"),
+            )
+        };
+        let inputs = [crate::registry::InferencerMessageInputPlan {
+            tensor: "features".to_string(),
+            schema: dense(vec![fixed(2)]),
+            // A load reads no message, so nothing evaluates the mapping.
+            expression: nervix_models::Expression::Literal(nervix_models::Literal::Null),
+        }];
+        let outputs = [InferencerTensorDeclaration {
+            tensor: "score".to_string(),
+            schema: dense(vec![fixed(1)]),
+        }];
+        let prepared = super::inferencer::PreparedInference::prepare(
+            runtime.executor(),
+            super::inferencer::PreparedInferenceInit {
+                inputs: &inputs,
+                outputs: &outputs,
+                mode: nervix_models::InferencerExecutionMode::PerMessage,
+                working_memory: InferencerWorkingMemory::Released,
+                state: None,
+                udfs: None,
+                vm_settings: nervix_vm::VmSettings::default(),
+            },
+        )
+        .await
+        .assured("the table model's definition prepares");
+        let prepared = Arc::new(prepared);
+        let domain: DomainName = name("benchmark");
+        let identity = super::inferencer::ModelIdentity {
+            resource: ResourceId::new(domain.clone(), name("inference"), 1),
+            file: "models/table_score.onnx".to_string(),
+        };
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/onnx")
+            .join("table_score.onnx");
+        let metrics = runtime.inner.metrics.inferencer_state_metrics(
+            &domain,
+            &name("scoring"),
+            Unit::SINGLE,
+            None,
+        );
+        let models = super::inferencer::LoadedModels::new(runtime.executor().held_memory());
+        let mut retained = super::inferencer::InferenceSession::new(None, metrics.clone());
+        retained
+            .load(runtime.executor(), &models, &identity, &path, &prepared)
+            .await
+            .assured("`just generate-test-onnx` wrote the table model");
+        let unloaded = super::inferencer::LoadedModels::new(runtime.executor().held_memory());
+        Self {
+            runtime,
+            prepared,
+            identity,
+            path,
+            metrics,
+            models,
+            _retained: retained,
+            unloaded,
+        }
+    }
+
+    /// Binds one branch as `case` says and ends it. The first branch of a model loads the node's
+    /// session of it, which its end releases again; a later branch leaves the session the fixture
+    /// keeps.
+    pub async fn load(&self, case: InferencerLoadCase) {
+        let models = match case {
+            InferencerLoadCase::First => &self.unloaded,
+            InferencerLoadCase::Later => &self.models,
+        };
+        let mut session = super::inferencer::InferenceSession::new(None, self.metrics.clone());
+        session
+            .load(
+                self.runtime.executor(),
+                models,
+                &self.identity,
+                &self.path,
+                &self.prepared,
+            )
+            .await
+            .assured("the table model loads");
+        drop(session);
     }
 }

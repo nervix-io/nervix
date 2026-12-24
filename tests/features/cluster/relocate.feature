@@ -3,7 +3,7 @@ Feature: Relocating runtime nodes onto a named cluster node
   @ownership-state-handoff
   Scenario: Immediate materialized relay relocation transfers the final owner state
     Given runtime replication is configured with replica count 1 and snapshot interval "1h"
-    And runtime state replica polling is paused
+    And runtime state replicas skip their first synchronization
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     When these Plexus commands are executed on the leader node
@@ -30,7 +30,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
       START;
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      DESCRIBE RELAY moving_state;
       """
     Then the last command output owner is saved as placeholder "state_owner"
     And the first replica in the last command output is saved as placeholder "state_destination"
@@ -143,7 +143,7 @@ Feature: Relocating runtime nodes onto a named cluster node
   @ownership-state-handoff
   Scenario: A persisted owner checkpoint promptly wakes its replica
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
-    And runtime state replica polling is paused
+    And runtime state replicas skip their first synchronization
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     When these Plexus commands are executed on the leader node
@@ -170,7 +170,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
       START;
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      DESCRIBE RELAY moving_state;
       """
     Then the last command output owner is saved as placeholder "state_owner"
     And the first replica in the last command output is saved as placeholder "state_replica"
@@ -1086,7 +1086,24 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       {"tenant":"acme","transaction_id":"txn-2","amount":11}
       """
-    Then the relay subscription does not receive a payload within "15s"
+    # The ingestor handed relay inbound five rows by now, and the relay counts a row once it takes it.
+    # While that count stays at the three rows sent before the move, both of these wait at its hold.
+    Then node "node-1" observability metric "nervix_messages_total" with labels eventually equals 5
+      """
+      domain="{{domain}}"
+      target_kind="INGESTOR"
+      target="ingestor_txns"
+      direction="sent"
+      relay="inbound"
+      """
+    And the ownership handoff commit pause for domain "{{domain}}" is still held after 3 entity gate deadlines
+    And node "node-1" observability metric "nervix_messages_total" with labels eventually equals 3
+      """
+      domain="{{domain}}"
+      target_kind="RELAY"
+      target="inbound"
+      direction="received"
+      """
     When the ownership handoff commit pause for domain "{{domain}}" is released
     Then the background Plexus execution succeeds
     And the last command output contains
@@ -1094,7 +1111,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       relocated 1 of 1 execution unit(s) onto node 'node-2'
       """
     And within "30s" node "node-1" eventually reports status containing "- domain={{domain}} kind=deduplicator name=dedup_txns owner=node-2"
-    And within "30s" the relay subscription receives payloads containing all fragments
+    And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
       {"amount":21,"tenant":"beta","transaction_id":"txn-2"} | key={"tenant":"beta"}
       {"amount":11,"tenant":"acme","transaction_id":"txn-2"} | key={"tenant":"acme"}
@@ -1124,20 +1141,27 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       {"tenant":"beta","transaction_id":"txn-3","amount":22}
       """
-    Then within "15s" the relay subscription receives payloads
+    # A branch keeps its rows in order, so a repeated row that passed late arrives before its txn-3.
+    Then within "15s" the relay subscription receives exactly one payload for each fragment set
       """
-      {"amount":12,"tenant":"acme","transaction_id":"txn-3"}
-      {"amount":22,"tenant":"beta","transaction_id":"txn-3"}
+      {"amount":12,"tenant":"acme","transaction_id":"txn-3"} | key={"tenant":"acme"}
+      {"amount":22,"tenant":"beta","transaction_id":"txn-3"} | key={"tenant":"beta"}
       """
 
   # Leadership moves after the destination confirmed its copy of the deduplicator's state and before
   # the coordinator commits the move. The new leader ends the hold that the former leader's move
   # left, and runs the relocation again itself. The former leader's commit, released only afterwards,
   # must not install its copy: the deduplicator keeps every key it saw, wherever it ran.
+  #
+  # The new leader asks the other nodes to hold the deduplicator as soon as it leads. Node-2 has not
+  # learned of the election when that request reaches it, and it still keeps the former leader's hold
+  # until it catches up. It waits until it sees the new leader, and then, as the move's destination,
+  # until the new leader's reconciliation has ended the former hold, instead of refusing either. The
+  # gate deadline leaves room for those waits, so the operator's relocation still completes.
   @ownership-state-handoff @shutdown_qualification @slots_4
   Scenario: A relocation whose leader loses its leadership before the commit loses no key the deduplicator saw
     Given runtime replication is configured with replica count 0 and snapshot interval "10m"
-    And entity gate deadline is configured as "5s"
+    And entity gate deadline is configured as "30s"
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     And the leader node is configured with these Plexus commands
@@ -1224,7 +1248,12 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       {"tenant":"acme","transaction_id":"txn-2","amount":11}
       """
+    Given a planned move's request for its hold in domain "{{domain}}" pauses when it reaches node "node-2"
+    When consensus connectivity for node "node-2" is blocked
     And leadership is transferred from node "node-1" to node "node-3"
+    Then the planned move's request for its hold in domain "{{domain}}" is paused on node "node-2"
+    When the planned move's paused request for its hold in domain "{{domain}}" goes on at node "node-2"
+    And consensus connectivity for node "node-2" is restored
     Then within "60s" the relay subscription receives payloads containing all fragments
       """
       {"amount":21,"tenant":"beta","transaction_id":"txn-2"} | key={"tenant":"beta"}
@@ -1416,7 +1445,7 @@ Feature: Relocating runtime nodes onto a named cluster node
   @ownership-state-handoff
   Scenario: Owner loss promotes a replica with visible unverified state
     Given runtime replication is configured with replica count 1 and snapshot interval "100ms"
-    And runtime state replica polling is paused
+    And runtime state replicas skip their first synchronization
     And the production sticky scheduler is configured
     And a 3 node nervix cluster is started
     When these Plexus commands are executed on the leader node
@@ -1443,7 +1472,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         SET tenant = message.tenant
         FLUSH IMMEDIATE;
       START;
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      DESCRIBE RELAY moving_state;
       """
     Then the last command output owner is saved as placeholder "failed_state_owner"
     And the first replica in the last command output is saved as placeholder "promoted_state_replica"
@@ -1486,7 +1515,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       CREATE RELAY moving_state SCHEMA state_event PARAMETRIZED BY by_tenant
         WITH MATERIALIZED STATE LAST BY TIMESTAMP;
       START;
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      DESCRIBE RELAY moving_state;
       """
     Then the last command output owner is saved as placeholder "failed_state_owner"
     And a node other than placeholder "failed_state_owner" is saved as placeholder "surviving_node"
@@ -1495,7 +1524,7 @@ Feature: Relocating runtime nodes onto a named cluster node
     And within "20s" node "{{surviving_node}}" eventually reports scheduled "relay" "moving_state" owner different from placeholder "failed_state_owner"
     When these Plexus commands are executed through the client on node "{{surviving_node}}"
       """
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      SHOW RELAY moving_state MATERIALIZED STATE record;
       """
     Then the last command output contains
       """
@@ -2705,7 +2734,7 @@ Feature: Relocating runtime nodes onto a named cluster node
         SET source = relay_state.moving_state.source
         FLUSH IMMEDIATE;
       START;
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      DESCRIBE RELAY moving_state;
       """
     Then the last command output owner is saved as placeholder "state_owner"
     And the first replica in the last command output is saved as placeholder "state_replica"
@@ -2760,7 +2789,7 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
     When these Plexus commands are executed on the active session
       """
-      SHOW RELAY moving_state MATERIALIZED STATE;
+      DESCRIBE RELAY moving_state;
       """
     Then the last command output owner equals placeholder "state_replica"
     And the last command output contains

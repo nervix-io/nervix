@@ -4,10 +4,11 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The subject of a claim between two units of one entity, the claim exchange (a
-//!   release followed by a forget) with its typed outcomes, the catalog shard a claimant reads from
-//!   each unit of its entity, the holdings a node reports for a parametrizer's transition, and the
-//!   drain question through which the leader waits for a node's units to settle.
+//! - **Owns.** The subject of a claim between two units of one entity, the claim exchange (the
+//!   release of one key, followed by a forget that can name several) with its typed outcomes, the
+//!   catalog shard a claimant reads from each unit of its entity, the two requests that carry a
+//!   claim on streams of its own, the holdings a node reports for a parametrizer's transition, and
+//!   the drain question through which the leader waits for a node's units to settle.
 //! - **Depends on.** The vocabulary a unit, a key and an epoch name, the runtime state envelopes,
 //!   the coordination identity a drain question carries, and the typed request contract.
 //! - **Must not know.** How a runtime parks input, stops a branch, stores the state it moves or
@@ -25,13 +26,15 @@ use std::collections::BTreeSet;
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    BranchKeyFingerprint, CoordinationIdentity, DomainName, NodeRef, NodeUnitRef, ParametrizerName,
-    PartitionEpochNumber, RemoteRuntimeRecordMetadata, Timestamp, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, CoordinationIdentity, DomainName, HolderStart, ModelKind, NodeRef,
+    NodeUnitRef, ParametrizerName, PartitionEpochNumber, RemoteRuntimeRecordMetadata, Timestamp,
+    Unit, UnitPartitionCounts,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{
-    InterconnectRequest, RemoteOperationFailure, RequestSubquota,
+    BranchPartitionSubject, InterconnectRequest, PoolClass, RemoteOperationFailure,
+    RemoteOperationSubject, RequestAnswer, RequestSubquota,
     runtime_state::{StatePlacementEnvelope, StateSnapshotEnvelope},
 };
 
@@ -40,7 +43,7 @@ use crate::{
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PartitionClaimSubject {
     pub domain: DomainName,
-    /// The processor or relay whose units the key moves between.
+    /// The parametrizer, processor or relay whose units the key moves between.
     pub entity: NodeRef,
     pub epoch: PartitionEpochNumber,
     /// The unit that may hold the key under the previous count.
@@ -49,12 +52,28 @@ pub struct PartitionClaimSubject {
     pub claimant: Unit,
 }
 
-/// One step of a claim. A holder keeps the key's state after releasing it, until the claimant
-/// installed it and asks the holder to forget it, so neither side's failure loses the state.
-#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub enum PartitionClaimStep {
-    Release,
-    Forget,
+impl PartitionClaimSubject {
+    /// The partition that may hold the key, when the key's branch moves between the partitions of a
+    /// parametrizer.
+    pub fn held_partition(&self) -> Option<BranchPartitionSubject> {
+        if self.entity.kind != ModelKind::Parametrizer {
+            return None;
+        }
+        Some(BranchPartitionSubject {
+            domain: self.domain.clone(),
+            parametrizer: ParametrizerName::from(&self.entity.identifier),
+            unit: self.holder,
+            epoch: self.epoch,
+        })
+    }
+
+    /// The entity the key moves within, as a refusal of the claim names it.
+    pub fn operation(&self) -> RemoteOperationSubject {
+        RemoteOperationSubject::Entity {
+            domain: self.domain.clone(),
+            entity: self.entity.clone(),
+        }
+    }
 }
 
 /// One checkpoint of a released key's state, as its holder persisted it. Its bytes travel through
@@ -91,16 +110,21 @@ pub enum ReleasedKey {
     Row(ReleasedRow),
 }
 
+/// What a holding unit answers a release with.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum PartitionClaimOutcome {
     /// The holding unit holds no state for the key: it expired there or never reached it.
     NotHeld,
-    Released(ReleasedKey),
-    Forgotten,
+    Released {
+        key: ReleasedKey,
+        /// The start under which the holding unit released the key. A unit that starts anew before
+        /// it was asked to forget the key holds it unreleased again.
+        start: HolderStart,
+    },
 }
 
-/// One key of a catalog page: its fingerprint, which orders the shard, and its fields, which name
-/// the key in a claim.
+/// One key of a catalog page or of a forget: its fingerprint, which orders a catalog shard, and its
+/// fields, which name the key in a claim.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct PartitionCatalogKey {
     pub fingerprint: BranchKeyFingerprint,
@@ -124,7 +148,9 @@ pub struct UnitPartitionHoldings {
     pub counts: UnitPartitionCounts,
 }
 
-/// What one unit's owner is asked about a parametrizer's partition transition.
+/// What one unit's owner is asked about the keys it holds for another unit during a parametrizer's
+/// partition transition. It travels as a [`BranchClaimRequest`] or a [`StateClaimRequest`],
+/// depending on what the units hold.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum PartitionTransitionRequest {
     /// Locate one demanded key when the external publisher's partitioner is unknown. This never
@@ -133,11 +159,19 @@ pub enum PartitionTransitionRequest {
         subject: PartitionClaimSubject,
         fingerprint: BranchKeyFingerprint,
     },
-    /// Release or forget one key at its holding unit.
-    Claim {
+    /// Release one key at its holding unit. The holder keeps the key's state until it is asked to
+    /// forget it, so neither side's failure loses the state.
+    Release {
         subject: PartitionClaimSubject,
         key: nervix_models::RemoteBranchKey,
-        step: PartitionClaimStep,
+    },
+    /// Forget keys at their holding unit, once the claimant has stored what it installed of each.
+    /// The holder confirms all of them at once, and only when its own node has stored that it
+    /// gave them away, so no restart of it brings back a key whose forget it confirmed. One save
+    /// there can serve every key of a request, which is why a request can name several.
+    Forget {
+        subject: PartitionClaimSubject,
+        keys: Vec<PartitionCatalogKey>,
     },
     /// The keys one holding unit holds that land in the claimant's unit, after the cursor a
     /// previous page returned.
@@ -145,21 +179,43 @@ pub enum PartitionTransitionRequest {
         subject: PartitionClaimSubject,
         after: Option<BranchKeyFingerprint>,
     },
-    /// The keys every unit of the parametrizer's entities this node owns still holds outside their
-    /// partition, and the keys each claimed in the epoch.
-    Holdings {
-        domain: DomainName,
-        parametrizer: ParametrizerName,
-        epoch: PartitionEpochNumber,
-    },
 }
+
+impl PartitionTransitionRequest {
+    /// The class its answer travels in, whose payload limit bounds a catalog page.
+    pub const CLASS: PoolClass = PoolClass::Commands;
+
+    /// The two units the request concerns, whatever it asks the holding one.
+    pub fn subject(&self) -> &PartitionClaimSubject {
+        match self {
+            Self::Locate { subject, .. }
+            | Self::Release { subject, .. }
+            | Self::Forget { subject, .. }
+            | Self::CatalogShard { subject, .. } => subject,
+        }
+    }
+}
+
+/// Asks the owner of one parametrizer partition for another. The partition that asks keeps
+/// placements waiting meanwhile, and the one that answers may first tell its followers. So these
+/// claims have Commands streams of their own, which neither placements nor publications can hold.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct BranchClaimRequest(pub PartitionTransitionRequest);
+
+/// Asks one unit of a processor or a materialized relay for another. A processor answers once the
+/// key's branch has finished the work it holds, which may be reporting its activity to a
+/// partition's owner, and both kinds of unit confirm a forget only after a save. So these claims
+/// have Commands streams of their own, and leave the reports and whatever those wait for theirs.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct StateClaimRequest(pub PartitionTransitionRequest);
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum PartitionTransitionAnswer {
     Located(Option<PartitionKeyLocation>),
     Claim(PartitionClaimOutcome),
+    /// The holding unit gave up every key the forget named, and its node has stored that.
+    Forgotten,
     CatalogShard(PartitionCatalogShard),
-    Holdings(Vec<UnitPartitionHoldings>),
 }
 
 /// The admitted origin of a retained copy, used to select the newest installed claimant when
@@ -172,6 +228,21 @@ pub struct PartitionKeyLocation {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct PartitionTransitionResponse {
     pub result: Result<PartitionTransitionAnswer, RemoteOperationFailure>,
+}
+
+/// Asks a node for the keys every unit of the parametrizer's entities it owns still holds outside
+/// their partition, and the keys each claimed in the epoch.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartitionHoldingsRequest {
+    pub domain: DomainName,
+    pub parametrizer: ParametrizerName,
+    pub epoch: PartitionEpochNumber,
+}
+
+/// The holdings each unit the asked node owns publishes in the asked epoch.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartitionHoldingsResponse {
+    pub units: Vec<UnitPartitionHoldings>,
 }
 
 /// Asks the node that runs some of a parametrizer's keyed units to answer once each of them
@@ -220,11 +291,91 @@ impl PartitionTransitionDrainStatus {
     }
 }
 
-impl InterconnectRequest for PartitionTransitionRequest {
+impl InterconnectRequest for BranchClaimRequest {
     type Response = PartitionTransitionResponse;
 
-    const NAME: &'static str = "partition_transition";
+    const NAME: &'static str = "branch_claim";
+    const CLASS: PoolClass = PartitionTransitionRequest::CLASS;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::BranchClaim;
+}
+
+impl InterconnectRequest for StateClaimRequest {
+    type Response = PartitionTransitionResponse;
+
+    const NAME: &'static str = "state_claim";
+    const CLASS: PoolClass = PartitionTransitionRequest::CLASS;
+    const SUBQUOTA: RequestSubquota = RequestSubquota::StateClaim;
+}
+
+impl InterconnectRequest for PartitionHoldingsRequest {
+    type Response = PartitionHoldingsResponse;
+
+    const NAME: &'static str = "partition_holdings";
     const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+}
+
+/// What one unit of a branch-keyed entity publishes about its part of a partition transition on
+/// the answering node.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum UnitHoldingsRevision {
+    /// The node publishes no holdings of the unit: no owner of it there runs its part yet.
+    Unpublished,
+    /// The node publishes holdings of the unit at `revision`, which every registration and
+    /// publication of a unit's holdings on that node advances.
+    Published { revision: u64 },
+}
+
+/// One holding unit a [`PartitionHoldingsAwaitedRequest`] names, with what the asking node last
+/// learned of its holdings.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AwaitedUnitHoldings {
+    pub domain: DomainName,
+    pub entity: NodeRef,
+    pub unit: Unit,
+    /// What the asking node learned of the unit's holdings; absent when it learned nothing yet,
+    /// which the node answers at once.
+    pub known: Option<UnitHoldingsRevision>,
+}
+
+/// Asks the addressed node to answer once the holdings one of `units` publishes differ from what
+/// the asking node learned of them, at once when they do now.
+///
+/// A claimant whose step a holder refused as not ready, or that found indistinguishable copies of
+/// a key among holders, waits for the holders' holdings to change before it takes the step again.
+/// Its node keeps at most one such request outstanding to each node that owns a holder, naming
+/// every such unit, so the waits hold one shared command slot per pair of nodes however many steps
+/// wait. The request has no deadline of its own: like every typed request it ends with its
+/// answer, with the asking node that withdraws it, or when liveness or membership end the peer.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartitionHoldingsAwaitedRequest {
+    pub units: Vec<AwaitedUnitHoldings>,
+}
+
+/// One unit of a [`PartitionHoldingsAwaitedRequest`] whose holdings differ from what the request
+/// named, as the answering node publishes them.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChangedUnitHoldings {
+    pub domain: DomainName,
+    pub entity: NodeRef,
+    pub unit: Unit,
+    pub holdings: UnitHoldingsRevision,
+}
+
+/// The units of a [`PartitionHoldingsAwaitedRequest`] whose holdings changed. Empty when the
+/// answering node stops before any changed, so the asking node asks its next run instead.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartitionHoldingsAwaitedResponse {
+    pub changed: Vec<ChangedUnitHoldings>,
+}
+
+impl InterconnectRequest for PartitionHoldingsAwaitedRequest {
+    type Response = PartitionHoldingsAwaitedResponse;
+
+    const NAME: &'static str = "partition_holdings_awaited";
+    // The answer waits for as long as the awaited holdings do not change, so it takes a shared
+    // slot and never one kept for a short exchange.
+    const SUBQUOTA: RequestSubquota = RequestSubquota::Shared;
+    const ANSWER: RequestAnswer = RequestAnswer::Held;
 }
 
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
@@ -232,12 +383,13 @@ mod properties {
     use meticulous::ResultExt as _;
     use nervix_execution::Executor;
     use nervix_models::{
-        ModelKind, ModelName, RemoteRuntimeField, RemoteRuntimeValue, SchemaFingerprint,
+        CheckpointLineage, ClusterNodeName, ModelKind, ModelName, RemoteRuntimeField,
+        RemoteRuntimeValue, SchemaFingerprint,
     };
 
     use super::*;
     use crate::{
-        RemoteOperationSubject, RkyvMessage, RuntimeState,
+        RkyvMessage, RuntimeState,
         runtime_state::{StatePlacementEnvelope, StateSnapshotEnvelope},
     };
 
@@ -260,6 +412,8 @@ mod properties {
         keys: u8,
         row: Vec<u8>,
         last_page: bool,
+        lineage: u64,
+        sequence: u64,
     }
 
     impl ClaimWireCase {
@@ -284,27 +438,31 @@ mod properties {
                 value: RemoteRuntimeValue::I64(self.value),
             }]
             .into_boxed_slice();
-            let origin =
-                (!self.keys.is_multiple_of(2)).then(|| nervix_models::InheritedPartitionOrigin {
-                    partition: nervix_models::ExternalPartition::new(self.holder),
-                    epoch: self.subject().epoch,
-                    unit: self.subject().holder,
-                });
-            nervix_models::RemoteBranchKey::parametrized(fields, origin)
+            nervix_models::RemoteBranchKey::parametrized(fields, self.origin())
+        }
+
+        fn origin(&self) -> Option<nervix_models::InheritedPartitionOrigin> {
+            (!self.keys.is_multiple_of(2)).then(|| nervix_models::InheritedPartitionOrigin {
+                partition: nervix_models::ExternalPartition::new(self.holder),
+                epoch: self.subject().epoch,
+                unit: self.subject().holder,
+            })
         }
 
         fn requests(&self) -> Vec<PartitionTransitionRequest> {
             let fingerprint = BranchKeyFingerprint::new(self.fingerprint);
             vec![
-                PartitionTransitionRequest::Claim {
+                PartitionTransitionRequest::Locate {
                     subject: self.subject(),
-                    key: self.key(),
-                    step: PartitionClaimStep::Release,
+                    fingerprint,
                 },
-                PartitionTransitionRequest::Claim {
+                PartitionTransitionRequest::Release {
                     subject: self.subject(),
                     key: self.key(),
-                    step: PartitionClaimStep::Forget,
+                },
+                PartitionTransitionRequest::Forget {
+                    subject: self.subject(),
+                    keys: self.named_keys(),
                 },
                 PartitionTransitionRequest::CatalogShard {
                     subject: self.subject(),
@@ -314,13 +472,45 @@ mod properties {
                     subject: self.subject(),
                     after: Some(fingerprint),
                 },
-                PartitionTransitionRequest::Holdings {
-                    domain: self.subject().domain,
-                    parametrizer: ParametrizerName::parse("by_tenant")
-                        .assured("the parametrizer name is valid"),
-                    epoch: self.subject().epoch,
-                },
             ]
+        }
+
+        /// Up to three named keys, as a catalog page and a forget carry them.
+        fn named_keys(&self) -> Vec<PartitionCatalogKey> {
+            let mut keys = Vec::new();
+            for index in 0..self.keys % 4 {
+                let mut fingerprint = self.fingerprint;
+                fingerprint[0] = index;
+                keys.push(PartitionCatalogKey {
+                    fingerprint: BranchKeyFingerprint::new(fingerprint),
+                    key: self.key(),
+                });
+            }
+            keys
+        }
+
+        fn holdings_request(&self) -> PartitionHoldingsRequest {
+            PartitionHoldingsRequest {
+                domain: self.subject().domain,
+                parametrizer: ParametrizerName::parse("by_tenant")
+                    .assured("the parametrizer name is valid"),
+                epoch: self.subject().epoch,
+            }
+        }
+
+        fn holdings(&self) -> PartitionHoldingsResponse {
+            PartitionHoldingsResponse {
+                units: vec![UnitPartitionHoldings {
+                    entity: self.subject().entity,
+                    unit: Unit::partition(self.holder),
+                    counts: UnitPartitionCounts {
+                        held: self.held,
+                        claiming: self.claiming,
+                        waiting: self.waiting,
+                        claimed: self.claimed,
+                    },
+                }],
+            }
         }
 
         fn answers(&self) -> Vec<Result<PartitionTransitionAnswer, RemoteOperationFailure>> {
@@ -340,67 +530,109 @@ mod properties {
                     branch_key: self.key(),
                 },
                 snapshot: StateSnapshotEnvelope {
+                    lineage: CheckpointLineage::new(0),
                     lsm: self.lsm,
                     length: self.length,
                     digest: self.fingerprint,
                 },
             };
-            let mut keys = Vec::new();
-            for index in 0..self.keys % 4 {
-                let mut fingerprint = self.fingerprint;
-                fingerprint[0] = index;
-                keys.push(PartitionCatalogKey {
-                    fingerprint: BranchKeyFingerprint::new(fingerprint),
-                    key: self.key(),
-                });
-            }
             let next = if self.last_page {
                 None
             } else {
                 Some(BranchKeyFingerprint::new(self.fingerprint))
             };
+            let start = HolderStart {
+                lineage: CheckpointLineage::new(self.lineage),
+                sequence: self.sequence,
+            };
             vec![
+                Ok(PartitionTransitionAnswer::Located(None)),
+                Ok(PartitionTransitionAnswer::Located(Some(
+                    PartitionKeyLocation {
+                        origin: self.origin(),
+                    },
+                ))),
                 Ok(PartitionTransitionAnswer::Claim(
                     PartitionClaimOutcome::NotHeld,
                 )),
+                Ok(PartitionTransitionAnswer::Forgotten),
                 Ok(PartitionTransitionAnswer::Claim(
-                    PartitionClaimOutcome::Forgotten,
+                    PartitionClaimOutcome::Released {
+                        key: ReleasedKey::Row(ReleasedRow {
+                            batch: self.row.clone(),
+                            metadata,
+                        }),
+                        start,
+                    },
                 )),
                 Ok(PartitionTransitionAnswer::Claim(
-                    PartitionClaimOutcome::Released(ReleasedKey::Row(ReleasedRow {
-                        batch: self.row.clone(),
-                        metadata,
-                    })),
-                )),
-                Ok(PartitionTransitionAnswer::Claim(
-                    PartitionClaimOutcome::Released(ReleasedKey::Branch(ReleasedBranch {
-                        incarnation: self.incarnation,
-                        last_activity: Timestamp::from_unix_nanos(self.watermark),
-                        checkpoints: vec![checkpoint],
-                    })),
+                    PartitionClaimOutcome::Released {
+                        key: ReleasedKey::Branch(ReleasedBranch {
+                            incarnation: self.incarnation,
+                            last_activity: Timestamp::from_unix_nanos(self.watermark),
+                            checkpoints: vec![checkpoint],
+                        }),
+                        start,
+                    },
                 )),
                 Ok(PartitionTransitionAnswer::CatalogShard(
-                    PartitionCatalogShard { keys, next },
-                )),
-                Ok(PartitionTransitionAnswer::Holdings(vec![
-                    UnitPartitionHoldings {
-                        entity: self.subject().entity,
-                        unit: Unit::partition(self.holder),
-                        counts: UnitPartitionCounts {
-                            held: self.held,
-                            claiming: self.claiming,
-                            waiting: self.waiting,
-                            claimed: self.claimed,
-                        },
+                    PartitionCatalogShard {
+                        keys: self.named_keys(),
+                        next,
                     },
-                ])),
+                )),
                 Err(RemoteOperationFailure::not_ready(
                     RemoteOperationSubject::Entity {
                         domain: self.subject().domain,
                         entity: self.subject().entity,
                     },
                 )),
+                Err(RemoteOperationFailure::not_ready(
+                    RemoteOperationSubject::moving_unit(
+                        &self.subject().domain,
+                        NodeUnitRef::new(self.subject().entity, Unit::partition(self.holder)),
+                        &ClusterNodeName::parse("node-1").assured("a fixed node name is valid"),
+                    ),
+                )),
             ]
+        }
+    }
+
+    impl ClaimWireCase {
+        /// The question about holding units' holdings and its answer, which an owner that stops
+        /// leaves empty.
+        fn holdings_awaited(
+            &self,
+        ) -> (
+            PartitionHoldingsAwaitedRequest,
+            PartitionHoldingsAwaitedResponse,
+        ) {
+            let subject = self.subject();
+            let published = UnitHoldingsRevision::Published { revision: self.lsm };
+            let known = match self.keys % 3 {
+                0 => None,
+                1 => Some(UnitHoldingsRevision::Unpublished),
+                _ => Some(published),
+            };
+            let request = PartitionHoldingsAwaitedRequest {
+                units: vec![AwaitedUnitHoldings {
+                    domain: subject.domain.clone(),
+                    entity: subject.entity.clone(),
+                    unit: Unit::partition(self.holder),
+                    known,
+                }],
+            };
+            let changed = if self.last_page {
+                Vec::new()
+            } else {
+                vec![ChangedUnitHoldings {
+                    domain: subject.domain,
+                    entity: subject.entity,
+                    unit: Unit::partition(self.holder),
+                    holdings: published,
+                }]
+            };
+            (request, PartitionHoldingsAwaitedResponse { changed })
         }
     }
 
@@ -408,7 +640,7 @@ mod properties {
     where
         M: RkyvMessage + Clone + std::fmt::Debug + PartialEq,
     {
-        let class = <PartitionTransitionRequest as InterconnectRequest>::CLASS;
+        let class = PartitionTransitionRequest::CLASS;
         let limit = class.payload_limit(executor);
         let (bytes, charge) = message
             .clone()
@@ -424,8 +656,10 @@ mod properties {
     }
 
     /// Every request and answer of the claim exchange keeps its complete value through the
-    /// production wire codec of its class: every claim step, catalog cursor and holdings request,
-    /// and every claim outcome, catalog page and holdings answer, including a refusal.
+    /// production wire codec of its class: every lookup, release, forget and catalog cursor under
+    /// either kind of claim, every location, claim outcome with the start that released a key,
+    /// confirmed forget and catalog page, including a refusal, the holdings question with its
+    /// answer, and the held question about holding units' holdings with its answer.
     #[test]
     fn bolero_partition_transition_messages_round_trip() {
         let runtime = nervix_primitives::runtime::Builder::new_current_thread()
@@ -441,12 +675,18 @@ mod properties {
                     let executor = Executor::default();
                     for request in case.requests() {
                         nervix_primitives::task::consume_budget().await;
-                        assert_round_trip(&executor, request).await;
+                        assert_round_trip(&executor, BranchClaimRequest(request.clone())).await;
+                        assert_round_trip(&executor, StateClaimRequest(request)).await;
                     }
                     for result in case.answers() {
                         nervix_primitives::task::consume_budget().await;
                         assert_round_trip(&executor, PartitionTransitionResponse { result }).await;
                     }
+                    assert_round_trip(&executor, case.holdings_request()).await;
+                    assert_round_trip(&executor, case.holdings()).await;
+                    let (awaited, answered) = case.holdings_awaited();
+                    assert_round_trip(&executor, awaited).await;
+                    assert_round_trip(&executor, answered).await;
                     let snapshot = executor.snapshot();
                     assert_eq!(snapshot.management_memory.reserved_bytes, 0);
                     assert_eq!(snapshot.bulk_memory.reserved_bytes, 0);

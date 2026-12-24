@@ -28,7 +28,8 @@ use nervix_connector::{
     RowRequestDivision, RowRequestPart,
 };
 use nervix_models::{
-    ConnectorOutcome, ExternalErrorCode, ExternalResponseCode, OTEL_EXPORT_STATUS_CODES, Timestamp,
+    ConnectorOutcome, ExternalErrorCode, ExternalResponseCode, OTEL_EXPORT_STATUS_CODES,
+    PayloadSizeLimit, Timestamp,
 };
 use opentelemetry_proto::tonic::{
     collector::{
@@ -39,13 +40,11 @@ use opentelemetry_proto::tonic::{
 };
 use prost::Message as _;
 use reqwest::StatusCode;
+use thiserror::Error;
 use tonic::Code as GrpcCode;
 use tracing::debug;
 
-use super::{
-    OtelExportRequest, OtelExportService, OtlpEncoder, misconfigured, publish_failure_after,
-    request_memory::RequestMemory,
-};
+use super::{OtelExportRequest, OtelExportService, OtlpEncoder, request_memory::RequestMemory};
 
 /// A status other than success an OTLP receiver answered an Export request with, and the wait its
 /// answer asked for, if it asked for one.
@@ -111,6 +110,80 @@ impl fmt::Display for OtlpStatus {
     }
 }
 
+/// An answer other than success that ends the write it answers, holding the status the receiver
+/// answered with: the receiver asks for the request again, or refuses it in a way no resend
+/// changes.
+#[derive(Debug, Error)]
+pub(super) enum OtlpAnswerError {
+    #[error("OTEL HTTP export returned status {status}")]
+    HttpRetry { status: StatusCode },
+    #[error("OTEL gRPC export failed with {code}")]
+    GrpcRetry { code: GrpcCode },
+    #[error("OTEL HTTP export returned non-retryable status {status}")]
+    HttpRefused { status: StatusCode },
+    #[error("OTEL gRPC export failed with non-retryable {code}")]
+    GrpcRefused { code: GrpcCode },
+    /// A `413` for a request of `members` records: the emitter's requests are larger than the
+    /// receiver takes in one request.
+    #[error(
+        "OTEL HTTP export of {members} records returned non-retryable status {}: the receiver \
+         takes less than BATCH MAX SIZE {max_size} in one request",
+        StatusCode::PAYLOAD_TOO_LARGE
+    )]
+    TooLarge {
+        members: NonZeroUsize,
+        max_size: PayloadSizeLimit,
+    },
+}
+
+impl OtlpAnswerError {
+    /// The receiver asks for the request again: what `status` says when its outcome is transient.
+    fn transient(status: OtlpStatus) -> Self {
+        match status {
+            OtlpStatus::Http(status) => Self::HttpRetry { status },
+            OtlpStatus::Grpc(code) => Self::GrpcRetry { code },
+        }
+    }
+
+    /// The receiver refuses the request as the emitter is configured: what `status` says when
+    /// its outcome is a misconfiguration.
+    fn misconfiguration(status: OtlpStatus) -> Self {
+        match status {
+            OtlpStatus::Http(status) => Self::HttpRefused { status },
+            OtlpStatus::Grpc(code) => Self::GrpcRefused { code },
+        }
+    }
+
+    /// The failure the host retries on its declared backoff, or once the wait the receiver asked
+    /// for, `hint`, has passed. The answer stays beneath it, and its rendering is the description
+    /// the host shows as the emitter's transient error.
+    fn retried(self, hint: Option<BackoffHint>) -> Report<EmitterWriteError> {
+        let answer = Report::new(self);
+        let description = format!("{answer:#}");
+        let failure = answer
+            .change_context(EmitterWriteError::Publish {
+                connector: OtlpEncoder::connector_name(),
+            })
+            .attach_printable(description);
+        match hint {
+            Some(hint) => failure.attach(hint),
+            None => failure,
+        }
+    }
+
+    /// The misconfiguration no resend of the same request changes. The answer stays beneath it,
+    /// and its rendering is the description the host shows as the emitter's misconfiguration.
+    fn misconfigured(self) -> Report<EmitterWriteError> {
+        let answer = Report::new(self);
+        let description = format!("{answer:#}");
+        answer
+            .change_context(EmitterWriteError::Misconfigured {
+                connector: OtlpEncoder::connector_name(),
+            })
+            .attach_printable(description)
+    }
+}
+
 /// `failure` keeping the status the receiver answered with, so an export the emitter gives up on
 /// names it as `error.external_code`.
 fn answered(failure: Report<EmitterWriteError>, status: OtlpStatus) -> Report<EmitterWriteError> {
@@ -146,8 +219,11 @@ impl OtlpEncoder {
                     return SettledExport::Rejected(rejected);
                 }
                 if status.is_too_large() {
-                    let failure = misconfigured(self.too_large(export.members));
-                    return SettledExport::Failed(answered(failure, status));
+                    let answer = OtlpAnswerError::TooLarge {
+                        members: export.members,
+                        max_size: self.batch_max_size,
+                    };
+                    return SettledExport::Failed(answered(answer.misconfigured(), status));
                 }
                 debug!(
                     records = export.members.get(),
@@ -161,37 +237,14 @@ impl OtlpEncoder {
                 ))
             }
             ConnectorOutcome::Transient => {
-                let message = match status {
-                    OtlpStatus::Http(status) => {
-                        format!("OTEL HTTP export returned status {status}")
-                    }
-                    OtlpStatus::Grpc(code) => format!("OTEL gRPC export failed with {code}"),
-                };
-                SettledExport::Failed(answered(publish_failure_after(message, hint), status))
+                let failure = OtlpAnswerError::transient(status).retried(hint);
+                SettledExport::Failed(answered(failure, status))
             }
             ConnectorOutcome::Misconfiguration => {
-                let message = match status {
-                    OtlpStatus::Http(status) => {
-                        format!("OTEL HTTP export returned non-retryable status {status}")
-                    }
-                    OtlpStatus::Grpc(code) => {
-                        format!("OTEL gRPC export failed with non-retryable {code}")
-                    }
-                };
-                SettledExport::Failed(answered(misconfigured(message), status))
+                let failure = OtlpAnswerError::misconfiguration(status).misconfigured();
+                SettledExport::Failed(answered(failure, status))
             }
         }
-    }
-
-    /// Why a receiver that answers `413` to a request of `members` records leaves the emitter
-    /// misconfigured: the emitter's requests are larger than the receiver takes in one request.
-    fn too_large(&self, members: NonZeroUsize) -> String {
-        let status = StatusCode::PAYLOAD_TOO_LARGE;
-        let max_size = self.batch_max_size;
-        format!(
-            "OTEL HTTP export of {members} records returned non-retryable status {status}: the \
-             receiver takes less than BATCH MAX SIZE {max_size} in one request"
-        )
     }
 }
 

@@ -1,13 +1,13 @@
-//! The leader's maintenance: noticing this node's leadership, synchronizing the registry with the
-//! committed schedule, and, on the leader, resuming interrupted commands and commits and expiring
-//! what is due.
+//! The leader's maintenance: noticing this node's leadership and, on the leader once this node
+//! published the registry view of an admitted revision, resuming interrupted commands and commits
+//! and expiring what is due.
 //!
 //! Layer: control plane.
 //! - **Owns.** The leader maintenance loop, the inputs it waits on, the work a pass keeps between
-//!   passes (running, waiting for new inputs, parked for the tenure) and the due instant it sleeps
-//!   until.
-//! - **Depends on.** The consensus observer and its write readiness, the registry, and the
-//!   transaction, command-execution and restore archive owners.
+//!   passes (running, waiting for new inputs, parked for the tenure), the due instant it sleeps
+//!   until, and ending the node when resumed work finds a broken invariant.
+//! - **Depends on.** The consensus observer and its write readiness, the runtime admission's
+//!   registry view, and the transaction, command-execution and restore archive owners.
 //! - **Must not know.** Wire protocols, client sessions or data-plane execution.
 
 #![cfg_attr(
@@ -26,13 +26,18 @@ use nervix_consensus::WritableTenure;
 use nervix_models::{CommandExecutionReference, Timestamp};
 use nervix_primitives::{
     sync::{CancellationToken, watch},
-    time::{Instant, sleep, sleep_until},
+    task::Cancelled,
+    time::{Instant, sleep_until},
 };
-use tracing::{error, warn};
+use tracing::error;
 
 use super::failure::{FatalCause, StepFailure};
 use crate::{
-    application::{domain_clock::current_timestamp, session_service::SessionServiceImpl},
+    application::{
+        domain_clock::current_timestamp,
+        session_service::SessionServiceImpl,
+        shutdown::{self, ShutdownCoordinator},
+    },
     metrics::MaintenanceLoop,
 };
 
@@ -51,6 +56,37 @@ pub(in crate::application) enum LeaderWork {
     History,
     /// Committing the cluster's first continuation secret.
     ContinuationSecret,
+}
+
+/// What kind of work the leader's maintenance resumed, as a fatal stop names it. The work itself,
+/// such as the command or the transaction, is logged before the node ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+pub(in crate::application) enum LeaderWorkKind {
+    #[strum(serialize = "a resumed command")]
+    Command,
+    #[strum(serialize = "a resumed commit")]
+    Recovery,
+    #[strum(serialize = "an idle transaction's expiry")]
+    Expiry,
+    #[strum(serialize = "the removal of transaction tombstones")]
+    Tombstones,
+    #[strum(serialize = "the reclaim of command history")]
+    History,
+    #[strum(serialize = "the cluster's first continuation secret")]
+    ContinuationSecret,
+}
+
+impl LeaderWork {
+    fn kind(&self) -> LeaderWorkKind {
+        match self {
+            Self::Command(_) => LeaderWorkKind::Command,
+            Self::Recovery(_) => LeaderWorkKind::Recovery,
+            Self::Expiry(_) => LeaderWorkKind::Expiry,
+            Self::Tombstones => LeaderWorkKind::Tombstones,
+            Self::History => LeaderWorkKind::History,
+            Self::ContinuationSecret => LeaderWorkKind::ContinuationSecret,
+        }
+    }
 }
 
 /// A failure that holds every write of the pass until consensus can take one again.
@@ -87,16 +123,15 @@ struct LeaderState {
     /// Counts the leadership changes observed, so a child started under an earlier leadership
     /// leaves no failure behind for a later one.
     generation: u64,
-    /// Whether the registry matches the committed schedule since leadership last changed.
-    synchronized: bool,
-    /// Whether a failed registry synchronization owes its declared retry.
-    sync_retry_owed: bool,
     /// Work a child task runs now.
     running: BTreeSet<LeaderWork>,
     /// Work that failed and waits for a new input before it runs again.
     awaiting_inputs: BTreeSet<LeaderWork>,
     /// Work whose failure no retry of this tenure can clear.
     parked: BTreeSet<LeaderWork>,
+    /// The node's shutdown owner, which a broken invariant ends the process through. A test that
+    /// drives a pass without a node has none, and parks the work instead.
+    shutdown: Option<ShutdownCoordinator>,
     /// A failure that holds every write until it clears.
     hold: Option<WriteHold>,
 }
@@ -114,8 +149,6 @@ impl LeaderState {
             .generation
             .checked_add(1)
             .assured("the process cannot observe u64::MAX leadership changes");
-        self.synchronized = false;
-        self.sync_retry_owed = false;
         self.awaiting_inputs.clear();
         self.parked.clear();
         self.hold = None;
@@ -164,10 +197,6 @@ impl LeaderState {
                 self.awaiting_inputs.insert(work);
                 self.hold = Some(WriteHold::LogRoom);
             }
-            StepFailure::RegistrySync => {
-                self.awaiting_inputs.insert(work);
-                self.sync_retry_owed = true;
-            }
             // Consensus refused this node as leader. While it still observes itself leading, the
             // refusal is its lease: it writes again once consensus confirms the lease in its term,
             // and a tenure that ended instead shows as a leadership change.
@@ -185,7 +214,21 @@ impl LeaderState {
             }
             // The step spent its own operation budget, so the next pass starts it again.
             StepFailure::Again => {}
-            StepFailure::Fatal(_) => {
+            StepFailure::Fatal(FatalCause::BrokenInvariant) => {
+                // Nervix broke one of its own invariants on this work: nothing it does next can
+                // be trusted, so the node ends at once. The next leader resumes the same work.
+                error!(
+                    ?work,
+                    "the leader's resumed work found a broken invariant; ending this node"
+                );
+                if let Some(shutdown) = &self.shutdown {
+                    shutdown.require_immediate_fatal_exit(shutdown::FatalCause::BrokenInvariant(
+                        work.kind(),
+                    ));
+                }
+                self.parked.insert(work);
+            }
+            StepFailure::Fatal(FatalCause::Storage) => {
                 self.parked.insert(work);
             }
         }
@@ -226,19 +269,11 @@ impl LeaderPass<'_> {
         let ended = work.clone();
         self.state.running.insert(work);
         self.children.push(Box::pin(async move {
+            // A task's panic ends the process: its join re-raises it where nothing did.
             let failure = match handle.await {
                 Ok(Some(failure)) => failure,
                 // The node began turning off; nothing waits for this work any more.
-                Ok(None) => None,
-                Err(panicked) => {
-                    error!(
-                        work = ?ended,
-                        error = %panicked,
-                        "leader maintenance task panicked: a broken invariant, not retried by this \
-                         tenure"
-                    );
-                    Some(StepFailure::Fatal(FatalCause::BrokenInvariant))
-                }
+                Ok(None) | Err(Cancelled) => None,
             };
             ChildEnd {
                 work: ended,
@@ -270,10 +305,11 @@ impl LeaderPass<'_> {
     }
 }
 
-/// The committed inputs a leader's pass reads: committed transactions, command executions and
-/// cluster parameters, and the restore archives this node holds. The pass marks them seen before it
-/// reads, and the wait after it ends at the first change since: a change during the pass costs one
-/// more pass, and a burst of changes costs one.
+/// The inputs a leader's pass reads, each by the watch that announces its revisions. For
+/// maintenance these are committed transactions, command executions and cluster parameters, and the
+/// restore archives this node holds. The pass marks them seen before it reads, and the wait after it
+/// ends at the first change since: a change during the pass costs one more pass, and a burst of
+/// changes costs one.
 pub(in crate::application) struct PassInputs {
     revisions: Vec<watch::Receiver<u64>>,
 }
@@ -302,13 +338,14 @@ impl PassInputs {
     }
 }
 
-/// Runs the leader's maintenance on this node until `shutdown`. Every node runs it: a follower
-/// notices its leadership changing and keeps the registry synchronized; the leader also resumes
-/// and expires the committed work that needs it.
+/// Runs the leader's maintenance on this node until `shutdown`. Every node runs it and notices
+/// its leadership changing; the leader also resumes and expires the committed work that needs it,
+/// once this node published the registry view of an admitted revision, which every resumed command
+/// and commit can read.
 pub(in crate::application) async fn run_leader_maintenance(
     service: SessionServiceImpl,
     shutdown: CancellationToken,
-    sync_retry: Duration,
+    stop: ShutdownCoordinator,
 ) {
     let consensus = &service.inner.consensus;
     let local = consensus.local_node_id().clone();
@@ -322,7 +359,11 @@ pub(in crate::application) async fn run_leader_maintenance(
         service.inner.restore_archives.subscribe_additions(),
     ]);
     let mut progress = service.inner.application_progress.subscribe_local();
-    let mut state = LeaderState::default();
+    let mut registry_views = service.inner.runtime_admission.subscribe_registry_views();
+    let mut state = LeaderState {
+        shutdown: Some(stop),
+        ..LeaderState::default()
+    };
     let mut children = FuturesUnordered::<Child>::new();
     loop {
         nervix_primitives::task::consume_budget().await;
@@ -337,25 +378,21 @@ pub(in crate::application) async fn run_leader_maintenance(
             // Only the leader routes transaction commands, and only for its own tenure.
             service.inner.transaction_bindings.clear();
         }
-        if !state.synchronized {
-            service
-                .synchronize_registry(&mut state, leads.is_some())
-                .await;
-        }
+        let admitted = service.inner.runtime_admission.registry_view().is_some();
         service
             .inner
             .runtime
             .metrics()
             .record_maintenance_pass(MaintenanceLoop::Leader);
         let mut due = None;
-        if leads.is_some() && state.synchronized && state.hold.is_none() {
+        if leads.is_some() && admitted && state.hold.is_none() {
             // Everything the pass reads next includes every change up to here.
             committed.mark_seen();
             due = service
                 .leader_maintenance_pass(&mut state, &mut children)
                 .await;
         }
-        let leading = leads.is_some() && state.synchronized;
+        let leading = leads.is_some() && admitted;
         let hold = state.hold.clone();
         nervix_primitives::select! {
             _ = shutdown.cancelled() => break,
@@ -376,8 +413,8 @@ pub(in crate::application) async fn run_leader_maintenance(
             }
             Some(end) = children.next() => state.child_ended(end),
             () = until_due(due), if leading => {}
-            () = sync_retry_elapsed(sync_retry), if state.sync_retry_owed => {
-                state.sync_retry_owed = false;
+            changed = registry_views.changed(), if !admitted => {
+                changed.assured("the runtime admission lives as long as the node");
                 state.inputs_changed();
             }
             () = service.hold_cleared(hold), if state.hold.is_some() => {
@@ -409,38 +446,7 @@ async fn until_due(due: Option<Timestamp>) {
     .await;
 }
 
-/// The declared retry of a failed registry synchronization, armed only while one is owed.
-async fn sync_retry_elapsed(retry: Duration) {
-    nervix_primitives::declare_timer!(
-        retry,
-        "Synchronizes the registry with the committed schedule again after a synchronization \
-         failed, a local failure nothing announces",
-        setting = "control-plane-leadership-sync-retry" => sleep(retry)
-    )
-    .await;
-}
-
 impl SessionServiceImpl {
-    /// Synchronizes the registry with the committed schedule after leadership changed. A failure
-    /// owes the declared retry, and a newly committed schedule also tries again.
-    async fn synchronize_registry(&self, state: &mut LeaderState, is_leader: bool) {
-        let schedule = self.inner.consensus.current_schedule().await;
-        match self.inner.registry.synchronize_cluster_schedule(&schedule) {
-            Ok(()) => {
-                state.synchronized = true;
-                state.sync_retry_owed = false;
-            }
-            Err(error) => {
-                warn!(
-                    is_leader,
-                    error = %format_args!("{error:#}"),
-                    "failed to synchronize registry after leadership state change"
-                );
-                state.sync_retry_owed = true;
-            }
-        }
-    }
-
     /// One pass of the leader's maintenance, returning the earliest instant something it read
     /// becomes due. A leader without a confirmed lease writes nothing and waits for one.
     async fn leader_maintenance_pass(
@@ -516,10 +522,7 @@ impl SessionServiceImpl {
             .wait_for_writable_tenure()
             .await
             .assured("a test service leads the cluster it runs");
-        let mut state = LeaderState {
-            synchronized: true,
-            ..LeaderState::default()
-        };
+        let mut state = LeaderState::default();
         let mut children = FuturesUnordered::<Child>::new();
         let mut pass = LeaderPass {
             state: &mut state,

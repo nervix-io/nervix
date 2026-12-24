@@ -8,7 +8,7 @@
 
 use std::hint::black_box;
 
-use arrow_array::{ArrayRef, RecordBatch, StringArray, UInt64Array};
+use arrow_array::{ArrayRef, Decimal128Array, Float64Array, RecordBatch, StringArray, UInt64Array};
 use arrow_schema::{Field, Schema};
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::{OptionExt as _, ResultExt as _};
@@ -112,5 +112,50 @@ fn json_encode(criterion: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, json_encode);
+fn json_number_columns(criterion: &mut Criterion) {
+    let float = Float64Array::from_iter_values(
+        (0..ROWS).map(|row| f64::from(u32::try_from(row).assured("the row index fits u32")) + 0.75),
+    );
+    let decimal =
+        Decimal128Array::from_iter_values((0..ROWS).map(|row| {
+            i128::from(u32::try_from(row).assured("the row index fits u32")) * 100 + 75
+        }))
+        .with_precision_and_scale(20, 2)
+        .assured("the amount's digits are valid");
+    let columns: [(&str, ArrayRef); 2] = [
+        ("float", StdArc::new(float)),
+        ("decimal", StdArc::new(decimal)),
+    ];
+    let mut group = criterion.benchmark_group("json_number_columns");
+    group.throughput(Throughput::Elements(
+        u64::try_from(ROWS).assured("the row count fits u64"),
+    ));
+    for (case, column) in columns {
+        let schema = Schema::new(vec![Field::new(
+            "amount",
+            column.data_type().clone(),
+            false,
+        )]);
+        let batch = RecordBatch::try_new(StdArc::new(schema), vec![column])
+            .assured("the column has its declared Arrow type");
+        let fields = [JsonColumnSpec::new("amount", FieldNulls::Reject)];
+        group.bench_function(case, |b| {
+            b.iter(|| {
+                let columns = JsonColumns::new(black_box(&batch), &fields, NestedNulls::Reject)
+                    .assured("the amount has a JSON column");
+                let mut output = Vec::with_capacity(32);
+                for row in 0..ROWS {
+                    output.clear();
+                    columns
+                        .write_row(row, &mut output)
+                        .assured("the amount fits");
+                    black_box(&output);
+                }
+            });
+        });
+    }
+    group.finish();
+}
+
+criterion_group!(benches, json_encode, json_number_columns);
 criterion_main!(benches);

@@ -45,19 +45,22 @@ use sorted_vec::SortedSet;
 use crate::{
     lexer::{Identifier, SpannedToken, Token, Word, lex},
     semantic_program::{
-        CONVERSION_HEAD, Prefix, RouteClause, read_assignment_prefix,
-        read_assignment_target_prefix, read_assignments_prefix, read_expression_list_prefix,
-        read_expression_prefix, read_inheritance_prefix, read_invocation_prefix,
-        read_processor_key_prefix, read_route_construction_prefix,
+        Prefix, RouteClause, TYPED_CALL_HEAD, read_assignment_prefix,
+        read_assignment_target_prefix, read_assignments_prefix, read_expression_prefix,
+        read_inheritance_prefix, read_invocation_prefix, read_route_construction_prefix,
     },
 };
 
 mod error_arms;
+mod http_responses;
+mod processor_key;
 mod reference_role;
 
 pub(crate) use error_arms::{
     alter_error_arms, alter_error_arms_operations, error_arms, error_arms_alteration,
 };
+pub(crate) use http_responses::response_arms;
+pub(crate) use processor_key::{ProcessorKeyCompletion, processor_key, processor_key_completion};
 pub(crate) use reference_role::{RelayRole, codec_direction, codec_for, relay_in_role};
 
 /// Whether source text fits the integer literal's declared range. The grammar supplies its
@@ -1645,35 +1648,6 @@ pub fn alter_route_construction<'src>()
     )
 }
 
-/// A processor key names an internal schema and writes INHERIT, SET, or both.
-pub(crate) fn processor_key<'src>(
-    inside_alter: bool,
-) -> impl Parser<'src, &'src [Token], nervix_models::ProcessorKey, extra::Err<ParseError<'src>>> + Clone
-{
-    let separator = if inside_alter {
-        alter_list_separator().boxed()
-    } else {
-        tok(Token::Comma).boxed()
-    };
-    let clause = |first: RouteClause| {
-        let separator = separator.clone();
-        kw(first.keyword()).ignore_then(embedded(first.body_label(), move |tokens| {
-            read_processor_key_prefix(tokens, first, separator.clone())
-        }))
-    };
-    schema_ref()
-        .then(boxed_choice!(
-            clause(RouteClause::Inherit),
-            clause(RouteClause::Set)
-        ))
-        .map(|(schema, construction)| nervix_models::ProcessorKey {
-            schema,
-            inherit: construction.inherit,
-            assignments: construction.assignments,
-        })
-        .boxed()
-}
-
 /// Which in-place changes a construction can take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstructionChanges {
@@ -1788,7 +1762,7 @@ fn expression_term_word<'src>()
 /// same grammar.
 ///
 /// Where the part cannot begin, the rejection expects `label`. Further inside it, semantic
-/// expression references and conversion heads retain their expectations at their statement
+/// expression references and the heads of typed calls retain their expectations at their statement
 /// positions. A finished part offers the surrounding statement's continuations.
 pub fn embedded<'src, O, R>(
     label: &'static str,
@@ -1822,7 +1796,7 @@ where
 /// `offset`.
 ///
 /// A reader that expected something else at its very first token found nothing of the part, so
-/// the rejection expects the part's `label` there. A conversion head keeps the expectations its
+/// the rejection expects the part's `label` there. A typed call head keeps the expectations its
 /// grammar generated. Other rejections carry the reader's diagnostic and semantic references.
 fn embedded_rejection<'src>(
     errors: Vec<ParseError<'src>>,
@@ -1853,7 +1827,7 @@ fn embedded_rejection<'src>(
         );
     }
     if error.contexts().any(|(pattern, _)| {
-        matches!(pattern, RichPattern::Label(label) if label.as_ref() == CONVERSION_HEAD)
+        matches!(pattern, RichPattern::Label(label) if label.as_ref() == TYPED_CALL_HEAD)
     }) && let RichReason::ExpectedFound { expected, found } = error.reason()
     {
         return <ParseError<'src> as LabelError<'src, &'src [Token], RichPattern<'src, Token>>>::expected_found(
@@ -1897,26 +1871,6 @@ pub fn where_expression<'src>()
     kw(Identifier::Where)
         .ignore_then(embedded_expression("where_expression"))
         .boxed()
-}
-
-/// The comma-separated expressions an `ALTER` operation sets, ending where the next operation
-/// begins.
-pub fn alter_expression_list<'src>(
-    label: &'static str,
-) -> impl Parser<'src, &'src [Token], Vec<Expression>, extra::Err<ParseError<'src>>> + Clone {
-    embedded(label, |tokens| {
-        read_expression_list_prefix(tokens, alter_list_separator())
-    })
-}
-
-/// The comma-separated expressions a statement clause holds, such as a deduplicator's keys or a
-/// reorderer's ordering.
-pub fn expression_list<'src>(
-    label: &'static str,
-) -> impl Parser<'src, &'src [Token], Vec<Expression>, extra::Err<ParseError<'src>>> + Clone {
-    embedded(label, |tokens| {
-        read_expression_list_prefix(tokens, tok(Token::Comma))
-    })
 }
 
 pub fn from_relay_clause<'src>()
@@ -2159,7 +2113,7 @@ fn parse_name<'src, N: Clone + 'static>(
 }
 
 /// Parse one word as the named concept `N`, rejecting words the surrounding grammar reserves.
-fn parse_name_excluding_reserved<'src, N: Clone + 'static>(
+pub(crate) fn parse_name_excluding_reserved<'src, N: Clone + 'static>(
     label: &'static str,
     reserved: &'static [Identifier],
     parse: fn(&str) -> Result<N, Report<NameError>>,
