@@ -5861,6 +5861,21 @@ test_target = "lib"
 
 [[target]]
 case_timeout_seconds = 10
+corpus = "crates/connectors/postgres/src/table/bindings/__fuzz__/table__bindings__tests__bolero_numeric_bindings_preserve_digits_and_wire_size/corpus"
+domain_version = 1
+features = []
+id = "postgres-numeric-bindings"
+invariant = "The binary PostgreSQL numeric parameters keep every digit and the scale of a nullable scalar and the elements of a nullable array. The row measure counts their actual binary size."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector-postgres"
+random_iterations = 256
+source = "crates/connectors/postgres/src/table/bindings/tests.rs"
+test = "table::bindings::tests::bolero_numeric_bindings_preserve_digits_and_wire_size"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
 corpus = "crates/connectors/postgres/src/table/__fuzz__/table__tests__bolero_every_sqlstate_reaches_its_declared_outcome_through_a_failed_insert/corpus"
 domain_version = 1
 features = []
@@ -6472,6 +6487,21 @@ package = "nervix-connector-mysql"
 random_iterations = 256
 source = "crates/connectors/mysql/src/table/tests.rs"
 test = "table::tests::bolero_mysql_insert_measure_matches_binary_parameters"
+test_target = "lib"
+
+[[target]]
+case_timeout_seconds = 10
+corpus = "crates/connectors/mysql/src/table/__fuzz__/table__tests__bolero_decimal_parameters_preserve_digits_and_wire_size/corpus"
+domain_version = 1
+features = []
+id = "mysql-decimal-parameters"
+invariant = "Each nullable decimal scalar and the decimal elements of a nested list keep every digit. The list preserves order, empty and null sublists and null elements as JSON text, and the parameter measure matches the driver's binary encoder."
+manifest = "Cargo.toml"
+max_input_bytes = 64
+package = "nervix-connector-mysql"
+random_iterations = 256
+source = "crates/connectors/mysql/src/table/tests.rs"
+test = "table::tests::bolero_decimal_parameters_preserve_digits_and_wire_size"
 test_target = "lib"
 
 [[target]]

@@ -2676,6 +2676,10 @@ test-clickhouse *args:
 test-mysql *args:
     cargo test --package nervix-connector-mysql --lib -- {{ args }}
 
+# Run the PostgreSQL statement, catalog and native binding owners.
+test-postgres *args:
+    cargo test --package nervix-connector-postgres --lib -- {{ args }}
+
 # Run the WebSockets transport and signaling owners without unrelated connector test roots.
 test-websockets *args:
     cargo test --package nervix-connector-websockets --lib -- {{ args }}
