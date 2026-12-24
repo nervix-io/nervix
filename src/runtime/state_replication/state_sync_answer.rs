@@ -17,7 +17,9 @@ impl Runtime {
     /// A guest save is the save the WASM state holds, which is on stable storage before it is
     /// published. Every other kind is answered from this node's store: when the live state the
     /// handle publishes is newer than what the store holds, that revision is stored first, so no
-    /// revision is offered to another node before it is stored.
+    /// revision is offered to another node before it is stored. Only a unit's lifecycle can be
+    /// answered from memory instead, while the store keeps a later one that the unit saved for this
+    /// node alone.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -79,6 +81,11 @@ impl Runtime {
         {
             return self.answer_held_rows_request(state, store, after).await;
         }
+        if let Some(state) = request.state.as_ref()
+            && let ReplicatedState::BranchLru(lifecycle) = state.as_ref()
+        {
+            return Self::answer_lifecycle_request(placement, lifecycle, store, after);
+        }
         // A placement with live state is answered with that state's revision only, never with
         // another revision the store happens to hold; the revision is stored first when the store
         // does not hold it yet.
@@ -128,5 +135,58 @@ impl Runtime {
             return Ok(None);
         }
         Ok(Some(CheckpointSource::stored(copy)))
+    }
+
+    /// Answer a replica that asks for the lifecycle of the unit `placement` places after `after`,
+    /// with the one this node tells the unit's replicas of.
+    ///
+    /// The store keeps that one, or a later one the unit saved for this node alone. In the second
+    /// case the answer is read from memory, where this node holds it for the replicas. It is not
+    /// stored again: the unit's owner history may have gone on since, and in the later history it
+    /// would replace the later lifecycle, so that a crash brought back keys whose forget the unit
+    /// has confirmed.
+    fn answer_lifecycle_request(
+        placement: &RuntimeStatePlacement,
+        lifecycle: &ReplicatedBranchLifecycle,
+        store: &RuntimeStateStore,
+        after: Option<nervix_models::CheckpointRevision>,
+    ) -> error_stack::Result<Option<CheckpointSource>, StateReplicationError> {
+        let capture = || StateReplicationError::Capture {
+            placement: placement.clone(),
+        };
+        let Some(held) = lifecycle.held() else {
+            return Ok(None);
+        };
+        let Some(offered) = held.offered.as_ref() else {
+            return Ok(None);
+        };
+        let revision = offered.revision();
+        if after.is_some_and(|after| revision <= after) {
+            return Ok(None);
+        }
+        let stored = store
+            .latest_checkpoint_revision(placement)
+            .change_context_lazy(capture)?;
+        if stored < Some(held.newest.revision()) {
+            store
+                .persist_captured_snapshot(placement, held.newest.snapshot())
+                .change_context_lazy(capture)?;
+        }
+        let selected = store
+            .selected_copy(placement)
+            .change_context_lazy(capture)?;
+        let Some(copy) = selected else {
+            return Ok(None);
+        };
+        let kept = copy.metadata.revision();
+        if kept == revision {
+            return Ok(Some(CheckpointSource::stored(copy)));
+        }
+        if kept.lineage == revision.lineage && kept > revision {
+            return Ok(Some(CheckpointSource::offered(StdArc::clone(offered))));
+        }
+        // The store keeps the lifecycle of a later owner history. Those in memory go on in it, or
+        // give way to it, before the replicas are told of one again.
+        Ok(None)
     }
 }

@@ -45,6 +45,7 @@ pub(super) fn completed() -> CommandOutcome {
         drop_report: None,
         stop_report: None,
         state_change: None,
+        cluster_status: None,
     }
 }
 

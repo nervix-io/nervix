@@ -4,8 +4,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of a route whose domain's plan left the node, whose partition's owner left the
-//!   cluster, is not ready yet or does not answer, or whose partition removed a branch that still
-//!   has input queued, and of the tasks that feed such a route.
+//!   cluster, runs no graph, is not ready yet or does not answer, or whose partition removed a
+//!   branch that still has input queued, and of the tasks that feed such a route.
 //! - **Depends on.** The production routes and the teardowns that end them, the node's branch
 //!   tables and a loopback interconnect.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -338,6 +338,39 @@ async fn a_planned_stop_ends_a_route_whose_partitions_owner_left_the_cluster() {
         .await
         .expect("the stop does not wait for an owner that left the cluster")
         .expect("the stop does not panic");
+
+    assert_eq!(tenants.receive(1).await, [RuntimeValue::U32(1)]);
+    assert_eq!(outcome(named).await, AckOutcome::Ack);
+    assert_refused(unnamed).await;
+    tenants.finish().await;
+}
+
+/// The owner's node can also stay in the cluster and run no graph, because it could not build the
+/// committed ones. A route that runs asks again until a schedule names the owner's successor. That
+/// schedule waits for a change that ends the route, though, so the route asks nobody again then.
+#[nervix_primitives::test]
+async fn a_planned_stop_ends_a_route_whose_partitions_owner_runs_no_graph() {
+    let (runtime, domain) = running_domain();
+    let mut owner = SilentOwner::beside(&runtime).await;
+    schedule_parametrizer(&runtime, &domain);
+    let _partition = runtime.install_test_branch_partition(
+        &domain,
+        &named("by_tenant"),
+        Unit::SINGLE,
+        owner.node.clone(),
+        [(tenant_key("acme"), 3)],
+    );
+    let mut events = runtime.subscribe_events();
+    let mut tenants = TenantRoute::start(&runtime, &domain, ModelKind::Reingestor);
+    let named = tenants.hand_over(TenantRecord::new("acme", 1)).await;
+    let unnamed = tenants.hand_over(TenantRecord::new("globex", 2)).await;
+    owner.until_asked().await;
+    owner.lose_graphs();
+    until_asks_again(&mut events).await;
+
+    timeout(WAIT, tenants.route.stop(RouteStop::Finish))
+        .await
+        .expect("the stop does not wait for an owner that runs no graph");
 
     assert_eq!(tenants.receive(1).await, [RuntimeValue::U32(1)]);
     assert_eq!(outcome(named).await, AckOutcome::Ack);

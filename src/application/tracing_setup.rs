@@ -649,6 +649,10 @@ impl io::Write for SharedFileWriter {
 /// earlier call installed reads like one that found another upload's, and an upload that repeats
 /// nothing costs nothing.
 ///
+/// The Kafka driver writes the debug lines a client's `debug` key asks for only when the process
+/// records its `librdkafka` target at `debug`, so without the directive a scenario that sets the
+/// key would run a driver that stays quiet. A client without the key costs nothing.
+///
 /// Consensus receiver contexts identify the concrete node even when parallel clusters use the
 /// same names. Its vote and pre-vote clients record send and completion timing at `debug`, so the
 /// failing attempt shows whether an election waited before the Raft API, in its core, or for its
@@ -670,7 +674,8 @@ const TEST_TRACE_FILTER: &str =
      nervix_server::application::session::producers=debug,\
      nervix_server::application::client_consumers=debug,\
      nervix_server::application::client_producers=debug,\
-     nervix_server::runtime::client_emitter=debug,nervix_server::runtime::client_ingestor=debug";
+     nervix_server::runtime::client_emitter=debug,nervix_server::runtime::client_ingestor=debug,\
+     librdkafka=debug";
 
 pub fn init_tracing_to_file(path: &Path) -> io::Result<()> {
     let file = OpenOptions::new().create(true).append(true).open(path)?;

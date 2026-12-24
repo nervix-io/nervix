@@ -18,6 +18,25 @@ module RubySuite
       assert_nil execute('DESCRIBE LICENSE;').node_inspection
     end
 
+    def test_cluster_status_names_the_node_and_the_graphs_it_loaded
+      # ANCHOR: cluster_status
+      outcome = execute('SHOW CLUSTER STATUS;')
+      assert_instance_of NX::Outcome, outcome
+      status = outcome.cluster_status
+      assert_instance_of NX::ClusterStatus, status
+      refused = status.refused
+      unless refused.nil?
+        assert_instance_of NX::RefusedGraphs, refused
+        flunk "revision #{refused.revision}, domain #{refused.domain}: #{refused.reason}"
+      end
+      assert_kind_of Integer, status.loaded_revision
+      expected = { 'node' => status.node, 'graphs' => { 'loaded_revision' => status.loaded_revision, 'refused' => nil } }
+      assert_equal expected, JSON.parse(status.json)
+      # ANCHOR_END: cluster_status
+      assert_includes outcome.message, "- node=#{status.node} loaded_revision=#{status.loaded_revision}"
+      assert_nil execute('DESCRIBE LICENSE;').cluster_status
+    end
+
     def test_state_memory_is_the_state_line_of_the_node_that_holds_it
       relay = unique('remembered')
       ingestor = unique('remember_in')

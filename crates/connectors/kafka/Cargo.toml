@@ -54,6 +54,7 @@ criterion = { workspace = true }
 futures-util = { workspace = true }
 nervix-connector-fake = { workspace = true }
 nervix-model-harness = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [[bench]]
 harness = false

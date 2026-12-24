@@ -720,6 +720,10 @@ pub(in crate::application) async fn run_domain_clock_authority_reconciliation(
     let mut domain_changes = service.inner.consensus.subscribe_domains();
     let mut applied = service.inner.consensus.subscribe_applied();
     let mut cluster_state = service.inner.cluster.subscribe_state_changes().await;
+    let mut without_graphs = service
+        .inner
+        .application_progress
+        .subscribe_incarnations_without_graphs();
     let mut blocked_domains = BTreeSet::new();
     let consensus = &service.inner.consensus;
 
@@ -803,6 +807,9 @@ pub(in crate::application) async fn run_domain_clock_authority_reconciliation(
                         "the consensus store retains its domain sender for the server lifetime",
                     ),
                     _ = &mut cluster_change => {}
+                    changed = without_graphs.changed() => changed.assured(
+                        "the application progress retains this sender for the server lifetime",
+                    ),
                     _ = service.wait_for_clock_mutation_release(&mut applied, &blocked_domains),
                         if !blocked_domains.is_empty() => {}
                 }
@@ -1068,7 +1075,11 @@ pub(in crate::application) fn subtract_timestamp_duration(
 }
 
 impl SessionServiceImpl {
+    /// The live voters a domain's clock can run on. One that runs no graph, because it could not
+    /// build the committed ones, holds no domain whose time it could advance, so it takes no clock
+    /// while another live voter runs graphs.
     async fn domain_clock_authority_candidates(&self) -> DomainClockAuthorityCandidates {
+        let without_graphs = self.incarnations_without_graphs();
         let gossip = self.inner.cluster.availability_state().await;
         let live_identities = gossip.live_identities();
         let live_node_ids = live_identities
@@ -1082,11 +1093,15 @@ impl SessionServiceImpl {
             .await
             .into_iter()
             .collect::<BTreeSet<_>>();
-        DomainClockAuthorityCandidates::new(
-            live_identities
-                .into_iter()
-                .filter(|identity| voters.contains(identity.node_id())),
-        )
+        let mut live_voters = live_identities;
+        live_voters.retain(|identity| voters.contains(identity.node_id()));
+        let another_voter_runs_graphs = live_voters
+            .iter()
+            .any(|identity| !without_graphs.contains(identity));
+        if another_voter_runs_graphs {
+            live_voters.retain(|identity| !without_graphs.contains(identity));
+        }
+        DomainClockAuthorityCandidates::new(live_voters)
     }
 
     pub(in crate::application) async fn selected_domain_clock_authority(

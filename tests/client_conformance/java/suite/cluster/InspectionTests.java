@@ -36,6 +36,31 @@ public final class InspectionTests {
     }
 
     @Test
+    void clusterStatusNamesTheNodeAndTheGraphsItLoaded() throws Exception {
+        try (var session = new Cluster().connect(); var cancel = deadline()) {
+            String message;
+            // ANCHOR: cluster_status
+            Nervix.ClusterStatus status;
+            try (var outcome = session.command("SHOW CLUSTER STATUS;", cancel)) {
+                message = outcome.message();
+                status = outcome.clusterStatus();
+            }
+            assertNotNull(status);
+            var refused = status.refused();
+            assertNull(refused, () -> "revision " + Long.toUnsignedString(refused.revision())
+                + ", domain " + refused.domain() + ": " + refused.reason());
+            assertNotNull(status.loadedRevision());
+            assertEquals("{\"node\":\"" + status.node() + "\",\"graphs\":{\"loaded_revision\":"
+                + Long.toUnsignedString(status.loadedRevision()) + ",\"refused\":null}}", status.json());
+            // ANCHOR_END: cluster_status
+            assertTrue(message.contains("- node=" + status.node() + " loaded_revision=" + Long.toUnsignedString(status.loadedRevision())));
+            try (var outcome = session.command("DESCRIBE LICENSE;", cancel)) {
+                assertNull(outcome.clusterStatus());
+            }
+        }
+    }
+
+    @Test
     void stateMemoryIsTheStateLineOfTheNodeThatHoldsIt() throws Exception {
         var cluster = new Cluster();
         String relay = cluster.unique("remembered"), ingestor = cluster.unique("remember_in");

@@ -610,6 +610,10 @@ Feature: Ingestor rate limits
       | 1            |
       | 3            |
 
+  # The held consumer calls its driver once to pause fetching, once for each rebalance it takes part
+  # in and once to resume. A driver told to log writes lines while the consumer waits, and each one
+  # wakes the consumer, so a wait that called the driver at each wake would call it without end and
+  # never reach the group's request.
   @kafka_allowance_rebalance @deloxide_stress
   Scenario Outline: A rate-limited Kafka ingestor pauses a partition that leaves and returns during a hold
     Given Kafka is running
@@ -628,7 +632,7 @@ Feature: Ingestor rate limits
       CREATE RELAY events SCHEMA event UNPARAMETRIZED;
       CREATE KAFKA CLIENT kafka_main CONFIG {
         'bootstrap.servers' = '{{kafka_addr}}',
-        'max.poll.interval.ms' = '6000'
+        'max.poll.interval.ms' = '6000'<driver_logging>
       } INGESTOR { 'session.timeout.ms' = '6000', 'heartbeat.interval.ms' = '500' };
       CREATE KAFKA TOPIC INGESTOR limited
         FROM kafka_main TOPIC 'rate_rebalance_{{test_id}}'
@@ -648,12 +652,19 @@ Feature: Ingestor rate limits
       {"seq":2}
       """
     Then within "5s" Kafka consumer group "rate_rebalance_{{test_id}}" next offset for topic "rate_rebalance_{{test_id}}" partition 0 is "at least 1"
+    When these Plexus commands are executed
+      """
+      DESCRIBE INGESTOR limited;
+      """
+    Then the last command output owner is saved as placeholder "ingestor_owner"
+    And node "{{ingestor_owner}}" saves the number of connector calls as placeholder "calls_before_rebalance"
     When an external member joins Kafka consumer group "rate_rebalance_{{test_id}}" on topic "rate_rebalance_{{test_id}}"
     Then within "10s" the external member of Kafka consumer group "rate_rebalance_{{test_id}}" holds topic "rate_rebalance_{{test_id}}" partition 0
     And within "5s" Kafka consumer group "rate_rebalance_{{test_id}}" eventually has 2 consumers
     When the external member leaves Kafka consumer group "rate_rebalance_{{test_id}}"
     Then within "5s" Kafka consumer group "rate_rebalance_{{test_id}}" eventually has 1 consumers
     And Kafka consumer group "rate_rebalance_{{test_id}}" keeps its single stable member for "9s"
+    And node "{{ingestor_owner}}" submitted at most 20 connector calls since it saved placeholder "calls_before_rebalance"
     And within "45s" the relay subscription receives one payload for each fragment set and records their arrivals
       """
       "seq":1
@@ -664,9 +675,11 @@ Feature: Ingestor rate limits
     And the relay subscription does not receive a payload within "1s"
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | driver_logging                 |
+      | 1            |                                |
+      | 3            |                                |
+      | 1            | , 'debug' = 'cgrp,topic,fetch' |
+      | 3            | , 'debug' = 'cgrp,topic,fetch' |
 
   Scenario Outline: Layered per-second and per-minute clauses each hold a Kafka ingestor to their own allowance
     Given Kafka is running

@@ -9,7 +9,6 @@
 )]
 
 use ahash::HashMap;
-use meticulous::ResultExt as _;
 use nervix_models::{
     CreateSchema, DomainName, FieldName, ModelKind, ModelName, ParseAsType, SchemaField,
     SchemaFingerprint, SchemaName, Timestamp,

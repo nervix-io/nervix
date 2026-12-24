@@ -339,15 +339,16 @@ impl OfferedCheckpoint {
     }
 }
 
-/// The owner's offer of what changed among the branches of a branch-keyed entity: the newest
-/// revision of the entity's branch lifecycle and how far the owner's catalog of the entity's branch
-/// checkpoints reached. A replica that already holds that lifecycle, or already read the catalog that
-/// far, asks for neither.
+/// The owner's offer of what changed among the branches of a branch-keyed entity: the revision of
+/// the entity's branch lifecycle it tells its replicas of, and how far the owner's catalog of the
+/// entity's branch checkpoints reached. A replica that already holds that lifecycle, or already
+/// read the catalog that far, asks for neither.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct BranchCheckpointsChanged {
     /// The placement of the entity's branch lifecycle.
     pub lifecycle: StatePlacementEnvelope,
-    /// The newest lifecycle revision the owner holds, or nothing before it holds one.
+    /// The revision of the lifecycle the owner tells its replicas of, or nothing while it has told
+    /// them of none. The owner can hold a newer one that it saved for its own node alone.
     pub lifecycle_lsm: Option<u64>,
     pub lifecycle_lineage: nervix_models::CheckpointLineage,
     /// How far the owner's catalog reached.

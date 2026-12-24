@@ -26,6 +26,23 @@ def test_node_preview_retains_committed_facts(session: nx.Session) -> None:
     assert execute(session, "DESCRIBE LICENSE;").node_inspection is None
 
 
+def test_cluster_status_names_the_node_and_the_graphs_it_loaded(session: nx.Session) -> None:
+    # ANCHOR: cluster_status
+    outcome = execute(session, "SHOW CLUSTER STATUS;")
+    status = outcome.cluster_status
+    assert isinstance(status, nx.ClusterStatus)
+    refused = status.refused
+    assert refused is None, f"revision {refused.revision}, domain {refused.domain}: {refused.reason}"
+    assert status.loaded_revision is not None
+    assert json.loads(status.json) == {
+        "node": status.node,
+        "graphs": {"loaded_revision": status.loaded_revision, "refused": None},
+    }
+    # ANCHOR_END: cluster_status
+    assert f"- node={status.node} loaded_revision={status.loaded_revision}" in outcome.message
+    assert execute(session, "DESCRIBE LICENSE;").cluster_status is None
+
+
 def state_memory(session: nx.Session) -> list[int]:
     """The bytes in the `State` line of every node that reports its held memory, in node order. The
     same reply shows the figures in the server's own text, and both must agree."""

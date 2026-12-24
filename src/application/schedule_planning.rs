@@ -316,7 +316,7 @@ impl DomainSchedulePlanningSnapshot {
         service: &SessionServiceImpl,
         nodes: CountedNodes,
     ) -> error_stack::Result<(), SchedulePlanningStale> {
-        let evidence = service.inner.cluster.run_evidence().await;
+        let evidence = service.run_evidence().await;
         let member_runs = MemberRuns::of(&self.topology, &evidence);
         let current = member_runs.eligibility(self.domain.clone(), nodes.clone());
         let planned = TransactionScheduleEligibility::of_nodes(
@@ -404,7 +404,7 @@ impl SessionServiceImpl {
         &self,
         inputs: &DomainPlanningInputs,
     ) -> DomainSchedulePlanningSnapshot {
-        let evidence = self.inner.cluster.run_evidence().await;
+        let evidence = self.run_evidence().await;
         let DomainPlacementView {
             live_identities,
             placement_candidate_identities,
@@ -452,7 +452,7 @@ impl SessionServiceImpl {
         std::collections::BTreeMap<ClusterNodeName, nervix_models::CommittedNodeRecord>,
         BTreeSet<ClusterNodeName>,
     ) {
-        let evidence = self.inner.cluster.run_evidence().await;
+        let evidence = self.run_evidence().await;
         let view = DomainPlacementView::capture(&evidence, inputs);
         (view.records, view.cluster_nodes.iter().cloned().collect())
     }

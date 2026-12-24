@@ -5,7 +5,8 @@
 //! - **Owns.** Tests of the order an installed claim follows (the branch begins, a stored lifecycle
 //!   names its key, the key's input runs, its holder is asked to forget it), of what the unit's
 //!   stop, handoff and drop do with a claim that still waits, of the forgets a restored unit still
-//!   owes, and of the keys a restored unit leaves out because it gave them away.
+//!   owes, and of the keys a restored unit leaves out because it gave them away; and the partitioned
+//!   window unit, driven or running, that the tests of a holder's forgets share.
 //! - **Depends on.** The window fixture of the processor restore tests, the production partition
 //!   moves and supervisor loop, and the runtime's executor fixtures.
 //! - **Must not know.** How a holder releases or forgets a key, or how state travels between nodes.
@@ -21,7 +22,7 @@ use error_stack::Report;
 use futures_util::FutureExt as _;
 use nervix_branches::{ClaimOrigin, KeyHold, StateOrigin};
 use nervix_interconnect::{
-    PartitionClaimOutcome, PartitionClaimStep, RemoteOperationFailure,
+    PartitionClaimOutcome, RemoteOperationFailure,
     state_change::{HolderVisit, VisitedKey},
 };
 use nervix_models::{
@@ -37,9 +38,12 @@ use crate::runtime::{
     branch_runtime::persist_branch_lru_snapshot,
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     entity_drop::DiscardedWorkCounts,
-    partition_claims::{CatalogedKey, ReadCatalog, UnitPartitionTransition},
+    partition_claims::{CatalogedKey, ForgetPage, ReadCatalog, UnitPartitionTransition},
+    partition_holdings::HolderReply,
     processor_branch_task::ProcessorBranchInput,
-    processor_partition_moves::{ClaimProgressOutcome, HolderKeyRequest, ProcessorBranchSlot},
+    processor_partition_moves::{
+        ClaimProgressOutcome, HolderKeyRequest, HolderStep, ProcessorBranchSlot,
+    },
     state_change::{
         lookup::{BranchLookup, StateKeeper as _, StatePlace, UnitBranch, UnitBranches},
         moves::{RangeVisits, VisitedKeys},
@@ -49,6 +53,13 @@ use crate::runtime::{
         place_test_units, small_bulk_executor, test_execution_revision,
     },
 };
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_forget_confirmation_tests.rs"]
+mod forget_confirmation;
 
 /// The unit whose claims the tests follow.
 const CLAIMANT: Unit = Unit::partition(5);
@@ -77,15 +88,6 @@ fn catalog_of(keys: &[&BranchKey]) -> ReadCatalog {
         key: (*key).clone(),
         holder: HOLDER,
     }))
-}
-
-/// Two keys the claimant takes from its holder. A unit asks for the forgets it owes one after
-/// another in the order of its keys' fingerprints, so once the second key's holder was asked, the
-/// first key's either was before or never is.
-fn keys_in_forget_order() -> [BranchKey; 2] {
-    let mut keys = [tenant("beta"), tenant("zeta")];
-    keys.sort_by_key(BranchKey::fingerprint);
-    keys
 }
 
 /// The report of a claim that brought the state of `key`, whose branch goes on as the lifetime
@@ -472,19 +474,18 @@ impl RepartitionedUnit {
     }
 
     /// Asks the unit, which `processor` runs, for one step of the claim of `key`, as the claimant's
-    /// node does.
-    async fn answer_claimant(
+    /// node does. `step` names the step around the unit's reply.
+    async fn answer_claimant<T>(
         &self,
         processor: &RunningProcessor,
         key: &BranchKey,
-        step: PartitionClaimStep,
-    ) -> Result<PartitionClaimOutcome, RemoteOperationFailure> {
-        let (response, answer) = oneshot::channel();
+        step: impl FnOnce(HolderReply<T>) -> HolderStep,
+    ) -> Result<T, RemoteOperationFailure> {
+        let (reply, answer) = HolderReply::channel();
         let request = HolderKeyRequest {
             epoch: self.transition.epoch,
             key: Some(key.clone()),
-            step,
-            response,
+            step: step(reply),
         };
         processor
             .commands
@@ -788,7 +789,9 @@ impl<'unit> DrivenClaims<'unit> {
             "the save stores the lifecycle, found {saved:?}"
         );
         assert!(
-            !self.moves.lifecycle_saved(&self.unit.domain, saved),
+            !self
+                .moves
+                .lifecycle_saved(&self.unit.domain, saved, &self.instances),
             "a stored lifecycle asks for no snapshot"
         );
     }
@@ -869,17 +872,18 @@ impl<'unit> DrivenClaims<'unit> {
         latencies
     }
 
-    /// Waits until the holder of `expected` was asked to forget it, which fails on a node without
-    /// one.
+    /// Waits until the holder of `expected` was asked to forget it and no other key, which fails
+    /// on a node without one. What a restored unit owes a holder it asks for in one request, so a
+    /// key this one does not name is a key the unit owes nothing for.
     async fn asked_to_forget(&mut self, expected: &BranchKey) {
         let forgotten = self.next_settlement().await;
         assert!(
             matches!(
                 &forgotten,
-                ClaimProgress::Forgotten { key, holder, result: Err(_) }
-                    if key == expected && *holder == HOLDER
+                ClaimProgress::Forgotten { page, result: Err(_) }
+                    if *page == ForgetPage::of(expected, HOLDER)
             ),
-            "the key's holder is asked to forget it"
+            "the key's holder is asked to forget it alone"
         );
     }
 }
@@ -997,6 +1001,7 @@ async fn a_claim_whose_save_failed_waits_for_the_units_own_snapshot() {
         Some(LifecycleSaveEnd::Failed(Report::new(
             BranchLruSnapshotError::Persist { lsm: 1 },
         ))),
+        &claims.instances,
     );
     assert!(!snapshot_due, "the unit's snapshot comes in its own time");
     claims.store_owed();
@@ -1013,7 +1018,9 @@ async fn a_claim_whose_save_failed_waits_for_the_units_own_snapshot() {
         &mut persisted,
     )
     .expect("the unit's own snapshot stores the lifecycle");
-    claims.moves.observe_stored_lifecycle(persisted);
+    claims
+        .moves
+        .observe_stored_lifecycle(persisted, &claims.instances);
     assert_eq!(unit.stored(), named_branches(&[&beta]));
     assert_eq!(claims.settle(&beta).await, vec![20]);
 }
@@ -1077,7 +1084,7 @@ async fn a_restored_unit_tells_the_holders_that_still_name_its_keys_to_forget_th
 #[nervix_primitives::test]
 async fn a_restored_unit_leaves_a_key_its_partition_does_not_name_with_its_holder() {
     let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let [stale, claimed] = keys_in_forget_order();
+    let [stale, claimed] = ["beta", "zeta"].map(tenant);
     let partition = unit.follow_partition();
     partition.replace(1, [(claimed.clone(), 6)]);
     let instances = unit.restored_branches(&[(&stale, 4), (&claimed, 6)]).await;
@@ -1101,7 +1108,7 @@ async fn a_restored_unit_leaves_a_key_its_partition_does_not_name_with_its_holde
 #[nervix_primitives::test]
 async fn a_restored_unit_leaves_a_claim_in_flight_to_settle_with_its_holder_itself() {
     let mut unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let [in_flight, restored] = keys_in_forget_order();
+    let [in_flight, restored] = ["beta", "zeta"].map(tenant);
     let partition = unit.follow_partition();
     let instances = unit.restored_branches(&[(&restored, 4)]).await;
     let mut claims = DrivenClaims::begin(&unit, instances);
@@ -1125,7 +1132,9 @@ async fn a_restored_unit_leaves_a_claim_in_flight_to_settle_with_its_holder_itse
             ClaimProgress::Recorded { key, holder } if key == in_flight => {
                 settled = Some(ClaimProgress::Recorded { key, holder });
             }
-            ClaimProgress::Forgotten { key, .. } if key == restored => asked = true,
+            ClaimProgress::Forgotten { page, .. } if page == ForgetPage::of(&restored, HOLDER) => {
+                asked = true;
+            }
             _ => panic!("the holder of a key in flight is asked only once its input ran"),
         }
     }
@@ -1324,10 +1333,10 @@ async fn a_restored_unit_settles_its_claims_once_its_partitions_table_arrives() 
     processor.stop().await;
 }
 
-/// A transition ends once no unit holds a key of another one. A unit whose node crashed before it
-/// stored its next list comes back from one that still names the key it gave away. The unit leaves
-/// that key out by itself: no table of its partition has reached the node, and the key's newest
-/// state lies in the unit that took it over. Its next list names the key no longer.
+/// A transition ends once no unit holds a key of another one. A unit can still start from an older
+/// list that names a key it gave away, as when a replica is promoted before it fetched the newest.
+/// The unit leaves that key out by itself: no table of its partition has reached the node, and the
+/// key's newest state lies in the unit that took it over. Its next list names the key no longer.
 #[nervix_primitives::test]
 async fn a_unit_that_comes_back_after_its_transition_leaves_out_the_key_it_gave_away() {
     let mut unit = RepartitionedUnit::holder(Duration::from_millis(200));
@@ -1382,18 +1391,18 @@ async fn a_frozen_holder_gives_a_key_away_and_forgets_it_only_once_its_freeze_en
     );
 
     let released = unit
-        .answer_claimant(&processor, &beta, PartitionClaimStep::Release)
+        .answer_claimant(&processor, &beta, HolderStep::Release)
         .await;
     assert!(
         matches!(released, Ok(PartitionClaimOutcome::Released { .. })),
         "{released:?}"
     );
     let forgotten = unit
-        .answer_claimant(&processor, &beta, PartitionClaimStep::Forget)
+        .answer_claimant(&processor, &beta, HolderStep::Forget)
         .await;
     assert!(
         matches!(forgotten, Err(RemoteOperationFailure::NotReady { .. })),
-        "{forgotten:?}"
+        "a frozen unit is not ready to forget a key"
     );
 
     // The move is given up, which changes nothing the unit holds. The refused claimant asks again
@@ -1405,12 +1414,9 @@ async fn a_frozen_holder_gives_a_key_away_and_forgets_it_only_once_its_freeze_en
         .expect("the unit publishes its holdings again once its freeze ended")
         .expect("the node keeps the registry of its units' holdings");
     let forgotten = unit
-        .answer_claimant(&processor, &beta, PartitionClaimStep::Forget)
+        .answer_claimant(&processor, &beta, HolderStep::Forget)
         .await;
-    assert!(
-        matches!(forgotten, Ok(PartitionClaimOutcome::Forgotten)),
-        "{forgotten:?}"
-    );
+    assert!(forgotten.is_ok(), "the unit takes the forget it refused");
     let left = processor
         .checkpoint()
         .await

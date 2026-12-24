@@ -392,7 +392,7 @@ fn revisions_supersede_only_when_newer_in_one_part_and_older_in_neither() {
 }
 
 #[test]
-fn committed_models_that_do_not_build_fail_the_stage_naming_the_domain_and_revision() {
+fn committed_models_that_do_not_build_fail_the_stage_naming_the_domain_and_the_cause() {
     let registry = Registry::new();
     let orders = named::<DomainName>("orders");
     let published = install(
@@ -408,17 +408,19 @@ fn committed_models_that_do_not_build_fail_the_stage_naming_the_domain_and_revis
         scheduled(&broken, vec![relay("orphan", "missing_schema")]),
     ]);
     let mut stage = registry.stage(revision(2), &ClusterParameterValues::default(), &schedule);
-    let error = loop {
+    let refused = loop {
         match stage.build_next() {
             Ok(true) => {}
             Ok(false) => panic!("a domain whose relay names a missing schema must not build"),
-            Err(error) => break error,
+            Err(refused) => break refused,
         }
     };
-    assert!(error.frames().any(|frame| matches!(
-        frame.downcast_ref::<RegistryError>(),
-        Some(RegistryError::CommittedDomain { domain, revision: 2 }) if *domain == broken
-    )));
+    assert_eq!(refused.domain, broken);
+    assert!(
+        format!("{:#}", refused.cause).contains("missing_schema"),
+        "the cause does not name the missing schema: {:#}",
+        refused.cause
+    );
     assert_eq!(
         registry
             .view()

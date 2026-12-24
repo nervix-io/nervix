@@ -85,7 +85,7 @@ impl SessionServiceImpl {
             // What the change read is fenced where it applies. This node's own evidence is not
             // committed, so it is read again here: a run recorded lost that answers again while its
             // work was being prepared elsewhere keeps that work.
-            let evidence = self.inner.cluster.run_evidence().await;
+            let evidence = self.run_evidence().await;
             let current = MemberRuns::of(inputs.committed.topology(), &evidence);
             let counted = change.reads.counted_nodes();
             let planned = inputs

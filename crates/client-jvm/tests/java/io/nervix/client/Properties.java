@@ -159,6 +159,19 @@ public final class Properties {
         }
         return text.append("not shown ").append(Long.toUnsignedString(changed.failedBranchesNotShown())).append('\n').toString();
     }
+    /** A cluster status of a node that runs no graph and of one that does, read after their outcomes closed. */
+    public static void clusterStatus(Nervix.Outcome refusing, Nervix.Outcome running) {
+        Nervix.ClusterStatus status;
+        try (refusing) {
+            status = refusing.clusterStatus();
+            require(refusing.dropReport() == null, "a status is no drop report");
+        }
+        require(status.node().equals("node-3") && status.loadedRevision() == null, "a node without graphs");
+        require(status.refused().equals(new Nervix.RefusedGraphs(-1L, "orders", "relay 'paid' names no schema")), "every fact of the refusal");
+        require(status.json().equals("{\"node\":\"node-3\",\"graphs\":{\"loaded_revision\":null,\"refused\":{\"revision\":18446744073709551615,\"domain\":\"orders\",\"reason\":\"relay 'paid' names no schema\"}}}"), "the lossless projection");
+        try (running) { status = running.clusterStatus(); }
+        require(status.loadedRevision() == -1L && status.refused() == null, "a node that runs its graphs");
+    }
     private static final class Input {
         private final byte[] bytes;
         private int cursor;

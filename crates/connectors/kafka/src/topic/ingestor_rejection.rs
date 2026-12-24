@@ -5,7 +5,8 @@
 //!
 //! - **Owns.** The earliest rejected record of each partition no commit has passed yet, and the
 //!   consumer context that starts each such partition at that record when the group assigns it.
-//!   The context also retains a rebalance event until a connector worker applies it.
+//!   The context also retains a rebalance event until a connector worker applies it, and the
+//!   partitions a read hold paused until a connector worker resumes them.
 //! - **Depends on.** `rust-rdkafka`'s client and consumer contexts, its assignment calls and
 //!   topic partition lists, and the boundary's thread-blocking lock.
 //! - **Must not know.** The host, domain-owned offsets, how a commit reaches its coordinator, or
@@ -19,7 +20,10 @@
     )
 )]
 
-use std::{collections::BTreeMap, ops::Deref};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Deref,
+};
 
 use nervix_connector::DomainOffsetPosition;
 use nervix_models::ConnectorKind;
@@ -34,6 +38,8 @@ use rdkafka::{
 };
 use tracing::warn;
 
+use super::allowance::HeldConsumer as _;
+
 /// The consumer of every Kafka ingestor and partition inspector.
 pub(super) struct KafkaConsumer(StreamConsumer<KafkaConsumerContext>);
 
@@ -44,11 +50,24 @@ impl KafkaConsumer {
             .map(Self)
     }
 
-    pub(super) fn finish_rebalance(&self) {
-        if let Some(mut event) = self.context().take_rebalance() {
-            self.context()
-                .apply_rebalance(&self.0, event.reason, &mut event.partitions);
+    /// Answers the rebalance a poll took from the driver, if there is one. While a hold is in
+    /// effect, the partitions the group assigned are paused before the caller can poll again.
+    pub(super) fn finish_rebalance(&self) -> KafkaResult<()> {
+        match self.answer_rebalance() {
+            Some(KafkaRebalance {
+                reason: RDKafkaRespErr::RD_KAFKA_RESP_ERR__ASSIGN_PARTITIONS,
+                partitions,
+            }) => self.pause_if_held(&partitions),
+            Some(_) | None => Ok(()),
         }
+    }
+
+    /// Applies the rebalance a poll took from the driver, and returns it.
+    fn answer_rebalance(&self) -> Option<KafkaRebalance> {
+        let mut event = self.context().take_rebalance()?;
+        self.context()
+            .apply_rebalance(&self.0, event.reason, &mut event.partitions);
+        Some(event)
     }
 }
 
@@ -71,7 +90,7 @@ impl Drop for KafkaConsumer {
     fn drop(&mut self) {
         // The retirement worker owns this consumer exclusively. Respond to an event a cancelled
         // read already took before the native destructor polls for the group's final revocation.
-        self.finish_rebalance();
+        self.answer_rebalance();
         self.context().group.lock().retiring = true;
     }
 }
@@ -179,7 +198,19 @@ struct KafkaRebalance {
 struct KafkaGroupState {
     floors: RejectionFloors,
     rebalance: Option<KafkaRebalance>,
+    /// `None` while no hold is in effect.
+    held: Option<HeldPartitions>,
     retiring: bool,
+}
+
+/// What the hold in effect did to the consumer's partitions.
+#[derive(Default)]
+struct HeldPartitions {
+    /// The ones it paused, including the ones the group has revoked since.
+    partitions: BTreeSet<i32>,
+    /// Whether the driver refused to pause one the group assigned since the hold last paused the
+    /// whole assignment.
+    refused: bool,
 }
 
 /// The context of every Kafka ingestor and partition inspector consumer.
@@ -193,11 +224,12 @@ struct KafkaGroupState {
     nervix_lint,
     nervix::context(
         bounded,
-        reason = "the consumer holds a rebalance across the poll and the connector job, and \
-                  stages the rejected partitions once per assignment",
+        reason = "the consumer holds a rebalance across the poll and the connector job, stages \
+                  the rejected partitions once per assignment, and keeps the partitions a hold \
+                  paused across the jobs that pause and resume them",
         key = "one Kafka consumer's group state",
-        bound = "one floor per topic partition and one native rebalance; no guard is held across \
-                 an await or native assignment"
+        bound = "one floor and one held identity per topic partition and one native rebalance; no \
+                 guard is held across an await or native assignment"
     )
 )]
 #[derive(Default)]
@@ -235,6 +267,53 @@ impl KafkaConsumerContext {
     #[cfg(test)]
     pub(super) fn floors(&self) -> RejectionFloors {
         self.group.lock().floors.clone()
+    }
+
+    /// Puts a hold in effect, or keeps the one that is, before it pauses the whole assignment.
+    pub(super) fn begin_hold(&self) {
+        self.group.lock().held.get_or_insert_default().refused = false;
+    }
+
+    /// Records `partitions` as paused by the hold in effect, and returns whether there is one.
+    pub(super) fn record_held(&self, partitions: &TopicPartitionList) -> bool {
+        let mut group = self.group.lock();
+        let Some(held) = &mut group.held else {
+            return false;
+        };
+        held.partitions.extend(
+            partitions
+                .elements()
+                .iter()
+                .map(|element| element.partition()),
+        );
+        true
+    }
+
+    /// The partitions the hold in effect paused, none without one.
+    pub(super) fn held(&self) -> BTreeSet<i32> {
+        let group = self.group.lock();
+        let Some(held) = &group.held else {
+            return BTreeSet::new();
+        };
+        held.partitions.clone()
+    }
+
+    /// Notes that the driver refused to pause a partition for the hold in effect. The note outlives
+    /// the operation that finished the rebalance, which need not be the hold's own.
+    pub(super) fn refuse_held(&self) {
+        if let Some(held) = &mut self.group.lock().held {
+            held.refused = true;
+        }
+    }
+
+    /// Whether the hold in effect has to pause the whole assignment again before it can rely on it.
+    pub(super) fn has_refused_held(&self) -> bool {
+        let group = self.group.lock();
+        group.held.as_ref().is_some_and(|held| held.refused)
+    }
+
+    pub(super) fn end_hold(&self) {
+        self.group.lock().held = None;
     }
 
     pub(super) fn has_pending_rebalance(&self) -> bool {

@@ -3,8 +3,8 @@
 //! Layer: engines and infrastructure.
 //! - **Owns.** A frame's transport and peer address, the verified TLS client subject shared by
 //!   one connection's frames, and their declared metadata visit.
-//! - **Depends on.** The connector metadata contract, rustls, X.509 subject decoding and shared
-//!   ownership from the primitive boundary.
+//! - **Depends on.** The connector metadata contract, shared ownership from `nervix-primitives`,
+//!   `rustls`, `x509-parser`, `strum` for transport names, and `error-stack`.
 //! - **Must not know.** Codecs, relays, branch routing, registry validation or Plexus.
 
 #![cfg_attr(

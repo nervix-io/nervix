@@ -437,11 +437,12 @@ impl Runtime {
                     ));
                     continue;
                 }
-                if !service.table_is_current(owner, &runtime)
+                if service.owes_news(owner, &runtime)
                     && let Err(error) = nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
-                        "a follower that missed a branch-table revision, or was out of reach for \
-                         it, gets the complete table on the next maintenance tick",
+                        "a follower that missed a branch-table revision, was out of reach for it \
+                         or ran no graph when it was told last gets the complete table on the \
+                         next maintenance tick",
                         service.publish_table(owner, None, &runtime),
                     )
                     .await
