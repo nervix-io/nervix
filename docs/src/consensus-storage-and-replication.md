@@ -142,9 +142,9 @@ configured lease length. The sole voter in a one-node cluster can write as soon 
 Unrelated log and heartbeat metrics leave a waiting writer asleep.
 
 The wait returns once the leader has a usable lease in the term the writer was waiting for.
-A writer that was refused can require an acknowledgement newer than the one it used. Raft
-checks again when a write reaches it. The wait ends with loss of the term, Raft shutdown,
-or caller cancellation.
+A writer that was refused can require an acknowledgement newer than the one it used. A sole voter
+needs none, so its refused write may be proposed again at once. Raft checks again when a write
+reaches it. The wait ends with loss of the term, Raft shutdown, or caller cancellation.
 
 | Why a proposal was refused | What lets the operation continue |
 | --- | --- |

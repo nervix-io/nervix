@@ -6157,6 +6157,10 @@ test-chaos-credential-renewal:
 test-chaos-database-failure:
     exec bash scripts/chaos/tests/database-failure-self-test.sh
 
+# Check the per-node volume mounts and the evidence required to prove a fatal file write.
+test-chaos-node-file-failure:
+    exec bash scripts/chaos/tests/node-file-failure-self-test.sh
+
 # Run the observed-handoff option checks, its record generator and its verdict without the other
 # external harness checks.
 test-chaos-observed-handoff:
@@ -6171,6 +6175,12 @@ test-chaos-traded-keys:
 # the steps it records and its strict verdict without the other external harness checks.
 test-chaos-new-keys:
     exec bash scripts/chaos/tests/new-keys-self-test.sh
+
+# Run the backup-moving-keys option checks, its record generator and expected orders, the placement
+# it relies on, the end of the change it reads and its strict verdict without the other external
+# harness checks.
+test-chaos-backup-moving-keys:
+    exec bash scripts/chaos/tests/backup-moving-keys-self-test.sh
 
 # Run the paused-endpoint option checks, its record generator, its client's posts mode and its verdict
 # without the other external harness checks.

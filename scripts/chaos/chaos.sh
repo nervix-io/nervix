@@ -29,6 +29,7 @@ Usage:
   just chaos run stateful --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N] [--inspect-state]
   just chaos run database-failure --image IMAGE [--fault node-volume|consensus-volume] [--outage-seconds N]
       [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run node-file-failure --image IMAGE [--records N]
   just chaos run endpoints --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
   just chaos run binding-endpoints --image IMAGE --binding-image IMAGE [--nodes 1|3] [--fault FAULT]
   just chaos run lifetimes --image IMAGE [--nodes 1|3] [--fault FAULT] [--outage-seconds N]
@@ -53,6 +54,7 @@ Usage:
   just chaos run observed-handoff --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run traded-keys --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run new-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
+  just chaos run backup-moving-keys --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run paused-endpoint --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-requests --image IMAGE [--nodes 1|3] [--expect-failure SYMPTOM[,SYMPTOM...]]
   just chaos run stopped-confirmations --image IMAGE [--expect-failure SYMPTOM[,SYMPTOM...]]
@@ -176,6 +178,10 @@ database-failure  While the stateful graph advances on node-3, node-3's node dat
                   its exit and fatal report, the processor verdicts and its recovery (three-node)
                   faults: node-volume (default), consensus-volume (the consensus database's
                   volume instead, under committed control-plane changes)
+node-file-failure  A full volume interrupts a resource upload, a replica fetch and a restore
+                   archive upload, one at a time. After each failed write, the node must exit
+                   with status 1, its peers must keep serving, and it must recover when the
+                   volume has room again (three-node).
 repartition  The stateful graph's partition count changes while every moving key still lies in its
              previous partition, then the node holding those keys or the node claiming them is
              killed and restarted before the change retires; judged by the processor verdicts, a
@@ -285,6 +291,10 @@ traded-keys  Changes of a partition count in which two partitions take keys over
 new-keys  New customers after a change of a partition count ended and DRAIN NODE moved the partitions
           that would have held them before, with the graph, sources and strict verdict of traded-keys
           (three-node)
+backup-moving-keys  A backup with a pause while the partitions of a changed count take customers over
+                    from each other, one node long before the others, and a copy restored from it,
+                    judged strictly: the copy still knows every customer, both domains deliver every
+                    order exactly once, and the change ends (three-node)
 paused-endpoint  Posts to an HTTP endpoint that keeps its records during a pause, each sent once,
                  while statements pause and rebuild its domain thirty times, judged strictly: every
                  post answered, none with 404 or 503, and every record answered 202 delivered
@@ -364,7 +374,7 @@ case "${command_name}" in
             backup)
                 exec "${script_dir}/run-backup.sh" "$@"
                 ;;
-            kept-connections)
+            kept-connections | node-file-failure)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             stale-follower | former-owner-restart | cluster-restart)
@@ -380,7 +390,7 @@ case "${command_name}" in
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             capability-roll | parameter-return | parameter-live | prerequisite-refusal | credential-renewal \
-                | held-rows)
+                | held-rows | backup-moving-keys)
                 exec "${script_dir}/run-baseline.sh" --scenario "${scenario}" "$@"
                 ;;
             *)

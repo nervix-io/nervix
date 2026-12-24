@@ -127,7 +127,7 @@ use tls::{
 use web_console::{serve_web_console_http, serve_web_console_https, web_console_advertise_url};
 
 use crate::{
-    metrics::NodeObservations,
+    metrics::{MaintenanceLoop, NodeObservations},
     registry::Registry,
     resource_interconnect::{
         FetchResourceArchive, PublishResourceReplica, ResourceInterconnectError,
@@ -1837,24 +1837,18 @@ impl Application {
         }));
 
         let parameter_events = events.clone();
-        let schedule_rx = consensus.observer().subscribe_schedule();
-        let domains_rx = consensus.observer().subscribe_domains();
-        let placement_rx = consensus.observer().subscribe_placement_inputs();
         let consensus_for_schedule = consensus.observer();
         let cluster_for_schedule = cluster.clone();
-        let schedule_shutdown = shutdown.clone();
         // The service holds this node's runtime, registry, certificates, transport, progress,
         // admission and drain-support token, the handles every application installs with.
         let schedule_service = service.clone();
+        let reconciliation = runtime_reconciliation::RuntimeReconciliation::new(
+            &consensus_for_schedule,
+            shutdown.clone(),
+            service.inner.runtime_admission.retry_interval(),
+        );
         background_tasks.push(nervix_primitives::task::spawn(async move {
-            runtime_reconciliation::RuntimeReconciliation::new(
-                schedule_rx,
-                domains_rx,
-                placement_rx,
-                schedule_shutdown,
-                schedule_service.inner.runtime_admission.retry_interval(),
-            )
-            .run(Some((&consensus_for_schedule, &cluster_for_schedule)), None, |mut announced_parameters| {
+            reconciliation.run(schedule_service.barrier_node(), None, |mut announced_parameters| {
                 let events = &parameter_events;
                 let cluster = &cluster_for_schedule;
                 let consensus = &consensus_for_schedule;
@@ -1862,6 +1856,11 @@ impl Application {
                 async move {
                     #[cfg(feature = "testing")]
                     service.hold_background_reconciliation_if_armed().await;
+                    service
+                        .inner
+                        .runtime
+                        .metrics()
+                        .record_maintenance_pass(MaintenanceLoop::RuntimeInstallation);
                     let outcome = service
                         .apply_current_cluster_state_within(ApplicationBound::ClusterBudget)
                         .await;
