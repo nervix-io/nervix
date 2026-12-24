@@ -3234,7 +3234,7 @@ dependencies = [
 [[package]]
 name = "curl-sys"
 version = "0.4.91+curl-8.22.0"
-source = "git+https://github.com/nervix-io/curl-rust.git?rev=690a4e49cc2f2a4b4aa662455afe945d846e42c9#690a4e49cc2f2a4b4aa662455afe945d846e42c9"
+source = "git+https://github.com/nervix-io/curl-rust.git?rev=69a4fd7a6f55208f6fe14eae254a9b4560ce14d2#69a4fd7a6f55208f6fe14eae254a9b4560ce14d2"
 dependencies = [
  "cc",
  "libc",
@@ -11014,7 +11014,7 @@ dependencies = [
 [[package]]
 name = "rdkafka"
 version = "0.39.0"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#49232ecf5df276167327042e1be08dcba55ee40d"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?rev=e8d56381fbdb0c310da7981fa5c9bb7e6774a35a#e8d56381fbdb0c310da7981fa5c9bb7e6774a35a"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -11031,7 +11031,7 @@ dependencies = [
 [[package]]
 name = "rdkafka-sys"
 version = "4.10.0+2.12.1"
-source = "git+https://github.com/nervix-io/rust-rdkafka.git?branch=nervix-aws-lc-fetch-stop-error-names#49232ecf5df276167327042e1be08dcba55ee40d"
+source = "git+https://github.com/nervix-io/rust-rdkafka.git?rev=e8d56381fbdb0c310da7981fa5c9bb7e6774a35a#e8d56381fbdb0c310da7981fa5c9bb7e6774a35a"
 dependencies = [
  "aws-lc-fips-sys",
  "aws-lc-sys",
