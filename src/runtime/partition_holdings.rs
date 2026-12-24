@@ -380,6 +380,13 @@ impl UnitHoldingsPublication {
         self.published.load().misplaced.clone()
     }
 
+    /// Ends the publication of `key` alone.
+    fn withdraw(&self, key: &BranchKeyFingerprint) {
+        let mut holdings = UnitHoldings::clone(&self.published.load());
+        holdings.misplaced.remove(key);
+        self.publish(holdings);
+    }
+
     /// Counts one key claimed into the unit in the node's claimed counter of its parametrizer.
     fn observe_claimed(&self, parametrizer: &ParametrizerName) {
         let Some(runtime) = self.runtime.upgrade() else {
@@ -484,7 +491,8 @@ impl Runtime {
 /// A key the unit forgot for its claimant stays published until the unit's node has stored state
 /// without it, because a crash before that brings the key back here. So a claimant that starts
 /// again still finds the unit in its catalog, and the transition cannot retire while a restart
-/// could undo a forget.
+/// could undo a forget. A key that input confirmed as the unit's own leaves the publication at once,
+/// whatever the unit forgot beside it, so that no claimant takes it away any more.
 pub(super) struct HoldingsTracker {
     parametrizer: ParametrizerName,
     epoch: PartitionEpochNumber,
@@ -563,9 +571,17 @@ impl HoldingsTracker {
         }
     }
 
+    /// Notes that `key` goes on in this unit, as its input showed. No other unit may find it here
+    /// any more, so its publication ends now, and does not wait until the keys the unit forgot are
+    /// stored as gone.
     pub(super) fn confirmed_here(&mut self, key: &Option<BranchKey>) {
-        if let Some(key) = key {
-            self.misplaced.remove(&key.fingerprint());
+        let Some(key) = key else {
+            return;
+        };
+        let fingerprint = key.fingerprint();
+        let held_outside = self.misplaced.remove(&fingerprint).is_some();
+        if held_outside && self.unstored.is_some() {
+            self.publication.withdraw(&fingerprint);
         }
     }
 

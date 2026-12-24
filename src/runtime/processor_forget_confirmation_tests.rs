@@ -30,7 +30,7 @@ use crate::runtime::{
     },
     processor_unit_steps::{StepDone, UnitSteps},
     stored_revision::StoredRevision,
-    test_fixtures::FreezingMove,
+    test_fixtures::{FreezingMove, inherited_tenant_key},
 };
 
 #[cfg_attr(
@@ -51,6 +51,45 @@ fn holding(held: u64) -> Option<UnitPartitionCounts> {
         waiting: 0,
         claimed: 0,
     })
+}
+
+impl RepartitionedUnit {
+    /// The same unit under a parametrizer that inherits its partitions. No count tells where such a
+    /// key lies, so the unit publishes every key it restored until input or a claim settles it.
+    fn inheriting(mut self) -> Self {
+        let inherited = |count| {
+            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Inherited(count))
+        };
+        self.transition.current = inherited(PARTITIONS);
+        self.transition.previous = inherited(FORMER_PARTITIONS);
+        self.divide_relays_by(self.transition.current);
+        self.fixture.template.partition_transition = Some(self.transition.clone());
+        self
+    }
+
+    /// The subject of what the claimant asks this unit.
+    fn subject(&self) -> PartitionClaimSubject {
+        PartitionClaimSubject {
+            domain: self.domain.clone(),
+            entity: self.fixture.template.owner.node.clone(),
+            epoch: self.transition.epoch,
+            holder: HOLDER,
+            claimant: CLAIMANT,
+        }
+    }
+
+    /// Whether the claimant finds `key` in this unit when it asks the unit's node.
+    async fn is_found_to_hold(&self, key: &BranchKey) -> bool {
+        let request = PartitionTransitionRequest::Locate {
+            subject: self.subject(),
+            fingerprint: key.fingerprint(),
+        };
+        let answer = self.runtime.answer_partition_transition(request).await;
+        let Ok(PartitionTransitionAnswer::Located(location)) = answer else {
+            panic!("the unit's node tells where a key lies, found {answer:?}");
+        };
+        location.is_some()
+    }
 }
 
 impl DrivenClaims<'_> {
@@ -178,17 +217,6 @@ impl Holder {
         self.unit
     }
 
-    /// The subject of what the claimant asks this holder.
-    fn subject(&self) -> PartitionClaimSubject {
-        PartitionClaimSubject {
-            domain: self.unit.domain.clone(),
-            entity: self.unit.fixture.template.owner.node.clone(),
-            epoch: self.unit.transition.epoch,
-            holder: HOLDER,
-            claimant: CLAIMANT,
-        }
-    }
-
     /// Hands the holder's node a claimant's `request`, which it answers by itself.
     fn ask(&self, request: PartitionTransitionRequest) -> JoinHandle<HolderAnswer> {
         let runtime = self.unit.runtime.clone();
@@ -200,7 +228,7 @@ impl Holder {
     /// Asks the holder to release `key`, and returns its answer.
     async fn release(&self, key: &BranchKey) -> HolderAnswer {
         let request = PartitionTransitionRequest::Release {
-            subject: self.subject(),
+            subject: self.unit.subject(),
             key: BranchKey::to_remote_key(&Some(key.clone())),
         };
         answer_of(self.ask(request)).await
@@ -213,7 +241,7 @@ impl Holder {
             named.push(PartitionCatalogKey::from(*key));
         }
         self.ask(PartitionTransitionRequest::Forget {
-            subject: self.subject(),
+            subject: self.unit.subject(),
             keys: named,
         })
     }
@@ -388,6 +416,59 @@ async fn a_holder_confirms_a_forget_once_its_stored_list_leaves_the_key_out() {
     assert_eq!(holder.unit.stored(), named_branches(&[&zeta, &gamma]));
     assert_eq!(holder.unit.counts(), holding(1));
     holder.processor.stop().await;
+}
+
+/// While the holder saves its list for one forgotten key, a record can show that another key goes on
+/// here. That key is the holder's own from then on, so no other unit may find it here any more: one
+/// that did would take over the branch that runs the record. The forgotten key is still found, since
+/// a crash would bring it back.
+#[nervix_primitives::test]
+async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_longer() {
+    let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER).inheriting();
+    let [given_away, kept] = ["given_away", "kept"]
+        .map(|name| inherited_tenant_key(name, 1, PartitionEpochNumber::FIRST));
+    let restored = unit
+        .restored_branches(&[(&given_away, 3), (&kept, 4)])
+        .await;
+    let mut holder = DrivenClaims::begin(&unit, restored);
+    let stored = holder.forget(&given_away).await;
+    holder.store_owed();
+    assert!(
+        unit.is_found_to_hold(&kept).await,
+        "no record has shown yet that the key goes on here"
+    );
+
+    assert!(
+        holder.admit(&kept, 20).is_none(),
+        "the record waits until the holder knows where its key lies"
+    );
+    let located = holder.progress(ClaimProgress::Located {
+        key: kept.clone(),
+        result: Ok(Some(HOLDER)),
+    });
+    assert_eq!(
+        located.released.len(),
+        1,
+        "the record runs in the branch the holder has"
+    );
+    assert!(
+        !unit.is_found_to_hold(&kept).await,
+        "another unit would take over the branch that runs here"
+    );
+    assert!(
+        unit.is_found_to_hold(&given_away).await,
+        "a crash would bring the forgotten key back"
+    );
+    assert_eq!(unit.counts(), holding(1));
+
+    holder.saved().await;
+    assert_eq!(stored.reached().now_or_never(), Some(true));
+    assert!(
+        !unit.is_found_to_hold(&given_away).await,
+        "the holder has stored that the key is gone"
+    );
+    assert_eq!(unit.counts(), holding(0));
+    assert_eq!(unit.stored(), named_branches(&[&kept]));
 }
 
 /// One request can name several keys. It is confirmed once a stored list leaves out all of them.

@@ -235,6 +235,19 @@ impl StoredHolder {
         until_rows(&self.read, || done(&self.read)).await;
     }
 
+    /// Whether the claimant finds the row of `key` in this unit when it asks the unit's node.
+    async fn is_found_to_hold(&self, key: &BranchKey) -> bool {
+        let request = PartitionTransitionRequest::Locate {
+            subject: self.subject.clone(),
+            fingerprint: key.fingerprint(),
+        };
+        let answer = self.runtime.answer_partition_transition(request).await;
+        let Ok(PartitionTransitionAnswer::Located(location)) = answer else {
+            panic!("the unit's node tells where a key lies, found {answer:?}");
+        };
+        location.is_some()
+    }
+
     /// How many keys the holder publishes as held outside their partition.
     fn held(&self) -> u64 {
         let holdings = self.runtime.partition_transition_holdings(
@@ -410,6 +423,58 @@ async fn a_forget_that_comes_during_a_save_waits_for_the_one_after_it() {
         Ok(PartitionTransitionAnswer::Forgotten)
     );
     assert_eq!(holder.stored_rows().await, rows_of(&["gamma"]));
+    assert_eq!(holder.held(), 0);
+}
+
+/// While the node saves the holder's rows without one the holder forgot, a record can show that
+/// another row goes on here. No other unit may find that row here any more. The forgotten one is
+/// still found, since a crash would bring it back.
+#[nervix_primitives::test]
+async fn a_row_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_longer() {
+    let node = StoringNode::new(single_worker_executor());
+    let [given_away, kept] = ["given_away", "kept"].map(inherited_tenant);
+    let prepared = prepare_inherited_holder(&node.runtime, &[&given_away, &kept], &[&kept]).await;
+    let holder = StoredHolder::run(node, prepared).await;
+    let relay = holder.relay();
+    let hooks = &holder.runtime.inner.fault_injection;
+    let commands = holder.commands();
+    hooks.pause_materialized_checkpoint(relay.clone());
+    let forget = holder.forget_keys(vec![PartitionCatalogKey::from(&given_away)]);
+    timeout(AT_ONCE, hooks.wait_for_materialized_checkpoint(&relay))
+        .await
+        .assured("a forget has the holder's node save at once");
+    assert!(
+        holder.is_found_to_hold(&kept).await,
+        "no record has shown yet that the row goes on here"
+    );
+
+    bring_back(
+        &kept,
+        &holder.schema,
+        &holder.input,
+        &commands,
+        &holder.read,
+    )
+    .await;
+    assert!(
+        !holder.is_found_to_hold(&kept).await,
+        "another unit would take over the row that is written here"
+    );
+    assert!(
+        holder.is_found_to_hold(&given_away).await,
+        "a crash would bring the forgotten row back"
+    );
+    assert_eq!(holder.held(), 1);
+
+    hooks.release_materialized_checkpoint(&relay);
+    assert_eq!(
+        answer_of(forget).await,
+        Ok(PartitionTransitionAnswer::Forgotten)
+    );
+    assert!(
+        !holder.is_found_to_hold(&given_away).await,
+        "the node has stored that the row is gone"
+    );
     assert_eq!(holder.held(), 0);
 }
 

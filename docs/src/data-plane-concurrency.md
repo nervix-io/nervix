@@ -3772,7 +3772,10 @@ back only what the unit asks of others. A forget it was asked for is confirmed d
 
 A key stays in the holder's published holdings until a stored state leaves it out. So the transition
 lasts for as long as a crash could bring a key back, and a claimant that restarts between its own
-save and the holder's still finds the holder in its catalog.
+save and the holder's still finds the holder in its catalog. This holds for the forgotten keys only.
+When a record shows during such a save that another inherited key goes on in the holder, that key
+leaves the published holdings at once. A unit that still found it there would take over the branch
+that runs the record.
 
 The save is made for the holder's own node, and the holder's replicas hear nothing of it. A replica
 drops its copy of a key's state, or of a row, once it learns that the holder no longer has it. Until
