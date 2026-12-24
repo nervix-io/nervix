@@ -51,6 +51,9 @@ pub enum StopWaitKind {
     EmitterBuffer,
     /// A publish attempt of an emitter on the wire, which runs to its outcome.
     PublishOnTheWire,
+    /// The outcome of a row or payload this node finished, which its source has yet to hear: the
+    /// node that forwarded the row, or the transport of the ingestor that read the payload.
+    AcknowledgementOnTheWay,
     /// Messages a `REQUIRED WAIT` retains until their state is present.
     RequiredWait,
     /// Records an emitter holds while it waits for a retry.
@@ -76,7 +79,8 @@ impl StopWaitKind {
             | Self::RelayBatches
             | Self::AdmittingRelay
             | Self::EmitterBuffer
-            | Self::PublishOnTheWire => true,
+            | Self::PublishOnTheWire
+            | Self::AcknowledgementOnTheWay => true,
             Self::RequiredWait
             | Self::EmitterRetry
             | Self::RelayBatchesHeld
@@ -95,6 +99,7 @@ impl StopWaitKind {
             Self::AdmittingRelay => "a relay admitting a batch",
             Self::EmitterBuffer => "records an emitter still publishes",
             Self::PublishOnTheWire => "a publish on the wire",
+            Self::AcknowledgementOnTheWay => "acknowledgements still on their way to their source",
             Self::RequiredWait => "messages a REQUIRED WAIT retains",
             Self::EmitterRetry => "records an emitter holds for a retry",
             Self::RelayBatchesHeld => "batches a relay holds for a consumer that takes nothing",
@@ -110,7 +115,7 @@ impl StopWaitKind {
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StopWaitEntry {
     /// The entity whose work this counts, or `None` for work the node counts for the whole
-    /// domain, as it counts the generators still producing.
+    /// domain, as it counts the generators still producing and the acknowledgements on their way.
     pub entity: Option<NodeRef>,
     pub kind: StopWaitKind,
     pub items: u64,
@@ -124,8 +129,8 @@ pub struct StopDrainStatus {
     /// Force-flush obligations the domain's participants that still take work have not
     /// completed.
     pub flush_obligations: u64,
-    /// Every relay admission and hand-on the node has counted for the domain: a confirming round
-    /// whose two views differ here saw work move.
+    /// Every relay admission the node has counted for the domain, and every acknowledgement that
+    /// set out on its way from it: a confirming round whose two views differ here saw work move.
     pub motion: u64,
 }
 
@@ -137,7 +142,8 @@ impl StopDrainStatus {
 
     /// Whether the node rests in this settled view of a round, whose confirming view was
     /// `confirming`: it holds no work in motion, every obligation of the confirming generation is
-    /// complete, and its relays moved no batch between the two views.
+    /// complete, and its motion, the batches its relays admitted and the acknowledgements that set
+    /// out from it, stands where the confirming view counted it.
     pub fn rests_since(&self, confirming: &Self) -> bool {
         !self.moving() && self.flush_obligations == 0 && self.motion == confirming.motion
     }

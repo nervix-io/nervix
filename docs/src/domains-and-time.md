@@ -179,9 +179,17 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
    destination that is down holds nothing back: the records behind the retried one, in the relay, in
    a route before it or in a request that waits for room, all move on, and every other consumer of
    the relay gets its share of them. Only an emitter with a `REQUIRED WAIT` dependency still leaves
-   its input there, and the stop waits for its destination. The stop waits, with no limit, until
-   nothing is in motion: no ingestor still finishing a read, no admitted request or client batch
-   still on its way to a relay, no step in hand, no batch in a relay, no publish on the wire.
+   its input there, and the stop waits for its destination.
+
+   The stop waits, with no limit, until nothing is in motion: no ingestor still finishing a read, no
+   admitted request or client batch still on its way to a relay, no step in hand, no batch in a
+   relay, no publish on the wire, and no acknowledgement on its way to its source. A record can be
+   delivered on another node than the one that read it, so its acknowledgement first crosses back to
+   that node, and the ingestor there then confirms the position to its transport, as a Kafka
+   ingestor commits its offset. Once a graceful `STOP` has answered, a source that takes
+   acknowledgements was told of every record whose delivery the stop waited for, and `START` brings
+   none of them again. A confirmation the transport refuses, or does not answer by its deadline,
+   ends there, and the transport delivers that record again after `START`.
 3. **Held work is cut and reported.** Work that cannot move on does not hold the stop open: messages
    a `REQUIRED WAIT` retains, records an emitter holds for a retry with those that waited behind
    them, and rows a reorderer or correlator holds until their time or their partner. Until each kind
@@ -272,6 +280,13 @@ connector staged counts until its commit ends. What confirms a record is its con
 stop looks no further: an HTTP emitter confirms each record with its successful response, and a
 broker's emitter with what its `MODE` and its client wait for. A `DROP` of the emitter counts its
 undelivered records the same way.
+
+While the stop waits, `DESCRIBE DOMAIN`, `SHOW OPERATIONS` and `SHOW CLUSTER STATUS` can name one
+more state, `acknowledgements still on their way to their source`. It is one count for the whole
+node rather than for an entity: rows whose outcome the node already knows, and whose source has yet
+to take it. An enforced stop does not list them as cut, because the domain finished those records.
+It can still end before their source was told, and the source then delivers them again after `START`,
+so an enforced stop can repeat a delivered record.
 
 The counts of these states overlap. A record whose publish is on the wire is still to be published
 and is still part of the step that publishes it, so `STOP ENFORCE AFTER 0s;` can answer `cut by
