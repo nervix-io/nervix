@@ -1029,7 +1029,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                         &template,
                         &mut parts,
                         &mut steps,
-                        pending_restore.is_some(),
+                        moves.as_ref(),
                         &domain_clock,
                         request
                     )

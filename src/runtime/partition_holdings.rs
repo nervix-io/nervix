@@ -572,6 +572,38 @@ impl HoldingsTracker {
         }
     }
 
+    /// Whether the unit in `transition` whose holdings these are took `key` back since a claimant
+    /// took it over, so that the claimant's forget no longer means what the unit holds.
+    ///
+    /// A forget can arrive long after the claim: its first request failed, or a backup held it back.
+    /// The external partition an inherited key left may have given out an older record of it
+    /// meanwhile, and that record brought the key back. Input has confirmed the key here then, and
+    /// the unit's own partition names it again; its table shows a branch it gave away as draining,
+    /// or not at all. The branch that runs here also has to be the named one, in the lifetime
+    /// `running`: a timer's record can have resumed the one the claimant took over. A row has no
+    /// lifetime. A table this node does not know decides nothing, so the unit keeps the key.
+    pub(super) fn took_back(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+        running: Option<u64>,
+    ) -> bool {
+        if !transition.needs_key_lookup() || self.misplaced.contains_key(&key.fingerprint()) {
+            return false;
+        }
+        let named = match runtime.transition_branch_incarnation(domain, transition, key) {
+            Ok(Some(named)) => named,
+            Ok(None) => return false,
+            Err(_) => return true,
+        };
+        match running {
+            Some(incarnation) => incarnation == named,
+            None => true,
+        }
+    }
+
     /// Counts one key claimed into this unit: a key it answers for from now on, so a move.
     pub(super) fn claimed_one(&mut self) {
         self.claimed = self

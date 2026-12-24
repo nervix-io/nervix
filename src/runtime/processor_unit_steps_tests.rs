@@ -16,9 +16,12 @@
 
 use std::time::Duration;
 
-use nervix_interconnect::PartitionClaimStep;
-use nervix_models::WasmStateResetScope;
-use nervix_primitives::{sync::oneshot, time::timeout};
+use nervix_interconnect::{BranchDecisionKind, PartitionClaimStep};
+use nervix_models::{PartitionEpochNumber, ResolvedParametrizerPartitions, WasmStateResetScope};
+use nervix_primitives::{
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
 
 use super::*;
 use crate::{
@@ -26,11 +29,12 @@ use crate::{
         partition_claims::UnitPartitionTransition,
         processor_branch_task::stepped_unit::SteppedUnit,
         processor_partition_moves::{
-            HolderKeyRequest, HolderStepStart, ReleasedProcessorBranch, begin_holder_step,
-            finish_forget,
+            ClaimProgress, HolderKeyRequest, HolderStepStart, ProcessorPartitionMoves,
+            ReleasedProcessorBranch, begin_holder_step, finish_forget,
         },
         test_fixtures::{
             held_branch::{HeldBranch, TestTenant, held_branch},
+            inherited_tenant_key,
             processor_feed::ProcessorFeed,
         },
     },
@@ -282,53 +286,91 @@ async fn a_removed_branch_leaves_its_input_to_the_next_lifetime_and_its_sibling_
 /// The answer a claimant waits for from a holding unit.
 type HolderAnswer = Result<PartitionClaimOutcome, RemoteOperationFailure>;
 
-/// Unit 5 of a tenant junction whose parametrizer grows from four partitions to eight, holding keys
-/// for claimants in its transition's first epoch after the initial one, with the runtime and the
-/// clock of its domain.
+/// One unit of a tenant junction whose parametrizer grows from four partitions to eight, holding
+/// keys for claimants in its transition's first epoch after the initial one, with the runtime and
+/// the clock of its domain.
 struct Holder {
     context: ProcessorRuntimeContext,
     template: Arc<BranchTemplate>,
     clock: DomainClock,
+    /// The unit's partition in the transition's epoch, whose table has yet to reach this node.
+    partition: TestBranchPartition,
+    /// The moves of the unit, once it has restored its branches.
+    moves: Option<ProcessorPartitionMoves>,
 }
 
 impl Holder {
+    /// Unit 5 of a parametrizer whose count places each key.
     fn new() -> Self {
+        Self::of(Unit::partition(5), ResolvedParametrizerPartitions::Direct)
+    }
+
+    /// The unit `unit` of a parametrizer whose partitions `partitions` makes from their count,
+    /// before it has restored its branches.
+    fn of(
+        unit: Unit,
+        partitions: fn(std::num::NonZeroU16) -> ResolvedParametrizerPartitions,
+    ) -> Self {
         let runtime = Runtime::default();
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);
         let clock = runtime
             .bind_domain_clock(&domain)
             .assured("the fixture installs a running unpaced clock");
-        let partitions = |count: u16| {
-            nervix_models::ResolvedParametrizerPartitions::Direct(
-                std::num::NonZeroU16::new(count).assured("the test counts are positive"),
-            )
+        let transition = UnitPartitionTransition {
+            parametrizer: named("by_tenant"),
+            epoch: PartitionEpochNumber::FIRST.next(),
+            current: RelayPartitioning::of_partitions(partitions(nonzero_ext::nonzero!(8u16))),
+            previous: RelayPartitioning::of_partitions(partitions(nonzero_ext::nonzero!(4u16))),
+            unit,
         };
-        let unit = Unit::partition(5);
         let mut template = junction_branch_template("route_orders", "orders");
         template.owner = NodeUnitRef::new(template.owner.node.clone(), unit);
         template.parametrizer = Some(named("by_tenant"));
-        template.partition_transition = Some(UnitPartitionTransition {
-            parametrizer: named("by_tenant"),
-            epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
-            current: RelayPartitioning::of_partitions(partitions(8)),
-            previous: RelayPartitioning::of_partitions(partitions(4)),
+        let partition = runtime.install_test_branch_partition_of_epoch(
+            &domain,
+            &transition.parametrizer,
             unit,
-        });
+            transition.epoch,
+            named("node-1"),
+        );
+        template.partition_transition = Some(transition);
         Self {
             context: ProcessorRuntimeContext::new(runtime, domain),
             template: Arc::new(template),
             clock,
+            partition,
+            moves: None,
         }
     }
 
     /// This holder's parts, with no branch yet.
     fn parts(&self) -> ProcessorParts {
-        ProcessorParts::over_test_partition(
+        ProcessorParts::following_test_partition(
             &self.context.runtime_handle,
             &self.context.domain,
             &self.template.owner,
         )
+    }
+
+    /// Begins the unit's moves, as it does once it has restored the branches in `parts`.
+    fn begin_moves(&mut self, parts: &ProcessorParts) {
+        let transition = self
+            .template
+            .partition_transition
+            .clone()
+            .assured("the holder is in a transition");
+        // No test reads what the unit's claims report.
+        let (commands, _reports) = mpsc::channel(1);
+        self.moves = Some(ProcessorPartitionMoves::begin(
+            &self.context.runtime_handle,
+            &self.context.domain,
+            &self.template,
+            transition,
+            parts,
+            commands,
+            4,
+        ));
     }
 
     /// A claimant's `step` for `key` in the holder's transition epoch, and the answer it waits
@@ -358,7 +400,6 @@ impl Holder {
         &self,
         instances: &mut ProcessorParts,
         steps: &mut UnitSteps,
-        restoring: bool,
         request: HolderKeyRequest,
     ) -> HolderStepStart {
         begin_holder_step(
@@ -366,7 +407,7 @@ impl Holder {
             &self.template,
             instances,
             steps,
-            restoring,
+            self.moves.as_ref(),
             &self.clock,
             request,
         )
@@ -377,11 +418,10 @@ impl Holder {
         &self,
         instances: &mut ProcessorParts,
         steps: &mut UnitSteps,
-        restoring: bool,
         request: HolderKeyRequest,
         mut answer: oneshot::Receiver<HolderAnswer>,
     ) -> HolderAnswer {
-        let started = self.take(instances, steps, restoring, request);
+        let started = self.take(instances, steps, request);
         assert!(
             matches!(started, HolderStepStart::Answered),
             "the step needs no branch stopped"
@@ -400,7 +440,7 @@ impl Holder {
         why: &str,
     ) {
         let (request, mut answer) = self.request(key, PartitionClaimStep::Release);
-        let started = self.take(instances, steps, false, request);
+        let started = self.take(instances, steps, request);
         assert!(matches!(started, HolderStepStart::Waits(_)), "{why}");
         assert!(
             answer.try_recv().is_err(),
@@ -416,7 +456,7 @@ impl Holder {
 /// reset reaches it, and any key while a checkpoint visits every branch waits for that step.
 #[nervix_primitives::test]
 async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
-    let holder = Holder::new();
+    let mut holder = Holder::new();
     let absent = string_branch_key("tenant", "absent");
     let released = string_branch_key("tenant", "released");
     let changing = string_branch_key("tenant", "changing");
@@ -448,38 +488,39 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
     let mut steps = UnitSteps::new();
 
     let (request, answer) = holder.request(&running, PartitionClaimStep::Release);
-    let restoring = holder.answer_at_once(&mut instances, &mut steps, true, request, answer);
+    let restoring = holder.answer_at_once(&mut instances, &mut steps, request, answer);
     assert!(
         restoring.is_err(),
         "a unit still restoring its branches is not ready for a claim"
     );
+    holder.begin_moves(&instances);
     let (mut request, answer) = holder.request(&running, PartitionClaimStep::Release);
     request.epoch = request.epoch.next();
-    let other_epoch = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
+    let other_epoch = holder.answer_at_once(&mut instances, &mut steps, request, answer);
     assert!(
         other_epoch.is_err(),
         "a unit in another epoch is not ready for a claim"
     );
     let (request, answer) = holder.request(&absent, PartitionClaimStep::Release);
-    let not_held = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
+    let not_held = holder.answer_at_once(&mut instances, &mut steps, request, answer);
     assert!(
         matches!(not_held, Ok(PartitionClaimOutcome::NotHeld)),
         "a key the unit does not hold is not held"
     );
     let (request, answer) = holder.request(&absent, PartitionClaimStep::Forget);
-    let not_held = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
+    let not_held = holder.answer_at_once(&mut instances, &mut steps, request, answer);
     assert!(
         matches!(not_held, Ok(PartitionClaimOutcome::Forgotten)),
         "a key the unit does not hold is already forgotten"
     );
     let (request, answer) = holder.request(&released, PartitionClaimStep::Release);
-    let released_again = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
+    let released_again = holder.answer_at_once(&mut instances, &mut steps, request, answer);
     assert!(
         matches!(released_again, Ok(PartitionClaimOutcome::Released(_))),
         "a released key answers with its released state again"
     );
     let (request, answer) = holder.request(&released, PartitionClaimStep::Forget);
-    let forgotten = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
+    let forgotten = holder.answer_at_once(&mut instances, &mut steps, request, answer);
     assert!(
         matches!(forgotten, Ok(PartitionClaimOutcome::Forgotten)),
         "a released key is forgotten on the spot"
@@ -532,7 +573,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
 /// leaves once the branch has stopped, and the claimant is answered then.
 #[nervix_primitives::test]
 async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
-    let holder = Holder::new();
+    let mut holder = Holder::new();
     let running = string_branch_key("tenant", "running");
     let HeldBranch {
         task,
@@ -547,10 +588,11 @@ async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
         1,
         ProcessorBranchSlot::Live(task),
     );
+    holder.begin_moves(&instances);
     let mut steps = UnitSteps::new();
 
     let (request, mut answer) = holder.request(&running, PartitionClaimStep::Forget);
-    let started = holder.take(&mut instances, &mut steps, false, request);
+    let started = holder.take(&mut instances, &mut steps, request);
     assert!(
         matches!(started, HolderStepStart::Started),
         "a running key's forget stops its branch as a step"
@@ -587,6 +629,103 @@ async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
         matches!(answer.try_recv(), Ok(Ok(PartitionClaimOutcome::Forgotten))),
         "the claimant learns the key is forgotten"
     );
+}
+
+/// The external partition a key left can still hold older records of it. One of them begins a new
+/// branch of the key in the unit the key left, after another unit took over the former one. The
+/// forget of that claim may arrive only then, as after a backup that held it back, and leaves the
+/// new branch. It still ends the branch it means: the former one, which a timer's record can have
+/// resumed here, and any branch of a key the unit has yet to locate.
+#[nervix_primitives::test]
+async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim() {
+    let epoch = PartitionEpochNumber::FIRST.next();
+    let unit = Unit::partition(1);
+    let key = |name: &str| inherited_tenant_key(name, 1, epoch);
+    let mut holder = Holder::of(unit, ResolvedParametrizerPartitions::Inherited);
+    let mut parts = holder.parts();
+    for (name, incarnation) in [
+        ("renewed", 2),
+        ("resumed", 1),
+        ("replaced", 1),
+        ("unlocated", 2),
+    ] {
+        let running = held_branch(&holder.context, &holder.template.owner, incarnation);
+        parts.restored(
+            Some(key(name)),
+            just_now(),
+            incarnation,
+            ProcessorBranchSlot::Live(running.task),
+        );
+    }
+    holder.begin_moves(&parts);
+    let moves = holder
+        .moves
+        .as_mut()
+        .assured("the unit just began its moves");
+    for name in ["renewed", "resumed", "replaced"] {
+        let install = moves.progress(
+            &holder.context,
+            &holder.template,
+            &mut parts,
+            ClaimProgress::Located {
+                key: key(name),
+                result: Ok(Some(unit)),
+            },
+        );
+        assert!(
+            install.is_none(),
+            "the branch of a key found in this unit runs already"
+        );
+    }
+
+    // Until the node knows its partition's table, nothing says whose branch runs here.
+    let renewed = Some(key("renewed"));
+    let assert_kept = |parts: &mut ProcessorParts, why: &str| {
+        let (request, answer) = holder.request(&renewed, PartitionClaimStep::Forget);
+        let answer = holder.answer_at_once(parts, &mut UnitSteps::new(), request, answer);
+        assert!(
+            matches!(answer, Ok(PartitionClaimOutcome::Forgotten)),
+            "the claimant has nothing left to ask"
+        );
+        let slot = parts.get(&renewed).assured("the key stays in the unit");
+        assert!(slot.live().is_some(), "{why}");
+    };
+    assert_kept(
+        &mut parts,
+        "a branch stays while the node does not know the table",
+    );
+
+    holder.partition.replace(
+        1,
+        [
+            (key("renewed"), 2),
+            (key("resumed"), 1),
+            (key("replaced"), 2),
+            (key("unlocated"), 2),
+        ],
+    );
+    holder
+        .partition
+        .publish(2, [(key("resumed"), 1, BranchDecisionKind::Drain)]);
+    assert_kept(
+        &mut parts,
+        "the partition names the branch that runs here, which began since the claim",
+    );
+    for (name, why) in [
+        ("resumed", "its partition gave this very branch away"),
+        (
+            "replaced",
+            "its partition names a later branch than this one",
+        ),
+        ("unlocated", "no input has found the key in this unit"),
+    ] {
+        let (request, _answer) = holder.request(&Some(key(name)), PartitionClaimStep::Forget);
+        let started = holder.take(&mut parts, &mut UnitSteps::new(), request);
+        assert!(
+            matches!(started, HolderStepStart::Started),
+            "the forget ends the branch: {why}"
+        );
+    }
 }
 
 #[cfg(feature = "shuttle")]
