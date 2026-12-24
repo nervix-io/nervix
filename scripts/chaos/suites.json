@@ -975,7 +975,7 @@
         },
         {
           "id": "moved-branch-holder-crash",
-          "shard": 9,
+          "shard": 4,
           "budget_minutes": 15,
           "note": "the chaos reproduction of the partitions that confirmed a forget before they saved it; budget estimated before the first CI measurement",
           "run": ["moved-branch", "--nodes", "3", "--fault", "holder-crash"]
