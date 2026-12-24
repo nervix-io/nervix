@@ -78,6 +78,10 @@ pub(in crate::application) enum DomainAlterError {
     /// cannot name the state that paused the domain.
     #[error("cannot drain domain '{domain}': this node applied no cluster state that paused it")]
     PauseUnapplied { domain: DomainName },
+    /// The node that coordinated the drain of a paused domain no longer leads the cluster. What it
+    /// observed of the leadership is beneath. The node that leads now drains the pause.
+    #[error("cannot go on draining domain '{domain}': this node no longer leads the cluster")]
+    LeadershipPassedOn { domain: DomainName },
     #[error(
         "timed out draining domain '{domain}' for {operation}: pending_node={pending_node}, \
          relay_buffers={buffered_relay_batches}, node_work_items={node_work_items}, \
@@ -154,11 +158,12 @@ impl DomainDrainMode<'_> {
     }
 }
 
-/// What one node is asked to drain of a paused domain: its part once it applied `revision`, the
-/// state that paused the domain, and put the domain's units on the course that `step` gives them.
+/// What `coordinator` asks one node to drain of a paused domain: its part once it applied `revision`,
+/// the state that paused the domain, and put the domain's units on the course that `step` gives them.
 /// Those of `ending_processors` end with the state they keep.
 #[derive(Debug, Clone, Copy)]
 struct PausedDrainQuestion<'a> {
+    coordinator: &'a ClusterNodeName,
     domain: &'a DomainName,
     revision: u64,
     step: PausedDrainStep,
@@ -167,6 +172,8 @@ struct PausedDrainQuestion<'a> {
 
 /// One drain of a paused domain, whose rounds all ask the same nodes and share one deadline.
 struct PausedDrain<'a> {
+    /// This node, which leads the cluster as it begins the drain.
+    coordinator: &'a ClusterNodeName,
     domain: &'a DomainName,
     nodes: BTreeSet<ClusterNodeName>,
     revision: u64,
@@ -178,6 +185,7 @@ impl PausedDrain<'_> {
     /// What `round` asks each node.
     fn question(&self, round: PausedRound) -> PausedDrainQuestion<'_> {
         PausedDrainQuestion {
+            coordinator: self.coordinator,
             domain: self.domain,
             revision: self.revision,
             step: round.step(),
@@ -732,7 +740,7 @@ impl SessionServiceImpl {
 
     /// Begins a drain of the paused domain on every live node, which has to end within `timeout`.
     async fn begin_paused_drain<'a>(
-        &self,
+        &'a self,
         domain: &'a DomainName,
         timeout: Duration,
         ending_processors: &'a [NodeRef],
@@ -759,6 +767,7 @@ impl SessionServiceImpl {
             }));
         };
         Ok(PausedDrain {
+            coordinator: self.inner.consensus.local_node_id(),
             domain,
             nodes,
             revision,
@@ -786,7 +795,9 @@ impl SessionServiceImpl {
     /// announces its part as it changes, once it applied the state that paused the domain; the
     /// round ends when every node's newest reading shows nothing that it waits for. A node whose
     /// question ends without an answer is asked again once it can answer: when it returns, or when
-    /// the run that failed ended. Only the drain's deadline ends the wait otherwise.
+    /// the run that failed ended. Otherwise only the drain's deadline ends the wait, or another node
+    /// that leads: a step begins only for the leader, so the questions of its predecessor would wait
+    /// for nothing.
     async fn run_paused_drain_round(
         &self,
         drain: &PausedDrain<'_>,
@@ -816,6 +827,8 @@ impl SessionServiceImpl {
             sleep_until(deadline)
         );
         tokio::pin!(ceiling);
+        let succession = self.wait_for_successor_of(drain.coordinator);
+        tokio::pin!(succession);
         loop {
             nervix_primitives::task::consume_budget().await;
             if let Some(ended) = round.end(&observed.borrow_and_update()) {
@@ -829,6 +842,16 @@ impl SessionServiceImpl {
                         round,
                         &observed.borrow(),
                         unanswered,
+                    ));
+                }
+                observed_leadership = &mut succession => {
+                    let lost = ConsensusError::LeadershipLost {
+                        observed: observed_leadership,
+                    };
+                    return Err(Report::new(lost).change_context(
+                        DomainAlterError::LeadershipPassedOn {
+                            domain: domain.clone(),
+                        },
                     ));
                 }
                 Some(EndedQuestion { node, unanswered: ended }) = questions.next(),
@@ -896,6 +919,7 @@ impl SessionServiceImpl {
         ask_again: AskAgain,
     ) -> BoxFuture<'a, EndedQuestion<'a>> {
         let PausedDrainQuestion {
+            coordinator,
             domain,
             revision,
             step,
@@ -921,7 +945,7 @@ impl SessionServiceImpl {
             if node == self.inner.consensus.local_node_id() {
                 let Err(failure) = self
                     .answer_paused_domain_drain(
-                        node,
+                        coordinator,
                         domain,
                         revision,
                         step,
@@ -1953,6 +1977,60 @@ mod tests {
             late_readings.borrow().is_none(),
             "the step of a node that does not lead has not begun"
         );
+
+        drop(service);
+        drop(registry);
+        std::fs::remove_dir_all(path).discarded("the throwaway test database may already be gone");
+    }
+
+    /// A step begins only for the node that leads. So the drain of a leader that another node
+    /// succeeded has nothing left to wait for, and ends with the error that sends the statement to
+    /// the new leader.
+    #[nervix_primitives::test]
+    async fn a_paused_drain_ends_once_another_node_leads() {
+        let TestService {
+            service,
+            registry,
+            path,
+        } = build_test_service(true).await;
+        let domain = named::<DomainName>("default");
+        let leading = service.inner.consensus.local_node_id().clone();
+        let former = named::<ClusterNodeName>("former_leader");
+        service
+            .apply_current_cluster_state()
+            .await
+            .assured("the fixture's only node applies its committed state");
+        let drain = PausedDrain {
+            coordinator: &former,
+            domain: &domain,
+            nodes: BTreeSet::from([leading.clone()]),
+            revision: service
+                .inner
+                .runtime
+                .latest_applied_runtime_revision()
+                .assured("the node applied its committed state above"),
+            deadline: Instant::now() + service.inner.runtime.domain_drain_timeout(),
+            ending_processors: &[],
+        };
+        let Err(error) = service
+            .run_paused_drain_round(&drain, PausedRound::Release)
+            .await
+        else {
+            panic!("no node answers a coordinator that does not lead");
+        };
+        assert!(
+            matches!(
+                error.current_context(),
+                DomainAlterError::LeadershipPassedOn { domain: drained } if drained == &domain
+            ),
+            "the drain ends with its leadership, not at its deadline: {error:#}"
+        );
+        let Some(ConsensusError::LeadershipLost { observed }) =
+            error.downcast_ref::<ConsensusError>()
+        else {
+            panic!("the report names what the node observed of the leadership: {error:#}");
+        };
+        assert_eq!(observed.leader(), Some(&leading));
 
         drop(service);
         drop(registry);

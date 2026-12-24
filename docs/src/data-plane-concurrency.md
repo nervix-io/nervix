@@ -1842,7 +1842,8 @@ A question can reach a node late, after its coordinator gave up and the domain r
 remembers the revision under which the units last began to run on, and a question about an older
 pause leaves them alone. A leader that lost its leadership can also go on asking while its successor
 drains the same pause. A node therefore begins a step only once it sees the coordinator leading, so
-no late step undoes one of the successor's.
+no late step undoes one of the successor's. The former leader's own drain ends as soon as that node
+sees another one leading.
 
 Six Loom models hold the order of a reading at rest over the production counts, among them
 `loom_a_turn_behind_a_still_reading_starts_no_row_in_time`,

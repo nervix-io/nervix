@@ -1434,6 +1434,12 @@ impl SessionServiceImpl {
                 && let Err(error) =
                     Box::pin(self.drain_adopted_domain_pause(&domain, &ending_processors)).await
             {
+                // The node that leads now runs the step, so nothing of it is recorded here.
+                if let Some(ConsensusError::LeadershipLost { observed }) =
+                    error.downcast_ref::<ConsensusError>()
+                {
+                    return Box::pin(self.not_leader_response(query, observed.clone())).await;
+                }
                 // The step records this failure, and its application completion releases the
                 // adopted pause under the transaction's lease before the outcome is recorded.
                 if let Some(step) = transaction_step.as_ref()
@@ -1874,11 +1880,18 @@ impl SessionServiceImpl {
                             );
                         }
                         if transaction_step.is_some() {
-                            transaction_application_failure = Some(format!(
-                                "committed transaction model step in domain '{}' failed to drain \
-                                 its pause: {error:#}",
-                                domain.as_str()
-                            ));
+                            // The node that leads now drains and releases the pause, so the step
+                            // has not failed when this node lost its leadership.
+                            if !matches!(
+                                error.downcast_ref::<ConsensusError>(),
+                                Some(ConsensusError::LeadershipLost { .. })
+                            ) {
+                                transaction_application_failure = Some(format!(
+                                    "committed transaction model step in domain '{}' failed to \
+                                     drain its pause: {error:#}",
+                                    domain.as_str()
+                                ));
+                            }
                             self.broadcast_error(format!(
                                 "committed transaction model step in domain '{}' is waiting for \
                                  quiescence recovery: {error:#}",
