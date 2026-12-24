@@ -51,7 +51,7 @@ impl SnapshotFailureReporter for crate::metrics::InferencerStateMetrics {
 enum RelaySaveCause {
     /// The snapshot interval has passed.
     Interval,
-    /// The relay's unit waits to see a revision persisted.
+    /// The relay's unit waits to see a revision persisted, or offered to the relay's replicas.
     Request,
 }
 
@@ -545,16 +545,20 @@ impl Runtime {
 
     /// Start the checkpoint writer of a materialized relay's records on this node, its owner or one
     /// of its replicas, which writes them on every snapshot interval, at once when the relay's unit
-    /// waits to see a revision persisted, and once more when its [`CheckpointWriter`] tells it to:
+    /// waits to see a revision saved, and once more when its [`CheckpointWriter`] tells it to:
     /// once its domain's stop has ended the relay's state task, which applies what the relay still
     /// delivers as it stops, and every other task that changes the records.
     ///
-    /// A save the unit waits for only stores the records. The unit asks for one to confirm that it
-    /// forgot rows it gave away, and the copy its own replicas keep of such a row can be the last
-    /// one beside the row's new unit, whose replicas may still be catching up. So this save tells
-    /// the replicas nothing, and the regular ones fall due as if it had never been made. The next
-    /// of those, or the last write, offers the replicas what is stored by then. A save the unit
-    /// waits for that fails is not repeated: the next regular one stores the records.
+    /// The unit asks for a save to confirm that it forgot rows it gave away, and the copy its own
+    /// replicas keep of such a row can be the last one beside the row's new unit, whose replicas may
+    /// still be catching up. So this save only stores the records and tells the replicas nothing.
+    /// The unit also asks for one when the former unit of a row it took over holds back further
+    /// records of the row's key until it may forget its copy. That save offers the replicas what it
+    /// stored, unless they would hear of a row given away with it.
+    ///
+    /// Whatever the unit asks for, the regular saves fall due as if it had not. The next of those,
+    /// or the last write, offers the replicas what is stored by then. A save the unit waits for that
+    /// fails is not repeated: the next regular one stores the records.
     pub(in crate::runtime) fn spawn_materialized_stream_snapshot_task(
         &self,
         state: MaterializedRelayStatePersistence,
@@ -640,7 +644,11 @@ impl Runtime {
                         );
                         continue;
                     }
-                    if matches!(cause, RelaySaveCause::Interval) {
+                    let offers = match cause {
+                        RelaySaveCause::Interval => true,
+                        RelaySaveCause::Request => state.offer_is_requested(),
+                    };
+                    if offers {
                         runtime.offer_stored_relay(&state);
                     }
                 }

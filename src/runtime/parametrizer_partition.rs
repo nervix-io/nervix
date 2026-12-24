@@ -15,6 +15,7 @@
 
 use std::{collections::BTreeSet, num::NonZeroUsize};
 
+pub(super) mod copy_home;
 #[cfg(test)]
 pub(super) mod follower_tests;
 mod followers;
@@ -79,7 +80,7 @@ use crate::{
 
 type BranchMap = GenericHashMap<BranchKey, BranchTableEntry, ahash::RandomState, DefaultSharedPtr>;
 
-/// What the partition that takes a key over asks of the one that holds it.
+/// What a partition, or its unit, that takes a key over asks of the one that holds the key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PartitionClaimStep {
     /// Drain the key's branch and describe its lifetime, which the holder keeps until the forget.
@@ -595,6 +596,9 @@ impl ParametrizerPartition {
                 let mut changes = Vec::new();
                 if let Some(retired) = retire {
                     changes.extend(self.evict(&retired));
+                }
+                if let Some(transition) = &self.transition {
+                    transition.number_next_branch(&mut self.registry);
                 }
                 self.registry.insert_changed(key.clone(), accepted_at, ());
                 let incarnation = self

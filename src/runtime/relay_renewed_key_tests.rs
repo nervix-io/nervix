@@ -25,9 +25,6 @@ use crate::runtime_schema::RuntimeRecordMetadata;
 /// How long the tests wait for a unit that has nothing left to wait for.
 const BUDGET: Duration = Duration::from_secs(30);
 
-/// The lifetime of the branch whose row the unit holds.
-const FORMER_LIFETIME: u64 = 1;
-
 /// The former partition's unit of a relay whose parametrizer follows a topic that grew from four
 /// partitions to eight. It still holds the row of `alpha` from before, of value 1.
 struct FormerUnit {
@@ -38,35 +35,14 @@ struct FormerUnit {
 }
 
 impl FormerUnit {
-    /// Starts the unit once both partitions have named `alpha`: its own with the lifetime `here`,
-    /// and the claimant's with the lifetime `there`.
-    async fn start(here: u64, there: u64) -> Self {
+    /// Starts the unit once both partitions have named `alpha`, whose former branch goes on as
+    /// `branch` says.
+    async fn start(branch: FormerBranch) -> Self {
         let runtime = Runtime::default();
-        let held = inherited_tenant_key("alpha", 1, PartitionEpochNumber::FIRST);
-        let prepared = prepare_inherited_holder(&runtime, &[&held], &[]).await;
-        let subject = prepared.subject.clone();
-        let mut lifetimes = BTreeMap::from([(subject.holder, here), (subject.claimant, there)]);
-        for partition in 0..8 {
-            let unit = Unit::partition(partition);
-            let table = runtime.install_test_branch_partition_of_epoch(
-                &subject.domain,
-                &named("by_tenant"),
-                unit,
-                subject.epoch,
-                named("node-1"),
-            );
-            let mut branches = Vec::new();
-            if let Some(lifetime) = lifetimes.remove(&unit) {
-                branches.push((
-                    inherited_tenant_key("alpha", partition, subject.epoch),
-                    lifetime,
-                ));
-            }
-            table.replace(1, branches);
-        }
+        let prepared = prepare_inherited_holder(&runtime, &[("alpha", branch)]).await;
         Self {
             holder: HolderFixture::start(&runtime, prepared),
-            alpha: inherited_tenant_key("alpha", 1, subject.epoch),
+            alpha: inherited_tenant("alpha"),
             runtime,
         }
     }
@@ -150,20 +126,7 @@ impl FormerUnit {
 
     /// Asks the unit to forget the row, as the claimant does once it stored what it took.
     async fn forget(&self) {
-        let subject = &self.holder.subject;
-        let forget = ask_holder(&self.holder.task.commands, subject, |reply| {
-            RelayStateCommand::PartitionKey(RowHolderRequest {
-                epoch: subject.epoch,
-                step: RowHolderStep::Forget {
-                    keys: vec![PartitionCatalogKey::from(&self.alpha)],
-                    reply,
-                },
-            })
-        });
-        timeout(BUDGET, forget)
-            .await
-            .assured("the unit answers a forget at once")
-            .assured("a unit in the claimant's epoch takes the forget");
+        self.holder.forget(&[&self.alpha]).await;
     }
 
     fn value(&self) -> Option<RuntimeValue> {
@@ -204,7 +167,7 @@ impl FormerUnit {
 /// record waits until the claimant has the row that moved, and then writes a row of its own.
 #[nervix_primitives::test]
 async fn a_moved_row_reaches_its_claimant_as_it_was_although_an_older_record_began_the_key_anew() {
-    let former = FormerUnit::start(2, FORMER_LIFETIME).await;
+    let former = FormerUnit::start(FormerBranch::TakenOverAndBegunAnew).await;
     former.hand_older_record().await;
     former.locate().await;
     assert_eq!(
@@ -221,7 +184,7 @@ async fn a_moved_row_reaches_its_claimant_as_it_was_although_an_older_record_beg
 /// therefore began the key anew there. The row stays, whatever the claimant asks.
 #[nervix_primitives::test]
 async fn a_row_its_own_partition_keeps_is_released_to_no_claimant() {
-    let former = FormerUnit::start(FORMER_LIFETIME, 3).await;
+    let former = FormerUnit::start(FormerBranch::Kept).await;
     let released = former.release().await;
     assert!(
         matches!(released, PartitionClaimOutcome::NotHeld),

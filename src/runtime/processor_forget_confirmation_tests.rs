@@ -420,12 +420,22 @@ async fn a_holder_confirms_a_forget_once_its_stored_list_leaves_the_key_out() {
 }
 
 /// While the holder saves its list for one forgotten key, a record can show that another key goes on
-/// here. That key is the holder's own from then on, so no other unit may find it here any more: one
-/// that did would take over the branch that runs the record. The forgotten key is still found, since
-/// a crash would bring it back.
+/// here, as the holder's partition decided before the record reached the holder. That key is the
+/// holder's own from then on, so no other unit may find it here any more: one that did would take
+/// over the branch that runs the record. The forgotten key is still found, since a crash would bring
+/// it back.
 #[nervix_primitives::test]
 async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_longer() {
     let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER).inheriting();
+    let epoch = unit.transition.epoch;
+    let own_partition = unit.runtime.install_test_branch_partition_of_epoch(
+        &unit.domain,
+        &unit.transition.parametrizer,
+        HOLDER,
+        epoch,
+        named("node-1"),
+    );
+    own_partition.replace(1, [(inherited_tenant_key("kept", 1, epoch), 4)]);
     let [given_away, kept] = ["given_away", "kept"]
         .map(|name| inherited_tenant_key(name, 1, PartitionEpochNumber::FIRST));
     let restored = unit

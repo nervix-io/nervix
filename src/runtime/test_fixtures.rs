@@ -75,6 +75,15 @@ pub(super) fn scheduled_unit_without_reads(
 ) -> ScheduledNodeTask {
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
+    scheduled_unit(commands, reads, task)
+}
+
+/// A processor unit's scheduled handle around `commands`, `reads` and `task`.
+pub(super) fn scheduled_unit(
+    commands: mpsc::Sender<ProcessorNodeCommand>,
+    reads: mpsc::Sender<crate::runtime::processor_branch_task::ProcessorUnitRead>,
+    task: JoinHandle<()>,
+) -> ScheduledNodeTask {
     let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
     ScheduledNodeTask {
         commands,

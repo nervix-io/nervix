@@ -17,6 +17,7 @@
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
+use nervix_branches::EpochLifetimes;
 use nervix_interconnect::{BranchDecisionKind, PartitionReleaseTime};
 use nervix_models::{
     ModelKind, ModelName, NodeRef, ParseAsType, PartitionEpochNumber, RelayName,
@@ -992,23 +993,24 @@ async fn a_holder_forgets_a_running_key_once_its_branch_has_stopped() {
     );
 }
 
-/// The external partition a key left can still hold older records of it. One of them begins a new
-/// branch of the key in the unit the key left, after another unit took over the former one. The
-/// forget of that claim may arrive only then, as after a backup that held it back, and leaves the
-/// new branch. It still ends the branch it means: the former one, which a timer's record can have
-/// resumed here, and any branch of a key the unit has yet to locate.
+/// The external partition a key left can still hold older records of it. Once the unit the key left
+/// has forgotten the branch that another one took over, such a record begins a new branch of the key
+/// there. A claimant that missed the unit's answer asks it to forget the branch once more, and that
+/// leaves the new one. It still ends the branch it means: the former one, which a timer's record can
+/// have resumed here, and any branch of a key the unit has yet to locate.
 #[nervix_primitives::test]
 async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim() {
     let before = PartitionEpochNumber::FIRST;
     let epoch = before.next();
+    let begun_anew = EpochLifetimes::of(epoch).first();
     let unit = Unit::partition(1);
     let key = |name: &str| inherited_tenant_key(name, 1, epoch);
     let mut instances = ProcessorBranches::new();
     for (name, incarnation) in [
-        ("renewed", 2),
+        ("renewed", begun_anew),
         ("resumed", 1),
         ("replaced", 1),
-        ("unlocated", 2),
+        ("unlocated", 1),
     ] {
         drop(instances.insert_restored(
             Some(key(name)),
@@ -1018,6 +1020,26 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
         ));
     }
     let holder = Holder::of(unit, ResolvedParametrizerPartitions::Inherited);
+    let install_partition = || {
+        holder
+            .context
+            .runtime_handle
+            .install_test_branch_partition_of_epoch(
+                &holder.context.domain,
+                &named("by_tenant"),
+                unit,
+                epoch,
+                named("node-1"),
+            )
+    };
+    install_partition().replace(
+        1,
+        [
+            (key("renewed"), begun_anew),
+            (key("resumed"), 1),
+            (key("replaced"), 1),
+        ],
+    );
     let mut moves = holder.moves_of(&instances);
     for name in ["renewed", "resumed", "replaced"] {
         let located = moves.progress(
@@ -1063,30 +1085,22 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             assert_eq!(stored.now_or_never(), Some(true));
         };
 
-    // Until the node knows its partition's table, nothing says whose branch runs here.
+    // The partition moved to another owner, and its table has yet to reach this node. Until then
+    // nothing says whose branch runs here.
+    let partition = install_partition();
     assert_kept(
         &mut moves,
         &mut instances,
         "a branch stays while the node does not know the table",
     );
 
-    let partition = holder
-        .context
-        .runtime_handle
-        .install_test_branch_partition_of_epoch(
-            &holder.context.domain,
-            &named("by_tenant"),
-            unit,
-            epoch,
-            named("node-1"),
-        );
     partition.replace(
         1,
         [
-            (key("renewed"), 2),
+            (key("renewed"), begun_anew),
             (key("resumed"), 1),
-            (key("replaced"), 2),
-            (inherited_tenant_key("unlocated", 1, before), 2),
+            (key("replaced"), begun_anew),
+            (inherited_tenant_key("unlocated", 1, before), 1),
         ],
     );
     partition.publish(2, [(key("resumed"), 1, BranchDecisionKind::Drain)]);

@@ -6,10 +6,11 @@
 //!
 //! - **Owns.** The subject of a claim between two units of one entity, the claim exchange (the
 //!   release of one key, followed by a forget that can name several) with its typed outcomes, the
-//!   offer through which a holding unit has a key claimed that no record waits for, the catalog
-//!   shard a claimant reads from each unit of its entity, the two requests that carry a claim on
-//!   streams of its own, the holdings a node reports for a parametrizer's transition, and the drain
-//!   question through which the leader waits for a node's units to settle.
+//!   offer through which a holding unit has a key claimed that no record waits for, the demand
+//!   through which a holding unit whose own records wait has a key claimed, the catalog shard a
+//!   claimant reads from each unit of its entity, the two requests that carry a claim on streams of
+//!   its own, the holdings a node reports for a parametrizer's transition, and the drain question
+//!   through which the leader waits for a node's units to settle.
 //! - **Depends on.** The vocabulary a unit, a key and an epoch name, the runtime state envelopes,
 //!   the coordination identity a drain question carries, and the typed request contract.
 //! - **Must not know.** How a runtime parks input, stops a branch, stores the state it moves,
@@ -351,6 +352,37 @@ impl InterconnectRequest for PartitionKeyOfferRequest {
     const ANSWER: RequestAnswer = RequestAnswer::Held;
 }
 
+/// Has the claimant take over a key now, because records of the key wait in its holder.
+///
+/// While external partitions change, records of one key can arrive in two partitions. The partition
+/// that took the key's branch over goes on with it, and an older record begins the key anew in the
+/// partition it left. The unit there still has the state of the branch that moved, which belongs to
+/// the claimant, so the older record waits until the claimant took that state over. No record has to
+/// reach the claimant for it to claim the key, so its holder says that it is waited for.
+///
+/// The claimant's node answers as soon as its unit has the demand, and the holder learns from its
+/// own state that the claim ended. A demand for a key that the claimant is claiming already, or has,
+/// changes nothing there but that an outdated copy is forgotten, so it can be sent again.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct PartitionKeyDemandRequest {
+    pub subject: PartitionClaimSubject,
+    pub key: nervix_models::RemoteBranchKey,
+}
+
+/// The answer to a [`PartitionKeyDemandRequest`]: the claimant has the demand, or why it takes none
+/// now.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
+pub struct PartitionKeyDemandResponse {
+    pub result: Result<(), RemoteOperationFailure>,
+}
+
+impl InterconnectRequest for PartitionKeyDemandRequest {
+    type Response = PartitionKeyDemandResponse;
+
+    // A command, because a claim is one: a key that can be claimed must fit into the demand for it.
+    const NAME: &'static str = "partition_key_demand";
+}
+
 /// What one unit of a branch-keyed entity publishes about its part of a partition transition on
 /// the answering node.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -642,6 +674,17 @@ mod properties {
             }
         }
 
+        fn demand(&self) -> PartitionKeyDemandRequest {
+            PartitionKeyDemandRequest {
+                subject: self.subject(),
+                key: self.key(),
+            }
+        }
+
+        fn demand_answers(&self) -> [PartitionKeyDemandResponse; 2] {
+            [Ok(()), Err(self.refusal())].map(|result| PartitionKeyDemandResponse { result })
+        }
+
         fn offer_ends(&self) -> [PartitionKeyOfferResponse; 3] {
             [
                 Ok(PartitionKeyOfferEnd::Keep),
@@ -713,8 +756,8 @@ mod properties {
     /// production wire codec of its class: every lookup, release at either time, forget and catalog
     /// cursor under either kind of claim, every location, claim outcome with the start that released
     /// a key, confirmed forget and catalog page, including a refusal, the offer of a key with each of
-    /// its ends, the holdings question with its answer, and the held question about holding units'
-    /// holdings with its answer.
+    /// its ends, the demand for a key with its answers, the holdings question with its answer, and
+    /// the held question about holding units' holdings with its answer.
     #[test]
     fn bolero_partition_transition_messages_round_trip() {
         let runtime = nervix_primitives::runtime::Builder::new_current_thread()
@@ -746,6 +789,12 @@ mod properties {
                         nervix_primitives::task::consume_budget().await;
                         assert_round_trip(&executor, offers, end).await;
                     }
+                    let demands = PartitionKeyDemandRequest::CLASS;
+                    assert_round_trip(&executor, demands, case.demand()).await;
+                    for answer in case.demand_answers() {
+                        nervix_primitives::task::consume_budget().await;
+                        assert_round_trip(&executor, demands, answer).await;
+                    }
                     let holdings = PartitionHoldingsRequest::CLASS;
                     assert_round_trip(&executor, holdings, case.holdings_request()).await;
                     assert_round_trip(&executor, holdings, case.holdings()).await;
@@ -768,5 +817,16 @@ mod properties {
         assert_eq!(PartitionKeyOfferRequest::CLASS, PoolClass::Management);
         assert_eq!(PartitionKeyOfferRequest::SUBQUOTA, RequestSubquota::Shared);
         assert_eq!(PartitionKeyOfferRequest::ANSWER, RequestAnswer::Held);
+    }
+
+    /// The keys whose records wait can be demanded all at once, and each has its claim made. No
+    /// demand keeps its slot until that claim ends, or takes one that only claims have, and none
+    /// refuses a key as too long that a claim would carry.
+    #[test]
+    fn a_demand_carries_every_key_a_claim_does_and_waits_in_no_slot() {
+        assert_eq!(PartitionKeyDemandRequest::CLASS, StateClaimRequest::CLASS);
+        assert_eq!(PartitionKeyDemandRequest::SUBQUOTA, RequestSubquota::Shared);
+        assert_ne!(StateClaimRequest::SUBQUOTA, RequestSubquota::Shared);
+        assert_eq!(PartitionKeyDemandRequest::ANSWER, RequestAnswer::Immediate);
     }
 }

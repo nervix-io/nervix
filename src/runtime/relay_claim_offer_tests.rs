@@ -7,8 +7,10 @@
 //!   over while it gives others away: a claimed row stays with its holder until the unit's replicas
 //!   were offered it, even when a save made for a forget has stored it already; a row that a
 //!   restarted unit claims again is safe at once, after the replicas were offered what the unit
-//!   restored where a save may have kept that from them; and a copy of the unit's node keeps it from
-//!   taking rows over, but not from confirming what others had it forget.
+//!   restored where a save may have kept that from them; a holder that waits for the unit to take a
+//!   row over has the replicas offered the row at once, unless the unit gave another one away that
+//!   they have yet to hear of; and a copy of the unit's node keeps it from taking rows over, but not
+//!   from confirming what others had it forget.
 //! - **Depends on.** The relay state task, its partition moves, the relay's checkpoint writer and
 //!   the runtime test fixtures.
 //! - **Must not know.** How the leader plans or retires a transition, or how an offer travels to a
@@ -21,7 +23,8 @@
 
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    PartitionCatalogKey, PartitionTransitionAnswer, PartitionTransitionRequest,
+    PartitionCatalogKey, PartitionKeyDemandRequest, PartitionTransitionAnswer,
+    PartitionTransitionRequest,
 };
 use nervix_models::{CheckpointLineage, ClusterNodeName, PartitionEpochNumber};
 use nervix_vm::SchemaSensitivity;
@@ -247,17 +250,34 @@ impl ChangingRelay {
         install_test_domain_status(&self.runtime, &self.domain, DomainStatus::Running);
     }
 
+    /// The claim in which `claimant` takes rows of `holder` over.
+    fn claim(&self, holder: Unit, claimant: Unit) -> PartitionClaimSubject {
+        PartitionClaimSubject {
+            domain: self.domain.clone(),
+            entity: NodeRef::new(ModelKind::Relay, &self.relay),
+            epoch: self.epoch,
+            holder,
+            claimant,
+        }
+    }
+
+    /// Has `holder` demand that `claimant` takes over the row of `tenant`, as it does while batches
+    /// of the tenant wait there for that.
+    fn demand(&self, holder: Unit, claimant: Unit, tenant: &str) {
+        let demanded = PartitionKeyDemandRequest {
+            subject: self.claim(holder, claimant),
+            key: BranchKey::to_remote_key(&string_branch_key("tenant", tenant)),
+        };
+        self.runtime
+            .answer_partition_key_demand(demanded)
+            .assured("the claimant's unit takes part in the change on this node");
+    }
+
     /// Has `holder` forget the row of `tenant`, which `claimant` took over.
     async fn forget(&self, holder: Unit, claimant: Unit, tenant: &str) {
         let key = string_branch_key("tenant", tenant).assured("a tenant's key has a field");
         let request = PartitionTransitionRequest::Forget {
-            subject: PartitionClaimSubject {
-                domain: self.domain.clone(),
-                entity: NodeRef::new(ModelKind::Relay, &self.relay),
-                epoch: self.epoch,
-                holder,
-                claimant,
-            },
+            subject: self.claim(holder, claimant),
             keys: vec![PartitionCatalogKey::from(&key)],
         };
         assert_eq!(
@@ -298,6 +318,47 @@ async fn a_claimed_row_stays_with_its_holder_until_the_replicas_were_offered_it(
     both.until_held("zeta").await;
 
     relay.forget(BOTH, NEWCOMER, "delta").await;
+    let forgotten = timeout(NOTHING_ASKED, holder.until_forgotten("zeta")).await;
+    assert!(
+        forgotten.is_err(),
+        "the holder was asked to forget a row the claimant's replicas have not heard of"
+    );
+    assert_eq!(both.offers.newest(), None);
+
+    both.writer.write_last();
+    holder.until_forgotten("zeta").await;
+    assert_eq!(both.offers.newest(), Some(both.read.current_lsm()));
+}
+
+/// Batches of `zeta` can wait at its holder until the row has left that one. The replicas of the
+/// unit that has the row by then are offered it at once, long before the next regular save, and the
+/// holder is asked to forget it.
+#[nervix_primitives::test]
+async fn a_claimed_row_is_offered_and_forgotten_at_once_when_its_holder_waits_for_that() {
+    let relay = ChangingRelay::new().await;
+    let _bystander = relay.start(BYSTANDER, &[]).await;
+    let holder = relay.start(HOLDER, &["zeta"]).await;
+    let mut both = relay.start(BOTH, &["alef"]).await;
+    both.until_held("zeta").await;
+
+    relay.demand(HOLDER, BOTH, "zeta");
+    holder.until_forgotten("zeta").await;
+    assert_eq!(both.offers.newest(), Some(both.read.current_lsm()));
+}
+
+/// The same demand changes nothing while the unit's replicas have yet to hear that it gave `delta`
+/// away. The unit that took `delta` over may be the only one that has the row beside these replicas,
+/// so they are offered `zeta` with the next regular save.
+#[nervix_primitives::test]
+async fn a_demanded_row_is_not_offered_ahead_of_time_with_one_that_was_given_away() {
+    let relay = ChangingRelay::new().await;
+    let _bystander = relay.start(BYSTANDER, &[]).await;
+    let holder = relay.start(HOLDER, &["zeta"]).await;
+    let mut both = relay.start(BOTH, &["alef", "delta"]).await;
+    both.until_held("zeta").await;
+    relay.forget(BOTH, NEWCOMER, "delta").await;
+
+    relay.demand(HOLDER, BOTH, "zeta");
     let forgotten = timeout(NOTHING_ASKED, holder.until_forgotten("zeta")).await;
     assert!(
         forgotten.is_err(),

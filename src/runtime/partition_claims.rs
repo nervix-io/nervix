@@ -418,13 +418,18 @@ impl<I> PartitionClaimant<I> {
         ClaimAdmission::Parked { start }
     }
 
-    /// Asks for the state of `key` without an input, for a statement that changes it. The key then
-    /// waits as one with parked input does, until it is found or claimed. Returns the work to
-    /// start, or nothing when no unit holds the key.
+    /// Asks for the state of `key` without an input, for a statement that changes it or for the
+    /// unit that holds it. The key then waits as one with parked input does, until it is found or
+    /// claimed. Returns the work to start, or nothing when no unit holds the key.
     pub(super) fn demand(&mut self, key: BranchKey) -> Option<ClaimStart> {
         let start = self.resolve(&key)?;
-        self.parked.entry(key).or_default();
+        self.await_claim(key);
         Some(start)
+    }
+
+    /// Has `key`, whose claim is in flight, wait for the claim as a key with parked input does.
+    pub(super) fn await_claim(&mut self, key: BranchKey) {
+        self.parked.entry(key).or_default();
     }
 
     /// What it takes to settle `key`, or nothing when no unit holds it.
@@ -761,6 +766,9 @@ enum ClaimStepWait {
     /// A change of what one of these holding units publishes about the transition, or the
     /// domain's next installed revision, which can move them.
     Holders(BTreeSet<Unit>),
+    /// The declared retry interval, or the domain's next installed revision: nothing announces that
+    /// the owner of a branch table can be read again.
+    Table,
     /// Nothing ends the failure, so the step is not taken again.
     Never,
 }
@@ -841,6 +849,11 @@ pub(super) enum PartitionClaimError {
     Restore { branch: BranchScope },
     #[error("the released row of {branch} is not a row of the relay's schema")]
     ReleasedRow { branch: BranchScope },
+    #[error(
+        "the branch table that tells whether unit {unit:?} of {entity:?} keeps a key it released \
+         could not be read"
+    )]
+    HolderTable { entity: NodeRef, unit: Unit },
 }
 
 impl Runtime {
@@ -1364,11 +1377,31 @@ impl Runtime {
                         () = any_holder => true,
                     }
                 }
+                ClaimStepWait::Table => {
+                    nervix_primitives::select! {
+                        biased;
+                        () = ended.cancelled() => false,
+                        () = revision_changed(&mut revisions) => true,
+                        () = self.until_table_is_read_again() => true,
+                    }
+                }
             };
             if !waited {
                 return None;
             }
         }
+    }
+
+    /// Waits before a branch table is read again whose owner did not answer.
+    pub(super) async fn until_table_is_read_again(&self) {
+        nervix_primitives::declare_timer!(
+            retry,
+            "Read a partition's branch table again after its owner or the transport failed",
+            setting = "ownership-handoff-poll-interval" => nervix_primitives::time::sleep(
+                self.branch_follow_retry_interval()
+            )
+        )
+        .await;
     }
 
     /// What a claim step that failed with `error` waits for before it is taken again.
@@ -1419,6 +1452,7 @@ impl Runtime {
                 };
                 ClaimStepWait::Holders(node.units.keys().copied().collect())
             }
+            PartitionClaimError::HolderTable { .. } => ClaimStepWait::Table,
             PartitionClaimError::LookupAdmission { .. }
             | PartitionClaimError::UnexpectedAnswer { .. }
             | PartitionClaimError::CatalogKey { .. }
@@ -1473,7 +1507,7 @@ impl Runtime {
 
 /// Resolves once the domain installs a revision after the subscription was taken or last seen;
 /// never while this node holds no lifecycle of the domain.
-async fn revision_changed(revisions: &mut Option<watch::Receiver<u64>>) {
+pub(super) async fn revision_changed(revisions: &mut Option<watch::Receiver<u64>>) {
     match revisions {
         Some(revisions) => {
             if revisions.changed().await.is_err() {

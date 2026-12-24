@@ -8,10 +8,12 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Which held keys are in use and when their holder offers them, one offer at a time per
-//!   node and domain; what the holder does with its copy at an offer's end; and handing an offer to
-//!   the unit it names.
-//! - **Depends on.** The unit's published holdings, the branch tables of the partitions, the claim
-//!   exchange, and the expiry scans of the unit, which pace its offers.
+//!   node and domain; the question to the holder's own loop which partition goes on with a branch it
+//!   holds; what the holder does with its copy at an offer's end; and handing an offer to the unit it
+//!   names.
+//! - **Depends on.** The unit's published holdings, where a copy of a key's state belongs by the
+//!   branch tables of the partitions, the claim exchange, and the expiry scans of the unit, which
+//!   pace its offers.
 //! - **Must not know.** How the unit that takes an offer claims the key, or when a transition
 //!   retires.
 
@@ -39,7 +41,8 @@ use nervix_interconnect::{
     RemoteOperationSubject, RequestError,
 };
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, NodeRef, Timestamp, Unit,
+    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, NodeRef, NodeUnitRef,
+    PartitionEpochNumber, Timestamp, Unit,
 };
 use nervix_primitives::{
     sync::{Arc, Mutex, oneshot, watch},
@@ -50,8 +53,10 @@ use tracing::debug;
 
 use super::{
     BranchKey, ProcessorNodeCommand, Runtime,
+    parametrizer_partition::copy_home::{HeldCopy, KeyInUse},
     partition_claims::{ForgetPages, PartitionClaimError, UnitPartitionTransition},
-    processor_partition_moves::OfferedKey,
+    processor_branch_task::ProcessorUnitRead,
+    processor_partition_moves::{OfferedKey, ProcessorBranches},
 };
 
 /// The offers of one unit while its parametrizer is in a partition transition. Dropping them ends
@@ -155,6 +160,52 @@ impl PartitionKeyOffers {
     }
 }
 
+/// Asks the loop of a unit which partition goes on with the branch the unit holds of a key.
+///
+/// Under an inherited count several partitions can have a branch of one key, and only one of them
+/// goes on with the branch this unit holds. The lifetime tells them apart, and the loop alone knows
+/// the lifetime of the branch it holds.
+pub(super) struct HeldBranchQuestion {
+    /// The epoch the unit offers in.
+    epoch: PartitionEpochNumber,
+    key: BranchKey,
+    /// Told the partition. Dropped when the unit holds no branch of the key any more, or no table
+    /// its node knows goes on with that branch.
+    answer: oneshot::Sender<KeyInUse>,
+}
+
+impl HeldBranchQuestion {
+    /// Answers for the unit of `transition`, whose branches are `instances`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit asks about each key it holds outside its partition at most twice per \
+                      expiry scan, and only while its parametrizer is in a partition transition"
+        )
+    )]
+    pub(super) fn answer(
+        self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        instances: &ProcessorBranches,
+    ) {
+        if self.epoch != transition.epoch {
+            return;
+        }
+        let Some(incarnation) = instances.incarnation_of(&Some(self.key.clone())) else {
+            return;
+        };
+        let copy = HeldCopy::Branch(incarnation);
+        if let Some(used) = runtime.partition_using(domain, transition, &self.key, copy) {
+            self.answer
+                .send(used)
+                .means_peer_left("offers of the unit that holds the key");
+        }
+    }
+}
+
 /// What the offering task of one unit knows of it.
 struct OfferingUnit {
     runtime: Runtime,
@@ -205,10 +256,7 @@ impl OfferingUnit {
         ) {
             nervix_primitives::task::consume_budget().await;
             after = Some(fingerprint);
-            let Some(using) =
-                self.runtime
-                    .partition_using_key(&self.domain, &self.transition, &key)
-            else {
+            let Some(using) = self.partition_using(key).await else {
                 continue;
             };
             if unready.contains(&using.unit) {
@@ -231,6 +279,34 @@ impl OfferingUnit {
             self.forget(claimant, pages).await;
         }
         kept
+    }
+
+    /// The partition that goes on with the branch this unit holds of `key`. The unit's loop is asked
+    /// only while some partition uses the key, so a key that nobody uses any more costs it nothing.
+    async fn partition_using(&self, key: BranchKey) -> Option<KeyInUse> {
+        if !self
+            .runtime
+            .key_goes_on(&self.domain, &self.transition, &key)
+        {
+            return None;
+        }
+        let unit = NodeUnitRef::new(self.entity.clone(), self.transition.unit);
+        let reads = {
+            let execution = self.runtime.inner.executions.get(&self.domain)?;
+            execution.node_tasks.get(&unit)?.reads.clone()
+        };
+        let (answer, answered) = oneshot::channel();
+        let question = HeldBranchQuestion {
+            epoch: self.transition.epoch,
+            key,
+            answer,
+        };
+        // A unit that ended drops the question with its reads, which the answer below reports.
+        reads
+            .send(ProcessorUnitRead::PartitionOfBranch(question))
+            .await
+            .means_shutdown("processor unit asked about a branch it holds");
+        answered.await.ok()
     }
 
     /// Has the unit forget the keys of `pages`, which `claimant` stored, and waits until the unit's

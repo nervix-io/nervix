@@ -186,12 +186,8 @@ impl UnitBranchLists<'_> {
         let Ok(listed) = listed else {
             return ListedLifetime::Unknown;
         };
-        if let Some(listed) = listed {
-            return if listed == incarnation {
-                ListedLifetime::Named
-            } else {
-                ListedLifetime::Unnamed
-            };
+        if listed == Some(incarnation) {
+            return ListedLifetime::Named;
         }
         // The owner can move the lifetime to another partition before that partition's processor
         // claims the state. The lifetime goes on while any published owner view still holds it,
@@ -200,6 +196,12 @@ impl UnitBranchLists<'_> {
             return ListedLifetime::Unnamed;
         };
         if !transition.misplaces(key) {
+            return ListedLifetime::Unnamed;
+        }
+        // Another lifetime of the key here settles it, unless records of the key can reach two
+        // partitions: an older one begins the key anew in the partition that gave the lifetime
+        // away, while the processor of the other one has yet to claim the state.
+        if listed.is_some() && !transition.needs_key_lookup() {
             return ListedLifetime::Unnamed;
         }
         let held = self.runtime.branch_partition_views_hold_incarnation(

@@ -376,8 +376,9 @@ impl RelayStateRun {
         ControlFlow::Continue(())
     }
 
-    /// Handles one claim step another unit asks of this one, one claim of this unit's progress, or
-    /// one change a statement asks of the unit's records.
+    /// Handles one claim step another unit asks of this one, one row another unit waits for this one
+    /// to take over, one claim of this unit's progress, or one change a statement asks of the unit's
+    /// records.
     async fn command(&mut self, command: RelayStateCommand) -> ControlFlow<()> {
         match command {
             RelayStateCommand::PartitionKey(request) => {
@@ -399,6 +400,14 @@ impl RelayStateRun {
                 ControlFlow::Continue(())
             }
             RelayStateCommand::PartitionClaim(progress) => self.claim_progressed(progress).await,
+            RelayStateCommand::PartitionDemand(demanded) => {
+                if let Some(moves) = self.moves.as_mut() {
+                    moves
+                        .take_demand(&self.runtime, &self.state, demanded)
+                        .await;
+                }
+                ControlFlow::Continue(())
+            }
             RelayStateCommand::TransitionRetired => self.retire().await,
             RelayStateCommand::ChangeRecords(change) => self.change_records(change).await,
         }
@@ -420,7 +429,7 @@ impl RelayStateRun {
         } else {
             None
         };
-        let settled = moves.progress(&self.runtime, progress);
+        let settled = moves.progress(&self.runtime, self.state.read(), progress);
         let flow = self.settle(settled).await;
         drop(install);
         flow
@@ -527,7 +536,7 @@ impl RelayStateRun {
             let revision = self.state.read().current_lsm();
             if let Some(moves) = self.moves.as_mut() {
                 moves
-                    .installed(&self.runtime, self.state.read(), claimed, revision)
+                    .installed(&self.runtime, &self.state, claimed, revision)
                     .await;
             }
         }

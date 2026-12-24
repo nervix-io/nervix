@@ -753,6 +753,17 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 locating = Some(lookup);
                 continue;
             }
+            UnitEvent::Read(Some(ProcessorUnitRead::PartitionOfBranch(question))) => {
+                if let Some(moves) = moves.as_ref() {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "the unit asks itself about a key it holds outside its partition at most \
+                         twice per expiry scan",
+                        question.answer(&runtime_handle, &domain, moves.transition(), &instances)
+                    );
+                }
+                continue;
+            }
             UnitEvent::Read(None) => {
                 reads_open = false;
                 continue;
@@ -1192,6 +1203,18 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 offered,
                                 work
                             )
+                        );
+                    }
+                    continue;
+                }
+                // The key's holder keeps input of it waiting until this unit has the branch, so the
+                // unit takes the key as it takes one whose input waits here.
+                ProcessorNodeCommand::PartitionDemand(demanded) => {
+                    if let Some(moves) = moves.as_mut() {
+                        nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "the holder of a key whose branch belongs here asks for its move once",
+                            moves.take_demand(&restore_context, &template, &instances, demanded)
                         );
                     }
                     continue;

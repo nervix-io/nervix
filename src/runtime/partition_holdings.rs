@@ -10,8 +10,9 @@
 //!   registry claimants and observers read them through, the announcement of every change to it,
 //!   the catalog pages and holdings answers built from them, the wait of a leader's question until
 //!   the units it names settle, the way a claimant's release or forget takes to the unit that
-//!   holds the key and back, and whether a holder takes a forget while a planned move may have
-//!   captured its state.
+//!   holds the key and back, whether a holder keeps what a claimant asks for because its own
+//!   partition goes on with it, and whether it takes a forget while a planned move may have captured
+//!   its state.
 //! - **Depends on.** Branch-key fingerprints, units, epochs, the interconnect answer shapes, the
 //!   commands of the holding units, their counted work and their ownership freeze, and the wait
 //!   for a stored revision of their state.
@@ -62,7 +63,10 @@ use super::{
     ProcessorNodeCommand, RelayUnitRef, Runtime, WeakRuntime,
     local_save::NodeSave,
     materialized_partition_moves::{RelayStateCommand, RowHolderRequest, RowHolderStep},
-    parametrizer_partition::PartitionClaimStep,
+    parametrizer_partition::{
+        PartitionClaimStep,
+        copy_home::{CopyHome, HeldCopy},
+    },
     partition_claims::{KeyPartitionTarget, UnitPartitionTransition},
     processor_partition_moves::{HolderKeyRequest, HolderStep},
     remote_unit_watch::{RemoteUnitQuestion, RemoteUnitWatches},
@@ -356,6 +360,15 @@ impl PartitionHoldingsRegistry {
             Some(holdings) => {
                 holdings.epoch == epoch && holdings.misplaced.contains_key(fingerprint)
             }
+            None => false,
+        }
+    }
+
+    /// Whether `unit` takes part in the transition of `epoch` on this node, which it does from the
+    /// first holdings it publishes in that epoch.
+    pub(super) fn takes_part(&self, unit: &DomainNodeUnitRef, epoch: PartitionEpochNumber) -> bool {
+        match self.get(unit) {
+            Some(holdings) => holdings.epoch == epoch,
             None => false,
         }
     }
@@ -696,35 +709,44 @@ impl HoldingsTracker {
         }
     }
 
-    /// Whether the unit in `transition` whose holdings these are took `key` back since a claimant
-    /// took it over, so that the claimant's forget no longer means what the unit holds.
+    /// Whether `copy`, which the unit of `transition` holds of `key`'s state, stays here although a
+    /// claimant takes `step` for it.
     ///
-    /// A forget can arrive long after the claim: its first request failed, or a backup held it back.
-    /// The external partition an inherited key left may have given out an older record of it
-    /// meanwhile, and that record brought the key back. Input has confirmed the key here then, and
-    /// the unit's own partition names it again; its table shows a branch it gave away as draining,
-    /// or not at all. The branch that runs here also has to be the named one, in the lifetime
-    /// `running`: a timer's record can have resumed the one the claimant took over. A row has no
-    /// lifetime. A table this node does not know decides nothing, so the unit keeps the key.
-    pub(super) fn took_back(
+    /// Records of a key that inherits its partition can reach two partitions while the external
+    /// partitions change. When the one the key left reads an older record first, it goes on with the
+    /// key's branch, and its table says so before that record reaches this unit. A claimant that
+    /// asks for the state meanwhile, or tells the unit to forget it, takes nothing away.
+    ///
+    /// Input can also have confirmed the key here already. A forget that arrives long after its
+    /// claim, because its first request failed or a backup held it back, then no longer means what
+    /// the unit holds: an older record brought the key back. The unit's own partition names the key
+    /// again; its table shows a branch it gave away as draining, or not at all. The branch that runs
+    /// here also has to be the named one: a timer's record can have resumed the one the claimant
+    /// took over. A row has no lifetime. A table this node does not know decides nothing, so the
+    /// unit forgets nothing by it, and a claimant that asks for the state looks at the table itself.
+    pub(super) fn keeps(
         &self,
         runtime: &Runtime,
         domain: &DomainName,
         transition: &UnitPartitionTransition,
         key: &BranchKey,
-        running: Option<u64>,
+        copy: HeldCopy,
+        step: PartitionClaimStep,
     ) -> bool {
-        if !transition.needs_key_lookup() || self.misplaced.contains_key(&key.fingerprint()) {
+        if !transition.needs_key_lookup() {
             return false;
+        }
+        if self.misplaced.contains_key(&key.fingerprint()) {
+            return runtime.copy_home(domain, transition, key, copy) == CopyHome::Here;
         }
         let named = match runtime.transition_branch_incarnation(domain, transition, key) {
             Ok(Some(named)) => named,
             Ok(None) => return false,
-            Err(_) => return true,
+            Err(_) => return step == PartitionClaimStep::Forget,
         };
-        match running {
-            Some(incarnation) => incarnation == named,
-            None => true,
+        match copy {
+            HeldCopy::Branch(incarnation) => incarnation == named,
+            HeldCopy::Reached | HeldCopy::Former => true,
         }
     }
 
@@ -1116,10 +1138,20 @@ impl Runtime {
         &self,
         subject: &PartitionClaimSubject,
     ) -> Result<mpsc::Sender<RelayStateCommand>, RemoteOperationFailure> {
+        self.materialized_unit_commands(subject, subject.holder)
+    }
+
+    /// The commands of `unit`, one of the two materialized relay units that `subject` names, while
+    /// this node runs it.
+    pub(super) fn materialized_unit_commands(
+        &self,
+        subject: &PartitionClaimSubject,
+        unit: Unit,
+    ) -> Result<mpsc::Sender<RelayStateCommand>, RemoteOperationFailure> {
         let Some(execution) = self.inner.executions.get(&subject.domain) else {
             return Err(RemoteOperationFailure::unavailable(subject.operation()));
         };
-        let unit = RelayUnitRef::new(RelayName::from(&subject.entity.identifier), subject.holder);
+        let unit = RelayUnitRef::new(RelayName::from(&subject.entity.identifier), unit);
         match execution.relay_state_tasks.get(&unit) {
             Some(task) => Ok(task.commands.clone()),
             None => Err(RemoteOperationFailure::not_ready(subject.operation())),
@@ -1208,8 +1240,8 @@ impl ForgetAdmission {
     }
 }
 
-/// The key a claimant of `subject` names to its holder.
-fn claimed_key(
+/// The key that one of the two units `subject` names tells the other.
+pub(super) fn claimed_key(
     subject: &PartitionClaimSubject,
     key: nervix_models::RemoteBranchKey,
 ) -> Result<Option<BranchKey>, RemoteOperationFailure> {

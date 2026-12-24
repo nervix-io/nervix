@@ -3,10 +3,16 @@
 //! Layer: test harness.
 //! - **Owns.** Examples of each decision of the lifetime rule: the branch's own state, a later and
 //!   an earlier lifetime's, state that names no lifetime, and both extremes of a lifetime number.
-//! - **Depends on.** The production lifetime rule.
+//!   The bounds of the numbers each partition epoch has for its lifetimes.
+//! - **Depends on.** The production lifetime rule and numbering.
 //! - **Must not know.** Any state kind or where the rule is applied.
 
-use super::{BranchLifetime, PublishedLifetime, StateOpening, StateRemoval};
+use std::num::NonZeroU64;
+
+use meticulous::OptionExt as _;
+use nervix_models::PartitionEpochNumber;
+
+use super::{BranchLifetime, EpochLifetimes, PublishedLifetime, StateOpening, StateRemoval};
 
 /// The lifetime a partition numbered `incarnation`.
 fn lifetime(incarnation: u64) -> BranchLifetime {
@@ -77,4 +83,37 @@ fn state_that_names_no_lifetime_is_no_lifetimes_own() {
     assert_eq!(lifetime(5).opening(NONE), StateOpening::Withdraw);
     assert_eq!(lifetime(5).removal(NONE), StateRemoval::Withdraw);
     assert_eq!(NONE.opening(lifetime(5)), StateOpening::Withdraw);
+}
+
+fn lifetimes_of(epoch: u64) -> EpochLifetimes {
+    let number = NonZeroU64::new(epoch).assured("the test epochs are numbered from one");
+    EpochLifetimes::of(PartitionEpochNumber::new(number))
+}
+
+/// A partition numbers from 1 before its first change, and goes on counting while it records
+/// activity. A lifetime that begins during a change comes after all of that.
+#[test]
+fn a_lifetime_that_begins_during_a_change_is_numbered_above_every_earlier_one() {
+    assert_eq!(lifetimes_of(1).first(), 0);
+    for (earlier, later) in [(1, 2), (2, 3), (7, 8), (65_535, 65_536)] {
+        let earlier = lifetimes_of(earlier);
+        let later = lifetimes_of(later);
+        let last_of_earlier = later.first() - 1;
+        assert_eq!(later.first() - earlier.first(), 1 << 48);
+        assert!(earlier.include(last_of_earlier));
+        assert!(!later.include(last_of_earlier));
+        assert!(!later.include(earlier.first()));
+        assert!(later.include(later.first()));
+        assert!(later.include(u64::MAX));
+    }
+}
+
+/// The numbers run out after 2^16 epochs. Every later epoch takes those of the last one, which leave
+/// as much room to count as those of any other.
+#[test]
+fn an_epoch_beyond_the_numbered_ones_begins_with_the_numbers_of_the_last_one() {
+    let last = lifetimes_of(65_536);
+    assert_eq!(last.first(), u64::MAX - ((1 << 48) - 1));
+    assert_eq!(lifetimes_of(65_537), last);
+    assert_eq!(lifetimes_of(u64::MAX), last);
 }

@@ -349,6 +349,7 @@ mod ownership_handoff_error;
 mod parametrizer_partition;
 mod partition_claims;
 mod partition_holdings;
+mod partition_key_handover;
 mod partition_key_offers;
 mod partition_retirement;
 mod planning;

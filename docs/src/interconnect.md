@@ -732,8 +732,9 @@ node's teardown cut, the replicated command that calls off or forces through a w
 operation with the outcome its own record keeps, and the replicated commands that install and
 rotate the cluster's continuation secret, together with the `ROTATE CONTINUATION SECRET` statement
 the replicated command records keep. The current fingerprint also covers the offer of a branch key by
-the unit that holds it outside its partition, and the time at which a holder releases a branch, which
-can be only while it is at rest.
+the unit that holds it outside its partition, the demand by which such a unit has a key claimed that
+its own input waits for, and the time at which a holder releases a branch, which can be only while it
+is at rest.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
@@ -960,6 +961,12 @@ offer under way per domain, and the claim an offer starts uses the Commands and 
 offers never take a slot their own claims need. No step of a claim waits for an offer, so an offer
 stands above every row of the Commands table and closes no circle. A key whose encoded offer exceeds
 the management payload bound is not offered. It moves with its next record.
+
+A [demand for a partition key](data-plane-concurrency.md#records-of-one-key-in-two-partitions) takes a
+shared command slot. Its answer waits for nothing: the receiving node hands the demand to the unit it
+names and gives the slot back, and that unit claims the key afterwards, on the slots of claims. So
+however many keys the units of one node wait for, their demands keep none of those claims from
+starting. A demand has the payload bound of a claim, so every key that can be claimed can be demanded.
 
 These reserved slots mean that ordinary management traffic cannot consume the capacity required to
 resolve already-started relay work or determine whether a peer is healthy.

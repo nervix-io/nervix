@@ -1,13 +1,15 @@
 //! The rule by which the state a processor branch keeps under its branch key follows the lifetimes
-//! of that key.
+//! of that key, and the numbers those lifetimes begin with.
 //!
 //! Layer: data plane.
 //! - **Owns.** What a branch does with the state published under its branch key by a lifetime of
 //!   that key: when the branch opens its state, when its partition has just created it, and when
 //!   its partition removes it. A deduplicator's keys, a window's rows, an inferencer's carried
-//!   tensors and the rows a reorderer holds follow this one rule.
+//!   tensors and the rows a reorderer holds follow this one rule. Which numbers the lifetimes that
+//!   begin during a change of the partition count take, so that a number tells them from the
+//!   lifetimes that partitions hand on to each other.
 //! - **Depends on.** The lifetime numbers a parametrizer partition gives its branches, in the order
-//!   they begin.
+//!   they begin, and the partition epoch's number.
 //! - **Must not know.** What the state is, how it is encoded, persisted or replicated, or how a
 //!   partition decides.
 
@@ -15,6 +17,9 @@
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
+
+use meticulous::OptionExt as _;
+use nervix_models::PartitionEpochNumber;
 
 /// The lifetime of a branch key that a processor branch, or state one published, belongs to.
 ///
@@ -106,6 +111,73 @@ impl BranchLifetime {
             PublishedLifetime::Later => StateRemoval::Leave,
             PublishedLifetime::Own | PublishedLifetime::Other => StateRemoval::Withdraw,
         }
+    }
+}
+
+/// The numbers of the lifetimes that begin in one partition epoch, in a partition that numbers them
+/// by its epoch.
+///
+/// While the external partitions a parametrizer inherits change, records of one key can reach two of
+/// its partitions. One of them goes on with the key's branch, in the lifetime it has, and the other
+/// begins a branch of its own. Each partition counts its lifetimes by itself, so the plain counts
+/// would tell neither which of the two branches is the older one nor even that they are two. A
+/// lifetime that begins during the change is therefore numbered above every number an earlier epoch
+/// gave.
+///
+/// A partition counts one number for each activity it records, so an epoch has room for 2^48 of
+/// them: 89 years at 100,000 a second. That leaves numbers for 2^16 epochs. A parametrizer whose
+/// count changed more often than that begins its lifetimes in the numbers of the last one, where
+/// they no longer stand out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EpochLifetimes {
+    first: u64,
+}
+
+/// How many numbers each partition epoch has for its lifetimes.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a stored list of branches, and every table made from it, keeps lifetimes \
+                  numbered by this step, so another step would read their epochs wrongly"
+    )
+)]
+const LIFETIMES_PER_EPOCH: u64 = 1 << 48;
+
+/// How many epochs after the first one have numbers of their own.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the epochs whose numbers fit a u64 beside LIFETIMES_PER_EPOCH numbers of the \
+                  last one"
+    )
+)]
+const NUMBERED_EPOCHS: u64 = u64::MAX / LIFETIMES_PER_EPOCH;
+
+impl EpochLifetimes {
+    /// The numbers of the lifetimes that begin in `epoch`.
+    pub fn of(epoch: PartitionEpochNumber) -> Self {
+        let earlier = epoch
+            .get()
+            .checked_sub(1)
+            .verified("the first partition epoch is numbered one");
+        let first = earlier
+            .min(NUMBERED_EPOCHS)
+            .checked_mul(LIFETIMES_PER_EPOCH)
+            .verified("the numbers of the last numbered epoch begin within a u64");
+        Self { first }
+    }
+
+    /// The lowest of these numbers.
+    pub const fn first(self) -> u64 {
+        self.first
+    }
+
+    /// Whether the lifetime numbered `incarnation` began in this epoch. A lifetime from before it,
+    /// whichever partition goes on with it, has a lower number.
+    pub const fn include(self, incarnation: u64) -> bool {
+        incarnation >= self.first
     }
 }
 
