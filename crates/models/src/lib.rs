@@ -350,7 +350,8 @@ pub use domain_stop::{
     StopRequestId, StopWithdrawal,
 };
 pub use domain_sync::{
-    PartitionSyncLevel, SyncDomain, SyncLevel, SyncReplicas, SyncReplicasError, SyncTarget,
+    PartitionOwnership, PartitionSyncLevel, SyncDomain, SyncLevel, SyncReplicas, SyncReplicasError,
+    SyncTarget,
 };
 pub use duration_text::{DurationTextError, DurationTextUnit, parse_duration_text};
 pub use duration_value::{

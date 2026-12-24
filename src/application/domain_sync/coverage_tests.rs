@@ -134,15 +134,19 @@ fn restart(committed: &mut CommittedDomain, server: &str) {
         .insert(node_named(server), ClusterNodeIncarnation::new(2));
 }
 
-/// What `coverage` has to do about `unit`, which one server runs at a time.
-fn need_of(coverage: &SyncCoverage, unit: &NodeUnitRef) -> Option<PartitionNeed> {
-    let partition = CoveredPartition::Unit(unit.clone());
+/// What `coverage` has to do about `partition`.
+fn need_about(coverage: &SyncCoverage, partition: &CoveredPartition) -> Option<PartitionNeed> {
     for (covered, need) in coverage.partitions() {
-        if *covered == partition {
+        if covered == partition {
             return Some(need);
         }
     }
     None
+}
+
+/// What `coverage` has to do about `unit`, which one server runs at a time.
+fn need_of(coverage: &SyncCoverage, unit: &NodeUnitRef) -> Option<PartitionNeed> {
+    need_about(coverage, &CoveredPartition::Unit(unit.clone()))
 }
 
 /// The question of the first round to `server`, which owns the state under history `lineage`.
@@ -437,6 +441,57 @@ fn a_server_that_starts_again_loses_only_its_own_part_of_a_node_on_every_server(
     assert_eq!(
         lost_partitions(&coverage),
         vec![listener_part("intake", "node-2")]
+    );
+}
+
+/// The cluster commits one history for a node on every server, that of the first one by name. It
+/// changes when that server starts again, and says nothing about what the others keep.
+#[test]
+fn a_first_server_that_starts_again_changes_no_question_to_the_others() {
+    let mut committed = revision(vec![listener("intake", &["node-1", "node-2"])]);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let second = listener_part("intake", "node-2");
+    let asked = need_about(&coverage, &second);
+    assert!(matches!(asked, Some(PartitionNeed::Ask(_))));
+
+    restart(&mut committed, "node-1");
+    committed
+        .lineages
+        .insert(second.unit().clone(), CheckpointLineage(2));
+    coverage.look(&committed);
+    assert_eq!(need_about(&coverage, &second), asked);
+    assert_eq!(
+        lost_partitions(&coverage),
+        vec![listener_part("intake", "node-1")]
+    );
+
+    let later = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    assert_eq!(
+        need_about(&later, &second),
+        asked,
+        "a later request asks the second server the same"
+    );
+}
+
+/// Nothing names the history of a node on every server until the first server has committed its run.
+/// Its own part waits for it, and the others are asked all the same.
+#[test]
+fn a_part_whose_server_has_not_committed_its_run_yet_waits_alone() {
+    let mut committed = revision(vec![listener("intake", &["node-1", "node-2"])]);
+    let all_there = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    committed.lineages.clear();
+    committed.runs.remove(&node_named("node-1"));
+    let coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    assert_eq!(
+        need_about(&coverage, &listener_part("intake", "node-1")),
+        Some(PartitionNeed::Nobody {
+            last: Some(node_named("node-1"))
+        })
+    );
+    let second = listener_part("intake", "node-2");
+    assert_eq!(
+        need_about(&coverage, &second),
+        need_about(&all_there, &second)
     );
 }
 

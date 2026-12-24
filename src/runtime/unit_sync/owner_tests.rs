@@ -4,7 +4,7 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** What the owner of a unit has stored when it answers a sync, what it waits for before
-//!   it can, and for how long what it saved stands.
+//!   it can, and for how long what it saved stands, also while the unit is about to move.
 //! - **Depends on.** The production tasks of an installed graph and its state store.
 //! - **Must not know.** The statement behind a sync, or how its questions travel.
 
@@ -13,16 +13,17 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::pin::pin;
+use std::{pin::pin, task::Poll};
 
 use futures_util::poll;
 use meticulous::ResultExt as _;
-use nervix_models::CheckpointRevision;
+use nervix_models::{CheckpointRevision, ModelName, NodeRef, Unit};
 use nervix_primitives::time::timeout;
 
 use super::{
     super::fixtures::{
-        OWNER, REPLICA, StateKeeper, SyncedServer, WAIT, changed_by_work, unit, until,
+        OWNER, REPLICA, StateKeeper, SyncedServer, WAIT, changed_by_work, models, placed, unit,
+        until,
     },
     *,
 };
@@ -32,6 +33,19 @@ use crate::runtime::{
     named,
     state_replication::routing::ReplicatedState,
 };
+
+/// A graph whose source listens on every server, each of which keeps the list of its own branches.
+const LISTENING: [&str; 7] = [
+    "CREATE SCHEMA payload (tenant STRING)",
+    "CREATE WIRE JSON SCHEMA payload_wire MODE STRICT (tenant string)",
+    "CREATE WIRE JSON CODEC payload_codec FROM WIRE SCHEMA payload_wire TO SCHEMA payload",
+    "CREATE RELAY incoming SCHEMA payload UNPARAMETRIZED",
+    "CREATE VHOST edge payloads.example.com",
+    "CREATE HTTP ENDPOINT ingress ON edge PATH '/payloads'",
+    "CREATE HTTP ENDPOINT INGESTOR listener FROM ingress MODE ACK MAX 8 ACK TIMEOUT 30s ON \
+     QUIESCE REJECT RETRY AFTER 1s DECODE USING payload_codec TO incoming INHERIT ALL \
+     UNPARAMETRIZED FLUSH IMMEDIATE",
+];
 
 /// What a server held in memory of one state when a sync asked for it.
 struct HeldState {
@@ -75,6 +89,21 @@ impl SyncedServer {
             panic!("a deduplicator keeps the keys it has seen");
         };
         state.generations.load().value.keys.len()
+    }
+
+    /// How many rows the one branch of the reorderer said last that it holds back.
+    fn rows_held_back(&self) -> u64 {
+        let waiting = unit(ModelKind::Reorderer, "waiting");
+        let state = self
+            .state(&waiting, RuntimeStateKind::Reorderer)
+            .assured("the reorderer runs its branch");
+        let ReplicatedState::Reorderer(state) = state.as_ref() else {
+            panic!("a reorderer keeps the rows it holds back");
+        };
+        match &state.generations.load().value {
+            Some(held) => held.routes.iter().map(|route| route.rows).sum(),
+            None => 0,
+        }
     }
 }
 
@@ -330,6 +359,146 @@ async fn a_unit_under_another_history_is_not_saved_for_the_sync() {
         None,
         "nothing of the earlier history was saved for the sync"
     );
+}
+
+/// The cluster commits one history for a unit that every server runs, that of the first server by
+/// name. The other servers never learn that it changed, because nothing they run did, and each saves
+/// its own part whatever that history says.
+#[nervix_primitives::test]
+async fn a_server_saves_its_part_of_a_unit_every_server_runs_whatever_the_first_one_began() {
+    let server = SyncedServer::start(REPLICA).await;
+    let graph = placed(&server.domain, models(&LISTENING), OWNER, &[REPLICA]);
+    server.install_graph(graph).await;
+    server.start_ingestors().await;
+    let listener = NodeUnitRef::new(
+        NodeRef::new(ModelKind::Ingestor, named::<ModelName>("listener")),
+        Unit::SINGLE,
+    );
+    let CheckpointLineage(installed) = server.lineage(&listener);
+    let mut asked = server.asked(&listener, true);
+    asked.lineage = CheckpointLineage::new(
+        installed
+            .checked_add(1)
+            .assured("a test's history is far from the last one"),
+    );
+    timeout(WAIT, server.runtime.save_unit(asked, |_| {}))
+        .await
+        .assured("the server saves its part in time")
+        .assured("the server saves its part");
+}
+
+/// A processor without a parametrizer tells its replicas of its one branch as the branch appears,
+/// before the list that names it is stored. An enforced stop ends the processor without another
+/// save, and the next start goes on with the list this server still has in memory. The sync finds
+/// a list the replicas were told of and no disk has.
+#[nervix_primitives::test]
+async fn a_sync_stores_the_list_an_enforced_stop_left_in_memory_alone() {
+    let server = SyncedServer::start(OWNER).await;
+    server.install(&[]).await;
+    server.work().await;
+    let ledger = unit(ModelKind::Deduplicator, "ledger");
+    let told = server
+        .held(&ledger, RuntimeStateKind::BranchLru)
+        .assured("the replicas are told of the branch as it appears");
+    assert_eq!(server.stored(&ledger, RuntimeStateKind::BranchLru), None);
+
+    server.enforce_stop(&[]).await;
+    server.start_again(&[]).await;
+    server.save(&ledger, true).await;
+    let stored = server.stored(&ledger, RuntimeStateKind::BranchLru);
+    assert!(
+        stored >= Some(told),
+        "the replicas were told of {told:?}, and the sync stored {stored:?}"
+    );
+}
+
+/// A planned move takes along none of the rows a reorderer holds back, so the branch says before
+/// the move that it holds none, and says so again with its rows once the move is given up. A sync
+/// that meets such a move has to wait for its end. Otherwise it would store the empty copy and
+/// answer that everything is safe, and a power failure right after it would lose the rows.
+#[nervix_primitives::test]
+async fn a_sync_that_meets_a_planned_move_saves_the_rows_the_unit_keeps_when_it_is_given_up() {
+    let server = SyncedServer::start(OWNER).await;
+    server.store().watch_disk(server.directory.path());
+    server.install(&[]).await;
+    server.work().await;
+    let waiting = unit(ModelKind::Reorderer, "waiting");
+    assert_eq!(server.rows_held_back(), 1);
+    let planned = server.begin_move(&waiting).await;
+    server.hand_over(&waiting).await;
+    assert_eq!(server.rows_held_back(), 0, "the move takes along no row");
+
+    let (waits, mut waited) = mpsc::unbounded_channel();
+    let asked = server.asked(&waiting, true);
+    let save = server.runtime.save_unit(asked, move |wait| {
+        waits
+            .send(wait)
+            .assured("the test keeps its end of the channel");
+    });
+    let given_up = async {
+        // The sync says what it waits for, or it is over and says nothing.
+        let first_wait = waited.recv().await;
+        planned.give_up();
+        first_wait
+    };
+    let (saved, first_wait) = futures_util::future::join(timeout(WAIT, save), given_up).await;
+    saved
+        .assured("the unit saves in time")
+        .assured("the unit saves");
+
+    let restarted = SyncedServer::start_over(OWNER, server.store().after_power_failure()).await;
+    restarted.install(&[]).await;
+    until(|| {
+        restarted
+            .state(&waiting, RuntimeStateKind::Reorderer)
+            .is_some()
+    })
+    .await;
+    assert_eq!(
+        restarted.rows_held_back(),
+        1,
+        "the sync said that the row is on the disk"
+    );
+    assert_eq!(first_wait, Some(SyncWait::Owner));
+}
+
+/// What was saved before a planned move no longer says what the server stores, because the move has
+/// the branches of its unit publish once more. So the unit is saved again, also when the move was
+/// given up before the sync looked.
+#[nervix_primitives::test]
+async fn a_planned_move_ends_what_was_saved_before_it_even_if_it_is_given_up() {
+    let server = SyncedServer::start(OWNER).await;
+    server.install(&[REPLICA]).await;
+    server.work().await;
+    let waiting = unit(ModelKind::Reorderer, "waiting");
+    let replicas = BTreeSet::from([named::<ClusterNodeName>(REPLICA)]);
+
+    let unwatched = server.save(&waiting, false).await;
+    server.begin_move(&waiting).await.give_up();
+    {
+        let mut standing = pin!(
+            server
+                .runtime
+                .replicas_of_saved(&unwatched, Some(&replicas))
+        );
+        assert_eq!(
+            poll!(&mut standing),
+            Poll::Ready(None),
+            "the move began and ended while nobody looked"
+        );
+    }
+
+    let watched = server.save(&waiting, false).await;
+    let mut standing = pin!(server.runtime.replicas_of_saved(&watched, Some(&replicas)));
+    assert!(poll!(&mut standing).is_pending());
+    let planned = server.begin_move(&waiting).await;
+    assert_eq!(
+        timeout(WAIT, standing)
+            .await
+            .assured("the server notices the move in time"),
+        None
+    );
+    planned.give_up();
 }
 
 /// What was saved stands however often the servers that copy the unit change, and ends with the

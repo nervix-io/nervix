@@ -26,8 +26,9 @@ use nervix_execution::Executor;
 use nervix_interconnect::Transport;
 use nervix_models::{
     CheckpointLineage, CheckpointRevision, ClusterNodeName, DataPlaneSettingOverrides,
-    DataPlaneSettings, DomainName, Model, ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType,
-    RelayName, ScheduledDomain, Statement,
+    DataPlaneSettings, DomainName, DomainNodeUnitRef, DomainState, Model, ModelKind, ModelName,
+    NodeRef, NodeUnitRef, ParseAsType, RelayName, ScheduledDomain, Statement, StopEnding,
+    StopRequestId,
 };
 use nervix_primitives::{
     sync::StdArc,
@@ -40,8 +41,12 @@ use crate::{
     runtime::{
         AckOutcome, AckSet, OwnerEntry, RelayRecordBatch, ReplicatedKafkaOffsetState,
         ReplicatedMaterializedRelayState, Runtime, RuntimeEnvironment, RuntimeSettings,
-        RuntimeStateKind, RuntimeStatePlacement, RuntimeStateStore, named, scheduled_model,
-        state_replication::routing::ReplicatedState, test_fixtures::attach_loopback_cluster_over,
+        RuntimeStateKind, RuntimeStatePlacement, RuntimeStateStore, named,
+        processor_branch_task::ProcessorCheckpointPurpose,
+        scheduled_model,
+        scheduled_node::ScheduledNodeTask,
+        state_replication::routing::ReplicatedState,
+        test_fixtures::{FreezingMove, attach_loopback_cluster_over, end_test_domain_stop},
         test_schema, unpaced_domain_state,
     },
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -274,9 +279,78 @@ impl SyncedServer {
             .await;
     }
 
+    /// Install `graph` in place of what runs. No ingestor starts with it.
+    pub(super) async fn install_graph(&self, graph: ScheduledDomain) {
+        self.install_revision(Some(graph)).await;
+    }
+
     /// Withdraw the graph.
     pub(super) async fn withdraw(&self) {
         self.install_revision(None).await;
+    }
+
+    /// End the domain as an enforced stop does, which waits for no task and lets none of them save
+    /// once more. The domain keeps its schedule, and runs nothing of it.
+    pub(super) async fn enforce_stop(&self, replicas: &[&str]) {
+        let enforced = StopEnding::Enforced {
+            by: StopRequestId::Licensing,
+        };
+        end_test_domain_stop(&self.runtime, &self.domain, enforced);
+        self.install(replicas).await;
+    }
+
+    /// Start the stopped domain again.
+    pub(super) async fn start_again(&self, replicas: &[&str]) {
+        let state = DomainState {
+            start_version: 1,
+            ..unpaced_domain_state(self.domain.as_str())
+        };
+        self.runtime
+            .sync_domains(&BTreeMap::from([(self.domain.clone(), state)]));
+        self.install(replicas).await;
+    }
+
+    /// Begin a planned move of `unit`, which freezes the unit once it has no work left.
+    pub(super) async fn begin_move(&self, unit: &NodeUnitRef) -> FreezingMove {
+        let unit = DomainNodeUnitRef::new(unit.node.in_domain(&self.domain), unit.unit);
+        let begun = async {
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                if let Some(begun) = FreezingMove::begin(&self.runtime, &unit) {
+                    return begun;
+                }
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        timeout(WAIT, begun)
+            .await
+            .assured("the unit finishes its work in time")
+    }
+
+    /// Have the branches of the processor unit `unit` leave what they hold ready for its next owner,
+    /// as a planned move does once it has frozen the unit.
+    pub(super) async fn hand_over(&self, unit: &NodeUnitRef) {
+        let commands = {
+            let execution = self
+                .runtime
+                .inner
+                .executions
+                .get(&self.domain)
+                .assured("the graph is installed");
+            let task = execution
+                .node_tasks
+                .get(unit)
+                .assured("the server runs the processor");
+            task.commands.clone()
+        };
+        let handed_over = ScheduledNodeTask::checkpoint_via(
+            &commands,
+            ProcessorCheckpointPurpose::OwnershipHandoff,
+        );
+        timeout(WAIT, handed_over)
+            .await
+            .assured("the unit answers the move in time")
+            .assured("the unit leaves its state ready");
     }
 
     async fn install_revision(&self, scheduled: Option<ScheduledDomain>) {

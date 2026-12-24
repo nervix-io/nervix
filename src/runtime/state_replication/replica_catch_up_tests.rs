@@ -508,6 +508,91 @@ async fn a_replica_task_whose_branch_waits_for_a_schedule_follows_the_schedule()
     }
 }
 
+/// A replica of the WASM processor `counting_guest`, which holds the list of the processor's branches
+/// and a copy of none of them.
+struct GuestReplica {
+    runtime: Runtime,
+    processor: DomainNodeRef,
+    branch_lru: RuntimeStatePlacement,
+    lifecycle: Arc<ReplicatedBranchLifecycle>,
+    /// The replica's state directory, kept for as long as its store.
+    _directory: tempfile::TempDir,
+}
+
+impl GuestReplica {
+    const SCHEMA: SchemaFingerprint = SchemaFingerprint::from_digest([7; 32]);
+
+    /// The replica whose list names `branches`, under the first schedule of the processor.
+    fn naming(branches: &[Option<BranchKey>]) -> Self {
+        let name = named::<ModelName>("counting_guest");
+        let processor =
+            DomainNodeRef::node_in(domain("default"), ModelKind::WasmProcessor, name.clone());
+        let directory = tempfile::tempdir().expect("the replica state directory opens");
+        let db = fjall::Database::builder(directory.path())
+            .open()
+            .expect("the state database opens");
+        let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+            .expect("the runtime opens its state store");
+        Self::publish_schedule(&runtime, &processor, WasmStateGenerations::first());
+        let branch_lru = runtime
+            .state_placement(
+                &domain("default"),
+                RuntimeStateKind::BranchLru,
+                ModelKind::WasmProcessor,
+                name,
+                None,
+            )
+            .expect("the published identity places the branch lifecycle");
+        let lifecycle = runtime.replicated_branch_lifecycle(&branch_lru);
+        runtime
+            .install_replica_branch_lru_snapshot(
+                &branch_lru,
+                &lifecycle,
+                branch_lifecycle_snapshot(LIFECYCLE, branches),
+            )
+            .expect("the branch lifecycle installs");
+        Self {
+            runtime,
+            processor,
+            branch_lru,
+            lifecycle,
+            _directory: directory,
+        }
+    }
+
+    fn publish_schedule(
+        runtime: &Runtime,
+        processor: &DomainNodeRef,
+        generations: WasmStateGenerations,
+    ) {
+        runtime.publish_state_assignment(
+            processor.clone(),
+            ScheduledStateAssignment {
+                checkpoint_lineage: CheckpointLineage::new(0),
+                identity: ScheduledStateIdentity {
+                    inferencer_model: None,
+                    schema_fingerprint: Self::SCHEMA,
+                    wasm_state_generations: Some(generations),
+                },
+                checkpoint_owners: None,
+            },
+        );
+    }
+
+    /// Install the schedule that names `generations`.
+    fn install_schedule(&self, generations: WasmStateGenerations) {
+        Self::publish_schedule(&self.runtime, &self.processor, generations);
+    }
+
+    /// The state a guest keeps for each of its branches in `generation`.
+    fn guest_state(generation: WasmStateGeneration) -> RuntimeState {
+        RuntimeState::WasmProcessor {
+            schema: Self::SCHEMA,
+            generation,
+        }
+    }
+}
+
 /// The owner of a WASM processor that keeps the request for one branch's checkpoint open until a
 /// test lets it go. It holds no checkpoint newer than the replica's, so nothing is installed.
 struct SlowOwner {
@@ -590,65 +675,20 @@ impl StateOwner for SlowOwner {
 /// next schedule by then, so the task must know which schedule was installed before the round.
 #[nervix_primitives::test]
 async fn a_schedule_installed_while_a_round_runs_starts_the_next_one() {
-    let processor = DomainNodeRef::node_in(
-        domain("default"),
-        ModelKind::WasmProcessor,
-        named::<ModelName>("counting_guest"),
-    );
-    let schema = SchemaFingerprint::from_digest([7; 32]);
-    let directory = tempfile::tempdir().expect("the replica state directory opens");
-    let db = fjall::Database::builder(directory.path())
-        .open()
-        .expect("the state database opens");
-    let replica = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
-        .expect("the runtime opens its state store");
-    let install_schedule = |generations: WasmStateGenerations| {
-        replica.publish_state_assignment(
-            processor.clone(),
-            ScheduledStateAssignment {
-                checkpoint_lineage: CheckpointLineage::new(0),
-                identity: ScheduledStateIdentity {
-                    inferencer_model: None,
-                    schema_fingerprint: schema,
-                    wasm_state_generations: Some(generations),
-                },
-                checkpoint_owners: None,
-            },
-        );
-    };
-    let mut generations = WasmStateGenerations::first();
-    install_schedule(generations.clone());
-    let branch_lru = replica
-        .state_placement(
-            &domain("default"),
-            RuntimeStateKind::BranchLru,
-            ModelKind::WasmProcessor,
-            named::<ModelName>("counting_guest"),
-            None,
-        )
-        .expect("the published identity places the branch lifecycle");
-    let lifecycle = replica.replicated_branch_lifecycle(&branch_lru);
     let kept = string_branch_key("tenant", "kept");
     let reset = string_branch_key("tenant", "reset");
-    replica
-        .install_replica_branch_lru_snapshot(
-            &branch_lru,
-            &lifecycle,
-            branch_lifecycle_snapshot(LIFECYCLE, &[kept.clone(), reset.clone()]),
-        )
-        .expect("the branch lifecycle installs");
-
+    let replica = GuestReplica::naming(&[kept.clone(), reset.clone()]);
+    let mut generations = WasmStateGenerations::first();
     let started = generations.begin_branch(
         reset
             .as_ref()
             .expect("a tenant has a branch key")
             .fingerprint(),
     );
-    let guest_state =
-        |generation: WasmStateGeneration| RuntimeState::WasmProcessor { schema, generation };
     let catalog = BranchCheckpointCatalog::with_epoch(1);
-    let _kept_state = catalog.register(kept.clone(), guest_state(WasmStateGeneration::FIRST), 5);
-    let _reset_state = catalog.register(reset.clone(), guest_state(started), 1);
+    let first = GuestReplica::guest_state(WasmStateGeneration::FIRST);
+    let _kept_state = catalog.register(kept.clone(), first, 5);
+    let _reset_state = catalog.register(reset.clone(), GuestReplica::guest_state(started), 1);
     let owner = SlowOwner {
         node: named("node-1"),
         replica: named("node-2"),
@@ -664,23 +704,24 @@ async fn a_schedule_installed_while_a_round_runs_starts_the_next_one() {
     };
     let mut asked = owner.requests.subscribe();
     let (_stop, stopping) = watch::channel(false);
+    let runtime = &replica.runtime;
     let schedule = AssignmentWatch::new(
-        replica.state_assignment_for_unit(&branch_lru.unit_ref()),
-        replica.state_assignment_publications(),
+        runtime.state_assignment_for_unit(&replica.branch_lru.unit_ref()),
+        runtime.state_assignment_publications(),
     );
     let followed = FollowedEntity {
-        branch_lru,
-        lifecycle,
+        branch_lru: replica.branch_lru.clone(),
+        lifecycle: replica.lifecycle.clone(),
         branch_states: Some(RuntimeStateKind::WasmProcessor),
         copies: UnitCopies::default(),
     };
-    let task = replica.follow_branch_state_owner(&owner, &followed, schedule, stopping);
+    let task = runtime.follow_branch_state_owner(&owner, &followed, schedule, stopping);
     let fetched = async {
         asked
             .wait_for(|requests| requests.contains(&fetch_of(&kept)))
             .await
             .expect("the owner keeps recording");
-        install_schedule(generations);
+        replica.install_schedule(generations);
         owner.released.send_replace(true);
         asked
             .wait_for(|requests| requests.contains(&fetch_of(&reset)))
@@ -706,6 +747,62 @@ async fn a_schedule_installed_while_a_round_runs_starts_the_next_one() {
         *owner.requests.borrow(),
         expected,
         "the first round left the reset branch to the next schedule, and the second fetched it"
+    );
+}
+
+/// The owner catalogues a guest's branch as the branch starts, before the guest has saved anything,
+/// and answers a request for its copy with nothing, because there is nothing. A guest whose module
+/// was replaced can stay like that until its next input. The replica has all there is of that branch
+/// once it asked, so a sync that waits for copies does not wait for this one. A branch whose save the
+/// owner did catalogue stays lacking for as long as the owner hands out no copy.
+#[nervix_primitives::test]
+async fn a_state_its_owner_has_saved_nothing_of_is_not_lacking() {
+    let started_over = string_branch_key("tenant", "started-over");
+    let saved = string_branch_key("tenant", "saved");
+    let replica = GuestReplica::naming(&[started_over.clone(), saved.clone()]);
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let state = GuestReplica::guest_state(WasmStateGeneration::FIRST);
+    let _nothing_saved = catalog.register(started_over.clone(), state, 0);
+    let _one_save = catalog.register(saved.clone(), state, 1);
+    let owner = SlowOwner {
+        node: named("node-1"),
+        replica: named("node-2"),
+        catalog,
+        slow: None,
+        released: watch::Sender::new(false),
+        requests: watch::Sender::new(Vec::new()),
+    };
+
+    let mut checkpoints = ReplicaBranchCheckpoints::default();
+    for round in [CatchUpRound::First, CatchUpRound::Offered] {
+        replica
+            .runtime
+            .catch_up_replica_branches(
+                &owner,
+                &replica.branch_lru,
+                &replica.lifecycle,
+                &mut checkpoints,
+                Some(RuntimeStateKind::WasmProcessor),
+                round,
+            )
+            .await;
+        let held = checkpoints.held_after_round(&replica.lifecycle).await;
+        assert_eq!(
+            held.lacking, 1,
+            "after the round {round:?} only the branch with a save is missing here"
+        );
+    }
+    let mut asked_for = Vec::new();
+    for request in owner.requests.borrow().iter() {
+        if let OwnerRequest::Checkpoint { branch, .. } = request {
+            asked_for.push(branch.clone());
+        }
+    }
+    asked_for.sort_by(BranchKey::canonical_order);
+    assert_eq!(
+        asked_for,
+        [saved.clone(), saved, started_over],
+        "the second round asks only for the save that is missing here"
     );
 }
 

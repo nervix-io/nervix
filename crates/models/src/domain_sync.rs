@@ -17,6 +17,8 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::CheckpointLineage;
+
 /// `SYNC { DURABLE | IN MEMORY } TO { OWNER | <n> REPLICAS | ALL REPLICAS } [CANCEL AFTER
 /// <duration>]`: saves and copies the state of the active domain now, and waits until every
 /// partition has reached the level.
@@ -128,6 +130,31 @@ pub enum PartitionSyncLevel {
     /// At least this many replicas hold their copies of what the owner saved. Nobody waits until
     /// the save or the copies are on a disk.
     InMemory { replicas: NonZeroU32 },
+}
+
+/// How the server a `SYNC` asks about a partition owns it.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
+)]
+pub enum PartitionOwnership {
+    /// One server at a time owns the partition, and the asked one owns it under the history
+    /// `lineage`. While that server does not run the partition under it, because it has not taken
+    /// the partition over yet or has given it up, the question waits. The asking server reads in
+    /// the committed schedule what became of the partition, and withdraws the question then.
+    OneServer { lineage: CheckpointLineage },
+    /// Every server runs the partition's graph node, and each owns a part of its own. The cluster
+    /// commits one history for such a node, that of one of these servers, which says nothing about
+    /// the others. So the question names none.
+    EveryServer,
 }
 
 /// Why the cluster's replica count can never meet a `SYNC`, so the request is refused at once
