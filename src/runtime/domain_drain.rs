@@ -85,13 +85,12 @@ pub(in crate::runtime) enum DomainAcknowledgements {
 }
 
 impl DomainAcknowledgements {
-    /// Adds a registration with each count of `roots` that announces when one of these
-    /// acknowledgements ends.
-    fn observe<'a>(self, roots: &'a AckRootTracker, counts: &mut Vec<DrainCountObserver<'a>>) {
+    /// The count of `roots` that announces when one of these acknowledgements ends.
+    fn count_of(self, roots: &AckRootTracker) -> &DrainCount {
         match self {
-            Self::Every => counts.push(roots.drain_count(false).observe()),
-            Self::ExceptParked => counts.push(roots.drain_count(true).observe()),
-            Self::OnTheirWay => counts.push(roots.confirmed_count().observe()),
+            Self::Every => roots.drain_count(false),
+            Self::ExceptParked => roots.drain_count(true),
+            Self::OnTheirWay => roots.confirmed_count(),
         }
     }
 }
@@ -290,7 +289,7 @@ impl DomainDrainOwners {
             counts.push(counters.admitted_count().observe());
         }
         if let (Some(acks), Some(acknowledgements)) = (&self.acks, acknowledgements) {
-            acknowledgements.observe(acks, &mut counts);
+            counts.push(acknowledgements.count_of(acks).observe());
         }
         for relay in &self.relays {
             counts.push(relay.transit().drain_count().observe());
