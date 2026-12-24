@@ -1239,8 +1239,35 @@ impl Runtime {
         self.inner.state_assignment_publications.subscribe()
     }
 
+    /// Publishes the identity `revision` gives each unit of its domain and withdraws every unit it
+    /// no longer names.
     pub(in crate::runtime) fn install_state_identities(&self, revision: &ExecutionRevision) {
         self.install_state_identities_from_nodes(&revision.domain, revision.nodes.values());
+    }
+
+    /// Publishes the identity `revision` gives each unit of its domain and leaves the units it no
+    /// longer names as installed. A swap that can still fail publishes them this way: a restore
+    /// then finds what this node holds for each of those units, and its replication, in place. Once
+    /// the swap can't fail any more, [`Self::withdraw_unscheduled_state_identities`] ends them.
+    pub(in crate::runtime) fn publish_state_identities(&self, revision: &ExecutionRevision) {
+        self.publish_state_identities_from_nodes(&revision.domain, revision.nodes.values());
+        self.say_ready_where_declined();
+    }
+
+    /// Withdraws every unit of `revision`'s domain the revision no longer names, after
+    /// [`Self::publish_state_identities`] published the others.
+    pub(in crate::runtime) fn withdraw_unscheduled_state_identities(
+        &self,
+        revision: &ExecutionRevision,
+    ) {
+        let mut scheduled = HashSet::default();
+        for node in revision.nodes.values() {
+            let entity = node.identity().in_domain(&revision.domain);
+            for unit in node.units.keys() {
+                scheduled.insert(DomainNodeUnitRef::new(entity.clone(), *unit));
+            }
+        }
+        self.retain_state_identities(&revision.domain, &scheduled);
     }
 
     /// Publishes the identity `revision` gives each unit of `node`, leaving the identity of every
@@ -1292,6 +1319,19 @@ impl Runtime {
         domain: &DomainName,
         nodes: impl Iterator<Item = &'a ExecutionNode>,
     ) {
+        let scheduled = self.publish_state_identities_from_nodes(domain, nodes);
+        self.retain_state_identities(domain, &scheduled);
+        // A replica that declined an owner's offers before it installed the schedule naming that
+        // owner can take them now.
+        self.say_ready_where_declined();
+    }
+
+    /// Publishes the identity of every unit of `nodes`, and returns those units.
+    fn publish_state_identities_from_nodes<'a>(
+        &self,
+        domain: &DomainName,
+        nodes: impl Iterator<Item = &'a ExecutionNode>,
+    ) -> HashSet<DomainNodeUnitRef> {
         let start_version = self.identity_start_version(domain);
         let mut scheduled = HashSet::default();
         for node in nodes {
@@ -1306,10 +1346,7 @@ impl Runtime {
                 scheduled.insert(key);
             }
         }
-        self.retain_state_identities(domain, &scheduled);
-        // A replica that declined an owner's offers before it installed the schedule naming that
-        // owner can take them now.
-        self.say_ready_where_declined();
+        scheduled
     }
 
     /// The start of `domain` that qualifies the identity of its materialized relay state: the
@@ -1465,6 +1502,10 @@ impl Runtime {
     }
 
     /// Drops the identities of `domain` that `keep` no longer names, leaving the rest in place.
+    ///
+    /// What this node holds in memory for a unit ends together with the unit's identity. A later
+    /// schedule that names the unit again publishes another assignment for it, and whatever stayed
+    /// would keep following the one this emptied.
     fn retain_state_identities(&self, domain: &DomainName, keep: &HashSet<DomainNodeUnitRef>) {
         let stale = self
             .inner
@@ -1475,7 +1516,9 @@ impl Runtime {
                     .then(|| entry.key().clone())
             })
             .collect::<Vec<_>>();
-        let dropped = !stale.is_empty();
+        if stale.is_empty() {
+            return;
+        }
         for key in stale {
             if let Some(slot) = self.inner.state_identities.get(&key) {
                 slot.store(None);
@@ -1483,9 +1526,10 @@ impl Runtime {
             self.inner.state_identities.remove(&key);
             self.inner.state_replication_routing.withdraw_unit(&key);
         }
-        if dropped {
-            self.announce_state_assignments();
-        }
+        self.end_held_states(|placement| {
+            &placement.domain == domain && !keep.contains(&placement.unit_ref())
+        });
+        self.announce_state_assignments();
     }
 
     /// The placement of `branch_key`'s state of `state` in the `Single` unit of an unpartitioned
@@ -1529,6 +1573,16 @@ impl Runtime {
             Some(histories) => histories.of(history).clone(),
             None => fallback.into(),
         }
+    }
+
+    /// The history this node's own run of `unit` is in, whoever owns the unit by now. A unit that
+    /// has no committed owner is in none, and is run by this process alone.
+    pub(in crate::runtime) fn run_lineage_of_unit(
+        &self,
+        unit: &DomainNodeUnitRef,
+    ) -> CheckpointLineage {
+        self.checkpoint_lineage_for_unit(unit, UnitHistory::LocalRun, CheckpointLineage::new(0))
+            .current()
     }
 
     /// The placement of runtime state of `state` for `branch_key` in `unit`, in the identity the
@@ -1699,139 +1753,14 @@ impl Runtime {
         domain: &DomainName,
     ) -> Result<(), error_stack::Report<RuntimePersistenceError>> {
         self.inner.state_replication_routing.purge_stale(domain);
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_deduplicators = self
-            .inner
-            .replicated_deduplicator_states
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_deduplicators {
-            self.inner.replicated_deduplicator_states.remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_materialized = self
-            .inner
-            .replicated_materialized_stream_states
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_materialized {
-            self.inner
-                .replicated_materialized_stream_states
-                .remove(&placement);
-        }
+        self.end_held_states(|placement| {
+            &placement.domain == domain && !self.runtime_state_placement_is_current(placement)
+        });
         // Every unit this revision places here took what was prepared for it. What is left was
         // prepared by an application that failed, for a unit this one places elsewhere.
         self.inner
             .restored_materialized_stream_states
             .retain(|placement, _| &placement.domain != domain || placement.branch_key.is_some());
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_windows = self
-            .inner
-            .replicated_window_processor_states
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_windows {
-            self.inner
-                .replicated_window_processor_states
-                .remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_wasm = self
-            .inner
-            .replicated_wasm_processor_states
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_wasm {
-            self.inner
-                .replicated_wasm_processor_states
-                .remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_offsets = self
-            .inner
-            .replicated_kafka_offset_states
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_offsets {
-            self.inner.replicated_kafka_offset_states.remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let stale_aggregates = self
-            .inner
-            .replicated_branch_aggregated_states
-            .iter()
-            .filter_map(|entry| {
-                let placement = entry.key();
-                (&placement.domain == domain && !self.runtime_state_placement_is_current(placement))
-                    .then(|| placement.clone())
-            })
-            .collect::<Vec<_>>();
-        for placement in stale_aggregates {
-            self.inner
-                .replicated_branch_aggregated_states
-                .remove(&placement);
-        }
         if let Some(store) = self.inner.state_store.as_ref() {
             let current = self
                 .inner
@@ -1860,125 +1789,7 @@ impl Runtime {
         self.inner
             .reingestor_discards
             .retain(|key, _| &key.domain != domain);
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let deduplicator_placements = self
-            .inner
-            .replicated_deduplicator_states
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in deduplicator_placements {
-            self.inner.replicated_deduplicator_states.remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let kafka_offset_placements = self
-            .inner
-            .replicated_kafka_offset_states
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in kafka_offset_placements {
-            self.inner.replicated_kafka_offset_states.remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let materialized_placements = self
-            .inner
-            .replicated_materialized_stream_states
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in materialized_placements {
-            self.inner
-                .replicated_materialized_stream_states
-                .remove(&placement);
-        }
-        self.inner
-            .restored_materialized_stream_states
-            .retain(|placement, _| &placement.domain != domain);
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let window_placements = self
-            .inner
-            .replicated_window_processor_states
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in window_placements {
-            self.inner
-                .replicated_window_processor_states
-                .remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let wasm_placements = self
-            .inner
-            .replicated_wasm_processor_states
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in wasm_placements {
-            self.inner
-                .replicated_wasm_processor_states
-                .remove(&placement);
-        }
-        #[cfg_attr(
-            nervix_lint,
-            expect(
-                nervix::branch_inversion,
-                reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
-            )
-        )]
-        let aggregated_placements = self
-            .inner
-            .replicated_branch_aggregated_states
-            .iter()
-            .map(|entry| entry.key().clone())
-            .filter(|placement| &placement.domain == domain)
-            .collect::<Vec<_>>();
-        for placement in aggregated_placements {
-            self.inner
-                .replicated_branch_aggregated_states
-                .remove(&placement);
-        }
-        self.inner
-            .replicated_branch_lifecycles
-            .retain(|placement, _| &placement.domain != domain);
-        self.inner
-            .passive_runtime_state_snapshots
-            .retain(|placement, _| &placement.domain != domain);
+        self.end_held_states(|placement| &placement.domain == domain);
     }
 }
 

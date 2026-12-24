@@ -13,8 +13,6 @@
 
 use std::time::Duration;
 
-use error_stack::ResultExt as _;
-
 use super::*;
 use crate::registry::ExecutionNode;
 
@@ -61,7 +59,11 @@ impl Runtime {
             reason = "a committed schedule moves stale partition services once per installation"
         )
     )]
-    fn move_stale_partition_services(&self, domain: &DomainName, expected: &[DomainNodeUnitRef]) {
+    pub(super) fn move_stale_partition_services(
+        &self,
+        domain: &DomainName,
+        expected: &[DomainNodeUnitRef],
+    ) {
         let stale = self
             .inner
             .parametrizer_partitions

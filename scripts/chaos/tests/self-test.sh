@@ -1104,6 +1104,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/drained-expiry-self-test.sh"
 "${script_dir}/moved-branch-self-test.sh"
 "${script_dir}/replaced-owner-self-test.sh"
+"${script_dir}/replaced-state-self-test.sh"
 "${script_dir}/held-rows-self-test.sh"
 "${script_dir}/relocated-chain-self-test.sh"
 "${script_dir}/observed-handoff-self-test.sh"

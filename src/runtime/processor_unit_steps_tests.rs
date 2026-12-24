@@ -34,7 +34,7 @@ use crate::{
             ClaimProgress, HolderKeyRequest, HolderStepStart, ProcessorPartitionMoves,
             ReleasedProcessorBranch, begin_holder_step, finish_forget,
         },
-        test_fixtures::inherited_tenant_key,
+        test_fixtures::{holder_start, inherited_tenant_key},
     },
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -119,6 +119,7 @@ fn held_branch() -> HeldBranch {
             delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
+            claimed: None,
         },
         took,
         told_to_stop,
@@ -736,6 +737,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
             last_activity: long_ago(),
             incarnation: 1,
             checkpoints: Vec::new(),
+            start: holder_start(6),
         }),
     ));
     drop(instances.insert_restored(
@@ -779,9 +781,13 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
     );
     let (request, answer) = holder.request(&released, PartitionClaimStep::Release);
     let released_again = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);
-    assert!(
-        matches!(released_again, Ok(PartitionClaimOutcome::Released(_))),
-        "a released key answers with its released state again"
+    let Ok(PartitionClaimOutcome::Released { start, .. }) = released_again else {
+        panic!("a released key answers with its released state again");
+    };
+    assert_eq!(
+        start,
+        holder_start(6),
+        "the released state names the start that released it"
     );
     let (request, answer) = holder.request(&released, PartitionClaimStep::Forget);
     let forgotten = holder.answer_at_once(&mut instances, &mut steps, false, request, answer);

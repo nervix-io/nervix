@@ -438,7 +438,7 @@ async fn a_replaced_partition_answers_no_claim_of_its_keys() {
         .await
         .expect("the partition's owner releases its key");
     assert!(
-        matches!(released, PartitionClaimOutcome::Released(_)),
+        matches!(released, PartitionClaimOutcome::Released { .. }),
         "the owner hands the key's branch over, found {released:?}"
     );
 

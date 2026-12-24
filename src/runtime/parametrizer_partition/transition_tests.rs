@@ -1164,11 +1164,23 @@ async fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
     let service = node.service(moving.holder);
     node.owner(moving.holder, |owner| {
         let held = owner.registry.incarnation_of(&moving.key);
+        let start = owner
+            .transition
+            .as_ref()
+            .expect("the partition is in the transition")
+            .start();
         let (released, release) = owner.release(&moving.key);
-        assert!(matches!(
-            released,
-            PartitionClaimOutcome::Released(ReleasedKey::Branch(_))
-        ));
+        let PartitionClaimOutcome::Released {
+            key: ReleasedKey::Branch(_),
+            start: released_in,
+        } = &released
+        else {
+            panic!("the partition gives the branch it holds away, not {released:?}");
+        };
+        assert_eq!(
+            *released_in, start,
+            "a release names the start that made it"
+        );
         let release = release.expect("the first release is published");
         assert_eq!(release.changes[0].kind, BranchDecisionKind::Release);
         // The last scan passes over nothing but a released key: no other left since the one before,
@@ -1684,7 +1696,7 @@ async fn a_branch_a_replaced_owner_took_over_stays_with_its_former_partition() {
         matches!(
             given,
             Ok(PartitionTransitionAnswer::Claim(
-                PartitionClaimOutcome::Released(_)
+                PartitionClaimOutcome::Released { .. }
             ))
         ),
         "the former partition has the branch for the later owner, found {given:?}"

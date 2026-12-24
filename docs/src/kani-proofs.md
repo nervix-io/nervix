@@ -106,6 +106,7 @@ The registered families cover the decisions listed below.
 | Parametrizer branch shares | `nervix-models` | `branch-shares-limit`, `branch-shares-partition`, `branch-shares-unit`, `branch-shares-groups` | Full width: every positive `u64` total, positive `u16` count for direct and inherited layouts, and `u32` partition index | [The Branch Maximum](./relay.md#the-branch-maximum) |
 | Branch lifetimes of published state | `nervix-branches` | `branch-lifetime-own`, `branch-lifetime-order`, `branch-lifetime-creation` | Full width: every pair of `Option<u64>` incarnations, the branch's and the published state's | [The lifetimes of a branch key](./data-plane-concurrency.md#the-lifetimes-of-a-branch-key) |
 | Idle and draining branches | `nervix-branches` | `branch-expiry-quiet`, `branch-expiry-drained` | Three nodes that answer in any order, with any number of messages between any two answers: counts of taken messages up to 255, which the rule only compares, every positive `Duration` as the `TTL`, and last messages finished never, as the round began, or at any one time from 32,768 ns before that to 32,767 ns after it | [What a branch has in motion](./data-plane-concurrency.md#what-a-branch-has-in-motion) |
+| Keys that move during a state change | `nervix-branches` | `moved-key-claimed`, `moved-key-own`, `moved-key-unknown-origin`, `moved-key-without-state` | Bounded sequences of up to three visits of one key, with every `u32` partition number and every pair of `u64` numbers that orders a unit's starts | [State changes](./data-plane-concurrency.md#state-changes) |
 | Order of installed revisions | `nervix-revision-installation` | `revision-installation-admission`, `revision-installation-switch` | Bounded sequences of up to four passes over full-width `u64` revisions, each completing its revision, leaving hostnames of it waiting or failing, and every asked `u64` revision | [Hostnames That Pass Between Domains](./execution-plans.md#hostnames-that-pass-between-domains) |
 
 Each family's decision meets all four criteria. The relay decides whether a batch fits, and a
@@ -150,12 +151,18 @@ one round, or overlooks a message that was finished since, removes a branch with
 it. The proofs run the production decisions over every answer three nodes can give while they start,
 pass on and finish any number of messages between their answers. The expired branch had no accepted
 message in motion as the round began. The drained one has nothing in motion after its second round,
-and every node knows that it drains, so nothing starts in it later. The order of installed revisions
-decides which committed revision a node may install next, whether the hostnames that a pass left
-with their previous owners may still go to the next ones, and whether anything of a revision is left
-to do. One wrong comparison at equal revisions installs an older revision over a newer one, leaves a
-hostname with its previous owner for good, or hands it over although a later pass changed what it
-was prepared from. Requests are then admitted by a domain that no longer has the hostname, or by one
+and every node knows that it drains, so nothing starts in it later. The moved key rule decides
+whether a `DELETE ... STATE` still has to change a branch whose state went from one unit to another
+while the statement ran, or of which two units each have a state of their own. One wrong comparison
+of two starts changes the state twice, which lets one more copy of a row pass a deduplicator, or
+passes the branch over while the reply counts it as changed. The proofs order two starts by one
+`u128` made of both numbers, which shares no comparison with the rule, and count the visits of a key
+one by one. The order of installed revisions decides which committed revision a node may install
+next, whether the hostnames that a pass left with their previous owners may still go to the next
+ones, and whether anything of a revision is left to do. One wrong comparison at equal revisions
+installs an older revision over a newer one, leaves a hostname with its previous owner for good, or
+hands it over although a later pass changed what it was prepared from. Requests are then admitted by
+a domain that no longer has the hostname, or by one
 that cannot process them. A revision whose latest pass failed, taken for a finished one, leaves a
 dropped ingestor running. The proofs record what each pass did apart from the production state and
 hold every answer to that record.
@@ -319,6 +326,7 @@ ClickUp task. The mutation is never committed. The families were qualified this 
 | Parametrizer branch shares | The remainder boundary made inclusive, then the minimum share removed in a separate run | An extra share and an overflow at the boundary, and a partition with no share after removing the minimum |
 | Branch lifetimes of published state | The arm that makes state naming no lifetime unparametrized work's own removed; a later lifetime required to be more than one ahead; a created branch leaving a later lifetime's state; a removed branch leaving its own state; each alone | Unparametrized work withdrawing its own state; the next lifetime's state withdrawn instead of left, at incarnations 15852670688344145918 and one above; a created branch leaving incarnation 14411518807585587193's state; a removed branch leaving its own |
 | Idle and draining branches | A node's counts of taken messages not compared; the first round of answers ignored; a node that has not heard of the drain passed over; the time at which a node finished its last message ignored; accepted messages in motion ignored; only the first such time read; a finish after the clock reading taken for a `TTL` that has passed; each alone | A branch removed while a message travelled from one node to another and back between their answers, once with every node idle in the first round and once with all of them busy in it; a message started right after the answer of the node that had not heard; a branch expired although a node finished its last message 31 nanoseconds after the clock reading, although every node had one in motion, although the second of two finishes fell on the reading itself, and 8,192 nanoseconds before the finish under a `TTL` of one nanosecond |
+| Keys that move during a state change | The comparison of a unit's starts made exclusive; the comparison of the units dropped; a state changed while its old unit's copy can still be read; a unit's own visit that settled the key ignored; a unit's own visit taken for another unit's; a state of a unit's own left alone because another unit had settled the key; each alone | A state changed twice after the very start that settled it, number 18446744073709551615, gave it away; a state taken over from the only unit passed over because partition 4294967295 had settled the key; a state removed while the copy in partition 4294967294 could still be read; a state changed again by the unit that had settled it; partition 1073741823 asking for a key that no other unit gave away; the own state of partition 4294967294 passed over because partition 4294967293 had settled the key |
 | Order of installed revisions | A completed revision admitted again; a revision whose hostnames wait refused; a new pass leaving earlier hostnames ready to switch; prepared hostnames switched for a newer revision; a revision whose last pass failed taken for one the node runs; each alone | Revision 18446744073709551612 admitted after it completed; revision 18446744073709551614 refused while its hostnames wait; hostnames of an earlier pass switched after a later pass failed; hostnames that revision 12435081943021009337 prepared switched for revision 12435081943022271707; revision 4611686069949270071 taken for one the node runs after its only pass failed |
 
 The runner itself is qualified the same way: an impossible witness, a harness missing from the

@@ -104,6 +104,15 @@ pub(super) fn test_table(
     .expect("the test table holds valid keys")
 }
 
+/// The view of a node that follows `owner`'s table of `branches`, at `version`.
+pub(in crate::runtime) fn test_table_view(
+    owner: ClusterNodeName,
+    version: u64,
+    branches: impl IntoIterator<Item = (BranchKey, u64)>,
+) -> BranchTableView {
+    BranchTableView::following_test_table(owner, test_table(version, branches))
+}
+
 impl BranchTableView {
     /// The view of a node that follows `owner`'s table of `entries`, at version 1.
     pub(in crate::runtime) fn of_test_table(
@@ -111,6 +120,10 @@ impl BranchTableView {
         entries: Vec<BranchTableEntryWire>,
     ) -> Self {
         let table = BranchTable::from_wire(1, entries).expect("the test table holds valid keys");
+        Self::following_test_table(owner, table)
+    }
+
+    fn following_test_table(owner: ClusterNodeName, table: BranchTable) -> Self {
         let former = FormerViews::default();
         let clock = DomainClockLifecycle::new(
             DomainName::parse("default").expect("the test domain has a valid name"),

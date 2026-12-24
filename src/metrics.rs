@@ -76,6 +76,7 @@ mod maintenance;
 mod node_loss;
 mod restore_staging;
 mod session;
+mod state_changes;
 mod storage_keys;
 use command_execution::CommandExecutionMetrics;
 use connector::ConnectorInteractionMetrics;
@@ -94,6 +95,7 @@ pub(crate) use node_loss::{NodeLossProposalOutcome, NodeLossRuling};
 use restore_staging::RestoreStagingMetrics;
 pub(crate) use restore_staging::RestoreStagingObservation;
 pub(crate) use session::ClientTrafficMetrics;
+pub(crate) use state_changes::{ChangedRows, ChangedRowsOutcome, NodeStateChanges};
 pub(crate) use storage_keys::StorageKeyObservations;
 
 /// Why withdrawing a label set discards its outcome. See [`PrometheusMetrics::remove`].
@@ -1867,6 +1869,7 @@ impl RuntimeMetrics {
 struct MetricSeries {
     inferencer: Arc<inferencer::InferencerStateMetricSeries>,
     message_errors: Arc<message_errors::MessageErrorMetrics>,
+    state_changes: Arc<state_changes::StateChangeMetrics>,
     connector: ConnectorInteractionMetrics,
     counters: DashMap<MetricKey, Arc<CounterSeries>>,
     histograms: DashMap<MetricKey, Arc<HistogramSeries>>,
@@ -2018,10 +2021,12 @@ impl Default for RuntimeMetrics {
         let connector = ConnectorInteractionMetrics::register(&prometheus.registry);
         let inferencer = inferencer::InferencerStateMetricSeries::register(&prometheus.registry);
         let message_errors = message_errors::MessageErrorMetrics::register(&prometheus.registry);
+        let state_changes = state_changes::StateChangeMetrics::register(&prometheus.registry);
         Self {
             series: Arc::new(MetricSeries {
                 inferencer,
                 message_errors,
+                state_changes,
                 connector,
                 counters: DashMap::new(),
                 histograms: DashMap::new(),
