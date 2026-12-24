@@ -157,7 +157,7 @@ Feature: Decimal conversions
       "id":"nan" | is not a decimal number
       "id":"empty" | "has_amount":false
       "id":"empty" | is not a decimal number
-      "id":"private" | parse_failed: PARSE text is not a decimal number at
+      "id":"private" | cast_failed: PARSE text is not a decimal number at
       "id":"private" | "has_amount":true
       """
 
