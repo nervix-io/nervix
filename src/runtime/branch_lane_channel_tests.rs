@@ -204,20 +204,15 @@ async fn finish_branch_step(
 
 /// Keeps the processor's instantiated producer until the production stop path ends its task.
 fn processor_branch_task(instance: BranchLaneRuntime) -> ProcessorBranchTask {
-    let (input, _) = mpsc::channel(1);
     let (commands, mut stop) = mpsc::channel(1);
     let delivery_lifetime = instance.delivery_lifetime.clone();
     let task = nervix_primitives::task::spawn(async move {
         drop(stop.recv().await);
         drop(instance);
     });
-    ProcessorBranchTask {
-        input,
-        commands,
-        delivery_lifetime,
-        task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
-        continued_copy: None,
-    }
+    let mut branch = ProcessorBranchTask::of_test_task(commands, task);
+    branch.delivery_lifetime = delivery_lifetime;
+    branch
 }
 
 #[nervix_primitives::test]

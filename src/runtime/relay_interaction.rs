@@ -86,16 +86,6 @@ impl RelayInteractionError {
     }
 }
 
-/// How a command handles the input already held by its consumer's relays.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RelayCommandDrain {
-    Skip,
-    Ready,
-    /// Capture the cut now and wait until the consumer can handle it. An empty cut can finish
-    /// immediately.
-    Deferred,
-}
-
 /// A relay interaction that failed after it accepted input, together with the acknowledgements of
 /// every batch it still held. Its consumer resolves them under its own error policy.
 #[derive(Debug)]
@@ -988,38 +978,14 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
         wake: RuntimeWake,
         receive_input: bool,
     ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
-        self.next_with_command_drain(wake, receive_input, |command| {
-            if command.drain_inputs_before_handling() {
-                RelayCommandDrain::Ready
-            } else {
-                RelayCommandDrain::Skip
-            }
-        })
-        .await
-    }
-
-    /// Lets a consumer keep a command's finite cut queued while it cannot handle that input.
-    /// The consumer can resume it on a later call. Dropping this wait keeps the original cut.
-    pub(super) async fn next_with_command_drain(
-        &mut self,
-        wake: RuntimeWake,
-        receive_input: bool,
-        command_drain: impl Fn(&C) -> RelayCommandDrain,
-    ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
-        self.next_with_intake(wake, RelayIntake::of(receive_input), command_drain)
+        self.next_with_intake(wake, RelayIntake::of(receive_input))
             .await
     }
 
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the relay interaction calls its consumer's policy for the \
-                                   ready command; local callback bodies remain checked")
-    )]
     async fn next_with_intake(
         &mut self,
         wake: RuntimeWake,
         intake: RelayIntake,
-        command_drain: impl Fn(&C) -> RelayCommandDrain,
     ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
         if self.drain.is_none() {
             self.suppress_shutdown = false;
@@ -1029,15 +995,12 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
             nervix_primitives::task::consume_budget().await;
 
             if self.drain.is_some() {
-                if self.drain_waits_for_input(&command_drain) {
-                    return self.wait_for_deferred_drain(&wake).await;
-                }
                 return self.next_drain_work().await;
             }
 
             match self.ready_command() {
                 ReadyCommand::Command(command) => {
-                    if command_drain(&command) != RelayCommandDrain::Skip {
+                    if command.drain_inputs_before_handling() {
                         self.begin_drain(DrainFinish::Command(command), true);
                         continue;
                     }
@@ -1115,7 +1078,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
             };
             match selected {
                 Selected::Command(Some(command)) => {
-                    if command_drain(&command) != RelayCommandDrain::Skip {
+                    if command.drain_inputs_before_handling() {
                         self.begin_drain(DrainFinish::Command(command), true);
                     } else {
                         return Ok(self.work(RelayInteractionEvent::Command(command)));
@@ -1240,41 +1203,6 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
                 finish,
             });
         }
-    }
-
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the consumer's policy decides whether its cut can run now; \
-                                   local callback bodies remain checked")
-    )]
-    fn drain_waits_for_input(&self, command_drain: &impl Fn(&C) -> RelayCommandDrain) -> bool {
-        self.drain.as_ref().is_some_and(|drain| {
-            matches!(&drain.finish, DrainFinish::Command(command)
-                if command_drain(command) == RelayCommandDrain::Deferred)
-                && (drain.remaining.iter().any(|&remaining| remaining > 0)
-                    || self
-                        .inputs
-                        .sources
-                        .iter()
-                        .any(|source| source.collection.pending_batches > 0))
-        })
-    }
-
-    async fn wait_for_deferred_drain(
-        &mut self,
-        wake: &RuntimeWake,
-    ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
-        let stop = nervix_primitives::select! {
-            biased;
-            () = wait_for_shutdown(&mut self.shutdown_rx) => RelayInteractionStop::Shutdown,
-            () = cancelled_optional_stop(&self.stop) => RelayInteractionStop::TaskStopped,
-            result = wake.wait() => return self.wake_work(result),
-        };
-        // A terminal stop takes its own cut at shutdown, including input admitted since the
-        // deferred command captured its cut.
-        self.drain = None;
-        self.begin_drain(DrainFinish::Stop(stop), true);
-        self.next_drain_work().await
     }
 
     async fn next_drain_work(

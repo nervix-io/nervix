@@ -162,12 +162,18 @@ impl ProcessorBranchTask {
 
 #[cfg(test)]
 impl ProcessorBranchTask {
+    /// The handle of a branch that never reads and whose commands go to `commands`, where a test
+    /// answers them itself.
+    pub(super) fn answering_through(commands: mpsc::Sender<ProcessorBranchCommand>) -> Self {
+        Self::of_test_reading(ReadingOffer::of_no_reader(), commands, None)
+    }
+
     /// The handle of a branch whose `task` never reads and whose commands go to `commands`.
     pub(super) fn of_test_task(
         commands: mpsc::Sender<ProcessorBranchCommand>,
         task: JoinHandle<()>,
     ) -> Self {
-        Self::of_test_reading(ReadingOffer::of_no_reader(), commands, task)
+        Self::of_test_reading(ReadingOffer::of_no_reader(), commands, Some(task))
     }
 
     /// The handle of a branch in its lifetime `incarnation` that `run` plays: it takes the branch's
@@ -185,19 +191,19 @@ impl ProcessorBranchTask {
         let reading = intake.offer();
         let (commands, command_rx) = mpsc::channel(BRANCH_COMMAND_CAPACITY);
         let task = nervix_primitives::task::spawn(run(intake, command_rx));
-        Self::of_test_reading(reading, commands, task)
+        Self::of_test_reading(reading, commands, Some(task))
     }
 
     fn of_test_reading(
         reading: ReadingOffer,
         commands: mpsc::Sender<ProcessorBranchCommand>,
-        task: JoinHandle<()>,
+        task: Option<JoinHandle<()>>,
     ) -> Self {
         Self {
             reading,
             commands,
             delivery_lifetime: CancellationToken::new(),
-            task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
+            task: nervix_primitives::sync::blocking::Mutex::new(task.map(AbortOnDropHandle::new)),
             continued_copy: None,
         }
     }

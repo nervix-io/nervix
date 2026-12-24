@@ -4,7 +4,7 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Whether a wait dequeues relay input and releases or times collected input.
-//! - **Depends on.** The relay interaction's own wait and its consumer's command drain policy.
+//! - **Depends on.** The relay interaction's own wait.
 //! - **Must not know.** Why a consumer cannot read its clock, or what it does with its work.
 
 #![cfg_attr(
@@ -13,8 +13,8 @@
 )]
 
 use super::{
-    RelayCommandDrain, RelayInteraction, RelayInteractionCommand, RelayInteractionFailure,
-    RelayInteractionWork, RuntimeWake,
+    RelayInteraction, RelayInteractionCommand, RelayInteractionFailure, RelayInteractionWork,
+    RuntimeWake,
 };
 
 /// How one wait of a relay interaction takes input.
@@ -56,14 +56,7 @@ impl<C: RelayInteractionCommand> RelayInteraction<C> {
         &mut self,
         wake: RuntimeWake,
     ) -> Result<RelayInteractionWork<C>, RelayInteractionFailure> {
-        self.next_with_intake(wake, RelayIntake::Hold, |command| {
-            if command.drain_inputs_before_handling() {
-                RelayCommandDrain::Ready
-            } else {
-                RelayCommandDrain::Skip
-            }
-        })
-        .await
+        self.next_with_intake(wake, RelayIntake::Hold).await
     }
 }
 

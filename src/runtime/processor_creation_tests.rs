@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Focused tests of which created branches get the unit's part, and of what a pass
-//!   reports to the unit's loop.
+//! - **Owns.** Focused tests of which created branches get the unit's part, of the input that waited
+//!   for one, and of what a pass reports to the unit's loop.
 //! - **Depends on.** The production pass, the partition's published view and the runtime's test
 //!   fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -18,15 +18,20 @@ use nervix_models::{PartitionEpochNumber, ResolvedParametrizerPartitions};
 
 use super::*;
 use crate::runtime::{
-    parametrizer_partition::TestBranchPartition, partition_claims::UnitPartitionTransition,
+    parametrizer_partition::TestBranchPartition,
+    partition_claims::UnitPartitionTransition,
+    test_fixtures::{processor_feed::ProcessorFeed, source_answer, valued_batch},
 };
 
-/// A junction unit of a parametrized graph, whose partition an owner on this node publishes.
+/// A junction unit of a parametrized graph, whose partition an owner on this node publishes. Its
+/// branches run what waits for them without asking that owner.
 struct CreatingUnit {
     context: ProcessorRuntimeContext,
     template: Arc<BranchTemplate>,
     partition: TestBranchPartition,
     parts: ProcessorParts,
+    orders: ProcessorFeed,
+    relays: Arc<UnitRelays>,
 }
 
 impl CreatingUnit {
@@ -49,21 +54,37 @@ impl CreatingUnit {
             branches,
         );
         let parts = ProcessorParts::new(&runtime, &domain, &template);
+        let orders = ProcessorFeed::of_tenants(&runtime, &domain, &template.root_relay, 1);
+        let relays = UnitRelays::asking_nobody(
+            vec![orders.input(&template.owner)],
+            runtime.unit_quiesce_counters(&domain, template.owner.clone()),
+        );
         Self {
             context: ProcessorRuntimeContext::new(runtime, domain),
             template: Arc::new(template),
             partition,
             parts,
+            orders,
+            relays: Arc::new(relays),
         }
     }
 
     /// Follows what the partition decided since the last pass, as the unit's loop does.
     async fn follow(&mut self) -> Option<Followed> {
         let decisions = self.parts.take_decisions()?;
-        let created_at = Timestamp::from_unix_nanos(1_000);
-        let pass =
-            decisions.instantiate(self.context.clone(), Arc::clone(&self.template), created_at);
-        Some(pass.await)
+        Some(self.instantiate(decisions).await)
+    }
+
+    /// Runs one pass over `decisions`, beside the unit's loop.
+    async fn instantiate(&self, decisions: FollowedDecisions) -> Followed {
+        decisions
+            .instantiate(
+                self.context.clone(),
+                Arc::clone(&self.template),
+                Arc::clone(&self.relays),
+                Timestamp::from_unix_nanos(1_000),
+            )
+            .await
     }
 
     fn lifetime_of(&self, key: &BranchKey) -> Option<u64> {
@@ -101,6 +122,28 @@ async fn a_created_branch_gets_its_part_before_any_input() {
     );
 }
 
+/// A batch can reach the unit before the pass that builds its branch's part. It waits with the unit
+/// until the new part takes it over, and so does the batch that comes behind it.
+#[nervix_primitives::test]
+async fn a_created_branch_runs_the_input_that_came_before_its_part() {
+    let acme = tenant("acme");
+    let mut unit = CreatingUnit::new(None, [(acme.clone(), 3)]);
+    let (acks, waited) = AckSet::root();
+    unit.orders
+        .publish(valued_batch(Some(acme.clone()), 1, acks))
+        .await;
+    assert_eq!(unit.orders.unread(), 1, "no part of the branch is here yet");
+
+    unit.follow().await.assured("a branch was created");
+    assert_eq!(source_answer(waited).await, AckOutcome::Ack);
+    let (acks, next) = AckSet::root();
+    unit.orders
+        .publish(valued_batch(Some(acme.clone()), 2, acks))
+        .await;
+    assert_eq!(source_answer(next).await, AckOutcome::Ack);
+    assert_eq!(unit.orders.unread(), 0);
+}
+
 /// The revision of the unit's lifecycle covers every lifetime it names. A handoff restores a branch
 /// only under a revision that does, and a partition's lifetimes run ahead of a new unit's revision.
 #[nervix_primitives::test]
@@ -133,9 +176,13 @@ async fn only_a_lifetime_that_enters_the_unit_changes_its_appearances() {
     assert_ne!(created, begun, "a created branch entered the unit");
 
     let at = Timestamp::from_unix_nanos(2_000);
-    unit.parts
-        .touch(&Some(acme.clone()), at)
+    let acme = Some(acme);
+    unit.parts.touch(&acme, at);
+    let activity = unit
+        .parts
+        .activity(&acme)
         .assured("the unit holds the created branch");
+    assert_eq!(activity.latest().at, at);
     assert_eq!(
         unit.parts.appearances(),
         created,
@@ -206,11 +253,7 @@ async fn a_branch_removed_while_its_part_is_built_leaves_no_part() {
     let built_in = decisions.view.parts(&acme).assured("the view names acme");
     unit.partition
         .publish(2, [(acme.clone(), 3, BranchDecisionKind::Remove)]);
-    let created_at = Timestamp::from_unix_nanos(1_000);
-    let template = Arc::clone(&unit.template);
-    decisions
-        .instantiate(unit.context.clone(), template, created_at)
-        .await;
+    unit.instantiate(decisions).await;
     assert!(!built_in.is_empty(), "the pass built the part it began");
     assert_eq!(unit.lifetime_of(&acme), None, "the view lost the branch");
 

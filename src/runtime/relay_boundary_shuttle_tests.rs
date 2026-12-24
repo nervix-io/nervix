@@ -25,7 +25,7 @@ use std::num::{NonZeroU16, NonZeroU64};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::ResolvedParametrizerPartitions;
 use nervix_primitives::{
-    sync::{oneshot, watch},
+    sync::oneshot,
     task::{JoinHandle, spawn, yield_now},
 };
 use nervix_relay_channel::PlacesUsage;
@@ -37,12 +37,7 @@ use super::{
     *,
 };
 use crate::{
-    runtime::{
-        branch_buffering::RuntimeWake,
-        entity_gate::NodeQuiesceCounters,
-        processor_branch_task::ProcessorNodeCommand,
-        relay_interaction::{RelayInteraction, RelayInteractionEvent, RelayInteractionInput},
-    },
+    runtime::entity_gate::NodeQuiesceCounters,
     runtime_ack::{AckCompletion, AckOutcome},
 };
 
@@ -660,84 +655,12 @@ fn races_a_joining_reader(origin: Origin) {
 /// How far a swap came with the relay's reader before it failed.
 #[derive(Debug, Clone, Copy)]
 enum FailedSwap {
-    /// The previous task handed over what it had read. Its registration stayed.
+    /// The previous task handled what waited for it and ended. Its registration stayed.
     StoppedTheReader,
     /// The previous task ended without reading what waits for it.
     LeftABatchUnread,
     /// The new revision did not read the relay, so the previous registration was withdrawn too.
     WithdrewTheReader,
-}
-
-/// Hands the processor that reads through `reader` over as a swap does, while the processor still
-/// restores its branches. What the handover found unread stays with the processor's loop until its
-/// restore lets it take the batch, also across the loop's dropped waits.
-async fn drain_restoring_processor(reader: RelayRuntimeFanIn) -> usize {
-    let (shutdown, shutdown_rx) = watch::channel(false);
-    let (commands, commands_rx) = nervix_primitives::sync::mpsc::channel(1);
-    let (response, _handover) = oneshot::channel();
-    let unread = reader.pending_len();
-    commands
-        .send(ProcessorNodeCommand::Handoff { response })
-        .await
-        .assured("the processor accepts its one handover command");
-    let mut interaction = RelayInteraction::with_commands(
-        vec![RelayInteractionInput::immediate(named("orders"), reader)],
-        shutdown_rx,
-        None,
-        None,
-        commands_rx,
-    )
-    .assured("one input is a valid processor interaction");
-
-    {
-        let deferred =
-            interaction.next_with_command_drain(RuntimeWake::never(), false, |command| {
-                command.input_drain(true)
-            });
-        let mut deferred = std::pin::pin!(deferred);
-        if let std::task::Poll::Ready(result) = futures_util::poll!(&mut deferred) {
-            let (event, _) = result
-                .assured("the drain reports its next event")
-                .into_parts();
-            assert_eq!(
-                unread, 0,
-                "input waits for the processor's restored branches"
-            );
-            assert!(matches!(
-                event,
-                RelayInteractionEvent::Command(ProcessorNodeCommand::Handoff { .. })
-            ));
-            return 0;
-        }
-    }
-
-    // The unit's restore can make progress in its own select arm. Its next call allows the
-    // interaction to finish handing over the cut it already owns.
-    let mut taken = 0_usize;
-    loop {
-        nervix_primitives::task::consume_budget().await;
-        let (event, _) = interaction
-            .next_with_command_drain(RuntimeWake::never(), true, |command| {
-                command.input_drain(false)
-            })
-            .await
-            .assured("restored input can be drained")
-            .into_parts();
-        match event {
-            RelayInteractionEvent::Batch { batch, .. } => {
-                batch.ack_success();
-                taken = taken.checked_add(1).assured("the check sends one batch");
-            }
-            RelayInteractionEvent::Command(ProcessorNodeCommand::Handoff { .. }) => break,
-            _ => panic!("a handover drain delivers its input and its command"),
-        }
-    }
-    drop(shutdown);
-    assert_eq!(
-        taken, unread,
-        "the handover drains what it found unread exactly once"
-    );
-    taken
 }
 
 /// A producer sends while a swap replaces the relay's reader, fails and restores it. The batch is
@@ -764,7 +687,7 @@ fn holds_through_a_failed_swap(partitions: NonZeroU16, failed: FailedSwap) {
             .services
             .unit_of(&key)
             .assured("the relay's partitions place every key");
-        let previous = relay.unit_reader("processor", AckMode::Attached, unit);
+        let mut previous = relay.unit_reader("reader", AckMode::Attached, unit);
         let (batch, completion) = tracked(key, 1);
         let sender = producer(&relay, batch);
 
@@ -772,22 +695,20 @@ fn holds_through_a_failed_swap(partitions: NonZeroU16, failed: FailedSwap) {
         let hold = relay
             .held_in(Some(unit), RelayHold::EntriesAndArrivals)
             .await;
-        let handed_over = match failed {
+        let read_before = match failed {
             FailedSwap::StoppedTheReader | FailedSwap::WithdrewTheReader => {
-                drain_restoring_processor(previous).await
+                complete_waiting(&mut previous).len()
             }
-            FailedSwap::LeftABatchUnread => {
-                drop(previous);
-                0
-            }
+            FailedSwap::LeftABatchUnread => 0,
         };
+        drop(previous);
         if let FailedSwap::WithdrewTheReader = failed {
             relay
                 .services
                 .fanout
-                .withdraw_unit_reader(&test_reader("processor"), unit);
+                .withdraw_unit_reader(&test_reader("reader"), unit);
         }
-        let mut restored = relay.unit_reader("processor", AckMode::Attached, unit);
+        let mut restored = relay.unit_reader("reader", AckMode::Attached, unit);
         drop(kept);
         drop(hold);
 
@@ -797,7 +718,7 @@ fn holds_through_a_failed_swap(partitions: NonZeroU16, failed: FailedSwap) {
         );
         let read_later = complete_waiting(&mut restored).len();
         assert_eq!(
-            handed_over.checked_add(read_later),
+            read_before.checked_add(read_later),
             Some(1),
             "the batch is read once, before the swap or after it"
         );

@@ -3,11 +3,11 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The crash invariant of a claim: whenever the claims bring their keys' state and
-//!   whenever the saves of the unit's lifecycle start and end, a claimed key's input runs, and its
-//!   holder is asked to forget it, only once a stored lifecycle names the key. Every claim settles,
-//!   and its input runs once and in arrival order.
-//! - **Depends on.** The production partition moves, claim accounting and lifecycle save, and the
-//!   server Shuttle runner.
+//!   whenever the saves of the unit's lifecycle start and end, a claimed key's input leaves its
+//!   relay, and its holder is asked to forget it, only once a stored lifecycle names the key. Every
+//!   claim settles, and the key's branch runs all of its input.
+//! - **Depends on.** The production partition moves, claim accounting and lifecycle save, the
+//!   production relay the unit reads, and the server Shuttle runner.
 //! - **Must not know.** How a holder releases or forgets a key, or how the state store writes.
 
 #![cfg_attr(
@@ -23,24 +23,22 @@ use std::{
 use meticulous::ResultExt as _;
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
-    BranchKeyFingerprint, NodeUnitRef, ParametrizerName, ParseAsType, RelayName,
-    ResolvedParametrizerPartitions, SchemaFingerprint,
+    BranchKeyFingerprint, NodeUnitRef, ParametrizerName, ResolvedParametrizerPartitions,
+    SchemaFingerprint,
 };
 use nervix_primitives::sync::mpsc;
 
 use super::*;
 use crate::{
     runtime::{
-        DomainRoutingSnapshot, NodeQuiesceWorkGuard, RelayPartitioning, RelayRecordBatch,
-        ScheduledStateAssignment, ScheduledStateIdentity,
+        DomainRoutingSnapshot, RelayPartitioning, ScheduledStateAssignment, ScheduledStateIdentity,
         test_fixtures::{
             domain, install_test_domain_revision, install_unpaced_test_domain,
-            junction_branch_template, named, place_test_units, string_branch_key,
-            test_execution_revision, test_schema,
+            junction_branch_template, named, place_test_units, processor_feed::ProcessorFeed,
+            string_branch_key, test_execution_revision, valued_batch,
         },
     },
-    runtime_ack::AckSet,
-    runtime_schema::{RuntimeValue, test_runtime_row},
+    runtime_ack::{AckCompletion, AckOutcome, AckSet},
 };
 
 /// The unit the claims move keys to.
@@ -64,8 +62,11 @@ struct ClaimantUnit {
     saving: BTreeSet<BranchKeyFingerprint>,
     /// The keys the stored lifecycle names, which a unit that crashed now would restore.
     stored: BTreeSet<BranchKeyFingerprint>,
-    /// The values of the rows each key ran, in order.
-    ran: BTreeMap<BranchKeyFingerprint, Vec<i64>>,
+    /// The relay the unit reads, and the unit's end of it.
+    orders: ProcessorFeed,
+    relays: UnitRelays,
+    /// What the source of each row of a key learns.
+    sent: BTreeMap<BranchKeyFingerprint, Vec<AckCompletion>>,
 }
 
 impl ClaimantUnit {
@@ -125,6 +126,17 @@ impl ClaimantUnit {
             },
         );
         let parts = ProcessorParts::over_test_partition(&runtime, &domain, &template.owner);
+        let orders = ProcessorFeed::divided(
+            &runtime,
+            &domain,
+            &template.root_relay,
+            4,
+            transition.current,
+        );
+        let relays = UnitRelays::asking_nobody(
+            vec![orders.input(&template.owner)],
+            runtime.unit_quiesce_counters(&domain, template.owner.clone()),
+        );
         let moves = ProcessorPartitionMoves::begin(
             &runtime, &domain, &template, transition, &parts, commands, 4,
         );
@@ -136,37 +148,57 @@ impl ClaimantUnit {
             save: ClaimedLifecycleSave::default(),
             saving: BTreeSet::new(),
             stored: BTreeSet::new(),
-            ran: BTreeMap::new(),
+            orders,
+            relays,
+            sent: BTreeMap::new(),
         }
     }
 
-    /// Hands the unit a row of `key` that holds `value`, which has to wait for the key's claim.
-    fn park(&mut self, key: &BranchKey, value: i64) {
-        let runtime = &self.context.runtime_handle;
-        let batch = RelayRecordBatch::single(
-            test_schema(&[("value", ParseAsType::I64)]),
-            Some(key.clone()),
-            test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
-            AckSet::empty(),
-        )
-        .assured("one model row forms a relay batch");
-        let counters =
-            runtime.unit_quiesce_counters(&self.context.domain, self.template.owner.clone());
-        let input = ProcessorBranchInput {
-            relay: named::<RelayName>("orders"),
-            batch,
-            work: NodeQuiesceWorkGuard::begin(counters),
-        };
-        let admitted = self.moves.admit(
-            runtime,
+    /// Puts a row of `key` into the relay the unit reads, and has the unit look at it.
+    async fn send(&mut self, key: &BranchKey) {
+        let (acks, answer) = AckSet::root();
+        self.orders
+            .publish(valued_batch(Some(key.clone()), 1, acks))
+            .await;
+        self.sent.entry(key.fingerprint()).or_default().push(answer);
+        self.look_at(key);
+    }
+
+    /// Looks at the input of `key`, as the unit's loop does when a batch comes and after each report
+    /// of a claim, and lets the key's branch read once the input may run.
+    fn look_at(&mut self, key: &BranchKey) {
+        let branch = Some(key.clone());
+        let admission = self.moves.admit(
+            &self.context.runtime_handle,
             &self.context.domain,
             &self.template,
             &self.parts,
-            input,
+            &branch,
         );
+        match admission {
+            KeyAdmission::Here => {
+                assert!(
+                    self.stored.contains(&key.fingerprint()),
+                    "a claimed key's input ran while no stored lifecycle named the key"
+                );
+                self.relays.let_read(&self.parts, &branch);
+            }
+            KeyAdmission::Awaited => {}
+            KeyAdmission::Later => panic!("the model claims no more keys than its unit may"),
+        }
+    }
+
+    /// Every row of a key that no stored lifecycle names is still in the relay.
+    fn assert_unnamed_input_waits(&self) {
+        let mut waiting = 0;
+        for (key, rows) in &self.sent {
+            if !self.stored.contains(key) {
+                waiting += rows.len();
+            }
+        }
         assert!(
-            admitted.is_none(),
-            "an input ran before a stored lifecycle named its key"
+            self.orders.unread() >= waiting,
+            "a claimed key's input left its relay while no stored lifecycle named the key"
         );
     }
 
@@ -193,38 +225,21 @@ impl ClaimantUnit {
     }
 
     async fn progress(&mut self, progress: ClaimProgress) {
-        let outcome = self
+        let install = self
             .moves
             .progress(&self.context, &self.template, &mut self.parts, progress);
-        for input in outcome.released {
-            let key = input.batch.key.clone().assured("every model row has a key");
-            assert!(
-                self.stored.contains(&key.fingerprint()),
-                "a claimed key's input ran while no stored lifecycle named the key"
-            );
-            let value = input
-                .batch
-                .batch
-                .value(0, "value")
-                .assured("every model row has a value");
-            let Some(RuntimeValue::I64(value)) = value else {
-                panic!("a model value is an I64, found {value:?}");
-            };
-            self.ran.entry(key.fingerprint()).or_default().push(value);
-        }
-        if let Some(install) = outcome.install {
+        if let Some(install) = install {
             let key = install.key.clone();
             let built = install.begin(&self.context, &self.template).outcome().await;
-            let released = self.moves.finish_install(
+            self.moves.finish_install(
                 &self.context,
                 &self.template,
                 &mut self.parts,
                 install,
                 built,
             );
-            assert!(released.is_empty());
             // The key's next row finds its branch running, and waits all the same.
-            self.park(&key, 2);
+            self.send(&key).await;
         }
     }
 }
@@ -237,7 +252,7 @@ fn claims_racing_the_saves_of_their_lifecycle() {
         let mut unit = ClaimantUnit::new(commands.clone());
         let keys = [tenant("beta"), tenant("zeta")];
         for key in &keys {
-            unit.park(key, 1);
+            unit.send(key).await;
         }
         unit.progress(ClaimProgress::CatalogRead(Ok(ReadCatalog::naming(
             keys.iter().map(|key| CatalogedKey {
@@ -269,6 +284,10 @@ fn claims_racing_the_saves_of_their_lifecycle() {
         let mut asked_to_forget = BTreeSet::new();
         // A claim that never settles leaves the unit waiting, which Shuttle reports as a deadlock.
         while asked_to_forget.len() < keys.len() {
+            for key in &keys {
+                unit.look_at(key);
+            }
+            unit.assert_unnamed_input_waits();
             unit.store_owed();
             // The unit's loop takes a save's end before its commands as well.
             let report = nervix_primitives::select! {
@@ -299,11 +318,18 @@ fn claims_racing_the_saves_of_their_lifecycle() {
             }
         }
         for key in &keys {
-            assert_eq!(
-                unit.ran.get(&key.fingerprint()),
-                Some(&vec![1, 2]),
-                "a claimed key's input did not run once and in arrival order"
-            );
+            let rows = unit
+                .sent
+                .remove(&key.fingerprint())
+                .assured("the model sent rows of each key");
+            assert_eq!(rows.len(), 2, "each claim installed its key's branch");
+            for answer in rows {
+                assert_eq!(
+                    answer.wait().await,
+                    AckOutcome::Ack,
+                    "a claimed key's branch did not run its input"
+                );
+            }
         }
     });
 }

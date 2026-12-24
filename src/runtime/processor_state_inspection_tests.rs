@@ -447,16 +447,8 @@ const ANSWERS_WITHIN: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// A branch task's handle, as a unit's registry keeps it, and the commands that task receives.
 fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchCommand>) {
-    let (input, _input) = mpsc::channel(1);
     let (commands, received) = mpsc::channel(1);
-    let branch = ProcessorBranchTask {
-        input,
-        commands,
-        delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
-        task: nervix_primitives::sync::blocking::Mutex::new(None),
-        continued_copy: None,
-    };
-    (branch, received)
+    (ProcessorBranchTask::answering_through(commands), received)
 }
 
 /// A reorderer unit task that answers an inspection's branch selection as the production one does,

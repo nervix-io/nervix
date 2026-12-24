@@ -338,14 +338,7 @@ impl ModelBranch {
     /// Starts a model branch that tells `taken` of every batch it holds.
     fn start_telling(capacity: Capacity, taken: Option<mpsc::Sender<()>>) -> Self {
         let (commands, command_requests) = mpsc::channel(1);
-        let (unused_input, _unused_receiver) = mpsc::channel(1);
-        let task = StdArc::new(ProcessorBranchTask {
-            input: unused_input,
-            commands: commands.clone(),
-            delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
-            task: nervix_primitives::sync::blocking::Mutex::new(None),
-            continued_copy: None,
-        });
+        let task = StdArc::new(ProcessorBranchTask::answering_through(commands.clone()));
         let (batches, batch_requests) = mpsc::channel(1);
         let (held_rows, held_rows_receiver) = watch::channel(HeldRowOrdering::Continues);
         let ended = StdArc::new(AtomicBool::new(false));

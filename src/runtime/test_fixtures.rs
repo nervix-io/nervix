@@ -77,14 +77,6 @@ pub(super) fn scheduled_unit_without_reads(
     }
 }
 
-/// The held-row ordering of a unit whose key never ends, for a test that dispatches a unit's input
-/// without the unit's handle: nothing publishes on it, so a branch reads `Continues` and stops
-/// watching.
-pub(super) fn continuing_held_rows() -> watch::Receiver<HeldRowOrdering> {
-    let (_unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
-    held_rows
-}
-
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
 /// a duration holds, and fractions of exactly one more second.
 pub(super) const TOO_LONG_DURATION_TEXT: &str = "18446744073709551615s 1000000000ns";
