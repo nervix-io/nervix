@@ -1594,7 +1594,7 @@ impl Runtime {
         Ok(view.kept(key).map(|entry| entry.incarnation))
     }
 
-    /// The incarnation that a unit in `transition` finds for `key`, a key of its own partition, in
+    /// The incarnation of `key`'s branch that the partition of a unit in `transition` still has, by
     /// that partition's table of the epoch the unit runs in, as [`Self::kept_branch_incarnation`]
     /// reads the table entry points route by.
     ///
@@ -1618,8 +1618,9 @@ impl Runtime {
     }
 
     /// The lifetime of `key`'s branch that this node's own table says its partition still has,
-    /// draining or not, for a unit that is ending and waits for no owner any more. A draining branch
-    /// still delivers what it has in motion, so the unit takes what reaches it of that branch.
+    /// draining or not. A unit goes by it once it is ending and waits for no owner any more, and for
+    /// a batch that a branch counts already. A draining branch still delivers what it has in motion,
+    /// so the unit takes what reaches it of that branch.
     pub(super) fn named_branch_incarnation(
         &self,
         domain: &DomainName,

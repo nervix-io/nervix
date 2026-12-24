@@ -3,8 +3,9 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Which lifetime a batch belongs to: the one that counts it, if the parametrizer
-//!   partition's table names that one on this node. Otherwise the unit's question to the partition's
-//!   owner, asked again until it is answered, and how the unit's stop ends that question.
+//!   partitions' tables on this node let the unit take the batch. Otherwise the unit's question to
+//!   the partition's owner, asked again until it is answered, and how the unit's stop ends that
+//!   question.
 //! - **Depends on.** The batch's count, the partition's owner, this node's table of the partition
 //!   and the domain's shutdown.
 //! - **Must not know.** Branch task lifecycles, processor state, the answers of acknowledgements,
@@ -18,7 +19,7 @@
 use super::*;
 use crate::runtime::{
     branch_work::BranchWork, parametrizer_partition::BranchOwnershipError,
-    relay_interaction::wait_for_shutdown,
+    partition_claims::UnitPartitionTransition, relay_interaction::wait_for_shutdown,
 };
 
 /// What a unit learned about the branch of a batch.
@@ -49,7 +50,7 @@ impl ProcessorNodeDispatchContext<'_> {
     ///
     /// The batch is counted in its branch on this node, so the count names the lifetime, and says
     /// whether it lasts once a table of the partition has named it here. The table is read for a
-    /// batch that no branch counts.
+    /// batch that no branch counts, and while a key's partition has to be looked up.
     ///
     /// While the unit runs it asks until it knows, however long the owner is away. A teardown
     /// removes the domain's plan before it stops the domain's units, and without the plan no owner
@@ -63,7 +64,7 @@ impl ProcessorNodeDispatchContext<'_> {
     ) -> BatchBranch {
         if let Some(hold) = batch.acks.work() {
             let branch = hold.branch();
-            if branch.is_held() {
+            if self.takes(parametrizer, key, branch) {
                 return BatchBranch::Held(branch.incarnation());
             }
             return nervix_primitives::select! {
@@ -72,7 +73,11 @@ impl ProcessorNodeDispatchContext<'_> {
                     BatchBranch::decided(key, incarnation)
                 },
                 () = self.stopping() => {
-                    BatchBranch::UnnamedAtStop(Report::new(BranchOwnershipError::Unnamed))
+                    if self.takes(parametrizer, key, branch) {
+                        BatchBranch::Held(branch.incarnation())
+                    } else {
+                        BatchBranch::UnnamedAtStop(Report::new(BranchOwnershipError::Unnamed))
+                    }
                 }
             };
         }
@@ -94,6 +99,43 @@ impl ProcessorNodeDispatchContext<'_> {
         }
     }
 
+    /// Whether the unit takes a batch that `branch` counts, by the tables on this node.
+    ///
+    /// It does as soon as one of them names the branch. A unit that gave its part of the branch to
+    /// the claimant of the key refuses what comes for that part later.
+    ///
+    /// While keys have to be looked up, though, the lookup starts such a part again when it finds the
+    /// key here. The claimant then has the unit forget the key, and what the part took meanwhile goes
+    /// with it. So the unit's own partition, or the one that entry points route the key to, still
+    /// has to have this very branch. A partition that gave the branch away has it no longer.
+    fn takes(&self, parametrizer: &ParametrizerName, key: &BranchKey, branch: &BranchWork) -> bool {
+        let Some(transition) = self.key_lookup() else {
+            return branch.is_held();
+        };
+        let incarnation = branch.incarnation();
+        if let Ok(Some(kept)) =
+            self.runtime_handle
+                .transition_branch_incarnation(self.domain, transition, key)
+            && kept == incarnation
+        {
+            return true;
+        }
+        match self
+            .runtime_handle
+            .named_branch_incarnation(self.domain, parametrizer, key)
+        {
+            Ok(kept) => kept == incarnation,
+            Err(_) => false,
+        }
+    }
+
+    /// The change of the partition count this unit is in, if a key does not tell the unit that holds
+    /// it while that change lasts.
+    fn key_lookup(&self) -> Option<&UnitPartitionTransition> {
+        let transition = self.template.partition_transition.as_ref()?;
+        transition.needs_key_lookup().then_some(transition)
+    }
+
     /// Waits until the unit is told to stop.
     async fn stopping(&self) {
         let mut stop = self.stop.clone();
@@ -107,18 +149,26 @@ impl ProcessorNodeDispatchContext<'_> {
     /// before anything of it was sent, so the owner's table, read now, names the branch or the
     /// branch is over. Another lifetime of `key` that this node's table names says nothing about
     /// this one.
+    ///
+    /// While keys have to be looked up, a table can name a branch that its partition gave away, so
+    /// only the owner's answer settles whether the branch is over for this unit.
     async fn follow_count(
         &self,
         parametrizer: &ParametrizerName,
         key: &BranchKey,
         branch: &BranchWork,
     ) -> Option<u64> {
-        nervix_primitives::select! {
-            biased;
-            () = branch.named() => {},
-            () = self.hear_owner(parametrizer, key) => {},
+        if self.key_lookup().is_some() {
+            self.hear_owner(parametrizer, key).await;
+        } else {
+            nervix_primitives::select! {
+                biased;
+                () = branch.named() => {},
+                () = self.hear_owner(parametrizer, key) => {},
+            }
         }
-        branch.is_held().then(|| branch.incarnation())
+        self.takes(parametrizer, key, branch)
+            .then(|| branch.incarnation())
     }
 
     /// Asks the current owner of `key`'s partition for its table until the owner has answered.
@@ -182,3 +232,10 @@ impl ProcessorNodeDispatchContext<'_> {
         .await;
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests;
