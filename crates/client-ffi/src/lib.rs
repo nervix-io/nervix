@@ -45,6 +45,7 @@ mod outcome;
 mod producer;
 mod schema;
 mod session;
+mod state_change;
 mod submission;
 mod suggestions;
 
@@ -160,6 +161,8 @@ pub use inspection::{
 };
 pub use nervix_client_host::{
     DiscardedWorkKind, DropReport, EntityLabelViewKind, EntityLabelsInspection, Inspection,
-    StopCutKind, StopCutReason, StopEnding, StopReport,
+    PartitionChangeOutcome, StateChangeCancellation, StateChangeFailure, StateChangeOperation,
+    StateChangeReport, StopCutKind, StopCutReason, StopEnding, StopReport,
 };
 pub use node_inspection::*;
+pub use state_change::*;

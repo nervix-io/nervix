@@ -471,6 +471,7 @@ fn branch_channels() -> (ProcessorBranchTask, mpsc::Receiver<ProcessorBranchComm
         delivery_lifetime: nervix_primitives::sync::CancellationToken::new(),
         task: nervix_primitives::sync::blocking::Mutex::new(None),
         continued_copy: None,
+        claimed: None,
     };
     (branch, received)
 }
@@ -496,7 +497,10 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
             let ProcessorUnitRead::SelectStateBranches {
                 selection,
                 response,
-            } = read;
+            } = read
+            else {
+                panic!("an inspection only selects branches");
+            };
             SelectedStateBranches::answer(response, &instances, selection, restore_pending);
         }
     });
@@ -504,6 +508,7 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
     ScheduledNodeTask {
         commands,
         reads,
+        change_turn: crate::runtime::state_change::ChangeTurn::default(),
         held_rows,
         task,
     }

@@ -16,25 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     BranchKeyFingerprint, ClusterNodeIdentity, DomainNodeRef, FieldName, ModelKind, SchemaField,
-    Unit,
+    StateTable, Unit,
 };
-
-/// The single state table name offered by every materialized relay.
-pub const MATERIALIZED_RELAY_STATE_TABLE: &str = "record";
-
-/// The static state table names offered by `kind`. An inferencer also offers one `tensor_<n>`
-/// table per declared `STATE` entry.
-pub const fn fixed_state_tables(kind: ModelKind) -> &'static [&'static str] {
-    match kind {
-        ModelKind::Relay => &[MATERIALIZED_RELAY_STATE_TABLE],
-        ModelKind::Deduplicator => &["keys"],
-        ModelKind::Reorderer => &["pending"],
-        ModelKind::Correlator => &["left", "right"],
-        ModelKind::WindowProcessor => &["rows", "header", "accumulators"],
-        ModelKind::Inferencer => &["header", "state"],
-        _ => &[],
-    }
-}
 
 /// The word that names the scope of a reorderer's ordering key fields: a statement reads them as
 /// `ordering_key.<field>`, and a state table's column of the scope displays so.
@@ -394,12 +377,13 @@ pub enum StateInspectionRejection {
     Copy,
     PartialEq,
     Eq,
+    Hash,
     Serialize,
     Deserialize,
     Archive,
     RkyvSerialize,
     RkyvDeserialize,
-    strum::AsRefStr,
+    strum::IntoStaticStr,
 )]
 #[strum(serialize_all = "snake_case")]
 #[serde(rename_all = "snake_case")]
@@ -426,9 +410,10 @@ impl ProcessorStateSection {
         )
     )]
     pub const FIXED_SECTION_COUNT: usize = 3;
-    /// The section's stable name.
-    pub fn name(self) -> String {
-        self.as_ref().to_string()
+
+    /// The section's stable name, which is also the name of the state table a statement reads it as.
+    pub fn name(self) -> &'static str {
+        self.into()
     }
 
     /// The key the section's rows carry after their `state` columns: a reorderer's `pending` rows
@@ -444,16 +429,9 @@ impl ProcessorStateSection {
 
     /// Resolves `table` to the section of `kind`, or `None` when `kind` offers no such table.
     pub fn from_table_name(kind: ModelKind, table: &str) -> Option<Self> {
-        match (kind, table) {
-            (ModelKind::Deduplicator, "keys") => Some(Self::Keys),
-            (ModelKind::Reorderer, "pending") => Some(Self::Pending),
-            (ModelKind::Correlator, "left") => Some(Self::Left),
-            (ModelKind::Correlator, "right") => Some(Self::Right),
-            (ModelKind::WindowProcessor, "rows") => Some(Self::Rows),
-            (ModelKind::WindowProcessor | ModelKind::Inferencer, "header") => Some(Self::Header),
-            (ModelKind::WindowProcessor, "accumulators") => Some(Self::Accumulators),
-            (ModelKind::Inferencer, "state") => Some(Self::State),
-            _ => None,
+        match kind.state_table(table)? {
+            StateTable::Section(section) => Some(section),
+            StateTable::Record => None,
         }
     }
 
@@ -604,24 +582,6 @@ pub enum StateInspectionPosition {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_inferencer_offers_its_header_and_state_tables() {
-        assert_eq!(
-            fixed_state_tables(ModelKind::Inferencer),
-            ["header", "state"].as_slice()
-        );
-        for (table, section) in [
-            ("header", ProcessorStateSection::Header),
-            ("state", ProcessorStateSection::State),
-        ] {
-            assert_eq!(
-                ProcessorStateSection::from_table_name(ModelKind::Inferencer, table),
-                Some(section)
-            );
-            assert_eq!(section.name(), table);
-        }
-    }
 
     #[test]
     fn a_single_table_section_resolves_to_slot_zero() {

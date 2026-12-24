@@ -6,13 +6,14 @@
 //! - **Owns.** The two conversion tables of the Expression Functions chapter's Conversions
 //!   section: the values each type converts to every other type, the text each type reads, the
 //!   range each type holds, the kernels that convert a column by those rules, and the reason a
-//!   value does not convert, for scalars, list elements and constants alike. The product owner
-//!   approved these Nervix-owned rules for exactly those two tables (decision 8 of the explicit
-//!   conversions epic, `https://app.clickup.com/t/1k5v1m782xa`).
+//!   value does not convert, for scalars, list elements and constants alike. A float literal that
+//!   takes `F32` from its place gets the same closest value. The product owner approved these
+//!   Nervix-owned rules for exactly those two tables (decision 8 of the explicit conversions epic,
+//!   `https://app.clickup.com/t/1k5v1m782xa`).
 //! - **Depends on.** Arrow arrays and buffers, the checked lanes of the numeric kernels, the
-//!   bounded column builder, the standard library's integer and float readers, which turn checked
-//!   digits into the closest value, `itoa`'s integer writer, and chrono's RFC 3339 reader and
-//!   writer.
+//!   bounded column builder, the standard library's integer reader, `lexical-core`'s float reader,
+//!   which turns digits into the closest value, `itoa`'s integer writer, and chrono's RFC 3339
+//!   reader and writer.
 //! - **Must not know.** Programs, instructions, registers, spans, or what a caller does with a
 //!   value that does not convert.
 //!
@@ -39,6 +40,7 @@ use arrow_buffer::BooleanBuffer;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
 
+use self::numbers::SourceFloat;
 use crate::{
     batch::TypedArray, cast::ConversionKind, error::RuntimeError, ir::RegisterType,
     numeric::Checked,
@@ -454,6 +456,13 @@ pub(crate) fn failure(
         defect,
         target,
     })
+}
+
+/// The closest `F32` to `value`, by the rule a conversion into `F32` follows, or `None` where that
+/// conversion fails. A float literal that takes `F32` from its place asks here.
+pub(crate) fn closest_f32(value: f64) -> Option<f32> {
+    let (narrowed, failed) = SourceFloat::narrowed(value);
+    if failed { None } else { Some(narrowed) }
 }
 
 /// One constant, a one-row column, converted to `target`: the value, or why it does not convert.

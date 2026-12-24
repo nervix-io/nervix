@@ -762,7 +762,7 @@ impl Arbitrary<'_> {
     }
 
     /// A unit index, landing on zero and the largest index as often as elsewhere.
-    fn unit_index(&mut self) -> u32 {
+    pub(crate) fn unit_index(&mut self) -> u32 {
         let index = self.entropy.boundary_biased(0..=u64::from(u32::MAX));
         u32::try_from(index).verified("the range above ends at u32::MAX")
     }

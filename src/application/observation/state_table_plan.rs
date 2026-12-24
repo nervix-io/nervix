@@ -1,11 +1,13 @@
-//! Pure direct-lookup planning and column layout for `SHOW … STATE <table> [WHERE <condition>]`.
+//! Pure direct-lookup planning and column layout for the statements that name a state table and an
+//! optional `WHERE <condition>`.
 //!
 //! Layer: decisions.
 //! - **Owns.** Extracting direct partition and branch lookups from top-level `WHERE` conjuncts,
 //!   mapping scheduled units to partition numbers, building flat state-table column declarations,
 //!   and formatting offered-table / offered-column refusal details.
 //! - **Depends on.** Vocabulary models (`Expression`, `SchemaField`, `ResolvedParametrization`,
-//!   `BranchKeyFingerprint`, `StateTableColumn`, `Unit`) and canonical JSON value serialization.
+//!   `BranchKeyFingerprint`, `StateTableColumn`, `Unit`), typed runtime values and canonical JSON
+//!   value serialization.
 //! - **Must not know.** Runtime tasks, Arrow batches, interconnect exchanges, sessions or clocks.
 
 #![cfg_attr(
@@ -20,12 +22,13 @@ use nervix_approx_into::ApproxInto as _;
 use nervix_models::{
     BinaryOperator, BranchKeyFingerprint, ConversionFunction, Expression, FieldName,
     FieldReference, FieldScope, Literal, ModelKind, ParseAsType, ResolvedParametrization,
-    ResolvedParametrizerPartitions, SchemaField, StateInspectionBranchSelection, StateTableColumn,
-    StateTableColumnScope, UnaryOperator, Unit, UnitKind, fixed_state_tables,
+    ResolvedParametrizerPartitions, SchemaField, StateInspectionBranchSelection, StateTable,
+    StateTableColumn, StateTableColumnScope, UnaryOperator, Unit, UnitKind,
 };
+use ordered_float::OrderedFloat;
 use serde_json::{Number as JsonNumber, Value as JsonValue};
 
-use crate::runtime::state_table_filter::StateTableKey;
+use crate::{runtime::state_table_filter::StateTableKey, runtime_schema::RuntimeValue};
 
 /// Which partition owner(s) a state-table read must contact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -137,77 +140,109 @@ pub(crate) fn plan_direct_lookup(
         };
     };
 
+    let mut partition = fixed_partition(condition);
+    let branch = match fixed_branch(condition, branch_fields) {
+        FixedBranch::Open => BranchLookup::All,
+        FixedBranch::Contradictory => BranchLookup::Empty,
+        FixedBranch::Key(key) => {
+            let fingerprint = BranchKeyFingerprint::of_canonical_text(&canonical_key_text(&key));
+            if !moving_partitions
+                && let Some(ResolvedParametrizerPartitions::Direct(count)) = partitions
+            {
+                let owner_unit = ResolvedParametrizerPartitions::Direct(count)
+                    .unit_of(fingerprint.partition_seed());
+                partition = partition
+                    .intersect(PartitionLookup::Only(partition_number_of_unit(owner_unit)));
+            }
+            BranchLookup::Only(fingerprint)
+        }
+    };
+
+    DirectStateTableLookup { partition, branch }
+}
+
+/// What the top-level `AND` conjuncts of a condition say about the branch key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum FixedBranch {
+    /// They leave at least one field of the key open.
+    Open,
+    /// They fix every field of the key to one value.
+    Key(BTreeMap<FieldName, RuntimeValue>),
+    /// They ask for two different values of one field, so no branch meets them.
+    Contradictory,
+}
+
+/// The branch key the literal equalities among the top-level conjuncts of `condition` fix, for a
+/// key of `branch_fields`.
+///
+/// A conjunct that is no such equality is left for the owner-side VM filter, which evaluates the
+/// whole condition on whatever branch was found.
+pub(crate) fn fixed_branch(condition: &Expression, branch_fields: &[SchemaField]) -> FixedBranch {
+    let mut fixed = BTreeMap::new();
+    for equality in literal_equalities(condition) {
+        if equality.field.scope != FieldScope::Branch {
+            continue;
+        }
+        let Some(declared) = branch_fields
+            .iter()
+            .find(|field| field.name == equality.field.field)
+        else {
+            continue;
+        };
+        let Some(value) = extract_branch_literal(equality.value, &declared.ty) else {
+            continue;
+        };
+        if fixed
+            .get(&declared.name)
+            .is_some_and(|existing| existing != &value)
+        {
+            return FixedBranch::Contradictory;
+        }
+        fixed.insert(declared.name.clone(), value);
+    }
+    if branch_fields.is_empty() || fixed.len() != branch_fields.len() {
+        return FixedBranch::Open;
+    }
+    FixedBranch::Key(fixed)
+}
+
+/// The partition the literal equalities among the top-level conjuncts of `condition` fix.
+fn fixed_partition(condition: &Expression) -> PartitionLookup {
+    let mut partition = PartitionLookup::All;
+    for equality in literal_equalities(condition) {
+        let reads_partition = equality.field.scope == FieldScope::Bare
+            && equality
+                .field
+                .field
+                .as_str()
+                .eq_ignore_ascii_case("partition");
+        if reads_partition && let Some(number) = extract_u32_literal(equality.value) {
+            partition = partition.intersect(PartitionLookup::Only(number));
+        }
+    }
+    partition
+}
+
+/// A conjunct that compares one field with something that is no field.
+struct LiteralEquality<'a> {
+    field: &'a FieldReference,
+    value: &'a Expression,
+}
+
+fn literal_equalities(condition: &Expression) -> impl Iterator<Item = LiteralEquality<'_>> {
     let mut conjuncts = Vec::new();
     collect_conjuncts(condition, &mut conjuncts);
-
-    let mut partition = PartitionLookup::All;
-    let mut fixed_branch: BTreeMap<String, JsonValue> = BTreeMap::new();
-    let mut branch_contradiction = false;
-
-    for conjunct in conjuncts {
+    conjuncts.into_iter().filter_map(|conjunct| {
         let Expression::Binary {
             operator: BinaryOperator::Equal | BinaryOperator::IsNotDistinctFrom,
             left,
             right,
         } = conjunct
         else {
-            continue;
+            return None;
         };
-        if let Some((reference, value_expr)) = match_field_equality(left, right) {
-            match reference.scope {
-                FieldScope::Bare if reference.field.as_str().eq_ignore_ascii_case("partition") => {
-                    if let Some(part) = extract_u32_literal(value_expr) {
-                        partition = partition.intersect(PartitionLookup::Only(part));
-                    }
-                }
-                FieldScope::Branch => {
-                    if let Some(declared) = branch_fields
-                        .iter()
-                        .find(|field| field.name == reference.field)
-                        && let Some(json) = extract_branch_json_literal(value_expr, &declared.ty)
-                    {
-                        let name = declared.name.as_str().to_string();
-                        match fixed_branch.get(&name) {
-                            Some(existing) if existing != &json => {
-                                branch_contradiction = true;
-                            }
-                            _ => {
-                                fixed_branch.insert(name, json);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if branch_contradiction {
-        return DirectStateTableLookup {
-            partition,
-            branch: BranchLookup::Empty,
-        };
-    }
-
-    let branch = if fixed_branch.len() == branch_fields.len() && !branch_fields.is_empty() {
-        let canonical = serde_json::to_string(&fixed_branch)
-            .ok()
-            .assured("canonical branch-key JSON values serialize without error");
-        let fingerprint = BranchKeyFingerprint::of_canonical_text(&canonical);
-        if !moving_partitions
-            && let Some(ResolvedParametrizerPartitions::Direct(count)) = partitions
-        {
-            let owner_unit =
-                ResolvedParametrizerPartitions::Direct(count).unit_of(fingerprint.partition_seed());
-            partition =
-                partition.intersect(PartitionLookup::Only(partition_number_of_unit(owner_unit)));
-        }
-        BranchLookup::Only(fingerprint)
-    } else {
-        BranchLookup::All
-    };
-
-    DirectStateTableLookup { partition, branch }
+        match_field_equality(left, right)
+    })
 }
 
 fn collect_conjuncts<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
@@ -227,12 +262,12 @@ fn collect_conjuncts<'a>(expr: &'a Expression, out: &mut Vec<&'a Expression>) {
 fn match_field_equality<'a>(
     left: &'a Expression,
     right: &'a Expression,
-) -> Option<(&'a FieldReference, &'a Expression)> {
+) -> Option<LiteralEquality<'a>> {
     match (left, right) {
-        (Expression::Field(reference), value) | (value, Expression::Field(reference))
+        (Expression::Field(field), value) | (value, Expression::Field(field))
             if !matches!(value, Expression::Field(_)) =>
         {
-            Some((reference, value))
+            Some(LiteralEquality { field, value })
         }
         _ => None,
     }
@@ -268,11 +303,10 @@ fn extract_u32_literal(expr: &Expression) -> Option<u32> {
     None
 }
 
-/// Converts a literal expression matching `expected` into the exact canonical JSON value produced
-/// by `BranchKey::from_fields` (`CanonicalValueJson`). Returns `None` when the expression is not a
-/// safely matchable literal (for example, float `0.0` / `-0.0` or non-finite values, which fall
-/// back to VM evaluation).
-fn extract_branch_json_literal(expr: &Expression, expected: &ParseAsType) -> Option<JsonValue> {
+/// The value of a branch key field of type `expected` that a literal expression writes. Returns
+/// `None` when the expression is not a safely matchable literal (for example, float `0.0` / `-0.0`
+/// or non-finite values, which fall back to VM evaluation).
+fn extract_branch_literal(expr: &Expression, expected: &ParseAsType) -> Option<RuntimeValue> {
     let inner = match expr {
         Expression::Conversion {
             expression,
@@ -283,17 +317,17 @@ fn extract_branch_json_literal(expr: &Expression, expected: &ParseAsType) -> Opt
     };
     match expected {
         ParseAsType::String => match inner {
-            Expression::Literal(Literal::String(value)) => Some(JsonValue::String(value.clone())),
+            Expression::Literal(Literal::String(value)) => {
+                Some(RuntimeValue::String(value.clone()))
+            }
             _ => None,
         },
         ParseAsType::Bool => match inner {
-            Expression::Literal(Literal::Bool(value)) => Some(JsonValue::Bool(*value)),
+            Expression::Literal(Literal::Bool(value)) => Some(RuntimeValue::Bool(*value)),
             _ => None,
         },
         ParseAsType::Duration => match inner {
-            Expression::Literal(Literal::Duration(value)) => {
-                Some(JsonValue::String(value.to_string()))
-            }
+            Expression::Literal(Literal::Duration(value)) => Some(RuntimeValue::Duration(*value)),
             _ => None,
         },
         ParseAsType::I8
@@ -314,39 +348,85 @@ fn extract_branch_json_literal(expr: &Expression, expected: &ParseAsType) -> Opt
     }
 }
 
-fn extract_branch_integer_literal(inner: &Expression, expected: &ParseAsType) -> Option<JsonValue> {
+fn extract_branch_integer_literal(
+    inner: &Expression,
+    expected: &ParseAsType,
+) -> Option<RuntimeValue> {
     let value = extract_signed_integer(inner)?;
-    let number = match expected {
-        ParseAsType::I8 => i8::try_from(value).ok().map(JsonNumber::from),
-        ParseAsType::I16 => i16::try_from(value).ok().map(JsonNumber::from),
-        ParseAsType::I32 => i32::try_from(value).ok().map(JsonNumber::from),
-        ParseAsType::I64 => i64::try_from(value).ok().map(JsonNumber::from),
-        ParseAsType::U8 => u8::try_from(value).ok().map(JsonNumber::from),
-        ParseAsType::U16 => u16::try_from(value).ok().map(JsonNumber::from),
-        ParseAsType::U32 => u32::try_from(value).ok().map(JsonNumber::from),
-        ParseAsType::U64 => u64::try_from(value).ok().map(JsonNumber::from),
+    match expected {
+        ParseAsType::I8 => i8::try_from(value).ok().map(RuntimeValue::I8),
+        ParseAsType::I16 => i16::try_from(value).ok().map(RuntimeValue::I16),
+        ParseAsType::I32 => i32::try_from(value).ok().map(RuntimeValue::I32),
+        ParseAsType::I64 => i64::try_from(value).ok().map(RuntimeValue::I64),
+        ParseAsType::U8 => u8::try_from(value).ok().map(RuntimeValue::U8),
+        ParseAsType::U16 => u16::try_from(value).ok().map(RuntimeValue::U16),
+        ParseAsType::U32 => u32::try_from(value).ok().map(RuntimeValue::U32),
+        ParseAsType::U64 => u64::try_from(value).ok().map(RuntimeValue::U64),
         _ => None,
-    }?;
-    Some(JsonValue::Number(number))
+    }
 }
 
-fn extract_branch_float_literal(inner: &Expression, expected: &ParseAsType) -> Option<JsonValue> {
+fn extract_branch_float_literal(
+    inner: &Expression,
+    expected: &ParseAsType,
+) -> Option<RuntimeValue> {
     let value = extract_float_literal(inner)?;
     if !value.is_finite() || value == 0.0 {
         return None;
     }
-    let normalized = match expected {
+    match expected {
         ParseAsType::F32 => {
             let narrowed: f32 = value.approx_into();
             if !narrowed.is_finite() || narrowed == 0.0 {
                 return None;
             }
-            f64::from(narrowed)
+            Some(RuntimeValue::F32(OrderedFloat(narrowed)))
         }
-        ParseAsType::F64 => value,
-        _ => return None,
-    };
-    JsonNumber::from_f64(normalized).map(JsonValue::Number)
+        ParseAsType::F64 => Some(RuntimeValue::F64(OrderedFloat(value))),
+        _ => None,
+    }
+}
+
+/// The canonical text of a branch key whose every field a literal fixed, exactly as the runtime
+/// writes it for the same values, so both have one fingerprint.
+fn canonical_key_text(key: &BTreeMap<FieldName, RuntimeValue>) -> String {
+    let fields = key
+        .iter()
+        .map(|(name, value)| (name.as_str(), canonical_literal_json(value)))
+        .collect::<BTreeMap<_, _>>();
+    serde_json::to_string(&fields)
+        .ok()
+        .assured("canonical branch-key JSON values serialize without error")
+}
+
+/// The JSON value the canonical text of a branch key holds for a value a literal can fix.
+fn canonical_literal_json(value: &RuntimeValue) -> JsonValue {
+    match value {
+        RuntimeValue::String(value) => JsonValue::String(value.clone()),
+        RuntimeValue::Bool(value) => JsonValue::Bool(*value),
+        RuntimeValue::Duration(value) => JsonValue::String(value.to_string()),
+        RuntimeValue::I8(value) => JsonValue::from(*value),
+        RuntimeValue::I16(value) => JsonValue::from(*value),
+        RuntimeValue::I32(value) => JsonValue::from(*value),
+        RuntimeValue::I64(value) => JsonValue::from(*value),
+        RuntimeValue::U8(value) => JsonValue::from(*value),
+        RuntimeValue::U16(value) => JsonValue::from(*value),
+        RuntimeValue::U32(value) => JsonValue::from(*value),
+        RuntimeValue::U64(value) => JsonValue::from(*value),
+        RuntimeValue::F32(value) => canonical_float_json(f64::from(value.into_inner())),
+        RuntimeValue::F64(value) => canonical_float_json(value.into_inner()),
+        RuntimeValue::Datetime(value) => JsonValue::String(value.to_rfc3339()),
+        RuntimeValue::Decimal(value) => JsonValue::String(value.to_string()),
+        RuntimeValue::Array(values) | RuntimeValue::Vec(values) => {
+            JsonValue::Array(values.iter().map(canonical_literal_json).collect())
+        }
+    }
+}
+
+fn canonical_float_json(value: f64) -> JsonValue {
+    JsonNumber::from_f64(value)
+        .map(JsonValue::Number)
+        .assured("a float literal fixes a key field only while it is finite")
 }
 
 fn extract_float_literal(expr: &Expression) -> Option<f64> {
@@ -419,9 +499,13 @@ pub(crate) fn state_table_columns(
 
 /// Human-readable refusal detail listing the tables offered by an entity kind.
 pub(crate) fn unknown_table_detail(kind: ModelKind, requested: &FieldName) -> String {
+    let offered = kind
+        .state_tables()
+        .map(StateTable::name)
+        .collect::<Vec<_>>();
     format!(
         "unknown state table '{requested}'; offered tables: {}",
-        fixed_state_tables(kind).join(", ")
+        offered.join(", ")
     )
 }
 
@@ -548,6 +632,103 @@ mod tests {
         let empty = plan_direct_lookup(Some(&contradiction), &param, false);
         assert!(empty.is_empty());
         assert_eq!(empty.partition, PartitionLookup::Empty);
+    }
+
+    #[test]
+    fn a_condition_fixes_a_key_only_by_one_value_for_every_field() {
+        let fields = [
+            field("tenant", ParseAsType::String),
+            field("region", ParseAsType::U32),
+        ];
+        let tenant = |value: &str| {
+            eq(
+                branch_ref("tenant"),
+                Expression::Literal(Literal::String(value.to_string())),
+            )
+        };
+        let region = |value: i64| {
+            eq(
+                Expression::Literal(Literal::I64(value)),
+                branch_ref("region"),
+            )
+        };
+        let acme_in_seven = FixedBranch::Key(BTreeMap::from([
+            (
+                fields[0].name.clone(),
+                RuntimeValue::String("acme".to_string()),
+            ),
+            (fields[1].name.clone(), RuntimeValue::U32(7)),
+        ]));
+
+        let whole_key = and(tenant("acme"), region(7));
+        assert_eq!(fixed_branch(&whole_key, &fields), acme_in_seven);
+        let said_twice = and(whole_key.clone(), tenant("acme"));
+        assert_eq!(fixed_branch(&said_twice, &fields), acme_in_seven);
+        let beside_state = and(
+            eq(state_ref("txn_id"), Expression::Literal(Literal::I64(1))),
+            whole_key.clone(),
+        );
+        assert_eq!(fixed_branch(&beside_state, &fields), acme_in_seven);
+
+        let two_tenants = and(whole_key.clone(), tenant("beta"));
+        assert_eq!(
+            fixed_branch(&two_tenants, &fields),
+            FixedBranch::Contradictory
+        );
+
+        let one_field = tenant("acme");
+        let value_of_no_region = and(tenant("acme"), region(-1));
+        let either_key = Expression::Binary {
+            operator: BinaryOperator::Or,
+            left: Box::new(whole_key),
+            right: Box::new(tenant("beta")),
+        };
+        for open in [one_field, value_of_no_region, either_key] {
+            assert_eq!(fixed_branch(&open, &fields), FixedBranch::Open, "{open:?}");
+        }
+        assert_eq!(
+            fixed_branch(&eq(state_ref("a"), state_ref("b")), &[]),
+            FixedBranch::Open
+        );
+    }
+
+    /// A lookup finds a branch by the fingerprint of the key's text, so the text of the values a
+    /// condition fixes is the one the branch's own key has.
+    #[test]
+    fn a_fixed_key_has_the_text_of_the_branch_that_runs() {
+        let keys = [
+            vec![("tenant", RuntimeValue::String("acme".to_string()))],
+            vec![
+                (
+                    "tenant",
+                    RuntimeValue::String("a\"b,c=\\d\n\u{1f600}".to_string()),
+                ),
+                ("region", RuntimeValue::U32(7)),
+                ("active", RuntimeValue::Bool(true)),
+            ],
+            vec![
+                ("b", RuntimeValue::I64(-5)),
+                ("a", RuntimeValue::U8(255)),
+                ("c", RuntimeValue::String(String::new())),
+            ],
+        ];
+        for key in keys {
+            let key = key
+                .into_iter()
+                .map(|(name, value)| {
+                    let name = FieldName::parse(name).assured("valid field name");
+                    (name, value)
+                })
+                .collect::<BTreeMap<_, _>>();
+            let running = crate::runtime::BranchKey::from_fields(key.clone())
+                .assured("the fixture's key has a field");
+            let text = canonical_key_text(&key);
+            assert_eq!(text, running.as_str());
+            assert_eq!(
+                BranchKeyFingerprint::of_canonical_text(&text),
+                running.fingerprint()
+            );
+        }
     }
 
     #[test]

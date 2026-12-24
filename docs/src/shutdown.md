@@ -81,7 +81,7 @@ Shutdown reports four phases in order. Each logs when it finishes and with what 
 | --- | --- | --- |
 | Stop admission | `shutdown admission phase finished` | Advertising the terminating incarnation, closing the public listeners and the client connections they had accepted, and ending the service work the node runs |
 | Save | `shutdown save phase finished` | Closing intake, letting the work in motion come to rest, cutting the held work that has no saved form yet, and writing the final checkpoints of every domain the node runs |
-| Moves | `shutdown move phase finished` | Moving the node's units to other nodes within the shutdown timeout |
+| Moves | `shutdown move phase finished` | Moving the node's units to other nodes within the shutdown timeout, and telling the statements that change state on the node how far they came |
 | Terminal teardown | `shutdown terminal-teardown phase finished` | Stopping the node's tasks, then the runtime, failure detection, consensus, cluster membership, and the interconnect, and releasing its storage |
 
 ```text
@@ -151,12 +151,16 @@ Every other wait of a shutdown has a bound of its own:
 - A publish on the wire ends when its destination answers or its client's own request deadline
   passes.
 - An acknowledgement on its way ends when the transport it is for answers or that confirmation's own
-  deadline passes, or when the node it is for took it or left the cluster.
+  deadline passes, or when the node it is for took it or left the cluster. For a Kafka position kept
+  with `OFFSET BY DOMAIN` the assigned state replicas answer. A replica that lost this node before it
+  could answer does so once the two can reach each other again.
 - Each emitter finishes what its client holds within the domain drain timeout, as a domain's stop
   gives it.
 - The release of the cordon the moves set waits for what remains of the shutdown timeout, and for
   at least four Raft heartbeats, as [Releasing The Drain Cordon](#releasing-the-drain-cordon)
   describes.
+- Telling other nodes how far their state changes came waits for what remains of the shutdown
+  timeout, as [Moving The Node's Units](#moving-the-nodes-units) describes.
 - Terminal teardown's final stops — the installation of the committed state still under way, the
   runtime, failure detection, consensus, cluster membership, and the interconnect — run to
   completion rather than being cut short, because stopping them is what releases the node's tasks,
@@ -970,6 +974,15 @@ stay saved here and a restart restores them`, and its moves report `NowhereToMov
 units all moved logs `every unit of this node moved to another node`, and its moves report
 `Moved`.
 
+Another node may be running a [statement that changes state](./state-inspection.md#changing-state)
+in units of the stopping node. Once those units have moved or are saved, none of their rows changes
+any more. The node then tells each node that asked for such a change how far the change came in every
+unit, so the statement goes on exactly there when the unit runs again. The node waits until each of
+them has that answer. It does not wait for a node that is not live, and not past its shutdown
+timeout: then it logs `timed out telling the nodes that asked for state changes how far they came`,
+and a statement it could not tell starts the unit over, as it does after a crash. The outcome the
+moves report stays the same. A node that no statement asked for a change waits for nothing.
+
 ### When Units Do Not Move
 
 When the shutdown timeout passes before the node's units all move, or a unit's move fails while
@@ -1110,6 +1123,16 @@ history wins even when its local number is equal or lower. Likewise, a former ow
 save cannot outrank a checkpoint from the owner that replaced it. The history orders recovery
 inputs; it does not give a returning node permission to run. That permission comes from the
 committed schedule and its admission checks.
+
+This includes what a former owner saves last. A node that was only out of reach learns of a unit's
+new owner while its own run of the unit still goes on, and that run saves the state of its branches
+and its list of branches once more as it stops. It saves them in the history in which it owned the
+unit. The node can then become the replica of the new owner. It takes the new owner's list and the
+branches that began there, whatever the numbers are, and confirms a copy only once it holds it. A
+node that already keeps the new owner's list goes on keeping it: the last save of the former owner
+is refused, and nothing that waits for a saved list goes on because of it. The same holds for the
+registry of a parametrizer partition and for a unit that a node puts back after a schedule change
+failed there.
 
 The scheduler acts on what application health and gossip report, so a forced recovery can also move
 work off a node that is still running. That node stops the moved runtime when it applies the
@@ -1321,8 +1344,11 @@ unanswered commit fails the acknowledgement and remains the instance's one nativ
 coordinator answers or its client gives it up; a later commit waits for that same outcome first.
 Cancelling the caller does not cancel or replace that native job. An ingestor whose process ends
 while its commit is unanswered, as a forced exit ends it, can leave the commit's outcome uncertain.
-`OFFSET BY DOMAIN` instead waits for Nervix's assigned state replicas; it commits no consumer-group
-offset on Kafka. Neither mode's commit confirmation waits for native client destruction, which runs
+`OFFSET BY DOMAIN` instead waits for Nervix's assigned state replicas, with no deadline of its own;
+it commits no consumer-group offset on Kafka. A `STOP` waits for such a commit as well. When a
+replica loses the ingestor's node before it could acknowledge the position, it acknowledges once the
+two can reach each other again, and the commit and the `STOP` go on. Neither mode's commit
+confirmation waits for native client destruction, which runs
 separately under the executor's connector semaphore.
 
 RabbitMQ `ACK PARALLEL` retains a separate admitted acknowledgement root for each delivery through
@@ -1654,6 +1680,11 @@ stream immediately. A partially received or cancelled conversion never publishes
 acknowledges its revision. Native conversion checks cancellation between entries and before
 publication; the replica's assignment token still fences installation if ownership changed.
 
+A replica that has to acknowledge a copy to an owner that left the cluster waits for the owner's
+return, whatever kind of state it copies. Telling its replica task to stop ends that wait at once,
+and so does the end of the task. An owner that never returns therefore holds up neither a `STOP` nor
+the node's own stop.
+
 Consensus stops Raft and then waits for its storage to reach an idle barrier, which proves every
 earlier durable write has returned and released the store, before its dedicated database handle is
 dropped. The runtime database is released separately after the services that hold its
@@ -1904,8 +1935,9 @@ A restarting node does not execute the ownership recorded in its own database un
 is caught up with the cluster. On each process start it asks consensus for an admitted runtime state
 through a linearizable read, which confirms the leader's authority with a quorum and returns a
 committed log boundary. The node applies through exactly that boundary before it reads the domain,
-clock-authority, and schedule state it installs, and it retries every half second until that read
-succeeds.
+clock-authority, and schedule state it installs. It asks again after a failed read once the
+leadership changes and, when it could not reach the leader, once a node's availability or a
+connection changes. No timer paces it.
 
 After admission, the control plane converts the committed schedule into a complete typed execution
 revision before runtime installation. Running and stopped domains use that same revision for local
@@ -1914,12 +1946,14 @@ carries are those of the committed Models and unit records. If an installation f
 as applied, and the next attempt plans each domain's change from the schedule that domain's
 execution runs, including a domain the failed attempt had already brought to the revision.
 
-The background installation supervisor retries a failed application on the admission loop's
-half-second cadence without requiring another committed change. Schedule and domain updates wake
-that wait immediately, and each attempt reads the current admitted state. This also recovers from a
-transient construction refusal after catch-up. A successful application waits for the next update;
-shutdown cancels a pending retry wait. The retry does not advance the domain's start generation or
-reissue its commands.
+The background installation supervisor retries an application that failed on this node on the
+admission loop's half-second cadence without requiring another committed change. When this node did
+its part and another node did not, the supervisor retries nothing and
+[waits for the other node's part](./command-completion.md#waiting-for-another-nodes-part). Schedule
+and domain updates wake both waits immediately, and each attempt reads the current admitted state.
+This also recovers from a transient construction refusal after catch-up. A successful application
+waits for the next update; shutdown cancels a pending wait. The retry does not advance the domain's
+start generation or reissue its commands.
 
 Until admission succeeds, the node is live but inert with respect to ownership. Its public listeners and
 its interconnect answer requests, which keeps configured listening entities available on every live
@@ -2078,16 +2112,24 @@ different binding
 cannot reopen its tensors. Its frame records the snapshot revision, tensor shapes, exact float
 bits and branch incarnation. A checkpoint written under a replaced fingerprint is never restored
 as the new layout, served, replicated, handed over, or selected by a forced recovery. Applying the
-committed schedule of a running domain removes it. Until the node has applied a schedule that names
-an entity,
-it has no fingerprint for that entity's schema-bound state and does not place that state at all.
+committed schedule of a running domain removes it, and with it everything the node holds in memory
+under that fingerprint: the unit's list of branches, its states and their replication. A later
+change can bring the fingerprint back, as dropping a field that an earlier change added does. The
+unit then begins with nothing under it, on its owner and on every replica that applied both changes,
+and its copies reach the replicas like those of any other unit. While a domain is stopped nothing is
+removed, so a change that is taken back before the next `START` keeps the state the stop saved.
+What a node holds in memory for a unit that leaves the schedule ends with the unit, whether the
+domain runs or is stopped. Until the node has applied a schedule that names an entity, it has no
+fingerprint for that entity's schema-bound state and does not place that state at all.
 
 Within one placement, each checkpoint also records an owner history from the committed Raft log
 and a local revision within that history. The former changes when the owner changes, the unit is
 removed and recreated, or its owner starts a newly committed run. The latter may restart from a
 crash. Replication, acknowledgements, handoff and forced recovery compare the history first, then
 the local revision. Physical state keys remain the placement keys above, so older copies can be
-found and rejected without treating their local numbers as current.
+found and rejected without treating their local numbers as current. A checkpoint always names the
+history of the run that formed it. That history goes on into a later one only while the node of the
+run stays the unit's owner.
 
 Recovery also validates the current representation before decoding its counts. The dedicated
 consensus database identifies its fixed-width 64-bit count shape; unrecognized stored state fails
@@ -2187,6 +2229,7 @@ The phase records are the primary signal:
 | `info` | `every unit of this node moved to another node` |
 | `info` | `no other node can take this node's units, so they stay saved here and a restart restores them` |
 | `error` | `this node's units did not all move before the shutdown timeout passed or their move failed, so the units left stay saved here and a restart restores them: a cluster disruption` |
+| `warn` | `timed out telling the nodes that asked for state changes how far they came` |
 | `info` | `shutdown move phase finished` |
 | `warn` | `terminal teardown is still running past the shutdown timeout` |
 | `info` | `shutdown terminal-teardown phase finished` |

@@ -315,14 +315,27 @@ its own: the owner's storage and replicas that are slow while they live cost the
 never the checkpoint. A replaced replica is replaced in the wait, and only a replica plan that
 shrinks below the replicas the checkpoint was captured for, or the owner losing the placement's
 lifetime or ownership, fails it.
-While it is under way, the branch reports every input the callback holds back alive to its ingestor
-every committed `REMOTE_ACK_ALIVE_INTERVAL`, 100 milliseconds by default, as a remote receiver
-reports an acknowledgement it holds; the checkpoint reads the interval once it is under way and keeps
-it until it ends. A checkpoint is
-progress of those inputs: an ingestor whose `ACK TIMEOUT` is shorter than the checkpoint does not time
-them out and send them again while the checkpoint can still commit them, whether the ingestor runs on
-the owner's node or on another. Input the guest keeps undecided past its callback is not held for a
-checkpoint and is not reported alive.
+
+While it is under way, the branch reports every input that waits for it alive to its ingestor every
+committed `REMOTE_ACK_ALIVE_INTERVAL`, 100 milliseconds by default, as a remote receiver reports an
+acknowledgement it holds. The checkpoint reads the interval once it is under way and keeps it until
+it ends. Two kinds of input wait for a checkpoint:
+
+- **The inputs the callback decided**, whose success the callback holds back. The branch reports
+  them as the checkpoint starts, and again every interval.
+- **The inputs the guest still holds undecided.** The guest can decide none of them until its next
+  callback, which waits for the checkpoint. The branch reports them from the first full interval on,
+  so a checkpoint that ends sooner, as one ordinarily does, reports none of them.
+
+A checkpoint is progress of both. An ingestor whose `ACK TIMEOUT` is shorter than the checkpoint does
+not time them out and send them again while the checkpoint can still commit, whether the ingestor runs
+on the owner's node or on another.
+
+A checkpoint never holds back an input its guest keeps undecided past the callback, and the branch
+stops reporting that input when the checkpoint ends. How long the guest then takes to decide is the
+guest's own time: an ingestor on the same node sends the input again when nothing reported it for
+its `ACK TIMEOUT`.
+
 The replica first receives a small revision, length, and digest description, then fetches that
 revision through the bulk pool in configured bulk chunks, 64 KiB by default. It verifies the complete byte count and digest
 before writing the checkpoint to its own storage. A save up to the host's 64 MiB guest buffer can
@@ -378,7 +391,8 @@ and the owner's whole checkpoint waits for the replica's confirmation for as lon
 lives.
 The replica installs a revision newer than the one it holds, synchronizes its storage, and only then
 acknowledges; a replica that already holds the announced revision or a newer one synchronizes and
-acknowledges what it holds, so a lost acknowledgement is replaced by the next announcement. Each
+acknowledges what it holds. An acknowledgement that an owner missed because membership dropped it is
+sent again once the owner is back. Each
 round synchronizes the owner's branch lifecycle before it installs a branch checkpoint, and the
 replica refuses a checkpoint only when that lifecycle does not name the branch, as for an evicted
 branch. A node without stable storage acknowledges nothing.
@@ -957,7 +971,7 @@ branches.
 | --- | --- |
 | Crash windows and replay | `wasm_state_qualification.feature`: the four checkpoint windows on a single-node restart, owner loss at the windows it can tell apart, a cluster stopped while its owner holds a checkpoint, and a reset committed but not usable across a cluster restart |
 | No acknowledgement before durability | `wasm_checkpoint_durability.feature`, and the Shuttle checks of `ReplicatedWasmProcessorState`, `WasmCheckpointHolds`, and `DurabilityBarrier` under random, PCT, and DFS schedules |
-| No replay while a checkpoint is under way | `wasm_checkpoint_durability.feature`: a checkpoint held past its ingestor's `ACK TIMEOUT` on one node and on three nodes with one replica commits its input without the ingestor sending it again, and the `WasmCheckpointHolds` Shuttle checks race its keepalive with the input's delivery |
+| No replay while a checkpoint is under way | `wasm_checkpoint_durability.feature`: a checkpoint held past its ingestor's `ACK TIMEOUT` on one node and on three nodes with one replica commits its input without the ingestor sending it again. The same holds for an input the guest has not decided yet, with the processor on its ingestor's node and on another. The `WasmCheckpointHolds` Shuttle checks race the reports of both kinds of input with the end of the checkpoint and with the input's other deliveries. The external chaos scenario [slow-replica](cluster-chaos.md#slow-replica) freezes the replica's node database while the guest holds a row of each of two branches |
 | No resurrection, no double reset | `wasm_state_reset.feature`: failover, retry, a lost reply across a leader change, an expired identity, and rebinding |
 | Recovery budget | `wasm_state_recovery.feature`: preserve, recover once, and a failed fresh initialization that spends the attempt across a restart |
 | Restart | `wasm_processor.feature`: guest state restored after a cluster restart and not resurrected by a returning former owner |

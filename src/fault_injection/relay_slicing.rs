@@ -128,18 +128,19 @@ impl FaultInjection {
         accepted.push((node.clone(), rows, bytes));
     }
 
+    /// The relay pieces nodes admitted in `domain`, if the scenario armed the pause that observes
+    /// them there.
     pub fn capability_relay_admissions(
         &self,
         domain: &str,
-    ) -> Vec<(ClusterNodeName, usize, usize)> {
+    ) -> Option<Vec<(ClusterNodeName, usize, usize)>> {
         let probe = self
             .inner
             .relay_before_grant_pauses
-            .get(domain)
-            .verified("the scenario armed this domain")
+            .get(domain)?
             .value()
             .clone();
-        probe.accepted.lock().clone()
+        Some(probe.accepted.lock().clone())
     }
 
     #[cfg_attr(
@@ -177,14 +178,15 @@ impl FaultInjection {
         }
     }
 
-    pub fn capability_relay_refusals(&self, domain: &str) -> Vec<RelayCapabilityRefusal> {
+    /// The relay pieces nodes refused in `domain`, if the scenario armed the pause that observes
+    /// them there.
+    pub fn capability_relay_refusals(&self, domain: &str) -> Option<Vec<RelayCapabilityRefusal>> {
         let probe = self
             .inner
             .relay_before_grant_pauses
-            .get(domain)
-            .verified("the scenario armed this domain")
+            .get(domain)?
             .value()
             .clone();
-        probe.refused.lock().clone()
+        Some(probe.refused.lock().clone())
     }
 }

@@ -142,9 +142,9 @@ configured lease length. The sole voter in a one-node cluster can write as soon 
 Unrelated log and heartbeat metrics leave a waiting writer asleep.
 
 The wait returns once the leader has a usable lease in the term the writer was waiting for.
-A writer that was refused can require an acknowledgement newer than the one it used. Raft
-checks again when a write reaches it. The wait ends with loss of the term, Raft shutdown,
-or caller cancellation.
+A writer that was refused can require an acknowledgement newer than the one it used. A sole voter
+needs none, so its refused write may be proposed again at once. Raft checks again when a write
+reaches it. The wait ends with loss of the term, Raft shutdown, or caller cancellation.
 
 | Why a proposal was refused | What lets the operation continue |
 | --- | --- |
@@ -723,9 +723,9 @@ construction, a correlator Model its named key schema and each side's constructi
 Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_1a9b77292e818841_logs`,
-`raft_1a9b77292e818841_meta`, `raft_1a9b77292e818841_state` and
-`raft_1a9b77292e818841_snapshots`, named by the stored-shape marker `1a9b77292e818841` ([Keyspace
+owns exactly four current keyspaces: `raft_223772d3ce6444aa_logs`,
+`raft_223772d3ce6444aa_meta`, `raft_223772d3ce6444aa_state` and
+`raft_223772d3ce6444aa_snapshots`, named by the stored-shape marker `223772d3ce6444aa` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery

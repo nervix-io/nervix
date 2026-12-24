@@ -216,6 +216,26 @@ fn text_is_read_exactly() {
 }
 
 #[test]
+fn a_sign_right_after_the_point_makes_text_no_number() {
+    let price = digits(10, 2);
+    let read = |text| (text, DecimalValue::read(text, price));
+    let refused = |text| (text, Err(TextRefusal::Unreadable));
+    // Compared as one table, so a failure shows every text that is read as a number.
+    let misplaced = [".-5", ".+5", ".-0e3", ".-5e1", ".+55", "1.-5", "-.-5"];
+    assert_eq!(misplaced.map(read), misplaced.map(refused));
+    // A sign before a leading point is the number's own, and one in the exponent is the exponent's.
+    assert_eq!(
+        [".5", "-.5", "+.5", ".5e-1"].map(read),
+        [
+            (".5", Ok(value(50, 10, 2))),
+            ("-.5", Ok(value(-50, 10, 2))),
+            ("+.5", Ok(value(50, 10, 2))),
+            (".5e-1", Ok(value(5, 10, 2))),
+        ]
+    );
+}
+
+#[test]
 fn values_of_any_digits_compare_by_their_numbers() {
     assert_eq!(
         value(1990, 10, 2).compare(&value(199_000, 40, 4)),
@@ -317,4 +337,35 @@ fn unscaled_bytes_take_the_width_of_their_digits() {
         DecimalValue::from_le_bytes(&i128::MAX.to_le_bytes(), digits(10, 2)),
         Err(BytesRefusal::TooManyDigits { precision: 10 })
     );
+}
+
+#[test]
+fn a_coefficient_reads_exactly_even_with_a_scale_outside_i64() {
+    use bigdecimal::num_bigint::BigInt;
+
+    let target = digits(5, 2);
+    for (coefficient, scale, expected) in [
+        (-12_300, 4, Ok(value(-123, 5, 2))),
+        (12, 1, Ok(value(120, 5, 2))),
+        (12_301, 4, Err(RescaleRefusal::LostDigit { scale: 2 })),
+        (
+            100_000,
+            2,
+            Err(RescaleRefusal::TooManyDigits { precision: 5 }),
+        ),
+        (1, i128::MAX, Err(RescaleRefusal::LostDigit { scale: 2 })),
+        (
+            1,
+            i128::MIN,
+            Err(RescaleRefusal::TooManyDigits { precision: 5 }),
+        ),
+        (0, i128::MAX, Ok(DecimalValue::zero(target))),
+        (0, i128::MIN, Ok(DecimalValue::zero(target))),
+    ] {
+        assert_eq!(
+            DecimalValue::from_coefficient(BigInt::from(coefficient), scale, target),
+            expected,
+            "coefficient {coefficient}, scale {scale}"
+        );
+    }
 }

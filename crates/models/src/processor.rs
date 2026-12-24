@@ -490,6 +490,20 @@ pub enum InferencerInputSource {
     State(FieldName),
 }
 
+/// What an `INPUTS` value means: the carried field when it is `state.<field>` and nothing else, and
+/// an expression otherwise. An expression holds no parentheses, so `(state.total)` is the field too.
+impl From<crate::Expression> for InferencerInputSource {
+    fn from(value: crate::Expression) -> Self {
+        match value {
+            crate::Expression::Field(crate::FieldReference {
+                scope: crate::FieldScope::State,
+                field,
+            }) => Self::State(field),
+            value => Self::Expression(value),
+        }
+    }
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]

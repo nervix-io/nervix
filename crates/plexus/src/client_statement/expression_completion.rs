@@ -15,8 +15,8 @@
 
 use nervix_models::{
     FieldName, FieldScope, IngestorMetadataType, NODE_SCOPE, NodeSelectorField,
-    ProcessorStateSection, StateInspectedProcessor, StateTableKeyScope, StateTableTarget,
-    fixed_state_tables,
+    ProcessorStateSection, StateChangeOperation, StateInspectedProcessor, StateTable,
+    StateTableKeyScope, StateTableTarget,
 };
 use strum::IntoEnumIterator as _;
 
@@ -26,24 +26,62 @@ use super::{
     ingestor_source_kind, junction_input_relay, junction_output_relay,
 };
 
+/// The state table statement being written: a read, or a change of the table's rows.
+struct StateTableStatement {
+    target: StateTableTarget,
+    /// The table, once its name is written.
+    table: Option<FieldName>,
+    /// What the statement does to the table's rows; nothing for a read.
+    change: Option<StateChangeOperation>,
+}
+
+impl StateTableStatement {
+    /// The state table statement `tokens` begin, or nothing when they begin another one.
+    fn begun_by(tokens: &[Token]) -> Option<Self> {
+        let read = crate::show_stream_state::state_table_head(tokens)
+            .or_else(|| crate::show_processor_state::state_table_head(tokens));
+        if let Some((target, table)) = read {
+            return Some(Self {
+                target,
+                table,
+                change: None,
+            });
+        }
+        let (target, table) = crate::delete_state::state_table_head(tokens)?;
+        Some(Self {
+            target,
+            table,
+            change: Some(StateChangeOperation::Delete),
+        })
+    }
+
+    /// The tables the statement can name: each one its graph node offers, and for a change only
+    /// those that accept it.
+    fn tables(&self) -> impl Iterator<Item = StateTable> {
+        let change = self.change;
+        self.target
+            .model_kind()
+            .state_tables()
+            .filter(move |table| change.is_none_or(|operation| table.accepts(operation)))
+    }
+}
+
 /// One immutable statement prefix, with the ingestor head its composed grammar recognizes.
 pub(super) struct ExpressionCompletion<'a> {
     tokens: &'a [Token],
     ingestor: Option<IngestorEntityKind>,
     /// The key construction the cursor is inside, of a deduplicator, a reorderer or a correlator side.
     processor_key: Option<crate::parser_support::ProcessorKeyCompletion>,
-    state_table: Option<(StateTableTarget, Option<FieldName>)>,
+    state_table: Option<StateTableStatement>,
 }
 
 impl<'a> ExpressionCompletion<'a> {
     pub(super) fn new(tokens: &'a [Token]) -> Self {
-        let state_table = crate::show_stream_state::state_table_head(tokens)
-            .or_else(|| crate::show_processor_state::state_table_head(tokens));
         Self {
             tokens,
             ingestor: ingestor_source_kind(tokens),
             processor_key: Self::processor_key(tokens),
-            state_table,
+            state_table: StateTableStatement::begun_by(tokens),
         }
     }
 
@@ -106,7 +144,12 @@ impl<'a> ExpressionCompletion<'a> {
     /// fields come from: a reorderer's `pending` rows carry their ordering key, and a correlator's
     /// `left` and `right` records the key they wait under.
     fn keyed_table(&self) -> Option<(StateTableKeyScope, SemanticReference)> {
-        let Some((StateTableTarget::Processor(processor), Some(table))) = &self.state_table else {
+        let Some(StateTableStatement {
+            target: StateTableTarget::Processor(processor),
+            table: Some(table),
+            ..
+        }) = &self.state_table
+        else {
             return None;
         };
         let scope = ProcessorStateSection::from_table_name(processor.model_kind(), table.as_str())?
@@ -126,12 +169,12 @@ impl<'a> ExpressionCompletion<'a> {
     }
 
     fn state_tables(&self) -> Vec<CompletionExpectation> {
-        let Some((target, _)) = &self.state_table else {
+        let Some(statement) = &self.state_table else {
             return Vec::new();
         };
-        fixed_state_tables(target.model_kind())
-            .iter()
-            .map(|name| CompletionExpectation::Literal((*name).to_string()))
+        statement
+            .tables()
+            .map(|table| CompletionExpectation::Literal(table.name().to_string()))
             .collect()
     }
 
@@ -190,7 +233,7 @@ impl<'a> ExpressionCompletion<'a> {
             return self.node_fields();
         }
         let scope = self.tokens.last_chunk::<2>();
-        if let Some((target, table)) = &self.state_table {
+        if let Some(StateTableStatement { target, table, .. }) = &self.state_table {
             return match scope {
                 Some(
                     [

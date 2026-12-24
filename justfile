@@ -2282,7 +2282,7 @@ test-loom-qualification-targets shard="1/1": build-web-console
 # ran ignored, when an invariant ran unregistered, and when an invocation executed no test. Each
 # invocation's output stays under target/turmoil-suite.
 # The thirty-minute suite bound covers all committed cases, including successful owner-transition
-# paths across the 26 whole-node cases; each case keeps its own shorter simulation and wall bounds.
+# paths across the whole-node cases; each case keeps its own shorter simulation and wall bounds.
 test-turmoil budget_seconds="1800":
     #!/usr/bin/env bash
     set -euo pipefail
@@ -4375,6 +4375,7 @@ bench-smoke-bodies:
     cargo bench --profile dev --package nervix-server --bench task_handles --features benchmarks -- target/task-handles-smoke.json
     cargo bench --profile dev --package nervix-server --bench state_replication --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench processor_branches --features benchmarks -- --test
+    cargo bench --profile dev --package nervix-server --bench state_units --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_sketches --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_collection --features benchmarks -- --test
     cargo bench --profile dev --package nervix-server --bench window_row_admission --features benchmarks -- --test
@@ -4472,6 +4473,12 @@ bench-relay-interaction *args: build-web-console
 # match its left ones, at 1, 16 and 256 rows. Extra arguments are forwarded to Criterion.
 bench-processor-branches *args: build-web-console
     cargo bench --package nervix-server --bench processor_branches --features benchmarks -- {{ args }}
+
+# Measure what a whole unit whose state a statement can change spends on each batch while no
+# statement runs on it: a deduplicator and a materialized relay, at 1, 16 and 256 rows. Extra
+# arguments are forwarded to Criterion.
+bench-state-units *args: build-web-console
+    cargo bench --package nervix-server --bench state_units --features benchmarks -- {{ args }}
 
 # Build the SIMD kernel crate's optimized unit-test binary for the x86-64-v3 payload the Docker
 # image ships, in its own target directory, so the generated instructions of each dispatch level can
@@ -4768,7 +4775,7 @@ clippy_language_packages_1 := ["nervix-plexus", "nervix-plexus-format", "nervix-
 
 clippy_language_packages_2 := ["nervix-benchmark", "nervix-cli", "nervix-client-ffi", "nervix-client-host", "nervix-client-jvm", "nervix-client-python", "nervix-client-ruby"]
 
-clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-decimal", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery", "nervix-revision-installation"]
+clippy_foundation_packages_1 := ["nervix-approx-into", "nervix-bounded-write", "nervix-crypto", "nervix-crypto-policy", "nervix-dataflow-graph", "nervix-decimal", "nervix-duration-interchange", "nervix-expiry-map", "nervix-primitives-macros", "nervix-recovery", "nervix-relay-slicing", "nervix-revision-installation"]
 
 clippy_foundation_packages_2 := [
     "nervix-arbitrary",
@@ -6130,6 +6137,18 @@ test-chaos-returning-branch:
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
+# Run the replaced-owner option checks, its record generator, the parts it gives the nodes, the lead
+# it requires of the former owner, its expected results and its strict verdict without the other
+# external harness checks.
+test-chaos-replaced-owner:
+    exec bash scripts/chaos/tests/replaced-owner-self-test.sh
+
+# Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
+# statements that place its graph and replace every state, its expected results and its strict verdict
+# without the other external harness checks.
+test-chaos-replaced-state:
+    exec bash scripts/chaos/tests/replaced-state-self-test.sh
+
 # Run the held-rows option checks, its burst generator and its strict verdict over the output of both
 # sources without the other external harness checks.
 test-chaos-held-rows:
@@ -6151,6 +6170,10 @@ test-chaos-credential-renewal:
 test-chaos-database-failure:
     exec bash scripts/chaos/tests/database-failure-self-test.sh
 
+# Check the per-node volume mounts and the evidence required to prove a fatal file write.
+test-chaos-node-file-failure:
+    exec bash scripts/chaos/tests/node-file-failure-self-test.sh
+
 # Run the observed-handoff option checks, its record generator and its verdict without the other
 # external harness checks.
 test-chaos-observed-handoff:
@@ -6165,6 +6188,12 @@ test-chaos-traded-keys:
 # the steps it records and its strict verdict without the other external harness checks.
 test-chaos-new-keys:
     exec bash scripts/chaos/tests/new-keys-self-test.sh
+
+# Run the backup-moving-keys option checks, its record generator and expected orders, the placement
+# it relies on, the end of the change it reads and its strict verdict without the other external
+# harness checks.
+test-chaos-backup-moving-keys:
+    exec bash scripts/chaos/tests/backup-moving-keys-self-test.sh
 
 # Run the paused-endpoint option checks, its record generator, its client's posts mode and its verdict
 # without the other external harness checks.
@@ -6188,6 +6217,23 @@ test-chaos-stopped-confirmations:
 test-chaos-iceberg-commit-drop:
     exec bash scripts/chaos/tests/iceberg-commit-drop-self-test.sh
 
+# Run the paused-subscriber option checks, its record generator, its client and transcript, the proof
+# that gossip gave the frozen node up and its strict verdict without the other external harness
+# checks.
+test-chaos-paused-subscriber:
+    exec bash scripts/chaos/tests/paused-subscriber-self-test.sh
+
+# Run the state-defaults option checks, its expected results and its strict verdict without the other
+# external harness checks.
+test-chaos-state-defaults:
+    exec bash scripts/chaos/tests/state-defaults-self-test.sh
+
+# Run the slow-replica option checks, its overlay, its expected results, its readings of the graph's
+# placement, the checkpoints and the hold, its strict verdict and the size rule of its storage
+# without the other external harness checks. Rendering the overlay needs the Docker CLI but no daemon.
+test-chaos-slow-replica:
+    exec bash scripts/chaos/tests/slow-replica-self-test.sh
+
 # Run the kept-connections option checks, its record generator, its statements, its client's
 # connections mode and its verdict without the other external harness checks.
 test-chaos-kept-connections:
@@ -6197,6 +6243,11 @@ test-chaos-kept-connections:
 # the small server and its verdict without the other external harness checks.
 test-chaos-crowded-relays:
     exec bash scripts/chaos/tests/crowded-relays-self-test.sh
+
+# Run the many-rows option checks, its record generator, its graph and placement, its check that a
+# batch was too long to describe at once and its verdict without the other external harness checks.
+test-chaos-many-rows:
+    exec bash scripts/chaos/tests/many-rows-self-test.sh
 
 # Run the hostname-handover option checks, its record generator, its client's routes mode and its
 # verdict without the other external harness checks.
@@ -6234,16 +6285,18 @@ coverage-chaos-rate-probe:
     fi
     kcov --clean --include-path={{ quote(invocation_directory() / "scripts/chaos/link-degradation.sh") }},{{ quote(invocation_directory() / "scripts/chaos/tests/rate-probe-self-test.sh") }} {{ quote(cargo_target_dir / "chaos-rate-probe-coverage") }} scripts/chaos/tests/rate-probe-self-test.sh
 
-# Regenerate the prebuilt WASM guest the stateful chaos scenarios upload, after a guest ABI change.
-# The chaos runner itself never builds guest code; `cargo test --package nervix-wasm` checks that
-# the checked-in module still equals what this writes.
+# Regenerate the prebuilt WASM guests the chaos scenarios upload, after a guest ABI change: the
+# branch-counting guest and the row-holding guest. The chaos runner itself never builds guest code;
+# `cargo test --package nervix-wasm` checks that each checked-in module still equals what this writes.
 chaos-wasm-fixture:
     cargo test --package nervix-wasm --test chaos_branch_counter -- --ignored write_the_branch_counter_module
+    cargo test --package nervix-wasm --test chaos_row_holder -- --ignored write_the_row_holder_module
 
-# Check that the checked-in chaos guest equals what `chaos-wasm-fixture` writes, and drive it through
-# the host for its per-branch counts and its restore from saved state, as `just test` does.
+# Check that both checked-in chaos guests equal what `chaos-wasm-fixture` writes, and drive each
+# through the host for its per-branch counts, the rows it holds and its restore from saved state, as
+# `just test` does.
 test-chaos-wasm-fixture:
-    cargo test --package nervix-wasm --test chaos_branch_counter
+    cargo test --package nervix-wasm --test chaos_branch_counter --test chaos_row_holder
 
 server *args: build-deps generate-dev-tls
     NERVIX_NODE_ID="${NERVIX_NODE_ID:-node-1}" \
