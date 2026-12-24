@@ -28,12 +28,15 @@
     )
 )]
 
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use error_stack::{Report, ResultExt as _};
 use nervix_interconnect::{
-    PartitionClaimStep, PartitionClaimSubject, PartitionKeyOfferEnd, PartitionKeyOfferRequest,
-    RemoteOperationFailure, RemoteOperationSubject, RequestError,
+    PartitionClaimSubject, PartitionKeyOfferEnd, PartitionKeyOfferRequest, RemoteOperationFailure,
+    RemoteOperationSubject, RequestError,
 };
 use nervix_models::{
     BranchKeyFingerprint, DomainName, DomainNodeUnitRef, NodeRef, Timestamp, Unit,
@@ -47,7 +50,7 @@ use tracing::debug;
 
 use super::{
     BranchKey, ProcessorNodeCommand, Runtime,
-    partition_claims::{PartitionClaimError, UnitPartitionTransition},
+    partition_claims::{ForgetPages, PartitionClaimError, UnitPartitionTransition},
     processor_partition_moves::OfferedKey,
 };
 
@@ -164,7 +167,9 @@ struct OfferingUnit {
 enum OfferOutcome {
     /// The holder keeps the key for now.
     Kept,
-    /// The holder forgot the key, or no longer held it.
+    /// The other unit stored this key, so the holder forgets it.
+    Moved(BranchKey),
+    /// The holder no longer held the key.
     Left,
     /// The other unit takes no key now.
     Unready,
@@ -181,7 +186,9 @@ impl OfferingUnit {
         }
     }
 
-    /// Offers each held key once, in fingerprint order, and returns whether the unit kept one.
+    /// Offers each held key once, in fingerprint order, and returns whether the unit kept one. The
+    /// unit then forgets every key that moved, in as few requests as their size allows: it stores its
+    /// lifecycle for each request, and that grows with the keys it holds.
     async fn offer_round(&self) -> bool {
         let unit = DomainNodeUnitRef::new(
             self.entity.clone().in_domain(&self.domain),
@@ -189,6 +196,7 @@ impl OfferingUnit {
         );
         let mut kept = false;
         let mut unready = BTreeSet::new();
+        let mut moved = BTreeMap::new();
         let mut after = None;
         while let Some((fingerprint, key)) = self.runtime.inner.partition_holdings.next_misplaced(
             &unit,
@@ -208,16 +216,54 @@ impl OfferingUnit {
             }
             match self.offer(&unit, fingerprint, using.unit, using.key).await {
                 OfferOutcome::Kept => kept = true,
+                OfferOutcome::Moved(key) => moved
+                    .entry(using.unit)
+                    .or_insert_with(|| ForgetPages::new(self.runtime.executor()))
+                    .add(&key, self.transition.unit),
                 OfferOutcome::Left | OfferOutcome::Impossible => {}
                 OfferOutcome::Unready => {
                     unready.insert(using.unit);
                 }
             }
         }
+        for (claimant, pages) in moved {
+            nervix_primitives::task::consume_budget().await;
+            self.forget(claimant, pages).await;
+        }
         kept
     }
 
-    /// Offers `key` to `claimant` and does with the unit's copy what the answer says. The units of
+    /// Has the unit forget the keys of `pages`, which `claimant` stored, and waits until the unit's
+    /// node has stored that. A key the unit does not forget now is offered again after a later scan.
+    async fn forget(&self, claimant: Unit, pages: ForgetPages) {
+        let subject = self.subject(claimant);
+        for page in pages.into_pages() {
+            nervix_primitives::task::consume_budget().await;
+            let forgotten = self.runtime.request_partition_forget(&subject, &page).await;
+            if let Err(error) = forgotten {
+                debug!(
+                    domain = self.domain.as_str(),
+                    entity = self.entity.identifier.as_str(),
+                    page = %page,
+                    error = %format_args!("{error:#}"),
+                    "moved keys were not forgotten; they are offered again"
+                );
+            }
+        }
+    }
+
+    /// The subject of what the unit and `claimant` ask of each other.
+    fn subject(&self, claimant: Unit) -> PartitionClaimSubject {
+        PartitionClaimSubject {
+            domain: self.domain.clone(),
+            entity: self.entity.clone(),
+            epoch: self.transition.epoch,
+            holder: self.transition.unit,
+            claimant,
+        }
+    }
+
+    /// Offers `key` to `claimant` and returns what the unit does with its copy. The units of
     /// one node and domain take turns, so the claims a transition starts by offers are bounded by
     /// the nodes that hold keys, however many keys move.
     async fn offer(
@@ -238,13 +284,7 @@ impl OfferingUnit {
         if !holdings.misplaces(unit, self.transition.epoch, &fingerprint) {
             return OfferOutcome::Left;
         }
-        let subject = PartitionClaimSubject {
-            domain: self.domain.clone(),
-            entity: self.entity.clone(),
-            epoch: self.transition.epoch,
-            holder: self.transition.unit,
-            claimant,
-        };
+        let subject = self.subject(claimant);
         let end = match self.runtime.offer_partition_key(&subject, &key).await {
             Ok(end) => end,
             Err(error) => {
@@ -266,19 +306,7 @@ impl OfferingUnit {
         };
         match end {
             PartitionKeyOfferEnd::Forget if claimant != self.transition.unit => {
-                let forgotten = self
-                    .runtime
-                    .request_partition_step(&subject, &key, PartitionClaimStep::Forget)
-                    .await;
-                if let Err(error) = forgotten {
-                    debug!(
-                        domain = self.domain.as_str(),
-                        entity = self.entity.identifier.as_str(),
-                        error = %format_args!("{error:#}"),
-                        "a moved key was not forgotten; it is offered again"
-                    );
-                }
-                OfferOutcome::Left
+                OfferOutcome::Moved(key)
             }
             PartitionKeyOfferEnd::Forget | PartitionKeyOfferEnd::Keep => OfferOutcome::Kept,
         }
@@ -348,8 +376,7 @@ impl Runtime {
                 return Err(RemoteOperationFailure::failed(entity_subject(), reason));
             }
         };
-        let commands =
-            self.processor_unit_commands(&subject.domain, &subject.entity, subject.claimant)?;
+        let commands = self.processor_unit_commands(&subject, subject.claimant)?;
         let (end, ended) = oneshot::channel();
         let offered = OfferedKey {
             epoch: subject.epoch,

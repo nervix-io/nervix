@@ -133,12 +133,14 @@ CREATE SYSLOG CLIENT <name>
 One client may be referenced by both ingestors and emitters while it sets only keys both sides read
 and its `addr` suits each of them.
 
-A listener binds `addr` as written and asks no resolver: a host name there refuses the statement
-that binds the client. A collector resolves the host in `addr` through the node's asynchronous
-resolver each time it opens a sender. Literal IPv4 and IPv6 addresses are used directly; hosts-file
-names and DNS answers follow the node's configured resolver and TTL policy. Opening a sender spends
-one budget, the client's `connect_timeout_ms`, 30 seconds when it is left out: name resolution
-first, then the answers in order, each with an equal share of the time left. UDP binds each socket
+A listener requires `addr` to contain a literal IP address and port. Nervix refuses to bind the
+client to a listener if `addr` contains a host name.
+
+A collector resolves the host in `addr` through the node's asynchronous resolver each time it
+opens a sender. It uses literal IPv4 and IPv6 addresses directly. Hosts-file names and DNS answers
+follow the node's configured resolver and TTL policy. Opening a sender uses the client's
+`connect_timeout_ms` budget, which defaults to 30 seconds. Name resolution comes first, and each
+address in turn gets an equal share of the time left. UDP binds each socket
 to the answer's IP family and sends to the first address whose setup succeeds; TCP and TLS use the
 first address that accepts a connection, and TLS completes its handshake within that address's
 share. A name the resolver cannot answer is the emitter's transient status, with the lookup's
@@ -226,12 +228,15 @@ CREATE [IF NOT EXISTS] SYSLOG LISTENER INGESTOR <name>
   DECODE USING <codec>
 ```
 
-Every live Nervix node runs the listener on the client's configured `addr`. The listener is not
-leader-owned and has no placement owner: leadership changes do not move or restart it. A restarted
-node starts its listener again after restoring the active graph, and a node joining the cluster
-starts one after receiving that graph. In Kubernetes, a Service can therefore target the syslog
-port on every Nervix pod. Routes, parametrization, flush policy, and the ingestor's own and its
-routes' error arms follow the normal ingestor contract.
+The listener's [execution declaration](connector-contract.md#ingestor-host-policy) tells Nervix to
+run one listener on each live voting node, even if the node is cordoned from placed work. The
+ingestor host supplies the client's configured `addr` when the listener opens. The listener binds
+there when it starts accepting traffic and uses the same address if it has to bind again. A
+restarted node starts its listener after restoring the active graph, and a joining node starts one
+after receiving the graph.
+Leadership changes leave each listener running on its node. In Kubernetes, a Service can therefore
+target the syslog port on every Nervix pod. Routes, parametrization, flush policy, and the
+ingestor's own and its routes' error arms follow the normal ingestor contract.
 
 Every received frame exposes this transport metadata:
 
@@ -401,10 +406,11 @@ Here `syslog_events` is an existing relay, `syslog_target` is a collector's `SYS
 wire format; the transport does not require the predefined `SYSLOG` wire schema. The statement
 that binds the client refuses listener-only keys, as [Client](#client) describes.
 
-The emitter reads its client's transport, deadlines and TLS files when it opens, before it dials its
-server. A configuration it cannot open with, such as a key file that holds no key, never stops its
-domain from starting: `DESCRIBE EMITTER` shows the emitter with `status: ERROR` and the reason, as it
-does for every other emitter. Replace the client to repair it.
+The emitter reads its client's transport, deadlines and TLS files when it opens. When it resumes
+without a sender, it resolves the destination and sets up the socket. After a connection failure,
+the host resumes the same emitter to set up a new sender. If the emitter cannot open because of its
+configuration, for example because a TLS key file holds no key, the domain still starts and
+`DESCRIBE EMITTER` shows `status: ERROR` with the reason. Replace the client to repair it.
 
 Header invocations are not supported. Every emitter still requires its normal flush policy, and may
 write error arms. Branch identity collapses only after successful

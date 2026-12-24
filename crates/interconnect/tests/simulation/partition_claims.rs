@@ -10,14 +10,15 @@
 //! - **Must not know.** How a server parks input, stops a branch or installs moved state.
 
 use nervix_interconnect::{
-    PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject, PartitionHoldingsRequest,
-    PartitionHoldingsResponse, PartitionTransitionAnswer, PartitionTransitionRequest,
-    PartitionTransitionResponse, ReleasedKey, ReleasedRow, StateClaimRequest,
-    UnitPartitionHoldings,
+    PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, PartitionHoldingsRequest,
+    PartitionHoldingsResponse, PartitionReleaseTime, PartitionTransitionAnswer,
+    PartitionTransitionRequest, PartitionTransitionResponse, ReleasedKey, ReleasedRow,
+    StateClaimRequest, UnitPartitionHoldings,
 };
 use nervix_models::{
-    CheckpointLineage, HolderStart, NodeRef, ParametrizerName, PartitionEpochNumber,
-    RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue, Timestamp, Unit,
+    BranchKeyFingerprint, CheckpointLineage, HolderStart, NodeRef, ParametrizerName,
+    PartitionEpochNumber, RemoteRuntimeField, RemoteRuntimeRecordMetadata, RemoteRuntimeValue,
+    Timestamp, Unit,
 };
 use nervix_primitives::time::Instant;
 
@@ -82,11 +83,21 @@ fn key() -> nervix_models::RemoteBranchKey {
     }]))
 }
 
-fn claim(step: PartitionClaimStep) -> StateClaimRequest {
-    StateClaimRequest(PartitionTransitionRequest::Claim {
+fn release() -> StateClaimRequest {
+    StateClaimRequest(PartitionTransitionRequest::Release {
         subject: subject(),
         key: key(),
-        step,
+        time: PartitionReleaseTime::WorkFinished,
+    })
+}
+
+fn forget() -> StateClaimRequest {
+    StateClaimRequest(PartitionTransitionRequest::Forget {
+        subject: subject(),
+        keys: vec![PartitionCatalogKey {
+            fingerprint: BranchKeyFingerprint::new([7; 32]),
+            key: key(),
+        }],
     })
 }
 
@@ -234,8 +245,8 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                                 "this scenario sends direct-layout claim requests"
                                             )
                                         }
-                                        PartitionTransitionRequest::Claim {
-                                            step: PartitionClaimStep::ReleaseAtRest,
+                                        PartitionTransitionRequest::Release {
+                                            time: PartitionReleaseTime::AtRest,
                                             ..
                                         } => {
                                             panic!(
@@ -243,8 +254,8 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                                  offers"
                                             )
                                         }
-                                        PartitionTransitionRequest::Claim {
-                                            step: PartitionClaimStep::Release,
+                                        PartitionTransitionRequest::Release {
+                                            time: PartitionReleaseTime::WorkFinished,
                                             ..
                                         } => {
                                             let mut kept = false;
@@ -266,17 +277,17 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                                                 )
                                             }
                                         }
-                                        PartitionTransitionRequest::Claim {
-                                            step: PartitionClaimStep::Forget,
-                                            ..
-                                        } => {
+                                        PartitionTransitionRequest::Forget { keys, .. } => {
+                                            assert_eq!(
+                                                keys.len(),
+                                                1,
+                                                "the claimant forgets the one key it took"
+                                            );
                                             holding.send_modify(|holding| {
                                                 holding.forgets += 1;
                                                 holding.kept = false;
                                             });
-                                            PartitionTransitionAnswer::Claim(
-                                                PartitionClaimOutcome::Forgotten,
-                                            )
+                                            PartitionTransitionAnswer::Forgotten
                                         }
                                         PartitionTransitionRequest::CatalogShard { .. } => {
                                             PartitionTransitionAnswer::CatalogShard(
@@ -375,7 +386,7 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                     let outcome = transport
                         .request_by(
                             &holder,
-                            claim(PartitionClaimStep::Release),
+                            release(),
                             nervix_interconnect::ExchangeDeadline::Caller(
                                 started + HELD_REPLY_WAIT,
                             ),
@@ -398,9 +409,7 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
 
                     let released = loop {
                         nervix_primitives::task::consume_budget().await;
-                        let response = transport
-                            .request(&holder, claim(PartitionClaimStep::Release))
-                            .await;
+                        let response = transport.request(&holder, release()).await;
                         if let Ok(response) = response {
                             break response;
                         }
@@ -421,7 +430,7 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                     let outcome = transport
                         .request_by(
                             &holder,
-                            claim(PartitionClaimStep::Forget),
+                            forget(),
                             nervix_interconnect::ExchangeDeadline::Caller(
                                 started + super::liveness_bound(&transport) * 2,
                             ),
@@ -446,15 +455,10 @@ fn claim_through_hold_and_partition(run: ScenarioRun) -> Result<(), SimulationEr
                     wait_for_connection(&transport, &holder).await;
                     wait_for_liveness_recovery(&transport, &holder).await;
                     let forgotten = transport
-                        .request(&holder, claim(PartitionClaimStep::Forget))
+                        .request(&holder, forget())
                         .await
                         .assured("the repaired holder answers the forget");
-                    assert_eq!(
-                        forgotten.result,
-                        Ok(PartitionTransitionAnswer::Claim(
-                            PartitionClaimOutcome::Forgotten
-                        ))
-                    );
+                    assert_eq!(forgotten.result, Ok(PartitionTransitionAnswer::Forgotten));
                     let holdings = transport
                         .request(
                             &holder,

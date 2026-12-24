@@ -5,12 +5,17 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Each local unit's published holdings in its parametrizer's current epoch (every key
-//!   it holds that the current count places in another unit, with that unit; the keys it claimed;
-//!   the claims it has in flight), the registry claimants and observers read them through, the
-//!   announcement of every change to it, the catalog pages and holdings answers built from them, and
-//!   the wait of a leader's question until the units it names settle.
-//! - **Depends on.** Branch-key fingerprints, units, epochs and the interconnect answer shapes.
-//! - **Must not know.** How a unit parks input, moves state, or when a transition retires.
+//!   it holds that the current count places in another unit, with that unit, and each one it gave
+//!   away until its node has stored that; the keys it claimed; the claims it has in flight), the
+//!   registry claimants and observers read them through, the announcement of every change to it,
+//!   the catalog pages and holdings answers built from them, the wait of a leader's question until
+//!   the units it names settle, the way a claimant's release or forget takes to the unit that
+//!   holds the key and back, and whether a holder takes a forget while a planned move may have
+//!   captured its state.
+//! - **Depends on.** Branch-key fingerprints, units, epochs, the interconnect answer shapes, the
+//!   commands of the holding units, their counted work and their ownership freeze, and the wait
+//!   for a stored revision of their state.
+//! - **Must not know.** How a unit parks input, moves or stores state, or when a transition retires.
 
 #![cfg_attr(
     nervix_lint,
@@ -31,14 +36,14 @@ use imbl::{GenericOrdMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
     AwaitedUnitHoldings, ChangedUnitHoldings, PartitionCatalogKey, PartitionCatalogShard,
-    PartitionClaimOutcome, PartitionClaimStep, PartitionClaimSubject,
-    PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionTransitionAnswer,
-    PartitionTransitionDrainStatus, PartitionTransitionRequest, RemoteOperationFailure,
-    RemoteOperationSubject, UnitHoldingsRevision, UnitPartitionHoldings,
+    PartitionClaimSubject, PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse,
+    PartitionReleaseTime, PartitionTransitionAnswer, PartitionTransitionDrainStatus,
+    PartitionTransitionRequest, RemoteOperationFailure, RemoteOperationSubject,
+    UnitHoldingsRevision, UnitPartitionHoldings,
 };
 use nervix_models::{
-    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, HolderStart, ModelKind, NodeRef,
-    NodeUnitRef, ParametrizerName, PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
+    BranchKeyFingerprint, DomainName, DomainNodeUnitRef, HolderStart, ModelKind, NodeUnitRef,
+    ParametrizerName, PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -46,16 +51,20 @@ use nervix_primitives::{
     sync::{
         Arc, StdArc,
         atomic::{AtomicU64, Ordering},
-        watch,
+        mpsc, oneshot, watch,
     },
 };
+use nervix_recovery::NoReceiver as _;
 use tracing::debug;
 
 use super::{
-    BranchKey, ProcessorNodeCommand, RelayUnitRef, Runtime, WeakRuntime,
+    BranchKey, NodeQuiesceCounters, NodeQuiesceWorkGuard, OwnershipHandoffFreezeWatch,
+    ProcessorNodeCommand, RelayUnitRef, Runtime, WeakRuntime,
     local_save::NodeSave,
+    materialized_partition_moves::{RelayStateCommand, RowHolderRequest, RowHolderStep},
+    parametrizer_partition::PartitionClaimStep,
     partition_claims::{KeyPartitionTarget, UnitPartitionTransition},
-    processor_partition_moves::HolderKeyRequest,
+    processor_partition_moves::{HolderKeyRequest, HolderStep},
     remote_unit_watch::{RemoteUnitQuestion, RemoteUnitWatches},
 };
 
@@ -83,7 +92,7 @@ pub(super) struct UnitHoldings {
     /// Which start of the unit's part in the transition publishes these holdings.
     pub(super) start: HolderStart,
     /// Every key the unit holds, live or released and not yet forgotten, that the current count
-    /// places in another unit.
+    /// places in another unit, and every such key it forgot while its node has not stored that.
     #[cfg_attr(
         nervix_lint,
         expect(
@@ -449,6 +458,18 @@ impl UnitHoldingsPublication {
             .publish(&self.published, holdings);
     }
 
+    /// The keys the unit publishes now as held outside their partition.
+    fn misplaced(&self) -> MisplacedKeys {
+        self.published.load().misplaced.clone()
+    }
+
+    /// Ends the publication of `key` alone.
+    fn withdraw(&self, key: &BranchKeyFingerprint) {
+        let mut holdings = UnitHoldings::clone(&self.published.load());
+        holdings.misplaced.remove(key);
+        self.publish(holdings);
+    }
+
     /// Counts `keys` claimed into the unit in the node's claimed counter of its parametrizer.
     fn observe_claimed(&self, parametrizer: &ParametrizerName, keys: u64) {
         let Some(runtime) = self.runtime.upgrade() else {
@@ -550,6 +571,12 @@ impl Runtime {
 
 /// The holdings one unit keeps and publishes while its parametrizer moves keys between units: the
 /// keys it holds outside their partition and the keys it claimed in the epoch.
+///
+/// A key the unit forgot for its claimant stays published until the unit's node has stored state
+/// without it, because a crash before that brings the key back here. So a claimant that starts
+/// again still finds the unit in its catalog, and the transition cannot retire while a restart
+/// could undo a forget. A key that input confirmed as the unit's own leaves the publication at once,
+/// whatever the unit forgot beside it, so that no claimant takes it away any more.
 pub(super) struct HoldingsTracker {
     parametrizer: ParametrizerName,
     epoch: PartitionEpochNumber,
@@ -562,6 +589,9 @@ pub(super) struct HoldingsTracker {
         )
     )]
     misplaced: MisplacedKeys,
+    /// The first revision of the unit's state without the keys it forgot, until its node has stored
+    /// it or a newer one.
+    unstored: Option<u64>,
     claimed: u64,
     publication: UnitHoldingsPublication,
 }
@@ -616,6 +646,7 @@ impl HoldingsTracker {
             epoch: transition.epoch,
             start,
             misplaced,
+            unstored: None,
             claimed: 0,
             publication,
         }
@@ -651,9 +682,17 @@ impl HoldingsTracker {
         transition.needs_key_lookup() && !self.needs_confirmation(key)
     }
 
+    /// Notes that `key` goes on in this unit, as its input showed. No other unit may find it here
+    /// any more, so its publication ends now, and does not wait until the keys the unit forgot are
+    /// stored as gone.
     pub(super) fn confirmed_here(&mut self, key: &Option<BranchKey>) {
-        if let Some(key) = key {
-            self.misplaced.remove(&key.fingerprint());
+        let Some(key) = key else {
+            return;
+        };
+        let fingerprint = key.fingerprint();
+        let held_outside = self.misplaced.remove(&fingerprint).is_some();
+        if held_outside && self.unstored.is_some() {
+            self.publication.withdraw(&fingerprint);
         }
     }
 
@@ -704,12 +743,6 @@ impl HoldingsTracker {
         self.publication.observe_claimed(&self.parametrizer, keys);
     }
 
-    /// Drops `key`, which this unit no longer holds, and reports whether it lay outside its
-    /// partition.
-    pub(super) fn left(&mut self, key: &BranchKey) -> bool {
-        self.misplaced.remove(&key.fingerprint()).is_some()
-    }
-
     /// Drops every key `holds` says this unit no longer holds, and reports whether any was.
     #[cfg_attr(
         nervix_lint,
@@ -736,6 +769,32 @@ impl HoldingsTracker {
         !gone.is_empty()
     }
 
+    /// Drops every key `holds` says this unit no longer holds, which its state lacks since
+    /// `revision`, but goes on publishing those keys until [`Self::observe_stored`] is told of that
+    /// revision or a newer one.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the owner's predicate reads only its own branch registry, \
+                                   which it holds exclusively")
+    )]
+    pub(super) fn leave_once_stored(&mut self, revision: u64, holds: impl Fn(&BranchKey) -> bool) {
+        if self.retain(holds) {
+            self.unstored = Some(revision);
+        }
+    }
+
+    /// Notes that the unit's state of `revision` is stored. Returns whether that ends the
+    /// publication of keys the unit forgot, so its holdings are published again.
+    pub(super) fn observe_stored(&mut self, revision: u64) -> bool {
+        match self.unstored {
+            Some(unstored) if unstored <= revision => {
+                self.unstored = None;
+                true
+            }
+            Some(_) | None => false,
+        }
+    }
+
     /// Publishes the unit's holdings with `claiming` claims in flight and `waiting` keys whose input
     /// it parks.
     pub(super) fn publish(&self, claiming: usize, waiting: usize) {
@@ -747,7 +806,10 @@ impl HoldingsTracker {
             parametrizer: self.parametrizer.clone(),
             epoch: self.epoch,
             start: self.start,
-            misplaced: self.misplaced.clone(),
+            misplaced: match self.unstored {
+                Some(_) => self.publication.misplaced(),
+                None => self.misplaced.clone(),
+            },
             claimed: self.claimed,
             claiming,
             waiting,
@@ -911,109 +973,248 @@ impl Runtime {
                     self.partition_catalog_page(&holdings, subject.claimant, after, page),
                 ))
             }
-            PartitionTransitionRequest::Claim { subject, key, step } => {
-                let outcome = self.answer_partition_claim(subject, key, step).await?;
-                Ok(PartitionTransitionAnswer::Claim(outcome))
+            PartitionTransitionRequest::Release { subject, key, time } => {
+                self.answer_partition_release(&subject, key, time).await
+            }
+            PartitionTransitionRequest::Forget { subject, keys } => {
+                self.answer_partition_forget(&subject, keys).await
             }
         }
     }
 
-    /// The command channel of the processor unit `unit` of `entity`, while this node runs it.
+    /// Hands the release of one key to the owner of the holding unit `subject` names: the partition
+    /// of a parametrizer, the state task of a materialized relay's unit, or the supervisor of a
+    /// processor's. Only a processor's branch holds work, so a partition's entry and a relay's row
+    /// are released at once, whatever `time` says.
+    async fn answer_partition_release(
+        &self,
+        subject: &PartitionClaimSubject,
+        key: nervix_models::RemoteBranchKey,
+        time: PartitionReleaseTime,
+    ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
+        let key = claimed_key(subject, key)?;
+        let outcome = match subject.entity.kind {
+            ModelKind::Parametrizer => {
+                return self
+                    .answer_parametrizer_partition_claim(subject, key, PartitionClaimStep::Release)
+                    .await;
+            }
+            ModelKind::Relay => {
+                let commands = self.materialized_holder(subject)?;
+                self.release_materialized_row(&commands, subject, &key)
+                    .await?
+            }
+            _ => {
+                let commands = self.processor_holder(subject)?;
+                ask_holder(&commands, subject, |reply| {
+                    ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
+                        epoch: subject.epoch,
+                        key,
+                        step: HolderStep::Release { time, reply },
+                    })
+                })
+                .await?
+            }
+        };
+        Ok(PartitionTransitionAnswer::Claim(outcome))
+    }
+
+    /// Asks the owner of the holding unit `subject` names to forget every key of `keys`, and
+    /// returns once that unit's node has stored that it gave all of them away.
+    ///
+    /// The unit forgets the keys in memory at once and hands back the wait for the store, which
+    /// this request waits out by itself, so the unit's loop goes on meanwhile. A unit that ends
+    /// first leaves the request unconfirmed, and the claimant asks again.
+    async fn answer_partition_forget(
+        &self,
+        subject: &PartitionClaimSubject,
+        keys: Vec<PartitionCatalogKey>,
+    ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
+        match subject.entity.kind {
+            ModelKind::Parametrizer => {
+                for named in keys {
+                    nervix_primitives::task::consume_budget().await;
+                    let key = claimed_key(subject, named.key)?;
+                    // The partition stores its registry before it answers.
+                    self.answer_parametrizer_partition_claim(
+                        subject,
+                        key,
+                        PartitionClaimStep::Forget,
+                    )
+                    .await?;
+                }
+            }
+            ModelKind::Relay => {
+                let commands = self.materialized_holder(subject)?;
+                let stored = ask_holder(&commands, subject, |reply| {
+                    RelayStateCommand::PartitionKey(RowHolderRequest {
+                        epoch: subject.epoch,
+                        step: RowHolderStep::Forget { keys, reply },
+                    })
+                })
+                .await?;
+                if !stored.reached().await {
+                    return Err(RemoteOperationFailure::not_ready(subject.operation()));
+                }
+            }
+            _ => {
+                let commands = self.processor_holder(subject)?;
+                let mut forgotten = Vec::with_capacity(keys.len());
+                for named in keys {
+                    nervix_primitives::task::consume_budget().await;
+                    let key = claimed_key(subject, named.key)?;
+                    let stored = ask_holder(&commands, subject, |reply| {
+                        ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
+                            epoch: subject.epoch,
+                            key,
+                            step: HolderStep::Forget(reply),
+                        })
+                    })
+                    .await?;
+                    forgotten.push(stored);
+                }
+                // The unit can end and begin anew between two keys, and what it then stores does
+                // not show that it forgot the first, so each key's own wait counts.
+                for stored in forgotten {
+                    nervix_primitives::task::consume_budget().await;
+                    if !stored.reached().await {
+                        return Err(RemoteOperationFailure::not_ready(subject.operation()));
+                    }
+                }
+            }
+        }
+        Ok(PartitionTransitionAnswer::Forgotten)
+    }
+
+    /// The commands of the processor unit that `subject` names as the holder.
+    fn processor_holder(
+        &self,
+        subject: &PartitionClaimSubject,
+    ) -> Result<mpsc::Sender<ProcessorNodeCommand>, RemoteOperationFailure> {
+        self.processor_unit_commands(subject, subject.holder)
+    }
+
+    /// The commands of `unit`, one of the two processor units that `subject` names, while this node
+    /// runs it.
     pub(super) fn processor_unit_commands(
         &self,
-        domain: &DomainName,
-        entity: &NodeRef,
+        subject: &PartitionClaimSubject,
         unit: Unit,
-    ) -> Result<nervix_primitives::sync::mpsc::Sender<ProcessorNodeCommand>, RemoteOperationFailure>
-    {
-        let subject = || RemoteOperationSubject::Entity {
-            domain: domain.clone(),
-            entity: entity.clone(),
+    ) -> Result<mpsc::Sender<ProcessorNodeCommand>, RemoteOperationFailure> {
+        let Some(execution) = self.inner.executions.get(&subject.domain) else {
+            return Err(RemoteOperationFailure::unavailable(subject.operation()));
         };
-        let Some(execution) = self.inner.executions.get(domain) else {
-            return Err(RemoteOperationFailure::unavailable(subject()));
-        };
-        let unit = NodeUnitRef::new(entity.clone(), unit);
+        let unit = NodeUnitRef::new(subject.entity.clone(), unit);
         match execution.node_tasks.get(&unit) {
             Some(task) => Ok(task.commands.clone()),
-            None => Err(RemoteOperationFailure::not_ready(subject())),
+            None => Err(RemoteOperationFailure::not_ready(subject.operation())),
         }
     }
 
-    /// Hands one claim step to the owner of the holding unit it names: the processor unit's
-    /// supervisor, or the materialized relay unit's state task.
-    async fn answer_partition_claim(
+    /// The commands of the materialized relay unit that `subject` names as the holder.
+    fn materialized_holder(
         &self,
-        subject: PartitionClaimSubject,
-        key: nervix_models::RemoteBranchKey,
-        step: PartitionClaimStep,
-    ) -> Result<PartitionClaimOutcome, RemoteOperationFailure> {
-        let entity_subject = || RemoteOperationSubject::Entity {
-            domain: subject.domain.clone(),
-            entity: subject.entity.clone(),
+        subject: &PartitionClaimSubject,
+    ) -> Result<mpsc::Sender<RelayStateCommand>, RemoteOperationFailure> {
+        let Some(execution) = self.inner.executions.get(&subject.domain) else {
+            return Err(RemoteOperationFailure::unavailable(subject.operation()));
         };
-        let key = BranchKey::from_remote_key(key).map_err(|error| {
-            RemoteOperationFailure::failed(entity_subject(), format!("{error:#}"))
-        })?;
-        if subject.entity.kind == ModelKind::Relay {
-            return self
-                .answer_materialized_partition_claim(&subject, key, step)
-                .await;
-        }
-        if subject.entity.kind == ModelKind::Parametrizer {
-            return self
-                .answer_parametrizer_partition_claim(&subject, key, step)
-                .await;
-        }
-        let commands =
-            self.processor_unit_commands(&subject.domain, &subject.entity, subject.holder)?;
-        let (response, receiver) = nervix_primitives::sync::oneshot::channel();
-        let request = HolderKeyRequest {
-            epoch: subject.epoch,
-            key,
-            step,
-            response,
-        };
-        if commands
-            .send(ProcessorNodeCommand::PartitionKey(request))
-            .await
-            .is_err()
-        {
-            return Err(RemoteOperationFailure::not_ready(entity_subject()));
-        }
-        match receiver.await {
-            Ok(outcome) => outcome,
-            Err(_) => Err(RemoteOperationFailure::not_ready(entity_subject())),
+        let unit = RelayUnitRef::new(RelayName::from(&subject.entity.identifier), subject.holder);
+        match execution.relay_state_tasks.get(&unit) {
+            Some(task) => Ok(task.commands.clone()),
+            None => Err(RemoteOperationFailure::not_ready(subject.operation())),
         }
     }
 }
 
-impl Runtime {
-    /// Hands one claim step to the state task of the materialized relay unit it names.
-    async fn answer_materialized_partition_claim(
-        &self,
-        subject: &PartitionClaimSubject,
-        key: Option<BranchKey>,
-        step: PartitionClaimStep,
-    ) -> Result<PartitionClaimOutcome, RemoteOperationFailure> {
-        let entity_subject = || RemoteOperationSubject::Entity {
-            domain: subject.domain.clone(),
-            entity: subject.entity.clone(),
-        };
-        let commands = {
-            let Some(execution) = self.inner.executions.get(&subject.domain) else {
-                return Err(RemoteOperationFailure::unavailable(entity_subject()));
-            };
-            let unit =
-                RelayUnitRef::new(RelayName::from(&subject.entity.identifier), subject.holder);
-            let Some(task) = execution.relay_state_tasks.get(&unit) else {
-                return Err(RemoteOperationFailure::not_ready(entity_subject()));
-            };
-            task.commands.clone()
-        };
-        self.answer_materialized_holder_step(&commands, subject, key, step)
-            .await
+/// Where a holding unit answers one step a claimant asked of it, or refuses it.
+pub(super) struct HolderReply<T>(oneshot::Sender<Result<T, RemoteOperationFailure>>);
+
+impl<T> HolderReply<T> {
+    /// A reply, and where its answer arrives.
+    pub(super) fn channel() -> (Self, oneshot::Receiver<Result<T, RemoteOperationFailure>>) {
+        let (answered, answer) = oneshot::channel();
+        (Self(answered), answer)
     }
+
+    /// Answers the claimant, unless it no longer waits.
+    pub(super) fn answer(self, answer: Result<T, RemoteOperationFailure>) {
+        self.0.send(answer).means_peer_left("partition claimant");
+    }
+}
+
+/// Asks the holding unit that takes `commands` for one step, in the command `ask` builds around the
+/// unit's reply, and waits for its answer. A unit that ends without one was not ready for the step.
+pub(super) async fn ask_holder<C, T>(
+    commands: &mpsc::Sender<C>,
+    subject: &PartitionClaimSubject,
+    ask: impl FnOnce(HolderReply<T>) -> C,
+) -> Result<T, RemoteOperationFailure> {
+    let (reply, answer) = HolderReply::channel();
+    if commands.send(ask(reply)).await.is_err() {
+        return Err(RemoteOperationFailure::not_ready(subject.operation()));
+    }
+    match answer.await {
+        Ok(answer) => answer,
+        Err(_) => Err(RemoteOperationFailure::not_ready(subject.operation())),
+    }
+}
+
+/// Decides whether a holding unit takes a forget, which a planned move of the unit rules out.
+///
+/// The move freezes the unit and captures its state, and the unit's next owner starts from that. A
+/// key the unit forgets after the capture comes back there, and its claimant, once told that the
+/// key is gone, never asks for it again.
+pub(super) struct ForgetAdmission {
+    freeze: OwnershipHandoffFreezeWatch,
+    /// The unit's work, which a move waits for before it captures the state.
+    work: Arc<NodeQuiesceCounters>,
+    /// Whether a freeze refused a forget whose claimant has not been told since that the unit
+    /// takes forgets again.
+    refused: bool,
+}
+
+impl ForgetAdmission {
+    /// The admission of the forgets that `unit` is asked for on `runtime`'s node.
+    pub(super) fn of(runtime: &Runtime, unit: DomainNodeUnitRef) -> Self {
+        let member = NodeUnitRef::new(unit.entity.node.clone(), unit.unit);
+        let work = runtime.unit_quiesce_counters(&unit.entity.domain, member);
+        Self {
+            freeze: OwnershipHandoffFreezeWatch::for_unit(runtime, unit),
+            work,
+            refused: false,
+        }
+    }
+
+    /// Counts a forget as work of the unit while the unit drops the keys, so a move captures its
+    /// state only once they are gone. Absent while the unit is frozen: the forget is refused as not
+    /// ready, and the claimant asks whichever node owns the unit once the move is over.
+    pub(super) fn begin(&mut self) -> Option<NodeQuiesceWorkGuard> {
+        let work = self.freeze.begin_own_work(&self.work);
+        if work.is_none() {
+            self.refused = true;
+        }
+        work
+    }
+
+    /// Whether the unit, which its loop found `frozen` or not, takes the forgets again that a freeze
+    /// refused, reported once per such freeze. A refused claimant waits for the unit's next
+    /// publication, and a move that is given up changes nothing the unit would publish by itself.
+    pub(super) fn reopened(&mut self, frozen: bool) -> bool {
+        if frozen {
+            return false;
+        }
+        std::mem::take(&mut self.refused)
+    }
+}
+
+/// The key a claimant of `subject` names to its holder.
+fn claimed_key(
+    subject: &PartitionClaimSubject,
+    key: nervix_models::RemoteBranchKey,
+) -> Result<Option<BranchKey>, RemoteOperationFailure> {
+    BranchKey::from_remote_key(key)
+        .map_err(|error| RemoteOperationFailure::failed(subject.operation(), format!("{error:#}")))
 }
 
 /// The question a claimant's node asks the owner of a holding unit whose part of a partition

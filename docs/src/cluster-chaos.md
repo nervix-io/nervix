@@ -88,7 +88,7 @@ Bolero obligation, and none of those discharges a suite.
 | `held-volume.sh` | Fills and heals the size-limited volumes used by [database failure](#database-failure) and [node-owned file failure](#node-owned-file-failure) |
 | `mixed-plan.sh`, `mixed-plan.jq` | Seeded plan generation, plan validation and default coverage |
 | `verify-*.sh` | The external verifiers: ledgers, the strict delivery verdict, load pacing, Docker events, and crash, pause, partition, degraded-link, recovery, restart, drain, state, repartition, state inspection, clock, mixed, endpoint, lifetimes, graceful-stop, correlator-comparison, database-failure, outward TLS, node-settings and diagnostic evidence |
-| `cluster-status-units.jq`, `ingestor-units.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, and the units `DESCRIBE INGESTOR` reports, with their nodes, readiness and transient errors, as the [repartition](#repartition) scenario and its verifier read them |
+| `cluster-status-units.jq`, `ingestor-units.jq`, `parametrizer-description.jq` | The units `SHOW CLUSTER STATUS` reports, with their owners, replicas and ownership transitions, the units `DESCRIBE INGESTOR` reports, with their nodes, readiness and transient errors, and the partitions `DESCRIBE PARAMETRIZER` reports, with their owners and the keys a partition change still moves, as the [repartition](#repartition) scenario and its verifier read them. [moved-branch](#moved-branch) reads the first and the last |
 | `state-inspection.sh`, `state-inspection-observation.jq` | The stateful scenario's [state inspection](#state-inspection-during-failover): the statement families it reads, its batches, its four read phases and the observation each typed answer becomes |
 | `burst-load.sh`, `negative-outcomes.sh`, `message-errors.sh`, `events-observer.sh`, `observe-events.sh`, `expected-failure.sh`, `expected-pairs.sh` | The shared harness of [correctness reproductions](#correctness-reproductions): the burst load and its accepted-input ledger, the negative-outcome and message-error counters, the error-event observers that run inside containers of the image, the expected failure of a red run, and the expected pairs of a correlation |
 | `outward-tls.sh`, `tls-probe.py`, `tls-probe-openssl.cnf` | The three-node leader crash's outward TLS observations, the restricted TLS probe that runs inside the pinned Python image, and the probe's OpenSSL configuration |
@@ -252,7 +252,7 @@ reference to one repository digest before shards start. A run builds and install
 | `fixtures/correlator-comparison.plexus`, `fixtures/generate-correlator-comparison.jq` | The [correlator-comparison](#correlator-comparison) domain's graph and its burst records: orders on two interleaved branches from a source that acknowledges and one without acknowledgements, and one payment for each order with a payment of zero units ahead of every fifth order's |
 | `fixtures/window-terminal.plexus`, `fixtures/generate-window-terminal.jq` | The [window-terminal](#window-terminal) domain's graph and its burst readings: two interleaved branches per source, an acknowledged and an unacknowledged one, five bursts that leave one uncounted reading in every window between two of them, and a zero-sum first window on each acknowledged branch |
 | `fixtures/returning-branch.plexus`, `fixtures/generate-returning-branch.jq` | The [returning-branch](#returning-branch) domain's graph and its records: a window under a parametrizer that holds two branches, and the readings and the touch of three keys, each record naming its step, its key's lifetime and its sequence |
-| `fixtures/moved-branch.plexus`, `fixtures/generate-moved-branch.jq` | The [moved-branch](#moved-branch) domain's graph and its records: a window under a parametrizer with four partitions, and the readings of five branches, four of which a change to eight partitions moves |
+| `fixtures/moved-branch.plexus`, `fixtures/generate-moved-branch.jq` | The [moved-branch](#moved-branch) domain's graph and its records: a materialized relay and a window under a parametrizer with four partitions, and the readings of five branches, four of which a change to eight partitions moves |
 | `fixtures/replaced-owner.plexus`, `fixtures/generate-replaced-owner.jq` | The [replaced-owner](#replaced-owner) domain's graph and its records: a window under a parametrizer with one partition, and the readings of the branch both owners of the window serve and of the one that starts at the second owner |
 | `fixtures/replaced-state.plexus`, `fixtures/generate-replaced-state.jq` | The [replaced-state](#replaced-state) domain's graph and its records: a window, a deduplicator, an inferencer and a WASM guest under a parametrizer with one partition, and the readings of two branches, which carry one more field while the window's schema has it |
 | `fixtures/held-rows.plexus`, `fixtures/generate-held-rows.jq` | The [held-rows](#held-rows) domain's graph and its burst notifications: a reorderer that holds what an acknowledged Kafka source and one without acknowledgements send it, and one burst per source whose notifications alternate between two branches out of order |
@@ -445,7 +445,7 @@ inspection where a verdict depends on them:
 | Setting | Default deployment | Changed for |
 | --- | --- | --- |
 | Raft heartbeat, and the election window derived from it | 250 ms, so 1.5 to 3 seconds | 1.5 seconds, so 9 to 18 seconds, for `pause-resume`, `replaced-owner`, `--fault owner-pause` and other `--fault voter-pause` deployments outside `domain-time`; 1 second for the one refused process of `prerequisite-refusal` |
-| Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `replaced-owner`, `--fault owner-pause` and `--fault voter-pause`; 30 seconds for `paused-subscriber` |
+| Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `replaced-owner`, `--fault owner-pause` and `--fault voter-pause`; 30 seconds for `paused-subscriber`; 2 minutes for `moved-branch --fault holder-crash` |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
 | State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful`, `database-failure` and `lifetimes`; 1 second for `returning-branch` and `moved-branch`; 1 second and one replica for `replaced-state`; 1 hour and one replica for `replaced-owner`; one replica for `restore-fault` and `restore-volume` |
 | Branch expiration scan | The option's default, 30 seconds | 1 hour for `replaced-owner` |
@@ -516,7 +516,7 @@ take. Besides the scenarios the table names for it, [held-rows](#held-rows) take
 | `--outage-seconds N` | The crash scenarios, `cluster-restart`, `stateful`, `endpoints`, `binding-endpoints`, `lifetimes`, `domain-time`, `backup-fault` and the crash faults of `restore-fault` | 5 to 120. Default 8; in `stateful`, 45 for `owner-pause` and `owner-partition`; in `endpoints` and `lifetimes`, 45 for `owner-partition`; 30 for `voter-pause` and `voter-partition`. The `owner-partition` fault of `backup-fault` holds a fixed 35-second isolation. In `restore-fault --fault reclamation-owner-crash` the killed owner stays down at least until the other target reclaims its staging |
 | `--case CASE`, `--partition-seconds N` | `partition-recovery` | `all`, `follower`, `asymmetric`, `leader` or `quorum-loss`, default `all`; 20 to 600, default 45 |
 | `--isolation-seconds N` | `former-owner-restart` | 20 to 600, default 45 |
-| `--fault FAULT` | `stateful`, `endpoints`, `binding-endpoints`, `lifetimes`, `domain-time`, `backup-fault`, `restore-fault` | See those scenarios. One node supports `none` and `cluster-restart`. Default `none`; `backup-fault` requires `owner-crash`, `leader-crash`, `owner-partition` or `rolling-restart`, and `restore-fault` requires `leader-crash`, `leader-partition`, `owner-crash` or `reclamation-owner-crash` |
+| `--fault FAULT` | `stateful`, `repartition`, `moved-branch`, `database-failure`, `endpoints`, `binding-endpoints`, `lifetimes`, `domain-time`, `backup-fault`, `restore-fault` | See those scenarios. One node supports `none` and `cluster-restart`. Default `none`; `cluster-restart` for `moved-branch`, which accepts it and `holder-crash`; `node-volume` for `database-failure`; `backup-fault` requires `owner-crash`, `leader-crash`, `owner-partition` or `rolling-restart`, and `restore-fault` requires `leader-crash`, `leader-partition`, `owner-crash` or `reclamation-owner-crash` |
 | `--replaces KIND` | `alteration-handover` | `deduplicator` or `error-arm`, default `deduplicator`. See [Alteration Handover](#alteration-handover) |
 | `--state-partitions N` | `stateful` | 1 or 4; default 1. Smoke and soak include four partitions through an owner crash. |
 | `--profile NAME` | `degraded-links` | `all`, `delay`, `jitter`, `random-loss`, `burst-loss`, `rate-limit` or `combined`, default `all` |
@@ -566,7 +566,7 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
 | `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
-| `just test-chaos-moved-branch` | The option rules of [moved-branch](#moved-branch), its record generator, the moves it waits for before the crash and at the end, the results it expects from accepted readings, three at a time per branch, the readings it names as lost, and its verdict on an exact ledger, readings lost because a window was taken over again or started from nothing, a result produced twice, a result whose total differs from its readings and a partition change that never finished |
+| `just test-chaos-moved-branch` | The option rules of [moved-branch](#moved-branch), its record generator, the moves it waits for before the crash and at the end, the node it puts the former partitions on and the placement it requires, when a crash still comes before the former partitions save again, the results it expects from accepted readings, three at a time per branch, the readings it names as lost, and its verdict on an exact ledger, readings lost because a window was taken over again or started from nothing, a result produced twice, a result whose total differs from its readings, branches that came back to a former partition, a run whose partitions did not say what they hold and a partition change that never finished |
 | `just test-chaos-replaced-owner` | The option rules of [replaced-owner](#replaced-owner), its deployment, its record generator, the part it gives each node by who owns the parametrizer's partition, when the window lies on its planned nodes, the lead it requires of the former owner, the results it expects from accepted readings, and its verdict on an exact ledger, readings lost because the former owner took over without a branch, a missing result, a result produced twice and a result whose total differs from its readings |
 | `just test-chaos-replaced-state` | The option rules of [replaced-state](#replaced-state), its record generator, the part it gives each node by who owns the parametrizer's partition, when the four graph nodes lie on their planned nodes, the statements that place the graph and replace every state, the results it expects from accepted readings, and its verdict on exact ledgers, states that all started from nothing, a window that lost one branch or one reading, a total that differs from its readings, and for each other graph node a result that is missing, repeated or different |
 | `just test-chaos-held-rows` | The option rules of [held-rows](#held-rows), its burst generator, and its verdict on an exact ledger, notifications the acknowledged source sent again, notifications missing from either source, a notification without acknowledgements delivered twice, changed and unattributed records, and a branch whose order is broken |
@@ -1169,7 +1169,8 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 | `returning-branch` | 1 or 3 | SIGKILL of every node after a branch returned and its window saved a reading, while each processor's list of branches still names the key's former branch | 1 s, raised to 1 h and lowered again, and five burst steps of one source | 180, 1,200 s |
-| `moved-branch` | 1 or 3 | SIGKILL of every node after new partitions took three window branches over, while the next regular save of their lists of branches is an hour away and a fourth branch still has to move | 1 s, raised to 1 h and lowered again, and three burst steps of one source | 180, 1,200 s |
+| `moved-branch` | 1 or 3 | SIGKILL of every node after new partitions took three window branches and four materialized rows over, while the next regular save of the window's lists of branches is an hour away and a fourth window branch still has to move | 1 s, raised to 1 h and lowered again, and three burst steps of one source | 180, 1,200 s |
+| `moved-branch --fault holder-crash` | 3 | The same moves, and SIGKILL of the node that holds every former partition before those save again, while the new ones run on the other two | 1 s, raised to 2 minutes, and three burst steps of one source | 180, 1,200 s |
 | `replaced-owner` | 3 | A pause of a window's owner that lasts until another node has replaced it, and SIGKILL of that node once the former owner is back as its replica | 1 s, and four burst steps of one source | 180, 1,200 s |
 | `replaced-state` | 3 | SIGKILL of the node of a window, a deduplicator, an inferencer and a WASM guest after the state of each was replaced while the domain ran, with one state replica: a schema change taken back, another key, another model version, a guest state reset | 1 s, and six burst steps of one source | 180, 1,200 s |
 | `held-rows` | 3 | SIGKILL of the node that runs a reorderer while the reorderer holds 1,000 notifications that arrived out of order, with one state replica | 10 min, and one burst load per source | 1,000, 1,800 s |
@@ -4342,52 +4343,103 @@ the wrong operation, a killed process or an exit from a different process incarn
 just chaos run moved-branch --image nervix:al2023
 just chaos run moved-branch --image <image of the base revision> \
   --expect-failure window-results,readings-lost
+just chaos run moved-branch --fault holder-crash --image nervix:al2023
+just chaos run moved-branch --fault holder-crash --image <image of the base revision> \
+  --expect-failure branches-returned,change-unfinished
 ```
 
-The run reproduces the defect [Partition moves: Ask the holder to forget a claimed key only after
-the claimant has persisted a lifecycle that names it](https://app.clickup.com/t/1k5v1m793x6)
-repairs. When a parametrizer gets more partitions, some branches move: a new partition of a window
-takes the branch's window over, and the former partition gives its copy up. The new partition used
-to go on with the window, and to have the former one give its copy up, before its saved list of
-branches named the branch. A node that crashed at that point came back without knowing that the
-partition had taken the branch over. The partition asked the former one again and got the window as
-it was before the move. The readings it had added itself were lost, although their source had been
-told that they were processed.
+When a parametrizer gets more partitions, some branches move: a new partition takes a branch over,
+and the former partition gives its copy up. The run crashes nodes right after such moves, before the
+partitions' next regular save. `--fault` says which nodes, and each form reproduces a defect of its
+own:
 
-`--nodes 1` runs it on one node. The domain `chaos_moved` installs `fixtures/moved-branch.plexus`: an
-acknowledged Kafka source feeds a window that sums three readings per branch and names them, under a
-parametrizer with four partitions. Eight partitions place beta in partition 4 instead of 0, gamma
-and delta in 7 instead of 3 and alpha in 6 instead of 2, while acme stays in 1. The run [keeps the
-two saves of a processor apart](#keeping-two-saves-apart), one burst
-(`fixtures/generate-moved-branch.jq`) at a time:
+- **`cluster-restart`**, the default, crashes every node. It reproduces the defect [Partition moves:
+  Ask the holder to forget a claimed key only after the claimant has persisted a lifecycle that names
+  it](https://app.clickup.com/t/1k5v1m793x6) repairs. The new partition of a window used to go on with
+  the window, and to have the former one give its copy up, before its saved list of branches named the
+  branch. A node that crashed at that point came back without knowing that the partition had taken the
+  branch over. The partition asked the former one again and got the window as it was before the move.
+  The readings it had added itself were lost, although their source had been told that they were
+  processed.
+- **`holder-crash`** crashes only the node of the former partitions. It reproduces the defect
+  [Partition moves: Let a partition save that it gave a key away before it confirms the
+  forget](https://app.clickup.com/t/1k5v1m7946v) repairs. The former partition used to confirm that it
+  had given a branch up while what it had saved still held the branch: a window's list of branches
+  still named it, and a relay's saved rows still had its row. A node that crashed at that point came
+  back with an outdated copy. The new partition had settled the move and did not ask again, so the
+  partition change stayed open for as long as the branch lived.
 
-1. Every branch sends one reading, and the run holds while each partition of the window saves its
-   list and its windows on the one-second interval.
-2. The interval rises to an hour, so the next regular save of every list is an hour away.
-3. `ALTER PARAMETRIZER by_moved_key SET PARTITIONS 8`, and beta, gamma and delta send one reading
-   each. The run goes on when the source has confirmed them and `DESCRIBE PARAMETRIZER` shows that
-   partitions 4 and 7 took the three branches over and partitions 0 and 3 gave them up. alpha stays
-   silent in partition 2, so the change is still open.
-4. The interval falls back to one second, and every window saves at once.
-5. Every node is killed and started again from its own volume, as in [Cluster
-   Restart](#cluster-restart).
-6. Every branch sends the readings that complete its window. alpha moves with its first one, and the
-   run waits up to two minutes for the change to finish.
+`cluster-restart` runs on three nodes or, with `--nodes 1`, on one; `holder-crash` needs three. The
+domain `chaos_moved` installs `fixtures/moved-branch.plexus`: an acknowledged Kafka source feeds a
+materialized relay, which keeps the last reading of each branch, and a window that sums three readings
+per branch and names them, under a parametrizer with four partitions. Eight partitions place beta in
+partition 4 instead of 0, gamma and delta in 7 instead of 3 and alpha in 6 instead of 2, while acme
+stays in 1. A run sends its readings one burst (`fixtures/generate-moved-branch.jq`) at a time:
+
+1. Every branch sends one reading, and the run holds while every partition saves its list, its windows
+   and its rows on the one-second interval.
+2. `ALTER PARAMETRIZER by_moved_key SET PARTITIONS 8`. A new partition of the relay takes its rows
+   over at once, alpha's included, and the former partition gives them up once the new one saved them.
+   A new partition of the window takes a branch over when the branch's next reading arrives.
+3. beta, gamma and delta send one reading each. Partitions 4 and 7 of the window take the three
+   branches over and partitions 0 and 3 give them up. alpha stays silent in partition 2, so the change
+   is still open. The run goes on when the source has confirmed the readings and `DESCRIBE
+   PARAMETRIZER` shows that the windows and the rows moved.
+4. The nodes the fault names are killed and started again from their own volumes, and the run waits
+   until every partition says again what it holds.
+5. Every branch sends the readings that complete its window. alpha's window moves with its first one,
+   and the run waits up to two minutes for the change to finish.
 
 beta, gamma and delta send two readings more than their windows need, so a window that lost its
 earlier readings completes as well and shows which ones it holds.
+
+The partitions of the window start anew at the change, and save their lists one snapshot interval
+after that. The interval therefore decides which saves lie between the moves and the crash:
+
+- A `cluster-restart` run [keeps the two saves of a processor apart](#keeping-two-saves-apart). The
+  interval is an hour while the partition count changes and the windows move, so the next regular save
+  of every list is an hour away. It then falls back to one second, which saves every window and every
+  row, and the rows move.
+- A `holder-crash` run lets everything move between two saves of the former partitions. The interval
+  is two minutes from shortly before the change on. Within two minutes of the change the former
+  partitions save once more. The new ones save the rows they took over two minutes after it, and the
+  former ones then give theirs up. Only when the description shows that do beta, gamma and delta send
+  the readings that move their windows. The run fails as an injection failure when the node died four
+  minutes or more after the interval changed, because its partitions could have saved again by then.
+  `crash/timing.json` holds both times.
+
+A `holder-crash` run also keeps the former partitions and the new ones on different nodes:
+
+- The holder is `node-3`, or `node-2` when `node-3` leads the cluster, so its crash moves no
+  leadership and leaves the node the CLI talks to up. The run cordons the other two nodes while it
+  installs the graph and the holder while the partition count changes. It fails as an injection
+  failure unless `SHOW CLUSTER STATUS` puts the whole graph on the holder, and the owners
+  `DESCRIBE PARAMETRIZER` names put exactly the former partitions there before the crash and after it.
+- The unavailability timeout is two minutes, so no other node takes the former partitions over while
+  the holder is down, and each of them starts again from its own volume.
 
 The verdict is strict. `window-readings-expected.jq` derives each branch's results from the accepted
 readings, three at a time in sequence order, and `verify-ledger.sh` requires exactly those results,
 every field included. `window-readings-lost.jq` names the readings a window passed over: no result
 counted them, although one counted a later reading of the same branch. The verdict
-(`verify-moved-branch.jq`) names `window-results`, `readings-lost` with the event ids of those
-readings, and `change-unfinished` when the partition change did not finish. `moved-branch/` holds the
-accepted records, the expected and observed results, each interval change with every node's installed
-parameters, the description that showed the moves, the crash evidence, and the window's state and
-the parametrizer's description after the moves, before the crash, after the restart and at the end.
-`just test-chaos-moved-branch` checks the option rules, the record generator, the moves the run waits
-for, the expected results, the lost readings and the verdict without Docker.
+(`verify-moved-branch.jq`) names:
+
+| Symptom | When |
+| --- | --- |
+| `window-results` | The results are not exactly those the accepted readings produce |
+| `readings-lost` | A window passed readings over. The symptom lists their event ids |
+| `branches-returned` | A partition held more branches at any time after the crash than right before it. Its `held` counts only the branches the changed count places elsewhere, which it gives up and never takes back. The symptom lists those partitions with both counts |
+| `change-unfinished` | The partition change did not finish within two minutes of the last readings |
+
+`moved-branch/` holds the accepted records, the expected and observed results, each interval change
+with every node's installed parameters, the descriptions that showed the moves of the windows and the
+rows, `holdings.ndjson` with what every partition held right before the crash and in every description
+after it, the crash evidence, and the window's state and the parametrizer's description after the
+moves, before the crash, after the restart and at the end. A `holder-crash` run adds `placement/` with
+the chosen nodes, the cordons and the installed graph's owners. `just test-chaos-moved-branch` checks
+the option rules, the record generator, the moves the run waits for, the placement, when a crash comes
+in time, the expected results, the lost readings, the branches that came back and the verdict without
+Docker.
 
 ### Replaced Owner
 
@@ -5739,8 +5791,8 @@ verdict, without Docker.
 
 ### Keeping Two Saves Apart
 
-A processor saves the list of its branches one `RUNTIME_STATE_SNAPSHOT_INTERVAL` after its last save,
-as the interval stood then, while each branch's window saves on the interval in force. A run that
+A processor saves the list of its branches one `RUNTIME_STATE_SNAPSHOT_INTERVAL` after its last save
+or its start, as the interval stood then, while each branch's window saves on the interval in force. A run that
 raises the interval to an hour once the lists are saved, and lowers it again after its branches
 changed, therefore has every node save the newest windows while the next regular save of every list
 is still an hour away. A crash then finds the windows of after the change beside the lists of before
@@ -6401,9 +6453,9 @@ shards:
 | Shard | Entries, with budgets in minutes |
 | ---: | --- |
 | 1 | `mixed-seed-42` (seed 42, `preserve-quorum`, 30 minutes) 60; `baseline-1` 3; `baseline-3` 4; `cluster-restart-1` 6; `cluster-restart-3` 7; `stopped-intake-1` 10; `moved-branch` 15 |
-| 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `observed-handoff` 12 |
+| 2 | `mixed-seed-45` (seed 45, `temporary-quorum-loss`) 60; `relocated-chain` 15; `leader-crash-1` 6; `leader-crash-3` 7; `follower-crash` 5; `grown-topic` 12; `observed-handoff` 12 |
 | 3 | `mixed-seed-136` (seed 136, `temporary-quorum-loss`) 60; `ingestor-owner-crash` 6; `ingestor-instances-owner-crash` 7; `emitter-owner-crash` 5; `stale-follower` 4; `former-owner-restart` 10; `kept-connections-3` 15 |
-| 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `grown-topic` 12; `paused-endpoint-1` 12; `kept-connections-1` 12 |
+| 4 | `mixed-rotating-preserve` 60; `rolling-restart-1` 5; `rolling-restart-3` 7; `backup-1` 4; `backup-3` 4; `paused-endpoint-1` 12; `kept-connections-1` 12; `moved-branch-holder-crash` (`--fault holder-crash`) 15 |
 | 5 | `mixed-rotating-temporary` 60; `mixed-burst-loss-leader-peer` 15; `pause-resume` 14; `database-failure-node-volume` (`--fault node-volume`) 20 |
 | 6 | `partition-follower` 9; `partition-asymmetric` 7; `partition-leader` 7; `partition-quorum-loss` 8; `degraded-delay`, `degraded-jitter`, `degraded-random-loss`, `degraded-burst-loss`, `degraded-rate-limit`, `degraded-combined` 10 each; `paused-subscriber` 12; `state-defaults` 8; `stopped-poll-1` 10 |
 | 7 | `domain-time-1` 7; `domain-time-1-cluster-restart` 8; `domain-time-3` 7; `domain-time-3-cluster-restart` 10; `domain-time-3-voter-crash` 12; `domain-time-3-voter-pause` 20; `domain-time-3-voter-stop` 15; `paused-endpoint-3` 12; `stopped-poll-3` 12; `stopped-confirmations` 12 |
@@ -6488,6 +6540,14 @@ A few soak entries need explanation:
   developer worker, runs against the image of the base revision took up to 7 minutes 8 seconds, about
   four of them for the verifier self-check that a suite runs once for every entry. The first runs on
   the CI worker against the image of the fix measure it again.
+- **`moved-branch-holder-crash`.** The chaos reproduction of [Partition moves: Let a partition save
+  that it gave a key away before it confirms the forget](https://app.clickup.com/t/1k5v1m7946v), so a
+  partition that brings a moved branch back when its server restarts cannot return unnoticed. It
+  joins shard 4, one of the lightest, with 15 minutes. On a loaded developer worker, a run against
+  an image that still has the defect takes about twelve minutes, more than four of them for the
+  verifier self-check that a suite runs once for every entry, and two for a partition change that
+  cannot finish there. The first runs on the CI worker against the image of the fix measure it
+  again.
 - **`replaced-owner`.** The chaos reproduction of [Keep a former owner's last list of branches in its
   own time as owner](https://app.clickup.com/t/1k5v1m796fb), so a node that returns as a replica and
   takes its own outdated list of branches for the newest one cannot return unnoticed. It joins shard

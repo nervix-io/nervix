@@ -17,11 +17,14 @@
 
 use std::num::NonZeroUsize;
 
-use nervix_interconnect::{PartitionClaimOutcome, PartitionClaimStep};
+use nervix_interconnect::{PartitionClaimOutcome, PartitionReleaseTime};
 use nervix_models::StateInspectionBranchSelection as Selection;
 
 use super::*;
-use crate::runtime::processor_partition_moves::HolderKeyRequest;
+use crate::runtime::{
+    partition_holdings::HolderReply,
+    processor_partition_moves::{HolderKeyRequest, HolderStep},
+};
 
 /// Waits until a job waits for a data-path permit of the executor, as a branch whose batch found
 /// every permit held does.
@@ -229,14 +232,16 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
     until_a_batch_waits_for_the_data_class(&executor).await;
     // Nothing waits for a key released at rest, so its busy branch goes on and the claimant is
     // refused at once.
-    let (response, refused) = oneshot::channel();
+    let (reply, refused) = HolderReply::channel();
     processor
         .commands
         .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
             epoch: transition.epoch,
             key: alpha.clone(),
-            step: PartitionClaimStep::ReleaseAtRest,
-            response,
+            step: HolderStep::Release {
+                time: PartitionReleaseTime::AtRest,
+                reply,
+            },
         }))
         .await
         .expect("the processor takes the claimant's release at rest");
@@ -249,14 +254,16 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         "a branch at work is not released at rest, found {refused:?}"
     );
     until_inspected(&processor, &[alpha.clone(), beta.clone()]).await;
-    let (response, released) = oneshot::channel();
+    let (reply, released) = HolderReply::channel();
     processor
         .commands
         .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
             epoch: transition.epoch,
             key: alpha.clone(),
-            step: PartitionClaimStep::Release,
-            response,
+            step: HolderStep::Release {
+                time: PartitionReleaseTime::WorkFinished,
+                reply,
+            },
         }))
         .await
         .expect("the processor takes the claimant's release");

@@ -44,9 +44,9 @@ use nervix_interconnect::{
     BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
     BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
     BranchPlaceMode, BranchPublicationRequest, BranchTableEntryWire, BranchTablePageRequest,
-    BranchTablePublication, HeldBranchTable, PartitionClaimOutcome, PartitionClaimStep,
-    PartitionClaimSubject, PoolClass, ReleasedBranch, ReleasedKey, RemoteOperationFailure,
-    RemoteOperationSubject, RuntimeStateKind,
+    BranchTablePublication, HeldBranchTable, PartitionClaimOutcome, PartitionClaimSubject,
+    PartitionReleaseTime, PartitionTransitionAnswer, PoolClass, ReleasedBranch, ReleasedKey,
+    RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
     ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind,
@@ -66,7 +66,7 @@ use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,
     PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
     branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
-    partition_claims::{PartitionClaimError, UnitPartitionTransition},
+    partition_claims::{ForgetPage, PartitionClaimError, UnitPartitionTransition},
     partition_holdings::HoldingsTracker,
 };
 use crate::{
@@ -79,6 +79,15 @@ use crate::{
 
 type BranchMap = GenericHashMap<BranchKey, BranchTableEntry, ahash::RandomState, DefaultSharedPtr>;
 
+/// What the partition that takes a key over asks of the one that holds it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PartitionClaimStep {
+    /// Drain the key's branch and describe its lifetime, which the holder keeps until the forget.
+    Release,
+    /// Drop the key, whose lifetime the claimant has stored.
+    Forget,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct BranchTableEntry {
     pub(super) incarnation: u64,
@@ -87,12 +96,6 @@ pub(super) struct BranchTableEntry {
     /// the branch. The branch stays here at least until then. Only an owner in a partition
     /// transition reads it.
     pending_forget: Option<Unit>,
-}
-
-/// A key that a partition's table names, and the unit it belongs to.
-pub(super) struct KeyInUse {
-    pub(super) unit: Unit,
-    pub(super) key: BranchKey,
 }
 
 /// The owner's immutable publication. Only the owner constructs its next value.
@@ -1285,58 +1288,6 @@ impl Runtime {
         self.viewed_branch_incarnation(&subject, key)
     }
 
-    /// The partition of the current count whose table names `key`, with the key as that table keeps
-    /// it, for a unit that holds the key's state outside its partition.
-    ///
-    /// Under an inherited count the key keeps the origin it was last seen with, and only an origin
-    /// of the current epoch says where it belongs now. A table this node does not know, and a
-    /// branch that drains, name nothing.
-    pub(super) fn partition_using_key(
-        &self,
-        domain: &DomainName,
-        transition: &UnitPartitionTransition,
-        key: &BranchKey,
-    ) -> Option<KeyInUse> {
-        let inherited = transition.current.is_inherited();
-        let units = if inherited {
-            transition.current.units()
-        } else {
-            vec![transition.current.unit_of(&Some(key.clone())).ok()?]
-        };
-        for unit in units {
-            let subject = BranchPartitionSubject {
-                domain: domain.clone(),
-                parametrizer: transition.parametrizer.clone(),
-                unit,
-                epoch: transition.epoch,
-            };
-            let Ok(service) = self.branch_partition_service(&subject) else {
-                continue;
-            };
-            let view = service.view.load();
-            if view.owner.as_ref() != Some(&service.scheduled_owner) {
-                continue;
-            }
-            let Some((stored, entry)) = view.branches.get_key_value(key) else {
-                continue;
-            };
-            if entry.draining {
-                continue;
-            }
-            let current = match stored.inherited_origin() {
-                Some(origin) => origin.epoch == transition.epoch,
-                None => !inherited,
-            };
-            if current {
-                return Some(KeyInUse {
-                    unit,
-                    key: stored.clone(),
-                });
-            }
-        }
-        None
-    }
-
     /// The lifetime of `key`'s branch as this node's own table names it, for a task that is ending
     /// and waits for no owner any more.
     ///
@@ -2000,7 +1951,7 @@ impl Runtime {
             return Ok(FormerPartitionForget::Withheld);
         }
         let claim = service.claim_from(holder);
-        self.request_partition_step(&claim, key, PartitionClaimStep::Forget)
+        self.request_partition_forget(&claim, &ForgetPage::of(key, holder))
             .await?;
         if let Some(owner) = service.owner.lock().await.as_mut()
             && let Some(entry) = owner.table.branches.get_mut(key)
@@ -2119,7 +2070,7 @@ impl Runtime {
         }
         let claim = service.claim_from(holder);
         let outcome = self
-            .request_partition_step(&claim, key, PartitionClaimStep::Release)
+            .request_partition_release(&claim, key, PartitionReleaseTime::WorkFinished)
             .await
             .map_err(failed)?;
         match outcome {
@@ -2235,7 +2186,7 @@ impl Runtime {
         subject: &PartitionClaimSubject,
         key: Option<BranchKey>,
         step: PartitionClaimStep,
-    ) -> Result<PartitionClaimOutcome, RemoteOperationFailure> {
+    ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
         let failure_subject = RemoteOperationSubject::Entity {
             domain: subject.domain.clone(),
             entity: subject.entity.clone(),
@@ -2264,10 +2215,10 @@ impl Runtime {
             // its partition. Refusing would hold back the claimant's record until its node retires
             // the transition too.
             return Ok(match step {
-                PartitionClaimStep::Release | PartitionClaimStep::ReleaseAtRest => {
-                    PartitionClaimOutcome::NotHeld
+                PartitionClaimStep::Release => {
+                    PartitionTransitionAnswer::Claim(PartitionClaimOutcome::NotHeld)
                 }
-                PartitionClaimStep::Forget => PartitionClaimOutcome::Forgotten,
+                PartitionClaimStep::Forget => PartitionTransitionAnswer::Forgotten,
             });
         };
         let placed_in = transition.unit.current.unit_of(&Some(key.clone())).ok();
@@ -2275,10 +2226,14 @@ impl Runtime {
             return Err(RemoteOperationFailure::not_ready(failure_subject));
         }
         let _backup_publication = self.backup_publication(&subject.domain);
-        let (outcome, change) = match step {
-            // A lifetime entry holds no work, so it is always at rest.
-            PartitionClaimStep::Release | PartitionClaimStep::ReleaseAtRest => owner.release(&key),
-            PartitionClaimStep::Forget => (PartitionClaimOutcome::Forgotten, owner.forget(&key)),
+        let (answer, change) = match step {
+            PartitionClaimStep::Release => {
+                let (outcome, change) = owner.release(&key);
+                (PartitionTransitionAnswer::Claim(outcome), change)
+            }
+            PartitionClaimStep::Forget => {
+                (PartitionTransitionAnswer::Forgotten, owner.forget(&key))
+            }
         };
         if matches!(step, PartitionClaimStep::Forget) && change.is_some() {
             self.observe_owned_branch_removed(&subject.domain, &partition.parametrizer, &key, None);
@@ -2286,13 +2241,16 @@ impl Runtime {
         // A released branch is stored even when this release changes nothing, since the one that
         // did may have failed to store it.
         if change.is_some()
-            || matches!(outcome, PartitionClaimOutcome::Released { .. })
+            || matches!(
+                answer,
+                PartitionTransitionAnswer::Claim(PartitionClaimOutcome::Released { .. })
+            )
             || !service.claim_steps_are_settled(owner, self)
         {
             self.settle_claim_step(&service, owner, change.as_ref())
                 .await?;
         }
-        Ok(outcome)
+        Ok(answer)
     }
 
     /// Store the registry of `owner` and offer it to the partition's replicas, unless it is stored as

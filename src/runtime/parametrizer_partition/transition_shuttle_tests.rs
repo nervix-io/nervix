@@ -22,7 +22,10 @@
 use std::num::NonZeroU16;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_interconnect::{PartitionTransitionAnswer, PartitionTransitionRequest};
+use nervix_interconnect::{
+    PartitionCatalogKey, PartitionReleaseTime, PartitionTransitionAnswer,
+    PartitionTransitionRequest,
+};
 use nervix_model_harness::shuttle::{check_interleavings, check_pct, check_random};
 use nervix_models::{DomainStatus, ResolvedParametrizerPartitions};
 
@@ -142,19 +145,26 @@ fn a_leaving_partition_answers_its_claimant(
             panic!("the partition refused its claimant's catalog: {catalog:?}");
         };
         assert!(shard.keys.is_empty() && shard.next.is_none());
-        for (step, outcome) in [
-            (PartitionClaimStep::Release, PartitionClaimOutcome::NotHeld),
-            (PartitionClaimStep::Forget, PartitionClaimOutcome::Forgotten),
-        ] {
-            let answer = runtime
-                .answer_partition_transition(PartitionTransitionRequest::Claim {
-                    subject: subject.clone(),
-                    key: BranchKey::to_remote_key(&Some(key.clone())),
-                    step,
-                })
-                .await;
-            assert_eq!(answer, Ok(PartitionTransitionAnswer::Claim(outcome)));
-        }
+        let released = runtime
+            .answer_partition_transition(PartitionTransitionRequest::Release {
+                subject: subject.clone(),
+                key: BranchKey::to_remote_key(&Some(key.clone())),
+                time: PartitionReleaseTime::WorkFinished,
+            })
+            .await;
+        assert_eq!(
+            released,
+            Ok(PartitionTransitionAnswer::Claim(
+                PartitionClaimOutcome::NotHeld
+            ))
+        );
+        let forgotten = runtime
+            .answer_partition_transition(PartitionTransitionRequest::Forget {
+                subject,
+                keys: vec![PartitionCatalogKey::from(&key)],
+            })
+            .await;
+        assert_eq!(forgotten, Ok(PartitionTransitionAnswer::Forgotten));
         retiring.await.assured(MODEL_TASK_JOINS);
 
         let guard = service.owner.lock().await;
@@ -250,7 +260,7 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
                         let mut guard = service.owner.lock().await;
                         let owner = guard.as_mut().assured(OWNED);
                         match step {
-                            PartitionClaimStep::Release | PartitionClaimStep::ReleaseAtRest => {
+                            PartitionClaimStep::Release => {
                                 owner.release(&claimed);
                             }
                             PartitionClaimStep::Forget => {

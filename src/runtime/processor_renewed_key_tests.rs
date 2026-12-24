@@ -29,6 +29,31 @@ use crate::runtime::{
 /// The lifetime of the branch the claimant's partition took over.
 const MOVED: u64 = 4;
 
+impl RepartitionedUnit {
+    /// Names this node the owner of the unit's checkpoints, as a schedule does for the node that
+    /// runs the unit. A release then describes what the branch it gives away remembered.
+    fn own_checkpoints(&self) {
+        let node = named::<ClusterNodeName>("node-1");
+        let owner = &self.fixture.template.owner;
+        self.runtime.publish_unit_state_assignment(
+            DomainNodeUnitRef::new(owner.node.clone().in_domain(&self.domain), owner.unit),
+            ScheduledStateAssignment {
+                identity: ScheduledStateIdentity {
+                    schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
+                    inferencer_model: None,
+                    wasm_state_generations: None,
+                },
+                checkpoint_owners: Some(CheckpointOwners {
+                    primary: Some(node.clone()),
+                    executors: BTreeSet::from([node]),
+                    replicas: BTreeSet::new(),
+                }),
+                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+            },
+        );
+    }
+}
+
 /// The former partition's unit of a parametrizer that follows a topic which grew from four
 /// partitions to eight. It still runs the branch of `beta`, whose window holds one row of latency
 /// 10. The claimant's partition took that branch over, and its unit has yet to ask for the state.
@@ -94,12 +119,9 @@ impl FormerUnit {
         );
         former.replace(0, []);
 
+        unit.own_checkpoints();
         let held = OpenBranch {
-            key: Some(inherited_tenant_key(
-                "beta",
-                1,
-                PartitionEpochNumber::FIRST,
-            )),
+            key: Some(inherited_tenant_key("beta", 1, PartitionEpochNumber::FIRST)),
             incarnation: MOVED,
             latency: 10,
         };
@@ -132,6 +154,26 @@ impl FormerUnit {
         renewed
     }
 
+    /// Lets the branch of another key of the former partition end, and waits until the unit has
+    /// compared its branches with the table. A unit does that whenever a key left its partition.
+    async fn another_key_leaves(&self) {
+        let another = inherited_tenant_key("gamma", 1, self.unit.transition.epoch);
+        let lifetime = self
+            .former
+            .place(&another, Timestamp::from_unix_nanos(3_000))
+            .await;
+        let left = lifetime
+            .checked_add(1)
+            .expect("the partition decided a few branches only");
+        self.former
+            .publish(left, [(another, lifetime, BranchDecisionKind::Remove)]);
+        // The unit looks at a changed table before it takes a command.
+        self.processor
+            .checkpoint()
+            .await
+            .expect("the processor checkpoints its branches");
+    }
+
     /// Hands the unit the placed record, as a row of `latency`, and tells it what the lookup of its
     /// key finds: this unit alone has a branch of it.
     async fn hand_older_record(&self, latency: i64) -> AckCompletion {
@@ -157,7 +199,10 @@ impl FormerUnit {
     async fn claim_moved_branch(&self) {
         let released = self
             .unit
-            .answer_claimant(&self.processor, &self.beta, PartitionClaimStep::Release)
+            .answer_claimant(&self.processor, &self.beta, |reply| HolderStep::Release {
+                time: PartitionReleaseTime::WorkFinished,
+                reply,
+            })
             .await;
         let Ok(PartitionClaimOutcome::Released {
             key: ReleasedKey::Branch(moved),
@@ -173,11 +218,11 @@ impl FormerUnit {
         );
         let forgotten = self
             .unit
-            .answer_claimant(&self.processor, &self.beta, PartitionClaimStep::Forget)
+            .answer_claimant(&self.processor, &self.beta, HolderStep::Forget)
             .await;
         assert!(
-            matches!(forgotten, Ok(PartitionClaimOutcome::Forgotten)),
-            "{forgotten:?}"
+            forgotten.is_ok(),
+            "the unit forgets the branch it gave away"
         );
     }
 
@@ -204,16 +249,13 @@ impl FormerUnit {
 }
 
 /// The former partition names the key anew before the older record has reached the unit. The branch
-/// that moved stays until its claimant has it: only the older record's own branch is new here.
+/// that moved stays until its claimant has it, although the unit compares its branches with its
+/// partition's table meanwhile.
 #[nervix_primitives::test]
 async fn a_moved_branch_waits_for_its_claimant_once_its_former_partition_names_the_key_anew() {
     let former = FormerUnit::start().await;
     former.place_older_record().await;
-    former
-        .processor
-        .checkpoint()
-        .await
-        .expect("the unit compares its branches with the changed table");
+    former.another_key_leaves().await;
     former.claim_moved_branch().await;
     former.processor.stop().await;
 }

@@ -206,7 +206,7 @@ async fn an_offered_key_moves_without_a_record_and_is_forgotten_once_a_stored_li
 /// The first repeated offer stores the lifecycle once for every key the unit took over.
 #[nervix_primitives::test]
 async fn one_stored_lifecycle_settles_every_key_the_unit_took_over() {
-    let [first, second] = keys_in_forget_order();
+    let [first, second] = [tenant("beta"), tenant("zeta")];
     let (unit, _partition) = unit_using(&[&first, &second]);
     let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
     for key in [&first, &second] {
