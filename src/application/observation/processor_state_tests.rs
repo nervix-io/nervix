@@ -221,6 +221,10 @@ fn an_owner_still_restoring_its_branches_refuses_the_read_as_not_ready() {
             StateInspectionRejection::UnknownTable,
         ),
         (
+            ProcessorStatePageError::Unlisted,
+            StateInspectionRejection::NotReady,
+        ),
+        (
             ProcessorStatePageError::Unapplied,
             StateInspectionRejection::NotReady,
         ),

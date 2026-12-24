@@ -969,6 +969,8 @@ pub(super) enum FollowedBranch {
 pub(super) enum BranchOwnershipError {
     #[error("the scheduled parametrizer partition is not available")]
     Unavailable,
+    #[error("this node has no table of the partition yet")]
+    TablePending,
     #[error("the key does not belong to the scheduled parametrizer partition")]
     WrongPartition,
     #[error("the parametrizer's declared limit does not fit this node")]
@@ -1332,7 +1334,8 @@ impl Runtime {
 
     /// Read the installed unit's one immutable branch view when a follower has only its unit and
     /// a branch fingerprint. A committed operation can recover a key from this view after its own
-    /// local handle was lost; it must never infer a branch from that missing handle.
+    /// local handle was lost; it must never infer a branch from that missing handle. The refusal
+    /// tells a partition whose table is still to come from one this node has not installed.
     pub(super) fn branch_partition_view_for_unit(
         &self,
         domain: &DomainName,
@@ -1341,7 +1344,7 @@ impl Runtime {
     ) -> error_stack::Result<StdArc<BranchTableView>, BranchOwnershipError> {
         self.installed_partition_service(domain, parametrizer, unit)?
             .followed_view()
-            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))
+            .ok_or_else(|| Report::new(BranchOwnershipError::TablePending))
     }
 
     /// The announcements of the table that the owner of one partition has yet to send this node, or

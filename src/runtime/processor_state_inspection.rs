@@ -476,6 +476,11 @@ pub(crate) enum ProcessorStatePageError {
     Branch,
     #[error("the unit has not restored its branches")]
     Unrestored,
+    /// A page waits for the tables that list its unit's branches before it takes any memory. One of
+    /// them is missing again, because a move has put another partition in place since. The page can
+    /// go back to its wait.
+    #[error("a partition that lists the unit's branches has no table here yet")]
+    Unlisted,
     #[error("this node has not applied the graph the read was planned under")]
     Unapplied,
     #[error("the graph node keeps no such state table")]

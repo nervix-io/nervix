@@ -41,7 +41,7 @@ use crate::{
         session_service::SessionServiceImpl,
     },
     runtime::{
-        ProcessorStateTableFilter,
+        ProcessorStatePageError, ProcessorStateTableFilter,
         state_inspection_exchange::stream_state_table_page,
         state_table_filter::CompiledStateTableFilter,
         state_table_read::{
@@ -69,6 +69,20 @@ pub(super) struct PageAsk {
     pub(super) rows: NonZeroUsize,
     pub(super) bytes: u32,
     pub(super) time: PageTime,
+}
+
+/// Why an attempt at a page of a unit this node keeps has brought no page.
+enum NoPage {
+    /// A move has put another partition in the place of one whose branches the page was about to
+    /// walk, and the table of that one has yet to arrive. The page goes back to its wait.
+    Unsettled,
+    Refused(StateInspectionRejection),
+}
+
+impl From<StateInspectionRejection> for NoPage {
+    fn from(reason: StateInspectionRejection) -> Self {
+        Self::Refused(reason)
+    }
 }
 
 /// A page of a unit this node keeps, and how the node looks for its rows.
@@ -128,22 +142,31 @@ impl SessionServiceImpl {
             copies: ask.source.copies,
         };
         let page = async {
-            let placed = match self.settled_unit(read).await {
-                Ok(placed) => placed,
-                Err(refusal) => return Ok(Err(refusal)),
-            };
-            let page = &KeptPage {
-                query,
-                search,
-                ask,
-                placed: &placed,
-            };
-            within_owner_page_shares(executor, share, |page_executor| async move {
-                let attempt = progress.begin(&page_executor);
-                self.unit_page(attempt.executor(), page, reply, progress)
-                    .await
-            })
-            .await
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let placed = match self.settled_unit(read).await {
+                    Ok(placed) => placed,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let page = &KeptPage {
+                    query,
+                    search,
+                    ask,
+                    placed: &placed,
+                };
+                let attempted =
+                    within_owner_page_shares(executor, share, |page_executor| async move {
+                        let attempt = progress.begin(&page_executor);
+                        self.unit_page(attempt.executor(), page, reply, progress)
+                            .await
+                    })
+                    .await?;
+                match attempted {
+                    Ok(page) => return Ok(Ok(page)),
+                    Err(NoPage::Refused(refusal)) => return Ok(Err(refusal)),
+                    Err(NoPage::Unsettled) => {}
+                }
+            }
         };
         let page = progress.answer_of(page, ask.time.begins_by).await;
         self.note_examined(
@@ -248,7 +271,7 @@ impl SessionServiceImpl {
         page: &KeptPage<'_>,
         reply: StateTableReply,
         progress: &ReadProgress,
-    ) -> Result<StateTablePage, StateInspectionRejection> {
+    ) -> Result<StateTablePage, NoPage> {
         let KeptPage {
             query,
             search,
@@ -304,8 +327,15 @@ impl SessionServiceImpl {
         {
             Ok(page) => Ok(page),
             Err(error) => {
+                if let ProcessorStatePageError::Unlisted = error.current_context() {
+                    tracing::debug!(
+                        error = %format_args!("{error:#}"),
+                        "a page waits for a branch table again"
+                    );
+                    return Err(NoPage::Unsettled);
+                }
                 let reason = StateInspectionRejection::from(error.current_context());
-                Err(inspection_refusal(error, reason))
+                Err(inspection_refusal(error, reason).into())
             }
         }
     }
@@ -394,33 +424,39 @@ impl SessionServiceImpl {
             partitioning: request.partitioning,
             copies: request.copies,
         };
-        let placed = match self.settled_unit(read).await {
-            Ok(placed) => placed,
-            Err(reason) => return Err(self.page_refusal(reason, planned).await),
-        };
-        let placed = &placed;
         let executor = self.inner.runtime.inspection_executor();
         let max_bytes = u64::from(request.max_bytes);
         let reply = RemoteStateTableReply::new(request.preferred_body_bytes, request.max_bytes);
         let reply = StateTableReply::Remote(reply);
         let share = reply.initial_share(executor, self.requested_rows(request), max_bytes);
-        let streamed = within_owner_page_shares(executor, share, |page_executor| async move {
-            let attempt = progress.begin(&page_executor);
-            let page = self
-                .requested_page(attempt.executor(), request, placed, time, reply, progress)
-                .await;
-            match page {
-                Ok(page) => {
-                    Ok(stream_state_table_page(attempt.executor(), Ok(page), max_bytes).await)
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let placed = match self.settled_unit(read).await {
+                Ok(placed) => placed,
+                Err(reason) => return Err(self.page_refusal(reason, planned).await),
+            };
+            let placed = &placed;
+            let streamed = within_owner_page_shares(executor, share, |page_executor| async move {
+                let attempt = progress.begin(&page_executor);
+                let page = self
+                    .requested_page(attempt.executor(), request, placed, time, reply, progress)
+                    .await;
+                match page {
+                    Ok(page) => {
+                        Ok(stream_state_table_page(attempt.executor(), Ok(page), max_bytes).await)
+                    }
+                    Err(missing) => Err(missing),
                 }
-                Err(reason) => Err(reason),
+            })
+            .await;
+            match streamed {
+                Ok(Ok(streamed)) => return Ok(streamed),
+                Ok(Err(NoPage::Refused(reason))) => {
+                    return Err(self.page_refusal(reason, planned).await);
+                }
+                Ok(Err(NoPage::Unsettled)) => {}
+                Err(refusal) => return Err(owner_page_refusal(refusal).into()),
             }
-        })
-        .await;
-        match streamed {
-            Ok(Ok(streamed)) => Ok(streamed),
-            Ok(Err(reason)) => Err(self.page_refusal(reason, planned).await),
-            Err(refusal) => Err(owner_page_refusal(refusal).into()),
         }
     }
 
@@ -446,7 +482,7 @@ impl SessionServiceImpl {
         time: PageTime,
         reply: StateTableReply,
         progress: &ReadProgress,
-    ) -> Result<StateTablePage, StateInspectionRejection> {
+    ) -> Result<StateTablePage, NoPage> {
         let state = self.inner.consensus.current_runtime_state().await;
         let entity = request.table.entity();
         let tables = self
@@ -458,14 +494,14 @@ impl SessionServiceImpl {
         let query = tables.query(&request.domain, columns, request.where_clause.clone());
         if query.schema != request.schema || query.partitions.partitioning() != request.partitioning
         {
-            return Err(StateInspectionRejection::NotReady);
+            return Err(StateInspectionRejection::NotReady.into());
         }
         if !tables
             .scheduled
             .placed()
             .unit_executes_on(request.unit, self.inner.consensus.local_node_id())
         {
-            return Err(StateInspectionRejection::OwnerUnavailable);
+            return Err(StateInspectionRejection::OwnerUnavailable.into());
         }
         let search = self.table_search(&query)?;
         let ask = PageAsk {

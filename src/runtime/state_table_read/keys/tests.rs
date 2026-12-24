@@ -183,27 +183,26 @@ fn a_stored_key_of_another_schema_is_refused() {
     }
 }
 
-/// A slot has room for the beginning of a key. A longer key keeps the rest beside its slot, and a
-/// stopped domain can have stored millions of them.
+/// A slot only points to the bytes its key sorts by, which are as many as the key is long. A stopped
+/// domain can have stored millions of keys, so those bytes are charged beside the slots.
 #[test]
-fn a_stored_copy_is_charged_for_what_its_long_keys_keep() {
-    const LENGTH: usize = 1_000;
+fn a_stored_copy_is_charged_for_the_bytes_its_keys_sort_by() {
     let slots = StoredBranches::slot_bytes(2).assured("two slots are addressable");
-    let charged = |names: [&str; 2]| {
-        let keys = names.map(tenant);
+    for length in [1_u32, 48, 1_000] {
+        let keys = ["a", "b"].map(|letter| tenant(&letter.repeat(length.arch_into())));
         let copy = ordered(&keys.each_ref().map(Some)).assured("each key has the order's schema");
-        copy.memory.bytes()
-    };
-    assert_eq!(charged(["acme", "beta"]), slots);
-
-    let long = ["a", "b"].map(|letter| letter.repeat(LENGTH));
-    let beside_slots = charged([&long[0], &long[1]])
-        .checked_sub(slots)
-        .assured("the slots stay charged");
-    assert!(
-        (1_900..2_100).contains(&beside_slots),
-        "two keys of {LENGTH} bytes keep about as many beside their slots: {beside_slots}"
-    );
+        let beside_slots = copy
+            .memory
+            .bytes()
+            .checked_sub(slots)
+            .assured("the slots stay charged");
+        // Each key adds the end of its text, a count of its owners and what rounds both up.
+        let texts = u64::from(length) * 2;
+        assert!(
+            (texts + 1..=texts + 48).contains(&beside_slots),
+            "two keys of {length} bytes keep about as many beside their slots: {beside_slots}"
+        );
+    }
 }
 
 /// The first `count` tenants that `partitions` places in `unit`.
@@ -374,6 +373,18 @@ impl AwaitedPage {
             .await;
     }
 
+    /// Why the page finds no tables to walk.
+    fn refused(&self) -> Report<ProcessorStatePageError> {
+        let table = table();
+        let read = self.read(&table);
+        let runtime = &self.node.runtime;
+        runtime
+            .table_branches(read.read_unit(), read.placed)
+            .and_then(|branches| branches.published(runtime, &read, &self.node.node))
+            .err()
+            .assured("a table the page walks is missing")
+    }
+
     /// Checks that the page comes to the branches of `tenants` in the tables its node shows, and to
     /// no other.
     pub(super) fn assert_comes_to(&self, tenants: &[String]) {
@@ -507,6 +518,32 @@ async fn a_page_waits_for_the_table_of_the_partition_that_is_there_now() {
     page.assert_comes_to(&page.moving[..1]);
 }
 
+/// A page waits for the tables first and for its memory afterwards. A move can put another partition
+/// in place between the two. The page then says that a table is missing, so it goes back to its wait
+/// and is not refused, and it comes to the branches of the table that arrives.
+#[nervix_primitives::test]
+async fn a_page_whose_table_is_gone_after_its_wait_waits_for_the_next_one() {
+    let page = AwaitedPage::taken_over();
+    page.install(AwaitedPage::FORMER).replace(1, []);
+    page.install(AwaitedPage::CURRENT).replace(1, []);
+    timeout(PATIENCE, page.follow())
+        .await
+        .assured("the node shows both tables");
+
+    let current = page.install(AwaitedPage::CURRENT);
+    assert!(matches!(
+        page.refused().current_context(),
+        ProcessorStatePageError::Unlisted
+    ));
+    let mut followed = pin!(page.follow());
+    assert!(futures_util::poll!(followed.as_mut()).is_pending());
+    current.replace(1, [(tenant(&page.moving[0]), 1)]);
+    timeout(PATIENCE, followed)
+        .await
+        .assured("the node shows the table of the partition it has now");
+    page.assert_comes_to(&page.moving[..1]);
+}
+
 /// Waiting brings no table of a partition this node has not installed. A page asks for the branches
 /// at once then, so that its reader learns what is missing, or reads what a stopped domain stored.
 #[nervix_primitives::test]
@@ -515,6 +552,10 @@ async fn a_page_waits_for_no_partition_its_node_has_not_installed() {
     timeout(PATIENCE, page.follow())
         .await
         .assured("the node follows neither partition");
+    assert!(matches!(
+        page.refused().current_context(),
+        ProcessorStatePageError::Unrestored
+    ));
 
     let stopped = TableNode::without_partition(Runtime::default(), ModelKind::Relay, "events");
     let table = table();

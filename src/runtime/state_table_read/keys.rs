@@ -39,7 +39,7 @@ use crate::{
     runtime::{
         BranchKey, RelayPartitioning, Runtime,
         branch_key_order::{BranchKeyOrder, BranchSortKey, KeyEdge, KeyRange},
-        parametrizer_partition::{BranchTableView, BranchWalk, WalkedBranch},
+        parametrizer_partition::{BranchOwnershipError, BranchTableView, BranchWalk, WalkedBranch},
         partition_holdings::UnitHoldings,
         processor_state_inspection::{ProcessorStatePageError, memory as page_memory},
     },
@@ -678,14 +678,23 @@ impl DividedBranches {
         units
     }
 
+    /// The table that this node shows of partition `unit`. The page has waited until the node showed
+    /// it, but a move can have put another partition in place since.
     fn view(
         &self,
         runtime: &Runtime,
         domain: &DomainName,
         unit: Unit,
     ) -> ReadResult<StdArc<BranchTableView>> {
-        runtime
-            .branch_partition_view_for_unit(domain, &self.parametrizer, unit)
-            .change_context(ProcessorStatePageError::Unrestored)
+        let missing = match runtime.branch_partition_view_for_unit(domain, &self.parametrizer, unit)
+        {
+            Ok(view) => return Ok(view),
+            Err(missing) => missing,
+        };
+        let refused = match missing.current_context() {
+            BranchOwnershipError::TablePending => ProcessorStatePageError::Unlisted,
+            _ => ProcessorStatePageError::Unrestored,
+        };
+        Err(missing.change_context(refused))
     }
 }

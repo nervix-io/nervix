@@ -509,8 +509,8 @@ impl SessionServiceImpl {
 /// The typed refusal an inspection reports when a unit's owner could not read or count its state.
 /// A continuation position of another kind of row is stale. A unit task this node no longer runs,
 /// or a branch task that could not answer, leaves the owner unavailable. A processor still
-/// restoring its branches, a node that has not applied the graph the read was planned under, or a
-/// page the node could not admit or gather, is not ready yet.
+/// restoring its branches, a node that has not applied the graph the read was planned under or has
+/// yet to get a branch table, or a page the node could not admit or gather, is not ready yet.
 impl From<&ProcessorStatePageError> for StateInspectionRejection {
     fn from(error: &ProcessorStatePageError) -> Self {
         match error {
@@ -520,6 +520,7 @@ impl From<&ProcessorStatePageError> for StateInspectionRejection {
             }
             ProcessorStatePageError::NoSuchTable => Self::UnknownTable,
             ProcessorStatePageError::Unrestored
+            | ProcessorStatePageError::Unlisted
             | ProcessorStatePageError::Unapplied
             | ProcessorStatePageError::Stored
             | ProcessorStatePageError::Admission
