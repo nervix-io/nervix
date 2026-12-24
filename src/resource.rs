@@ -46,7 +46,7 @@ use tar::{
 use tokio::io::AsyncReadExt;
 use tracing::warn;
 
-use crate::node_files::{NodeFile, NodeFileOperation as Op, NodeFiles};
+use crate::node_files::{NodeFile, NodeFileOperation as Op, NodeFileReader, NodeFiles};
 
 mod settings;
 pub use settings::{
@@ -71,6 +71,78 @@ pub struct ResourceStore {
     /// The node's handle on the files it owns, which every storage operation of the store runs
     /// through.
     files: NodeFiles,
+}
+
+/// A file in an installed resource version, with the owning node's storage fault handler.
+pub(crate) struct ResourceContentFile {
+    path: PathBuf,
+    files: NodeFiles,
+}
+
+impl ResourceContentFile {
+    #[cfg(test)]
+    pub(crate) fn unowned(path: PathBuf) -> Self {
+        Self {
+            path,
+            files: NodeFiles::unowned(),
+        }
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) async fn metadata(&self) -> io::Result<fs::Metadata> {
+        self.files
+            .attempt_async(
+                NodeFile::ResourceContent,
+                Op::Inspect,
+                tokio::fs::metadata(&self.path),
+            )
+            .await
+    }
+
+    pub(crate) async fn open_async(&self) -> io::Result<NodeFileReader<tokio::fs::File>> {
+        let file = self
+            .files
+            .attempt_async(
+                NodeFile::ResourceContent,
+                Op::Open,
+                tokio::fs::File::open(&self.path),
+            )
+            .await?;
+        Ok(self.files.reader(NodeFile::ResourceContent, file))
+    }
+
+    fn open_file(&self) -> io::Result<fs::File> {
+        self.files.attempt(NodeFile::ResourceContent, Op::Open, || {
+            fs::File::open(&self.path)
+        })
+    }
+
+    pub(crate) fn open(&self) -> io::Result<NodeFileReader<fs::File>> {
+        Ok(self
+            .files
+            .reader(NodeFile::ResourceContent, self.open_file()?))
+    }
+
+    /// Uses the file length as a size hint, as `fs::read` does. A failed size hint is observed
+    /// before it is discarded.
+    pub(crate) fn read_all(&self) -> io::Result<Vec<u8>> {
+        let file = self.open_file()?;
+        let size = self
+            .files
+            .attempt(NodeFile::ResourceContent, Op::Inspect, || file.metadata())
+            .map_or(0, |metadata| {
+                usize::try_from(metadata.len()).unwrap_or(usize::MAX)
+            });
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(size)?;
+        self.files
+            .reader(NodeFile::ResourceContent, file)
+            .read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
 }
 
 /// Per-version disk bounds applied independently to the staged archive and extracted tree.
@@ -1215,6 +1287,21 @@ impl ResourceStore {
     ) -> Result<PathBuf, Report<ResourceStoreError>> {
         let relative = sanitize_relative_path(path)?;
         Ok(self.content_root(id).join(relative))
+    }
+
+    pub(crate) fn resolve_content_file(
+        &self,
+        id: &ResourceId,
+        path: &str,
+    ) -> Result<ResourceContentFile, Report<ResourceStoreError>> {
+        Ok(ResourceContentFile {
+            path: self.resolve_content_path(id, path)?,
+            files: self.files.clone(),
+        })
+    }
+
+    pub(crate) fn node_files(&self) -> &NodeFiles {
+        &self.files
     }
 
     fn resource_root(&self, id: &ResourceId) -> PathBuf {
