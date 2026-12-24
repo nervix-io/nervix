@@ -407,7 +407,7 @@ async fn then_server_process_cluster_describe_parametrizer_contains(
     parametrizer: String,
     #[step] step: &Step,
 ) {
-    let lines = expected_describe_lines(world, step);
+    let lines = listed_lines(world, step);
     wait_for_describe_parametrizer(
         world,
         &duration,
