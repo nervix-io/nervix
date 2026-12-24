@@ -2269,7 +2269,10 @@ retries on the admission loop's half-second cadence, or sooner when the committe
 state changes. It reads current admitted state on each attempt and retains the last successful
 schedule as its predecessor. A repeated failure remains visible; retry does not turn it into a
 successful command outcome, change its classification, or require a new configuration command.
-Successful installation ends the retry cadence, and shutdown ends a pending retry wait.
+Successful installation ends the retry cadence, and shutdown ends a pending retry wait. An
+application that failed because another node did not do its part is logged once and not retried on
+this cadence: the supervisor
+[waits for the other node's part](./command-completion.md#waiting-for-another-nodes-part).
 
 Resource planning checks the committed lookup key and codec, generator materialized source,
 output parametrization and route construction, and WASM guest-state generation before runtime

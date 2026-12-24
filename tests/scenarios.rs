@@ -270,6 +270,7 @@ mod ingestor_intake;
 mod ingestor_payload;
 mod ingestor_rate_limit;
 mod inherited_partitions;
+mod installation_waits;
 mod kafka_metadata;
 mod kafka_producers;
 mod licensing;
@@ -25979,6 +25980,7 @@ async fn maintenance_passes(world: &ScenarioWorld, node: &str) -> Vec<f64> {
         "membership",
         "archive_retention",
         "restore_staging",
+        "runtime_installation",
     ] {
         nervix_primitives::task::consume_budget().await;
         let count = world
