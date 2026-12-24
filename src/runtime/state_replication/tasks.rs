@@ -804,25 +804,15 @@ impl Runtime {
                 };
                 match synchronized {
                     Ok(revision) => {
-                        let dispatcher = runtime.inner.remote_dispatcher.load_full();
-                        if let Some(dispatcher) = dispatcher
-                            && let Err(error) = dispatcher
-                                .dispatch(
-                                    &primary_node,
-                                    Envelope::Control(
-                                        nervix_interconnect::ControlEnvelope::StateReplicationAck(
-                                            nervix_interconnect::StateReplicationAck {
-                                                placement: placement.to_remote(),
-                                                lineage: revision.lineage,
-                                                lsm: revision.lsm,
-                                            },
-                                        ),
-                                    ),
-                                )
-                                .await
-                        {
-                            warn!(node_id = %dispatcher.local_node_id(), error = %format_args!("{error:#}"), "failed to acknowledge replicated kafka offset snapshot");
-                        }
+                        runtime
+                            .acknowledge_replica_copy(
+                                &primary_node,
+                                &placement,
+                                revision,
+                                || state.acknowledged_revision().ok(),
+                                replica_told_to_stop(&shutdown_rx),
+                            )
+                            .await;
                     }
                     Err(error) => {
                         warn!(error = %format_args!("{error:#}"), "failed to sync replicated kafka offsets");
@@ -872,7 +862,7 @@ impl Runtime {
                 warn!(error = %format_args!("{error:#}"), "failed to read the stored replicated branch lifecycle");
             }
             runtime.say_ready_if_declined(&primary_node, &branch_lru);
-            let owner = RemoteStateOwner::new(runtime.clone(), primary_node);
+            let owner = RemoteStateOwner::new(runtime.clone(), primary_node, lifecycle.clone());
             let mut checkpoints = ReplicaBranchCheckpoints::default();
             let mut initial_sync_pending = true;
             loop {
@@ -948,25 +938,15 @@ impl Runtime {
                     .await;
                 match installed {
                     Ok(Some(revision)) => {
-                        let dispatcher = runtime.inner.remote_dispatcher.load_full();
-                        if let Some(dispatcher) = dispatcher
-                            && let Err(error) = dispatcher
-                                .dispatch(
-                                    &primary_node,
-                                    Envelope::Control(
-                                        nervix_interconnect::ControlEnvelope::StateReplicationAck(
-                                            nervix_interconnect::StateReplicationAck {
-                                                placement: materialized.placement().to_remote(),
-                                                lineage: revision.lineage,
-                                                lsm: revision.lsm,
-                                            },
-                                        ),
-                                    ),
-                                )
-                                .await
-                        {
-                            warn!(node_id = %dispatcher.local_node_id(), error = %format_args!("{error:#}"), "failed to acknowledge replicated materialized relay snapshot");
-                        }
+                        runtime
+                            .acknowledge_replica_copy(
+                                &primary_node,
+                                materialized.placement(),
+                                revision,
+                                || Some(materialized.current_revision()),
+                                replica_told_to_stop(&shutdown_rx),
+                            )
+                            .await;
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -1075,25 +1055,15 @@ impl Runtime {
                             );
                             continue;
                         }
-                        let dispatcher = runtime.inner.remote_dispatcher.load_full();
-                        if let Some(dispatcher) = dispatcher
-                            && let Err(error) = dispatcher
-                                .dispatch(
-                                    &primary_node,
-                                    Envelope::Control(
-                                        nervix_interconnect::ControlEnvelope::StateReplicationAck(
-                                            nervix_interconnect::StateReplicationAck {
-                                                placement: state.placement.to_remote(),
-                                                lineage: snapshot.lineage,
-                                                lsm: snapshot.lsm,
-                                            },
-                                        ),
-                                    ),
-                                )
-                                .await
-                        {
-                            warn!(node_id = %dispatcher.local_node_id(), error = %format_args!("{error:#}"), "failed to acknowledge replicated branch-aggregated state snapshot");
-                        }
+                        runtime
+                            .acknowledge_replica_copy(
+                                &primary_node,
+                                &state.placement,
+                                snapshot.revision(),
+                                || Some(state.current_revision()),
+                                replica_told_to_stop(&shutdown_rx),
+                            )
+                            .await;
                     }
                     Ok(None) => {}
                     Err(error) => {

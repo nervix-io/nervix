@@ -44,6 +44,7 @@ use crate::{
 
 mod batches;
 mod clock_events;
+mod cluster_status;
 mod command_reports;
 mod connect_options;
 mod decimals;
@@ -1106,6 +1107,7 @@ fn command_outcome(disposition: CommandDisposition, subscription: bool) -> Comma
         drop_report: None,
         stop_report: None,
         state_change: None,
+        cluster_status: None,
     }
 }
 

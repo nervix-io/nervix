@@ -141,6 +141,9 @@ impl StateOwner for InProcessOwner {
         }
         Ok(self.runtime.branch_checkpoint_listing(lifecycle, after))
     }
+
+    /// No interconnect joins the two runtimes, so nothing carries an acknowledgement.
+    fn acknowledge(&self, _placement: &RuntimeStatePlacement, _revision: CheckpointRevision) {}
 }
 
 #[nervix_primitives::test]
