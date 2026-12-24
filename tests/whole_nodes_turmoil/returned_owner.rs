@@ -6,7 +6,8 @@
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
 //! - **Owns.** The graph whose WASM processor saves its guest's state after every record, its
-//!   placement on two nodes, and the plan that loses the acknowledgement of one checkpoint.
+//!   placement on two nodes, how these part and come back together, and the plan that loses the
+//!   acknowledgement of one checkpoint.
 //! - **Depends on.** The whole-node fixture's faults, the harness controls of gossip and of a
 //!   replica's acknowledgements, the checked-in counting guest, and client sessions.
 //! - **Must not know.** How a replica acknowledges a copy or what the owner records of it.
@@ -332,6 +333,27 @@ impl CheckpointCounts {
             failed: count("failed checkpoints")?,
         })
     }
+
+    /// Waits for at most `bound` until the owner reports these counts. When it does not, `missing`
+    /// says what did not happen, and the error adds what the owner reported last.
+    async fn wait(self, session: &Client, bound: Duration, missing: String) -> io::Result<()> {
+        let mut latest = None;
+        let reported = timeout(bound, async {
+            loop {
+                consume_budget().await;
+                let read = Self::read(session).await;
+                if let Ok(counts) = &read
+                    && *counts == self
+                {
+                    return;
+                }
+                latest = Some(read);
+                sleep(POLL).await;
+            }
+        })
+        .await;
+        reported.map_err(|_| io::Error::other(format!("{missing} within {bound:?}: {latest:?}")))
+    }
 }
 
 /// Waits for at most `bound` until the owner counts `replica`'s copy of the newest checkpoint, the
@@ -342,25 +364,24 @@ pub(super) async fn wait_until_confirmed(
     ordinal: &str,
     bound: Duration,
 ) -> io::Result<()> {
-    let mut latest = None;
-    let confirmed = timeout(bound, async {
-        loop {
-            consume_budget().await;
-            let read = CheckpointCounts::read(session).await;
-            if let Ok(CONFIRMED) = read {
-                return;
-            }
-            latest = Some(read);
-            sleep(POLL).await;
-        }
-    })
-    .await;
-    confirmed.map_err(|_| {
-        io::Error::other(format!(
-            "the owner did not learn within {bound:?} that {replica} holds the checkpoint of the \
-             {ordinal} record: {latest:?}"
-        ))
-    })
+    let missing = format!(
+        "the owner did not learn that {replica} holds the checkpoint of the {ordinal} record"
+    );
+    CONFIRMED.wait(session, bound, missing).await
+}
+
+/// Waits until `owner` has stored the newest checkpoint, the one of the `ordinal` record, and misses
+/// nothing but its replica's copy. An owner writes its states at an interval.
+pub(super) async fn wait_until_stored(
+    session: &Client,
+    owner: &str,
+    ordinal: &str,
+) -> io::Result<()> {
+    let missing = format!(
+        "{owner} did not report that the checkpoint of the {ordinal} record is stored and misses \
+         only its replica's copy"
+    );
+    UNCONFIRMED.wait(session, READY, missing).await
 }
 
 /// Sends one record of the tenant `acme` and waits until it is answered.

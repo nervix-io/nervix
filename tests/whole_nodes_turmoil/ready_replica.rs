@@ -7,9 +7,9 @@
 //! Outside the layer order: a harness. It may name any layer, and no product code may name it.
 //!
 //! - **Owns.** The plan in which a replica becomes ready again while its owner is away.
-//! - **Depends on.** The counting graph, its placement and its checkpoint counts of the
-//!   returned-owner check, the harness controls of what replicas take and the observation of what
-//!   owners heard, and client sessions.
+//! - **Depends on.** The returned-owner check's counting graph, with its two nodes and its
+//!   checkpoint counts, the harness controls of what replicas take, the observation of what owners
+//!   heard, and client sessions.
 //! - **Must not know.** How a replica says whether it takes copies, or what the owner records of it.
 
 use std::io;
@@ -17,7 +17,7 @@ use std::io;
 use meticulous::ResultExt as _;
 use nervix_client_core::Client;
 use nervix_interconnect::RuntimeStateKind;
-use nervix_models::{ClusterNodeName, DomainNodeRef, ModelKind};
+use nervix_models::{ClusterNodeName, DomainNodeRef, ModelKind, ModelName};
 use nervix_primitives::time::{sleep, timeout};
 use nervix_server::ConfiguredFaultInjection;
 
@@ -25,7 +25,7 @@ use super::{
     FaultRequest, NODES, READY, SemanticTrace, domain, mpsc,
     returned_owner::{
         CheckpointCounts, CountingNodes, RETURN_BOUND, SETTLE, UNCONFIRMED, publish,
-        wait_until_confirmed,
+        wait_until_confirmed, wait_until_stored,
     },
 };
 
@@ -60,7 +60,7 @@ pub(super) async fn ready_replica_plan(
         domain(),
         ModelKind::WasmProcessor,
         "counter"
-            .parse()
+            .parse::<ModelName>()
             .assured("the fixture's processor name is valid"),
     );
     timeout(
@@ -70,9 +70,10 @@ pub(super) async fn ready_replica_plan(
     .await
     .map_err(|_| {
         io::Error::other(format!(
-            "{owner} never heard that {replica} can't take the second record's checkpoint"
+            "{owner} never heard that {replica} can't take the counter's copies"
         ))
     })?;
+    wait_until_stored(session, owner, "second").await?;
     nodes.part(faults, pauses).await?;
     pauses.accept_state_replica_offers();
     // Whatever the replica does about it has time to fail while the owner is away.
