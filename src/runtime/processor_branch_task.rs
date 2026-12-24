@@ -212,14 +212,14 @@ pub(super) enum BranchActivityRecord {
 /// What tells a unit, and every question it asks about the branches of its batches, to end or to
 /// stop.
 #[derive(Clone)]
-struct UnitEnding {
+struct UnitEndSignals {
     /// Cancelled once a handover or the drop of the processor tells the unit to end.
     told_to_end: CancellationToken,
     /// The domain's shutdown, which is what tells the unit to stop.
     stop: watch::Receiver<bool>,
 }
 
-impl UnitEnding {
+impl UnitEndSignals {
     fn new(told_to_end: &CancellationToken, stop: &watch::Receiver<bool>) -> Self {
         Self {
             told_to_end: told_to_end.clone(),
@@ -260,13 +260,13 @@ enum ActivityStep {
 /// partition, and whether the unit had been told to end when it asked.
 struct ActivityQuestion<'a> {
     activity: ProcessorInputActivity<'a>,
-    ending: UnitEnding,
+    ending: UnitEndSignals,
     watched: Option<PartitionMoveWait>,
     ends: bool,
 }
 
 impl<'a> ActivityQuestion<'a> {
-    fn new(activity: ProcessorInputActivity<'a>, ending: UnitEnding) -> Self {
+    fn new(activity: ProcessorInputActivity<'a>, ending: UnitEndSignals) -> Self {
         Self {
             activity,
             ending,
@@ -392,7 +392,11 @@ impl OwedActivityReport {
     /// The branch holds the batch while the report waits, so a planned move that keeps the owner
     /// from recording it is waited out here, beside the unit's other work, until the move ends or
     /// the unit is told to end or to stop. Asking again then finds out where the report stands.
-    fn send(runtime: &Runtime, activity: &ProcessorInputActivity<'_>, ending: UnitEnding) -> Self {
+    fn send(
+        runtime: &Runtime,
+        activity: &ProcessorInputActivity<'_>,
+        ending: UnitEndSignals,
+    ) -> Self {
         let runtime = runtime.clone();
         let domain = activity.domain.clone();
         let parametrizer = activity.parametrizer.clone();
@@ -420,8 +424,14 @@ impl OwedActivityReport {
                         ActivityStep::Settled(record) => return record,
                         ActivityStep::Resting(mut partition_move) => {
                             nervix_primitives::select! {
-                                () = partition_move.ended() => {}
+                                biased;
                                 () = question.ending.ended() => {}
+                                () = nervix_primitives::expect_lint!(
+                                    nervix::lifecycle_call,
+                                    "a report waits here only when it meets a partition that is \
+                                     moving to another node",
+                                    partition_move.ended()
+                                ) => {}
                             }
                             question.watched = Some(partition_move);
                         }
