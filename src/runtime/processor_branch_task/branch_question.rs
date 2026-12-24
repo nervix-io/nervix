@@ -130,20 +130,21 @@ impl ProcessorNodeDispatchContext<'_> {
     }
 
     /// The lifetime of `key`'s branch in the current owner's table, read from that owner when this
-    /// node's copy does not name the branch, or nothing when the owner does not hold it either.
+    /// node's copy does not name the branch, or nothing when the owner does not hold it either. A
+    /// partition that gave the branch to the one that claims its key does not hold it any longer.
     async fn follow_owner(&self, parametrizer: &ParametrizerName, key: &BranchKey) -> Option<u64> {
         loop {
             nervix_primitives::task::consume_budget().await;
             if let Ok(Some(incarnation)) =
                 self.runtime_handle
-                    .followed_branch_incarnation(self.domain, parametrizer, key)
+                    .kept_branch_incarnation(self.domain, parametrizer, key)
             {
                 return Some(incarnation);
             }
             if self.ask_owner(parametrizer, key).await
                 && let Ok(decision) =
                     self.runtime_handle
-                        .followed_branch_incarnation(self.domain, parametrizer, key)
+                        .kept_branch_incarnation(self.domain, parametrizer, key)
             {
                 return decision;
             }

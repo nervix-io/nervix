@@ -242,6 +242,43 @@ async fn a_unit_told_to_stop_refuses_a_record_of_a_branch_that_no_table_has_name
         .expect("the fixture relay owner stops");
 }
 
+/// A partition lists a branch that it gave to the one claiming the key until that one has it forget
+/// the key. By then the branch is the other partition's, so such a list does not tell the unit where
+/// a record that no branch counts belongs. The unit asks the owner, and when that has no branch for
+/// the key, the record goes back to its source, which sends it to wherever the key is now.
+#[nervix_primitives::test]
+async fn a_unit_asks_about_an_uncounted_record_of_a_branch_its_partition_gave_away() {
+    let fixture = OpenWindowFixture::promoted();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    let mut owner = SilentOwner::beside(&runtime).await;
+    schedule_parametrizer(&runtime, &domain);
+    let acme = string_branch_key("tenant", "acme");
+    let key = acme.clone().expect("the fixture's branches have keys");
+    let partition = runtime.install_test_branch_partition(
+        &domain,
+        &named("by_tenant"),
+        Unit::SINGLE,
+        owner.node.clone(),
+        [(key.clone(), 3)],
+    );
+    partition.publish(2, [(key, 3, BranchDecisionKind::Release)]);
+    let output = fixture.start_output(&runtime, &domain);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
+    processor.restored_lifecycle().await;
+
+    let record = queue_record(&fixture, &input, &acme, 10).await;
+    owner.until_asked().await;
+    owner.answer_with(3, []);
+    assert_refused(record).await;
+    processor.stop().await;
+    output
+        .stop(TaskStopWait::Finish { report_after: WAIT })
+        .await
+        .expect("the fixture relay owner stops");
+}
+
 /// A unit that nobody told to stop keeps the record of a branch whose owner it cannot learn: it
 /// asks again for as long as that takes, and runs the record once it learns the owner.
 #[nervix_primitives::test]

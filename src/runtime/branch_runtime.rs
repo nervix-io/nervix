@@ -1438,7 +1438,7 @@ impl BranchExecutionRuntime {
         };
         // A draining branch still delivers what it has in motion.
         runtime
-            .followed_branch_incarnation(domain, parametrizer, branch_key)
+            .kept_branch_incarnation(domain, parametrizer, branch_key)
             .is_ok_and(|owner| owner != instances.incarnation_of(key))
     }
 
