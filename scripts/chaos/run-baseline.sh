@@ -351,8 +351,7 @@ while [[ "$#" -gt 0 ]]; do
                 || "${scenario}" == replaced-owner \
                 || "${scenario}" == observed-handoff || "${scenario}" == traded-keys \
                 || "${scenario}" == new-keys || "${scenario}" == paused-endpoint \
-                || "${scenario}" == paused-subscriber || "${scenario}" == crowded-relays \
-                || "${scenario}" == many-rows ]]; then
+                || "${scenario}" == paused-subscriber || "${scenario}" == crowded-relays ]]; then
                 record_count=180
                 overall_timeout=1200
             elif [[ "${scenario}" == stopped-requests ]]; then
@@ -364,6 +363,11 @@ while [[ "$#" -gt 0 ]]; do
             elif [[ "${scenario}" == state-defaults ]]; then
                 # The load, one record a second, outlasts the settle bound, which an image that
                 # refuses the default uses up. The final boundary ends the load early.
+                record_count=1000
+                overall_timeout=1200
+            elif [[ "${scenario}" == many-rows ]]; then
+                # The load, one record a second, outlasts the settle bound, which an image that
+                # loses the bursts uses up. The final boundary ends the load early.
                 record_count=1000
                 overall_timeout=1200
             elif [[ "${scenario}" == slow-replica ]]; then

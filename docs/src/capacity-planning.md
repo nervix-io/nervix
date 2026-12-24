@@ -408,10 +408,10 @@ The claim does not itself resize executor pools or memory budgets.
 - The node that sends a batch also limits its rows. It keeps a record of about 100 bytes for each
   row until the receiver has reported the row's outcome, and the records of one whole batch must fit
   its relay memory, one sixteenth of the node's memory by default. With 1 GiB that is about 600,000
-  rows. The rows of an ingestor in `MODE NO ACK` need a record too; only rows for a `DETACHED`
-  consumer need none. A batch with more rows than that never leaves the node: an ingestor in
-  `MODE NO ACK` loses it, and an acknowledged source sends it again in vain. Give a route that can
-  collect so many rows a smaller `MAX BATCH SIZE`.
+  rows. The rows of an ingestor in `MODE NO ACK` need a record too; rows handed to a `DETACHED`
+  consumer, and those it passes on, need none. A batch with more rows than that never leaves the
+  node: an ingestor in `MODE NO ACK` loses it, and an acknowledged source sends it again in vain.
+  Give a route that can collect so many rows a smaller `MAX BATCH SIZE`.
 - Stateful `MAX TIME`, `WIDTH`, and `STEP` trade history and aggregation coverage against retained
   entries, open windows, and buffered rows.
 - Ingestor `INSTANCES` trades ingestor parallelism against concurrent admission pressure. It does not

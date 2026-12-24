@@ -2067,8 +2067,9 @@ The parts of a batch share that one bound, because they go one after another wit
 delivery. A receiver grants a part only while it has room for the watches of its rows, and the
 watches of earlier rows return their room as those rows are reported. A node with little relay
 memory therefore takes a batch of very many rows about as fast as it reports them, and the bound has
-to leave time for that. When it passes between two parts, the admitted ones stay delivered. Only
-the other rows fail, and an ingestor that reads the whole batch again repeats the admitted rows too.
+to leave time for that. When it passes before the last part is admitted, the parts admitted until
+then stay delivered and only the other rows fail. An ingestor that then reads its whole batch again
+repeats the delivered rows too.
 
 A receiver keeps a granted delivery's reservation until the runtime has taken the batch in, and a
 relay owner's runtime takes a batch in only once its buffer has room. Two relay owners that fan out

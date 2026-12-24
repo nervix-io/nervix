@@ -47,6 +47,16 @@ mkdir -p "${artifact_dir}/results" "${artifact_dir}/fixtures"
 # shellcheck source=../many-rows-scenario.sh
 source "${chaos_dir}/many-rows-scenario.sh"
 
+# --- The baseline load ---------------------------------------------------------------------------
+
+# The baseline load sends one record a second until its fixture ends, and a run whose load has stopped
+# is not judged. So the fixture has to outlast the longest wait for the output, with two minutes for
+# what comes before and after it.
+load_records="$("${chaos_dir}/run-baseline.sh" --scenario many-rows --help \
+    | sed -n '/^  --records N/,/^  --artifacts/s/.*(default: \([0-9]*\)).*/\1/p')"
+((load_records >= many_rows_settle_bound + 120)) \
+    || fail "the baseline load ends after ${load_records:-no} records, too early for a wait of ${many_rows_settle_bound} seconds"
+
 # --- The bursts ----------------------------------------------------------------------------------
 
 ((many_rows_records > many_rows_describable)) \
