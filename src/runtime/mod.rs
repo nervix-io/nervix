@@ -501,7 +501,7 @@ pub(crate) use deduplicator_archive::{
     restored_keyspace_bytes,
 };
 use domain_clock::{
-    DomainCadenceOccurrence, DomainCadenceStart, LogicalDeadline,
+    DomainCadenceOccurrence, DomainCadenceStart, LogicalDeadline, PausedUnits,
     checked_add_duration_to_timestamp, wait_for_branch_deadline,
 };
 #[cfg(test)]
@@ -795,7 +795,7 @@ use test_fixtures::{
 pub(crate) use test_fixtures::{FilledCpuPlace, single_worker_executor};
 #[cfg(all(test, feature = "shuttle"))]
 pub(crate) use test_fixtures::{RowHolder, picked};
-pub(in crate::runtime) use unit_course::{BranchCourse, UnitCourse};
+pub(in crate::runtime) use unit_course::{BranchCourse, OwedResults, UnitCourse};
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,

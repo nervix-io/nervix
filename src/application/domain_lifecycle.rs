@@ -1660,15 +1660,15 @@ mod tests {
         );
     }
 
-    /// While the domain's units rest, a node with nothing but work in its graph is what the drain
-    /// waits for, and the report counts that work beside the rest.
+    /// While the domain's units rest, a node where a window or a guest still has something in hand is
+    /// what the drain waits for, and the report counts that beside the rest.
     #[test]
-    fn a_paused_drain_timeout_names_the_work_a_resting_domain_still_moves() {
+    fn a_paused_drain_timeout_names_what_resting_units_still_have_in_hand() {
         let mut reading = paused_reading(0);
         reading.rest = Some(DomainRestEnvelope {
-            graph_work: 3,
+            unit_work: 3,
             unparked_acks: 0,
-            relay_admissions: 12,
+            new_rows: 12,
         });
         let parts = PausedParts::from([(
             named::<ClusterNodeName>("node-1"),
@@ -1679,7 +1679,7 @@ mod tests {
         assert_eq!(
             report.current_context().to_string(),
             "timed out draining domain 'draining' on node 'node-1': 3 outstanding work item(s) \
-             (ingestors=0, generators=0, acknowledgements=0, emitter_buffers=0, graph_work=3)"
+             (ingestors=0, generators=0, acknowledgements=0, emitter_buffers=0, unit_work=3)"
         );
     }
 

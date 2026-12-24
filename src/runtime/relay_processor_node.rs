@@ -650,11 +650,14 @@ impl RelayProcessorNode {
     pub(super) fn leaves_due_results(&self, course: UnitCourse) -> bool {
         match &self.operation {
             RelayProcessorOperationNode::WindowProcessor { .. } => match course {
-                UnitCourse::RunsOn | UnitCourse::Ends => false,
+                UnitCourse::RunsOn | UnitCourse::Ends | UnitCourse::Dropped => false,
                 UnitCourse::Rests | UnitCourse::Replaced | UnitCourse::HandedOver => true,
             },
             RelayProcessorOperationNode::WasmProcessor { ack_map, .. } => match course {
-                UnitCourse::RunsOn | UnitCourse::Ends | UnitCourse::Replaced => false,
+                UnitCourse::RunsOn
+                | UnitCourse::Ends
+                | UnitCourse::Replaced
+                | UnitCourse::Dropped => false,
                 UnitCourse::Rests => ack_map.values().all(|input| input.acks.is_empty()),
                 UnitCourse::HandedOver => true,
             },

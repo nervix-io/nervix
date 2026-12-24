@@ -152,8 +152,7 @@ impl NewRowRoots {
 
     /// The acknowledgement set of one new row.
     pub(super) fn start(&self) -> AckSet {
-        let (acks, _unobserved) = AckSet::tracked_root(Arc::clone(&self.tracker));
-        acks
+        AckSet::new_row(&self.tracker)
     }
 }
 

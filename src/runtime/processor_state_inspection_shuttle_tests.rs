@@ -205,7 +205,7 @@ async fn branch_task(
     let mut buffer = ReordererOutputBuffer::default();
     let mut released = Vec::new();
     let mut events = HandledEvents::default();
-    let mut deferred = DeferredCommands::new();
+    let mut deferred = DeferredCommands::new(nervix_primitives::sync::CancellationToken::new());
     let mut receiving = true;
     let mut on_course = UnitCourse::observe(&mut course);
     let mut watching_course = true;

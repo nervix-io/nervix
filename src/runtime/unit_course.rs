@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** The courses a unit can be on, the publication that takes a course from the unit's
-//!   handle to its branches, and which changes of it a branch waits for.
+//!   handle to its branches, which changes of it a branch waits for, and whether a branch can owe a
+//!   result it left in its state.
 //! - **Depends on.** The vocabulary's kinds, and which of them start results as time passes.
 //! - **Must not know.** Which change a unit is part of, who decided it, or what a processor does with
 //!   a course.
@@ -35,11 +36,14 @@ pub(in crate::runtime) enum UnitCourse {
     Replaced,
     /// A move takes the unit to another node, whose task goes on from a copy of its state.
     HandedOver,
-    /// Nothing goes on from the unit's state, because a change drops the unit or keeps its state
-    /// under another identity. For a reorderer it ends the key its rows were admitted under: each
-    /// branch releases the rows it holds, in the order of that key, as soon as it sees the end or, at
-    /// the latest, as it stops, and every row that reaches it afterwards with its own batch.
+    /// Nothing goes on from the unit's state: the domain's next graph has no such unit, or a change
+    /// keeps its state under another identity. For a reorderer it ends the key its rows were admitted
+    /// under: each branch releases the rows it holds, in the order of that key, as soon as it sees the
+    /// end or, at the latest, as it stops, and every row that reaches it afterwards with its own batch.
     Ends,
+    /// The statement that drops the processor destroys the unit with all it holds, so nothing waits
+    /// any more for what one of its branches still sends.
+    Dropped,
 }
 
 impl UnitCourse {
@@ -50,6 +54,15 @@ impl UnitCourse {
             Self::Rests
         } else {
             Self::RunsOn
+        }
+    }
+
+    /// Whether a result that falls due in the unit can stay in its state on this course, for whoever
+    /// goes on from that state.
+    fn leaves_results(self) -> bool {
+        match self {
+            Self::Rests | Self::Replaced | Self::HandedOver => true,
+            Self::RunsOn | Self::Ends | Self::Dropped => false,
         }
     }
 
@@ -71,6 +84,57 @@ impl UnitCourse {
     /// The course the unit is on, marked as seen, so the branch wakes only for a later one.
     pub(in crate::runtime) fn observe(unit: &mut watch::Receiver<Self>) -> Self {
         *unit.borrow_and_update()
+    }
+
+    /// Waits until the unit is dropped, which never happens once its handle is gone without a drop.
+    pub(in crate::runtime) async fn until_dropped(unit: &mut watch::Receiver<Self>) {
+        let dropped = unit
+            .wait_for(|course| *course == Self::Dropped)
+            .await
+            .is_ok();
+        if !dropped {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Whether a branch can owe a result: one that fell due and that it left in its state instead of
+/// sending it, for whoever goes on from that state.
+///
+/// A branch that ends for good while it owes one sends it first, because nobody goes on from its
+/// state any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum OwedResults {
+    /// The branch sent whatever fell due.
+    Nothing,
+    /// A result can be due in the branch's state.
+    Possibly,
+}
+
+impl OwedResults {
+    /// What a branch can owe that has only just started: its state can come from a branch that left
+    /// a result in it.
+    pub(in crate::runtime) const fn of_a_new_branch() -> Self {
+        Self::Possibly
+    }
+
+    /// What the branch can owe from the moment it acts on `course`.
+    pub(in crate::runtime) fn acting_on(self, course: UnitCourse) -> Self {
+        if course.leaves_results() {
+            Self::Possibly
+        } else {
+            self
+        }
+    }
+
+    /// What the branch can owe while none of its timers is due on `course`. A `frozen` unit runs no
+    /// timer, so what falls due in it stays as well.
+    pub(in crate::runtime) fn without_a_due_timer(course: UnitCourse, frozen: bool) -> Self {
+        if frozen || course.leaves_results() {
+            Self::Possibly
+        } else {
+            Self::Nothing
+        }
     }
 }
 
@@ -186,6 +250,64 @@ mod tests {
 
         UnitCourse::Ends.publish(&unit);
         assert!(course.changed().now_or_never().is_none());
+    }
+
+    /// A branch can owe a result from the moment its unit leaves one, and still once the unit runs
+    /// on, until no timer of the branch is due any more. A new branch can owe one too.
+    #[test]
+    fn a_branch_can_owe_a_result_until_none_is_due_while_its_unit_sends_them() {
+        assert_eq!(
+            OwedResults::of_a_new_branch().acting_on(UnitCourse::RunsOn),
+            OwedResults::Possibly,
+            "a timer may still be due"
+        );
+
+        for (course, owed) in [
+            (UnitCourse::RunsOn, OwedResults::Nothing),
+            (UnitCourse::Ends, OwedResults::Nothing),
+            (UnitCourse::Dropped, OwedResults::Nothing),
+            (UnitCourse::Rests, OwedResults::Possibly),
+            (UnitCourse::Replaced, OwedResults::Possibly),
+            (UnitCourse::HandedOver, OwedResults::Possibly),
+        ] {
+            let settled = OwedResults::without_a_due_timer(course, false);
+            assert_eq!(settled, owed, "{course:?}");
+            assert_eq!(OwedResults::Nothing.acting_on(course), owed, "{course:?}");
+            assert_eq!(
+                OwedResults::without_a_due_timer(course, true),
+                OwedResults::Possibly,
+                "a frozen unit runs no timer on {course:?}"
+            );
+            // The unit runs on before the branch had time to send what it left.
+            assert_eq!(settled.acting_on(UnitCourse::RunsOn), owed, "{course:?}");
+        }
+    }
+
+    /// Whoever waits for the drop of a unit sleeps through every other course, finds a drop that came
+    /// before the wait, and keeps waiting for a unit whose handle went without one.
+    #[nervix_primitives::test]
+    async fn only_a_drop_ends_the_wait_for_one() {
+        let (unit, mut course) = watch::channel(UnitCourse::RunsOn);
+        UnitCourse::Ends.publish(&unit);
+        assert!(
+            UnitCourse::until_dropped(&mut course)
+                .now_or_never()
+                .is_none()
+        );
+
+        UnitCourse::Dropped.publish(&unit);
+        drop(unit);
+        UnitCourse::until_dropped(&mut course)
+            .now_or_never()
+            .assured("the unit was dropped before its handle went");
+
+        let (unit, mut course) = watch::channel(UnitCourse::Ends);
+        drop(unit);
+        assert!(
+            UnitCourse::until_dropped(&mut course)
+                .now_or_never()
+                .is_none()
+        );
     }
 
     /// A unit whose handle is gone publishes nothing any more, so its branch keeps the last course

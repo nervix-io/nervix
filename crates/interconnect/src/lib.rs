@@ -888,16 +888,16 @@ pub struct DomainDrainStatusEnvelope {
 /// What a node reads of a paused domain only while the domain's processor units rest.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DomainRestEnvelope {
-    /// What the domain's graph on the node has in hand between its intake and its emitters: batches
-    /// its relays hold or admitted during the reading, work of its graph nodes, and flushes they
-    /// owe. A message parked on `REQUIRED WAIT` is not part of it.
-    pub graph_work: u64,
+    /// What the units that start results as time passes, windows and WASM guests, have in hand on
+    /// the node: turns under way, what they collected or buffered, and flushes they owe. A message
+    /// that such a unit parked on `REQUIRED WAIT` is not part of it.
+    pub unit_work: u64,
     /// The outstanding acknowledgements, apart from those that only wait on `REQUIRED WAIT`.
     pub unparked_acks: u64,
-    /// Every batch the domain's relays on the node have admitted, as it stood before the rest of the
-    /// reading. It only tells whether two readings are the same: if they differ here, a batch entered
-    /// a relay between them.
-    pub relay_admissions: u64,
+    /// Every row that the domain's graph on the node ever started itself, as a window starts its
+    /// results. It only tells whether two readings are the same: if they differ here, such a row
+    /// started between them.
+    pub new_rows: u64,
 }
 
 impl DomainDrainStatusEnvelope {
@@ -909,17 +909,23 @@ impl DomainDrainStatusEnvelope {
             && self.buffered_emitter_messages == 0
     }
 
-    /// Whether nothing is on its way through the domain on the node while the domain's units rest.
-    /// Records that wait for a state on `REQUIRED WAIT` can be left.
+    /// Whether the paused domain's work in flight on the node is gone while the domain's units rest,
+    /// and none of those that start results as time passes has anything in hand to make one from.
     pub fn is_still(&self) -> bool {
         let Some(rest) = &self.rest else {
             return false;
         };
-        self.active_ingestors == 0
-            && self.active_generators == 0
-            && self.buffered_emitter_messages == 0
-            && rest.graph_work == 0
-            && rest.unparked_acks == 0
+        self.is_drained() && rest.unit_work == 0
+    }
+
+    /// Whether the node, whose units rest, holds a record that only waits for a state on
+    /// `REQUIRED WAIT`. The reading counts the acknowledgements that wait for nothing else first, so
+    /// one that ends while the node reads is never taken for one that waits.
+    pub fn holds_waiting_record(&self) -> bool {
+        let Some(rest) = &self.rest else {
+            return false;
+        };
+        self.outstanding_acks > rest.unparked_acks
     }
 }
 

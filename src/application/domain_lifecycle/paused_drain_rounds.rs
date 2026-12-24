@@ -14,16 +14,24 @@
 //! the domain runs one, they rest in the rounds that follow, and what they started before comes to
 //! its end.
 //!
-//! No node sees work that is on its way to another one, and the nodes read at different times: a
-//! result can leave a node before it reads and reach the next one after that one read. Two rounds in
-//! a row settle it. If neither shows anything in motion, and every node's relays admitted the same
-//! number of batches in both, nothing was in motion between them. A batch in motion at that moment
-//! would sit on some node. Either it reached a relay there after the node's first reading began,
-//! which the second one shows in the number, or the node had it in hand for the whole of the first.
-//! Every unit rests by then, so nothing starts afterwards either.
+//! A record can wait on `REQUIRED WAIT` for a state that only the result of a resting unit brings.
+//! One such record on any node sends the drain back to its first round at once, whatever else is
+//! still in motion, because that can wait behind the record.
 //!
-//! After the change one round is enough, because no rebuild follows that a result could run into.
-//! The same rounds follow a step that failed before its change applied.
+//! Otherwise a round of rest ends once no window or guest has anything in hand to make a result from,
+//! and the outcome of every record is known again, the results among them. It can miss a result,
+//! because a window answers for the rows it takes in before it starts a result from them, and the
+//! nodes read at different times: a result can reach a window behind its node's reading and fill it.
+//! Two rounds in a row settle that. Every node counts the rows that its part of the graph starts
+//! itself, as a window starts its results. If both rounds end with the same counts, no node started
+//! one between its two readings, and nothing was left that could. Every unit rests by then, so
+//! nothing starts afterwards either.
+//!
+//! After the change the units rest until every node announced a reading, which it does only once it
+//! applied the change: until then another node can still run the relays of the graph that ends. If a
+//! record is unfinished by then, the units run on until its outcome is known, as in the first round.
+//! No rebuild follows that a result could run into. The same rounds follow a step that failed before
+//! its change applied.
 
 #![cfg_attr(
     nervix_lint,
@@ -45,10 +53,10 @@ use super::{PausedPart, PausedParts};
 pub(super) enum PausedRound {
     /// The outcome of every record, while the domain's units run on.
     Release,
-    /// The end of everything in motion, while the domain's units rest.
+    /// The end of every result that the domain's units started, while they rest.
     Rest,
-    /// The outcome of every record, once every node applied the change. The units rest, because until
-    /// then another node can still run the relays of the graph that ends.
+    /// A reading, which shows that the node applied the change. The units rest, because until every
+    /// node did another one can still run the relays of the graph that ends.
     AfterChange,
 }
 
@@ -57,13 +65,13 @@ pub(super) enum PausedRound {
 pub(super) enum PausedRoundEnd {
     /// The outcome of every record is known.
     Released,
-    /// Nothing is in motion on any node, whose relays had admitted this many batches.
+    /// No unit has anything in hand to make a result from, and the outcome of every record is known,
+    /// where the graph on each node had started this many rows itself.
     Still {
-        relay_admissions: BTreeMap<ClusterNodeName, u64>,
+        new_rows: BTreeMap<ClusterNodeName, u64>,
     },
-    /// Nothing is in motion on any node but records that wait for a state on `REQUIRED WAIT`. A
-    /// result that a resting unit left can be the state they wait for.
-    AwaitsState,
+    /// A record is unfinished that can need what a resting unit left, so the units have to run on.
+    Unfinished,
 }
 
 impl PausedRound {
@@ -77,42 +85,43 @@ impl PausedRound {
 
     /// Whether a node's newest reading shows nothing that the round waits for.
     pub(super) fn is_done_by(self, part: &PausedPart) -> bool {
-        match part {
-            PausedPart::Read(status) => self.is_done_with(status),
-            PausedPart::Awaited | PausedPart::Unanswered => false,
-        }
-    }
-
-    fn is_done_with(self, status: &DomainDrainStatusEnvelope) -> bool {
+        let PausedPart::Read(status) = part else {
+            return false;
+        };
         match self {
             Self::Release => status.is_drained(),
             Self::Rest => status.is_still(),
-            Self::AfterChange => status.is_drained() || status.is_still(),
+            Self::AfterChange => true,
         }
     }
 
     /// What the newest readings of all nodes say together, or nothing while the round goes on.
     pub(super) fn end(self, parts: &PausedParts) -> Option<PausedRoundEnd> {
-        let mut relay_admissions = BTreeMap::new();
-        let mut awaits_state = false;
+        let mut is_over = true;
+        let mut is_drained = true;
+        let mut new_rows = BTreeMap::new();
         for (node, part) in parts {
+            is_over &= self.is_done_by(part);
             let PausedPart::Read(status) = part else {
-                return None;
+                continue;
             };
-            if !self.is_done_with(status) {
-                return None;
+            if self == Self::Rest && status.holds_waiting_record() {
+                return Some(PausedRoundEnd::Unfinished);
             }
-            awaits_state |= !status.is_drained();
+            is_drained &= status.is_drained();
             if let Some(rest) = &status.rest {
-                relay_admissions.insert(node.clone(), rest.relay_admissions);
+                new_rows.insert(node.clone(), rest.new_rows);
             }
         }
-        if awaits_state {
-            return Some(PausedRoundEnd::AwaitsState);
+        if !is_over {
+            return None;
+        }
+        if !is_drained {
+            return Some(PausedRoundEnd::Unfinished);
         }
         match self {
             Self::Release | Self::AfterChange => Some(PausedRoundEnd::Released),
-            Self::Rest => Some(PausedRoundEnd::Still { relay_admissions }),
+            Self::Rest => Some(PausedRoundEnd::Still { new_rows }),
         }
     }
 }
@@ -127,7 +136,7 @@ pub(super) struct PausedDrainRounds {
     /// Whether the change ends the state of such a processor. Nothing goes on from that state, so
     /// its units send what falls due in them until they end, and two rounds can always differ.
     ends_such_a_processor: bool,
-    /// What each node's relays had admitted when the previous round of rest ended.
+    /// How many rows the graph on each node had started when the previous round of rest ended.
     earlier: Option<BTreeMap<ClusterNodeName, u64>>,
 }
 
@@ -171,21 +180,18 @@ impl PausedDrainRounds {
     }
 
     /// The round that follows the one that ended with `ended`, or nothing once the drain is over.
-    ///
-    /// Units that run on can bring the state that waiting records need. After the change that is safe
-    /// once a round ended, because every node announced a reading then, and so applied the change.
     pub(super) fn after(&mut self, ended: PausedRoundEnd) -> Option<PausedRound> {
         match ended {
             PausedRoundEnd::Released => self.ends_at_rest.then_some(PausedRound::Rest),
-            PausedRoundEnd::AwaitsState => {
+            PausedRoundEnd::Unfinished => {
                 self.earlier = None;
                 Some(PausedRound::Release)
             }
-            PausedRoundEnd::Still { relay_admissions } => {
-                if self.ends_such_a_processor || self.earlier.as_ref() == Some(&relay_admissions) {
+            PausedRoundEnd::Still { new_rows } => {
+                if self.ends_such_a_processor || self.earlier.as_ref() == Some(&new_rows) {
                     return None;
                 }
-                self.earlier = Some(relay_admissions);
+                self.earlier = Some(new_rows);
                 Some(PausedRound::Rest)
             }
         }
@@ -199,30 +205,56 @@ mod tests {
 
     use super::{super::super::test_fixtures::named, *};
 
-    /// What a node announces while its units rest: `graph_work` in hand, `unparked` records without
-    /// an outcome, `parked` ones that wait for a state, and `admitted` batches in all.
-    fn resting(graph_work: u64, unparked: u64, parked: u64, admitted: u64) -> PausedPart {
-        PausedPart::Read(DomainDrainStatusEnvelope {
-            active_ingestors: 0,
-            active_generators: 0,
-            outstanding_acks: unparked + parked,
-            buffered_emitter_messages: 0,
-            emitter_publishing: Vec::new(),
-            rest: Some(DomainRestEnvelope {
-                graph_work,
-                unparked_acks: unparked,
-                relay_admissions: admitted,
-            }),
-        })
+    /// What a node announces while its units rest.
+    #[derive(Clone, Copy, Default)]
+    struct Reading {
+        /// What the windows and guests have in hand.
+        unit_work: u64,
+        /// The records in motion, whose outcome is open.
+        moving: u64,
+        /// The records that only wait for a state.
+        waiting: u64,
+        /// The messages that emitters hold.
+        emitting: u64,
+        /// The rows that the graph on the node ever started itself.
+        new_rows: u64,
     }
 
-    fn parts(first: PausedPart, second: PausedPart) -> PausedParts {
-        PausedParts::from([(named("node-1"), first), (named("node-2"), second)])
+    impl Reading {
+        /// A node with nothing left, whose graph had started `new_rows` rows itself.
+        fn still(new_rows: u64) -> Self {
+            Self {
+                new_rows,
+                ..Self::default()
+            }
+        }
+
+        fn announced(self) -> PausedPart {
+            PausedPart::Read(DomainDrainStatusEnvelope {
+                active_ingestors: 0,
+                active_generators: 0,
+                outstanding_acks: self.moving + self.waiting,
+                buffered_emitter_messages: self.emitting,
+                emitter_publishing: Vec::new(),
+                rest: Some(DomainRestEnvelope {
+                    unit_work: self.unit_work,
+                    unparked_acks: self.moving,
+                    new_rows: self.new_rows,
+                }),
+            })
+        }
+    }
+
+    fn parts(first: Reading, second: PausedPart) -> PausedParts {
+        PausedParts::from([
+            (named("node-1"), first.announced()),
+            (named("node-2"), second),
+        ])
     }
 
     fn still(first: u64, second: u64) -> PausedRoundEnd {
         PausedRoundEnd::Still {
-            relay_admissions: BTreeMap::from([(named("node-1"), first), (named("node-2"), second)]),
+            new_rows: BTreeMap::from([(named("node-1"), first), (named("node-2"), second)]),
         }
     }
 
@@ -230,69 +262,134 @@ mod tests {
         NodeRef::new(kind, named::<nervix_models::ModelName>(name))
     }
 
-    /// A round of rest goes on while any node has work in hand or a record in motion, and until every
-    /// node announced a reading. Afterwards it says what the relays had admitted.
+    /// A round of rest goes on while a window has something in hand, a record is in motion or an
+    /// emitter holds a message, on any node, and until every node announced a reading. Afterwards it
+    /// says how many rows each node had started.
     #[test]
-    fn a_round_of_rest_ends_once_nothing_moves_on_any_node() {
+    fn a_round_of_rest_ends_once_nothing_is_left_on_any_node() {
         let round = PausedRound::Rest;
-        for moving in [
-            resting(1, 0, 0, 8),
-            resting(0, 1, 0, 8),
-            resting(0, 1, 1, 8),
-            PausedPart::Awaited,
-            PausedPart::Unanswered,
-        ] {
-            assert_eq!(round.end(&parts(resting(0, 0, 0, 5), moving)), None);
+        let busy = [
+            Reading {
+                unit_work: 1,
+                ..Reading::still(8)
+            },
+            Reading {
+                moving: 1,
+                ..Reading::still(8)
+            },
+            Reading {
+                emitting: 1,
+                ..Reading::still(8)
+            },
+        ];
+        for part in busy.map(Reading::announced) {
+            assert_eq!(round.end(&parts(Reading::still(5), part)), None);
+        }
+        for part in [PausedPart::Awaited, PausedPart::Unanswered] {
+            assert_eq!(round.end(&parts(Reading::still(5), part)), None);
         }
         assert_eq!(
-            round.end(&parts(resting(0, 0, 0, 5), resting(0, 0, 0, 8))),
+            round.end(&parts(Reading::still(5), Reading::still(8).announced())),
             Some(still(5, 8))
         );
     }
 
-    /// Records that only wait for a state are nothing in motion. They are told apart from a domain
-    /// that is still, because the state can be a result that a resting unit left.
+    /// A record can wait for the very result that a resting window left, and everything else can wait
+    /// behind that record: batches that queue at a consumer it blocks, or a node that has yet to
+    /// answer. So the round ends at once, whatever it still waits for elsewhere.
     #[test]
-    fn a_round_of_rest_tells_records_that_wait_for_a_state_apart() {
-        assert_eq!(
-            PausedRound::Rest.end(&parts(resting(0, 0, 2, 5), resting(0, 0, 0, 8))),
-            Some(PausedRoundEnd::AwaitsState)
-        );
-        assert_eq!(
-            PausedRound::Rest.end(&parts(resting(0, 0, 2, 5), resting(1, 0, 0, 8))),
-            None
-        );
-    }
-
-    /// While the units run on, and after the change applied, the outcome of every record is all a
-    /// round waits for.
-    #[test]
-    fn the_other_rounds_end_with_the_outcome_of_every_record() {
-        for round in [PausedRound::Release, PausedRound::AfterChange] {
+    fn a_record_that_waits_for_a_state_ends_a_round_of_rest_whatever_else_moves() {
+        let waiting = Reading {
+            waiting: 1,
+            ..Reading::still(5)
+        };
+        let busy = Reading {
+            unit_work: 2,
+            moving: 3,
+            emitting: 1,
+            ..Reading::still(8)
+        };
+        for other in [
+            Reading::still(8).announced(),
+            busy.announced(),
+            PausedPart::Awaited,
+            PausedPart::Unanswered,
+        ] {
             assert_eq!(
-                round.end(&parts(resting(0, 1, 0, 5), resting(0, 0, 0, 8))),
-                None
-            );
-            assert_eq!(
-                round.end(&parts(resting(3, 0, 0, 5), resting(0, 0, 0, 8))),
-                Some(PausedRoundEnd::Released)
+                PausedRound::Rest.end(&parts(waiting, other)),
+                Some(PausedRoundEnd::Unfinished)
             );
         }
+        let waiting_among_others = Reading { waiting: 1, ..busy };
+        assert_eq!(
+            PausedRound::Rest.end(&parts(Reading::still(5), waiting_among_others.announced())),
+            Some(PausedRoundEnd::Unfinished)
+        );
     }
 
-    /// Units that run on can still bring the state a record waits for, so their round goes on. Units
-    /// that rest after the change can't, so theirs ends and says so.
+    /// While the units run on, one of them can still bring the state a record waits for, so the first
+    /// round waits for that record too. It waits for nothing that has no record behind it: a window
+    /// can always have something in hand then.
     #[test]
-    fn a_round_after_the_change_does_not_wait_for_a_state_that_resting_units_leave() {
-        let waiting = parts(resting(0, 0, 1, 5), resting(0, 0, 0, 8));
-        assert_eq!(PausedRound::Release.end(&waiting), None);
+    fn the_first_round_ends_with_the_outcome_of_every_record() {
+        let round = PausedRound::Release;
+        for open in [
+            Reading {
+                moving: 1,
+                ..Reading::still(8)
+            },
+            Reading {
+                waiting: 1,
+                ..Reading::still(8)
+            },
+            Reading {
+                emitting: 1,
+                ..Reading::still(8)
+            },
+        ] {
+            assert_eq!(round.end(&parts(Reading::still(5), open.announced())), None);
+        }
+        let busy_window = Reading {
+            unit_work: 3,
+            ..Reading::still(8)
+        };
         assert_eq!(
-            PausedRound::AfterChange.end(&waiting),
-            Some(PausedRoundEnd::AwaitsState)
+            round.end(&parts(Reading::still(5), busy_window.announced())),
+            Some(PausedRoundEnd::Released)
         );
+    }
+
+    /// Once every node announced a reading, every node applied the change, and no unit has to rest any
+    /// longer. A record that is unfinished by then may need them, whether it waits for a state or
+    /// moves: a flush that some other record blocks can hold it up.
+    #[test]
+    fn a_round_after_the_change_ends_once_every_node_applied_it() {
+        let round = PausedRound::AfterChange;
+        for part in [PausedPart::Awaited, PausedPart::Unanswered] {
+            assert_eq!(round.end(&parts(Reading::still(5), part)), None);
+        }
+        for unfinished in [
+            Reading {
+                moving: 1,
+                ..Reading::still(8)
+            },
+            Reading {
+                waiting: 1,
+                ..Reading::still(8)
+            },
+        ] {
+            assert_eq!(
+                round.end(&parts(Reading::still(5), unfinished.announced())),
+                Some(PausedRoundEnd::Unfinished)
+            );
+        }
+        let busy_window = Reading {
+            unit_work: 3,
+            ..Reading::still(8)
+        };
         assert_eq!(
-            PausedRound::AfterChange.end(&parts(resting(0, 0, 1, 5), resting(0, 1, 0, 8))),
-            None
+            round.end(&parts(Reading::still(5), busy_window.announced())),
+            Some(PausedRoundEnd::Released)
         );
     }
 
@@ -318,16 +415,16 @@ mod tests {
     /// A new leader can find records in a pause whose step failed before its change applied. If they
     /// wait for a result that a resting window leaves, only a window that runs on ends the wait.
     #[test]
-    fn a_drain_after_the_change_lets_the_units_run_on_for_records_that_wait_for_a_state() {
+    fn a_drain_after_the_change_lets_the_units_run_on_for_unfinished_records() {
         let mut rounds = PausedDrainRounds::after_change();
         assert_eq!(
-            rounds.after(PausedRoundEnd::AwaitsState),
+            rounds.after(PausedRoundEnd::Unfinished),
             Some(PausedRound::Release)
         );
         assert_eq!(rounds.after(PausedRoundEnd::Released), None);
     }
 
-    /// The units rest until two rounds in a row saw the same admissions on every node.
+    /// The units rest until two rounds in a row counted the same rows on every node.
     #[test]
     fn a_domain_with_a_window_rests_until_two_rounds_agree() {
         let window = processor(ModelKind::WindowProcessor, "totals");
@@ -342,10 +439,10 @@ mod tests {
         assert_eq!(rounds.after(still(6, 9)), None);
     }
 
-    /// Records that wait for a state let the units run on again, and what an earlier round of rest
-    /// saw counts no more after that.
+    /// Unfinished records let the units run on again, and what an earlier round of rest counted says
+    /// nothing after that.
     #[test]
-    fn records_that_wait_for_a_state_let_the_units_run_on_again() {
+    fn unfinished_records_let_the_units_run_on_again() {
         let guest = processor(ModelKind::WasmProcessor, "scored");
         let mut rounds = PausedDrainRounds::before_change([&guest], &[]);
         assert_eq!(
@@ -354,7 +451,7 @@ mod tests {
         );
         assert_eq!(rounds.after(still(5, 8)), Some(PausedRound::Rest));
         assert_eq!(
-            rounds.after(PausedRoundEnd::AwaitsState),
+            rounds.after(PausedRoundEnd::Unfinished),
             Some(PausedRound::Release)
         );
         assert_eq!(

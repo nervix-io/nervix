@@ -129,8 +129,8 @@ impl std::fmt::Display for DrainOutstanding {
         };
         match reading {
             PendingReading::Holds(status) => {
-                let graph_work = match &status.rest {
-                    Some(rest) => rest.graph_work,
+                let unit_work = match &status.rest {
+                    Some(rest) => rest.unit_work,
                     None => 0,
                 };
                 let total = [
@@ -138,7 +138,7 @@ impl std::fmt::Display for DrainOutstanding {
                     status.active_generators,
                     status.outstanding_acks,
                     status.buffered_emitter_messages,
-                    graph_work,
+                    unit_work,
                 ]
                 .into_iter()
                 .try_fold(0_u64, u64::checked_add)
@@ -154,7 +154,7 @@ impl std::fmt::Display for DrainOutstanding {
                     status.buffered_emitter_messages,
                 )?;
                 if status.rest.is_some() {
-                    write!(formatter, ", graph_work={graph_work}")?;
+                    write!(formatter, ", unit_work={unit_work}")?;
                 }
                 write!(
                     formatter,
@@ -229,9 +229,9 @@ pub(in crate::application) fn domain_drain_status_envelope(
 
 fn domain_rest_envelope(rest: DomainRestStatus) -> DomainRestEnvelope {
     DomainRestEnvelope {
-        graph_work: rest.graph_work.arch_into(),
+        unit_work: rest.unit_work.arch_into(),
         unparked_acks: rest.unparked_acks.arch_into(),
-        relay_admissions: rest.relay_admissions,
+        new_rows: rest.new_rows,
     }
 }
 

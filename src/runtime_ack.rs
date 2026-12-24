@@ -135,6 +135,8 @@ pub struct AckRootTracker {
     /// Where a wait for the roots counted at one moment registers. The tasks of the ingestor that
     /// begins the roots keep a reference of their own beside this tracker's.
     older_roots: Arc<OlderRootsWaits>,
+    /// Every row that the domain's graph ever started itself, which only rises.
+    new_rows: AtomicU64,
 }
 
 /// Where one root counts from its beginning until it is released.
@@ -497,6 +499,19 @@ impl AckRootTracker {
     /// registers with.
     pub(crate) fn confirmed_count(&self) -> &DrainCount {
         &self.confirmations.confirmed
+    }
+
+    /// Every row that the domain's graph ever started itself, each with a root of its own. It only
+    /// rises, so two readings that agree had no such row start between them, although its root may
+    /// have resolved again.
+    ///
+    /// A row counts here once its root has begun. A reader takes this count before it takes the roots
+    /// with [`Self::outstanding_for_ownership_handoff`] or [`Self::outstanding`]: a row whose root
+    /// begins after that reading of the roots acquires it, so the row counts later than this. The
+    /// count itself orders nothing. Whoever reads it to learn what a graph node started finds that
+    /// node at rest first, which acquires what it did.
+    pub(crate) fn new_rows(&self) -> u64 {
+        self.new_rows.load(Ordering::Relaxed)
     }
 
     /// Where a wait for the roots this tracker counts registers, for the tasks that begin them.
@@ -1072,6 +1087,17 @@ impl AckSet {
             },
             completion,
         )
+    }
+
+    /// The acknowledgement set of a row that the graph of `tracker`'s domain starts itself, such as a
+    /// window's result. It carries no share of the rows the new one was made from, and nobody waits
+    /// for its outcome.
+    pub(crate) fn new_row(tracker: &Arc<AckRootTracker>) -> Self {
+        let (acks, _unobserved) = Self::tracked_root(Arc::clone(tracker));
+        // The root begins first, so a reader that finds no trace of it takes the row for one that
+        // has yet to start. A billion rows a second take over five centuries to reach the limit.
+        tracker.new_rows.fetch_add(1, Ordering::Relaxed);
+        acks
     }
 
     /// A root counted where `counts` names, which releases it as it resolves.

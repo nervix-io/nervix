@@ -58,6 +58,8 @@ mod rehearsal;
 #[derive(Default)]
 struct DomainDrainOwners {
     counters: Vec<Arc<NodeQuiesceCounters>>,
+    /// Those of `counters` whose units start results as time passes.
+    timed_units: Vec<Arc<NodeQuiesceCounters>>,
     acks: Option<Arc<AckRootTracker>>,
     relays: Vec<RelayBoundaryFanout>,
     generators: Option<Arc<DrainCount>>,
@@ -109,6 +111,12 @@ pub(in crate::runtime) enum FlushDemand {
     /// running, and another once work moved since the previous one, so a flush that finds nothing
     /// to move is not repeated until something does.
     WhileHolding,
+    /// As [`Self::WhileHolding`], while the domain's units rest. The question then also waits for what
+    /// a window or a guest collected, whose rows can carry no acknowledgement. So while a participant
+    /// that has yet to finish the running generation keeps the next one from starting, those of them
+    /// that hold something and owe no flush are asked alone: an emitter whose destination is down
+    /// holds up nobody else.
+    WhileResting,
     /// The node has every unit the question reaches flush at once, and again once work moved in them
     /// since, whatever its counts hold: the coordinator asks because records are unfinished
     /// somewhere, and a WASM guest can hold one that no count shows. Units that finish their flushes
@@ -222,6 +230,35 @@ impl DomainDrainOwners {
             motion.generators = generators.load(Ordering::Acquire);
         }
         motion
+    }
+}
+
+impl DomainDrainOwners {
+    /// Has the units that start results as time passes flush what they hold, unless they owe a flush
+    /// already or nothing moved since `asked`, the domain's motion when they were asked before. Another
+    /// flush can move something on only after motion.
+    fn flush_timed_units(
+        &self,
+        flushes: &DomainForceFlush,
+        motion: &DomainMotion,
+        asked: &mut Option<DomainMotion>,
+    ) {
+        if let Some(before) = asked
+            && !motion.progressed_since(before)
+        {
+            return;
+        }
+        let mut holding = Vec::new();
+        for unit in &self.timed_units {
+            if unit.admitted_work() != 0 && unit.force_flush_obligations() == 0 {
+                holding.push(unit.clone());
+            }
+        }
+        if holding.is_empty() {
+            return;
+        }
+        flushes.request_for_units(&holding);
+        *asked = Some(motion.clone());
     }
 }
 
@@ -419,9 +456,12 @@ impl Runtime {
     ) -> Infallible {
         self.wait_until_applied(domain, revision).await;
         self.begin_paused_drain_step(domain, revision, step, ending);
-        let acknowledgements = match step {
-            PausedDrainStep::Release => DomainAcknowledgements::Every,
-            PausedDrainStep::Rest => DomainAcknowledgements::EveryAndUnparked,
+        let (acknowledgements, flush) = match step {
+            PausedDrainStep::Release => (DomainAcknowledgements::Every, FlushDemand::WhileHolding),
+            PausedDrainStep::Rest => (
+                DomainAcknowledgements::EveryAndUnparked,
+                FlushDemand::WhileResting,
+            ),
         };
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -432,7 +472,7 @@ impl Runtime {
                     domain,
                     reach: DrainReach::Domain,
                     acknowledgements: Some(acknowledgements),
-                    flush: FlushDemand::WhileHolding,
+                    flush,
                     read: |runtime: &Self| match step {
                         PausedDrainStep::Release => runtime.domain_drain_status(domain),
                         PausedDrainStep::Rest => runtime.domain_rest_status(domain),
@@ -570,6 +610,7 @@ impl Runtime {
             let owners = self.domain_drain_owners(domain, reach);
             let registration = owners.register(acknowledgements);
             let mut last_flush = None::<DomainMotion>;
+            let mut last_unit_flush = None::<DomainMotion>;
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let mut changed = registration
@@ -591,6 +632,14 @@ impl Runtime {
                     let requested = match flush {
                         FlushDemand::WhileHolding => {
                             moved && motion.holds_work() && flushes.request_for_drain()
+                        }
+                        FlushDemand::WhileResting => {
+                            let requested =
+                                moved && motion.holds_work() && flushes.request_for_drain();
+                            if !requested {
+                                owners.flush_timed_units(flushes, &motion, &mut last_unit_flush);
+                            }
+                            requested
                         }
                         FlushDemand::WhileAsked => {
                             if moved {
@@ -729,6 +778,9 @@ impl Runtime {
                 .any(|hold| &hold.domain == domain && hold.targets.contains(&unit))
             {
                 continue;
+            }
+            if key.entity.node.kind.starts_results_in_time() {
+                owners.timed_units.push(counters.value().clone());
             }
             owners.counters.push(counters.value().clone());
         }

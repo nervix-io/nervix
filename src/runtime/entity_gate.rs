@@ -698,6 +698,14 @@ impl NodeQuiesceCounters {
         self.force_flushes.load(Ordering::Acquire)
     }
 
+    /// The force-flush obligations this node has taken on and not completed, for an observation that
+    /// has just told the node's units what becomes of them. A unit reads that as it begins the flush
+    /// it owes, so an obligation this read misses belongs to a flush that sees it, for the reason
+    /// [`Self::admitted_work_after_quiesce`] gives.
+    pub(super) fn force_flush_obligations_after_quiesce(&self) -> usize {
+        self.force_flushes.fetch_add(0, Ordering::AcqRel)
+    }
+
     /// How often work arrived where this node keeps it until a force flush releases it, while a
     /// drain observed this node's admitted work.
     pub(super) fn buffered_admissions(&self) -> u64 {

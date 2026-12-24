@@ -4,8 +4,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** The course each kind of unit gets at every step of a paused domain's drain, as its node
-//!   starts it, once the domain runs on and as its execution leaves the node, the flush a guest is
-//!   asked for as it comes to rest, and what a reading at rest counts.
+//!   starts it, once the domain runs on and as its execution leaves the node, the flushes that resting
+//!   units are asked for, and what a reading at rest counts.
 //! - **Depends on.** The production drain steps, the withdrawal of an execution and the runtime's test
 //!   fixtures.
 //! - **Must not know.** What a unit's processor does on a course, or how a coordinator compares the
@@ -167,12 +167,16 @@ impl PausedNode {
         self.courses_in(&withdrawn)
     }
 
+    /// What the node counts of the work of `processor`.
+    fn counters_of(&self, processor: &NodeRef) -> Arc<NodeQuiesceCounters> {
+        self.runtime
+            .node_quiesce_counters(&self.domain, processor.clone())
+    }
+
     /// The part one branch of `processor` takes in the domain's force flushes.
     fn flushes_of(&self, processor: &NodeRef) -> DomainForceFlushParticipant {
-        let counters = self
-            .runtime
-            .node_quiesce_counters(&self.domain, processor.clone());
-        self.runtime.force_flush_participant(&self.domain, counters)
+        self.runtime
+            .force_flush_participant(&self.domain, self.counters_of(processor))
     }
 
     fn reading_at_rest(&self) -> DomainRestStatus {
@@ -316,12 +320,12 @@ async fn a_guest_flushes_once_as_it_comes_to_rest() {
 
     node.begin(PAUSED_AT, PausedDrainStep::Rest, &[]);
     assert_eq!(
-        node.reading_at_rest().graph_work,
+        node.reading_at_rest().unit_work,
         1,
         "the drain waits for the flush the guest owes"
     );
     assert!(flushed(&mut guest));
-    assert_eq!(node.reading_at_rest().graph_work, 0);
+    assert_eq!(node.reading_at_rest().unit_work, 0);
     node.begin(PAUSED_AT, PausedDrainStep::Rest, &[]);
     assert!(!flushed(&mut guest), "the guest rests already");
 
@@ -346,6 +350,55 @@ async fn a_guest_whose_state_ends_flushes_before_the_change() {
     assert!(flushed(&mut guest));
 }
 
+/// A window can hold rows it collected that no record waits for, and the rebuild behind the pause ends
+/// what it collected them in. An emitter whose destination is down keeps the flush it owes, so the
+/// domain is not asked for another one. The window is asked alone then, once for what it holds.
+#[nervix_primitives::test]
+async fn a_resting_window_flushes_what_it_collected_while_another_unit_owes_its_flush() {
+    let node = PausedNode::new();
+    let mut unable = node.flushes_of(&node.reorderer);
+    let mut window = node.flushes_of(&node.window);
+    node.runtime.force_flush_domain(&node.domain);
+    let _owed = unable
+        .pending_completion()
+        .assured("the node keeps the domain's flushes for as long as the test runs")
+        .assured("the domain's flush asks every unit");
+    assert!(flushed(&mut window));
+    let collected = node.counters_of(&node.window);
+    collected.admit(1);
+    node.runtime.record_applied_runtime_revision(PAUSED_AT, []);
+    let (announced, mut readings) = watch::channel(0_usize);
+    let asking = node.runtime.clone();
+    let asked = node.domain.clone();
+    let question = nervix_primitives::task::spawn(async move {
+        asking
+            .drain_paused_domain(&asked, PAUSED_AT, PausedDrainStep::Rest, &[], |status| {
+                let rest = status
+                    .rest
+                    .assured("a reading at rest says what moves in the domain");
+                announced.send_replace(rest.unit_work);
+            })
+            .await
+    });
+
+    let flush = window
+        .changed()
+        .await
+        .assured("the node keeps the domain's flushes for as long as the test runs");
+    collected.withdraw_admitted(1);
+    assert!(flush.complete());
+
+    readings
+        .wait_for(|unit_work| *unit_work == 0)
+        .await
+        .assured("the question keeps its sender for as long as it stands");
+    assert!(
+        !flushed(&mut window),
+        "a window that holds nothing is not asked again"
+    );
+    question.abort();
+}
+
 #[nervix_primitives::test]
 async fn a_reading_at_rest_tells_work_in_motion_from_records_that_wait() {
     let node = PausedNode::new();
@@ -353,19 +406,19 @@ async fn a_reading_at_rest_tells_work_in_motion_from_records_that_wait() {
     assert_eq!(
         still,
         DomainRestStatus {
-            graph_work: 0,
+            unit_work: 0,
             unparked_acks: 0,
-            relay_admissions: 0,
+            new_rows: 0,
         }
     );
 
-    let window = node
-        .runtime
-        .node_quiesce_counters(&node.domain, node.window.clone());
-    window.admit(1);
-    assert_eq!(node.reading_at_rest().graph_work, 1);
-    window.withdraw_admitted(1);
-    assert_eq!(node.reading_at_rest(), still);
+    for processor in [&node.window, &node.guest] {
+        let counters = node.counters_of(processor);
+        counters.admit(1);
+        assert_eq!(node.reading_at_rest().unit_work, 1, "{processor}");
+        counters.withdraw_admitted(1);
+        assert_eq!(node.reading_at_rest(), still);
+    }
 
     let roots = node.runtime.domain_ack_root_tracker(&node.domain);
     let (record, _source) = AckSet::tracked_root(roots);
@@ -380,6 +433,56 @@ async fn a_reading_at_rest_tells_work_in_motion_from_records_that_wait() {
     drop(waiting_for_a_state);
     record.ack_success();
     assert_eq!(node.reading_at_rest(), still);
+}
+
+/// A consumer that waits for a state on `REQUIRED WAIT`, or an emitter for its destination, holds up
+/// the batches that queue behind it, and the flush it owes, for as long as that takes. None of it can
+/// become a result of a resting unit, so the units' rest waits for none of it.
+#[nervix_primitives::test]
+async fn a_reading_at_rest_waits_for_no_unit_that_starts_nothing_in_time() {
+    let node = PausedNode::new();
+    let mut blocked = node.flushes_of(&node.reorderer);
+    node.counters_of(&node.reorderer).admit(2);
+    node.runtime.force_flush_domain(&node.domain);
+    let _owed = blocked
+        .pending_completion()
+        .assured("the node keeps the domain's flushes for as long as the test runs")
+        .assured("the domain's flush asks every unit");
+    assert_eq!(node.reading_at_rest().unit_work, 0);
+
+    let mut window = node.flushes_of(&node.window);
+    assert_eq!(
+        node.reading_at_rest().unit_work,
+        1,
+        "a unit that joins the domain owes the flush that runs"
+    );
+    assert!(flushed(&mut window));
+    assert_eq!(node.reading_at_rest().unit_work, 0);
+}
+
+/// Two readings that agree mean that no result came and went between them, so a result shows for good
+/// once it started. A record that a source read shows only for as long as its outcome is open.
+#[nervix_primitives::test]
+async fn a_reading_at_rest_still_counts_a_result_whose_outcome_is_known() {
+    let node = PausedNode::new();
+    let roots = node.runtime.domain_ack_root_tracker(&node.domain);
+    let result = AckSet::new_row(&roots);
+    let on_its_way = DomainRestStatus {
+        unit_work: 0,
+        unparked_acks: 1,
+        new_rows: 1,
+    };
+    assert_eq!(node.reading_at_rest(), on_its_way);
+    result.ack_success();
+    let arrived = DomainRestStatus {
+        unparked_acks: 0,
+        ..on_its_way
+    };
+    assert_eq!(node.reading_at_rest(), arrived);
+
+    let (record, _source) = AckSet::tracked_root(roots);
+    record.ack_success();
+    assert_eq!(node.reading_at_rest(), arrived);
 }
 
 /// The relays end beside the units, and the same node runs every unit on once the rebuild is through.

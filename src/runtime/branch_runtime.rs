@@ -837,7 +837,8 @@ impl BranchRuntime {
             UnitCourse::RunsOn
             | UnitCourse::Rests
             | UnitCourse::Replaced
-            | UnitCourse::HandedOver => true,
+            | UnitCourse::HandedOver
+            | UnitCourse::Dropped => true,
             UnitCourse::Ends => self
                 .processors
                 .get(processor_id)

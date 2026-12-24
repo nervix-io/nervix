@@ -478,7 +478,7 @@ impl BuiltBranches {
             };
             let mut task = built.branch.start(pending_materialized);
             if continued_from.is_some() {
-                task.continued_copy = Some(ContinuedCopy::Window);
+                task.continued_copy = Some(ContinuedCopy::window());
             } else if task.continued_copy.is_some() {
                 continued_with_rows = continued_with_rows
                     .checked_add(1)

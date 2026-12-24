@@ -405,8 +405,7 @@ impl Runtime {
         }
     }
 
-    /// The admission sequence of every relay of `domain` on this node.
-    pub(super) fn domain_relay_admissions(&self, domain: &DomainName) -> RelayAdmissions {
+    fn domain_relay_admissions(&self, domain: &DomainName) -> RelayAdmissions {
         let mut admissions = RelayAdmissions::default();
         for fanout in self.inner.relay_boundary_fanouts.iter() {
             if &fanout.key().domain == domain {

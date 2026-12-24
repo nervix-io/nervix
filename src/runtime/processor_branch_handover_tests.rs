@@ -495,23 +495,23 @@ impl ChangedWindow {
     }
 
     /// Drains the paused domain while its units rest, as the coordinator of a change that rebuilds
-    /// the domain has every node do: until two rounds in a row show nothing in motion and the same
-    /// number of batches the relays admitted.
+    /// the domain has every node do: until two rounds in a row show nothing left and the same number
+    /// of rows that the graph started itself.
     async fn rest(&mut self) {
         self.node.record_applied_runtime_revision(PAUSED_AT, []);
         let mut earlier = None;
         loop {
             nervix_primitives::task::consume_budget().await;
-            let admitted = self.round_of_rest().await;
-            if earlier == Some(admitted) {
+            let new_rows = self.round_of_rest().await;
+            if earlier == Some(new_rows) {
                 return;
             }
-            earlier = Some(admitted);
+            earlier = Some(new_rows);
         }
     }
 
     /// Asks the node for one round of rest, while the relay's consumer takes what arrives, and
-    /// returns what the domain's relays had admitted by the first reading with nothing in motion.
+    /// returns how many rows the graph had started itself by the first reading with nothing left.
     async fn round_of_rest(&mut self) -> u64 {
         let (announced, mut readings) = watch::channel(None);
         let mut question = std::pin::pin!(self.node.drain_paused_domain(
@@ -534,26 +534,26 @@ impl ChangedWindow {
                 never = &mut question => match never {},
                 announced = readings.changed() => {
                     announced.assured("the question keeps its sender for as long as it stands");
-                    if let Some(admitted) = Self::admitted_at_rest(&readings.borrow_and_update()) {
-                        return admitted;
+                    if let Some(new_rows) = Self::new_rows_at_rest(&readings.borrow_and_update()) {
+                        return new_rows;
                     }
                 }
             }
         }
     }
 
-    /// What the domain's relays had admitted, if the reading shows nothing in motion.
-    fn admitted_at_rest(reading: &Option<DomainDrainStatus>) -> Option<u64> {
+    /// How many rows the graph had started itself, if the reading shows nothing left.
+    fn new_rows_at_rest(reading: &Option<DomainDrainStatus>) -> Option<u64> {
         let Some(status) = reading else {
             return None;
         };
         let rest = status
             .rest
-            .assured("a round of rest announces what moves in the resting domain");
-        if status.outstanding_acks != 0 || rest.graph_work != 0 || rest.unparked_acks != 0 {
+            .assured("a round of rest announces what the resting units have in hand");
+        if status.outstanding_acks != 0 || rest.unit_work != 0 {
             return None;
         }
-        Some(rest.relay_admissions)
+        Some(rest.new_rows)
     }
 
     /// Rebuilds the drained domain in place: the relay ends beside the branch, and the domain is still

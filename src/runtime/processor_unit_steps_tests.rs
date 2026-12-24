@@ -344,14 +344,15 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
     assert_eq!(took.key, beta, "beta takes its own batch");
 
     let input = batch_for(&runtime, &domain, &alpha);
-    let DispatchedInput::Changing(held) = dispatch_processor_node_input_beside_builds(
-        &dispatch,
-        &mut instances,
-        input.relay,
-        input.batch,
-        input.work,
-    )
-    .await
+    let DispatchedInput::Held(HeldInput::Changing(held)) =
+        dispatch_processor_node_input_beside_builds(
+            &dispatch,
+            &mut instances,
+            input.relay,
+            input.batch,
+            input.work,
+        )
+        .await
     else {
         panic!("alpha's batch waits for the step stopping alpha");
     };
@@ -1088,14 +1089,15 @@ mod shuttle_checks {
                     "beta's batch reaches beta while alpha stops"
                 );
                 let input = batch_for(&runtime, &domain, &alpha);
-                let DispatchedInput::Changing(held) = dispatch_processor_node_input_beside_builds(
-                    &dispatch,
-                    &mut instances,
-                    input.relay,
-                    input.batch,
-                    input.work,
-                )
-                .await
+                let DispatchedInput::Held(HeldInput::Changing(held)) =
+                    dispatch_processor_node_input_beside_builds(
+                        &dispatch,
+                        &mut instances,
+                        input.relay,
+                        input.batch,
+                        input.work,
+                    )
+                    .await
                 else {
                     panic!("alpha's batch waits for the step stopping alpha");
                 };

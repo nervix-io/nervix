@@ -2,7 +2,8 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Pause, generation and start-point observations in the complete clock publication,
-//!   and the hold this node's capture of a paused domain puts on the keys it takes over.
+//!   and what this node notes about a pause while it lasts: that its capture holds the keys it takes
+//!   over, and that the domain's processor units rest.
 //! - **Depends on.** Clock capabilities, domain lifecycle vocabulary and publication snapshots.
 //! - **Must not know.** Connector drivers, graph planning or task scheduling.
 
@@ -36,12 +37,38 @@ pub(in crate::runtime) struct DomainTaskState {
     pub(in crate::runtime) last_start: nervix_models::DomainStartPoint,
 }
 
+/// What this node notes about the present pause of a domain. A replacement of the clock's
+/// publication keeps the notes only with the same [`DomainTaskState`], so they end with the pause.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct PauseNotes {
+    pub(super) capture: PausedCapture,
+    pub(super) units: PausedUnits,
+}
+
+impl PauseNotes {
+    /// The notes as a pause begins, which a domain that isn't paused has as well.
+    pub(super) const fn at_the_beginning() -> Self {
+        Self {
+            capture: PausedCapture::NotBegun,
+            units: PausedUnits::RunOn,
+        }
+    }
+}
+
 /// Whether this node has begun to capture a domain for the backup that paused it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PausedCapture {
     NotBegun,
     /// The domain stays paused until every other node has captured its part as well.
     Begun,
+}
+
+/// Whether the processor units of a paused domain rest on this node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum PausedUnits {
+    RunOn,
+    /// What falls due in a unit stays in the state of its branches until the domain runs on.
+    Rest,
 }
 
 impl From<&DomainState> for DomainTaskState {
@@ -130,7 +157,7 @@ impl DomainClockLifecycle {
         )
     )]
     pub(in crate::runtime) fn is_held_for_capture(&self) -> bool {
-        self.inner.published.load().capture == PausedCapture::Begun
+        self.inner.published.load().pause.capture == PausedCapture::Begun
     }
 
     /// Subscribes to the ends of the captures of this node. A caller reads
@@ -148,6 +175,32 @@ impl DomainClockLifecycle {
                 .await
                 .assured("this lifecycle holds the sender of its capture ends");
         }
+    }
+}
+
+/// The hold that a resting domain puts on the branches its partitions would remove.
+///
+/// A result that falls due in a resting unit stays in the state of its branch, and whoever goes on
+/// from that state sends it. Nobody goes on from a branch that its partition removes, so the branch
+/// would have to send the result first, and in a domain that is about to be rebuilt no relay may be
+/// left to take it. So this node's partitions remove no branch until the units run on.
+impl DomainClockLifecycle {
+    /// Notes what the units of the paused domain do on this node from now on. A domain that isn't
+    /// paused gets no note: its units run on.
+    pub(in crate::runtime) fn note_paused_units(&self, units: PausedUnits) {
+        self.mark(|published| published.with_units(units));
+    }
+
+    /// Whether the units of the paused domain rest on this node.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a partition reads the publication once before each scan of its branches"
+        )
+    )]
+    pub(in crate::runtime) fn units_rest(&self) -> bool {
+        self.inner.published.load().pause.units == PausedUnits::Rest
     }
 }
 
@@ -488,6 +541,56 @@ mod tests {
         ] {
             lifecycle.synchronize(&state, &authority);
             assert!(lifecycle.is_held_for_capture(), "after {authority:?}");
+        }
+    }
+
+    /// Units rest until a later step of the drain lets them run on, or until the pause ends, however
+    /// it ends. Nothing else that happens during the pause ends their rest.
+    #[test]
+    fn units_rest_until_they_are_let_run_on_or_the_pause_ends() {
+        for end in [
+            PauseEnd::Status(DomainStatus::Running),
+            PauseEnd::Status(DomainStatus::Stopping),
+            PauseEnd::Status(DomainStatus::Stopped),
+            PauseEnd::DomainRemoved,
+        ] {
+            let runtime = Runtime::new();
+            let domain = domain("resting");
+            install_test_domain_status(&runtime, &domain, DomainStatus::Paused);
+            let lifecycle = runtime
+                .domain_clock_lifecycle(&domain)
+                .assured("the paused domain owns its lifecycle");
+            assert!(
+                !lifecycle.units_rest(),
+                "a pause alone puts no unit to rest"
+            );
+
+            lifecycle.note_paused_units(PausedUnits::Rest);
+            lifecycle.hold_for_capture();
+            lifecycle.mark_node_saving();
+            install_test_domain_status(&runtime, &domain, DomainStatus::Paused);
+            assert!(lifecycle.units_rest());
+            lifecycle.note_paused_units(PausedUnits::RunOn);
+            assert!(!lifecycle.units_rest());
+            assert!(
+                lifecycle.is_held_for_capture(),
+                "the capture holds the domain whatever its units do"
+            );
+
+            lifecycle.note_paused_units(PausedUnits::Rest);
+            match &end {
+                PauseEnd::Status(status) => {
+                    install_test_domain_status(&runtime, &domain, status.clone());
+                }
+                PauseEnd::DomainRemoved => runtime.sync_domains(&BTreeMap::new()),
+            }
+            assert!(!lifecycle.units_rest(), "after {end:?}");
+            // A step that begins only now is about a pause that is over.
+            lifecycle.note_paused_units(PausedUnits::Rest);
+            assert!(!lifecycle.units_rest(), "after {end:?}");
+            // The next pause starts with units that run on.
+            install_test_domain_status(&runtime, &domain, DomainStatus::Paused);
+            assert!(!lifecycle.units_rest(), "after {end:?}");
         }
     }
 

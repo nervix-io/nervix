@@ -1412,9 +1412,9 @@ fn bolero_intake_unit_requests_preserve_their_selection() {
                 emitter_publishing: pending.emitter_publishing.clone(),
                 rest: if messages.arbitrary.entropy().flag() {
                     Some(DomainRestEnvelope {
-                        graph_work: messages.number(),
+                        unit_work: messages.number(),
                         unparked_acks: messages.number(),
-                        relay_admissions: messages.number(),
+                        new_rows: messages.number(),
                     })
                 } else {
                     None

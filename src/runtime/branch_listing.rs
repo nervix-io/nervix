@@ -89,24 +89,32 @@ impl HeldRelease {
     }
 }
 
-/// A copy a restore continued a branch from. When the partition's list of branches then does not
-/// name the branch, the rows of that copy are lost with it.
+/// A copy a restore continued a branch from, with the signal that the partition's list of branches
+/// names the branch. When the list does not name it, the rows of that copy are lost with it.
 #[derive(Debug)]
 pub(super) enum ContinuedCopy {
     /// A window's running copy, one the branch had published while it kept running. The window goes
-    /// on without waiting for the list.
-    Window,
-    /// The rows a reorderer held, which wait for the list.
+    /// on without waiting for the signal.
+    Window(BranchListing),
+    /// The rows a reorderer held, which wait for the signal.
     HeldRows(BranchListing),
 }
 
 impl ContinuedCopy {
+    /// The running copy of a window whose branch nobody has found in the list yet.
+    pub(super) fn window() -> Self {
+        Self::Window(BranchListing::awaited())
+    }
+
+    fn listing(&self) -> &BranchListing {
+        match self {
+            Self::Window(listing) | Self::HeldRows(listing) => listing,
+        }
+    }
+
     /// Whether no list is known to have named the branch since its restore.
     pub(super) fn is_unlisted(&self) -> bool {
-        match self {
-            Self::Window => true,
-            Self::HeldRows(listing) => !listing.is_confirmed(),
-        }
+        !self.listing().is_confirmed()
     }
 }
 
@@ -131,9 +139,9 @@ pub(super) struct UnitBranchLists<'a> {
 }
 
 impl UnitBranchLists<'_> {
-    /// Tell each branch of `instances` that waits for its partition's list whether the list names
-    /// it, and return whether one still waits: the list that decides about it is not known here
-    /// yet, or no longer names it, in which case the unit ends the branch.
+    /// Tell each branch of `instances` that continued from a copy whether its partition's list names
+    /// it, and return whether one is still to be told: the list that decides about it is not known
+    /// here yet, or no longer names it, in which case the unit ends the branch.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -148,17 +156,17 @@ impl UnitBranchLists<'_> {
             let Some(branch) = slot.live() else {
                 continue;
             };
-            let Some(ContinuedCopy::HeldRows(listing)) = &branch.continued_copy else {
+            let Some(copy) = &branch.continued_copy else {
                 continue;
             };
-            if listing.is_confirmed() {
+            if !copy.is_unlisted() {
                 continue;
             }
             let incarnation = instances
                 .incarnation_of(key)
                 .verified("the registry holds the key it just listed");
             match self.find(key, incarnation) {
-                ListedLifetime::Named => listing.confirm(),
+                ListedLifetime::Named => copy.listing().confirm(),
                 ListedLifetime::Unnamed | ListedLifetime::Unknown => waiting = true,
             }
         }

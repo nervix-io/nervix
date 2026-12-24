@@ -162,9 +162,13 @@ impl ScheduledNodeTask {
     /// until it has: the task takes no further input, every branch releases what it holds as
     /// done, and the task answers what was released and ends. Only a task that can no longer
     /// answer fails it, and it is aborted then.
+    ///
+    /// The unit's course says so first. The task answers a drop only once its running steps have
+    /// ended, and one of them can wait for a relay to take what a removed branch still sends.
     pub(super) async fn discard(
         mut self,
     ) -> error_stack::Result<entity_drop::DiscardedWorkCounts, ScheduledNodeHandoffError> {
+        self.put_on_course(UnitCourse::Dropped);
         let (response, receiver) = oneshot::channel();
         if self
             .commands

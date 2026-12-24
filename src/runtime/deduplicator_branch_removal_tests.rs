@@ -174,14 +174,18 @@ impl DeduplicatorUnit {
             course: &self.context.course,
             stop: &stop,
         };
-        dispatch_processor_node_input(
+        let held = dispatch_processor_node_input(
             context,
             &mut self.instances,
             input.relay,
             input.batch,
             input.work,
         )
-        .await
+        .await?;
+        let HeldInput::Changing(input) = held else {
+            panic!("no partition tells the test unit of a later lifetime of a key it holds");
+        };
+        Some(input)
     }
 
     /// Hands the branch of `key` one record of `user`, and waits until the branch answered it.
