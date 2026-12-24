@@ -20,6 +20,7 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_client_core::CommandDisposition;
 use nervix_primitives::{
     net::TcpStream,
     sync::{CancellationToken, watch},
@@ -103,6 +104,11 @@ fn endpoint(kind: &str, path: &str) -> String {
 }
 
 /// Runs `statements` in `domain` through `session`, as one transaction.
+///
+/// The leader reacts to a lost node in its own time, so it can publish another schedule of the
+/// domain between the last statement and the commit. The server then refuses the commit, applies
+/// nothing and keeps the transaction open. The client inspects the plan that stands now and commits
+/// again, as the contract asks of every client.
 async fn change(session: &Client, domain: &str, statements: &str) -> io::Result<()> {
     session
         .set_domain(Some(
@@ -113,8 +119,29 @@ async fn change(session: &Client, domain: &str, statements: &str) -> io::Result<
         .await;
     command(session, "BEGIN;").await?;
     command(session, statements).await?;
-    command(session, "COMMIT;").await?;
-    Ok(())
+    let committed = timeout(READY, async {
+        loop {
+            consume_budget().await;
+            let outcome = session
+                .execute("COMMIT;")
+                .await
+                .map_err(|report| io::Error::other(report.into_error()))?;
+            if outcome.succeeded() {
+                return Ok(());
+            }
+            let CommandDisposition::PreviewStale { .. } = outcome.disposition else {
+                return Err(io::Error::other(format!("'COMMIT;': {}", outcome.message)));
+            };
+            command(session, "DESCRIBE TRANSACTION;").await?;
+        }
+    })
+    .await;
+    match committed {
+        Ok(outcome) => outcome,
+        Err(_) => Err(io::Error::other(format!(
+            "every preview of the change of '{domain}' went stale before its commit"
+        ))),
+    }
 }
 
 /// Which owner's answers the client found so far.

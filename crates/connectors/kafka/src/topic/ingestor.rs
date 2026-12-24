@@ -318,6 +318,8 @@ pub enum KafkaTopicIngestorError {
     PausePartition { topic: String, partition: i32 },
     #[error("failed to pause {connector} topic '{topic}' while the host holds the ingestor's reads", connector = ConnectorKind::Kafka)]
     PauseForAllowance { topic: String },
+    #[error("failed to pause the {connector} partitions a consumer group assigned while the host holds the ingestor's reads", connector = ConnectorKind::Kafka)]
+    PauseHeldAssignment,
     #[error("failed to resume {connector} topic '{topic}' once the host stopped holding the ingestor's reads", connector = ConnectorKind::Kafka)]
     ResumeAfterAllowance { topic: String },
     #[error("failed to store a {connector} group's next unread offset", connector = ConnectorKind::Kafka)]
@@ -792,7 +794,8 @@ impl IngestorConnector for KafkaTopicIngestor {
     }
 
     async fn suspend(&mut self) -> IngestorResult<()> {
-        self.finish_read_control()
+        self.control
+            .finish_rebalance(&self.consumer)
             .await
             .change_context(IngestorError::Suspend {
                 connector: ConnectorKind::Kafka.keyword(),
@@ -824,7 +827,8 @@ impl IngestorConnector for KafkaTopicIngestor {
 
     async fn resume(&mut self, _host: &IngestorHost) -> IngestorResult<IngestorResume> {
         if let InstanceOffsetMode::ConsumerGroup { .. } = &self.offset_mode {
-            self.finish_read_control()
+            self.control
+                .finish_rebalance(&self.consumer)
                 .await
                 .change_context(IngestorError::Resume {
                     connector: ConnectorKind::Kafka.keyword(),
@@ -876,7 +880,8 @@ impl IngestorConnector for KafkaTopicIngestor {
     }
 
     async fn close(&mut self) -> IngestorResult<()> {
-        self.finish_read_control()
+        self.control
+            .finish_rebalance(&self.consumer)
             .await
             .change_context(IngestorError::Close {
                 connector: ConnectorKind::Kafka.keyword(),
@@ -942,7 +947,7 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
         if self
             .allowance_hold
             .as_ref()
-            .is_some_and(KafkaAllowanceHold::is_paused)
+            .is_some_and(KafkaAllowanceHold::may_be_paused)
         {
             let Some(resumed) = cancellation
                 .unless_cancelled(self.resume_after_allowance())
@@ -1065,7 +1070,8 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
     }
 
     async fn acknowledge(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
-        self.finish_read_control()
+        self.control
+            .finish_rebalance(&self.consumer)
             .await
             .change_context(IngestorError::Acknowledge {
                 connector: ConnectorKind::Kafka.keyword(),
@@ -1123,7 +1129,8 @@ impl BrokerIngestorConnector for KafkaTopicIngestor {
     }
 
     async fn reject(&mut self, positions: &[Self::Position]) -> IngestorResult<()> {
-        self.finish_read_control()
+        self.control
+            .finish_rebalance(&self.consumer)
             .await
             .change_context(IngestorError::Reject {
                 connector: ConnectorKind::Kafka.keyword(),

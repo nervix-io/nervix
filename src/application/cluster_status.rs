@@ -2,9 +2,10 @@
 //!
 //! Layer: control plane.
 //!
-//! - **Owns.** Rendering membership, leadership and every domain schedule as printable lines.
-//! - **Depends on.** The cluster handle and the consensus observer.
-//! - **Must not know.** How membership or a schedule is decided.
+//! - **Owns.** Rendering membership, leadership, the graphs this node loaded and every domain
+//!   schedule as printable lines.
+//! - **Depends on.** The cluster handle, the consensus observer and the node's typed status.
+//! - **Must not know.** How membership or a schedule is decided, or how a graph is built.
 
 #![cfg_attr(
     nervix_lint,
@@ -17,17 +18,18 @@
 use std::collections::BTreeSet;
 
 use nervix_consensus::{GossipState, Observer};
-use nervix_models::{ClusterNodeName, ScheduledUnit};
+use nervix_models::{ClusterNodeName, ClusterStatus, ScheduledUnit};
 
 use super::node_rule_observation::NodeRuleAnnotations;
 use crate::cluster;
 
-/// Renders the cluster's report; `stops` are the lines of every stopping domain, which only the
-/// stop's owner can complete with what each stop waits for, and `node_rules` names the units
-/// that break a node rule.
+/// Renders the cluster's report; `status` is what the report says of this node, `stops` are the
+/// lines of every stopping domain, which only the stop's owner can complete with what each stop
+/// waits for, and `node_rules` names the units that break a node rule.
 pub(in crate::application) async fn render_cluster_status(
     cluster: &cluster::ClusterHandle,
     consensus: &Observer,
+    status: &ClusterStatus,
     stops: Vec<String>,
     node_rules: &NodeRuleAnnotations,
 ) -> String {
@@ -42,6 +44,9 @@ pub(in crate::application) async fn render_cluster_status(
     lines.push(String::new());
     lines.push("[interconnect]".to_string());
     lines.extend(cluster.interconnect_status_section());
+    lines.push(String::new());
+    lines.push("[graphs]".to_string());
+    lines.push(render_loaded_graphs(status));
     lines.push(String::new());
     lines.push("[domains]".to_string());
     lines.extend(consensus.domain_status_lines().await);
@@ -65,19 +70,65 @@ pub(in crate::application) async fn render_cluster_status(
     let raft_ids = membership.keys().cloned().collect::<BTreeSet<_>>();
     let availability = cluster.availability_state().await;
     let health_unavailable = cluster.peer_health_snapshot().unavailable_nodes();
-    lines.extend(render_membership_warnings(
-        &gossip,
-        &availability,
-        &raft_ids,
-        &health_unavailable,
-    ));
+    let mut warnings = membership_warnings(&gossip, &availability, &raft_ids, &health_unavailable);
+    if let Some(warning) = graphs_warning(status) {
+        warnings.push(warning);
+    }
+    if warnings.is_empty() {
+        lines.push("- none".to_string());
+    } else {
+        lines.extend(warnings);
+    }
 
     lines.push("[cluster parameters]".to_string());
     lines.extend(super::cluster_parameters::describe_parameters(cluster, consensus).await);
     lines.join("\n")
 }
 
-fn render_membership_warnings(
+/// The line that names the graphs this node loaded, and the newer revision it could not load.
+fn render_loaded_graphs(status: &ClusterStatus) -> String {
+    let mut line = format!("- node={}", status.node.as_str());
+    match status.graphs.loaded_revision {
+        Some(revision) => line.push_str(&format!(" loaded_revision={revision}")),
+        None => line.push_str(" loaded_revision=none"),
+    }
+    if let Some(refused) = &status.graphs.refused {
+        line.push_str(&format!(
+            " refused_revision={} refused_domain={}",
+            refused.revision,
+            refused.domain.as_str()
+        ));
+    }
+    line
+}
+
+/// What an operator has to know of the graphs this node could not load, or nothing when it runs the
+/// graphs of the newest revision it installed.
+fn graphs_warning(status: &ClusterStatus) -> Option<String> {
+    let node = status.node.as_str();
+    let Some(refused) = &status.graphs.refused else {
+        return match status.graphs.loaded_revision {
+            Some(_) => None,
+            None => Some(format!("- node '{node}' has loaded no graph yet")),
+        };
+    };
+    let domain = refused.domain.as_str();
+    // The report is read line by line, so the reason stays on the line of its warning.
+    let reason = refused.reason.replace('\n', " ");
+    let warning = match status.graphs.loaded_revision {
+        Some(loaded) => format!(
+            "- node '{node}' still runs the graphs of runtime revision {loaded}: at revision {}, \
+             domain '{domain}' does not build: {reason}",
+            refused.revision
+        ),
+        None => format!(
+            "- node '{node}' has loaded no graph: domain '{domain}' does not build: {reason}"
+        ),
+    };
+    Some(warning)
+}
+
+fn membership_warnings(
     gossip: &GossipState,
     availability: &GossipState,
     raft_ids: &BTreeSet<ClusterNodeName>,
@@ -90,21 +141,17 @@ fn render_membership_warnings(
         .collect::<BTreeSet<_>>();
     let unavailable = &availability.dead_node_ids;
     let mut lines = Vec::new();
-    let mut warned = false;
     for missing in gossip_ids.difference(raft_ids) {
-        warned = true;
         lines.push(format!(
             "- gossip node '{missing}' is not present in raft membership"
         ));
     }
     for missing in raft_ids.difference(&gossip_ids) {
-        warned = true;
         lines.push(format!(
             "- raft member '{missing}' is not currently visible in gossip"
         ));
     }
     for dead in unavailable.intersection(raft_ids) {
-        warned = true;
         let source = if health_unavailable.contains(dead) {
             "application health"
         } else {
@@ -114,10 +161,6 @@ fn render_membership_warnings(
             "- raft member '{dead}' is marked unavailable by {source}"
         ));
     }
-    if !warned {
-        lines.push("- none".to_string());
-    }
-
     lines
 }
 
@@ -215,8 +258,11 @@ fn format_ownership_transition(unit: &ScheduledUnit) -> String {
 
 #[cfg(test)]
 mod tests {
+    use meticulous::ResultExt as _;
     use nervix_consensus::GossipNode;
-    use nervix_models::{ClusterNodeIncarnation, NodeEndpoint};
+    use nervix_models::{
+        ClusterNodeIncarnation, DomainName, NodeEndpoint, NodeGraphs, RefusedGraphs,
+    };
 
     use super::*;
 
@@ -249,7 +295,7 @@ mod tests {
             dead_node_identities: gossip.dead_node_identities.clone(),
         };
         assert_eq!(
-            render_membership_warnings(&gossip, &availability, &membership, &BTreeSet::new()),
+            membership_warnings(&gossip, &availability, &membership, &BTreeSet::new()),
             vec!["- raft member 'node-3' is not currently visible in gossip"]
         );
     }
@@ -268,7 +314,7 @@ mod tests {
             (membership.clone(), "application health"),
         ] {
             assert_eq!(
-                render_membership_warnings(&gossip, &gossip, &membership, &health_unavailable),
+                membership_warnings(&gossip, &gossip, &membership, &health_unavailable),
                 vec![
                     "- raft member 'node-3' is not currently visible in gossip".to_string(),
                     format!("- raft member 'node-3' is marked unavailable by {owner}"),
@@ -292,8 +338,76 @@ mod tests {
             dead_node_identities: BTreeSet::new(),
         };
         assert_eq!(
-            render_membership_warnings(&gossip, &availability, &membership, &membership),
+            membership_warnings(&gossip, &availability, &membership, &membership),
             vec!["- raft member 'node-3' is marked unavailable by application health"]
+        );
+    }
+
+    /// The status of `node-3`, which loaded `loaded_revision` and refused revision 9 when
+    /// `refused` says so.
+    fn status(loaded_revision: Option<u64>, refused: bool) -> ClusterStatus {
+        let refused = if refused {
+            Some(RefusedGraphs {
+                revision: 9,
+                domain: DomainName::parse("orders").assured("the fixture domain name is valid"),
+                reason: "relay 'paid' names\nno schema".to_string(),
+            })
+        } else {
+            None
+        };
+        ClusterStatus {
+            node: ClusterNodeName::parse("node-3").assured("the fixture node name is valid"),
+            graphs: NodeGraphs {
+                loaded_revision,
+                refused,
+            },
+        }
+    }
+
+    #[test]
+    fn a_node_that_runs_the_newest_graphs_warns_of_nothing() {
+        let status = status(Some(7), false);
+        assert_eq!(
+            render_loaded_graphs(&status),
+            "- node=node-3 loaded_revision=7"
+        );
+        assert_eq!(graphs_warning(&status), None);
+    }
+
+    #[test]
+    fn a_node_without_graphs_names_the_domain_and_the_reason_on_one_line() {
+        let refusing = status(None, true);
+        assert_eq!(
+            render_loaded_graphs(&refusing),
+            "- node=node-3 loaded_revision=none refused_revision=9 refused_domain=orders"
+        );
+        assert_eq!(
+            graphs_warning(&refusing).as_deref(),
+            Some(
+                "- node 'node-3' has loaded no graph: domain 'orders' does not build: relay \
+                 'paid' names no schema"
+            )
+        );
+        let starting = status(None, false);
+        assert_eq!(
+            render_loaded_graphs(&starting),
+            "- node=node-3 loaded_revision=none"
+        );
+        assert_eq!(
+            graphs_warning(&starting).as_deref(),
+            Some("- node 'node-3' has loaded no graph yet")
+        );
+    }
+
+    #[test]
+    fn a_node_that_keeps_earlier_graphs_names_the_revision_it_runs_and_the_one_it_refused() {
+        let status = status(Some(7), true);
+        assert_eq!(
+            graphs_warning(&status).as_deref(),
+            Some(
+                "- node 'node-3' still runs the graphs of runtime revision 7: at revision 9, \
+                 domain 'orders' does not build: relay 'paid' names no schema"
+            )
         );
     }
 }

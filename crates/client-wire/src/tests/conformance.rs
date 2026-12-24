@@ -22,7 +22,7 @@ use nervix_models::{
     AckWindow, ArchiveDigest, BackupArchiveSummary, BackupDomainSummary, BackupResources,
     ClientBatchDefect, ClientConsumerLimits, ClientOutcomeUncertainty, ClientProcessingFailure,
     ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
-    ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
+    ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterStatus,
     CommandExecutionReference, DomainClockObservation, DomainClockObservedState,
     DomainClockTickObservation, DropReport, MessageErrorClass, ModelKind, ModelName, NodeRef,
     NodeStopReport, ParseAsType, PartitionChangeOutcome, PlacementPolicy, ReportedError,
@@ -504,9 +504,39 @@ fn corpus_frames() -> Vec<(&'static str, Bytes)> {
             reply(6, ReplyBody::Command(Box::new(backup))),
         ),
         (
-            "server_command_correlator_state_table.nxsm",
+            "server_command_cluster_status.nxsm",
             reply(
                 36,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.cluster_status = Some(Box::new(crate::cluster_status::tests::example(
+                        Some(7),
+                        true,
+                    )));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_cluster_status_unloaded.nxsm",
+            reply(
+                37,
+                ReplyBody::Command(Box::new({
+                    let mut outcome = command_outcome(CommandDisposition::Completed {
+                        already_existed: false,
+                    });
+                    outcome.cluster_status =
+                        Some(Box::new(crate::cluster_status::tests::example(None, false)));
+                    outcome
+                })),
+            ),
+        ),
+        (
+            "server_command_correlator_state_table.nxsm",
+            reply(
+                38,
                 ReplyBody::Command(Box::new({
                     let mut outcome = command_outcome(CommandDisposition::Completed {
                         already_existed: false,
@@ -2724,6 +2754,9 @@ fn render_command(head: &str, outcome: &CommandOutcome, lines: &mut Vec<String>)
     if let Some(report) = &outcome.state_change {
         render_state_change(report, lines);
     }
+    if let Some(status) = &outcome.cluster_status {
+        render_cluster_status(status, lines);
+    }
     if let Some(state) = &outcome.state {
         render_state_inspection(state, lines);
     }
@@ -2826,6 +2859,25 @@ fn render_restore_report(report: &RestoreReport, lines: &mut Vec<String>) {
         lines.push(format!(
             "RESTORE_STEP kind={kind} domain={domain} outcome={:?}",
             step.outcome
+        ));
+    }
+}
+
+fn render_cluster_status(status: &ClusterStatus, lines: &mut Vec<String>) {
+    let loaded = match status.graphs.loaded_revision {
+        Some(revision) => revision.to_string(),
+        None => "none".to_string(),
+    };
+    lines.push(format!(
+        "CLUSTER_STATUS node={} loaded_revision={loaded}",
+        status.node
+    ));
+    if let Some(refused) = &status.graphs.refused {
+        lines.push(format!(
+            "REFUSED_GRAPHS revision={} domain={} reason={}",
+            refused.revision,
+            refused.domain,
+            text(&refused.reason)
         ));
     }
 }

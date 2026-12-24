@@ -34,6 +34,7 @@ SUITE_RELEASE(nx_suggestions, nx_suggestions_free)
 SUITE_RELEASE(nx_inspection, nx_inspection_free)
 SUITE_RELEASE(nx_entity_labels, nx_entity_labels_free)
 SUITE_RELEASE(nx_node_inspection, nx_node_inspection_free)
+SUITE_RELEASE(nx_cluster_status, nx_cluster_status_free)
 SUITE_RELEASE(nx_drop_report, nx_drop_report_free)
 SUITE_RELEASE(nx_stop_report, nx_stop_report_free)
 SUITE_RELEASE(nx_state_change_report, nx_state_change_report_free)
@@ -1408,6 +1409,37 @@ static void test_node_preview_retains_committed_facts(void) {
     nx_outcome *other = suite_completed(session, "DESCRIBE LICENSE;");
     suite_kind(nx_outcome_node_inspection(other, &nodes), NX_ERROR_INVALID_ARGUMENT);
     REQUIRE(nodes == NULL);
+}
+
+static void test_cluster_status_names_the_node_and_the_graphs_it_loaded(void) {
+    nx_session *session = suite_connect(NULL, NULL);
+    // ANCHOR: cluster_status
+    nx_outcome *outcome = suite_completed(session, "SHOW CLUSTER STATUS;");
+    nx_cluster_status *status = NULL;
+    suite_check(nx_outcome_cluster_status(outcome, &status));
+    HOLD(nx_cluster_status, status);
+    const uint8_t *node = NULL, *json = NULL;
+    size_t node_len = 0, json_len = 0;
+    uint64_t loaded = 0;
+    nx_cluster_status_node(status, &node, &node_len);
+    REQUIRE(nx_cluster_status_loaded_revision(status, &loaded));
+    REQUIRE(!nx_cluster_status_refused_graphs(status, NULL, NULL, NULL, NULL, NULL));
+    nx_cluster_status_json(status, &json, &json_len);
+    REQUIRE(suite_contains(json, json_len, "\"refused\":null"));
+    // ANCHOR_END: cluster_status
+    const uint8_t *message = NULL;
+    size_t message_len = 0;
+    char shown[256];
+    snprintf(shown, sizeof shown, "- node=%.*s loaded_revision=%llu", (int)node_len,
+             (const char *)node, (unsigned long long)loaded);
+    nx_outcome_message(outcome, &message, &message_len);
+    REQUIRE(suite_contains(message, message_len, shown));
+    suite_drop(outcome);
+    suite_drop(status);
+    status = NULL;
+    nx_outcome *other = suite_completed(session, "DESCRIBE LICENSE;");
+    suite_kind(nx_outcome_cluster_status(other, &status), NX_ERROR_INVALID_ARGUMENT);
+    REQUIRE(status == NULL);
 }
 
 /* Reads the decimal number after the next `marker` at or after `*at`, and moves `*at` past it. */
@@ -3031,6 +3063,7 @@ static void test_b1_an_upload_completes_again_under_its_identity_and_refuses_ano
     {"cluster", "test_completion_pages_have_utf8_byte_ranges", test_completion_pages_have_utf8_byte_ranges}, \
     {"cluster", "test_entity_labels_retain_exact_values_and_revision_views", test_entity_labels_retain_exact_values_and_revision_views}, \
     {"cluster", "test_node_preview_retains_committed_facts", test_node_preview_retains_committed_facts}, \
+    {"cluster", "test_cluster_status_names_the_node_and_the_graphs_it_loaded", test_cluster_status_names_the_node_and_the_graphs_it_loaded}, \
     {"cluster", "test_state_memory_is_the_state_line_of_the_node_that_holds_it", test_state_memory_is_the_state_line_of_the_node_that_holds_it}, \
     {"cluster", "test_drop_report_says_what_the_dropped_entity_discarded", test_drop_report_says_what_the_dropped_entity_discarded}, \
     {"cluster", "test_decimal_columns_carry_their_digits_through_a_producer", test_decimal_columns_carry_their_digits_through_a_producer}, \
