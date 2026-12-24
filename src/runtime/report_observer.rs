@@ -11,7 +11,7 @@
 
 use std::{collections::BTreeMap, fmt, future::Future};
 
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_primitives::sync::mpsc;
 use tracing::{Dispatch, Event, Subscriber, field::Visit, instrument::WithSubscriber};
 use tracing_subscriber::{Layer, layer::SubscriberExt as _};

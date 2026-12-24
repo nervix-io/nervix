@@ -4,8 +4,7 @@
 //! Layer: test harness.
 //! - **Owns.** The invariant that a hold engages on both cluster nodes, whichever of them it reaches
 //!   first, while the writer's batches wait for the relay's place and for its gates.
-//! - **Depends on.** The production relay boundary and dispatch gates, the order in which a gate
-//!   engages its cluster nodes, and the Shuttle runner.
+//! - **Depends on.** The production relay boundary and dispatch gates, and the Shuttle runner.
 //! - **Must not know.** Plexus, transactions, the interconnect or connector internals.
 
 #![cfg_attr(
@@ -13,13 +12,10 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::collections::BTreeSet;
-
 use nervix_model_harness::shuttle::check_random;
-use nervix_models::ClusterNodeName;
 
 use super::{tests::fixtures::RelayUnderTest, *};
-use crate::{registry::EntityGateEngagementOrder, runtime_ack::AckOutcome};
+use crate::runtime_ack::AckOutcome;
 
 const JOINS: &str = "Shuttle fails an execution when a model task panics";
 
@@ -46,22 +42,12 @@ enum Reading {
 /// in through the relay's entrance, and the next one leaves the writer once the owner has it. The
 /// relay holds one batch.
 ///
-/// Both fences complete whatever the interleaving. That includes a hold that reaches the owner
-/// first, since two cluster nodes that own each other's relays leave no order that suits both, and
-/// a reader that takes nothing before both fences did: a batch that waits for the place holds up
-/// neither. Once the hold is released, every batch reaches the reader exactly once, in the order it
-/// was sent, and is acknowledged.
+/// Both fences complete whatever the interleaving, whichever cluster node the hold reaches first.
+/// Two that own each other's relays leave no order that suits both. Nor does a fence need the reader
+/// to take anything: a batch that waits for the place holds up neither. Once the hold is released,
+/// every batch reaches the reader exactly once, in the order it was sent, and is acknowledged.
 #[test]
 fn shuttle_a_hold_engages_while_a_writer_on_another_cluster_node_sends_into_a_relay_it_closes() {
-    for (writer, owner) in [("node-3", "node-1"), ("node-1", "node-2")] {
-        let writer = named(writer);
-        let owner = named(owner);
-        assert_eq!(
-            engagement_order(&writer, &owner),
-            [writer, owner],
-            "a gate engages the writer's cluster node before the owner's"
-        );
-    }
     check_random(
         || {
             shuttle::future::block_on(async {
@@ -75,16 +61,6 @@ fn shuttle_a_hold_engages_while_a_writer_on_another_cluster_node_sends_into_a_re
         },
         1_000,
     );
-}
-
-/// The order in which a hold that closes `shared` engages `writer`, which hands batches of it to
-/// `owner`, and `owner`.
-fn engagement_order(writer: &ClusterNodeName, owner: &ClusterNodeName) -> Vec<ClusterNodeName> {
-    let relay = named::<RelayName>("shared");
-    EntityGateEngagementOrder::handing([(&relay, writer, owner)]).arrange(
-        &BTreeSet::from([writer.clone(), owner.clone()]),
-        std::slice::from_ref(&relay),
-    )
 }
 
 /// The hold engages on the two cluster nodes in `order`, while the writer sends its batches.

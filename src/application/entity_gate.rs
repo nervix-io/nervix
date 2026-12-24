@@ -363,8 +363,8 @@ pub(in crate::application) struct ClusterEntityGateScope<'a> {
     /// Where the records of the ingestors the gate holds can wait to be finished. These nodes are
     /// asked to deliver them for as long as a participant waits for their acknowledgements.
     pub(in crate::application) carriers: &'a RecordCarriers,
-    /// The order in which the gate engages the nodes that hold it: a node that hands batches to the
-    /// owner of a relay the gate closes goes before that owner.
+    /// The order in which the gate engages the nodes that hold it: a node that owns none of the
+    /// relays the gate closes goes before their owners.
     pub(in crate::application) engagement_order: &'a EntityGateEngagementOrder,
 }
 

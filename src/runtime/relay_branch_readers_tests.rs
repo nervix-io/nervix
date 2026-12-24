@@ -114,7 +114,8 @@ fn read(branch: &mut RelayBranchFanIn) -> i64 {
             batch.ack_success();
             value_of(&batch)
         }
-        other => panic!("the branch has a batch to read, not {other:?}"),
+        RelayTryRecv::Empty => panic!("no batch waits for the branch"),
+        RelayTryRecv::Closed => panic!("the branch's reader ended"),
     }
 }
 

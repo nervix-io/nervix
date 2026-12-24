@@ -182,13 +182,13 @@ empty, and a later phase gates the second one. Such a phase pauses no node. When
 than one cluster node, each phase waits until every one of them handed on what it held before it asks
 whether they drained, so a row one node hands on to another cannot slip past the next phase.
 
-Each phase, and then the full hold, engages the cluster nodes one after another. The ones that own
-none of the gated relays go first, and an owner that hands batches to another owner goes before it,
-so the batches a node still has on their way enter the relay rather than hold its own part of the
-hold back ([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)). A node can
-still run an ingestor that the domain dropped, because it answers a hostname until the hostname's next
-owner does. It ends that ingestor before its part of the first hold
-([Execution Plans](execution-plans.md#hostnames-that-pass-between-domains)).
+Each phase, and then the full hold, engages the cluster nodes one after another. A batch that a node
+still has on its way to a relay's owner waits there and holds the node's own part of the hold back in
+no way ([Data-Plane Concurrency](data-plane-concurrency.md#dispatch-gate-engagement)). A node can still
+run an ingestor that the domain dropped, because it answers a hostname until the hostname's next owner
+does. It ends that ingestor before its part of the first hold ([Execution
+Plans](execution-plans.md#hostnames-that-pass-between-domains)). The nodes that own none of the gated
+relays go first, so the last batches of such an ingestor enter relays that are still open.
 
 Every phase stays engaged until the full subgraph hold is, so neither admission nor a gate reopens
 between the phases. They share the alteration's physical deadline and retain separate exact

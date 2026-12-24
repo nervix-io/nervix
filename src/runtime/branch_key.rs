@@ -1007,7 +1007,7 @@ mod tests {
         let failures = [
             ProcessorBranchTaskError::Instantiate { branch }.to_string(),
             ProcessorBranchTaskError::InitializeWindow { branch }.to_string(),
-            ProcessorBranchTaskError::AcceptedInputClock { branch }.to_string(),
+            ProcessorBranchTaskError::OwnerDecision { branch }.to_string(),
             ProcessorBranchTaskError::Unavailable { branch }.to_string(),
             ProcessorBranchTaskError::HandedOffLifetimeAfterLifecycle {
                 branch,
