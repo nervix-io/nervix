@@ -16,6 +16,8 @@
         reason = "the scenario suite drives every layer from outside the order"
     )
 )]
+// The suite spawns whole nodes, so this crate checks the same nested types as the server's library.
+#![recursion_limit = "512"]
 
 use std::{
     cell::RefCell,
