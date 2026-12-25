@@ -7,8 +7,8 @@
 //!   for a key while that key is unresolved or claimed, the bound on that parked input, which
 //!   claims are in flight and what a failed step waits for before it is taken again; the requests
 //!   a claimant sends to the owner of a holding unit (a release, a forget, a catalog page), which
-//!   keys one forget names, and how each request fails; and naming where a claimed key's state came
-//!   from.
+//!   interconnect request carries each, which keys one forget names, and how each request fails;
+//!   and naming where a claimed key's state came from.
 //! - **Depends on.** Branch keys, execution-unit identity, the partition epoch an execution plan
 //!   carries, the installed revision's unit owners, the owners the installed partition services
 //!   name, and the interconnect claim exchange.
@@ -36,9 +36,10 @@ use indexmap::IndexMap;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    BranchClaimRequest, PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject,
-    PartitionReleaseTime, PartitionTransitionAnswer, PartitionTransitionRequest,
-    RemoteOperationFailure, RequestError, RetryEnd, StateClaimRequest,
+    BranchClaimRequest, InterconnectRequest, PartitionCatalogKey, PartitionClaimOutcome,
+    PartitionClaimSubject, PartitionReleaseTime, PartitionTransitionAnswer,
+    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
+    ProcessorForgetRequest, RemoteOperationFailure, RequestError, RetryEnd, StateClaimRequest,
 };
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeName, DomainName, DomainNodeUnitRef, ModelKind, NodeRef,
@@ -48,12 +49,15 @@ use nervix_primitives::sync::{CancellationToken, watch};
 use tracing::debug;
 
 use super::{
-    BranchKey, BranchScope, RelayPartitioning, Runtime, StateIdentityError,
+    BranchKey, BranchScope, RelayPartitioning, RemoteDispatcher, Runtime, StateIdentityError,
     branch_key::BranchKeyPageBudget, partition_holdings::PartitionHoldingsQuestion,
     remote_unit_watch::RemoteUnitWait,
 };
 use crate::registry::ExecutionNode;
 
+#[cfg(test)]
+#[path = "partition_claims_replaced_state_tests.rs"]
+mod replaced_state_tests;
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "partition_claims_shuttle_tests.rs"]
 mod shuttle_tests;
@@ -898,6 +902,80 @@ pub(super) enum PartitionClaimError {
     ReleasedRow { branch: BranchScope },
 }
 
+/// The interconnect request that carries a step of a claim, and with it the streams the step can
+/// keep from others while it waits for its answer.
+///
+/// A parametrizer's partition can ask for a placement, which holds a shared stream until the
+/// partition answers it. A processor's unit can need a shared stream to report activity before it
+/// answers, and room in the next relay, which the next processor makes only once a claim of its own
+/// was answered. Were two of these to take streams from each other, one could wait for a stream
+/// that only its own answer frees. So each travels as a request of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClaimRequestKind {
+    /// To another partition of the parametrizer.
+    Partition,
+    /// To a unit that answers from what it holds: a materialized relay's, or a processor's that is
+    /// asked which keys it holds.
+    State,
+    /// To a processor's unit that releases a key, or forgets a copy that a claim waits to be gone.
+    Processor,
+    /// To a processor's unit that forgets keys whose claims have ended.
+    ProcessorForget,
+}
+
+impl ClaimRequestKind {
+    /// The request that asks a unit of `entity` which keys it holds.
+    fn reading(entity: &NodeRef) -> Self {
+        match entity.kind {
+            ModelKind::Parametrizer => Self::Partition,
+            _ => Self::State,
+        }
+    }
+
+    /// The request that asks a unit of `entity` to release a key.
+    fn releasing(entity: &NodeRef) -> Self {
+        match entity.kind {
+            ModelKind::Parametrizer => Self::Partition,
+            ModelKind::Relay => Self::State,
+            _ => Self::Processor,
+        }
+    }
+
+    /// The request that asks a unit of `entity` to forget keys while `awaited_by` waits for it.
+    fn forgetting(entity: &NodeRef, awaited_by: ForgetAwaitedBy) -> Self {
+        match (Self::releasing(entity), awaited_by) {
+            (Self::Processor, ForgetAwaitedBy::Transition) => Self::ProcessorForget,
+            (kind, _) => kind,
+        }
+    }
+}
+
+/// What goes on once a holder has confirmed that it forgot a key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForgetAwaitedBy {
+    /// A claim, which takes the key from its latest holder once the outdated copies are gone.
+    Claim,
+    /// Only the end of the transition: the claimant has the key already.
+    Transition,
+}
+
+/// Sends `claim` to `owner` until it is answered. A request that fails on the way is sent again by
+/// the transport, once a connection to the owner can carry it, until the owner answers or its run or
+/// membership ends.
+async fn until_owner_answers<M>(
+    dispatcher: &RemoteDispatcher,
+    owner: &ClusterNodeName,
+    claim: M,
+) -> error_stack::Result<PartitionTransitionResponse, RequestError>
+where
+    M: InterconnectRequest<Response = PartitionTransitionResponse> + Clone,
+{
+    dispatcher
+        .retry::<M>(owner)
+        .until_answered(|| dispatcher.request(owner, claim.clone()))
+        .await
+}
+
 impl Runtime {
     /// The node owning `unit` of `entity` in the installed revision of `domain`.
     pub(super) fn partition_unit_owner(
@@ -941,16 +1019,12 @@ impl Runtime {
         })
     }
 
-    /// Sends `request` to the owner of the holding unit its subject names, answering it here when
-    /// this node owns the unit.
-    ///
-    /// A parametrizer's partition can ask for a placement, which holds a shared stream until the
-    /// partition answers it. The holder of a processor's or relay's key can need a shared stream to
-    /// report activity before it answers. So the two travel on streams of their own: were they to
-    /// share them, a partition could wait for a stream that only its own answer frees.
+    /// Sends `request` to the owner of the holding unit its subject names as the request `kind`
+    /// names, answering it here when this node owns the unit.
     async fn send_partition_request(
         &self,
         request: PartitionTransitionRequest,
+        kind: ClaimRequestKind,
     ) -> error_stack::Result<PartitionTransitionAnswer, PartitionClaimError> {
         let owner = self.claim_holder_owner(request.subject())?;
         let PartitionClaimSubject {
@@ -964,20 +1038,21 @@ impl Runtime {
         };
         let answer = match self.inner.remote_dispatcher.load_full() {
             Some(dispatcher) if &owner != dispatcher.local_node_id() => {
-                // A request that fails on the way is sent again by the transport, once a connection
-                // to the owner can carry it, until the owner answers or its run or membership ends.
-                let answered = if entity.kind == ModelKind::Parametrizer {
-                    let claim = BranchClaimRequest(request);
-                    dispatcher
-                        .retry::<BranchClaimRequest>(&owner)
-                        .until_answered(|| dispatcher.request(&owner, claim.clone()))
-                        .await
-                } else {
-                    let claim = StateClaimRequest(request);
-                    dispatcher
-                        .retry::<StateClaimRequest>(&owner)
-                        .until_answered(|| dispatcher.request(&owner, claim.clone()))
-                        .await
+                let answered = match kind {
+                    ClaimRequestKind::Partition => {
+                        until_owner_answers(&dispatcher, &owner, BranchClaimRequest(request)).await
+                    }
+                    ClaimRequestKind::State => {
+                        until_owner_answers(&dispatcher, &owner, StateClaimRequest(request)).await
+                    }
+                    ClaimRequestKind::Processor => {
+                        until_owner_answers(&dispatcher, &owner, ProcessorClaimRequest(request))
+                            .await
+                    }
+                    ClaimRequestKind::ProcessorForget => {
+                        until_owner_answers(&dispatcher, &owner, ProcessorForgetRequest(request))
+                            .await
+                    }
                 };
                 answered.change_context_lazy(unsent)?.result
             }
@@ -1021,7 +1096,8 @@ impl Runtime {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             time,
         };
-        match self.send_partition_request(request).await? {
+        let kind = ClaimRequestKind::releasing(&subject.entity);
+        match self.send_partition_request(request, kind).await? {
             PartitionTransitionAnswer::Claim(outcome) => Ok(outcome),
             PartitionTransitionAnswer::Located(_)
             | PartitionTransitionAnswer::Forgotten
@@ -1065,7 +1141,7 @@ impl Runtime {
     }
 
     /// Asks the holder `subject` names to forget the keys of `page`, and returns once the holder's
-    /// node has stored that the unit gave all of them away.
+    /// node has stored that the unit gave all of them away. `awaited_by` says what goes on then.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1078,12 +1154,14 @@ impl Runtime {
         &self,
         subject: &PartitionClaimSubject,
         page: &ForgetPage,
+        awaited_by: ForgetAwaitedBy,
     ) -> error_stack::Result<(), PartitionClaimError> {
         let request = PartitionTransitionRequest::Forget {
             subject: subject.clone(),
             keys: page.keys.clone(),
         };
-        match self.send_partition_request(request).await? {
+        let kind = ClaimRequestKind::forgetting(&subject.entity, awaited_by);
+        match self.send_partition_request(request, kind).await? {
             PartitionTransitionAnswer::Forgotten => Ok(()),
             PartitionTransitionAnswer::Located(_)
             | PartitionTransitionAnswer::Claim(_)
@@ -1129,7 +1207,7 @@ impl Runtime {
             &subject.domain,
             &subject.entity,
             ended,
-            || self.request_partition_forget(subject, page),
+            || self.request_partition_forget(subject, page, ForgetAwaitedBy::Transition),
         ));
         step.await
     }
@@ -1209,7 +1287,8 @@ impl Runtime {
                 },
                 fingerprint: key.fingerprint(),
             };
-            match self.send_partition_request(request).await? {
+            let kind = ClaimRequestKind::reading(entity);
+            match self.send_partition_request(request, kind).await? {
                 PartitionTransitionAnswer::Located(Some(location)) => {
                     let candidate = Candidate {
                         unit: peer,
@@ -1264,8 +1343,12 @@ impl Runtime {
                 holder: copy.unit,
                 claimant: transition.unit,
             };
-            self.request_partition_forget(&subject, &ForgetPage::of(key, copy.unit))
-                .await?;
+            self.request_partition_forget(
+                &subject,
+                &ForgetPage::of(key, copy.unit),
+                ForgetAwaitedBy::Claim,
+            )
+            .await?;
         }
         Ok(Some(winner.unit))
     }
@@ -1301,7 +1384,8 @@ impl Runtime {
                     },
                     after,
                 };
-                let answer = self.send_partition_request(request).await?;
+                let kind = ClaimRequestKind::reading(entity);
+                let answer = self.send_partition_request(request, kind).await?;
                 let PartitionTransitionAnswer::CatalogShard(shard) = answer else {
                     return Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                         entity: entity.clone(),
@@ -1601,17 +1685,17 @@ async fn revision_changed(revisions: &mut Option<watch::Receiver<u64>>) {
 
 #[cfg(test)]
 mod tests {
-    use nervix_interconnect::PartitionTransitionResponse;
+    use nervix_interconnect::Transport;
     use nervix_models::{DeduplicatorName, FieldName, ModelName};
+    use nervix_primitives::sync::mpsc;
 
     use super::*;
     use crate::{
         runtime::{
             parametrizer_partition::follower_tests::OwnerAndFollower,
-            state_replication::StateReplicationError,
             test_fixtures::{
                 attach_loopback_cluster, domain, install_test_domain_revision, named,
-                place_test_units, publish_state_identity, test_execution_revision,
+                place_test_units, test_execution_revision,
             },
         },
         runtime_schema::RuntimeValue,
@@ -1680,6 +1764,126 @@ mod tests {
         }
     }
 
+    /// A step of a claim on a processor waits for what other processors do, so it must not keep a
+    /// stream from the steps that wait for nothing. A forget that a claim waits for must not wait
+    /// behind the ones nothing waits for either.
+    #[test]
+    fn a_step_travels_as_the_request_its_holder_and_what_waits_for_it_call_for() {
+        let entity = |kind| NodeRef::new(kind, named::<ModelName>("totals"));
+        let both = [ForgetAwaitedBy::Claim, ForgetAwaitedBy::Transition];
+
+        let partition = entity(ModelKind::Parametrizer);
+        assert_eq!(
+            ClaimRequestKind::reading(&partition),
+            ClaimRequestKind::Partition
+        );
+        assert_eq!(
+            ClaimRequestKind::releasing(&partition),
+            ClaimRequestKind::Partition
+        );
+        assert_eq!(
+            both.map(|awaited_by| ClaimRequestKind::forgetting(&partition, awaited_by)),
+            [ClaimRequestKind::Partition; 2]
+        );
+
+        let relay = entity(ModelKind::Relay);
+        assert_eq!(ClaimRequestKind::reading(&relay), ClaimRequestKind::State);
+        assert_eq!(ClaimRequestKind::releasing(&relay), ClaimRequestKind::State);
+        assert_eq!(
+            both.map(|awaited_by| ClaimRequestKind::forgetting(&relay, awaited_by)),
+            [ClaimRequestKind::State; 2]
+        );
+
+        for kind in [
+            ModelKind::Correlator,
+            ModelKind::Deduplicator,
+            ModelKind::Inferencer,
+            ModelKind::Reorderer,
+            ModelKind::WasmProcessor,
+            ModelKind::WindowProcessor,
+        ] {
+            let processor = entity(kind);
+            assert_eq!(
+                ClaimRequestKind::reading(&processor),
+                ClaimRequestKind::State
+            );
+            assert_eq!(
+                ClaimRequestKind::releasing(&processor),
+                ClaimRequestKind::Processor
+            );
+            assert_eq!(
+                both.map(|awaited_by| ClaimRequestKind::forgetting(&processor, awaited_by)),
+                [
+                    ClaimRequestKind::Processor,
+                    ClaimRequestKind::ProcessorForget
+                ]
+            );
+        }
+    }
+
+    /// Has `peer` name each request of type `M` it is sent in `arrivals`, and answer it.
+    fn name_arrivals_of<M>(peer: &Transport, arrivals: &mpsc::Sender<&'static str>)
+    where
+        M: InterconnectRequest<Response = PartitionTransitionResponse>,
+    {
+        let arrivals = arrivals.clone();
+        peer.register_handler::<M, _, _>(move |_context, _request| {
+            let arrivals = arrivals.clone();
+            async move {
+                arrivals
+                    .send(M::NAME)
+                    .await
+                    .assured("the test reads every arrival");
+                PartitionTransitionResponse {
+                    result: Ok(PartitionTransitionAnswer::Forgotten),
+                }
+            }
+        })
+        .assured("the fixture registers no handler for a claim");
+    }
+
+    /// The owner of a holding unit answers all four requests alike, so only the request that
+    /// arrives shows which streams the step took.
+    #[nervix_primitives::test]
+    async fn every_kind_of_step_reaches_the_holders_node_as_its_own_request() {
+        let nodes = OwnerAndFollower::start().await;
+        let (arrivals, mut arrived) = mpsc::channel(1);
+        name_arrivals_of::<BranchClaimRequest>(&nodes.follower.transport, &arrivals);
+        name_arrivals_of::<StateClaimRequest>(&nodes.follower.transport, &arrivals);
+        name_arrivals_of::<ProcessorClaimRequest>(&nodes.follower.transport, &arrivals);
+        name_arrivals_of::<ProcessorForgetRequest>(&nodes.follower.transport, &arrivals);
+
+        let subject = PartitionClaimSubject {
+            domain: domain("default"),
+            entity: NodeRef::new(ModelKind::Relay, named::<ModelName>("tenant_events")),
+            epoch: PartitionEpochNumber::FIRST,
+            holder: Unit::SINGLE,
+            claimant: Unit::partition(1),
+        };
+        for (kind, name) in [
+            (ClaimRequestKind::Partition, BranchClaimRequest::NAME),
+            (ClaimRequestKind::State, StateClaimRequest::NAME),
+            (ClaimRequestKind::Processor, ProcessorClaimRequest::NAME),
+            (
+                ClaimRequestKind::ProcessorForget,
+                ProcessorForgetRequest::NAME,
+            ),
+        ] {
+            let step = PartitionTransitionRequest::Forget {
+                subject: subject.clone(),
+                keys: Vec::new(),
+            };
+            let answer = nodes
+                .owner
+                .runtime
+                .send_partition_request(step, kind)
+                .await
+                .expect("the node that owns the unit answers");
+            assert_eq!(answer, PartitionTransitionAnswer::Forgotten);
+            assert_eq!(arrived.recv().await, Some(name));
+        }
+    }
+
     /// A holder stores once for all the keys of a request, so the keys it is asked to forget fill
     /// as few requests as their size allows. A key too large to share a request still gets one, and
     /// no request names keys of two holders.
@@ -1741,7 +1945,11 @@ mod tests {
         let ended = CancellationToken::new();
 
         let waiting = size_of_val(&runtime.forget_claimed_keys(&subject, &beta, &ended));
-        let request = size_of_val(&runtime.request_partition_forget(&subject, &beta));
+        let request = size_of_val(&runtime.request_partition_forget(
+            &subject,
+            &beta,
+            ForgetAwaitedBy::Transition,
+        ));
 
         assert!(
             waiting < request,
@@ -2412,323 +2620,6 @@ mod tests {
             attempts.load(Ordering::SeqCst) > refused,
             "what the holder's next owner publishes takes the step again"
         );
-    }
-
-    /// A key's holder can release guest state of a lifetime that the claimant's own node has yet to
-    /// apply. The step then waits for that node, which ends the application with an installed
-    /// revision. A node that can't apply a schedule only publishes its former state identities
-    /// again, and no revision, so the step is taken again after either.
-    #[nervix_primitives::test]
-    async fn a_step_that_found_an_unapplied_lifetime_waits_for_its_own_node() {
-        use futures_util::FutureExt as _;
-        use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
-
-        let runtime = Runtime::default();
-        let domain = domain("claims");
-        crate::runtime::install_unpaced_test_domain(&runtime, &domain);
-        let processor = named::<ModelName>("scorer");
-        let entity = NodeRef::new(ModelKind::WasmProcessor, processor.clone());
-        let attempts = AtomicU64::new(0);
-        let ended = CancellationToken::new();
-        let mut step = Box::pin(runtime.until_partition_step(&domain, &entity, &ended, || {
-            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(if attempt < 2 {
-                Err(Report::new(PartitionClaimError::UnappliedLifetime {
-                    unit: Unit::partition(1),
-                    branch: BranchScope::from(&Some(tenant("beta"))),
-                }))
-            } else {
-                Ok(attempt)
-            })
-        }));
-        assert!(
-            step.as_mut().now_or_never().is_none(),
-            "the step waits for its node"
-        );
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-
-        publish_state_identity(&runtime, &domain, ModelKind::WasmProcessor, processor);
-        assert!(step.as_mut().now_or_never().is_none());
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            2,
-            "the state identities this node publishes take the step again"
-        );
-
-        runtime.announce_installed_revision(&domain);
-        let taken = step.await;
-        assert!(
-            matches!(taken, Some(Ok(2))),
-            "the revision this node installs takes the step again, found {taken:?}"
-        );
-    }
-
-    /// The state a holder released can be replaced before its claimant fetched it, by a WASM state
-    /// reset for example. The claimant's node may know of that already, or the holder's node refuses
-    /// the fetch. The holder answers the release again with what it holds now, so the step asks once
-    /// more at once, and after that whenever the holder publishes a change.
-    #[nervix_primitives::test]
-    async fn a_step_whose_released_state_was_replaced_asks_its_holder_again() {
-        use futures_util::FutureExt as _;
-        use nervix_interconnect::RemoteOperationSubject;
-        use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
-
-        use crate::runtime::partition_holdings::HoldingsTracker;
-
-        const HOLDER: Unit = Unit::partition(1);
-        let runtime = Runtime::default();
-        let local = named::<ClusterNodeName>("node-1");
-        attach_loopback_cluster(&runtime, &local).await;
-        let transport = runtime
-            .inner
-            .remote_dispatcher
-            .load_full()
-            .assured("joining the loopback cluster attached the dispatcher")
-            .interconnect
-            .clone();
-        let domain = domain("claims");
-        crate::runtime::install_unpaced_test_domain(&runtime, &domain);
-        let processor = named::<ModelName>("scorer");
-        let entity = NodeRef::new(ModelKind::WasmProcessor, processor.clone());
-        let mut revision = test_execution_revision(&domain, Vec::new());
-        place_test_units(&mut revision, &entity, [HOLDER], &local);
-        install_test_domain_revision(&runtime, &domain, revision, Default::default());
-
-        let branch = BranchScope::from(&Some(tenant("beta")));
-        let refused_fetch = || {
-            let gone = RemoteOperationFailure::unavailable(RemoteOperationSubject::entity(
-                &domain,
-                ModelKind::WasmProcessor,
-                processor.clone(),
-            ));
-            Report::new(gone).change_context(PartitionClaimError::Fetch {
-                unit: HOLDER,
-                branch,
-            })
-        };
-        let known_here = || {
-            Report::new(PartitionClaimError::ReplacedLifetime {
-                unit: HOLDER,
-                branch,
-            })
-        };
-        let failures: [&dyn Fn() -> Report<PartitionClaimError>; 2] = [&refused_fetch, &known_here];
-        for failure in failures {
-            let attempts = AtomicU64::new(0);
-            let ended = CancellationToken::new();
-            let mut step = Box::pin(runtime.until_partition_step(&domain, &entity, &ended, || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(Err::<(), _>(failure()))
-            }));
-            assert!(
-                step.as_mut().now_or_never().is_none(),
-                "the step waits for its holder"
-            );
-            let asked = attempts.load(Ordering::SeqCst);
-            assert_eq!(
-                asked, 2,
-                "the holder may have changed before the step followed it, so it is asked again at \
-                 once"
-            );
-
-            let _holdings = HoldingsTracker::begin(
-                &runtime,
-                DomainNodeUnitRef::new(entity.clone().in_domain(&domain), HOLDER),
-                &UnitPartitionTransition {
-                    parametrizer: named("by_tenant"),
-                    epoch: PartitionEpochNumber::FIRST.next(),
-                    current: RelayPartitioning::Whole,
-                    previous: RelayPartitioning::Whole,
-                    unit: HOLDER,
-                },
-                [],
-            );
-            assert!(step.as_mut().now_or_never().is_none());
-            assert!(
-                attempts.load(Ordering::SeqCst) > asked,
-                "what the holder publishes takes the step again"
-            );
-            drop(step);
-        }
-        transport
-            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
-            .await;
-    }
-
-    /// How the fetch of a released checkpoint ended for its claim step.
-    #[derive(Debug, PartialEq, Eq)]
-    enum FetchEnd {
-        Received,
-        /// The holder's node does not serve the state any more, so the holder is asked again.
-        Gone,
-        Failed,
-    }
-
-    impl FetchEnd {
-        fn of<T>(fetched: error_stack::Result<T, StateReplicationError>) -> Self {
-            let Err(failure) = fetched else {
-                return Self::Received;
-            };
-            let failure = failure.change_context(PartitionClaimError::Fetch {
-                unit: Unit::partition(1),
-                branch: BranchScope::from(&Some(tenant("beta"))),
-            });
-            if released_state_is_gone(&failure) {
-                Self::Gone
-            } else {
-                Self::Failed
-            }
-        }
-    }
-
-    /// Once a WASM state reset replaced the guest state a holder released, the holder's node refuses
-    /// it, whether the claimant runs on that node too or asks for it over the interconnect. A claim
-    /// step tells this refusal from the lack of a revision, which no later answer brings.
-    #[nervix_primitives::test]
-    async fn a_fetch_of_replaced_guest_state_says_that_the_state_is_gone() {
-        use nervix_interconnect::{
-            FetchStateCheckpoint, StateCheckpointRead, StateSnapshotEnvelope,
-        };
-        use nervix_models::{
-            CheckpointLineage, DomainNodeRef, NodeEndpoint, SchemaFingerprint, WasmStateGenerations,
-        };
-
-        use crate::runtime::{
-            CheckpointOwners, RuntimeStateKind, ScheduledStateAssignment, ScheduledStateIdentity,
-            state_checkpoint_transfer::envelope_of,
-        };
-
-        const HOLDER: Unit = Unit::partition(1);
-        const CLAIMANT: Unit = Unit::partition(5);
-        let directory = tempfile::tempdir().expect("the state directory opens");
-        let db = fjall::Database::builder(directory.path())
-            .open()
-            .expect("the state database opens");
-        let runtime = Runtime::with_persistence(Some(db), std::time::Duration::from_secs(3_600))
-            .expect("the runtime opens its state store");
-        let node = named::<ClusterNodeName>("node-1");
-        attach_loopback_cluster(&runtime, &node).await;
-        let transport = runtime
-            .inner
-            .remote_dispatcher
-            .load_full()
-            .assured("joining the loopback cluster attached the dispatcher")
-            .interconnect
-            .clone();
-        transport
-            .register_outbound_target(node.clone(), NodeEndpoint::from(transport.local_addr()));
-        let holder = runtime.clone();
-        transport
-            .register_stream_handler::<FetchStateCheckpoint, _, _>(move |_context, request| {
-                let holder = holder.clone();
-                async move { holder.stream_state_checkpoint(request).await }
-            })
-            .assured("the fixture registers no handler for a checkpoint's stream");
-
-        let domain = domain("claims");
-        let processor = named::<ModelName>("scorer");
-        let publish = |generations: &WasmStateGenerations| {
-            let owners = CheckpointOwners {
-                primary: Some(node.clone()),
-                executors: BTreeSet::from([node.clone()]),
-                replicas: BTreeSet::new(),
-            };
-            for unit in [HOLDER, CLAIMANT] {
-                runtime.publish_unit_state_assignment(
-                    DomainNodeUnitRef::new(
-                        DomainNodeRef::node_in(
-                            domain.clone(),
-                            ModelKind::WasmProcessor,
-                            processor.clone(),
-                        ),
-                        unit,
-                    ),
-                    ScheduledStateAssignment {
-                        identity: ScheduledStateIdentity {
-                            schema_fingerprint: SchemaFingerprint::from_digest([7; 32]),
-                            inferencer_model: None,
-                            wasm_state_generations: Some(generations.clone()),
-                        },
-                        checkpoint_owners: Some(owners.clone()),
-                        checkpoint_lineage: CheckpointLineage::new(0),
-                    },
-                );
-            }
-        };
-        let placement_in = |unit: Unit| {
-            runtime
-                .owner_state_placement_for_unit(
-                    &domain,
-                    RuntimeStateKind::WasmProcessor,
-                    ModelKind::WasmProcessor,
-                    processor.clone(),
-                    unit,
-                    Some(tenant("beta")),
-                )
-                .expect("the unit has a published state identity")
-        };
-        let mut generations = WasmStateGenerations::first();
-        publish(&generations);
-        let released = placement_in(HOLDER);
-        let into = placement_in(CLAIMANT);
-        let store = runtime
-            .inner
-            .state_store
-            .clone()
-            .expect("the runtime has a state store");
-        store
-            .persist_latest_snapshot(&released, 1, &7_u64.to_le_bytes())
-            .expect("the released state is stored");
-        let stored = store
-            .selected_copy(&released)
-            .expect("the released state reads")
-            .expect("the released state was stored above");
-        let described = envelope_of(stored.metadata);
-        let never_held = StateSnapshotEnvelope {
-            lsm: 9,
-            ..described.clone()
-        };
-        let fetch_on_the_holders_node = async |descriptor: &StateSnapshotEnvelope| {
-            let fetched = runtime
-                .receive_released_checkpoint_into(&node, &released, &into, descriptor)
-                .await;
-            FetchEnd::of(fetched)
-        };
-        let fetch_over_the_interconnect = async |descriptor: &StateSnapshotEnvelope| {
-            let fetched = runtime
-                .receive_state_checkpoint_into(
-                    &node,
-                    &released,
-                    &into,
-                    descriptor,
-                    StateCheckpointRead::Published,
-                )
-                .await;
-            FetchEnd::of(fetched)
-        };
-
-        for (descriptor, expected) in [
-            (&described, FetchEnd::Received),
-            (&never_held, FetchEnd::Failed),
-        ] {
-            assert_eq!(fetch_on_the_holders_node(descriptor).await, expected);
-            assert_eq!(fetch_over_the_interconnect(descriptor).await, expected);
-        }
-        generations.begin_every_branch();
-        publish(&generations);
-        assert_eq!(
-            fetch_on_the_holders_node(&described).await,
-            FetchEnd::Gone,
-            "the claimant's own node gave up the state it released"
-        );
-        assert_eq!(
-            fetch_over_the_interconnect(&described).await,
-            FetchEnd::Gone,
-            "the other node gave up the state it released"
-        );
-        transport
-            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
-            .await;
     }
 
     #[test]

@@ -83,6 +83,8 @@ mod parameters;
 mod partition_claims;
 #[path = "process_target.rs"]
 mod process_target;
+#[path = "processor_claims.rs"]
+mod processor_claims;
 #[path = "progress.rs"]
 mod progress;
 #[path = "stop.rs"]

@@ -6,7 +6,7 @@
 //!   partition is scheduled with its own owner, the partition and owner `DESCRIBE RELAY … WHERE`
 //!   reports for a key, order checks that hold within each key while partitions interleave, the
 //!   destination partition each key reaches an observed broker through, and the scenario control
-//!   of one partition owner's fan-out.
+//!   of the fan-out of one partition owner or of a range of them.
 //! - **Depends on.** The public client, the in-process cluster's status reads, the observed broker
 //!   and the testing fault injection.
 //! - **Must not know.** How the scheduler places a partition or how the runtime routes a key.
@@ -614,6 +614,29 @@ async fn relay_partition_owner_fanout_is_paused(
         .pause_owner_relay_partition_fanout(&domain, &relay, partition);
 }
 
+/// Pauses the owners of a range of the relay's partitions, both ends included, as the step above
+/// does one by one. A count change that adds many partitions has its new relay partitions held this
+/// way before they exist.
+#[when(
+    expr = "relay owner fan-out of partitions {int} to {int} of relay {string} in domain {string} \
+            is paused before dispatch"
+)]
+async fn when_relay_partitions_owner_fanout_is_paused(
+    world: &mut ScenarioWorld,
+    first: u32,
+    last: u32,
+    relay: String,
+    domain: String,
+) {
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    for partition in first..=last {
+        world
+            .fault_injection
+            .pause_owner_relay_partition_fanout(&domain, &relay, partition);
+    }
+}
+
 #[then(
     expr = "the relay owner fan-out pause of partition {int} of relay {string} in domain {string} \
             is reached"
@@ -656,4 +679,26 @@ async fn when_relay_partition_owner_fanout_pause_is_released(
     world
         .fault_injection
         .release_owner_relay_partition_fanout_pause(&domain, &relay, partition);
+}
+
+/// Releases the pauses of a range of the relay's partitions, both ends included, whether or not
+/// their owners reached them.
+#[when(
+    expr = "the relay owner fan-out pauses of partitions {int} to {int} of relay {string} in \
+            domain {string} are released"
+)]
+async fn when_relay_partitions_owner_fanout_pauses_are_released(
+    world: &mut ScenarioWorld,
+    first: u32,
+    last: u32,
+    relay: String,
+    domain: String,
+) {
+    let relay = expand_placeholders(world, &relay);
+    let domain = expand_placeholders(world, &domain);
+    for partition in first..=last {
+        world
+            .fault_injection
+            .release_owner_relay_partition_fanout_pause(&domain, &relay, partition);
+    }
 }
