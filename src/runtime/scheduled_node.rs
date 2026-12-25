@@ -55,6 +55,7 @@ pub(super) struct EmitterTaskBuildDeps<'a> {
     pub(super) domain: &'a DomainName,
     pub(super) shutdown_tx: &'a watch::Sender<bool>,
     pub(super) codecs: &'a HashMap<CodecName, Arc<CompiledCodec>>,
+    pub(super) endpoint_routes: &'a HashMap<EndpointName, EndpointRoute>,
     pub(super) deps: EmitterTaskDeps,
 }
 

@@ -199,8 +199,8 @@ A function that cannot compute its result for a message reports an error of one 
 
 | Kind | Meaning | Examples |
 | --- | --- | --- |
-| `division_by_zero` | An integer division or remainder by zero | `integer division by zero`, `integer remainder by zero` |
-| `overflow` | A result its type or its column cannot hold | `integer addition overflowed`, `date_add result is outside the DATETIME range`, `duration addition result does not fit a DURATION`, `repeat result exceeds the text one STRING column holds` |
+| `division_by_zero` | An integer or decimal division or remainder by zero | `integer division by zero`, `decimal remainder by zero` |
+| `overflow` | A result its type or its column cannot hold | `integer addition overflowed`, `decimal multiplication overflowed`, `date_add result is outside the DATETIME range`, `duration addition result does not fit a DURATION`, `repeat result exceeds the text one STRING column holds` |
 | `cast_failed` | A value that does not read as the requested type | `PARSE text '4x2' is not an integer`, `CAST number 300 does not fit U8`, `CAST list element: number 300 does not fit U8`, `base64_decode input is not valid encoded bytes`, `JSON_VALUE document is not valid JSON` |
 | `invalid_argument` | An argument outside the function's domain, or a result that is not finite | `floating-point operation produced a non-finite result`, `invalid regular expression: ...`, `vector lengths differ: left has 3, right has 2` |
 
@@ -319,8 +319,8 @@ Where nothing supplies a type, an integer literal is `I64` and a float literal i
 for the operand of a conversion, a value on its own in an emitter's `VALUES`, the whole argument of
 an aggregate, the scalar of a [`_scalar` list function](#list-arithmetic), and an inferencer's
 `INPUTS` and `INITIALIZE`. Write `CAST::<I32>(5)` for another type there. An argument that takes a
-count of any integer type, such as the digits of `round` or the count of a string or shift
-function, takes the literal as it is.
+count of any integer type, such as the digits of `round` and `round_half_even` or the count of a
+string or shift function, takes the literal as it is.
 
 Only a literal takes its type this way. A field or a result keeps its own, so
 `input.small = input.large` over a `U8` and an `I64` is refused; convert one of them with
@@ -616,18 +616,16 @@ The `AND` that closes a low bound belongs to the range, so `x BETWEEN 1 AND 5 AN
 
 ## Arithmetic
 
-`+`, `-`, `*`, `/`, and `%` over numbers require both operands to have the same exact numeric type,
-and the result has that type. Unary `-` applies to signed integer and floating-point operands; an
-unsigned operand is rejected with `operator Neg is not valid for UInt8`. A null operand makes the
-result null. A number literal takes the type of the other operand, so `input.count + 1` works over
-any integer field. Two fields of different types are rejected with `binary operator Add requires
-matching operand types, found UInt32 and Int64`; convert one of them with [`CAST`](#conversions).
-`+` does not join text, which [`concat`](#string-functions) does. A `DURATION` and a `DATETIME` take
-only the operators [Duration And Datetime Arithmetic](#duration-and-datetime-arithmetic) lists. A
-`DECIMAL` takes comparisons only: an arithmetic operator, a numeric or rounding function, an
-aggregate, or a list arithmetic function over a decimal is refused, an operator with `operator Add
-is not valid for Decimal128(10, 2) and Decimal128(10, 2): a DECIMAL takes comparisons only` and a
-function with its numeric-input refusal.
+`+`, `-`, `*`, `/`, and `%` over integers and floats require both operands to have the same exact
+numeric type, and the result has that type. Two decimals combine whatever their digits are, into a
+decimal whose digits follow from theirs, as [Decimal Arithmetic](#decimal-arithmetic) states. Unary
+`-` applies to signed integer, floating-point, and decimal operands and keeps their type; an unsigned
+operand is rejected with `operator Neg is not valid for UInt8`. A null operand makes the result null.
+A number literal takes the type of the other operand, so `input.count + 1` works over any integer
+field. Two fields of different types are rejected with `binary operator Add requires matching
+operand types, found UInt32 and Int64`; convert one of them with [`CAST`](#conversions). `+` does not
+join text, which [`concat`](#string-functions) does. A `DURATION` and a `DATETIME` take only the
+operators [Duration And Datetime Arithmetic](#duration-and-datetime-arithmetic) lists.
 
 Arithmetic is checked. An operation whose result its type cannot hold reports a per-message error
 and yields null for that message, instead of wrapping, saturating, or producing NaN or an infinity.
@@ -658,6 +656,56 @@ overflowed`, `integer multiplication overflowed`, `integer division overflowed`,
 negation overflowed` for an `overflow`; `integer division by zero` or `integer remainder by zero`
 for a `division_by_zero`; and `floating-point operation produced a non-finite result` for an
 `invalid_argument`.
+
+### Decimal Arithmetic
+
+Two `DECIMAL` values add, subtract, multiply, and divide digit by digit, as on paper, so
+`19.99 * 0.0825` is exactly `1.649175`. They may have different digits. The result is a decimal with
+digits of its own:
+
+| Operator over `DECIMAL<p1, s1>` and `DECIMAL<p2, s2>` | Digits after the point | Digits in all |
+| --- | --- | --- |
+| `+`, `-` | the larger of `s1` and `s2` | the digits after the point, plus the larger of `p1 - s1` and `p2 - s2`, plus 1 |
+| `*` | `s1 + s2` | `p1 + p2 + 1` |
+| `/` | `s1 + 4` | `p1 + s2 + 4` |
+| `%` | the larger of `s1` and `s2` | the digits after the point, plus the smaller of `p1 - s1` and `p2 - s2` |
+
+The digits in all stop at 38 when both operands have at most 38, and at 76 when either has more. The
+digits after the point of a `/` stop at the same limit. A `*` that needs more of them than the limit
+is refused when the statement is created, because Nervix never chooses which digits a product loses:
+`operator Mul is not valid for Decimal128(38, 20) and Decimal128(38, 20): the product has 40 digits
+after the point, and a result of these operands holds at most 38`. Round and cast an operand to fewer
+digits first.
+
+Over a `price` of `DECIMAL<10, 2>` and a `tax_rate` of `DECIMAL<5, 4>`, the product is a
+`DECIMAL<16, 6>`. A field with other digits takes it through [`CAST`](#conversions), which never
+rounds a decimal: it fails a message whose value would lose a digit. Say how the digits are lost with
+[`round` or `round_half_even`](#precision-rounding) first:
+
+```plexus,ignore
+SET tax = CAST(round(input.price * input.tax_rate, 2)),
+    total = CAST(input.price + input.shipping)
+```
+
+- `/` cuts the digits that do not fit, toward zero: over two `DECIMAL<10, 2>` values, `2.00 / 3.00`
+  is `0.666666` and `-2.00 / 3.00` is `-0.666666`. For more digits after the point, cast the dividend
+  to a decimal that has more of them. `%` has the sign of the dividend. A zero divisor reports a
+  `division_by_zero` error.
+- A value with more digits than its result holds reports an `overflow` error. That happens only
+  where the digits of the result stop at 38 or 76: any other result has room for every value its
+  operands can produce. Unary `-` never fails.
+- A decimal combines only with a decimal. An integer or a float beside one is refused with `binary
+  operator Mul requires matching operand types, found Decimal128(10, 2) and Int64: a DECIMAL combines
+  only with a DECIMAL, so convert the other number with CAST::<DECIMAL<p, s>>(...), or write a
+  constant as PARSE::<DECIMAL<p, s>>('...')`. Every `I64` fits a `DECIMAL<19, 0>`, so a price times
+  a count is `input.price * CAST::<DECIMAL<19, 0>>(input.quantity)`, and a fixed rate is
+  `input.price * PARSE::<DECIMAL<5, 4>>('0.0825')`.
+- Aggregates and [list arithmetic functions](#list-arithmetic) refuse decimals when the statement is
+  created.
+
+The message of an error names the operation and no value: `decimal addition overflowed`, `decimal
+subtraction overflowed`, `decimal multiplication overflowed`, or `decimal division overflowed` for an
+`overflow`, and `decimal division by zero` or `decimal remainder by zero` for a `division_by_zero`.
 
 ### Duration And Datetime Arithmetic
 
@@ -838,8 +886,8 @@ of fractional digits the decimal holds. A refused value fails the message or giv
 | `DATETIME` | A whole number of nanoseconds in range | A fraction, NaN, an infinity, a count out of range |
 | `STRING` | Every accepted value, written as below | Nothing |
 
-`CAST::<I32>(2.0)` is `2`, and `CAST::<I32>(2.9)` fails: write `floor`, `ceil`, `trunc` or `round`
-first to choose the whole number. The integer `16777217` as `F32` is `16777216`, the closest `F32`.
+`CAST::<I32>(2.0)` is `2`, and `CAST::<I32>(2.9)` fails: write `floor`, `ceil`, `trunc`, `round` or
+`round_half_even` first to choose the whole number. The integer `16777217` as `F32` is `16777216`, the closest `F32`.
 The `F64` value `1e300` fails as `F32`, and so does `1e-300`, whose closest `F32` would be zero.
 `CAST::<DATETIME>(1.5)` fails, because a `DATETIME` counts whole nanoseconds.
 
@@ -1687,10 +1735,11 @@ SET scheme = url_scheme(input.referrer),
 
 ## Numeric Functions
 
-Numeric functions accept every integer and floating-point type unless a description below narrows
-it. A function that returns `F64` reads an integer argument as the nearest `F64`, which is exact for
-every type up to 32 bits and rounds `I64` and `U64` values beyond 2^53, and reads an `F32` argument
-exactly, so its result follows the `F32`'s stored value. `atan2`, `log(base, x)`, and `pow` take two
+Numeric functions accept every integer, floating-point, and `DECIMAL` type unless a description below
+narrows it. A function that returns `F64` reads an integer argument as the nearest `F64`, which is
+exact for every type up to 32 bits and rounds `I64` and `U64` values beyond 2^53. It reads a decimal
+as the nearest `F64` too, and an `F32` argument exactly, so its result follows the `F32`'s stored
+value. `atan2`, `log(base, x)`, and `pow` take two
 arguments that may have different numeric types, and always return `F64`: `pow(-8, 3)` is the `F64`
 `-512.0`. A floating-point result that is not finite, such as `sqrt(-1.0)`, `ln(0.0)`, or
 `exp(1000.0)`, reports a per-message `invalid_argument` error and yields null instead of producing
@@ -1719,16 +1768,18 @@ non-finite result` for a call written `power(...)`.
 | `radians(x)` | `F64` | Converts an angle from degrees to radians |
 | `round(x)` | same numeric type as input | Rounds to the nearest integer, with halves rounded away from zero. Integer input is returned unchanged |
 | `round(x, digits)` | same numeric type as `x` | Rounds to `digits` decimal places, or for a negative `digits` to a multiple of `10^-digits`. See [Precision Rounding](#precision-rounding) |
+| `round_half_even(x)` | same numeric type as input | Rounds to the nearest integer, with a half rounded to the even one, so `2.5` becomes `2` and `3.5` becomes `4`. Integer input is returned unchanged |
+| `round_half_even(x, digits)` | same numeric type as `x` | Rounds as `round(x, digits)` does, with a half rounded to the neighbour whose last digit is even. See [Precision Rounding](#precision-rounding) |
 | `sign(x)` | same numeric type as input | `-1` for a negative value, `1` for a positive one, and `0` for zero, so an unsigned value has the sign `0` or `1`. A float zero keeps its sign, an infinity has the sign `-1.0` or `1.0`, and NaN has no sign and reports an error |
 | `sin(x)` | `F64` | Sine of an angle in radians |
 | `sqrt(x)` | `F64` | Square root |
 | `tan(x)` | `F64` | Tangent of an angle in radians |
 | `trunc(x)` | same numeric type as input | Rounds toward zero. Integer input is returned unchanged |
 
-`abs`, `ceil`, `floor`, `round`, `sign`, `sqrt`, and `trunc` are exact: each returns the correctly
-rounded result, which is the same on every node. Rounding keeps the sign of a zero result, so
-`ceil(-0.4)`, `round(-0.4)`, and `trunc(-0.5)` are `-0.0`, and `sqrt(-0.0)` is `-0.0` without an
-error. `radians` and `degrees` multiply by the `F64` nearest to `π/180` and to `180/π`, so their
+`abs`, `ceil`, `floor`, `round`, `round_half_even`, `sign`, `sqrt`, and `trunc` are exact: each
+returns the correctly rounded result, which is the same on every node. Rounding keeps the sign of a
+zero float, so `ceil(-0.4)`, `round(-0.4)`, and `trunc(-0.5)` are `-0.0`, and `sqrt(-0.0)` is `-0.0`
+without an error. `radians` and `degrees` multiply by the `F64` nearest to `π/180` and to `180/π`, so their
 result is the same on every node and within two units in the last place of the exact conversion.
 
 `acos`, `asin`, `atan`, `atan2`, `cos`, `exp`, `ln`, `log(x)`, `log2`, `pow`, `sin`, and `tan`
@@ -1739,13 +1790,20 @@ library selects another implementation can differ in the last places. `log(base,
 `ln(x) / ln(base)`, so it carries the rounding of two logarithms and a division, which exceeds two
 units in the last place for some arguments.
 
+Over a decimal, the functions that return the type of their argument keep all its digits, those after
+the point included: over a `DECIMAL<5, 2>`, `floor(-1.25)` is `-2.00`, `round(1.25)` is `1.00`, and
+`sign(-1.25)` is `-1.00`. A result with more digits than the type holds reports an `overflow` error.
+`ceil(999.99)` over a `DECIMAL<5, 2>` would be `1000.00` and fails with `decimal ceil overflowed`, and
+`sign` of a value other than zero fails where the type has no digit before the point, as
+`DECIMAL<4, 4>` has none.
+
 A function reports an error exactly where its result is not a finite value of its type. For finite
-arguments, that is:
+arguments other than decimals, that is:
 
 | Function | Arguments that report an error |
 | --- | --- |
-| `abs`, `ceil`, `floor`, `round(x)`, `sign`, `trunc` | None. `abs` over the minimum value of a signed integer type reports an `overflow` error |
-| `round(x, digits)` | A negative `digits` whose rounded multiple exceeds the range of `x`'s type. A float reports an `invalid_argument` error and an integer an `overflow` error |
+| `abs`, `ceil`, `floor`, `round(x)`, `round_half_even(x)`, `sign`, `trunc` | None. `abs` over the minimum value of a signed integer type reports an `overflow` error |
+| `round(x, digits)`, `round_half_even(x, digits)` | A negative `digits` whose rounded multiple exceeds the range of `x`'s type. A float reports an `invalid_argument` error and an integer an `overflow` error |
 | `sqrt(x)` | `x < 0` |
 | `ln(x)`, `log(x)`, `log2(x)` | `x <= 0` |
 | `log(base, x)` | `x <= 0`, `base < 0`, and `base = 1`. A `base` of `0.0` or `-0.0` gives `0.0` or `-0.0`, since `ln(0)` is an infinity |
@@ -1761,26 +1819,43 @@ negative infinity, `log(base, x)` with an infinite `base` and a finite positive 
 `pow` cases: `pow(1, y)` is `1` for every `y`, NaN included; `pow(x, 0)` and `pow(x, -0.0)` are
 `1`; `pow(-1, ±inf)` is `1`; `pow(x, -inf)` is `0` where `|x| > 1` and `pow(x, inf)` is `0` where
 `|x| < 1`; and `pow(±inf, y)` is a zero for a negative `y`. `sign` of an infinity is also defined.
-`abs`, `ceil`, `floor`, `round`, and `trunc` report an `invalid_argument` error for a NaN or
-infinite argument, such as `floating-point absolute value produced a non-finite result` or
+`abs`, `ceil`, `floor`, `round`, `round_half_even`, and `trunc` report an `invalid_argument` error for
+a NaN or infinite argument, such as `floating-point absolute value produced a non-finite result` or
 `round produced a non-finite result`.
 
 ## Precision Rounding
 
-`round(x, digits)` takes any integer type for `digits`, independently of the numeric type of `x`,
-and returns `x`'s type. A positive `digits` counts decimal places after the point, `0` rounds to the
-nearest integer as `round(x)` does, and a negative `digits` rounds to a multiple of a power of ten:
-`round(1250, -2)` is `1300`. Halves round away from zero at every position, so `round(-0.125, 2)` is
-`-0.13`. Every count is accepted. When `10^-digits` is finer than the smallest step between values
-of `x`'s type near `x`, the result is `x` itself, and when `x` is less than half of `10^-digits` in
-magnitude, the result is zero.
+`round(x, digits)` and `round_half_even(x, digits)` take any integer type for `digits`, independently
+of the numeric type of `x`, and return `x`'s type. A positive `digits` counts decimal places after
+the point, `0` rounds to the nearest integer as the call without `digits` does, and a negative
+`digits` rounds to a multiple of a power of ten: `round(1260, -2)` is `1300`. Every count is accepted.
+When `10^-digits` is finer than the smallest step between values of `x`'s type near `x`, the result is
+`x` itself, and when `x` is less than half of `10^-digits` in magnitude, the result is zero.
+
+The two differ only where `x` lies exactly halfway between two results. `round` takes the one farther
+from zero. `round_half_even` takes the one whose last digit is even, so that over many amounts the
+halves that go up balance the halves that go down, which accountants call banker's rounding:
+
+| `x` of `DECIMAL<4, 3>` | `round(x, 2)` | `round_half_even(x, 2)` |
+| --- | --- | --- |
+| `2.345` | `2.350` | `2.340` |
+| `2.335` | `2.340` | `2.340` |
+| `-2.345` | `-2.350` | `-2.340` |
+| `2.346` | `2.350` | `2.350` |
+
+A decimal is rounded exactly and keeps its digits, so the ones after the rounded place become zero and
+a `digits` at or beyond its scale returns it unchanged. A result with more digits than the type holds
+reports an `overflow` error: `round(999.95, 1)` over a `DECIMAL<5, 2>` would be `1000.00`, and fails
+with `decimal round overflowed`.
 
 A float is rounded exactly. The result is the value of `x`'s type nearest to the stored value of `x`
 rounded to `digits` decimal places, so it is the same on every node. The stored value of a decimal
 literal is the nearest binary float, which can lie on either side of a decimal tie:
 
-- `round(0.125, 2)` is `0.13`, because `0.125` is stored exactly and is a tie.
-- `round(2.675, 2)` is `2.67`, because the `F64` nearest to `2.675` is slightly below it.
+- `round(0.125, 2)` is `0.13` and `round_half_even(0.125, 2)` is `0.12`, because `0.125` is stored
+  exactly and is a tie.
+- `round(2.675, 2)` and `round_half_even(2.675, 2)` are `2.67`, because the `F64` nearest to `2.675`
+  is slightly below it.
 - An `F32` rounds its own stored value: the `F32` nearest to `0.15` is slightly above `0.15`, so
   `round(x, 1)` of that `F32` is `0.2`.
 - At a power of two the adjacent float toward zero can be closer than the adjacent float away
@@ -1793,12 +1868,13 @@ multiple of a power of ten can exceed the largest finite value, as `round(1.7976
 
 An integer has no decimal places, so a `digits` of `0` or more returns it unchanged. A negative
 `digits` rounds it to a multiple of `10^-digits`, and a multiple that does not fit its type reports
-an `overflow` error: `round(x, -1)` over the `I32` value `2147483647` would be `2147483650`.
+an `overflow` error: `round(x, -1)` over the `I32` value `2147483647` would be `2147483650`. A half is
+settled as for any other number: `round(1250, -2)` is `1300` and `round_half_even(1250, -2)` is `1200`.
 
 ## Floating-Point Classification
 
-Classification functions take an `F32` or `F64` argument. An integer argument is rejected when the
-statement is applied, since no integer is NaN or infinite. A null argument produces a null result,
+Classification functions take an `F32` or `F64` argument. An integer or decimal argument is rejected
+when the statement is applied, since none is NaN or infinite. A null argument produces a null result,
 and no value makes them fail.
 
 | Function | Returns | Notes |
@@ -2634,6 +2710,7 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | Name | Returns | Section |
 | --- | --- | --- |
 | `+`, `-`, `*`, `/`, `%`, unary `-` | numeric `T` | [Arithmetic](#arithmetic) |
+| `+`, `-`, `*`, `/`, `%` over two decimals | `DECIMAL` of the digits its operands give | [Decimal Arithmetic](#decimal-arithmetic) |
 | `+`, `-`, unary `-` over `DURATION` and `DATETIME` | `DURATION` or `DATETIME` | [Duration And Datetime Arithmetic](#duration-and-datetime-arithmetic) |
 | `duration_floor`, `duration_ceil`, `duration_round` | `I64` | [Durations As Whole Units](#durations-as-whole-units) |
 | `to_duration` | `DURATION` | [Durations As Whole Units](#durations-as-whole-units) |
@@ -2680,9 +2757,9 @@ errors. `T` is the argument's type, and a list is an `ARRAY` or a `VEC`.
 | `url_port` | optional `I64` | [URLs](#urls) |
 | `url_query_values` | `VEC<STRING>` | [URLs](#urls) |
 | `is_url` | `BOOL` | [URLs](#urls) |
-| `abs`, `ceil`, `ceiling`, `floor`, `round`, `trunc`, `sign` | numeric `T` | [Numeric Functions](#numeric-functions) |
+| `abs`, `ceil`, `ceiling`, `floor`, `round`, `round_half_even`, `trunc`, `sign` | numeric `T` | [Numeric Functions](#numeric-functions) |
 | `acos`, `asin`, `atan`, `atan2`, `cos`, `sin`, `tan`, `degrees`, `radians`, `exp`, `ln`, `log`, `log2`, `pow`, `power`, `sqrt` | `F64` | [Numeric Functions](#numeric-functions) |
-| `round(x, digits)` | numeric `T` | [Precision Rounding](#precision-rounding) |
+| `round(x, digits)`, `round_half_even(x, digits)` | numeric `T` | [Precision Rounding](#precision-rounding) |
 | `is_nan`, `is_finite`, `is_infinite` | `BOOL` | [Floating-Point Classification](#floating-point-classification) |
 | `bitwise_and`, `bitwise_or`, `bitwise_xor`, `bitwise_not`, `shift_left`, `shift_right` | integer `T` | [Bitwise Functions](#bitwise-functions) |
 | `bit_count` | `I64` | [Bitwise Functions](#bitwise-functions) |
