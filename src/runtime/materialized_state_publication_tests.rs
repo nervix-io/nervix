@@ -576,7 +576,7 @@ fn deloxide_materialized_publications() {
         .assured("the materialized diagnostic process starts its detector once");
     established_updates_retain_membership_and_arrow_payloads_and_keep_timestamp_ties();
     eviction_ends_retained_publications_and_recreation_gets_a_fresh_lifetime();
-    rebinding_reseals_the_current_revision_under_its_current_fence();
+    a_rebinding_keeps_the_sealed_bytes_of_the_current_revision();
     materialized_branch_eviction_withdraws_its_record_before_recreation();
     each_materialized_relay_installs_its_branch_owner_in_the_same_routing_epoch();
     bolero_materialized_sequences_preserve_selection_lifetimes_and_complete_snapshots();
