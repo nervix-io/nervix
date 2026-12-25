@@ -37,6 +37,14 @@ mod shuttle_tests;
 // A preparation takes every permit before it reads its first copy. Once it changes the phase,
 // no acknowledgement from the former owner can start until the preparation is discarded.
 // A permit remains held through dispatch. The test-only send pause occurs before a permit.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the fixed permit pool lets one preparation wait for every in-flight \
+                  confirmation; queued confirmations cannot bypass it"
+    )
+)]
 const ACKNOWLEDGEMENT_PERMITS: u32 = 65_536;
 
 #[derive(Default)]
@@ -51,6 +59,7 @@ struct PendingRecovery {
     source: ClusterNodeName,
     source_lineage: CheckpointLineage,
     destination_incarnation: ClusterNodeIncarnation,
+    base_schedule_fingerprint: [u8; 32],
     target_schedule_fingerprint: [u8; 32],
 }
 
@@ -67,6 +76,7 @@ impl PendingRecovery {
             source: request.source.clone(),
             source_lineage,
             destination_incarnation: request.destination_incarnation,
+            base_schedule_fingerprint: request.base_schedule_fingerprint,
             target_schedule_fingerprint: request.target_schedule_fingerprint,
         }
     }
@@ -104,7 +114,7 @@ impl AcknowledgementPhase {
     }
 }
 
-struct ReplicaAcknowledgementGate {
+pub(super) struct ReplicaAcknowledgementGate {
     permits: StdArc<Semaphore>,
     phase: watch::Sender<AcknowledgementPhase>,
 }
@@ -120,7 +130,7 @@ impl ReplicaAcknowledgementGate {
         }
     }
 
-    async fn permit_for(
+    pub(super) async fn permit_for(
         &self,
         owner: &ClusterNodeName,
         lineage: CheckpointLineage,
@@ -180,9 +190,63 @@ impl ReplicaAcknowledgementGate {
     }
 
     fn installed(&self, transition: &ForcedRuntimeStateRecoveryTransition<'_>) {
+        self.install_if(|current| current.matches(transition));
+    }
+
+    fn installed_for_schedule(
+        &self,
+        operation_id: &str,
+        source: &ClusterNodeName,
+        destination: &ClusterNodeName,
+        entity: &DomainNodeRef,
+        unit: Unit,
+        target_schedule_fingerprint: [u8; 32],
+    ) {
+        self.install_if(|current| {
+            current.matches(&ForcedRuntimeStateRecoveryTransition {
+                operation_id,
+                source,
+                destination,
+                destination_incarnation: current.destination_incarnation,
+                entity,
+                unit,
+                target_schedule_fingerprint,
+            })
+        });
+    }
+
+    /// A restarted participant first restores its durable hold, then installs the schedule.
+    /// The base still needs the hold; a committed takeover fences that owner's old history. A
+    /// different change that kept the owner invalidates the attempt and releases the hold.
+    fn resolved_by_schedule(&self, primary: Option<&ClusterNodeName>, fingerprint: [u8; 32]) {
+        self.phase.send_if_modified(|phase| {
+            let Some(current) = phase.preparing.as_ref() else {
+                return false;
+            };
+            if primary != Some(&current.source) {
+                let fenced = (current.source.clone(), current.source_lineage);
+                if let Some((_, latest)) = phase
+                    .installed
+                    .iter_mut()
+                    .find(|(source, _)| source == &fenced.0)
+                {
+                    *latest = (*latest).max(fenced.1);
+                } else {
+                    phase.installed.push(fenced);
+                }
+            } else if fingerprint == current.base_schedule_fingerprint {
+                return false;
+            }
+            phase.preparing = None;
+            phase.advance();
+            true
+        });
+    }
+
+    fn install_if(&self, matches: impl Fn(&PendingRecovery) -> bool) {
         self.phase.send_if_modified(|phase| {
             if let Some(current) = phase.preparing.as_ref()
-                && current.matches(transition)
+                && matches(current)
             {
                 let fenced = (current.source.clone(), current.source_lineage);
                 if let Some((_, latest)) = phase
@@ -205,20 +269,63 @@ impl ReplicaAcknowledgementGate {
 }
 
 impl ReplicaAcknowledgementGates {
-    fn gate(&self, unit: DomainNodeUnitRef) -> StdArc<ReplicaAcknowledgementGate> {
-        self.units
-            .entry(unit)
-            .or_insert_with(|| StdArc::new(ReplicaAcknowledgementGate::new()))
-            .clone()
+    pub(in crate::runtime) fn restore_acknowledgement_hold(
+        &self,
+        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+        source_lineage: CheckpointLineage,
+    ) {
+        let unit = DomainNodeUnitRef::new(request.entity.in_domain(&request.domain), request.unit);
+        let gate = self.gate(unit);
+        gate.phase.send_if_modified(|phase| {
+            phase.preparing = Some(PendingRecovery::of(request, source_lineage));
+            phase.advance();
+            true
+        });
+    }
+
+    #[cfg(test)]
+    pub(super) fn phase_state(
+        &self,
+        unit: &DomainNodeUnitRef,
+        source: &ClusterNodeName,
+    ) -> (bool, bool) {
+        let Some(gate) = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one test observation reads a unit's gate without waiting while holding the map guard",
+            self.units.get(unit)
+        ) else {
+            return (false, false);
+        };
+        let phase = gate.phase.borrow();
+        (
+            phase.preparing.is_some(),
+            phase.installed.iter().any(|(owner, _)| owner == source),
+        )
+    }
+
+    pub(super) fn gate(&self, unit: DomainNodeUnitRef) -> StdArc<ReplicaAcknowledgementGate> {
+        nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short map entry lookup resolves the shared gate for this confirmation or \
+             recovery; no other lock is held",
+            self.units.entry(unit)
+        )
+        .or_insert_with(|| StdArc::new(ReplicaAcknowledgementGate::new()))
+        .clone()
     }
 
     fn finish(&self, unit: &DomainNodeUnitRef, gate: &StdArc<ReplicaAcknowledgementGate>) {
-        self.units.remove_if(unit, |_, current| {
-            StdArc::ptr_eq(current, gate) && StdArc::strong_count(gate) == 2 && {
-                let phase = gate.phase.borrow();
-                phase.preparing.is_none() && phase.installed.is_empty()
-            }
-        });
+        nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short removal after a confirmation or transition drops an idle gate only when no \
+             other task holds it",
+            self.units.remove_if(unit, |_, current| {
+                StdArc::ptr_eq(current, gate) && StdArc::strong_count(gate) == 2 && {
+                    let phase = gate.phase.borrow();
+                    phase.preparing.is_none() && phase.installed.is_empty()
+                }
+            })
+        );
     }
 
     #[cfg_attr(
@@ -301,7 +408,13 @@ impl ReplicaAcknowledgementGates {
         request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
     ) {
         let unit = DomainNodeUnitRef::new(request.entity.in_domain(&request.domain), request.unit);
-        if let Some(gate) = self.units.get(&unit).map(|gate| gate.clone()) {
+        let gate = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one discard resolves its unit's gate, then releases the map guard before waking \
+             confirmations",
+            self.units.get(&unit).map(|gate| gate.clone())
+        );
+        if let Some(gate) = gate {
             gate.discard(request);
             self.finish(&unit, &gate);
         }
@@ -309,8 +422,47 @@ impl ReplicaAcknowledgementGates {
 
     pub(super) fn installed(&self, transition: &ForcedRuntimeStateRecoveryTransition<'_>) {
         let unit = DomainNodeUnitRef::new(transition.entity.clone(), transition.unit);
-        if let Some(gate) = self.units.get(&unit) {
+        if let Some(gate) = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one installation resolves its unit's gate and releases the map guard after changing \
+             the phase",
+            self.units.get(&unit)
+        ) {
             gate.installed(transition);
+        }
+    }
+
+    /// A source replica installs the published schedule without activating the destination's
+    /// prepared copies. Its own completed swap fences its old-owner acknowledgements instead.
+    pub(super) fn installed_for_revision(&self, revision: &ExecutionRevision) {
+        for node in revision.nodes.values() {
+            for (unit, scheduled) in &node.units {
+                let entity = node.identity().in_domain(&revision.domain);
+                let key = DomainNodeUnitRef::new(entity.clone(), *unit);
+                if let Some(gate) = nervix_primitives::expect_lint!(
+                    nervix::sync_acquisition,
+                    "one completed schedule swap checks each moved unit's gate once and retains \
+                     no guard across a wait",
+                    self.units.get(&key)
+                ) {
+                    let fingerprint =
+                        revision.ownership_target(&NodeUnitRef::new(node.identity(), *unit));
+                    if let Some(transition) = scheduled.ownership_transition.as_ref() {
+                        gate.installed_for_schedule(
+                            &transition.id,
+                            &transition.source,
+                            &transition.destination,
+                            &entity,
+                            *unit,
+                            fingerprint,
+                        );
+                    }
+                    gate.resolved_by_schedule(
+                        scheduled.primary_node.as_ref(),
+                        revision.ownership_base(&NodeUnitRef::new(node.identity(), *unit)),
+                    );
+                }
+            }
         }
     }
 }

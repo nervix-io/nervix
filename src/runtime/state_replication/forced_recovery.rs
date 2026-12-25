@@ -21,6 +21,7 @@
 )]
 
 use super::*;
+use crate::runtime::state_checkpoint_transfer::CheckpointTransferError;
 
 /// The unit a forced ownership recovery prepares on this node: its scheduled node, and the replicas
 /// the recovery reads the unit's state from.
@@ -29,7 +30,139 @@ struct ForcedRecoveryTarget {
     recovery_sources: Vec<ClusterNodeName>,
 }
 
+#[derive(Debug)]
+pub(super) enum RecoveryCandidateCopy {
+    Held(HeldCopy),
+    Unavailable,
+    Invalid,
+}
+
 impl Runtime {
+    /// A participant answers the coordinator only after its confirmation hold survives a process
+    /// restart. Discard's rejected-round write shares the store barrier with this record write.
+    async fn persist_forced_recovery_acknowledgement_hold(
+        &self,
+        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+        source_lineage: nervix_models::CheckpointLineage,
+    ) -> OwnershipHandoffResult<()> {
+        if let Some(store) = self.inner.state_store.as_ref() {
+            let store = store.clone();
+            let request = request.clone();
+            let rejected = self.inner.rejected_forced_recovery_round.clone();
+            let charge = self
+                .executor()
+                .charge_nothing(nervix_execution::MemoryClass::Bulk);
+            let recorded = self
+                .executor()
+                .run_blocking(charge, move |_charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(RuntimePersistenceError::Cancelled)?;
+                    store.persist_forced_recovery_acknowledgement_hold(
+                        &request,
+                        source_lineage,
+                        || {
+                            *rejected.borrow()
+                                >= super::preparation::forced_recovery_round_order(&request.round)
+                        },
+                    )
+                })
+                .await
+                .change_context(RuntimePersistenceError::StorageExecution)
+                .change_context(OwnershipHandoffError::Persistence)?
+                .change_context(OwnershipHandoffError::Persistence)?;
+            if !recorded {
+                return Err(Report::new(OwnershipHandoffError::BudgetPassed)
+                    .attach_printable("a newer hold superseded this recovery round"));
+            }
+        }
+        if *self.inner.rejected_forced_recovery_round.borrow()
+            >= super::preparation::forced_recovery_round_order(&request.round)
+        {
+            return Err(Report::new(OwnershipHandoffError::BudgetPassed)
+                .attach_printable("the recovery round ended during hold persistence"));
+        }
+        Ok(())
+    }
+
+    /// Fence a source replica before a different node reads its saved copies for a forced
+    /// takeover. The source can still save newer copies, but cannot confirm them to the former
+    /// owner until the attempt is discarded or the new schedule is installed.
+    pub(crate) async fn prepare_forced_recovery_source(
+        &self,
+        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+        deadline: Instant,
+    ) -> OwnershipHandoffResult<()> {
+        let unit_ref = NodeUnitRef::new(request.entity.clone(), request.unit);
+        let scheduled = self
+            .forced_recovery_node_until(
+                &request.domain,
+                &unit_ref,
+                request.base_schedule_fingerprint,
+                deadline,
+            )
+            .await
+            .map_err(|error| error.change_context(OwnershipHandoffError::BudgetPassed))?;
+        let dispatcher = self.inner.remote_dispatcher.load_full().ok_or_else(|| {
+            OwnershipHandoffError::participant("local node identity is unavailable")
+        })?;
+        let local_node = dispatcher.local_node_id();
+        let assigned = scheduled.units.get(&request.unit).ok_or_else(|| {
+            OwnershipHandoffError::participant("scheduled source unit is unavailable")
+        })?;
+        if local_node == &request.source
+            || local_node == &request.destination
+            || assigned.primary_node.as_ref() != Some(&request.source)
+            || !assigned.assigned_nodes.contains(local_node)
+        {
+            return Err(Report::new(OwnershipHandoffError::BudgetPassed)
+                .attach_printable("the requested node is not a replica of the former owner"));
+        }
+        let key = DomainNodeUnitRef::new(request.entity.in_domain(&request.domain), request.unit);
+        let source_lineage = match self.inner.checkpoint_lineages.get(&key) {
+            Some(lineages) => lineages.of(UnitHistory::CommittedOwner).current(),
+            None => nervix_models::CheckpointLineage::new(0),
+        };
+        self.inner
+            .replica_acknowledgement_gates
+            .begin(
+                request,
+                &self.inner.rejected_forced_recovery_round,
+                source_lineage,
+                deadline,
+            )
+            .await?;
+        self.persist_forced_recovery_acknowledgement_hold(request, source_lineage)
+            .await
+    }
+
+    pub(crate) async fn discard_forced_recovery_source(
+        &self,
+        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+    ) -> OwnershipHandoffResult<()> {
+        self.record_rejected_forced_recovery_round(&request.round);
+        if let Some(store) = self.inner.state_store.as_ref() {
+            let store = store.clone();
+            let request = request.clone();
+            let charge = self
+                .executor()
+                .charge_nothing(nervix_execution::MemoryClass::Bulk);
+            self.executor()
+                .run_blocking(charge, move |_charge, cancellation| {
+                    cancellation
+                        .check()
+                        .change_context(RuntimePersistenceError::Cancelled)?;
+                    store.discard_forced_recovery_acknowledgement_hold(&request)
+                })
+                .await
+                .change_context(RuntimePersistenceError::StorageExecution)
+                .change_context(OwnershipHandoffError::Persistence)?
+                .change_context(OwnershipHandoffError::Persistence)?;
+        }
+        self.inner.replica_acknowledgement_gates.discard(request);
+        Ok(())
+    }
+
     pub(crate) async fn prepare_forced_ownership_recovery(
         &self,
         request: nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
@@ -48,12 +181,10 @@ impl Runtime {
             Err(error) => return Err(error.change_context(OwnershipHandoffError::BudgetPassed)),
         };
         let unit_ref = DomainNodeUnitRef::new(request.entity.in_domain(domain), unit);
-        let source_lineage = self
-            .inner
-            .checkpoint_lineages
-            .get(&unit_ref)
-            .map(|lineages| lineages.of(UnitHistory::CommittedOwner).current())
-            .unwrap_or_else(|| nervix_models::CheckpointLineage::new(0));
+        let source_lineage = match self.inner.checkpoint_lineages.get(&unit_ref) {
+            Some(lineages) => lineages.of(UnitHistory::CommittedOwner).current(),
+            None => nervix_models::CheckpointLineage::new(0),
+        };
         // Close the unit's confirmation path before reading even its first lifecycle copy. The
         // selection may then safely span branch lists, branch state and a guest's own state.
         self.inner
@@ -189,8 +320,13 @@ impl Runtime {
             resets.insert(component, OwnershipStateResetCause::NoReplica);
         }
 
-        self.stage_forced_recovery_copies(&request, &scheduled, checkpoints, resets)
+        let prepared = self
+            .stage_forced_recovery_copies(&request, &scheduled, checkpoints, resets)
+            .await?;
+        self.persist_forced_recovery_acknowledgement_hold(&request, source_lineage)
             .await
+            .map_err(|error| error.change_context(OwnershipHandoffError::BudgetPassed))?;
+        Ok(prepared)
     }
 
     /// Stage `checkpoints`, the copies a forced recovery of `request` holds, as its preparation once
@@ -221,7 +357,10 @@ impl Runtime {
         });
         let entity_ref = request.entity.in_domain(domain);
         let transition = ForcedRuntimeStateRecoveryTransition::from_request(request, &entity_ref);
-        self.stage_forced_recovery_preparation(&request.round, &transition, checkpoints)?;
+        // A failure to stage or sync the selection does not prove that the source state is
+        // missing. Keep the old owner fenced and let the next scheduling pass try again.
+        self.stage_forced_recovery_preparation(&request.round, &transition, checkpoints)
+            .map_err(|error| error.change_context(OwnershipHandoffError::BudgetPassed))?;
         let resets = resets
             .into_iter()
             .map(|(component, cause)| OwnershipStateReset { component, cause })
@@ -489,11 +628,10 @@ impl Runtime {
             for candidate in same_revision {
                 nervix_primitives::task::consume_budget().await;
                 let copy = match self.forced_recovery_copy(placement, candidate).await {
-                    Ok(Some(copy)) => copy,
-                    Ok(None) => {
-                        if candidate.source.is_none() {
-                            reset_cause = OwnershipStateResetCause::InvalidCheckpoint;
-                        }
+                    Ok(RecoveryCandidateCopy::Held(copy)) => copy,
+                    Ok(RecoveryCandidateCopy::Unavailable) => continue,
+                    Ok(RecoveryCandidateCopy::Invalid) => {
+                        reset_cause = OwnershipStateResetCause::InvalidCheckpoint;
                         continue;
                     }
                     Err(error) => return Err(error),
@@ -564,13 +702,13 @@ impl Runtime {
     /// Hold `candidate` for a forced recovery of `placement`: this node's own copy where its store
     /// keeps it, and another node's copy once it is received into this node's store. A departed
     /// source or an invalid local copy may be skipped. A local copy replaced after its description,
-    /// or a live source's failed transfer, retries the recovery instead of authorizing a reset
-    /// from an older selection.
+    /// or a live source's not-ready copy, retries selection. A transfer whose length or digest
+    /// proves it damaged is skipped so a different intact copy can be tried.
     pub(super) async fn forced_recovery_copy(
         &self,
         placement: &RuntimeStatePlacement,
         candidate: &RecoveryCandidate,
-    ) -> OwnershipHandoffResult<Option<HeldCopy>> {
+    ) -> OwnershipHandoffResult<RecoveryCandidateCopy> {
         let descriptor = &candidate.descriptor;
         let held =
             match &candidate.source {
@@ -606,7 +744,7 @@ impl Runtime {
                 }
             };
         match held {
-            Ok(copy) => Ok(Some(copy)),
+            Ok(copy) => Ok(RecoveryCandidateCopy::Held(copy)),
             Err(error) => {
                 warn!(
                     domain = placement.domain.as_str(),
@@ -618,6 +756,18 @@ impl Runtime {
                     "a surviving checkpoint could not be held for forced ownership recovery"
                 );
                 if candidate.source.is_some()
+                    && matches!(
+                        error.downcast_ref::<CheckpointTransferError>(),
+                        Some(
+                            CheckpointTransferError::StreamLength { .. }
+                                | CheckpointTransferError::ExcessBytes { .. }
+                                | CheckpointTransferError::Truncated { .. }
+                                | CheckpointTransferError::DigestMismatch { .. }
+                        )
+                    )
+                {
+                    Ok(RecoveryCandidateCopy::Invalid)
+                } else if candidate.source.is_some()
                     && !matches!(
                         error.downcast_ref::<nervix_interconnect::RequestError>(),
                         Some(nervix_interconnect::RequestError::TargetLeft { .. })
@@ -625,7 +775,11 @@ impl Runtime {
                 {
                     Err(error.change_context(OwnershipHandoffError::BudgetPassed))
                 } else {
-                    Ok(None)
+                    Ok(if candidate.source.is_none() {
+                        RecoveryCandidateCopy::Invalid
+                    } else {
+                        RecoveryCandidateCopy::Unavailable
+                    })
                 }
             }
         }

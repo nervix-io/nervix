@@ -51,7 +51,7 @@ enum CheckpointStreamCase {
     DescriptionNotReady,
     WrongDigest,
     WrongOpenedLength,
-    Truncated,
+    InterruptedStream,
     ExcessBytes,
     UnboundedLength,
 }
@@ -138,7 +138,8 @@ async fn observed_remote_owner(
                 assert_eq!(request.lsm, 7);
                 assert_eq!(request.read, StateCheckpointRead::Published);
                 let payload = match stream_case {
-                    CheckpointStreamCase::WrongOpenedLength | CheckpointStreamCase::Truncated => {
+                    CheckpointStreamCase::WrongOpenedLength
+                    | CheckpointStreamCase::InterruptedStream => {
                         vec![1, 2]
                     }
                     CheckpointStreamCase::ExcessBytes => vec![1, 2, 3, 4],
@@ -649,7 +650,7 @@ async fn checkpoint_stream_requires_the_complete_declared_byte_count() {
             CheckpointStreamCase::WrongOpenedLength,
             Some("opened a 2-byte stream"),
         ),
-        (CheckpointStreamCase::Truncated, None),
+        (CheckpointStreamCase::InterruptedStream, None),
         (CheckpointStreamCase::ExcessBytes, None),
         (
             CheckpointStreamCase::UnboundedLength,
@@ -741,16 +742,52 @@ async fn a_live_source_that_misses_the_recovery_budget_fails_the_attempt() {
         .await;
 }
 
-/// A live source that is not ready to describe its copy, or whose described copy cannot be read,
-/// may still hold the only current state. Neither failure permits a missing-checkpoint reset.
+/// A live source that is not ready to describe its copy may still hold the only current state.
+/// The next attempt asks for the description again rather than resetting from an older copy.
 #[nervix_primitives::test]
 async fn a_live_source_that_cannot_supply_its_copy_retries_forced_recovery() {
+    let (owner, placement, _directory) =
+        remote_owner(Duration::ZERO, CheckpointStreamCase::DescriptionNotReady).await;
+    let failure = owner
+        .runtime
+        .forced_recovery_checkpoint(
+            &placement,
+            std::slice::from_ref(&owner.node),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("a live source can still hold the only recoverable copy");
+    assert!(
+        matches!(
+            failure.current_context(),
+            OwnershipHandoffError::BudgetPassed
+        ),
+        "the recovery must retry while a live source has not supplied its copy: {failure:#}"
+    );
+    owner
+        .runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .expect("attached dispatcher")
+        .interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+}
+
+/// A source whose opened stream length disagrees with its description, or whose completed bytes
+/// have a bad digest, supplies a provably damaged copy. An overlong HTTP/2 body instead fails at
+/// the transport boundary before the receiver can prove which copy is damaged.
+/// Recovery tries another replica or records an invalid checkpoint when no intact copy remains.
+#[nervix_primitives::test]
+async fn a_damaged_source_copy_is_skipped_for_forced_recovery() {
     for stream_case in [
-        CheckpointStreamCase::DescriptionNotReady,
-        CheckpointStreamCase::Truncated,
+        CheckpointStreamCase::WrongOpenedLength,
+        CheckpointStreamCase::WrongDigest,
     ] {
         let (owner, placement, _directory) = remote_owner(Duration::ZERO, stream_case).await;
-        let failure = owner
+        let recovered = owner
             .runtime
             .forced_recovery_checkpoint(
                 &placement,
@@ -758,14 +795,14 @@ async fn a_live_source_that_cannot_supply_its_copy_retries_forced_recovery() {
                 Instant::now() + Duration::from_secs(5),
             )
             .await
-            .err()
-            .expect("a live source can still hold the only recoverable copy");
+            .expect("a permanently damaged source copy cannot delay every attempt");
         assert!(
-            matches!(
-                failure.current_context(),
-                OwnershipHandoffError::BudgetPassed
-            ),
-            "the recovery must retry while a live source has not supplied its copy: {failure:#}"
+            recovered.copy.is_none(),
+            "a damaged copy is not recoverable"
+        );
+        assert_eq!(
+            recovered.reset_cause,
+            OwnershipStateResetCause::InvalidCheckpoint
         );
         owner
             .runtime
@@ -777,6 +814,35 @@ async fn a_live_source_that_cannot_supply_its_copy_retries_forced_recovery() {
             .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
             .await;
     }
+}
+
+/// When an HTTP/2 stream ends before its declared byte count, the client sees a transport error:
+/// it cannot prove whether the source copy is damaged or the connection simply broke. Retry the
+/// selection instead of treating the copy as permanently invalid.
+#[nervix_primitives::test]
+async fn a_live_source_with_an_interrupted_stream_retries_forced_recovery() {
+    let (owner, placement, _directory) =
+        remote_owner(Duration::ZERO, CheckpointStreamCase::InterruptedStream).await;
+    let failure = owner
+        .runtime
+        .forced_recovery_checkpoint(
+            &placement,
+            std::slice::from_ref(&owner.node),
+            Instant::now() + Duration::from_secs(5),
+        )
+        .await
+        .err()
+        .expect("an interrupted stream does not prove its source copy is damaged");
+    assert!(failure.current_context().is_budget_expiry(), "{failure:#}");
+    owner
+        .runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .expect("attached dispatcher")
+        .interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
 }
 
 /// Another source's copy of the described revision does not make a local copy's newer replacement

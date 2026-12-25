@@ -2826,12 +2826,13 @@ promotion consumes the passive revision and reads the copy from the store under 
 length in a cold recovery registry the same way.
 
 The copy selection for a forced recovery is protected at the unit boundary. Before the first
-lifecycle read, the destination waits for all acknowledgements already being sent for that unit.
-While it selects the lifecycle and its branches, later saves may be stored but are not confirmed
-to the former owner. Discarding the preparation wakes those confirmations after the staged record
-is durably removed; they report the newest saved revisions. Installing the preparation suppresses
-confirmations to the former owner for the replaced checkpoint history. Thus a later branch save
-cannot become a confirmed branch whose name is absent from the prepared lifecycle.
+lifecycle read, the destination and every other source replica wait for all acknowledgements
+already being sent for that unit. A source may remain a replica even when it cannot be the new
+owner. While the destination selects the lifecycle and its branches, later saves may be stored but
+are not confirmed to the former owner. Discarding the preparation wakes those confirmations after
+the staged record is durably removed; they report the newest saved revisions. Installing the new
+schedule suppresses confirmations to the former owner for the replaced checkpoint history. Thus a
+later branch save cannot become a confirmed branch whose name is absent from the prepared lifecycle.
 
 ### Naming a new branch to its replicas
 

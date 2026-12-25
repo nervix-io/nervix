@@ -206,6 +206,9 @@ impl Runtime {
         if synchronize && let Some(store) = store {
             store.synchronize_forced_recovery()?;
         }
+        if let Some(store) = store {
+            store.discard_forced_recovery_acknowledgement_hold(request)?;
+        }
         self.inner.replica_acknowledgement_gates.discard(request);
         Ok(())
     }

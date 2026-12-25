@@ -66,6 +66,26 @@ impl InstallationFixture {
         }
     }
 
+    fn with_remote_source() -> Self {
+        let mut fixture = Self::new();
+        let scheduled = fixture
+            .schedule
+            .domains
+            .get_mut(&fixture.domain)
+            .expect("the fixture has its scheduled domain");
+        scheduled
+            .placement
+            .unit_mut(&NodeUnitRef::new(
+                fixture.node.clone(),
+                nervix_models::Unit::SINGLE,
+            ))
+            .expect("the relay has one unit")
+            .assigned_nodes
+            .push(named("node-2"));
+        fixture.fingerprint = single_unit_base(scheduled, &fixture.node);
+        fixture
+    }
+
     async fn install(&self, runtime: &Runtime) {
         let mut state = unpaced_domain_state(self.domain.as_str());
         state.status = DomainStatus::Stopped;
@@ -102,6 +122,277 @@ impl InstallationFixture {
             target_schedule_fingerprint: self.fingerprint,
         }
     }
+}
+
+/// A live replica can be excluded as the takeover destination while it still holds copies for
+/// the former owner. It closes its own confirmation gate before another node reads those copies.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn a_non_destination_source_holds_confirmations_until_discard_or_installation() {
+    let fixture = InstallationFixture::with_remote_source();
+    let runtime = Runtime::new();
+    let replica = named::<ClusterNodeName>("node-2");
+    crate::runtime::test_fixtures::attach_loopback_cluster(&runtime, &replica).await;
+    fixture.install(&runtime).await;
+    let mut request = fixture.request();
+    request.destination = named("node-3");
+    let key = DomainNodeUnitRef::new(request.entity.in_domain(&request.domain), request.unit);
+
+    runtime
+        .prepare_forced_recovery_source(&request, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("the assigned replica holds its confirmations for another destination");
+    assert!(
+        runtime
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source)
+            .0
+    );
+    let gate = runtime
+        .inner
+        .replica_acknowledgement_gates
+        .gate(key.clone());
+    let former = request.source.clone();
+    let mut waiting_confirmation = nervix_primitives::task::spawn(async move {
+        gate.permit_for(&former, nervix_models::CheckpointLineage::new(0), 0)
+            .await
+    });
+    assert!(
+        nervix_primitives::time::timeout(Duration::from_millis(100), &mut waiting_confirmation)
+            .await
+            .is_err(),
+        "a source that supplied the preparation cannot confirm a later copy"
+    );
+    runtime
+        .discard_forced_recovery_source(&request)
+        .await
+        .expect("the source removes its rejected hold");
+    let released = nervix_primitives::time::timeout(Duration::from_secs(5), waiting_confirmation)
+        .await
+        .expect("discard wakes the source's waiting confirmation")
+        .expect("the confirmation task succeeds");
+    assert!(
+        released.is_some(),
+        "discard permits the newest confirmation"
+    );
+    drop(released);
+    assert!(
+        !runtime
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source)
+            .0
+    );
+
+    let mut target = fixture
+        .schedule
+        .domain(&fixture.domain)
+        .expect("the fixture has its scheduled domain")
+        .clone();
+    let placed = target
+        .placement
+        .unit_mut(&NodeUnitRef::new(fixture.node.clone(), request.unit))
+        .expect("the relay has one unit");
+    placed.primary_node = Some(request.destination.clone());
+    placed.assigned_nodes = vec![request.destination.clone(), replica];
+    placed.ownership_transition = Some(nervix_models::OwnershipTransition {
+        id: request.operation_id.clone(),
+        source: request.source.clone(),
+        destination: request.destination.clone(),
+        state_recovery: nervix_models::OwnershipStateRecoveryOutcome::Unverified,
+        resets: Vec::new(),
+    });
+    request.round.coordination = CoordinationIdentity::new(named("node-1"), 1, 2);
+    request.target_schedule_fingerprint = single_unit_target(&target, &fixture.node);
+    runtime
+        .prepare_forced_recovery_source(&request, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("a later round may hold the same source after discard");
+    let gate = runtime
+        .inner
+        .replica_acknowledgement_gates
+        .gate(key.clone());
+    let former = request.source.clone();
+    let mut late_confirmation = nervix_primitives::task::spawn(async move {
+        gate.permit_for(&former, nervix_models::CheckpointLineage::new(0), 0)
+            .await
+    });
+    assert!(
+        nervix_primitives::time::timeout(Duration::from_millis(100), &mut late_confirmation)
+            .await
+            .is_err(),
+        "the next round holds the former owner's confirmation"
+    );
+    let revision = ExecutionRevision::from_scheduled(&target)
+        .expect("the target relay schedule has an execution revision");
+    runtime
+        .inner
+        .replica_acknowledgement_gates
+        .installed_for_revision(&revision);
+    assert!(
+        nervix_primitives::time::timeout(Duration::from_secs(5), late_confirmation)
+            .await
+            .expect("schedule installation wakes the old confirmation")
+            .expect("the confirmation task succeeds")
+            .is_none(),
+        "an installed takeover cannot confirm a copy in the former owner's history"
+    );
+    assert_eq!(
+        runtime
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source),
+        (false, true)
+    );
+    runtime.shutdown().await;
+}
+
+/// A source that answered the coordinator must keep its confirmation hold even if its process
+/// restarts before the coordinator decides what to publish.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn a_restarted_source_restores_its_pending_confirmation_hold() {
+    let fixture = InstallationFixture::with_remote_source();
+    let directory = tempfile::tempdir().expect("the source storage directory opens");
+    let open = || {
+        let db = fjall::Database::builder(directory.path())
+            .open()
+            .expect("the source database opens");
+        Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+            .expect("the source runtime opens persisted state")
+    };
+    let replica = named::<ClusterNodeName>("node-2");
+    let mut request = fixture.request();
+    request.destination = named("node-3");
+    let key = DomainNodeUnitRef::new(request.entity.in_domain(&request.domain), request.unit);
+
+    let runtime = open();
+    crate::runtime::test_fixtures::attach_loopback_cluster(&runtime, &replica).await;
+    fixture.install(&runtime).await;
+    runtime
+        .prepare_forced_recovery_source(&request, Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("the source durably holds confirmation before answering the coordinator");
+    runtime.shutdown().await;
+    drop(runtime);
+
+    let restarted = open();
+    assert!(
+        restarted
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source)
+            .0,
+        "a restart restores the hold before replica tasks can send confirmations"
+    );
+    crate::runtime::test_fixtures::attach_loopback_cluster(&restarted, &replica).await;
+    fixture.install(&restarted).await;
+    assert!(
+        restarted
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source)
+            .0,
+        "reinstalling the unchanged base schedule keeps the pending hold"
+    );
+    restarted
+        .discard_forced_recovery_source(&request)
+        .await
+        .expect("discard removes the persisted source hold");
+    assert!(
+        !restarted
+            .inner
+            .state_store
+            .as_ref()
+            .expect("the restarted source keeps its state store")
+            .persist_forced_recovery_acknowledgement_hold(
+                &request,
+                nervix_models::CheckpointLineage::new(0),
+                || true,
+            )
+            .expect("a rejected late preparation is checked under the store barrier"),
+        "a cancelled preparation cannot restore a discarded source hold"
+    );
+    restarted.shutdown().await;
+    drop(restarted);
+
+    let after_discard = open();
+    assert!(
+        !after_discard
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source)
+            .0,
+        "discarded holds do not return on a later restart"
+    );
+    after_discard.shutdown().await;
+}
+
+/// The takeover destination also survives a restart after it has answered the coordinator with
+/// staged copies; an old owner's later copy cannot be confirmed before the decision is installed.
+#[cfg(not(feature = "shuttle"))]
+#[nervix_primitives::test]
+async fn a_restarted_destination_restores_its_pending_confirmation_hold() {
+    let fixture = InstallationFixture::new();
+    let directory = tempfile::tempdir().expect("the destination storage directory opens");
+    let open = || {
+        let db = fjall::Database::builder(directory.path())
+            .open()
+            .expect("the destination database opens");
+        Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+            .expect("the destination runtime opens persisted state")
+    };
+    let destination = named::<ClusterNodeName>("node-2");
+    let request = fixture.request();
+    let key = DomainNodeUnitRef::new(request.entity.in_domain(&request.domain), request.unit);
+
+    let runtime = open();
+    crate::runtime::test_fixtures::attach_loopback_cluster(&runtime, &destination).await;
+    fixture.install(&runtime).await;
+    runtime
+        .prepare_forced_ownership_recovery(request.clone(), Instant::now() + Duration::from_secs(5))
+        .await
+        .expect("the destination stages its copies and durably holds confirmations");
+    runtime.shutdown().await;
+    drop(runtime);
+
+    let restarted = open();
+    assert!(
+        restarted
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source)
+            .0,
+        "the destination restores its hold before replica tasks start"
+    );
+    crate::runtime::test_fixtures::attach_loopback_cluster(&restarted, &destination).await;
+    fixture.install(&restarted).await;
+    assert!(
+        restarted
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source)
+            .0,
+        "the unchanged base schedule keeps the destination's hold"
+    );
+    restarted
+        .discard_forced_recovery_preparation(request.clone())
+        .await
+        .expect("discard durably removes the destination's staged copies and hold");
+    restarted.shutdown().await;
+    drop(restarted);
+
+    let after_discard = open();
+    assert!(
+        !after_discard
+            .inner
+            .replica_acknowledgement_gates
+            .phase_state(&key, &request.source)
+            .0,
+        "a discarded destination hold does not return on restart"
+    );
+    after_discard.shutdown().await;
 }
 
 async fn installation_racing_recovery_resolves_the_exact_node() {

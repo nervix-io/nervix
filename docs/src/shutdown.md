@@ -1321,17 +1321,23 @@ discard.
 If the destination has installed a different schedule than the request names, it refuses that
 request and the coordinator replans instead of treating the checkpoint inventory as absent.
 
-The destination stops confirmations to the former owner before it reads the first checkpoint for a
-unit. It waits for confirmations already in flight, then holds every later confirmation for that
-unit while it selects and stages its copies. The hold covers the branch list, each branch's state,
-and state that belongs to the whole unit. The replica still stores new copies. If the preparation
-is discarded, it confirms the newest durable copy once the staged record is durably removed. A
-preparation error or a cancelled request does not release the hold while the leader may still
-publish a reset; the leader's discard or the installed schedule resolves it. If
-the prepared takeover installs, the former owner's old checkpoint history receives no further
-confirmation. A later assignment to the same node name uses a new history and can confirm its
-copies normally. This prevents a returning former owner from discarding its last copy on the
-strength of a confirmation that the takeover would erase.
+The coordinator stops confirmations to the former owner on every assigned source replica, then on
+the destination, before the destination reads the first checkpoint for a unit. A source replica can
+be excluded from new work and still keep the only copy; it is gated even when a different node will
+take over. If an assigned source cannot answer, the coordinator retries rather than publishing a
+selection that source could later invalidate. Each participant waits for confirmations already in
+flight, then holds every later confirmation for that unit while the destination selects and stages
+its copies. The holds cover the branch list, each branch's state, and state that belongs to the
+whole unit. Replicas still store new copies. If preparation is discarded, the destination removes
+its staged record durably and every
+participant releases its hold, confirming its newest durable copy. A preparation error or a
+cancelled request does not release a hold while the leader may still publish a reset; the leader's
+discard or the installed schedule resolves it. If the prepared takeover installs, the former
+owner's old checkpoint history receives no further confirmation. A later assignment to the same
+node name uses a new history and can confirm its copies normally. This prevents a returning former
+owner from discarding its last copy on the strength of a confirmation that the takeover would erase.
+Every participant saves its hold before answering the coordinator and restores it before replica
+tasks start after a restart. Discard durably removes the hold before confirmations resume.
 
 On the destination, recovery captures a live checkpoint before checking stored copies. It keeps
 the owner history of the route that published that checkpoint, even when the requested placement
