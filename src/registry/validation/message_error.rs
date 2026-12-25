@@ -185,7 +185,10 @@ pub(in crate::registry) fn validate_model_error_arms(
             let schemas = MessageErrorSchemas {
                 input: Some(input),
                 allow_header_reads: node.input.reads_headers(),
-                ingest_metadata: Some(node.input.entity_kind().capabilities().metadata),
+                ingest_metadata: Some(
+                    nervix_models::IngestorEntityCapabilities::of(node.input.entity_kind())
+                        .metadata,
+                ),
                 ..MessageErrorSchemas::default()
             };
             let rowless = ingestor_rowless_classes(&node.input);
@@ -431,9 +434,7 @@ fn ingestor_rowless_classes(input: &nervix_models::IngestorInput) -> Vec<Message
     // A payload costing more than a clause's burst is refused before it becomes rows.
     if !clauses.is_empty() {
         classes.push(MessageErrorClass::LIMIT);
-        let handling = input
-            .entity_kind()
-            .capabilities()
+        let handling = nervix_models::IngestorEntityCapabilities::of(input.entity_kind())
             .rate_limit
             .handling(input.delivery_kind());
         // A source read budget cannot know the exact charge of a measured payload.

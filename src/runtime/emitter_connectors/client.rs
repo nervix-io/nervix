@@ -18,6 +18,13 @@ use super::{
     composition::{ComposedEmitter, EmitterUnit},
 };
 
+const _: () = assert!(
+    <ClientConsumerConnector as nervix_connector::ConnectorDeclarations>::DEFINED_NAMES.const_eq(
+        &nervix_models::defined_names(nervix_models::ConnectorKind::Client)
+    ),
+    "client consumer declarations must match the vocabulary declaration for CLIENT"
+);
+
 #[async_trait]
 impl ComposedEmitter for ClientConsumerEmitterPlan {
     async fn open(

@@ -165,7 +165,11 @@ impl ConnectorEventProvider for RuntimeIngestorConnectorServices {
         &self,
         event: ConnectorEvent,
     ) -> error_stack::Result<ConnectorEventCounter, UndeclaredConnectorEvent> {
-        if self.kind.capabilities().events.as_slice().is_empty() {
+        if nervix_models::IngestorEntityCapabilities::of(self.kind)
+            .events
+            .as_slice()
+            .is_empty()
+        {
             return Err(UndeclaredConnectorEvent { event }.into());
         }
         let dispatcher = self.runtime.inner.remote_dispatcher.load();

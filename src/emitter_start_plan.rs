@@ -28,7 +28,7 @@ use std::time::Duration;
 pub(super) use entities::*;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_connector::{ParsedRetryPolicy, ResolvedClientConfig, optional_client_config_value};
+use nervix_connector::{ClientConfigReader, ParsedRetryPolicy, ResolvedClientConfig};
 use nervix_models::{
     AckWindow, Assignment, AssignmentTarget, ClickHouseEmitter, ClickHouseTableEmitter,
     ClientConfig, ClientConfigBlock, ClientConfigEntry, ClientConsumerEmitter, ClientEmitter,
@@ -1397,7 +1397,15 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 client: client.clone(),
             })
         };
-        let Some(endpoint) = optional_client_config_value(config, "endpoint") else {
+        let schema = nervix_models::defined_names(ConnectorKind::Http)
+            .client_schema(ConnectorKind::Http)
+            .assured("HTTP declares a client schema");
+        let endpoint_key = schema
+            .key("endpoint")
+            .assured("HTTP declares the 'endpoint' client key");
+        let Some(endpoint) =
+            ClientConfigReader::new(ConnectorKind::Http, schema, config).optional(endpoint_key)
+        else {
             return Err(invalid());
         };
         HttpOrigin::parse(endpoint).map_err(|cause| {

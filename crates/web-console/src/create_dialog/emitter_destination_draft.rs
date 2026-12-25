@@ -13,8 +13,8 @@
 use error_stack::{Report, ResultExt as _};
 use nervix_models as vocabulary;
 use nervix_models::{
-    ClientName, EmitterEntity, EmitterEntityKind, EmitterReferenceKind, ExternalName, ModelKind,
-    ModelName, NodeRef,
+    ClientName, EmitterEntity, EmitterEntityCapabilities, EmitterEntityKind, EmitterReferenceKind,
+    ExternalName, ModelKind, ModelName, NodeRef,
 };
 use nervix_plexus::parse_expression;
 use strum::IntoEnumIterator as _;
@@ -91,7 +91,7 @@ impl EmitterDestinationDraft {
         let Some(kind) = self.kind else {
             return;
         };
-        let expected = match kind.capabilities().reference {
+        let expected = match EmitterEntityCapabilities::of(kind).reference {
             EmitterReferenceKind::Schema => ModelKind::Schema,
             EmitterReferenceKind::Client(_) | EmitterReferenceKind::StorageClient(_) => {
                 ModelKind::Client
@@ -206,7 +206,7 @@ impl EmitterDestinationDraft {
         let kind = self
             .kind
             .ok_or_else(|| Report::new(EmitterDraftError::Missing("emitter entity type")))?;
-        if let Some(option) = kind.capabilities().option("SEND")
+        if let Some(option) = EmitterEntityCapabilities::of(kind).option("SEND")
             && let vocabulary::OptionPresence::Optional {
                 default: Some(default),
             } = option.presence
@@ -284,7 +284,9 @@ impl EmitterDestinationDraft {
         let Some(mode) = self.publication.kind else {
             return false;
         };
-        kind.capabilities().lost_in_flight.offered_in(mode)
+        EmitterEntityCapabilities::of(kind)
+            .lost_in_flight
+            .offered_in(mode)
     }
 
     /// Whether the action must be chosen independently of the client's transport.
@@ -292,7 +294,7 @@ impl EmitterDestinationDraft {
         let (Some(kind), Some(mode)) = (self.kind, self.publication.kind) else {
             return false;
         };
-        kind.capabilities()
+        EmitterEntityCapabilities::of(kind)
             .lost_in_flight
             .requires_in_every_transport(mode)
     }
@@ -309,9 +311,9 @@ impl EmitterDestinationDraft {
         let Some(kind) = self.kind else {
             return false;
         };
-        kind.capabilities().declared_publishing(mode).is_some()
-            && kind
-                .capabilities()
+        let capabilities = EmitterEntityCapabilities::of(kind);
+        capabilities.declared_publishing(mode).is_some()
+            && capabilities
                 .unmet_publishing(kind, mode, &|option| self.chosen_option(option))
                 .is_none()
     }
@@ -324,7 +326,7 @@ impl EmitterDestinationDraft {
             .publication
             .kind
             .ok_or_else(|| Report::new(EmitterDraftError::Missing("publishing mode")))?;
-        if !kind.capabilities().accepts_publishing_mode_kind(publishing) {
+        if !EmitterEntityCapabilities::of(kind).accepts_publishing_mode_kind(publishing) {
             return Err(Report::new(EmitterDraftError::Invalid("publishing mode")));
         }
         if self.lost_in_flight_required() && self.publication.lost_in_flight.is_none() {

@@ -596,11 +596,10 @@ impl EntrypointPlans {
                                 PlannedRouteParametrization::Constructed { retention, program } => {
                                     let nervix_models::IngestorExternalPartitions::Enumerated(
                                         field,
-                                    ) = ingestor
-                                        .input
-                                        .entity_kind()
-                                        .capabilities()
-                                        .external_partitions
+                                    ) = nervix_models::IngestorEntityCapabilities::of(
+                                        ingestor.input.entity_kind(),
+                                    )
+                                    .external_partitions
                                     else {
                                         return Err(Report::new(
                                             EntrypointPlanError::MissingExternalPosition {

@@ -283,7 +283,10 @@ fn instances_clause<'src, S>()
 where
     S: EmitterEntityModel + 'src,
 {
-    match S::KIND.capabilities().instancing.refusal(S::KIND) {
+    match EmitterEntityCapabilities::of(S::KIND)
+        .instancing
+        .refusal(S::KIND)
+    {
         None => kw(Identifier::Instances)
             .ignore_then(instances_form())
             .or_not()
@@ -431,7 +434,7 @@ where
         + Clone
         + 'src,
 {
-    match S::KIND.capabilities().batch {
+    match EmitterEntityCapabilities::of(S::KIND).batch {
         EmitterBatchLegality::Required { .. } => definition
             .then(batch_clause())
             .map(|(destination, batch)| ParsedDestination {
@@ -694,7 +697,7 @@ where
 }
 
 fn declared_operations<'src>(kind: EmitterEntityKind) -> Vec<Operation<'src>> {
-    let capabilities = kind.capabilities();
+    let capabilities = EmitterEntityCapabilities::of(kind);
     let mut choices = Vec::new();
     match capabilities.instancing.refusal(kind) {
         None => choices.push(
@@ -752,7 +755,7 @@ fn declared_operations<'src>(kind: EmitterEntityKind) -> Vec<Operation<'src>> {
                 .boxed(),
         );
     }
-    choices.extend(envelope::alterations(&capabilities));
+    choices.extend(envelope::alterations(kind, &capabilities));
     let changes = match capabilities.body {
         EmitterBodyForm::Values => ConstructionChanges::FilterOnly,
         EmitterBodyForm::Codec | EmitterBodyForm::CodecOrWithoutBody | EmitterBodyForm::Native => {

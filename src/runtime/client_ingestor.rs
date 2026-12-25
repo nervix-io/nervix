@@ -293,6 +293,11 @@ pub(super) struct ClientProducerConnectorPlan {
 /// A client producer ingestor opened by the request connector composer.
 pub(super) struct ClientProducerConnector(ClientProducerConnectorPlan);
 
+impl nervix_connector::ConnectorDeclarations for ClientProducerConnector {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_models::defined_names(nervix_models::ConnectorKind::Client);
+}
+
 impl IngestorConnector for ClientProducerConnector {
     const KIND: IngestorEntityKind =
         IngestorEntityKind::Client(nervix_models::ClientIngestorEntity::Producer);

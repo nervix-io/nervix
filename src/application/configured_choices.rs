@@ -477,7 +477,9 @@ impl ConfiguredChoices {
                     ModelCandidate::directed_codec(*direction, model, &codec.schema)?
                 }
                 (ConfiguredQuestion::IngestorEntity(kind), Model::Endpoint(endpoint))
-                    if kind.capabilities().reference.admits(model) =>
+                    if nervix_models::IngestorEntityCapabilities::of(*kind)
+                        .reference
+                        .admits(model) =>
                 {
                     ModelCandidate::new(
                         NodeRef::new(ModelKind::Endpoint, &endpoint.name),
@@ -488,7 +490,9 @@ impl ConfiguredChoices {
                 }
                 (ConfiguredQuestion::IngestorEntity(kind), model)
                     if model.kind() == ModelKind::Client
-                        && kind.capabilities().reference.admits(model) =>
+                        && nervix_models::IngestorEntityCapabilities::of(*kind)
+                            .reference
+                            .admits(model) =>
                 {
                     ModelCandidate::new(
                         model.node_ref(),

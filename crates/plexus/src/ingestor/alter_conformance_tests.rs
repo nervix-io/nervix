@@ -20,8 +20,9 @@
 )]
 
 use nervix_models::{
-    AlterIngestor, AlterIngestorError, CreateIngestor, IngestQuiesceKind, IngestorEntityKind,
-    IngestorReferenceKind, Model, OptionDeclaration, OptionPresence, RouteConstruction, Statement,
+    AlterIngestor, AlterIngestorError, CreateIngestor, IngestQuiesceKind,
+    IngestorEntityCapabilities, IngestorEntityKind, IngestorReferenceKind, Model,
+    OptionDeclaration, OptionPresence, RouteConstruction, Statement,
 };
 use strum::IntoEnumIterator as _;
 
@@ -89,7 +90,7 @@ fn assert_alter_refused(kind: IngestorEntityKind, operations: &str) {
 /// changes it as a whole.
 fn alterable_options(kind: IngestorEntityKind) -> Vec<&'static OptionDeclaration> {
     let mut alterable = Vec::new();
-    for option in kind.capabilities().options {
+    for option in IngestorEntityCapabilities::of(kind).options {
         if option.keywords == OptionDeclaration::INSTANCES.keywords {
             continue;
         }
@@ -110,7 +111,7 @@ fn route_construction(ingestor: &CreateIngestor) -> &RouteConstruction {
 #[test]
 fn set_writes_each_declared_locator_as_a_statement_writes_it() {
     for kind in IngestorEntityKind::all() {
-        for locator in kind.locators() {
+        for locator in IngestorEntityCapabilities::locators_of(kind) {
             let operations = format!("SET {}", locator.example());
             let written = Generated {
                 locator: Some(locator.example()),
@@ -182,7 +183,7 @@ fn drop_removes_each_optional_option_and_refuses_one_never_written() {
 #[test]
 fn set_mode_writes_each_declared_delivery_mode() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         let quiesce = unconditional_quiesce(&declared);
         for delivery in declared.delivery {
             let operations = format!("SET MODE {}", delivery.example);
@@ -214,7 +215,7 @@ fn set_mode_writes_each_declared_delivery_mode() {
 #[test]
 fn set_mode_refuses_a_delivery_mode_the_entity_does_not_declare() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         for spelling in every_delivery_spelling() {
             if declared.declared_delivery(spelling.kind).is_some() {
                 continue;
@@ -228,7 +229,7 @@ fn set_mode_refuses_a_delivery_mode_the_entity_does_not_declare() {
 fn completion_after_set_mode_offers_exactly_the_declared_delivery_modes() {
     for kind in IngestorEntityKind::all() {
         let mut spellings = Vec::new();
-        for delivery in kind.capabilities().delivery {
+        for delivery in IngestorEntityCapabilities::of(kind).delivery {
             spellings.push(delivery.example);
         }
         let prefix = format!("ALTER {} INGESTOR generated SET MODE ", kind.phrase());
@@ -240,7 +241,7 @@ fn completion_after_set_mode_offers_exactly_the_declared_delivery_modes() {
 #[test]
 fn set_quiesce_writes_each_declared_quiesce_mode() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         let delivery = unconditional_delivery(&declared);
         for quiesce in declared.quiesce {
             let operations = format!("SET QUIESCE {}", quiesce.kind.example());
@@ -267,7 +268,7 @@ fn set_quiesce_writes_each_declared_quiesce_mode() {
 #[test]
 fn set_quiesce_offers_and_accepts_exactly_the_declared_quiesce_modes() {
     for kind in IngestorEntityKind::all() {
-        let declared = kind.capabilities();
+        let declared = IngestorEntityCapabilities::of(kind);
         let mut spellings = Vec::new();
         for quiesce in declared.quiesce {
             spellings.push(quiesce.kind.example());
@@ -286,7 +287,8 @@ fn set_quiesce_offers_and_accepts_exactly_the_declared_quiesce_modes() {
 #[test]
 fn set_client_replaces_the_declared_client_and_is_refused_elsewhere() {
     for kind in IngestorEntityKind::all() {
-        let IngestorReferenceKind::Client(_) = kind.capabilities().reference else {
+        let IngestorReferenceKind::Client(_) = IngestorEntityCapabilities::of(kind).reference
+        else {
             assert_alter_refused(kind, "SET CLIENT other_client");
             continue;
         };

@@ -589,7 +589,9 @@ pub(in crate::application) fn format_ingestor_describe_output(
     }
     lines.push(format!(
         "headers: {}",
-        format_header_model(ingestor.input.entity_kind().capabilities().headers)
+        format_header_model(
+            nervix_models::IngestorEntityCapabilities::of(ingestor.input.entity_kind()).headers
+        )
     ));
 
     append_entity_label_lines(&mut lines, &ingestor.labels);
