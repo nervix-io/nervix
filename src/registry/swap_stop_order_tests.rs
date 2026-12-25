@@ -127,8 +127,8 @@ fn a_processor_stops_before_the_swap_holds_the_relay_it_writes_into(
 ) {
     let shape = format!(
         "CREATE JUNCTION {first} FROM a UNPARAMETRIZED TO b INHERIT ALL FLUSH EACH 1h MAX BATCH \
-         SIZE 1MiB; CREATE DEDUPLICATOR {later} FROM b DEDUPLICATE ON SCHEMA rec_key INHERIT k MAX \
-         TIME 60s UNPARAMETRIZED TO c INHERIT ALL FLUSH IMMEDIATE;"
+         SIZE 1MiB; CREATE DEDUPLICATOR {later} FROM b DEDUPLICATE ON SCHEMA rec_key INHERIT k \
+         MAX TIME 60s UNPARAMETRIZED TO c INHERIT ALL FLUSH IMMEDIATE;"
     );
     let existing = schedule("two_processors", &shape);
     let gated = [
