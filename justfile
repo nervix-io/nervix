@@ -2544,6 +2544,10 @@ test-turmoil-sweep first="1000" count="64" budget_seconds="1500" filter="":
 test-vm *args:
     cargo test --package nervix-vm --lib -- {{ args }}
 
+# Run Roto column and function tests through the same host used by expression calls.
+test-roto *args:
+    cargo test --package nervix-roto --lib -- {{ args }}
+
 # Verify list shape semantics through the public graph and session subscription, including the
 # multidimensional ONNX mapping, without preparing unrelated host simulation packages.
 test-list-shapes *args: build-deps build-plexus-format build-test-cli build-deadlock-report

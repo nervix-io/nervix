@@ -478,6 +478,7 @@ class InventoryTests(unittest.TestCase):
             "wasm-protocol-corruption",
             "wasm-protocol-tags",
             "udf-duration-columns",
+            "udf-decimal-columns",
             "wasm-stored-checkpoints",
             "wasm-stored-checkpoints-malformed",
             "restore-native-lifecycle",
