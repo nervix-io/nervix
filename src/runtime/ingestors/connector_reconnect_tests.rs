@@ -26,7 +26,7 @@ use nervix_connector::{
 };
 use nervix_primitives::sync::blocking::Mutex;
 
-use super::*;
+use super::{transport_service::tests::NeverServiced, *};
 
 /// The broker a connection-bound ingestor reads through: a connection delivers from one queue, and
 /// once a connection is lost the broker requeues every delivery it did not settle. It also records
@@ -287,13 +287,16 @@ impl IngestorLoopServices for RedeliveryHost {
         nervix_connector_fake::FakeIngestorHost::default().host()
     }
 
+    fn transport_reports(&self) -> Box<dyn IngestorTransportReports> {
+        Box::new(NeverServiced)
+    }
+
     fn record_read(&self, _outcome: nervix_connector::IngestorReadOutcome) {}
     fn record_read_payloads(&self, _payloads: usize, _bytes: u64) {}
 
     async fn intake_unacknowledged(
         &mut self,
         _messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
         panic!("a connection-bound ingestor reads in an acknowledged mode");
     }
@@ -301,7 +304,6 @@ impl IngestorLoopServices for RedeliveryHost {
     async fn intake_acknowledged(
         &mut self,
         _messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
         if self.lose_during_first_intake {
             self.lose_during_first_intake = false;

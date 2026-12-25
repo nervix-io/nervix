@@ -421,8 +421,8 @@ pub enum IngestorSettlement {
 }
 
 /// Services a transport session while the host holds the ingestor's loop: while its read
-/// allowance is spent, and while a payload it took waits for a permit of the node's data-path
-/// semaphore.
+/// allowance is spent, and while a step of the host waits, such as the intake of what the ingestor
+/// read, the replay of what a pause kept, or a flush.
 #[async_trait]
 #[cfg_attr(
     nervix_lint,
@@ -433,10 +433,10 @@ pub enum IngestorSettlement {
 )]
 pub trait IngestorReadHold: Send {
     /// Drives only session control, without taking a record. The host stops polling this future
-    /// when its hold ends: at `until` for a read allowance that returns then, or, for a payload
-    /// waiting for a data-path permit, which has no deadline (`None`), once the payload has its
-    /// permit. A lifecycle change also interrupts the wait, and the driver ends it by reporting a
-    /// failure. Dropping the future must leave an explicit stop, suspend or next read usable.
+    /// when its hold ends: at `until` for a read allowance that returns then, or, for a step of the
+    /// host, which has no deadline (`None`), once the step ended. A lifecycle change also
+    /// interrupts the wait, and the driver ends it by reporting a failure. Dropping the future must
+    /// leave an explicit stop, suspend or next read usable.
     async fn maintain(&mut self, until: Option<Instant>) -> Report<IngestorError>;
 }
 
@@ -458,8 +458,8 @@ pub trait BrokerIngestorConnector: IngestorConnector {
     const SETTLEMENT: IngestorSettlement = IngestorSettlement::Batch;
 
     /// Session control the host may need to drive while it holds the loop, during an allowance
-    /// hold or while a payload waits for a data-path permit. A transport that stays usable
-    /// without it has no work during the hold.
+    /// hold or while a step of the host waits, for example for a data-path permit or for the relay
+    /// a route writes into. A transport that stays usable without it has no work during the hold.
     fn hold_maintenance(&mut self) -> Option<&mut dyn IngestorReadHold> {
         None
     }
@@ -789,6 +789,23 @@ impl IngestorBatchAcknowledgement {
     }
 }
 
+/// Where the loop reports what became of its transport while a step of the host has the host.
+///
+/// An intake, a replay or a flush borrows the whole host for as long as it waits, and the loop
+/// services the transport beside it.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "the loop reports each failed service of a transport it holds back"
+    )
+)]
+pub trait IngestorTransportReports: Send + Sync + 'static {
+    /// Publishes `error`, which a service of the held transport ended with, as the ingestor's
+    /// transient status with the wait before the next service, and reports it as an error event.
+    fn record_failed_service(&self, error: &Report<IngestorError>, retry_after: Duration);
+}
+
 /// Every runtime service the host's own loop drives one ingestor instance through.
 #[async_trait]
 #[cfg_attr(
@@ -810,6 +827,16 @@ pub trait IngestorLoopServices: Send + 'static {
         )
     )]
     fn connector_host(&self) -> IngestorHost;
+    /// Where the loop reports a failed service of the transport it holds back while a step of this
+    /// host waits. The loop takes it once when it starts.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the loop takes the reports of its transport's service once when it starts"
+        )
+    )]
+    fn transport_reports(&self) -> Box<dyn IngestorTransportReports>;
     /// Observes one completed broker read or host-interrupted read, without changing its outcome.
     fn record_read(&self, outcome: IngestorReadOutcome);
     /// Counts raw transport payloads before decoding or graph admission, never internal replay.
@@ -823,7 +850,6 @@ pub trait IngestorLoopServices: Send + 'static {
     async fn intake_unacknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()>;
 
     /// Takes in a batch whose positions the ingestor settles once every message has been
@@ -831,7 +857,6 @@ pub trait IngestorLoopServices: Send + 'static {
     async fn intake_acknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement>;
 
     async fn flush(&mut self) -> IngestorIntakeResult<()>;
@@ -924,6 +949,19 @@ impl IngestorLoopHost {
         self.services.connector_host()
     }
 
+    /// Where the loop reports a failed service of the transport it holds back while a step of the
+    /// host waits, which the loop takes once when it starts.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the loop takes the reports of its transport's service once when it starts"
+        )
+    )]
+    pub fn transport_reports(&self) -> Box<dyn IngestorTransportReports> {
+        self.services.transport_reports()
+    }
+
     pub fn record_read(&self, outcome: IngestorReadOutcome) {
         self.services.record_read(outcome);
     }
@@ -945,21 +983,15 @@ impl IngestorLoopHost {
     pub async fn intake_unacknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
-        self.services
-            .intake_unacknowledged(messages, maintenance)
-            .await
+        self.services.intake_unacknowledged(messages).await
     }
 
     pub async fn intake_acknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
-        self.services
-            .intake_acknowledged(messages, maintenance)
-            .await
+        self.services.intake_acknowledged(messages).await
     }
 
     pub async fn flush(&mut self) -> IngestorIntakeResult<()> {

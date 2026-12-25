@@ -3,9 +3,10 @@
 //! Layer: test harness.
 //! - **Owns.** The read-in-flight assertion the loop's ingestor doubles share, an ingestor double that
 //!   gathers a batch from a channel one message at a time, a host double that records what it took
-//!   in and when the loop begins and ends a read, both of them recording into one ordered log with
-//!   the check over that log, and the unit tests of how long a read lasts and of a read that a stop,
-//!   a quiesce change or a due flush meets.
+//!   in and when the loop begins and ends a read and whose steps wait while a test fills its
+//!   relays, both of them recording into one ordered log with the check over that log, and the unit
+//!   tests of how long a read lasts and of a read that a stop, a quiesce change or a due flush
+//!   meets.
 //! - **Depends on.** The production broker loop and its read, and the ingestor contract.
 //! - **Must not know.** Broker drivers, the runtime ingestor host or the quiesce control.
 
@@ -24,6 +25,7 @@ use nervix_primitives::sync::{Notify, blocking::Mutex, mpsc};
 
 use super::{
     read::{BrokerRead, ReadEnd},
+    transport_service::tests::NeverServiced,
     *,
 };
 
@@ -76,6 +78,10 @@ pub(super) enum ReadEvent {
     Acknowledged(Vec<u64>),
     /// The host flushed the positions it had taken in since its last flush.
     Flushed,
+    /// The loop dropped a flush that had not handed its rows on, which loses them.
+    FlushDropped,
+    /// The host delivered a payload that a pause had retained.
+    Replayed,
     /// The host counted payloads the ingestor dropped for their size.
     CountedOversized(NonZeroUsize),
     Suspended,
@@ -84,9 +90,9 @@ pub(super) enum ReadEvent {
     HeldBack,
     /// A hold of the loop for the allowance ended.
     HoldEnded,
-    #[cfg(feature = "shuttle")]
+    /// The loop began to service the session of the ingestor's transport.
     MaintenanceStarted,
-    #[cfg(feature = "shuttle")]
+    /// The loop stopped servicing the session.
     MaintenanceEnded,
 }
 
@@ -114,7 +120,8 @@ impl ReadLog {
 
 /// Checks what the loop guarantees about its reads: every position the ingestor took reached the
 /// host's intake exactly once, and before the ingestor was suspended or closed. The read that took
-/// it lasts until then and no longer: nothing else the loop does waits inside a read.
+/// it lasts until then and no longer: nothing else the loop does waits inside a read. Every flush
+/// that began, during a read or outside one, handed its rows on.
 pub(super) fn assert_every_taken_position_taken_in_first(events: &[ReadEvent]) {
     let mut taken = BTreeSet::new();
     let mut taken_in = BTreeSet::new();
@@ -165,18 +172,21 @@ pub(super) fn assert_every_taken_position_taken_in_first(events: &[ReadEvent]) {
                      read: {events:?}"
                 );
             }
-            ReadEvent::Acknowledged(_) | ReadEvent::HeldBack => {
+            ReadEvent::Acknowledged(_) | ReadEvent::HeldBack | ReadEvent::Replayed => {
                 assert!(
                     !reading,
-                    "the loop settled a batch or held back inside a read: {events:?}"
+                    "the loop settled a batch, replayed one or held back inside a read: {events:?}"
                 );
+            }
+            ReadEvent::FlushDropped => {
+                panic!("the loop dropped a flush that had begun: {events:?}")
             }
             ReadEvent::Cancelled
             | ReadEvent::Flushed
             | ReadEvent::CountedOversized(_)
-            | ReadEvent::HoldEnded => {}
-            #[cfg(feature = "shuttle")]
-            ReadEvent::MaintenanceStarted | ReadEvent::MaintenanceEnded => {}
+            | ReadEvent::HoldEnded
+            | ReadEvent::MaintenanceStarted
+            | ReadEvent::MaintenanceEnded => {}
         }
     }
     assert_eq!(
@@ -251,7 +261,6 @@ pub(super) struct GatheringIngestor {
     events: ReadLog,
     signals: Arc<IngestorSignals>,
     read: ReadInFlight,
-    #[cfg(feature = "shuttle")]
     maintenance: Option<RecordingMaintenance>,
     /// Ends the first read after its first message without the host cancelling it, which the ingestor
     /// contract forbids.
@@ -269,13 +278,13 @@ impl GatheringIngestor {
             events,
             signals,
             read: ReadInFlight::default(),
-            #[cfg(feature = "shuttle")]
             maintenance: None,
             interrupts_unasked: false,
         }
     }
 
-    #[cfg(feature = "shuttle")]
+    /// The ingestor of a transport whose session goes on only while the loop services it. Each
+    /// service notifies `started` as it begins.
     pub(super) fn with_hold_maintenance(mut self, started: Arc<Notify>) -> Self {
         self.maintenance = Some(RecordingMaintenance {
             events: self.events.clone(),
@@ -355,7 +364,6 @@ impl BrokerIngestorConnector for GatheringIngestor {
     type Message = GatheredMessage;
     type Position = u64;
 
-    #[cfg(feature = "shuttle")]
     fn hold_maintenance(&mut self) -> Option<&mut dyn IngestorReadHold> {
         self.maintenance
             .as_mut()
@@ -385,13 +393,13 @@ impl BrokerIngestorConnector for GatheringIngestor {
     }
 }
 
-#[cfg(feature = "shuttle")]
+/// Session control that records when the loop begins and stops servicing the session, and never
+/// fails.
 struct RecordingMaintenance {
     events: ReadLog,
     started: Arc<Notify>,
 }
 
-#[cfg(feature = "shuttle")]
 #[async_trait]
 impl IngestorReadHold for RecordingMaintenance {
     async fn maintain(&mut self, _until: Option<Instant>) -> Report<IngestorError> {
@@ -410,10 +418,43 @@ impl IngestorReadHold for RecordingMaintenance {
     }
 }
 
+/// The rows a flush of the recording host hands on. Dropped before it did, it records their loss.
+struct RowsOfAFlush<'a> {
+    events: &'a ReadLog,
+    handed_on: bool,
+}
+
+impl<'a> RowsOfAFlush<'a> {
+    fn new(events: &'a ReadLog) -> Self {
+        Self {
+            events,
+            handed_on: false,
+        }
+    }
+
+    fn hand_on(mut self) {
+        self.handed_on = true;
+        self.events.record(ReadEvent::Flushed);
+    }
+}
+
+impl Drop for RowsOfAFlush<'_> {
+    fn drop(&mut self) {
+        if !self.handed_on {
+            self.events.record(ReadEvent::FlushDropped);
+        }
+    }
+}
+
 /// What a test changes of the recording host while the loop runs.
 pub(super) struct HostControl {
     suspended: Mutex<bool>,
     quiesce_changed: Notify,
+    /// Whether the relays behind the host have room. While they have none, a step of the host that
+    /// hands rows on waits.
+    relays_have_room: watch::Sender<bool>,
+    /// Whether the host has a payload that a pause retained, and delivers it once the loop asks.
+    retained: Mutex<bool>,
     /// The host flushed what it had taken in.
     pub(super) flushed: Notify,
 }
@@ -423,13 +464,46 @@ impl HostControl {
         Self {
             suspended: Mutex::new(false),
             quiesce_changed: Notify::new(),
+            relays_have_room: watch::Sender::new(true),
+            retained: Mutex::new(false),
             flushed: Notify::new(),
         }
+    }
+
+    /// Takes the room of the relays behind the host, as a reader does that falls behind, so what
+    /// the host hands on from now on waits.
+    pub(super) fn fill_relays(&self) {
+        self.relays_have_room.send_replace(false);
+    }
+
+    /// Gives the relays behind the host room again.
+    pub(super) fn empty_relays(&self) {
+        self.relays_have_room.send_replace(true);
+    }
+
+    async fn until_relays_have_room(&self) {
+        self.relays_have_room
+            .subscribe()
+            .wait_for(|room| *room)
+            .await
+            .assured("the control keeps the sender its receivers follow");
+    }
+
+    /// Leaves the host one payload a pause retained, and tells the loop that the pause ended.
+    pub(super) fn end_a_pause_that_retained_one_payload(&self) {
+        *self.retained.lock() = true;
+        self.quiesce_changed.notify_one();
     }
 
     /// Suspends intake, as a quiesce engagement that stops reading does, and tells the loop.
     pub(super) fn suspend_intake(&self) {
         *self.suspended.lock() = true;
+        self.quiesce_changed.notify_one();
+    }
+
+    /// Ends the suspension of intake, as the end of the pause does, and tells the loop.
+    pub(super) fn resume_intake(&self) {
+        *self.suspended.lock() = false;
         self.quiesce_changed.notify_one();
     }
 
@@ -457,6 +531,11 @@ impl ScriptedAllowance {
             hold,
             held_back: Notify::new(),
         }
+    }
+
+    /// Takes the allowance's room, which the loop finds when it next asks for its budget.
+    pub(super) fn spend(&self) {
+        *self.spent.lock() = true;
     }
 
     /// Gives the allowance room again. The hold ends when its deadline passes, which the test's
@@ -530,13 +609,19 @@ impl RecordingHost {
         self
     }
 
+    /// The host whose open group falls due for a flush `flush_every` after it took a batch in.
+    pub(super) fn flushing_every(mut self, flush_every: Duration) -> Self {
+        self.flush_every = Some(flush_every);
+        self
+    }
+
     /// The host of an ingestor whose `RATE LIMIT` allowance `allowance` sizes every read.
     pub(super) fn with_allowance(mut self, allowance: Arc<ScriptedAllowance>) -> Self {
         self.allowance = Some(allowance);
         self
     }
 
-    fn take_in(&mut self, messages: &[IngestorIntakeMessage<'_>]) {
+    async fn take_in(&mut self, messages: &[IngestorIntakeMessage<'_>]) {
         let mut positions = Vec::with_capacity(messages.len());
         for message in messages {
             let position = message
@@ -545,6 +630,7 @@ impl RecordingHost {
                 .assured("each test payload is its one-byte position");
             positions.push(u64::from(*position));
         }
+        self.control.until_relays_have_room().await;
         self.events.record(ReadEvent::TookIn(positions));
         let Some(flush_every) = self.flush_every else {
             return;
@@ -565,37 +651,46 @@ impl IngestorLoopServices for RecordingHost {
         }
     }
 
+    fn transport_reports(&self) -> Box<dyn IngestorTransportReports> {
+        Box::new(NeverServiced)
+    }
+
     fn record_read(&self, _outcome: nervix_connector::IngestorReadOutcome) {}
     fn record_read_payloads(&self, _payloads: usize, _bytes: u64) {}
 
     async fn intake_unacknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
-        self.take_in(&messages);
+        self.take_in(&messages).await;
         Ok(())
     }
 
     async fn intake_acknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
-        self.take_in(&messages);
+        self.take_in(&messages).await;
         Ok(IngestorBatchAcknowledgement::new(ImmediateAck))
     }
 
     async fn flush(&mut self) -> IngestorIntakeResult<()> {
         if self.flush_due.take().is_some() {
-            self.events.record(ReadEvent::Flushed);
+            let rows = RowsOfAFlush::new(&self.events);
+            self.control.until_relays_have_room().await;
+            rows.hand_on();
             self.control.flushed.notify_one();
         }
         Ok(())
     }
 
     async fn replay_buffered(&mut self) -> IngestorIntakeResult<bool> {
-        Ok(false)
+        let retained = std::mem::take(&mut *self.control.retained.lock());
+        if retained {
+            self.control.until_relays_have_room().await;
+            self.events.record(ReadEvent::Replayed);
+        }
+        Ok(retained)
     }
 
     fn next_flush(&self) -> Option<Instant> {
@@ -695,24 +790,37 @@ pub(super) fn gathering_policy(max_in_flight: usize) -> BrokerIngestorPolicy {
     )
 }
 
+/// A policy that reads up to `window` messages at once, which nothing acknowledges.
+pub(super) fn unacknowledged_policy(window: usize) -> BrokerIngestorPolicy {
+    BrokerIngestorPolicy {
+        unacknowledged_poll_batch: NonZeroUsize::new(window)
+            .assured("the tests read at least one message"),
+        acknowledgement: IngestorAckPolicy::None,
+        retry: crate::runtime::reconnect_backoff::reconnect_policy(
+            nervix_models::DataPlaneSettings::default(),
+        ),
+        position_class: PositionClass::None,
+    }
+}
+
 /// An ingestor the tests feed and the host it reads for, before the loop takes them.
-struct Fixture {
-    connector: GatheringIngestor,
-    host: RecordingHost,
-    observers: Observers,
+pub(super) struct Fixture {
+    pub(super) connector: GatheringIngestor,
+    pub(super) host: RecordingHost,
+    pub(super) observers: Observers,
 }
 
 /// What a test keeps of its fixture once the loop runs the ingestor and the host.
-struct Observers {
+pub(super) struct Observers {
     transport: mpsc::Sender<u64>,
     events: ReadLog,
-    signals: Arc<IngestorSignals>,
-    control: Arc<HostControl>,
+    pub(super) signals: Arc<IngestorSignals>,
+    pub(super) control: Arc<HostControl>,
     reported_errors: Arc<Mutex<Vec<String>>>,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (transport, receiver) = mpsc::channel(4);
         let events = ReadLog::new();
         let signals = Arc::new(IngestorSignals::new());
@@ -734,14 +842,14 @@ impl Fixture {
 }
 
 impl Observers {
-    async fn send(&self, position: u64) {
+    pub(super) async fn send(&self, position: u64) {
         self.transport
             .send(position)
             .await
             .assured("the ingestor keeps its transport until the test ends");
     }
 
-    fn events(&self) -> Vec<ReadEvent> {
+    pub(super) fn events(&self) -> Vec<ReadEvent> {
         self.events.events()
     }
 }
@@ -751,20 +859,20 @@ impl Observers {
 const STEP_BOUND: Duration = Duration::from_secs(30);
 
 /// Waits for `step`, which a working loop reaches at once.
-async fn reach(step: impl Future<Output = ()>, what: &'static str) {
+pub(super) async fn reach(step: impl Future<Output = ()>, what: &'static str) {
     let Ok(()) = nervix_primitives::time::timeout(STEP_BOUND, step).await else {
         panic!("{what} did not happen within {STEP_BOUND:?}");
     };
 }
 
 /// A broker loop a test started, and the sender of its stop.
-struct RunningLoop {
-    shutdown: watch::Sender<bool>,
+pub(super) struct RunningLoop {
+    pub(super) shutdown: watch::Sender<bool>,
     task: nervix_primitives::task::JoinHandle<()>,
 }
 
 impl RunningLoop {
-    fn start(
+    pub(super) fn start(
         connector: impl BrokerIngestorConnector,
         host: RecordingHost,
         policy: BrokerIngestorPolicy,
@@ -781,7 +889,7 @@ impl RunningLoop {
     }
 
     /// Stops the loop and waits for it to end.
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.shutdown.send_replace(true);
         nervix_primitives::time::timeout(STEP_BOUND, self.task)
             .await
@@ -833,7 +941,7 @@ async fn a_stop_during_a_read_takes_in_what_the_ingestor_gathered_before_closing
 
 /// The gathering ingestor of a transport that settles each message on its own, as a RabbitMQ queue
 /// does.
-struct SeparatelySettled(GatheringIngestor);
+pub(super) struct SeparatelySettled(pub(super) GatheringIngestor);
 
 #[async_trait]
 impl IngestorConnector for SeparatelySettled {
@@ -870,6 +978,10 @@ impl BrokerIngestorConnector for SeparatelySettled {
 
     const SETTLEMENT: nervix_connector::IngestorSettlement =
         nervix_connector::IngestorSettlement::Individual;
+
+    fn hold_maintenance(&mut self) -> Option<&mut dyn IngestorReadHold> {
+        self.0.hold_maintenance()
+    }
 
     async fn next_batch(
         &mut self,
@@ -1117,68 +1229,200 @@ async fn a_stop_signal_that_changes_without_stopping_restarts_the_read() {
     assert!(observers.reported_errors.lock().is_empty());
 }
 
+/// A flush that hands its rows on at once needs nothing from the ingestor, so the read goes on, also
+/// that of a transport whose session goes on only while the loop drives it.
 #[nervix_primitives::test(start_paused = true)]
 async fn a_flush_due_while_a_read_waits_happens_without_cancelling_the_read() {
+    for has_session in [false, true] {
+        let Fixture {
+            mut connector,
+            host,
+            observers,
+        } = Fixture::new();
+        if has_session {
+            connector = connector.with_hold_maintenance(Arc::new(Notify::new()));
+        }
+        let running = RunningLoop::start(
+            connector,
+            host.flushing_every(Duration::from_millis(250)),
+            unacknowledged_policy(1),
+        );
+        observers.send(1).await;
+        reach(
+            observers.signals.took.notified(),
+            "the ingestor takes the message",
+        )
+        .await;
+        // The read after the first batch waits on an empty transport, so the paused clock reaches
+        // the flush that batch made due while the read is still waiting.
+        reach(
+            observers.control.flushed.notified(),
+            "the loop flushes while the read waits",
+        )
+        .await;
+        observers.send(2).await;
+        reach(
+            observers.signals.took.notified(),
+            "the ingestor takes the message",
+        )
+        .await;
+
+        running.stop().await;
+
+        let events = observers.events();
+        assert_eq!(
+            events,
+            [
+                ReadEvent::Began,
+                ReadEvent::Took(1),
+                ReadEvent::TookIn(vec![1]),
+                ReadEvent::Ended,
+                ReadEvent::Acknowledged(vec![1]),
+                ReadEvent::Began,
+                ReadEvent::Flushed,
+                ReadEvent::Took(2),
+                ReadEvent::TookIn(vec![2]),
+                ReadEvent::Ended,
+                ReadEvent::Acknowledged(vec![2]),
+                ReadEvent::Began,
+                ReadEvent::Cancelled,
+                ReadEvent::Ended,
+                ReadEvent::Flushed,
+                ReadEvent::Closed,
+            ],
+            "the read that waited through the flush delivered its message without a cancellation"
+        );
+        assert_every_taken_position_taken_in_first(&events);
+    }
+}
+
+/// While a flush waits for a relay, the loop can service the session of its transport only outside
+/// a read, so the read gives way. What it had gathered is taken in once the flush is done, behind
+/// the rows the flush hands on, and the loop reads again.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_read_gives_way_to_a_flush_that_waits_when_its_transport_has_a_session() {
     let Fixture {
         connector,
-        mut host,
+        host,
         observers,
     } = Fixture::new();
-    host.flush_every = Some(Duration::from_millis(250));
-    let unacknowledged = BrokerIngestorPolicy {
-        unacknowledged_poll_batch: NonZeroUsize::MIN,
-        acknowledgement: IngestorAckPolicy::None,
-        retry: crate::runtime::reconnect_backoff::reconnect_policy(
-            nervix_models::DataPlaneSettings::default(),
-        ),
-        position_class: PositionClass::None,
-    };
-    let running = RunningLoop::start(connector, host, unacknowledged);
+    let serviced = Arc::new(Notify::new());
+    let running = RunningLoop::start(
+        connector.with_hold_maintenance(serviced.clone()),
+        host.flushing_every(Duration::from_millis(250)),
+        unacknowledged_policy(2),
+    );
+    reach(observers.signals.reading.notified(), "the loop reads").await;
     observers.send(1).await;
+    observers.send(2).await;
+    reach(observers.signals.reading.notified(), "the loop reads again").await;
+    observers.control.fill_relays();
+    // The second read gathers this message and waits for another one, so the paused clock reaches
+    // the flush the first batch made due.
+    observers.send(3).await;
     reach(
-        observers.signals.took.notified(),
-        "the ingestor takes the message",
+        serviced.notified(),
+        "the loop services the session while the flush waits",
     )
     .await;
-    // The read after the first batch waits on an empty transport, so the paused clock reaches the
-    // flush that batch made due while the read is still waiting.
+
+    let mut expected = vec![
+        ReadEvent::Began,
+        ReadEvent::Took(1),
+        ReadEvent::Took(2),
+        ReadEvent::TookIn(vec![1, 2]),
+        ReadEvent::Ended,
+        ReadEvent::Acknowledged(vec![1, 2]),
+        ReadEvent::Began,
+        ReadEvent::Took(3),
+        ReadEvent::Cancelled,
+        ReadEvent::MaintenanceStarted,
+    ];
+    assert_eq!(
+        observers.events(),
+        expected,
+        "the read ended, and what it gathered waits behind the flush"
+    );
+
+    observers.control.empty_relays();
+    reach(observers.signals.reading.notified(), "the loop reads again").await;
+    running.stop().await;
+
+    expected.extend([
+        ReadEvent::Flushed,
+        ReadEvent::MaintenanceEnded,
+        ReadEvent::TookIn(vec![3]),
+        ReadEvent::Ended,
+        ReadEvent::Acknowledged(vec![3]),
+        ReadEvent::Began,
+        ReadEvent::Cancelled,
+        ReadEvent::Ended,
+        ReadEvent::Flushed,
+        ReadEvent::Closed,
+    ]);
+    let events = observers.events();
+    assert_eq!(events, expected);
+    assert_every_taken_position_taken_in_first(&events);
+    assert!(
+        observers.reported_errors.lock().is_empty(),
+        "the host asked for the interruption"
+    );
+}
+
+/// A transport without a session needs nothing from the loop, so its read stays in flight while a
+/// flush waits, however long that lasts.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_read_stays_in_flight_through_a_flush_that_waits_when_its_transport_has_no_session() {
+    let Fixture {
+        connector,
+        host,
+        observers,
+    } = Fixture::new();
+    let running = RunningLoop::start(
+        connector,
+        host.flushing_every(Duration::from_millis(250)),
+        unacknowledged_policy(1),
+    );
+    reach(observers.signals.reading.notified(), "the loop reads").await;
+    observers.send(1).await;
+    reach(observers.signals.reading.notified(), "the loop reads again").await;
+    observers.control.fill_relays();
+    // Only the flush is left to wait for: the paused clock passes the instant it falls due.
+    nervix_primitives::time::sleep(Duration::from_secs(60)).await;
+    let mut expected = vec![
+        ReadEvent::Began,
+        ReadEvent::Took(1),
+        ReadEvent::TookIn(vec![1]),
+        ReadEvent::Ended,
+        ReadEvent::Acknowledged(vec![1]),
+        ReadEvent::Began,
+    ];
+    assert_eq!(observers.events(), expected);
+
+    observers.control.empty_relays();
     reach(
         observers.control.flushed.notified(),
-        "the loop flushes while the read waits",
+        "the waiting flush hands its rows on",
     )
     .await;
     observers.send(2).await;
-    reach(
-        observers.signals.took.notified(),
-        "the ingestor takes the message",
-    )
-    .await;
-
+    reach(observers.signals.reading.notified(), "the loop reads again").await;
     running.stop().await;
 
+    expected.extend([
+        ReadEvent::Flushed,
+        ReadEvent::Took(2),
+        ReadEvent::TookIn(vec![2]),
+        ReadEvent::Ended,
+        ReadEvent::Acknowledged(vec![2]),
+        ReadEvent::Began,
+        ReadEvent::Cancelled,
+        ReadEvent::Ended,
+        ReadEvent::Flushed,
+        ReadEvent::Closed,
+    ]);
     let events = observers.events();
-    assert_eq!(
-        events,
-        [
-            ReadEvent::Began,
-            ReadEvent::Took(1),
-            ReadEvent::TookIn(vec![1]),
-            ReadEvent::Ended,
-            ReadEvent::Acknowledged(vec![1]),
-            ReadEvent::Began,
-            ReadEvent::Flushed,
-            ReadEvent::Took(2),
-            ReadEvent::TookIn(vec![2]),
-            ReadEvent::Ended,
-            ReadEvent::Acknowledged(vec![2]),
-            ReadEvent::Began,
-            ReadEvent::Cancelled,
-            ReadEvent::Ended,
-            ReadEvent::Flushed,
-            ReadEvent::Closed,
-        ],
-        "the read that waited through the flush delivered its message without a cancellation"
-    );
+    assert_eq!(events, expected);
     assert_every_taken_position_taken_in_first(&events);
 }
 
@@ -1226,7 +1470,7 @@ async fn an_interruption_the_host_did_not_ask_for_is_reported_and_its_messages_t
 }
 
 #[nervix_primitives::test(start_paused = true)]
-async fn only_a_read_the_host_did_not_cancel_waits_out_a_retry_delay() {
+async fn only_a_change_that_ended_a_read_ends_its_retry_delay_too() {
     let Fixture { host, .. } = Fixture::new();
     let mut host = IngestorLoopHost::new(host);
     let (_shutdown, mut shutdown_rx) = watch::channel(false);
@@ -1235,13 +1479,23 @@ async fn only_a_read_the_host_did_not_cancel_waits_out_a_retry_delay() {
     let started = Instant::now();
     assert!(
         !ReadEnd::Stopping
-            .wait_for_retry(&mut host, &mut shutdown_rx, delay)
+            .wait_for_retry(
+                HeldTransport::Unattended,
+                &mut host,
+                &mut shutdown_rx,
+                delay
+            )
             .await,
         "a read cancelled by a stop ends the loop"
     );
     assert!(
         ReadEnd::Restarting
-            .wait_for_retry(&mut host, &mut shutdown_rx, delay)
+            .wait_for_retry(
+                HeldTransport::Unattended,
+                &mut host,
+                &mut shutdown_rx,
+                delay
+            )
             .await,
         "a read cancelled by a quiesce change starts the next turn"
     );
@@ -1251,18 +1505,23 @@ async fn only_a_read_the_host_did_not_cancel_waits_out_a_retry_delay() {
         "the change that cancelled a read also ended its retry wait"
     );
 
-    assert!(
-        ReadEnd::Returned
-            .wait_for_retry(&mut host, &mut shutdown_rx, delay)
+    for end in [ReadEnd::Returned, ReadEnd::GaveWay] {
+        let started = Instant::now();
+        assert!(
+            end.wait_for_retry(
+                HeldTransport::Unattended,
+                &mut host,
+                &mut shutdown_rx,
+                delay
+            )
             .await
-    );
-    let delay_end = started
-        .checked_add(delay)
-        .assured("an hour after the paused clock's start fits its instants");
-    assert!(
-        Instant::now() >= delay_end,
-        "a read that returned on its own waits out the retry delay"
-    );
+        );
+        assert!(
+            started.elapsed() >= delay,
+            "nothing changed for the loop when the read ended as {end:?}, so its failure waits \
+             out the retry delay"
+        );
+    }
 }
 
 #[nervix_primitives::test]

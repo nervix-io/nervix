@@ -900,7 +900,9 @@ process-local history across task restarts.
 A returned nonempty message batch is `delivered`; a successful answer carrying no payload, including
 an oversized-only answer, a resume request or end of input, is `empty`. A read returning an error is
 `failed`. A broker's interrupted answer is `interrupted` even when it returns a gathered prefix;
-that prefix still contributes its raw payloads and bytes and follows the existing intake path.
+that prefix still contributes its raw payloads and bytes and follows the existing intake path. A
+broker read is interrupted by a stop, by a quiesce change, and, where the loop has to drive the
+transport's session, by a flush that waits for a relay whose readers are behind.
 A paced poll cancelled by a quiesce change or stop is `interrupted`. A message a poll read that its
 connector cannot decode is a [decode rejection](ingestors.md#when-the-codec-refuses-a-payload)
 rather than a failed poll, and the payloads the poll returned beside it decide whether it is

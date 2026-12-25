@@ -67,12 +67,9 @@ impl InHand {
         host: &mut RuntimeIngestorHost,
     ) -> IngestorIntakeResult<Option<IngestorBatchAcknowledgement>> {
         match self {
-            Self::Unacknowledged => host.intake_unacknowledged(Self::batch(), None).await?,
+            Self::Unacknowledged => host.intake_unacknowledged(Self::batch()).await?,
             Self::Acknowledged => {
-                return host
-                    .intake_acknowledged(Self::batch(), None)
-                    .await
-                    .map(Some);
+                return host.intake_acknowledged(Self::batch()).await.map(Some);
             }
             Self::Polled => {
                 let poll = IngestorPoll {

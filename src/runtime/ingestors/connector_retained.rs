@@ -7,7 +7,7 @@
 //!   it. And what becomes of unacknowledged input in hand when the copy stops, which joins what is
 //!   retained, for the unit's next copy.
 //! - **Depends on.** The ingestor host's delivery of one retained payload, its flush, its quiesce
-//!   control, its stop and the service of a transport whose payload waits.
+//!   control and its stop.
 //! - **Must not know.** A connector driver, how a payload is decoded, or which loop drives the
 //!   host.
 
@@ -20,7 +20,7 @@ use super::*;
 
 impl RuntimeIngestorHost {
     /// The quiesce decision the input in the loop's hands is taken in under, read once everything
-    /// the quiesce retained went ahead of it. `maintenance` services the transport meanwhile.
+    /// the quiesce retained went ahead of it.
     ///
     /// The loop replays what a pause retained before it reads on, but a pause can also end while
     /// the loop has input in hand. It read that input last, so what is retained goes first. A pause
@@ -28,7 +28,6 @@ impl RuntimeIngestorHost {
     /// retained. The stop ends the replay too, and the input is then not taken in.
     pub(super) async fn decide_behind_retained(
         &mut self,
-        mut maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorQuiesceObservation> {
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -41,13 +40,13 @@ impl RuntimeIngestorHost {
             }
             // Boxed, because only the intake that meets the end of a pause replays anything, and
             // the future of every intake would carry the replay's otherwise.
-            Box::pin(self.replay_retained(reborrow_maintenance(&mut maintenance))).await?;
+            Box::pin(self.replay_retained()).await?;
         }
     }
 
     /// Delivers what the quiesce retained, oldest first, until nothing is left of it, a new pause
-    /// begins or the copy stops, while `maintenance` services the transport. A payload the graph
-    /// refuses is reported, as where the loop replays it.
+    /// begins or the copy stops. A payload the graph refuses is reported, as where the loop replays
+    /// it.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -56,27 +55,10 @@ impl RuntimeIngestorHost {
                       has in hand"
         )
     )]
-    async fn replay_retained(
-        &mut self,
-        mut maintenance: Option<&mut dyn IngestorReadHold>,
-    ) -> IngestorIntakeResult<()> {
-        // The delivery of a retained payload takes the whole host, so the transport's service has
-        // handles of its own.
-        let runtime = self.runtime.clone();
-        let domain = self.domain.clone();
-        let ingestor = self.ingestor.clone();
-        let status = self.status.clone();
-        let mut transport = WaitingTransport {
-            maintenance: reborrow_maintenance(&mut maintenance),
-            runtime: &runtime,
-            domain: &domain,
-            ingestor: &ingestor,
-            status: &status,
-            retry: self.retry.clone(),
-        };
+    async fn replay_retained(&mut self) -> IngestorIntakeResult<()> {
         loop {
             nervix_primitives::task::consume_budget().await;
-            match transport.serve(self.deliver_retained()).await {
+            match self.deliver_retained().await {
                 Ok(true) => {}
                 Ok(false) => return Ok(()),
                 Err(error) if error.current_context().stopped() => return Err(error),

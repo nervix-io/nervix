@@ -168,7 +168,7 @@ impl RuntimeIngestorHost {
             let taken: u64 = payload.byte_len().arch_into();
             let payload = payload.counted_by(held.split_off(taken));
             // A paced ingestor's transport needs no service between polls.
-            if self.intake_unacknowledged_payload(payload, None).await? {
+            if self.intake_unacknowledged_payload(payload).await? {
                 entered = true;
             }
         }

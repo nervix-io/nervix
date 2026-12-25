@@ -40,13 +40,10 @@ fn channel() -> (mpsc::Sender<FakeMessage>, FakeIngestor) {
 async fn take_in(unit: &mut HostedUnit, value: u64) {
     let payload = payload(value);
     unit.host
-        .intake_unacknowledged(
-            vec![IngestorIntakeMessage {
-                payload: &payload,
-                metadata: IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(0)),
-            }],
-            None,
-        )
+        .intake_unacknowledged(vec![IngestorIntakeMessage {
+            payload: &payload,
+            metadata: IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(0)),
+        }])
         .await
         .expect("the host takes the batch in");
 }
@@ -235,13 +232,10 @@ async fn an_acknowledging_mqtt_unit_replays_each_retained_publish_as_a_group_of_
         let payload = payload(value);
         let mut acknowledgement = unit
             .host
-            .intake_acknowledged(
-                vec![IngestorIntakeMessage {
-                    payload: &payload,
-                    metadata: IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(0)),
-                }],
-                None,
-            )
+            .intake_acknowledged(vec![IngestorIntakeMessage {
+                payload: &payload,
+                metadata: IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(0)),
+            }])
             .await
             .expect("the buffer takes the publish over");
         assert_eq!(

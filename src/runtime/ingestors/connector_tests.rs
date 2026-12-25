@@ -22,7 +22,7 @@ use nervix_connector_fake::{
 };
 use nervix_primitives::sync::{Notify, blocking::Mutex};
 
-use super::*;
+use super::{transport_service::tests::NeverServiced, *};
 use crate::runtime::domain_clock::DomainClockWaitError;
 
 enum TestAcknowledgementPlan {
@@ -163,6 +163,10 @@ impl IngestorLoopServices for FakeHost {
         self.connector.host()
     }
 
+    fn transport_reports(&self) -> Box<dyn IngestorTransportReports> {
+        Box::new(NeverServiced)
+    }
+
     fn read_budget(&mut self, window: NonZeroUsize) -> IngestorReadBudget {
         let Some(remaining) = self.spent_reads.checked_sub(1) else {
             return IngestorReadBudget::Take(window);
@@ -193,7 +197,6 @@ impl IngestorLoopServices for FakeHost {
     async fn intake_unacknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
         self.observations
             .lock()
@@ -213,7 +216,6 @@ impl IngestorLoopServices for FakeHost {
     async fn intake_acknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
         self.observations
             .lock()
@@ -1803,7 +1805,7 @@ async fn individual_settlement_confirms_successes_and_requeues_only_the_failed_d
         &mut host,
         three_messages().into(),
         Duration::from_secs(1),
-        None,
+        HeldTransport::Unattended,
     )
     .await;
     let result = batch
@@ -1855,7 +1857,7 @@ async fn individual_settlement_retains_each_unsettled_position_once_after_a_tran
         &mut host,
         three_messages().into(),
         Duration::from_secs(1),
-        None,
+        HeldTransport::Unattended,
     )
     .await;
     let result = batch
@@ -1917,7 +1919,7 @@ fn shuttle_individual_settlement_preserves_every_delivery_until_its_own_graph_ou
                 &mut host,
                 three_messages().into(),
                 Duration::from_secs(3_600),
-                None,
+                HeldTransport::Unattended,
             )
             .await;
             let result = batch
@@ -1993,7 +1995,7 @@ async fn individual_settlement_confirms_ready_siblings_while_one_graph_wait_rema
         &mut host,
         three_messages().into(),
         Duration::from_secs(30),
-        None,
+        HeldTransport::Unattended,
     )
     .await;
     let result = batch
@@ -2053,7 +2055,7 @@ async fn individual_transport_recovery_keeps_admitted_graph_work() {
         &mut host,
         three_messages().into(),
         Duration::from_secs(30),
-        None,
+        HeldTransport::Unattended,
     )
     .await;
     let result = batch
@@ -2114,7 +2116,7 @@ async fn individual_settlement_leaves_every_delivery_from_a_stopped_intake_on_un
         &mut host,
         three_messages().into(),
         Duration::from_secs(1),
-        None,
+        HeldTransport::Unattended,
     )
     .await;
     let result = batch
@@ -2161,7 +2163,7 @@ async fn individual_settlement_requeues_only_the_delivery_the_host_refused() {
         &mut host,
         three_messages().into(),
         Duration::from_secs(1),
-        None,
+        HeldTransport::Unattended,
     )
     .await;
     let result = batch
@@ -2220,7 +2222,7 @@ async fn individual_settlement_counts_every_unconfirmed_position_when_shutdown_e
             &mut host,
             three_messages().into(),
             Duration::from_secs(1),
-            None,
+            HeldTransport::Unattended,
         )
         .await;
         let result = batch

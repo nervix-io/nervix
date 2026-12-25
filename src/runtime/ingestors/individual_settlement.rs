@@ -3,7 +3,8 @@
 //! Layer: data plane.
 //! - **Owns.** Concurrent graph waits, each delivery's confirmation lifetime and unresolved
 //!   positions retained after a transport failure.
-//! - **Depends on.** The connector contract and the broker loop's typed settlement operations.
+//! - **Depends on.** The connector contract, the broker loop's typed settlement operations and the
+//!   service of the transport while the host takes a delivery in.
 //! - **Must not know.** A broker driver, configuration Models, placement or wire formats.
 
 #![cfg_attr(
@@ -52,7 +53,7 @@ where
         host: &mut IngestorLoopHost,
         messages: Vec<M>,
         timeout: Duration,
-        mut maintenance: Option<&mut dyn IngestorReadHold>,
+        mut transport: HeldTransport<'_>,
     ) -> Self
     where
         M: IngestorMessage<Position = P>,
@@ -71,10 +72,10 @@ where
                 payload: message.payload(),
                 metadata: message.metadata(),
             };
-            match host
-                .intake_acknowledged(vec![intake], reborrow_maintenance(&mut maintenance))
-                .await
-            {
+            let taken = transport
+                .beside(pin!(host.intake_acknowledged(vec![intake])))
+                .await;
+            match taken {
                 Err(error) if error.current_context().stopped() => {
                     // This delivery and every one after it stay unconfirmed, so their transport
                     // presents them again.

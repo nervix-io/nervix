@@ -8,7 +8,7 @@
 //! - **Depends on.** The production ingestor host and composition path, the endpoint ingestor
 //!   fixture that installs the domain, the scripted connector of each entity, and a single-permit
 //!   executor.
-//! - **Must not know.** Broker drivers or the ingestor loops that call the host.
+//! - **Must not know.** Broker drivers, or how the ingestor loops order what they call at the host.
 
 #![cfg_attr(
     nervix_lint,
@@ -16,7 +16,9 @@
 )]
 
 use futures_util::FutureExt as _;
-use nervix_connector::{IngestorPollMessage, NoIngestHeaders, RetainedIngestHeaders};
+use nervix_connector::{
+    IngestorPollMessage, IngestorReadHold, NoIngestHeaders, RetainedIngestHeaders,
+};
 use nervix_connector_fake::{
     FakeIngestor, FakeIngestorEntity as _, FakeKafkaTopic, FakeMessage, FakeMqttTopic,
     FakeNatsStream, FakeNatsSubject, FakePulsarTopic, FakeRabbitMqQueue, FakeRedisPubSub,
@@ -61,8 +63,8 @@ pub(super) const GROUPED_INTAKE: IngestorIntakePolicy = IngestorIntakePolicy::de
     IngestorAckPolicy::None,
 );
 
-/// The policy the fixture's hosts service a held transport again by, whose every wait is shorter
-/// than a tenth of a second.
+/// The policy a transport is serviced or polled again by after a failure, whose every wait is
+/// shorter than a tenth of a second.
 const HELD_TRANSPORT_POLICY: ParsedRetryPolicy = ParsedRetryPolicy {
     backoff: Duration::from_millis(10),
     max_backoff: Duration::from_millis(40),
@@ -566,16 +568,13 @@ async fn an_unacknowledged_batch_waits_for_a_data_path_permit() {
     let taken_in = nervix_primitives::task::spawn(async move {
         let payload = br#"{"user_id":7}"#.to_vec();
         let intake = host
-            .intake_unacknowledged(
-                vec![IngestorIntakeMessage {
-                    payload: &payload,
-                    metadata: IngestMetadataRow::headers(
-                        &NoIngestHeaders,
-                        &nervix_connector::NoIngestMetadata(0),
-                    ),
-                }],
-                None,
-            )
+            .intake_unacknowledged(vec![IngestorIntakeMessage {
+                payload: &payload,
+                metadata: IngestMetadataRow::headers(
+                    &NoIngestHeaders,
+                    &nervix_connector::NoIngestMetadata(0),
+                ),
+            }])
             .await;
         (host, intake)
     });
@@ -804,8 +803,8 @@ async fn rows_taken_in_before_a_transport_failure_do_not_wait_for_the_retry() {
     fixture.finish().await;
 }
 
-/// Session control of a transport the host keeps serviced while a payload waits. Each service the
-/// host starts publishes its deadline, then services until the host stops polling it.
+/// Session control of a transport the loop keeps serviced while a payload waits. Each service the
+/// loop starts publishes its deadline, then services until the loop stops polling it.
 pub(super) struct RecordingHold {
     pub(super) services: watch::Sender<Vec<Option<Instant>>>,
 }
@@ -818,11 +817,11 @@ impl IngestorReadHold for RecordingHold {
     }
 }
 
-/// A batch waiting for a data-path permit holds its ingestor's loop, so the host keeps the
-/// transport's session serviced for as long as the batch waits, with no deadline, and takes the
-/// batch in once a data-path permit frees.
+/// A batch waiting for a data-path permit holds its ingestor's loop, so the loop keeps the
+/// transport's session serviced for as long as the batch waits, with no deadline, and the host
+/// takes the batch in once a data-path permit frees.
 #[nervix_primitives::test]
-async fn the_host_services_the_transport_while_a_batch_waits_for_a_data_path_permit() {
+async fn the_loop_services_the_transport_while_a_batch_waits_for_a_data_path_permit() {
     let mut fixture = UnfoldingDomain::start().await;
     let (_shutdown_tx, shutdown) = watch::channel(false);
     let quiesce = fixture.quiesce();
@@ -832,19 +831,7 @@ async fn the_host_services_the_transport_while_a_batch_waits_for_a_data_path_per
     let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let taken_in = nervix_primitives::task::spawn(async move {
         let mut hold = RecordingHold { services };
-        let payload = br#"{"user_id":7}"#.to_vec();
-        let intake = host
-            .intake_unacknowledged(
-                vec![IngestorIntakeMessage {
-                    payload: &payload,
-                    metadata: IngestMetadataRow::headers(
-                        &NoIngestHeaders,
-                        &nervix_connector::NoIngestMetadata(0),
-                    ),
-                }],
-                Some(&mut hold),
-            )
-            .await;
+        let intake = take_in_beside(&mut hold, &mut host, 7).await;
         (host, intake)
     });
     nervix_primitives::time::timeout(
@@ -852,7 +839,7 @@ async fn the_host_services_the_transport_while_a_batch_waits_for_a_data_path_per
         serviced.wait_for(|services| !services.is_empty()),
     )
     .await
-    .expect("the host services the transport while the batch waits")
+    .expect("the loop services the transport while the batch waits")
     .expect("the hold publishes its services while the intake runs");
     assert_eq!(
         *serviced.borrow(),
@@ -879,17 +866,34 @@ pub(super) async fn take_in_unacknowledged(
     user_id: i64,
 ) -> IngestorIntakeResult<()> {
     let payload = format!(r#"{{"user_id":{user_id}}}"#).into_bytes();
-    host.intake_unacknowledged(
-        vec![IngestorIntakeMessage {
-            payload: &payload,
-            metadata: IngestMetadataRow::headers(
-                &NoIngestHeaders,
-                &nervix_connector::NoIngestMetadata(0),
-            ),
-        }],
-        None,
-    )
+    host.intake_unacknowledged(vec![IngestorIntakeMessage {
+        payload: &payload,
+        metadata: IngestMetadataRow::headers(
+            &NoIngestHeaders,
+            &nervix_connector::NoIngestMetadata(0),
+        ),
+    }])
     .await
+}
+
+/// Hands `host` one unacknowledged batch carrying `{"user_id":<user_id>}` as the loop of a transport
+/// does whose session `hold` controls.
+async fn take_in_beside(
+    hold: &mut dyn IngestorReadHold,
+    host: &mut RuntimeIngestorHost,
+    user_id: i64,
+) -> IngestorIntakeResult<()> {
+    let service = TransportService::new(
+        host.transport_reports(),
+        super::tests::cadence_of(HELD_TRANSPORT_POLICY),
+    );
+    let mut transport = HeldTransport::Serviced {
+        service: &service,
+        session: hold,
+    };
+    transport
+        .beside(pin!(take_in_unacknowledged(host, user_id)))
+        .await
 }
 
 /// A quiesce control for the fixture's ingestor, outside the runtime, that `mode` governs.
@@ -1081,10 +1085,10 @@ async fn an_enforced_stops_cut_ends_whatever_a_loop_has_under_way() {
             }];
             let ended = match work {
                 UnderWay::UnacknowledgedIntake => {
-                    IngestorLoopServices::intake_unacknowledged(&mut host, messages, None).await
+                    IngestorLoopServices::intake_unacknowledged(&mut host, messages).await
                 }
                 UnderWay::AcknowledgedIntake => {
-                    IngestorLoopServices::intake_acknowledged(&mut host, messages, None)
+                    IngestorLoopServices::intake_acknowledged(&mut host, messages)
                         .await
                         .map(drop)
                 }
@@ -1141,12 +1145,12 @@ async fn the_cut_stores_none_of_the_work_it_can_end_again() {
     let (_running, shutdown) = watch::channel(false);
     let mut host = fixture.host(quiesce, shutdown, WAITING_INTAKE).await;
 
-    let own = size_of_val(&host.admit_and_take_in_unacknowledged(Vec::new(), None));
-    let entered = size_of_val(&*host.intake_unacknowledged(Vec::new(), None));
+    let own = size_of_val(&host.admit_and_take_in_unacknowledged(Vec::new()));
+    let entered = size_of_val(&*host.intake_unacknowledged(Vec::new()));
     assert_stored_once("an unacknowledged intake", own, entered);
 
-    let own = size_of_val(&host.admit_and_take_in_acknowledged(Vec::new(), None));
-    let entered = size_of_val(&*host.intake_acknowledged(Vec::new(), None));
+    let own = size_of_val(&host.admit_and_take_in_acknowledged(Vec::new()));
+    let entered = size_of_val(&*host.intake_acknowledged(Vec::new()));
     assert_stored_once("an acknowledged intake", own, entered);
 
     let own = size_of_val(&host.intake_poll(poll_of(7), NonZeroUsize::MIN));
@@ -1381,16 +1385,13 @@ pub(super) async fn take_in_acknowledged(
     user_id: i64,
 ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
     let payload = format!(r#"{{"user_id":{user_id}}}"#).into_bytes();
-    host.intake_acknowledged(
-        vec![IngestorIntakeMessage {
-            payload: &payload,
-            metadata: IngestMetadataRow::headers(
-                &NoIngestHeaders,
-                &nervix_connector::NoIngestMetadata(0),
-            ),
-        }],
-        None,
-    )
+    host.intake_acknowledged(vec![IngestorIntakeMessage {
+        payload: &payload,
+        metadata: IngestMetadataRow::headers(
+            &NoIngestHeaders,
+            &nervix_connector::NoIngestMetadata(0),
+        ),
+    }])
     .await
 }
 
@@ -1753,7 +1754,7 @@ fn assert_serviced_on_the_cadence(services: &[Instant], status: &IngestorStatus)
 }
 
 /// A failed service of the transport judged nothing of the batch that waits for a data-path permit,
-/// so the batch waits on and the host services the transport again on the ingestor's retry cadence,
+/// so the batch waits on and the loop services the transport again on the ingestor's retry cadence,
 /// showing each failure with the wait before the next service.
 #[nervix_primitives::test]
 async fn a_failed_service_beside_a_waiting_batch_is_tried_again_on_the_cadence_and_shown() {
@@ -1767,19 +1768,7 @@ async fn a_failed_service_beside_a_waiting_batch_is_tried_again_on_the_cadence_a
     let filled = FilledCpuPlace::fill(&fixture.executor, CpuSemaphore::DataPath).await;
     let taken_in = nervix_primitives::task::spawn(async move {
         let mut hold = FailingHold { services };
-        let payload = br#"{"user_id":7}"#.to_vec();
-        let intake = host
-            .intake_unacknowledged(
-                vec![IngestorIntakeMessage {
-                    payload: &payload,
-                    metadata: IngestMetadataRow::headers(
-                        &NoIngestHeaders,
-                        &nervix_connector::NoIngestMetadata(0),
-                    ),
-                }],
-                Some(&mut hold),
-            )
-            .await;
+        let intake = take_in_beside(&mut hold, &mut host, 7).await;
         (host, intake)
     });
     let services = nervix_primitives::time::timeout(
@@ -1787,7 +1776,7 @@ async fn a_failed_service_beside_a_waiting_batch_is_tried_again_on_the_cadence_a
         serviced.wait_for(|services| services.len() >= 5),
     )
     .await
-    .expect("the host services the transport again after each failure")
+    .expect("the loop services the transport again after each failure")
     .expect("the hold publishes its services while the intake runs")
     .clone();
     assert_serviced_on_the_cadence(&services, &status);

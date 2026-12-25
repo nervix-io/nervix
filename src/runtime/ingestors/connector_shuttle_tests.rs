@@ -3,6 +3,7 @@
 //! Layer: test harness.
 //! - **Owns.** Controlled ingestor dispatch and quiesce interleavings for the host loops, the
 //!   interleavings of a stop or a suspension of intake with a broker read that gathers a batch,
+//!   the interleavings of a flush that has to wait with the read it falls due in and a stop,
 //!   the interleavings of a lost broker connection with the broker loop's acknowledgements and
 //!   rejections, the interleavings of a drain's observation with a batch's confirmation, the
 //!   interleavings of a quiesce change or a stop with the broker loop's hold while its `RATE LIMIT`
@@ -34,10 +35,12 @@ use super::{
     read_tests::{
         GatheringIngestor, HostControl, IngestorSignals, ReadEvent, ReadLog, RecordingHost,
         ScriptedAllowance, assert_every_taken_position_taken_in_first, gathering_policy,
+        unacknowledged_policy,
     },
     reconnect_tests::{
         RedeliveringBroker, RedeliveringIngestor, RedeliveryHost, sequential_policy,
     },
+    transport_service::tests::NeverServiced,
     *,
 };
 
@@ -88,13 +91,16 @@ impl IngestorLoopServices for ChannelHost {
         nervix_connector_fake::FakeIngestorHost::default().host()
     }
 
+    fn transport_reports(&self) -> Box<dyn IngestorTransportReports> {
+        Box::new(NeverServiced)
+    }
+
     fn record_read(&self, _outcome: nervix_connector::IngestorReadOutcome) {}
     fn record_read_payloads(&self, _payloads: usize, _bytes: u64) {}
 
     async fn intake_unacknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
         for message in messages {
             nervix_primitives::task::consume_budget().await;
@@ -129,7 +135,6 @@ impl IngestorLoopServices for ChannelHost {
     async fn intake_acknowledged(
         &mut self,
         _messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
         panic!("a channel ingestor reads without acknowledgements");
     }
@@ -148,13 +153,10 @@ impl IngestorLoopServices for ChannelHost {
         let Ok(message) = messages.try_recv() else {
             return Ok(false);
         };
-        self.intake_unacknowledged(
-            vec![IngestorIntakeMessage {
-                payload: &message.payload,
-                metadata: message.metadata(),
-            }],
-            None,
-        )
+        self.intake_unacknowledged(vec![IngestorIntakeMessage {
+            payload: &message.payload,
+            metadata: message.metadata(),
+        }])
         .await?;
         Ok(true)
     }
@@ -246,7 +248,7 @@ impl PacedIngestorLoopServices for ChannelHost {
                 arriving: None,
             });
         }
-        self.intake_unacknowledged(messages, None).await?;
+        self.intake_unacknowledged(messages).await?;
         Ok(PollIntake {
             entered: true,
             arriving: None,
@@ -538,6 +540,76 @@ fn shuttle_an_interrupted_broker_read_hands_the_host_every_message_it_took() {
         check_random(move || interrupted_gathering(cause), 500);
         check_pct(move || interrupted_gathering(cause), 500, 3);
     }
+}
+
+/// A broker loop over a transport whose session goes on only while the loop drives it. The relays
+/// behind its host fill at any point after the first message, so its next flush or its next batch
+/// has to wait, and whichever waits, the loop services the session meanwhile. Then the relays drain
+/// while the ingestor stops.
+///
+/// A flush falls due at any point after the batch that opened its group, and mostly inside the read
+/// that follows. The read then gives way to it, with whatever it had gathered.
+fn read_beside_a_waiting_flush() {
+    shuttle::future::block_on(async move {
+        let (transport, receiver) = mpsc::channel(4);
+        for position in [1, 2] {
+            transport
+                .send(position)
+                .await
+                .assured("the check holds the receiver until the loop takes it");
+        }
+        let events = ReadLog::new();
+        let signals = Arc::new(IngestorSignals::new());
+        let control = Arc::new(HostControl::new());
+        let service_began = Arc::new(Notify::new());
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let loop_task = nervix_primitives::task::spawn(run_ingestor_instance_with_retry(
+            GatheringIngestor::new(receiver, events.clone(), signals.clone())
+                .with_hold_maintenance(service_began.clone()),
+            IngestorLoopHost::new(
+                RecordingHost::new(events.clone(), control.clone())
+                    .flushing_every(Duration::from_millis(250)),
+            ),
+            unacknowledged_policy(2),
+            shutdown_rx,
+            nervix_connector::RetryBackoffSettings::default(),
+        ));
+
+        signals.took.notified().await;
+        control.fill_relays();
+        // The first batch, its flush or the second batch meets the full relays, and the transport
+        // stays open, so nothing but the stop ends the loop.
+        for position in [3, 4] {
+            transport
+                .send(position)
+                .await
+                .assured("the loop reads until the check stops it");
+        }
+        service_began.notified().await;
+        let stop = nervix_primitives::task::spawn(async move {
+            shutdown.send_replace(true);
+        });
+        control.empty_relays();
+        stop.await.assured("the stop only signals the loop");
+        loop_task.await.assured(JOIN);
+
+        let events = events.events();
+        assert_every_taken_position_taken_in_first(&events);
+        let last = |is_it: fn(&ReadEvent) -> bool| events.iter().rposition(is_it);
+        let taken_in = last(|event| matches!(event, ReadEvent::TookIn(_)));
+        let flushed = last(|event| matches!(event, ReadEvent::Flushed));
+        let closed = last(|event| matches!(event, ReadEvent::Closed));
+        assert!(
+            taken_in < flushed && flushed < closed,
+            "the loop handed on every row it took in before it closed the transport: {events:?}"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_broker_read_that_gives_way_to_a_waiting_flush_loses_no_message_and_no_flushed_row() {
+    check_random(read_beside_a_waiting_flush, 1_000);
+    check_pct(read_beside_a_waiting_flush, 1_000, 3);
 }
 
 /// What meets the broker loop's hold while its `RATE LIMIT` allowance is spent.
@@ -843,13 +915,16 @@ impl IngestorLoopServices for GraphHost {
         nervix_connector_fake::FakeIngestorHost::default().host()
     }
 
+    fn transport_reports(&self) -> Box<dyn IngestorTransportReports> {
+        Box::new(NeverServiced)
+    }
+
     fn record_read(&self, _outcome: nervix_connector::IngestorReadOutcome) {}
     fn record_read_payloads(&self, _payloads: usize, _bytes: u64) {}
 
     async fn intake_unacknowledged(
         &mut self,
         _messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
         panic!("the check's ingestor reads in an acknowledged mode");
     }
@@ -857,7 +932,6 @@ impl IngestorLoopServices for GraphHost {
     async fn intake_acknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
         let mut roots = Vec::with_capacity(messages.len());
         let mut completions = Vec::with_capacity(messages.len());
@@ -1078,13 +1152,16 @@ impl IngestorLoopServices for RefusingGraphHost {
         nervix_connector_fake::FakeIngestorHost::default().host()
     }
 
+    fn transport_reports(&self) -> Box<dyn IngestorTransportReports> {
+        Box::new(NeverServiced)
+    }
+
     fn record_read(&self, _outcome: nervix_connector::IngestorReadOutcome) {}
     fn record_read_payloads(&self, _payloads: usize, _bytes: u64) {}
 
     async fn intake_unacknowledged(
         &mut self,
         _messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
         panic!("the check's ingestor reads in an acknowledged mode");
     }
@@ -1092,7 +1169,6 @@ impl IngestorLoopServices for RefusingGraphHost {
     async fn intake_acknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
         self.unresolved.store(messages.len(), Ordering::SeqCst);
         let mut roots = BatchRoots::new(&self.trackers, messages.len());

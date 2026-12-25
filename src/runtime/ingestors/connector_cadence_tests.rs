@@ -2,10 +2,11 @@
 //! runs.
 //!
 //! Layer: test harness.
-//! - **Owns.** The connector double whose suspension takes time and whose held transport cannot be
-//!   serviced, and the tests of each failure's wait on a declared policy and on the node's reconnect
-//!   policy, of what resets the cadence, of the instant a shown wait starts, of the failure a batch
-//!   is retried after and of the flush of what a failed intake left in the open group.
+//! - **Owns.** The connector double whose suspension takes time and whose held transport a hold
+//!   double services, and the tests of each failure's wait on a declared policy and on the node's
+//!   reconnect policy, of what resets the cadence, of the instant a shown wait starts, of the
+//!   failure a batch is retried after and of the flush of what a failed intake left in the open
+//!   group.
 //! - **Depends on.** The production ingestor loops and host, the fake connector, the host double of
 //!   the loop tests, the hold double of the held-transport tests and the runtime's paused clock.
 //! - **Must not know.** A connector driver, registry validation or placement computation.
@@ -17,6 +18,7 @@
 
 use std::collections::VecDeque;
 
+use nervix_connector::IngestorReadHold;
 use nervix_connector_fake::{
     FakeIngestor, FakeIngestorPlan, FakeMessage, IngestorObservations as IngestorLoopObservations,
 };
@@ -314,10 +316,10 @@ async fn an_ingestor_without_a_declared_policy_waits_on_its_nodes_reconnect_poli
 }
 
 /// A fake ingestor whose suspension takes `suspension`, and whose held transport `hold` services.
-struct DisturbedIngestor {
-    fake: FakeIngestor,
-    suspension: Duration,
-    hold: Option<FailingHold>,
+pub(super) struct DisturbedIngestor {
+    pub(super) fake: FakeIngestor,
+    pub(super) suspension: Duration,
+    pub(super) hold: Option<Box<dyn IngestorReadHold>>,
 }
 
 #[async_trait]
@@ -366,7 +368,7 @@ impl BrokerIngestorConnector for DisturbedIngestor {
     fn hold_maintenance(&mut self) -> Option<&mut dyn IngestorReadHold> {
         self.hold
             .as_mut()
-            .map(|hold| -> &mut dyn IngestorReadHold { hold })
+            .map(|hold| -> &mut dyn IngestorReadHold { &mut **hold })
     }
 
     async fn next_batch(
@@ -433,7 +435,7 @@ async fn a_failed_service_of_a_hold_before_a_read_waits_on_the_same_cadence() {
     let connector = DisturbedIngestor {
         fake,
         suspension: Duration::ZERO,
-        hold: Some(FailingHold { services }),
+        hold: Some(Box::new(FailingHold { services })),
     };
     let mut host = FakeHost::running(observations.clone());
     host.spent_reads = 4;
@@ -460,7 +462,13 @@ async fn settle_three_deliveries(
     let messages = (0_u8..3)
         .map(|position| FakeMessage::new(position.into(), vec![position]))
         .collect();
-    let batch = IndividualBatch::intake(&mut host, messages, Duration::from_secs(1), None).await;
+    let batch = IndividualBatch::intake(
+        &mut host,
+        messages,
+        Duration::from_secs(1),
+        HeldTransport::Unattended,
+    )
+    .await;
     let settled = batch
         .settle(
             &mut connector,

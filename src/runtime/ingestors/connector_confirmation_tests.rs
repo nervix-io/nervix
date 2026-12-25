@@ -16,12 +16,11 @@
 use std::{collections::VecDeque, future};
 
 use nervix_connector::{
-    IngestMessageHeaders, IngestMetadataRow, IngestorReadCancellation, IngestorReadHold,
-    IngestorResult,
+    IngestMessageHeaders, IngestMetadataRow, IngestorReadCancellation, IngestorResult,
 };
 use nervix_primitives::sync::blocking::Mutex;
 
-use super::{reconnect_tests::sequential_policy, *};
+use super::{reconnect_tests::sequential_policy, transport_service::tests::NeverServiced, *};
 
 /// One status change or transport operation of a check, in the order the loop made it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,13 +220,16 @@ impl IngestorLoopServices for ConfirmingHost {
         nervix_connector_fake::FakeIngestorHost::default().host()
     }
 
+    fn transport_reports(&self) -> Box<dyn IngestorTransportReports> {
+        Box::new(NeverServiced)
+    }
+
     fn record_read(&self, _outcome: nervix_connector::IngestorReadOutcome) {}
     fn record_read_payloads(&self, _payloads: usize, _bytes: u64) {}
 
     async fn intake_unacknowledged(
         &mut self,
         _messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<()> {
         panic!("the check's ingestor reads in an acknowledged mode");
     }
@@ -235,7 +237,6 @@ impl IngestorLoopServices for ConfirmingHost {
     async fn intake_acknowledged(
         &mut self,
         messages: Vec<IngestorIntakeMessage<'_>>,
-        _maintenance: Option<&mut dyn IngestorReadHold>,
     ) -> IngestorIntakeResult<IngestorBatchAcknowledgement> {
         let mut completions = Vec::with_capacity(messages.len());
         for _ in &messages {
@@ -506,7 +507,13 @@ async fn individual_settlement_keeps_each_drain_guard_until_its_transport_confir
             payload: vec![u8::try_from(position).assured("the check uses positions below 256")],
         })
         .collect();
-    let batch = IndividualBatch::intake(&mut host, messages, Duration::from_secs(1), None).await;
+    let batch = IndividualBatch::intake(
+        &mut host,
+        messages,
+        Duration::from_secs(1),
+        HeldTransport::Unattended,
+    )
+    .await;
     let result = batch
         .settle(
             &mut connector,

@@ -7,8 +7,9 @@
 //!   ingestor's acknowledgement mode, which ends the read that returned it, waiting for its
 //!   acknowledgement trees, and confirming or rejecting its positions, with what a failed
 //!   settlement leaves pending for the loop.
-//! - **Depends on.** The connector ingestor contract's batch, positions and settlement calls, and
-//!   the ingestor host's intake, acknowledgement and transport-settlement reporting.
+//! - **Depends on.** The connector ingestor contract's batch, positions and settlement calls, the
+//!   ingestor host's intake, acknowledgement and transport-settlement reporting, and the service of
+//!   the transport while the host takes the batch in.
 //! - **Must not know.** A connector driver, the loop's reads, cadence and readiness, or the graph
 //!   the batch enters.
 
@@ -29,6 +30,7 @@ use super::*;
 pub(super) async fn handle_batch<C>(
     connector: &mut C,
     host: &mut IngestorLoopHost,
+    service: &TransportService,
     policy: BrokerIngestorPolicy,
     retry: IngestorRetryWait,
     messages: Vec<C::Message>,
@@ -47,8 +49,8 @@ where
     if let (IngestorSettlement::Individual, IngestorAckPolicy::Parallel { timeout, .. }) =
         (C::SETTLEMENT, policy.acknowledgement)
     {
-        let batch =
-            IndividualBatch::intake(host, messages, timeout, connector.hold_maintenance()).await;
+        let transport = service.held(connector, true);
+        let batch = IndividualBatch::intake(host, messages, timeout, transport).await;
         host.end_read();
         return batch.settle(connector, host, settlement).await;
     }
@@ -65,8 +67,9 @@ where
         .collect();
     match policy.acknowledgement {
         IngestorAckPolicy::None => {
-            let intake = host
-                .intake_unacknowledged(intake_messages, connector.hold_maintenance())
+            let intake = service
+                .held(connector, true)
+                .beside(pin!(host.intake_unacknowledged(intake_messages)))
                 .await;
             host.end_read();
             if let Err(error) = intake {
@@ -81,8 +84,9 @@ where
         }
         IngestorAckPolicy::Sequential { timeout, .. }
         | IngestorAckPolicy::Parallel { timeout, .. } => {
-            let intake = host
-                .intake_acknowledged(intake_messages, connector.hold_maintenance())
+            let intake = service
+                .held(connector, true)
+                .beside(pin!(host.intake_acknowledged(intake_messages)))
                 .await;
             host.end_read();
             let acknowledgement = match intake {

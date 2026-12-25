@@ -2649,8 +2649,8 @@ group, and the buffer hands out nothing behind it until then. The host waits for
 to unfold retained work. A stop or a new quiesce interrupts unfolding and returns the payload to the
 front. Once it leaves the buffer, the payload counts as work its execution unit admitted, as a live
 one does. A payload its codec refuses leaves the buffer as a decode rejection. Input a loop had
-already read when a pause ended goes behind everything the buffer retained, and the host services
-the transport's `IngestorReadHold` while that input waits.
+already read when a pause ended goes behind everything the buffer retained, and the loop services
+the transport's `IngestorReadHold` while the replay or that input waits.
 
 HTTP and WebSocket endpoint declarations list their pause-buffer response timings per delivery
 mode. `RESPOND IMMEDIATE` completes admission while retaining the body. `RESPOND AFTER RESUME`
@@ -2673,9 +2673,10 @@ Every other payload an ingestor hands over waits for a permit too, whatever its 
 live batch read in `MODE NO ACK`, a paced poll, and an acknowledged batch, which is never rejected
 for its ingestor to present again because every data-path permit is held. Only an endpoint answers a
 body its sender still holds with a retryable refusal. A waiting payload holds the ingestor's loop,
-so the ingestor takes nothing further from its transport, and the host keeps driving the
+so the ingestor takes nothing further from its transport, and the loop keeps driving the
 transport's `IngestorReadHold` session control, without a deadline, for as long as the payload
-waits; see [Read budgets and holds](#read-budgets-and-rate-limit-holds). The waiting payload counts
+waits; see [Read budgets and holds](#read-budgets-and-rate-limit-holds). It does the same while the
+rows of a batch wait for a relay whose readers are behind. The waiting payload counts
 as work its execution unit admitted, so a drain, an ownership handoff and a graceful stop wait for
 it. Once dispatched, an acknowledged batch stays outstanding through its ACK roots, while the rows
 of input nothing acknowledges stay counted until a flush of their ingest group handed them to their
@@ -2792,17 +2793,19 @@ sequenceDiagram
 
 The host tries an ingestor's transport again on one cadence, which the ingestor's loop owns as one
 `IngestorRetryCadence`: after a failed resume, a failed read, a requested reconnect, a failed
-acknowledgement, a failed rejection, and a failed service of a transport it holds while a payload
-waits. The cadence is the delivery mode's declared `RETRY POLICY`, or the node's reconnect policy
-(`connector-reconnect-initial-delay` and `connector-reconnect-max-delay`) for a mode that declares none, paced
-ingestors included. Each wait is exactly the policy's, with no floor beneath it and no fixed retry
-beside it: the first failure waits `BACKOFF`, each further one waits longer up to `MAX`, and a
-misconfiguration follows the same growing waits. A successful connection alone does not reset the
-cadence: the next accepted batch, or a paced ingestor's next successful poll, resets it and clears
-the transient failure. This prevents a peer that accepts and immediately closes from keeping every reconnect at
-the shortest wait. Stop and quiesce changes interrupt the wait, including the change that cancelled
-the read the wait follows; see [Interrupted reads](#interrupted-reads). The host flushes the open
-ingest group before it waits, so rows already taken in never wait for their transport to recover.
+acknowledgement, a failed rejection, and a failed service of a transport it holds while its loop
+waits for a step of the host. The cadence is the delivery mode's declared `RETRY POLICY`, or the
+node's reconnect policy (`connector-reconnect-initial-delay` and `connector-reconnect-max-delay`)
+for a mode that declares none, paced ingestors included. Each wait is exactly the policy's, with no
+floor beneath it and no fixed retry beside it: the first failure waits `BACKOFF`, each further one
+waits longer up to `MAX`, and a misconfiguration follows the same growing waits. A successful
+connection alone does not reset the cadence: the next accepted batch, or a paced ingestor's next
+successful poll, resets it and clears the transient failure. This prevents a peer that accepts and
+immediately closes from keeping every reconnect at the shortest wait. Stop and quiesce changes
+interrupt the wait, including the change that cancelled the read the wait follows; see [Interrupted
+reads](#interrupted-reads). The host flushes the open ingest group before it waits, so rows already
+taken in never wait for their transport to recover. A transport that is still ready keeps its
+session for as long as that flush takes.
 
 Each wait publishes its failure and its length as it starts, so `reconnect wait:` in
 `DESCRIBE INGESTOR` is the wait that runs. A failure met while a batch settles is published at once
@@ -2810,7 +2813,8 @@ and again when the wait starts, because settling the rest of the batch and suspe
 take time of their own, and another position of the batch may have cleared the failure meanwhile. A
 batch the graph failed waits on the same cadence without a transport failure to publish. A failure
 of a held transport's service is published the same way and waits on a copy of the cadence that
-starts with the hold, so the hold's own end neither advances nor resets the loop's.
+starts with the step the loop waits for, so the end of that step neither advances nor resets the
+loop's.
 
 A paced ingestor's polls keep their `EVERY` beats: a failed poll is followed by the next beat, or by
 the instant of a [back-off hint](#back-off-hints). A misconfigured poll follows the same growing
@@ -2843,13 +2847,15 @@ describes.
 
 A held delivery is relay backpressure like any other. An ingestor in `MODE NO ACK` stops reading while
 its delivery is held, and its output is delivered once the room returns rather than lost; only a
-hold that outlasts the five-minute bound fails the delivery and loses its rows. A `KAFKA TOPIC`
-consumer-group member whose loop is held longer than its `max.poll.interval.ms` leaves its group,
-as under any other backpressure that holds its loop. librdkafka's default for that interval is five
-minutes, the same as the bound, so a consumer that keeps the default leaves its group only when a
-hold comes close to the bound. In an acknowledged mode the sending node reports the held rows alive
-for as long as their delivery waits, so a hold does not use up the ingestor's `ACK TIMEOUT`. Only a
-hold that outlasts the five-minute bound fails the rows, and the ingestor delivers them again.
+hold that outlasts the five-minute bound fails the delivery and loses its rows. Its loop [services
+the transport](#read-budgets-and-rate-limit-holds) for as long as its rows wait, so a `KAFKA TOPIC`
+consumer-group member stays in its group. In an acknowledged mode the loop waits for the batch's
+acknowledgements instead, and services no transport while it does: a consumer-group member whose
+batch waits longer than its `max.poll.interval.ms` leaves its group. librdkafka's default for that
+interval is five minutes, the same as the bound, so a consumer that keeps the default leaves its
+group only when a hold comes close to the bound. The sending node reports the held rows alive for as
+long as their delivery waits, so a hold does not use up the ingestor's `ACK TIMEOUT`. Only a hold
+that outlasts the five-minute bound fails the rows, and the ingestor delivers them again.
 
 ### Read budgets and rate-limit holds
 
@@ -2857,8 +2863,8 @@ An ingestor's [`RATE LIMIT`](./ingestors.md#rate-limits) is host policy. The ent
 whether each delivery mode can budget reads before taking payloads. The host owns the allowance
 of each execution unit and consumes each excess payload as a `THROTTLED` error once read. A
 connector learns of an allowance through the size of the reads it is asked for and the optional
-`IngestorReadHold` session-control hook, which the host also drives while a payload it took waits for a data-path
-permit.
+`IngestorReadHold` session-control hook, which the loop also drives while it waits for a step of
+its host.
 
 Before every broker read the host asks its services for the read's budget,
 `IngestorLoopServices::read_budget`, given the window its delivery mode leaves: one message under
@@ -2875,14 +2881,21 @@ cadence; a quiesce change or a stop ends the hold, and every turn asks for the b
 `IngestorLoopServices::record_rate_limit_hold_started` counts each hold as it starts and
 `record_rate_limit_hold_ended` adds its length once it ended.
 
-The host drives that hook during a pre-read allowance wait and while admitted work waits for
-a data-path permit. A pre-read wait passes its allowance deadline. A wait for a data-path permit
-has no deadline, and the host stops polling the hook once the payload has its permit. The hook
-services transport control. A transport that must read to keep its session, such as a WebSocket
-client that answers pings, parks what it reads in a declared read-ahead that its next read hands
-over first. It reads nothing further once that read-ahead is full. A transport error before a
-read follows the broker loop's [retry cadence](#retry-cadence). During intake the host reports and
-retries transport maintenance on the same cadence while admitted work continues to settlement.
+The broker loop drives that hook during a pre-read allowance wait, and beside every step of its host
+that waits: the intake of a batch, the replay of what a pause retained, and each flush of the open
+ingest group, the ones before a suspension, a retry wait and the end of the instance included. Such
+a step waits for a data-path permit, for memory, or for a relay whose readers are behind, and that
+wait has no bound of its own. A pre-read wait passes its allowance deadline to the hook. A step
+passes none, and the loop stops polling the hook once the step is done. The loop drives the hook
+only for a transport it has resumed and that needs no resume since. A wait for a batch's
+acknowledgements is not such a step, and services nothing.
+
+The hook services transport control. A transport that must read to keep its session, such as a
+WebSocket client that answers pings, parks what it reads in a declared read-ahead that its next read
+hands over first. It reads nothing further once that read-ahead is full. A transport error before a
+read follows the broker loop's [retry cadence](#retry-cadence). A transport error beside a step
+judges nothing of the step, which goes on to its end: the loop reports the error and services the
+transport again on the same cadence.
 
 Every Kafka consumer group and every WebSocket client offers the hook. A Kafka consumer's
 maintenance is due half of librdkafka's configured `max.poll.interval.ms` after the last poll that
@@ -2953,7 +2966,7 @@ Three events reach the loop while a read waits:
 
 | Event | What the host does |
 | --- | --- |
-| The ingest group falls due for a flush | It flushes the group and keeps waiting for the same read, because a flush needs nothing from the ingestor. |
+| The ingest group falls due for a flush | It flushes the group and keeps waiting for the same read, because a flush needs nothing from the ingestor. A flush that has to wait, for a relay whose readers are behind, is different for a connector with the [`IngestorReadHold`](#read-budgets-and-rate-limit-holds) hook, whose session nothing would drive meanwhile. The host then cancels the read, services the transport until the flush is done, and takes in what the read returned. |
 | The ingestor's quiesce state changes | It cancels the read, waits for it to return, and takes in what the read returned. Its next turn then follows the new state: it suspends the ingestor, passes what the ingestor reads to the quiesce control, or reads on. A quiesce also makes the open ingest group due for a flush at once, because what quiesced the ingestor waits for the group's rows. |
 | The ingestor stops | It cancels the read, waits for it to return, and takes in what the read returned. It then ends the loop and closes the ingestor. |
 
@@ -2961,7 +2974,8 @@ Three events reach the loop while a read waits:
 ends as soon as it can and returns `IngestorBatch::Interrupted` with every message it had already
 taken, possibly none. A read that completes with messages after the cancellation is taken in the
 same way. The quiesce change or the stop also ends the retry delay that the outcome of the batch
-would otherwise wait out, as it ends any retry wait. An ingestor that returns `Interrupted` for a read
+would otherwise wait out, as it ends any retry wait. A flush ends no delay: a read that gave way to
+one and failed is tried again after its wait. An ingestor that returns `Interrupted` for a read
 the host did not cancel violates the contract: the host reports it as an ingestor error and still
 takes in the messages it returned.
 
@@ -5751,9 +5765,10 @@ scheduled, so a capped hint reads shorter there.
   The entity's [host policy](#ingestor-host-policy) declares that each intake flushes its ingest
   group, and its quiesce modes that what it reads while paused passes through the quiesce control.
   The start plan carries the signaling protocol its client names as the decision layer planned it,
-  and the composition path hands the connector what that plan compiled to. While the host holds its
-  loop, such as while a frame waits for a data-path permit, the ingestor's hold hook keeps
-  reading so it answers the peer's pings, parking the first data frame it reads for its next read.
+  and the composition path hands the connector what that plan compiled to. While its loop waits for
+  the host, such as while a frame waits for a data-path permit or its row for a relay whose readers
+  are behind, the ingestor's hold hook keeps reading so it answers the peer's pings, parking the
+  first data frame it reads for its next read.
   The ingestor's position carries no external acknowledgement, and its acknowledge and reject operations are
   no-ops; reconnection supplies no durable replay guarantee. The host owns graph intake, routing,
   quiesce, admission and retry cadence. Server endpoint listeners use the server's request-scoped

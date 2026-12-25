@@ -681,8 +681,8 @@ async fn take_in(host: &mut RuntimeIngestorHost, mode: FakeMode, value: u64) {
         metadata: IngestMetadataRow::headers(&NoIngestHeaders, &NoIngestMetadata(0)),
     }];
     let taken = match mode {
-        FakeMode::NoAck => host.intake_unacknowledged(batch, None).await,
-        FakeMode::AckSequential => host.intake_acknowledged(batch, None).await.map(drop),
+        FakeMode::NoAck => host.intake_unacknowledged(batch).await,
+        FakeMode::AckSequential => host.intake_acknowledged(batch).await.map(drop),
     };
     taken.assured("the host takes the payload in");
     host.flush()

@@ -240,7 +240,7 @@ async fn a_stop_finishes_the_read_that_contains_an_excess_payload() {
     }
     nervix_primitives::time::timeout(
         Duration::from_secs(10),
-        host.intake_unacknowledged(messages, None),
+        host.intake_unacknowledged(messages),
     )
     .await
     .expect("intake completes before the spent allowance refills")

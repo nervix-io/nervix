@@ -4,12 +4,12 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** Waiting on one broker read, flushing the ingest group while the read waits,
-//!   cancelling the read when a quiesce change or a stop needs the loop back, and telling the loop
-//!   how the read ended, which decides whether a retry delay still applies after it. Holding the
-//!   loop back before a read until the allowance returns, on the boundary's timer, with the same
-//!   flush, quiesce and stop handling.
-//! - **Depends on.** The connector ingestor contract and the flush, quiesce and stop signals of the
-//!   ingestor host.
+//!   cancelling the read when a quiesce change, a stop or a flush that has to wait needs the loop
+//!   back, and telling the loop how the read ended, which decides whether a retry delay still
+//!   applies after it. Holding the loop back before a read until the allowance returns, on the
+//!   boundary's timer, with the same flush, quiesce and stop handling.
+//! - **Depends on.** The connector ingestor contract, the flush, quiesce and stop signals of the
+//!   ingestor host, and the service of a held transport.
 //! - **Must not know.** A broker driver, or how the loop takes in a batch and settles its
 //!   positions.
 
@@ -36,6 +36,10 @@ pub(super) enum ReadEnd {
     /// signal changed without stopping it. The loop takes in what the read returned and starts its
     /// next turn at once, which observes the new state.
     Restarting,
+    /// The host cancelled the read because a flush that fell due during it had to wait, and the
+    /// transport's session goes on only while the loop drives it. The flush is done. The loop takes
+    /// in what the read returned and goes on as after any read.
+    GaveWay,
 }
 
 impl ReadEnd {
@@ -43,14 +47,14 @@ impl ReadEnd {
     fn cancelled(self) -> bool {
         match self {
             Self::Returned => false,
-            Self::Stopping | Self::Restarting => true,
+            Self::Stopping | Self::Restarting | Self::GaveWay => true,
         }
     }
 
     pub(super) fn stops(self) -> bool {
         match self {
             Self::Stopping => true,
-            Self::Returned | Self::Restarting => false,
+            Self::Returned | Self::Restarting | Self::GaveWay => false,
         }
     }
 
@@ -60,16 +64,17 @@ impl ReadEnd {
     /// after one the loop stops, or starts its next turn, at once.
     pub(super) async fn wait_for_retry(
         self,
+        transport: HeldTransport<'_>,
         host: &mut IngestorLoopHost,
         shutdown: &mut watch::Receiver<bool>,
         delay: Duration,
     ) -> bool {
         match self {
-            Self::Returned => {
+            Self::Returned | Self::GaveWay => {
                 nervix_primitives::declare_timer!(
                     retry,
                     "Spaces another attempt after a failed broker read or settlement",
-                    setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(host, shutdown, delay)
+                    setting = "RETRY POLICY BACKOFF, MAX or connector-reconnect-initial-delay, connector-reconnect-max-delay" => wait_for_retry(transport, host, shutdown, delay)
                 )
                 .await
             }
@@ -156,48 +161,94 @@ impl<M> BrokerRead<M> {
     }
 }
 
-/// Reads the next batch from `ingestor` and awaits the read to completion, handing the read the
+/// What needs the loop back before a read returned.
+enum ReadInterruption<'h> {
+    /// The loop acts on the stop or the quiesce change that ends the read this way.
+    Loop(ReadEnd),
+    /// A flush that fell due has to wait. It has begun, and the rows of the open group are in it.
+    Flush(BoxFuture<'h, ()>),
+}
+
+/// Reads the next batch from `connector` and awaits the read to completion, handing the read the
 /// instance's `connector_host`.
 ///
 /// A flush that falls due while the read waits needs nothing from the ingestor, so the host flushes
-/// and keeps waiting. A quiesce change or a stop needs the loop back: the host cancels the read and
-/// still awaits it, so every message the ingestor already took from its transport reaches the loop
-/// rather than being dropped with the read.
+/// and keeps waiting. Only a transport whose session the loop has to drive cannot stay in its read
+/// while a flush waits: nothing would service the session, so the host cancels the read, and
+/// `service` services the transport until the flush is done. A quiesce change or a stop needs the
+/// loop back too. The host still awaits every read it cancelled, so every message the ingestor
+/// already took from its transport reaches the loop rather than being dropped with the read.
 pub(super) async fn read_batch<C>(
     connector: &mut C,
     host: &mut IngestorLoopHost,
     connector_host: &IngestorHost,
+    service: &TransportService,
     shutdown: &mut watch::Receiver<bool>,
     request: IngestorBatchRequest,
 ) -> BrokerRead<C::Message>
 where
     C: BrokerIngestorConnector,
 {
-    let cancellation = IngestorReadCancellation::new();
-    let mut read = pin!(connector.next_batch(connector_host, request, &cancellation));
-    let end = loop {
-        nervix_primitives::task::consume_budget().await;
-        let next_flush = host.next_flush();
-        nervix_primitives::select! {
-            batch = &mut read => {
-                return BrokerRead {
-                    batch,
-                    end: ReadEnd::Returned,
-                };
-            }
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow() {
-                    break ReadEnd::Stopping;
+    let serviced = connector.hold_maintenance().is_some();
+    let (batch, unfinished_flush) = {
+        let cancellation = IngestorReadCancellation::new();
+        let mut read = pin!(connector.next_batch(connector_host, request, &cancellation));
+        let interruption = loop {
+            nervix_primitives::task::consume_budget().await;
+            let next_flush = host.next_flush();
+            nervix_primitives::select! {
+                batch = &mut read => {
+                    return BrokerRead {
+                        batch,
+                        end: ReadEnd::Returned,
+                    };
                 }
-                break ReadEnd::Restarting;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break ReadInterruption::Loop(ReadEnd::Stopping);
+                    }
+                    break ReadInterruption::Loop(ReadEnd::Restarting);
+                }
+                () = host.wait_for_quiesce_change() => {
+                    break ReadInterruption::Loop(ReadEnd::Restarting);
+                }
+                () = wait_for_flush(next_flush) => {}
             }
-            () = host.wait_for_quiesce_change() => break ReadEnd::Restarting,
-            () = wait_for_flush(next_flush) => flush_for_lifecycle(host).await,
-        }
+            if !serviced {
+                flush_for_lifecycle(host).await;
+                continue;
+            }
+            // Most flushes hand their rows on at once, and the read goes on.
+            let mut flush: BoxFuture<'_, ()> = Box::pin(flush_for_lifecycle(host));
+            if futures_util::poll!(flush.as_mut()).is_pending() {
+                break ReadInterruption::Flush(flush);
+            }
+        };
+        cancellation.cancel();
+        let mut flush = match interruption {
+            ReadInterruption::Loop(end) => {
+                let batch = read.await;
+                return BrokerRead { batch, end };
+            }
+            ReadInterruption::Flush(flush) => flush,
+        };
+        let mut flushing = true;
+        let batch = loop {
+            nervix_primitives::task::consume_budget().await;
+            nervix_primitives::select! {
+                batch = &mut read => break batch,
+                () = &mut flush, if flushing => flushing = false,
+            }
+        };
+        (batch, flushing.then_some(flush))
     };
-    cancellation.cancel();
-    let batch = read.await;
-    BrokerRead { batch, end }
+    if let Some(mut flush) = unfinished_flush {
+        service.held(connector, true).beside(flush.as_mut()).await;
+    }
+    BrokerRead {
+        batch,
+        end: ReadEnd::GaveWay,
+    }
 }
 
 /// How a hold before a read ended.
@@ -222,44 +273,22 @@ enum HoldInterruption {
     Failed(Report<IngestorError>),
 }
 
-/// Borrows the transport for one wait, so the same intake can wait again later.
-pub(super) fn reborrow_maintenance<'wait>(
-    maintenance: &'wait mut Option<&mut dyn IngestorReadHold>,
-) -> Option<&'wait mut dyn IngestorReadHold> {
-    let transport = maintenance.as_deref_mut()?;
-    Some(transport)
-}
-
-/// Services the held transport until the hold ends at `until`, or, without a deadline, until the
-/// host stops polling, and returns the failure its connector reported. A transport without
-/// session control has nothing to service, so its hold only waits.
-pub(super) async fn maintain_held_transport(
-    maintenance: Option<&mut dyn IngestorReadHold>,
-    until: Option<Instant>,
-) -> Report<IngestorError> {
-    match maintenance {
-        Some(maintenance) => maintenance.maintain(until).await,
-        None => future::pending().await,
-    }
-}
-
 /// Holds the loop back before its next read until `until`, when the unit's `RATE LIMIT` allowance
 /// has room for a payload again, so the transport keeps what the allowance cannot admit yet.
 ///
 /// The hold is a deadline on the boundary's timer, after which the loop asks its budget again. A
 /// flush that falls due meanwhile needs nothing from the ingestor, so the host flushes and keeps
-/// holding. The connector can service its transport without taking a record meanwhile. A quiesce
-/// change or a stop needs the loop back and ends the hold. The host counts every hold and how
-/// long it lasted.
+/// holding. The connector services its `transport` without taking a record meanwhile, during a
+/// flush too. A quiesce change or a stop needs the loop back and ends the hold. The host counts
+/// every hold and how long it lasted.
 pub(super) async fn hold_for_allowance(
+    mut transport: HeldTransport<'_>,
     host: &mut IngestorLoopHost,
     shutdown: &mut watch::Receiver<bool>,
     until: Instant,
-    maintenance: Option<&mut dyn IngestorReadHold>,
 ) -> AllowanceHoldEnd {
     let started = Instant::now();
     host.record_rate_limit_hold_started();
-    let mut maintenance = pin!(maintain_held_transport(maintenance, Some(until)));
     let end = loop {
         nervix_primitives::task::consume_budget().await;
         let next_flush = host.next_flush();
@@ -274,7 +303,7 @@ pub(super) async fn hold_for_allowance(
                 }
                 () = host.wait_for_quiesce_change() => HoldInterruption::Restart,
                 () = wait_for_flush(next_flush) => HoldInterruption::Flush,
-                error = &mut maintenance => HoldInterruption::Failed(error),
+                error = transport.maintain(until) => HoldInterruption::Failed(error),
             }
         };
         match nervix_primitives::declare_timer!(
@@ -287,7 +316,7 @@ pub(super) async fn hold_for_allowance(
             Err(_) => break AllowanceHoldEnd::Returned,
             Ok(HoldInterruption::Restart) => break AllowanceHoldEnd::Restarting,
             Ok(HoldInterruption::Stop) => break AllowanceHoldEnd::Stopping,
-            Ok(HoldInterruption::Flush) => flush_for_lifecycle(host).await,
+            Ok(HoldInterruption::Flush) => transport.flush(host).await,
             Ok(HoldInterruption::Failed(error)) => break AllowanceHoldEnd::Failed(error),
         }
     };
