@@ -49,8 +49,8 @@ use crate::runtime::{
         moves::{RangeVisits, VisitedKeys},
     },
     test_fixtures::{
-        TestUnitFreeze, holder_start, install_test_domain_revision, install_test_domain_status,
-        place_test_units, small_bulk_executor, test_execution_revision,
+        FreezingMove, TestUnitFreeze, holder_start, install_test_domain_revision,
+        install_test_domain_status, place_test_units, small_bulk_executor, test_execution_revision,
     },
 };
 
@@ -465,13 +465,21 @@ impl RepartitionedUnit {
             .await;
     }
 
+    /// The unit, as its domain names it.
+    fn moved_unit(&self) -> DomainNodeUnitRef {
+        let owner = &self.fixture.template.owner;
+        DomainNodeUnitRef::new(owner.node.in_domain(&self.domain), owner.unit)
+    }
+
     /// Freezes the unit, as a planned move does while it captures the unit's branches.
     fn freeze(&self) -> TestUnitFreeze {
-        let owner = &self.fixture.template.owner;
-        TestUnitFreeze::of(
-            &self.runtime,
-            DomainNodeUnitRef::new(owner.node.in_domain(&self.domain), owner.unit),
-        )
+        TestUnitFreeze::of(&self.runtime, self.moved_unit())
+    }
+
+    /// Begins a planned move of the unit, or nothing while the unit still has work the move waits
+    /// for.
+    fn begin_planned_move(&self) -> Option<FreezingMove> {
+        FreezingMove::begin(&self.runtime, &self.moved_unit())
     }
 
     /// Asks the unit, which `processor` runs, for one step of the claim of `key`, as the claimant's
@@ -1584,6 +1592,65 @@ async fn a_unit_runs_a_claimed_keys_input_once_the_lifecycle_that_names_it_is_st
     }
     assert_eq!(unit.stored(), named_branches(&[&beta]));
     unit.until_window_holds(&beta, &[20, 30]).await;
+    processor.stop().await;
+}
+
+/// A record whose key another unit holds is the claimant's work from the moment the unit takes it
+/// in until a stored lifecycle names the key. A planned move waits for that work before it freezes
+/// the unit, so the state it captures always has the key a record asked for.
+#[nervix_primitives::test]
+async fn a_planned_move_waits_until_the_key_a_record_asked_for_has_settled() {
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = unit.start(&input).await;
+    let beta = tenant("beta");
+    let record = unit.send(&input, &beta, 20).await;
+    unit.until_counts(UnitPartitionCounts {
+        claiming: 0,
+        ..ONE_CLAIM
+    })
+    .await;
+    assert!(
+        unit.begin_planned_move().is_none(),
+        "the unit still looks for the key's holder"
+    );
+
+    report(
+        &processor,
+        ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))),
+    )
+    .await;
+    unit.until_counts(ONE_CLAIM).await;
+    assert!(
+        unit.begin_planned_move().is_none(),
+        "the unit claims the key"
+    );
+
+    let held = unit.install_while_its_save_waits(&processor, &beta).await;
+    assert!(
+        unit.begin_planned_move().is_none(),
+        "no stored lifecycle names the installed key yet"
+    );
+
+    held.release();
+    assert_eq!(ack_outcome(record).await, AckOutcome::Ack);
+    let planned_move = timeout(WAIT, async {
+        loop {
+            if let Some(planned_move) = unit.begin_planned_move() {
+                return planned_move;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("nothing is left to wait for once the key has settled");
+    let captured = processor
+        .checkpoint()
+        .await
+        .expect("the frozen unit answers its move's checkpoint");
+    assert_eq!(branch_lifetimes(&captured), [(Some(beta), 4)]);
+
+    planned_move.give_up();
     processor.stop().await;
 }
 
