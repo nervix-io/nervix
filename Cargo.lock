@@ -7360,6 +7360,7 @@ dependencies = [
  "httpdate",
  "humantime",
  "meticulous",
+ "nervix-connector-declarations",
  "nervix-crypto",
  "nervix-dns",
  "nervix-execution",
@@ -7408,6 +7409,7 @@ dependencies = [
  "meticulous",
  "nervix-approx-into",
  "nervix-connector",
+ "nervix-connector-clickhouse-declarations",
  "nervix-connector-fake",
  "nervix-dns",
  "nervix-models",
@@ -7418,6 +7420,29 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "nervix-connector-clickhouse-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
+name = "nervix-connector-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "arrow-schema",
+ "error-stack",
+ "meticulous",
+ "percent-encoding",
+ "rkyv",
+ "rstest",
+ "serde",
+ "strum 0.28.0",
+ "thiserror 2.0.24",
+ "url",
 ]
 
 [[package]]
@@ -7455,6 +7480,7 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-http-declarations",
  "nervix-crypto",
  "nervix-dns",
  "nervix-execution",
@@ -7472,6 +7498,13 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+]
+
+[[package]]
+name = "nervix-connector-http-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7497,6 +7530,7 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-iceberg-declarations",
  "nervix-dns",
  "nervix-execution",
  "nervix-models",
@@ -7522,6 +7556,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-iceberg-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-kafka"
 version = "0.1.0-dev"
 dependencies = [
@@ -7535,6 +7576,7 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-kafka-declarations",
  "nervix-execution",
  "nervix-model-harness",
  "nervix-models",
@@ -7545,6 +7587,13 @@ dependencies = [
  "thiserror 2.0.24",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "nervix-connector-kafka-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7562,6 +7611,7 @@ dependencies = [
  "mongodb",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-mongodb-declarations",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
@@ -7570,6 +7620,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tracing",
+]
+
+[[package]]
+name = "nervix-connector-mongodb-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7586,6 +7643,7 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-mqtt-declarations",
  "nervix-dns",
  "nervix-model-harness",
  "nervix-models",
@@ -7600,6 +7658,13 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "tracing",
+]
+
+[[package]]
+name = "nervix-connector-mqtt-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7619,6 +7684,7 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-mysql-declarations",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
@@ -7629,6 +7695,13 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "nervix-connector-mysql-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7648,6 +7721,7 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-nats-declarations",
  "nervix-crypto",
  "nervix-execution",
  "nervix-models",
@@ -7660,6 +7734,13 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "nervix-connector-nats-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7681,6 +7762,7 @@ dependencies = [
  "nervix-approx-into",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-otel-declarations",
  "nervix-dns",
  "nervix-models",
  "nervix-primitives",
@@ -7698,6 +7780,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-otel-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-postgres"
 version = "0.1.0-dev"
 dependencies = [
@@ -7711,6 +7800,7 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-postgres-declarations",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
@@ -7726,24 +7816,49 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-postgres-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "error-stack",
+ "meticulous",
+ "nervix-connector-declarations",
+ "strum 0.28.0",
+ "url",
+]
+
+[[package]]
 name = "nervix-connector-prometheus"
 version = "0.1.0-dev"
 dependencies = [
+ "ahash",
+ "arrow-array",
+ "arrow-schema",
  "async-trait",
  "bolero",
  "error-stack",
  "meticulous",
+ "nervix-approx-into",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-prometheus-declarations",
  "nervix-dns",
+ "nervix-model-harness",
  "nervix-models",
  "nervix-primitives",
+ "prometheus",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
  "thiserror 2.0.24",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "nervix-connector-prometheus-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7759,6 +7874,7 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-pulsar-declarations",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
@@ -7769,6 +7885,13 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "nervix-connector-pulsar-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7785,6 +7908,7 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-rabbitmq-declarations",
  "nervix-crypto",
  "nervix-dns",
  "nervix-execution",
@@ -7807,6 +7931,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-rabbitmq-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-redis"
 version = "0.1.0-dev"
 dependencies = [
@@ -7819,6 +7950,7 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-redis-declarations",
  "nervix-crypto-policy",
  "nervix-dns",
  "nervix-execution",
@@ -7840,6 +7972,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-redis-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-sentry"
 version = "0.1.0-dev"
 dependencies = [
@@ -7849,6 +7988,7 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-sentry-declarations",
  "nervix-dns",
  "nervix-models",
  "nervix-primitives",
@@ -7859,6 +7999,13 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "nervix-connector-sentry-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7876,6 +8023,7 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-sqs-declarations",
  "nervix-crypto",
  "nervix-dns",
  "nervix-model-harness",
@@ -7893,6 +8041,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-sqs-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-syslog"
 version = "0.1.0-dev"
 dependencies = [
@@ -7906,6 +8061,7 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-syslog-declarations",
  "nervix-crypto",
  "nervix-dns",
  "nervix-model-harness",
@@ -7927,6 +8083,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-syslog-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+ "strum 0.28.0",
+]
+
+[[package]]
 name = "nervix-connector-websockets"
 version = "0.1.0-dev"
 dependencies = [
@@ -7938,6 +8102,7 @@ dependencies = [
  "nervix-arbitrary",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-websockets-declarations",
  "nervix-dns",
  "nervix-jaq",
  "nervix-model-harness",
@@ -7961,6 +8126,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-websockets-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-zeromq"
 version = "0.1.0-dev"
 dependencies = [
@@ -7970,11 +8142,19 @@ dependencies = [
  "meticulous",
  "nervix-connector",
  "nervix-connector-fake",
+ "nervix-connector-zeromq-declarations",
  "nervix-models",
  "nervix-primitives",
  "thiserror 2.0.24",
  "tokio",
  "zeromq",
+]
+
+[[package]]
+name = "nervix-connector-zeromq-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -8101,6 +8281,7 @@ dependencies = [
  "arrow-data",
  "arrow-schema",
  "bigdecimal",
+ "bnum 0.13.0",
  "bolero",
  "meticulous",
  "thiserror 2.0.24",
@@ -8342,6 +8523,26 @@ dependencies = [
  "meticulous",
  "nervix-approx-into",
  "nervix-arbitrary",
+ "nervix-connector-clickhouse-declarations",
+ "nervix-connector-declarations",
+ "nervix-connector-http-declarations",
+ "nervix-connector-iceberg-declarations",
+ "nervix-connector-kafka-declarations",
+ "nervix-connector-mongodb-declarations",
+ "nervix-connector-mqtt-declarations",
+ "nervix-connector-mysql-declarations",
+ "nervix-connector-nats-declarations",
+ "nervix-connector-otel-declarations",
+ "nervix-connector-postgres-declarations",
+ "nervix-connector-prometheus-declarations",
+ "nervix-connector-pulsar-declarations",
+ "nervix-connector-rabbitmq-declarations",
+ "nervix-connector-redis-declarations",
+ "nervix-connector-sentry-declarations",
+ "nervix-connector-sqs-declarations",
+ "nervix-connector-syslog-declarations",
+ "nervix-connector-websockets-declarations",
+ "nervix-connector-zeromq-declarations",
  "nervix-crypto-policy",
  "nervix-decimal",
  "nervix-licensing-vocabulary",
@@ -8963,6 +9164,7 @@ dependencies = [
  "arrow-select",
  "arrow-string",
  "base64-simd",
+ "bigdecimal",
  "bolero",
  "chrono",
  "criterion",
@@ -8980,6 +9182,7 @@ dependencies = [
  "nervix-approx-into",
  "nervix-arbitrary",
  "nervix-crypto",
+ "nervix-decimal",
  "nervix-execution",
  "nervix-models",
  "nervix-plexus",

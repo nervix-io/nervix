@@ -73,6 +73,10 @@ pub(super) struct EntitySwapJournal {
     /// The ingestor units the swap stopped before it held any relay. Its later steps do not stop
     /// them again, and a failed swap starts them through the steps that recorded their stops.
     stopped_before_holds: BTreeSet<DomainNodeUnitRef>,
+    /// The step of each processor unit the swap stopped, which the unit's replacement completes.
+    stopped_processors: BTreeMap<NodeUnitRef, EntitySwapStepIndex<ProcessorUnitSwap>>,
+    /// The step of each emitter unit the swap stopped, which the unit's replacement completes.
+    stopped_emitters: BTreeMap<NodeUnitRef, EntitySwapStepIndex<EmitterUnitSwap>>,
     /// The partitions that a committed revision moved to their next owner before the swap began. A
     /// failed swap leaves them there: the owner before it decides nothing any more, and the next one
     /// may have decided since.
@@ -140,6 +144,9 @@ pub(super) enum EntitySwapStep {
     ),
     /// The swap stopped or started units of one ingestor.
     Ingestor(IngestorSwap),
+    /// The swap ended the owner of one relay unit, because the unit leaves this node or its relay
+    /// is divided into other units.
+    RelayOwner(RelayUnitRef),
     /// The swap gave one relay the services of its new partition count.
     Repartition(RelayRepartitionSwap),
     /// The swap rebound the placement-derived runtime of one reassigned node.
@@ -267,7 +274,6 @@ struct StartedStateTask {
 /// One reassigned node a swap rebound.
 pub(super) struct ReboundNodeSwap {
     stopped_ingestor_units: Vec<Unit>,
-    stopped_owner_units: Vec<Unit>,
     placement: PlacementSwap,
     started_owner_units: Vec<Unit>,
 }
@@ -275,7 +281,6 @@ pub(super) struct ReboundNodeSwap {
 /// One relay a swap repartitioned.
 pub(super) struct RelayRepartitionSwap {
     relay: RelayName,
-    stopped_owner_units: Vec<Unit>,
     redefined: bool,
     started_owner_units: Vec<Unit>,
 }
@@ -286,6 +291,8 @@ impl EntitySwapJournal {
             previous,
             steps: Vec::new(),
             stopped_before_holds: BTreeSet::new(),
+            stopped_processors: BTreeMap::new(),
+            stopped_emitters: BTreeMap::new(),
             moved_partitions: BTreeSet::new(),
         }
     }
@@ -303,6 +310,46 @@ impl EntitySwapJournal {
     /// Whether the swap stopped the ingestor unit `unit` before it held any relay.
     pub(super) fn stopped_before_holds(&self, unit: &DomainNodeUnitRef) -> bool {
         self.stopped_before_holds.contains(unit)
+    }
+
+    /// Records that the swap stops the task of the processor unit `owner`, before the operations
+    /// that stop it, and returns where to complete the step.
+    pub(super) fn record_stopped_processor(
+        &mut self,
+        owner: NodeUnitRef,
+    ) -> EntitySwapStepIndex<ProcessorUnitSwap> {
+        let step = self.record(ProcessorUnitSwap::new(owner.clone()));
+        self.stopped_processors.insert(owner, step);
+        step
+    }
+
+    /// The step that recorded the stop of the processor unit `owner`, which the unit's replacement
+    /// completes, or `None` when the swap stopped no task of the unit.
+    pub(super) fn stopped_processor(
+        &self,
+        owner: &NodeUnitRef,
+    ) -> Option<EntitySwapStepIndex<ProcessorUnitSwap>> {
+        self.stopped_processors.get(owner).copied()
+    }
+
+    /// Records that the swap stops the task of the emitter unit `owner`, before the operations that
+    /// stop it, and returns where to complete the step.
+    pub(super) fn record_stopped_emitter(
+        &mut self,
+        owner: NodeUnitRef,
+    ) -> EntitySwapStepIndex<EmitterUnitSwap> {
+        let step = self.record(EmitterUnitSwap::new(owner.clone()));
+        self.stopped_emitters.insert(owner, step);
+        step
+    }
+
+    /// The step that recorded the stop of the emitter unit `owner`, which the unit's replacement
+    /// completes, or `None` when the swap stopped no task of the unit.
+    pub(super) fn stopped_emitter(
+        &self,
+        owner: &NodeUnitRef,
+    ) -> Option<EntitySwapStepIndex<EmitterUnitSwap>> {
+        self.stopped_emitters.get(owner).copied()
     }
 
     /// Records `step` before the operations it describes, and returns where to complete it.
@@ -538,7 +585,6 @@ impl ReboundNodeSwap {
     pub(super) fn new(entity: NodeRef, changed_units: BTreeSet<Unit>) -> Self {
         Self {
             stopped_ingestor_units: Vec::new(),
-            stopped_owner_units: Vec::new(),
             placement: PlacementSwap::new(entity, Some(changed_units)),
             started_owner_units: Vec::new(),
         }
@@ -546,10 +592,6 @@ impl ReboundNodeSwap {
 
     pub(super) fn record_ingestor_unit_stopped(&mut self, unit: Unit) {
         self.stopped_ingestor_units.push(unit);
-    }
-
-    pub(super) fn record_owner_stopped(&mut self, unit: Unit) {
-        self.stopped_owner_units.push(unit);
     }
 
     pub(super) fn record_owner_started(&mut self, unit: Unit) {
@@ -565,14 +607,9 @@ impl RelayRepartitionSwap {
     pub(super) fn new(relay: RelayName) -> Self {
         Self {
             relay,
-            stopped_owner_units: Vec::new(),
             redefined: false,
             started_owner_units: Vec::new(),
         }
-    }
-
-    pub(super) fn record_owner_stopped(&mut self, unit: Unit) {
-        self.stopped_owner_units.push(unit);
     }
 
     pub(super) fn record_redefined(&mut self) {
@@ -616,6 +653,8 @@ impl Runtime {
             previous,
             steps,
             stopped_before_holds: _,
+            stopped_processors: _,
+            stopped_emitters: _,
             moved_partitions,
         } = journal;
         let Some(previous) = previous else {
@@ -699,6 +738,9 @@ impl Runtime {
             EntitySwapStep::Ingestor(step) => {
                 self.restore_ingestor_units(restore, &step.ingestor, &step.stopped, failures)
                     .await;
+            }
+            EntitySwapStep::RelayOwner(owned) => {
+                self.start_previous_relay_owner(restore, owned, failures);
             }
             EntitySwapStep::Repartition(step) => {
                 Box::pin(self.restore_repartition(restore, step, failures)).await;
@@ -1050,11 +1092,16 @@ impl Runtime {
                 fan_in,
             });
         }
+        let endpoint_routes = match self.inner.executions.get(restore.domain) {
+            Some(execution) => execution.endpoint_routes.clone(),
+            None => Default::default(),
+        };
         let spawned = self.spawn_emitter_task(
             EmitterTaskBuildDeps {
                 domain: restore.domain,
                 shutdown_tx: &restore.shutdown,
                 codecs: &restore.published.codecs,
+                endpoint_routes: &endpoint_routes,
                 deps,
             },
             plan.as_ref().clone(),
@@ -1296,8 +1343,9 @@ impl Runtime {
         Ok(())
     }
 
-    /// Puts back one rebound node: its owner tasks, its placement and the ingestor units the
-    /// rebinding stopped, in the reverse of the order the swap changed them.
+    /// Puts back one rebound node: the relay owners the swap started for it end, its placement
+    /// comes back, and the ingestor units the rebinding stopped start again, in the reverse of the
+    /// order the swap changed them.
     async fn restore_rebound_node(
         &self,
         restore: &SwapRestore<'_>,
@@ -1306,7 +1354,6 @@ impl Runtime {
     ) {
         let ReboundNodeSwap {
             stopped_ingestor_units,
-            stopped_owner_units,
             placement,
             started_owner_units,
         } = step;
@@ -1316,7 +1363,6 @@ impl Runtime {
             self.stop_restored_relay_owners(restore, &relay, &started_owner_units, failures)
                 .await;
             Box::pin(self.restore_placement(restore, placement, failures)).await;
-            self.start_previous_relay_owners(restore, &relay, &stopped_owner_units, failures);
             return;
         }
         Box::pin(self.restore_placement(restore, placement, failures)).await;
@@ -1340,7 +1386,6 @@ impl Runtime {
     ) {
         let RelayRepartitionSwap {
             relay,
-            stopped_owner_units,
             redefined,
             started_owner_units,
         } = step;
@@ -1357,7 +1402,6 @@ impl Runtime {
             ))
             .await;
         }
-        self.start_previous_relay_owners(restore, &relay, &stopped_owner_units, failures);
     }
 
     async fn stop_restored_relay_owners(
@@ -1393,16 +1437,15 @@ impl Runtime {
         }
     }
 
-    fn start_previous_relay_owners(
+    /// Starts again the owner of the relay unit `owned`, which the swap ended, on the services the
+    /// domain last published. The relay's readers registered with them still count there.
+    fn start_previous_relay_owner(
         &self,
         restore: &SwapRestore<'_>,
-        relay: &RelayName,
-        units: &[Unit],
+        owned: RelayUnitRef,
         failures: &mut RestoreFailures,
     ) {
-        if units.is_empty() {
-            return;
-        }
+        let relay = &owned.relay;
         let node = NodeRef::new(ModelKind::Relay, ModelName::from(relay));
         let (Some(services), Some(plan)) = (
             restore.published.relay_services.get(relay),
@@ -1418,33 +1461,26 @@ impl Runtime {
             );
             return;
         };
-        for unit in units {
-            if !services.declares_unit(*unit) {
-                continue;
+        let task = match self.spawn_relay_owner_task(
+            restore.domain,
+            relay,
+            owned.unit,
+            services.clone(),
+            plan.parametrization.parametrizer().cloned(),
+        ) {
+            Ok(task) => task,
+            Err(error) => {
+                self.restore_failed(
+                    restore,
+                    &node,
+                    error.change_context(EntitySwapRestoreError::StartPrevious),
+                    failures,
+                );
+                return;
             }
-            let task = match self.spawn_relay_owner_task(
-                restore.domain,
-                relay,
-                *unit,
-                services.clone(),
-                plan.parametrization.parametrizer().cloned(),
-            ) {
-                Ok(task) => task,
-                Err(error) => {
-                    self.restore_failed(
-                        restore,
-                        &node,
-                        error.change_context(EntitySwapRestoreError::StartPrevious),
-                        failures,
-                    );
-                    continue;
-                }
-            };
-            if let Some(mut execution) = self.inner.executions.get_mut(restore.domain) {
-                execution
-                    .relay_owner_tasks
-                    .insert(RelayUnitRef::new(relay.clone(), *unit), task);
-            }
+        };
+        if let Some(mut execution) = self.inner.executions.get_mut(restore.domain) {
+            execution.relay_owner_tasks.insert(owned, task);
         }
     }
 

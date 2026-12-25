@@ -715,6 +715,22 @@ impl Runtime {
         Ok(())
     }
 
+    /// The nodes of `domain` whose error arms batch records on this node for one of `relays`.
+    pub(super) fn nodes_batching_errors_for(
+        &self,
+        domain: &DomainName,
+        relays: &BTreeSet<RelayName>,
+    ) -> BTreeSet<NodeRef> {
+        let mut nodes = BTreeSet::new();
+        for entry in self.inner.message_error_routes.iter() {
+            let key = entry.key();
+            if &key.domain == domain && relays.contains(&key.error_relay) {
+                nodes.insert(key.node.clone());
+            }
+        }
+        nodes
+    }
+
     /// Ends the error routes of `node` in `domain`, which a drop destroyed, as a domain's
     /// teardown ends every route of its own.
     pub(super) async fn stop_message_error_routes_of_node(

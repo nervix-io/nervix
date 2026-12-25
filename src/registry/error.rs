@@ -63,7 +63,12 @@ struct DeclaredIngestorPayload(IngestorEntityKind);
 impl fmt::Display for DeclaredIngestorPayload {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("declare only ")?;
-        for (index, field) in self.0.capabilities().payload.fields().iter().enumerate() {
+        for (index, field) in nervix_models::IngestorEntityCapabilities::of(self.0)
+            .payload
+            .fields()
+            .iter()
+            .enumerate()
+        {
             if index != 0 {
                 formatter.write_str(" and ")?;
             }
@@ -128,7 +133,7 @@ impl fmt::Display for IngestorPayloadReadSite {
 
 impl fmt::Display for DeclaredIngestorMetadata {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let declared = self.0.capabilities().metadata;
+        let declared = nervix_models::IngestorEntityCapabilities::of(self.0).metadata;
         let Some((last, earlier)) = declared.fields().split_last() else {
             return formatter.write_str("declare no metadata field");
         };
@@ -205,6 +210,14 @@ pub(crate) enum ConnectorDeclarationIssue {
     },
     #[error("duplicate VALUES key '{key}'")]
     DuplicateValue { key: String },
+    #[error("duplicate LABELS key '{key}'")]
+    DuplicateLabel { key: String },
+    #[error("VALUES requires key '{key}'")]
+    MissingRequiredValue { key: &'static str },
+    #[error("Prometheus metric HELP must not be empty")]
+    EmptyPrometheusHelp,
+    #[error("invalid Prometheus label name '{key}'")]
+    InvalidPrometheusLabelName { key: String },
     #[error("{} VALUES key {key:?} contains a NUL byte", ConnectorKind::MongoDb)]
     MongoDbFieldName { key: String },
     #[error(
@@ -355,7 +368,7 @@ pub(crate) enum OtelMappingIssue {
     LiteralValue {
         signal: OtelMappingSignal,
         key: &'static str,
-        rule: nervix_models::OtelValueRule,
+        rule: nervix_models::ValueFieldRule,
     },
     UnsupportedValue {
         signal: OtelMappingSignal,
@@ -622,6 +635,29 @@ pub(crate) enum RegistryError {
         endpoint: EndpointName,
         required: EndpointType,
         found: EndpointType,
+    },
+    #[error(
+        "{kind} emitter '{emitter}' in domain '{domain}' requires a {required} ENDPOINT, but \
+         endpoint '{endpoint}' is {found} ENDPOINT"
+    )]
+    EmitterEndpointTypeMismatch {
+        domain: DomainName,
+        emitter: ModelName,
+        kind: EmitterEntityKind,
+        endpoint: EndpointName,
+        required: EndpointType,
+        found: EndpointType,
+    },
+    #[error(
+        "PROMETHEUS EXPOSITION emitter '{emitter}' in domain '{domain}' conflicts with emitter \
+         '{other}' on metric family '{metric}': {reason}"
+    )]
+    PrometheusMetricFamilyMismatch {
+        domain: DomainName,
+        emitter: ModelName,
+        other: ModelName,
+        metric: String,
+        reason: String,
     },
     /// The Prometheus client context above the vocabulary's key/API-root report.
     #[error(

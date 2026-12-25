@@ -12,8 +12,9 @@ use async_nats::{ConnectError, ConnectErrorKind, Event, ServerError};
 use futures_util::FutureExt as _;
 use meticulous::ResultExt as _;
 use nervix_models::{
-    EmitterEntityKind, IngestorEntityKind, NATS_PUBLISH_PERMISSION_VIOLATION,
-    NATS_SUBSCRIPTION_PERMISSION_VIOLATION, NatsEmitterEntity, NatsIngestorEntity,
+    EmitterEntityCapabilities, EmitterEntityKind, IngestorEntityCapabilities, IngestorEntityKind,
+    NATS_PUBLISH_PERMISSION_VIOLATION, NATS_SUBSCRIPTION_PERMISSION_VIOLATION, NatsEmitterEntity,
+    NatsIngestorEntity,
 };
 use nervix_primitives::time::timeout;
 
@@ -24,19 +25,27 @@ use super::*;
 const OBSERVATION_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn subject_ingestor() -> &'static [ExternalOutcomeDeclaration] {
-    IngestorEntityKind::Nats(NatsIngestorEntity::Subject).external_outcomes()
+    IngestorEntityCapabilities::external_outcomes_of(IngestorEntityKind::Nats(
+        NatsIngestorEntity::Subject,
+    ))
 }
 
 fn stream_ingestor() -> &'static [ExternalOutcomeDeclaration] {
-    IngestorEntityKind::Nats(NatsIngestorEntity::Stream).external_outcomes()
+    IngestorEntityCapabilities::external_outcomes_of(IngestorEntityKind::Nats(
+        NatsIngestorEntity::Stream,
+    ))
 }
 
 fn subject_emitter() -> &'static [ExternalOutcomeDeclaration] {
-    EmitterEntityKind::Nats(NatsEmitterEntity::Subject).external_outcomes()
+    EmitterEntityCapabilities::external_outcomes_of(EmitterEntityKind::Nats(
+        NatsEmitterEntity::Subject,
+    ))
 }
 
 fn stream_emitter() -> &'static [ExternalOutcomeDeclaration] {
-    EmitterEntityKind::Nats(NatsEmitterEntity::Stream).external_outcomes()
+    EmitterEntityCapabilities::external_outcomes_of(EmitterEntityKind::Nats(
+        NatsEmitterEntity::Stream,
+    ))
 }
 
 /// The notice a NATS server writes when it refuses a publish to `subject`.

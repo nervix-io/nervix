@@ -32,7 +32,9 @@ use crate::{
             ClaimProgress, ClaimedKey, ProcessorPartitionMoves, ReleasedProcessorBranch,
         },
         processor_template::RetainedStateOpening,
-        test_fixtures::{SilentOwner, schedule_parametrizer},
+        test_fixtures::{
+            SilentOwner, node_worker_stack::on_a_node_worker_stack, schedule_parametrizer,
+        },
         window_state::{
             WindowSnapshotSchemas, decode_window_processor_snapshot,
             encode_window_processor_snapshot,
@@ -72,6 +74,7 @@ struct OpenWindowFixture {
 struct RunningProcessor {
     commands: mpsc::Sender<ProcessorNodeCommand>,
     reads: mpsc::Sender<ProcessorUnitRead>,
+    tenure: watch::Sender<UnitTenure>,
     restore: watch::Receiver<UnitRestore>,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<()>,
@@ -508,6 +511,9 @@ impl OpenWindowFixture {
         let (shutdown, shutdown_rx) = watch::channel(false);
         let (commands, command_rx) = mpsc::channel(1);
         let (reads, read_rx) = mpsc::channel(1);
+        let (tenure, tenure_rx) = watch::channel(UnitTenure::Stays);
+        let mut context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+        context.tenure = tenure_rx;
         let (restore_tx, restore) = watch::channel(UnitRestore::Pending);
         let claim_reports = if in_transition {
             Some(commands.clone())
@@ -515,7 +521,7 @@ impl OpenWindowFixture {
             None
         };
         let task = nervix_primitives::task::spawn(run_processor_node_runtime(
-            ProcessorRuntimeContext::new(runtime.clone(), domain.clone()),
+            context,
             self.template.clone(),
             vec![(
                 self.input_relay.clone(),
@@ -527,7 +533,6 @@ impl OpenWindowFixture {
                 reads: read_rx,
                 claim_reports,
                 restore: restore_tx,
-                told_to_end: CancellationToken::new(),
             },
             handoffs,
             expiration_scan_interval,
@@ -535,6 +540,7 @@ impl OpenWindowFixture {
         RunningProcessor {
             commands,
             reads,
+            tenure,
             restore,
             shutdown,
             task,
@@ -618,20 +624,22 @@ impl RunningProcessor {
             .expect("the processor keeps its response")
     }
 
+    /// Has the processor hand its branches over through the handle a swap does it by.
     async fn handoff(self) -> Vec<ProcessorBranchHandoff> {
-        let (response, handoffs) = oneshot::channel();
-        self.commands
-            .send(ProcessorNodeCommand::Handoff { response })
+        let unit = ScheduledNodeTask {
+            commands: self.commands,
+            reads: self.reads,
+            restore: self.restore,
+            change_turn: crate::runtime::state_change::ChangeTurn::default(),
+            claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
+            course: watch::channel(UnitCourse::RunsOn).0,
+            tenure: self.tenure,
+            task: self.task,
+        };
+        let handoffs = timeout(WAIT, unit.handoff())
             .await
-            .expect("the processor takes its handoff");
-        let handoffs = timeout(WAIT, handoffs)
-            .await
-            .expect("the processor hands its branches over")
-            .expect("the processor keeps its response");
-        timeout(WAIT, self.task)
-            .await
-            .expect("the processor task stops")
-            .expect("the processor task joins");
+            .expect("the processor hands its branches over and stops")
+            .expect("the processor answers its handoff and joins");
         drop(self.shutdown);
         handoffs
     }
@@ -1751,8 +1759,12 @@ async fn a_removed_branch_withdraws_the_window_it_saved() {
 
 /// A processor whose restore is waiting refuses to checkpoint or reset its unrestored branches
 /// while its input stays queued. It resumes the open windows before processing the waiting input.
-#[nervix_primitives::test]
-async fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_every_branch() {
+#[test]
+fn a_failed_restore_holds_the_processor_until_a_later_attempt_installs_every_branch() {
+    on_a_node_worker_stack(refuses_commands_until_it_has_restored());
+}
+
+async fn refuses_commands_until_it_has_restored() {
     let fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();
@@ -2162,8 +2174,13 @@ async fn a_schema_change_carries_the_lifecycle_when_the_outgoing_restore_is_stil
 /// A handover gives the old processor time to restore its branch lifetimes and process queued
 /// input. The successor then opens the windows left by that work.
 #[cfg(feature = "testing")]
-#[nervix_primitives::test]
-async fn a_handoff_during_restore_processes_queued_input_in_the_restored_branches() {
+#[test]
+fn a_handoff_during_restore_processes_queued_input_in_the_restored_branches() {
+    on_a_node_worker_stack(hands_over_while_it_restores());
+}
+
+#[cfg(feature = "testing")]
+async fn hands_over_while_it_restores() {
     let fixture = OpenWindowFixture::new();
     let directory = tempfile::tempdir().expect("the state directory opens");
     let executor = single_worker_executor();

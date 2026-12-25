@@ -64,6 +64,7 @@ mod resource_plan;
 mod restore_plan;
 mod schedule_delta;
 mod scheduler;
+mod state_left_behind;
 mod swap_stop_order;
 #[cfg(test)]
 pub(crate) use scheduler::uniform_records;
@@ -168,7 +169,8 @@ pub(crate) use restore_plan::{ArchiveToRestore, ExistingState, PlannedDomain, Re
 pub(crate) use schedule_delta::ScheduleDelta;
 #[cfg(feature = "testing")]
 pub use scheduler::SchedulerMode;
-pub(crate) use swap_stop_order::SwapStopOrder;
+pub(crate) use state_left_behind::StateLeftBehind;
+pub(crate) use swap_stop_order::{SwapStopOrder, SwapStopStage};
 pub(crate) use transaction::{
     PlannedTransaction, PlannedTransactionStep, PlannedTransactionStepKind,
     TransactionPlanningError, TransactionPlanningSnapshot, TransactionScheduleDecision,

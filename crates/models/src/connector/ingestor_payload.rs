@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn every_entity_declares_required_unsigned_bytes() {
         for kind in IngestorEntityKind::all() {
-            let declaration = kind.capabilities().payload;
+            let declaration = crate::IngestorEntityCapabilities::of(kind).payload;
             assert_eq!(
                 declaration.field("bytes"),
                 Some(IngestorPayloadField::Bytes)

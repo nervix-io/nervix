@@ -19,11 +19,16 @@ use rstest::rstest;
 
 use super::*;
 use crate::{
-    ClientConfigBlock, ClientConfigEntity, ClientConfigEntry, ClientConfigPresence,
-    ClientConfigReaders, ClientConfigSchemaError, ClientConfigValue, ClientPooling,
-    EmitterEntityKind, EmitterPublishingModeKind, ExternalNameError, IngestorEntityKind,
-    LostInFlightAction, RuntimeCapability, ZeroMqIngestorEntity,
+    ClientConfigBlock, ClientConfigEntity, ClientConfigEntry, ClientConfigKey,
+    ClientConfigPresence, ClientConfigReaders, ClientConfigSchemaError, ClientConfigValue,
+    ClientPooling, EmitterEntityCapabilities, EmitterEntityKind, EmitterPublishingModeKind,
+    ExternalNameError, IngestorEntityCapabilities, IngestorEntityKind, LostInFlightAction,
+    RabbitMqEmitterEntity, RabbitMqIngestorEntity, RuntimeCapability, ZeroMqIngestorEntity,
+    defined_names,
 };
+
+const RABBITMQ_MAX_MESSAGE_SIZE: &str =
+    nervix_connector_rabbitmq_declarations::MAX_MESSAGE_SIZE.name;
 
 #[rstest]
 #[case::mixed_case("Orders.Mixed-01".to_owned())]
@@ -316,7 +321,7 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
     assert_eq!(
         declaration.bounds.waits[1].bound,
         WaitBound::Key {
-            key: DeadlineKey::ConnectTimeout,
+            key: ClientConfigKey::CONNECT_TIMEOUT,
             omitted: OmittedDeadline::Default(DEFAULT_CONNECT_TIMEOUT),
         }
     );
@@ -326,7 +331,7 @@ fn queue_ingestion_declares_current_consumer_modes_and_transport_bounds() {
     );
     assert_eq!(
         declaration.bounds.deadline_keys(),
-        vec![DeadlineKey::ConnectTimeout]
+        vec![ClientConfigKey::CONNECT_TIMEOUT]
     );
 }
 
@@ -369,15 +374,18 @@ fn queue_emission_declares_codec_batches_and_broker_confirmation_modes() {
         RabbitMqQueueIngestor::CAPABILITIES.locator
     );
     assert_eq!(declaration.options, &[]);
-    assert_emitter_envelope(declaration);
+    assert_emitter_envelope(
+        EmitterEntityKind::RabbitMq(RabbitMqEmitterEntity::Queue),
+        declaration,
+    );
     assert_emitter_buffers(declaration.bounds);
     assert_eq!(
         declaration.bounds.deadline_keys(),
-        vec![DeadlineKey::Timeout, DeadlineKey::ConnectTimeout]
+        vec![ClientConfigKey::TIMEOUT, ClientConfigKey::CONNECT_TIMEOUT]
     );
 }
 
-fn assert_emitter_envelope(declaration: EmitterEntityCapabilities) {
+fn assert_emitter_envelope(kind: EmitterEntityKind, declaration: EmitterEntityCapabilities) {
     assert_eq!(
         declaration.envelope,
         &[
@@ -386,8 +394,8 @@ fn assert_emitter_envelope(declaration: EmitterEntityCapabilities) {
             EnvelopeClauseKind::Timestamp,
         ]
     );
-    let properties = declaration
-        .properties
+    let properties = defined_names(ConnectorKind::RabbitMq)
+        .properties_for(kind)
         .iter()
         .map(|property| (property.name, property.ty))
         .collect::<Vec<_>>();
@@ -483,9 +491,12 @@ fn each_entity_declares_what_the_brokers_answers_mean_to_it() {
     );
 
     let queue = IngestorEntityKind::RabbitMq(RabbitMqIngestorEntity::Queue);
-    assert_eq!(queue.external_outcomes(), &[refused_access, not_found]);
+    assert_eq!(
+        IngestorEntityCapabilities::external_outcomes_of(queue),
+        &[refused_access, not_found]
+    );
     let undeclared = IngestorEntityKind::ZeroMq(ZeroMqIngestorEntity::Pull);
-    assert!(undeclared.external_outcomes().is_empty());
+    assert!(IngestorEntityCapabilities::external_outcomes_of(undeclared).is_empty());
 }
 
 #[test]
@@ -518,7 +529,10 @@ fn exchange_emission_declares_its_locator_routing_key_and_the_queue_emitters_con
             example: "ROUTING KEY input.category",
         }
     );
-    assert_emitter_envelope(declaration);
+    assert_emitter_envelope(
+        EmitterEntityKind::RabbitMq(RabbitMqEmitterEntity::Exchange),
+        declaration,
+    );
     assert_emitter_buffers(declaration.bounds);
     assert_eq!(declaration.bounds.waits.len(), queue.bounds.waits.len());
     assert!(
@@ -530,10 +544,11 @@ fn exchange_emission_declares_its_locator_routing_key_and_the_queue_emitters_con
     );
     assert_eq!(
         declaration.bounds.deadline_keys(),
-        vec![DeadlineKey::Timeout, DeadlineKey::ConnectTimeout]
+        vec![ClientConfigKey::TIMEOUT, ClientConfigKey::CONNECT_TIMEOUT]
     );
     assert_eq!(
-        declaration.runtime_capabilities(),
+        declaration
+            .runtime_capabilities(EmitterEntityKind::RabbitMq(RabbitMqEmitterEntity::Exchange)),
         vec![
             RuntimeCapability::Publishing(EmitterPublishingModeKind::NoAck),
             RuntimeCapability::Publishing(EmitterPublishingModeKind::BrokerAck),
@@ -565,8 +580,8 @@ fn exchange_emission_declares_its_locator_routing_key_and_the_queue_emitters_con
             RuntimeCapability::Property { name: "app_id" },
             RuntimeCapability::Property { name: "user_id" },
             RuntimeCapability::ExternalCode,
-            RuntimeCapability::StalledPeer(DeadlineKey::Timeout),
-            RuntimeCapability::StalledPeer(DeadlineKey::ConnectTimeout),
+            RuntimeCapability::StalledPeer(ClientConfigKey::TIMEOUT),
+            RuntimeCapability::StalledPeer(ClientConfigKey::CONNECT_TIMEOUT),
         ]
     );
 }

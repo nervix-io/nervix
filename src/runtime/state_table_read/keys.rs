@@ -777,7 +777,7 @@ impl DividedBranches {
 
     /// The table that lists the branches of partition `unit`. The page has waited until it was
     /// settled, but since then a move can have put another partition in place, or a unit can have
-    /// restored branches that the table may lack.
+    /// got a branch that the table may lack.
     fn view(
         &self,
         runtime: &Runtime,

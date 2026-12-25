@@ -136,9 +136,10 @@ pub use links::MemberLink;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 pub(crate) use links::MemberLinks;
 use outbound_end::wait_for_outbound_connection_end;
-pub use relay::RelaySendProgress;
+pub use relay::{RelaySendProgress, RelayUndecidedRun};
 use relay_owner::{
-    PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
+    PeerRunStanding, PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication,
+    RelayPeerOwner,
 };
 pub(crate) use relay_watermarks::RelayChannelWatermarks;
 pub use stream::IncomingByteStream;

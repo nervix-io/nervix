@@ -26,8 +26,8 @@ use thiserror::Error;
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeadlineKey, DeclaredBounds, DeclaredBuffer,
-        DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+        OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::{connector_emitters, connector_ingestors},
@@ -37,25 +37,26 @@ use super::{
     },
 };
 use crate::{
-    AcknowledgementConfirmation, BatchUnavailability, ByteSizeUnit, ClientName, ConnectorKind,
-    DeclaredDelivery, DeclaredPolls, DeclaredQuiesce, DomainClockPeriod, EmitterBatchLegality,
-    EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
-    EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EndpointIngestMode,
-    EndpointName, EndpointType, FirstPoll, HeaderLayout, HeaderModel, HttpApplicationHeaders,
-    HttpHeaderName, HttpHeaderValue, IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration,
-    IngestorDrive, IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution,
-    IngestorHostPolicy, IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType,
-    IngestorReference, IngestorReferenceKind, NodeResolverUse, OptionChoice, OptionDeclaration,
-    OptionForm, OptionPresence, OptionValue, PayloadSizeLimit, PollIntakeBatch, PositionClass,
+    AcknowledgementConfirmation, BatchUnavailability, ByteSizeUnit, ClientConfigKey, ClientName,
+    ConnectorKind, DeclaredDelivery, DeclaredPolls, DeclaredQuiesce, DomainClockPeriod,
+    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
+    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
+    EndpointIngestMode, EndpointName, EndpointType, FirstPoll, HeaderLayout, HeaderModel,
+    HttpApplicationHeaders, HttpHeaderName, HttpHeaderValue, IngestAcknowledgement,
+    IngestQuiesceMode, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
+    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
+    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
+    NodeResolverUse, OptionChoice, OptionDeclaration, OptionForm, OptionPresence, OptionValue,
+    PayloadSizeLimit, PollIntakeBatch, PositionClass,
 };
 
-configured_client!(Http: request_limit, config CLIENT_CONFIG, CreateClientHttp => HttpConfigEntry);
+configured_client!(Http: request_limit, CreateClientHttp => HttpConfigEntry);
 
-/// The HTTP client's declared transport rules. The CONFIG schema below names the settings that
-/// opt into redirects or a proxy.
+/// The HTTP client's declared transport rules. The CONFIG schema names the settings that opt into
+/// redirects or a proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpTransportContract {
-    pub timeout: DeadlineKey,
+    pub timeout: ClientConfigKey,
     pub redirect_limit_without_opt_in: usize,
     pub redirect_limit_with_opt_in: usize,
     pub reads_environment_proxy: bool,
@@ -65,7 +66,7 @@ pub struct HttpTransportContract {
 
 impl CreateClientHttp {
     pub const TRANSPORT: HttpTransportContract = HttpTransportContract {
-        timeout: DeadlineKey::Timeout,
+        timeout: ClientConfigKey::TIMEOUT,
         redirect_limit_without_opt_in: 0,
         redirect_limit_with_opt_in: 10,
         reads_environment_proxy: false,
@@ -73,35 +74,6 @@ impl CreateClientHttp {
         tls_identity_requires_pair: true,
     };
 }
-
-/// The prefix of the secret keys an operator names on an HTTP client. A polled request's header
-/// reads one by its whole key.
-pub const HTTP_CLIENT_SECRET_KEY_PREFIX: &str = "secret.";
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
-    ClientConfigSchema::new(
-        &[
-            K::required("endpoint", V::Url(&["http", "https"])),
-            K::optional("follow_redirects", V::Boolean),
-            K::HTTP2_CONNECTION_WINDOW,
-            K::HTTP2_STREAM_WINDOW,
-            // How long the body of an answer may stay silent while a poll, or an emitter whose arms
-            // test it, waits for its next bytes. A poll whose codec reads its answer value by value
-            // requires it.
-            K::IDLE_TIMEOUT,
-            K::optional("proxy", V::Url(&["http", "https"])),
-            K::required("timeout_ms", V::Milliseconds),
-            K::TLS_CA,
-            K::TLS_CERT,
-            K::TLS_KEY,
-        ],
-        &[],
-        &[],
-    )
-    .with_secret_keys(HTTP_CLIENT_SECRET_KEY_PREFIX)
-};
 
 /// The clause that bounds what a polling request reads of its response body.
 pub const HTTP_MAX_BODY_SIZE_CLAUSE: &str = "MAX BODY SIZE";
@@ -281,7 +253,7 @@ impl HttpRequestIngestor {
             return Ok(());
         }
         // A client configuration holds a few keys, each of them written in its statement.
-        let idle = DeadlineKey::IdleTimeout.key();
+        let idle = ClientConfigKey::IDLE_TIMEOUT.name;
         if client.config.global.iter().any(|entry| entry.key == idle) {
             return Ok(());
         }
@@ -345,7 +317,7 @@ impl HttpRequestHeader {
         match &self.value {
             HttpRequestHeaderValue::Literal(value) => Some(value.as_str()),
             HttpRequestHeaderValue::ClientSecret(key) => {
-                if !CLIENT_CONFIG.is_secret(key) {
+                if !CreateClientHttp::<u64>::DECLARATION.config.is_secret(key) {
                     return None;
                 }
                 let value = &client?
@@ -384,7 +356,7 @@ impl HttpRequestHeader {
                 client: client.name.clone(),
             }));
         };
-        if !CLIENT_CONFIG.is_secret(key) {
+        if !CreateClientHttp::<u64>::DECLARATION.config.is_secret(key) {
             return Err(Report::new(HttpRequestHeadersError::NotSecret {
                 name: self.name.clone(),
                 key: key.clone(),
@@ -464,7 +436,7 @@ const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
                    each response, up to the final response's head with a codec that reads the \
                    body value by value, and the whole body with one that reads it whole",
             bound: WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Required,
             },
         },
@@ -472,14 +444,14 @@ const HTTP_REQUEST_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
             wait: "each next bytes of a body read value by value, not counting time Nervix is not \
                    reading",
             bound: WaitBound::Key {
-                key: DeadlineKey::IdleTimeout,
+                key: ClientConfigKey::IDLE_TIMEOUT,
                 omitted: OmittedDeadline::Required,
             },
         },
         DeclaredWait {
             wait: "each next bytes of a body read whole",
             bound: WaitBound::Key {
-                key: DeadlineKey::IdleTimeout,
+                key: ClientConfigKey::IDLE_TIMEOUT,
                 omitted: OmittedDeadline::Derived("what is left of timeout_ms bounds it"),
             },
         },
@@ -606,14 +578,14 @@ const HTTP_REQUEST_EMITTER_BOUNDS: DeclaredBounds = DeclaredBounds {
                    left after it, the proxy's TLS and tunnel, TLS, writing it, its final response \
                    headers, and the body of an answer the ON RESPONSE arms test",
             bound: WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Required,
             },
         },
         DeclaredWait {
             wait: "each next bytes of the body of an answer the ON RESPONSE arms test",
             bound: WaitBound::Key {
-                key: DeadlineKey::IdleTimeout,
+                key: ClientConfigKey::IDLE_TIMEOUT,
                 omitted: OmittedDeadline::Derived("what is left of timeout_ms bounds it"),
             },
         },
@@ -1032,7 +1004,6 @@ impl EmitterDeclaration for HttpRequestEmitter {
             },
         ],
         envelope: &[],
-        properties: &[],
         external_code: Some(crate::ExternalCodeDeclaration {
             space: "the HTTP status, or the service's own code where an arm takes it from the body",
             form: "three decimal digits, or the service's own text of at most 128 bytes",
@@ -1600,19 +1571,20 @@ mod tests {
     /// client that sets it in `INGESTOR` is refused naming the block it belongs in.
     #[test]
     fn idle_timeout_ms_is_a_setting_every_use_of_the_client_shares() {
+        let schema = CreateClientHttp::<u64>::DECLARATION.config;
         let idle = ClientConfigEntry {
             key: "idle_timeout_ms".to_string(),
             value: "1000".to_string(),
         };
         let mut shared = client(&[]);
         shared.config.global.push(idle.clone());
-        CLIENT_CONFIG
+        schema
             .validate_blocks(ConnectorKind::Http, &shared.config)
             .assured("idle_timeout_ms is written in CONFIG");
 
         let mut misplaced = client(&[]);
         misplaced.config.ingestor = Some(vec![idle]);
-        let refusal = CLIENT_CONFIG
+        let refusal = schema
             .validate_blocks(ConnectorKind::Http, &misplaced.config)
             .expect_err("idle_timeout_ms no longer belongs to the INGESTOR block");
         assert!(matches!(

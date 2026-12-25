@@ -19,16 +19,23 @@ use std::pin::pin;
 
 use futures_util::FutureExt as _;
 use meticulous::ResultExt as _;
-use nervix_models::ResolvedParametrizerPartitions;
+use nervix_models::{ParametrizerPartitionEpoch, ResolvedParametrizerPartitions};
 use nervix_primitives::{sync::Notify, time::timeout};
 use nonzero_ext::nonzero;
 
 use super::*;
 use crate::runtime::{
     parametrizer_partition::{
-        TestBranchPartition, follower_tests::HANG_GUARD, test_table_view, tests::tenant,
+        TestBranchPartition,
+        follower_tests::HANG_GUARD,
+        test_table_view,
+        tests::tenant,
+        transition_tests::{changed_epoch, direct},
     },
-    test_fixtures::{SilentOwner, domain, install_unpaced_test_domain, named},
+    test_fixtures::{
+        SilentOwner, domain, install_unpaced_test_domain, named,
+        scheduled_domains::scheduled_repartitioning, test_event_relays, test_execution_revision,
+    },
 };
 
 /// The unit whose claims these tests ask about. The change from four partitions to eight brings it
@@ -146,6 +153,16 @@ impl ClaimantsNode {
         let entry = self.partition.service.view.load().entry(&tenant(name))?;
         Some(entry.witnessed)
     }
+}
+
+/// A plan in which `owner` owns the claimant's partition in the epoch `number`.
+fn plan_with_the_partition_on(owner: &str, number: PartitionEpochNumber) -> Arc<ExecutionRevision> {
+    let epoch = ParametrizerPartitionEpoch {
+        number,
+        ..changed_epoch(direct(4), direct(8))
+    };
+    let plan = scheduled_repartitioning(&domain("default"), &epoch, owner, []);
+    ExecutionRevision::from_scheduled(&plan).assured("the fixture schedules a complete revision")
 }
 
 /// What the unit's node says about a claim of tenant `name` in [`LIFETIME`].
@@ -366,4 +383,43 @@ async fn nobody_waits_for_the_word_of_an_owner_the_node_no_longer_follows() {
         .await
         .expect("the partition's next service ends the wait");
     assert_eq!(prior_claim(&at_read, "beta"), PriorClaim::Possible);
+}
+
+/// A plan that installs the partition anew can have to wait for the unit before it installs
+/// anything, and the unit hands no branch over before it restored them all. So the owner's word is
+/// not worth waiting for from the moment the plan begins. A plan that fails leaves the partition as
+/// it is, and then the word counts again.
+#[nervix_primitives::test]
+async fn nobody_waits_for_the_word_of_an_owner_a_plan_is_about_to_replace() {
+    let node = ClaimantsNode::listing(&["acme"]).await;
+    let at_read = node.read_lifecycle();
+    let epoch = node.transition.epoch;
+
+    let unchanged = plan_with_the_partition_on("node-2", epoch);
+    let begun = node.runtime.abandon_tables_replaced_by(&unchanged);
+    assert!(at_read.until_answered().now_or_never().is_none());
+    assert_eq!(
+        prior_claim(&at_read, "beta"),
+        PriorClaim::Unanswered,
+        "the plan leaves the partition as it is"
+    );
+    drop(begun);
+
+    let without_it = test_execution_revision(&domain("default"), test_event_relays(&["orders"]));
+    for plan in [
+        plan_with_the_partition_on("node-3", epoch),
+        plan_with_the_partition_on("node-2", epoch.next()),
+        without_it,
+    ] {
+        let mut answered = pin!(at_read.until_answered());
+        assert!(answered.as_mut().now_or_never().is_none());
+        let begun = node.runtime.abandon_tables_replaced_by(&plan);
+        timeout(HANG_GUARD, answered)
+            .await
+            .expect("a plan that replaces the partition ends the wait as it begins");
+        assert_eq!(prior_claim(&at_read, "beta"), PriorClaim::Possible);
+
+        drop(begun);
+        assert_eq!(prior_claim(&at_read, "beta"), PriorClaim::Unanswered);
+    }
 }
