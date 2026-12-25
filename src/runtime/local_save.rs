@@ -987,7 +987,7 @@ mod tests {
                 let record = RecordInMotion::run(&installing, &installed);
                 match ended {
                     ApplicationEnd::Applied => installing.record_applied_runtime_revision(1, []),
-                    ApplicationEnd::Failed => installing.record_failed_runtime_application(),
+                    ApplicationEnd::Failed => installing.record_failed_runtime_application(1),
                 }
                 Some(record)
             });

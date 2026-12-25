@@ -68,15 +68,29 @@ impl TestBranchPartition {
         let owner = guard
             .as_mut()
             .expect("the test partition is owned by this node");
-        let placed = owner.place(key.clone(), at);
+        let ordered = owner
+            .table
+            .ordered(key.clone())
+            .expect("a test key names one tenant");
+        let placed = owner.place(ordered, at);
         if let Some(publication) = &placed.publication {
             assert!(
-                self.service.publish(publication),
-                "the owner's decision applies to the table it publishes"
+                self.service.publish_own(owner, publication),
+                "the view of a test partition misses no decision"
             );
         }
         placed.incarnation
     }
+}
+
+/// The order of the keys a test partition holds: one text field, `tenant`.
+pub(in crate::runtime) fn tenant_order() -> BranchKeyOrder {
+    BranchKeyOrder::of(&[nervix_models::SchemaField {
+        name: nervix_models::FieldName::parse("tenant").expect("valid test field"),
+        ty: nervix_models::ParseAsType::String,
+        optional: false,
+        sensitive: false,
+    }])
 }
 
 pub(in crate::runtime) fn test_table_view(
@@ -85,6 +99,7 @@ pub(in crate::runtime) fn test_table_view(
     branches: impl IntoIterator<Item = (BranchKey, u64)>,
 ) -> BranchTableView {
     BranchTableView::replace_from_wire(
+        tenant_order(),
         owner,
         version,
         branches
@@ -187,6 +202,7 @@ impl Runtime {
             registry,
             owner,
             RelayPartitioning::Whole,
+            tenant_order(),
             1,
             freeze,
         );

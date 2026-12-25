@@ -32,7 +32,7 @@ use strum::IntoEnumIterator as _;
 use thiserror::Error;
 
 use crate::{
-    application::observation::state_table_plan::{plan_direct_lookup, unknown_table_detail},
+    application::observation::state_table_plan::{plan_partition_lookup, unknown_table_detail},
     registry::{ExecutionRevisionError, OwnedModels},
 };
 
@@ -391,10 +391,10 @@ impl StateChangeTarget {
             None => &ResolvedParametrization::Unparametrized,
         };
         let transition = self.partition_transition(&domain.schedule);
-        let lookup = plan_direct_lookup(condition, parametrization, transition.is_some());
+        let lookup = plan_partition_lookup(condition, parametrization, transition.is_some());
         let mut holders = Vec::new();
         for unit in placement.units.keys().copied() {
-            if lookup.is_empty() || !lookup.partition.matches_unit(unit) {
+            if !lookup.matches_unit(unit) {
                 units.excluded.push(unit);
                 continue;
             }

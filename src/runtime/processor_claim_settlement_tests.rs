@@ -29,7 +29,7 @@ use nervix_interconnect::{
 use nervix_models::{
     DomainStatus, KeyVisit, ParametrizerPartitionEpoch, ParametrizerPartitions,
     PartitionEpochNumber, ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain,
-    StateInspectionBranchSelection, UnitPartitionCounts,
+    UnitPartitionCounts,
 };
 
 use super::*;
@@ -641,7 +641,7 @@ impl RepartitionedUnit {
         .await
         .expect("the save of the lifecycle that names the claimed key waits for its room");
         let branches = processor
-            .inspected_branches(StateInspectionBranchSelection::All)
+            .inspected_branches()
             .await
             .expect("a unit whose claim waits for a stored lifecycle names its branches");
         assert!(
@@ -1888,7 +1888,7 @@ async fn a_unit_keeps_the_branch_of_a_waiting_claim_that_its_table_does_not_name
     let running = timeout(WAIT, async {
         loop {
             let running = processor
-                .inspected_branches(StateInspectionBranchSelection::All)
+                .inspected_branches()
                 .await
                 .expect("a unit that restored its branches names those it runs");
             if !running.contains(&Some(zeta.clone())) {

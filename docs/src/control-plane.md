@@ -199,6 +199,8 @@ others keep running and changing their graphs without it:
 - **Backups.** A [backup](./backup-and-restore.md) asks only the nodes that own state of its domain in
   the committed schedule. This node is given no work, so a healthy domain is backed up without it.
   While the schedule still places state of the domain on it, its refusal fails the backup.
+- **State reads.** A [read of the state](state-inspection.md#refusals) of a unit this node still
+  owns is refused as `owner_unavailable` until the unit has moved.
 - **Leadership.** It still votes, so an election can make it the leader. A leader without graphs
   moves no work and answers a committed change of a graph as failed, so it asks the voters to elect
   another node: the first in name order that is live, is not stopping and has reported that it runs

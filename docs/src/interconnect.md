@@ -711,7 +711,11 @@ The fingerprint also covers [state change runs](#state-change-runs): the change 
 its condition and the `SET` list of an update, the branches it visits, its end with its counts, failed
 branches and visited keys, and the start of the holding unit that a claimed key's release names.
 
-The fingerprint also covers bounded entity labels on configuration Models and the typed label edits retained in transactions, with their committed acceptance limits. It identifies the combined label, inferencer-description, inferencer state page, listener-capability, licensing stop-gate, licensing transition (a quota reduction or a removed capability), node-record and inherited partition-topology contract; metadata-only edits preserve the execution and state identities those reports observe.
+The fingerprint also covers bounded entity labels on configuration Models and the typed label edits
+retained in transactions, with their committed acceptance limits. It identifies the combined label,
+inferencer-description, state table page, listener-capability, licensing stop-gate, licensing
+transition (a quota reduction or a removed capability), node-record and inherited partition-topology
+contract; metadata-only edits preserve the execution and state identities those reports observe.
 
 The fingerprint includes the Prometheus endpoint kind in archived configuration Models.
 All nodes in a running cluster use one current wire contract. A fixed fingerprint covers the set of
@@ -786,9 +790,10 @@ Checkpoint descriptions, branch catalogs and announcements, fetch requests, repl
 acknowledgements, and Kafka offset stream headers carry the committed owner history with the local
 revision. Receivers compare the pair in that order and reject a fetch or acknowledgement from a
 different history. A larger local number alone cannot make a former owner's copy current.
-The current fingerprint also covers materialized inspection page requests and their typed
-descriptors, so checkpoint identity and inspection operations advance as one wire contract. It also
-covers processor state pages whose sections name every one of their bounded bodies, the drain
+The current fingerprint also covers the state table page request with the positions, copies and
+typed descriptor of its answer, and the count and key catalog requests of a description with the
+committed state they were planned by, so checkpoint identity and inspection operations advance as
+one wire contract. It also covers the drain
 exchange's questions with their progress and answers, among them the drop report's revision bounds
 and its answers with the kinds of discarded work, and a stopping node's view with its
 acknowledgements on their way, the recorded
@@ -814,7 +819,7 @@ typed `payload` expression scope, the `list_range` call that selects consecutive
 the ordered `ON RESPONSE` arms of HTTP poll ingestors and emitters, with the body condition and code
 program of each, the `RESPONSE FORMAT` and `MAX RESPONSE SIZE` they read a body in and the required
 `ANY` action,
-typed materialized relay inspection, ingestor read interactions,
+typed state inspection, ingestor read interactions,
 corridor/domain-wide placement coverage, pace-only domain configuration, exact partition/instance
 relocation selections, ingestor acknowledgement and connector lifecycle observations, and the current
 transaction operation and commit-step alternatives, durable licensing rotation/release effects and
@@ -851,7 +856,7 @@ scratch; the unit representation does not add alignment padding to unrelated rel
 Inherited branch keys carry their immutable external coordinate, partition epoch and actual unit
 alongside their fields. Direct keys carry their fields without an origin. Fingerprints identify
 the fields in either case; claim censuses carry origin witnesses to select the authoritative copy
-across retained units. Materialized page requests and WASM checkpoint inspection and reset targets
+across retained units. State table page requests and WASM checkpoint inspection and reset targets
 retain the concrete unit because hashing inherited key fields cannot locate its state. These shapes
 and the atomic partition-topology consensus update share the current wire fingerprint.
 
@@ -887,6 +892,18 @@ follows its declared wait, skip or default policy; a newly published revision is
 for as long as the owner keeps replacing it. Neither the description nor an opening has a deadline
 of its own: each waits for the owner for as long as the owner lives
 ([Liveness And Deadlines](#liveness-and-deadlines)).
+
+A stream request can name how long it may wait for others at its receiver. The
+`x-nervix-stream-wait-nanos` request header carries what is left of that time, in nanoseconds, when
+the request is sent, and the receiver counts it from the request's arrival. Waiting for memory to
+read the request in uses it up, and so does whatever the request's handler waits for, which learns
+the time from its `RequestContext`. A receiver that has nothing to answer with once the time is over
+says so with the status `408` and nothing else. That answer takes no memory on either node, so no
+full memory class can hold it back, and the requester reports it as `DeadlinePassed`. A receiver
+that has something to answer with by then is not cut off. The requester reads the text of a refusal
+within the same time, and a refusal whose text finds no room stands without it. The header and the
+status are part of the current wire fingerprint. A request that waits for an inbound slot of its
+receiver names no time, because the receiver would count it only once the request has the slot.
 
 Relay metadata uses the same validated control encoding, while relay bodies remain Arrow IPC from
 the source relay to the destination runtime. Bulk operations transfer opaque byte chunks and let
@@ -1180,22 +1197,22 @@ still receives grants and admission beside it, and cancelling the held batch ret
 reservation once the application drops the batch. Once the application has decoded a batch, it keeps
 only the batch's body and decoded columns charged while its runtime takes the batch in.
 
-Every pool encodes and decodes its frames the same way, management, commands, replication, relay
-and bulk alike. An encoding or decoding job whose charge is at most 64 KiB runs at once on the async
+Every pool encodes and decodes its frames the same way, management, commands, replication, relay and
+bulk alike. An encoding or decoding job whose charge is at most 64 KiB runs at once on the async
 worker that serves the frame, and a larger one waits for a data-path permit, behind the jobs that
-asked before it, and runs on a protected blocking thread
-([Where CPU Work Runs](./execution-primitives.md#where-cpu-work-runs)). The one exception is a
-[state inspection](./state-inspection.md)'s page stream: an inspection answers a statement, so the
-owner's encoding of its descriptor, Arrow bodies and resident container, and the reader's decoding of
-them, wait for the control permit instead, and a page never waits behind the data work whose state
-it reads. Nothing else on the interconnect takes the control semaphore, so no other frame waits
-behind a compile. A typed request runs several jobs
-in turn, encoding its payload and envelope and later decoding the response. Held data-path permits
-hold each large one back until one frees, the request's own jobs as well as its answer's: the
-executor's semaphores are backpressure on the node's resources, never a reason to refuse a frame.
-Heartbeats, votes, acknowledgements, hellos and other small frames run at once, so they never wait
-for a permit. The caller's reset, the connection's end and a deadline the caller named end every
-wait, and a request that fails at one of its later stages fails with `RequestError::Transport`.
+asked before it, and runs on a protected blocking thread ([Where CPU Work
+Runs](./execution-primitives.md#where-cpu-work-runs)). The one exception is a [state
+inspection](./state-inspection.md)'s page stream: an inspection answers a statement, so the owner's
+encoding of its descriptor and Arrow bodies, and the reader's decoding of them, wait for the control
+permit instead, and a page never waits behind the data work whose state it reads. Nothing else on
+the interconnect takes the control semaphore, so no other frame waits behind a compile. A typed
+request runs several jobs in turn, encoding its payload and envelope and later decoding the
+response. Held data-path permits hold each large one back until one frees, the request's own jobs as
+well as its answer's: the executor's semaphores are backpressure on the node's resources, never a
+reason to refuse a frame. Heartbeats, votes, acknowledgements, hellos and other small frames run at
+once, so they never wait for a permit. The caller's reset, the connection's end and a deadline the
+caller named end every wait, and a request that fails at one of its later stages fails with
+`RequestError::Transport`.
 
 Every frame between nodes therefore waits for its place and its room, in both directions. What
 differs between protocols is what ends a wait: an answer waits until the exchange it answers ends,
@@ -1547,16 +1564,15 @@ Availability](#application-health-and-availability) describes. A connection that
 stream it carried. Membership decides that a peer left: a typed request that requires a live target
 ends as `TargetLeft` when its target leaves the published live set, and so does the opening of a
 stream, whether it still waits for a connection, a stream slot or the peer's answer. A stream that
-opened ends with its connection. A departed or replaced owner
-is replaced by failover, whose route change ends the deliveries and streams that named it, including
-a delivery still asking that owner what became of its batch once this node's own probes cannot reach
-the owner ([Cancellation And Branch Changes](#cancellation-and-branch-changes)). A
-stopping node goes on judging its peers until its runtime has stopped, so whatever its runtime's
-stop still waits for ends as it would while the node serves
-([Terminal Teardown](./shutdown.md#terminal-teardown)).
-Connection setup, the one exchange that runs before a connection exists to watch, keeps its
-five-second budget covering DNS, TCP, TLS, HTTP/2 and connection binding; refusing a connection
-during binding is part of setting it up and uses the same budget.
+opened ends with its connection. A departed or replaced owner is replaced by failover, whose route
+change ends the deliveries and streams that named it, including a delivery still asking that owner
+what became of its batch once this node's own probes cannot reach the owner ([Cancellation And
+Branch Changes](#cancellation-and-branch-changes)). A stopping node goes on judging its peers until
+its runtime has stopped, so whatever its runtime's stop still waits for ends as it would while the
+node serves ([Terminal Teardown](./shutdown.md#terminal-teardown)). Connection setup, the one
+exchange that runs before a connection exists to watch, keeps its five-second budget covering DNS,
+TCP, TLS, HTTP/2 and connection binding; refusing a connection during binding is part of setting it
+up and uses the same budget.
 
 Nothing above that decides it again. An exchange with a peer whose connection lives, a typed
 request, a streamed response, a duplex frame, a relay grant, body, status or cancellation, an
@@ -1580,10 +1596,16 @@ which of three kinds it is:
   node's Raft settings, and a liveness probe's.
 
 Such a deadline bounds the whole exchange, waiting for a slot or a window included, and an exchange
-that passes it fails as `DeadlinePassed`, naming the kind. A planned change of a connection, a
-certificate rotation or expiry, or a peer's departure, drains the streams the connection carries
-until they end and cuts none of them. Only a node's terminal teardown bounds that drain, by its
-task grace period: the transport closes whatever remains once it passes.
+that passes it fails as `DeadlinePassed`, naming the kind. A [state table
+read](#state-table-page-operation) names its deadline for less, through
+`Transport::request_stream_waiting_until`: only what the request waits for while nothing answers it
+ends there. That is a free stream with its receive window and memory to write the request in, and
+[at its owner](#wire-contract-and-payloads) memory to read it in and whatever the page waits for.
+Giving up then loses nothing, because nothing has been looked at. An owner that has something to
+answer with is waited for as long as it lives. A planned change of a connection, a certificate
+rotation or expiry, or a peer's departure, drains the streams the connection carries until they end
+and cuts none of them. Only a node's terminal teardown bounds that drain, by its task grace period:
+the transport closes whatever remains once it passes.
 
 ### The Link To Each Member
 
@@ -2545,7 +2567,11 @@ otherwise after the node took the complete table as above. The request makes the
 it was none. It travels on a shared command slot, because its answer can wait for what the owner
 tells its followers. For the same reason the answer shows that no round is still telling them about
 a branch the asking node's table names, so a unit asks as well before it [offers a key to another
-unit](data-plane-concurrency.md#keys-whose-records-never-arrive).
+unit](data-plane-concurrency.md#keys-whose-records-never-arrive). While a unit that restored branches
+needs the answer, a page of a [state
+read](./state-inspection.md#when-the-schedule-changes-during-a-reply) or a [state
+change](./data-plane-concurrency.md#state-changes) that waits to list the partition's branches shares
+the same question.
 
 A live node may hold no part of the partition although the schedule names it, because it [could not
 build the committed graphs](control-plane.md#a-node-that-runs-no-graph) and runs none. It answers the
@@ -2565,7 +2591,10 @@ takes back news that reached the follower while it was reading. The follower the
 fails if the owner has moved past the revision it had announced. Each page uses at most half of the
 configured command payload limit; the other half covers the enclosing reply and its accounting. The
 owner serves these pages without taking its placement lock, so it can answer while waiting for the
-node to finish.
+node to finish. A follower also reads them without any news. A page of a [state
+read](./state-inspection.md#when-the-schedule-changes-during-a-reply) and a [state
+change](./data-plane-concurrency.md#state-changes) ask for the table they wait for, because the
+owner of a quiet partition would send it only with its next scan or snapshot.
 
 Activity reports distinguish entry-point input, processor input, generator input and a
 generator's own output; the last does not refresh TTL. The protocol also carries drain decisions,
@@ -4047,7 +4076,8 @@ observations the [command barrier](./command-completion.md#all-live-node-barrier
 keeps its command deadline, which bounds its whole wait and is its only timer: a slow live peer
 costs the barrier latency, and liveness ends a request to a peer that is gone. A node that waits in
 the background for [another node's part](./command-completion.md#waiting-for-another-nodes-part) of
-a revision follows the same observations with no deadline.
+a revision follows the same observations with no deadline. So does a description that waits for the
+owner of a [unit it counts](#state-count-operations).
 
 Command completion reads the leader's effective availability view through the
 `application_completion_peers` management progress request. The response names the leader's
@@ -4443,69 +4473,147 @@ equal values. The interconnect simulation qualifies this encoding and catch-up d
 partition over the real transport, without claiming whole-node Raft or Fjall crash simulation.
 [Node Settings](node-settings.md#committed-parameter-changes) owns policy application.
 
-## Materialized Inspection Page Operation
+## State Table Page Operation
 
-[State Inspection](./state-inspection.md) describes the read these three page operations serve:
-the coordinator, its routing to unit owners, the envelope it assembles and its refusals.
+[State Inspection](./state-inspection.md) describes the read this operation serves: the order of its
+rows, the coordinator that asks one unit after another, the reply it assembles and its refusals.
 
-The native owner-page descriptor carries the typed resident-state counts alongside the logical
-row and byte counts. It sends two byte totals for each unit. The owner measures full Arrow
-backing allocations before the page crosses the wire, so row slicing or the page limit leaves
-these totals unchanged.
+`read_state_table_page` is a process-targeted Bulk stream request on the Snapshot subquota. It asks
+the owner of one execution unit for the next rows of one state table, whichever kind of node keeps
+the table. The request names
 
-`read_materialized_state_page` is a process-targeted Bulk stream request using the Snapshot
-subquota. It names domain, relay, execution unit, committed control revision, schema fingerprint,
-resolved branch selector, optional `WHERE` condition (`Expression`), optional branch/offset
-position, row/byte limits and exact owner process.
-The handler verifies the current control cut, schema, unit owner and target incarnation before
-capturing shared Arrow views. When `where_clause` is present, the owner projects only referenced
-columns, evaluates the compiled predicate over bounded Arrow chunks behind `CpuSemaphore::DataPath`,
-applies `LIMIT` to matching rows, and records `examined_offsets` on the descriptor so the
-coordinator advances continuation cursors by examined rows. Selection, filtering and row/byte bounds
-run on the bounded Bulk executor before transport; source metadata and stored-column lifetimes
-retain their memory admission. The owner
-captures the page and encodes its stream as one attempt within allowances of the state-read,
-restore metadata and bulk classes, starting the bulk share from the room the class has free, up to
-the most the page can take: a charge the page requires and its share has no room for runs the
-attempt again within the share it needed, waited for while it holds nothing. It admits what
-capturing and selecting the page takes before it captures anything, and sets aside, as it selects
-each row, what encoding the row into the page's container adds. The first row is required; every
-later row joins only while the share has room for it now, so the page ends where the share's room
-ends, and its container, digest, descriptor and length are encoded from memory it already holds.
+- the domain, the table (a materialized relay's records, or a processor and one of its tables) and
+  the unit;
+- the committed control revision the read was planned by, the fingerprint of the entity's schema,
+  the partition epoch and the partition count of that plan, and the exact owner process;
+- which copies to read while keys move between partitions, and whether to name every branch the page
+  comes to, so that the reader can compare the copies of several units;
+- the optional `WHERE` condition, as a structured `Expression`;
+- the position to go on from, and the last branch the page may read;
+- the most rows and encoded bytes, and the encoded bytes the reader has free memory for;
+- how long the owner may look for rows once it has something to answer with. How long the page may
+  wait for others before that stands [beside the request](#wire-contract-and-payloads), so that the
+  wait for memory to read the request in counts as well.
+
+The owner checks that it is the process the request names, and waits until it has applied the
+revision the read was planned by. If the state it has applied gives it the unit, with the schema,
+the epoch and the count of the request, it also waits until it has installed the unit as that state
+places it and has the [branch tables](./data-plane-concurrency.md#finding-the-branches) the page
+walks. It waits before it takes any memory, and within the time its page has to wait. Then it
+checks the table, the schema, the epoch, the count and that it runs the unit. A later revision alone
+refuses nothing, since a read asks for the same state under any committed schedule that leaves these
+as they were. When one of them changed and the owner has applied a later revision than the read's,
+it answers `Superseded` with that revision. The reader waits until it has applied it too and [plans
+the read again](./state-inspection.md#when-the-schedule-changes-during-a-reply). A `Superseded` that
+names no later revision than the request's is malformed, because the reader would plan the same read
+again without end. Without a later revision the owner's refusal stands, as `owner_unavailable` or
+`not_ready`, and never as a stale continuation, because only the reader judges its token. An owner
+that finds everything as the read has it reads the page as [Data-Plane
+Concurrency](data-plane-concurrency.md#state-table-reads) describes and encodes its stream, both as
+one attempt within allowances of the state-read, restore metadata and bulk classes. The bulk share
+starts from the room the class has free, up to the most the page can take. A charge the page cannot
+begin without, and that its share has no room for, runs the attempt again within the share it
+needed, waited for while it holds nothing. With each row it takes, the page sets aside what the row
+adds to the reply: its place in the descriptor, the bytes of the body that will carry it, a bit for
+each of its values and list elements that can be null, that body's Arrow framing and the job that
+computes its digest. Once one row lacks a value, a body says of every row whether it has that value,
+so the rows with it count the bit as well. Every column of the table adds to the framing, and
+nothing bounds how many a table has, so the page measures it for the table it reads and estimates
+nothing. A row whose share of that has no room ends the page. The reply is therefore encoded from
+memory the page already holds, and never waits for memory while it holds a body.
 
 The stream has an eight-byte little-endian descriptor length, a bounded typed rkyv descriptor and
-an optional native Arrow snapshot container. A zero-row/count-only page has no body. A body declares
-its exact byte count and SHA-256 digest, how many records its container carries, and the exact
-length of each group's record identity and Arrow column sections. The receiver takes its memory one
-step ahead of what spends it, as it does for a processor page: it reads the descriptor's length,
-admits what the descriptor's bytes and decoded value take, and, once the descriptor is decoded and
-checked, admits the container's exact length and what opening a relay container of the declared
-layout takes, before it reads any of the container. Opening takes the most it holds at once, step
-by step in its own order: the row views, uniqueness table and decoded identities and columns it
-keeps, and what decoding the header, each group's identities and each group's columns borrows for
-that step alone. Each admission holds nothing charged while it waits for room until the read
-deadline; a page the receiver's whole bulk class could never hold is refused at once as
-`reply_too_large`, and one that finds no room before the deadline as `deadline`. The stream copies
-the container straight into the admitted memory, and verifying the digest, which precedes any
-decoding, and opening the container draw only on it. A container that differs from its declared
-layout is refused. The receiver checks schema, fence, generation/revision, row count, returned
-offset and last branch against the descriptor, and the opened rows keep their share of the
-admitted memory until they are presented. A typed refusal carries no body. Chunks share charged backing bytes
-and obey the ordinary Bulk chunk bound. No operator payload crosses the interconnect as Row frames
-or row maps; the coordinator uses the shared Arrow-to-Row writer at the session reporting boundary.
+the rows as native Arrow snapshot sections, in row order and each within the owner's snapshot
+section bound. Rows whose section would pass the bound travel in halves until each part fits. The
+descriptor carries
 
-A `SHOW ... STATE` read opens each page's stream under the read's own deadline, its
-`--state-inspection-read-timeout` (ten seconds by default) counted from when the read began, which the
-exchange carries as its caller's deadline: it bounds stream admission, setup and the owner's answer,
-and an opening that does not complete within it, or that liveness ends, is refused as
-`owner_unavailable`. A processor or materialized page request also carries the time that remains
-of that deadline, and the owner ends its page when that time has passed; it never bounds a page by
-its own `--state-inspection-read-timeout`. A `DESCRIBE` summary's count request carries no remaining time
-and opens with no deadline: it waits for its owner for as long as liveness holds. Other typed requests
-carry no deadline of their own, as [Liveness And Deadlines](#liveness-and-deadlines) states.
-The complete frontend inspection also has that elapsed-time bound. Failed or cancelled reads retain
-no historical cursor or page cache. The existing materialized dependency/generator snapshot request
-and its grouping, confirmation, integrity and admission behavior remain unchanged.
+- the branches of the page in key order, each with its typed key fields and the number of its rows;
+- the position of each row in its branch, one list for the whole page. Kinds with one row per branch
+  have none;
+- how far the owner came: to a position, or to the end of the unit;
+- the exact byte length and SHA-256 digest of each section.
+
+A refusal gives only its reason, without a descriptor or a section. An owner whose time to wait was
+over before it had looked at anything has no page and no refusal: it gives the request back with the
+bare status that says so. That also covers a refusal whose own few bytes found no memory in time, so
+the reader learns the reason when it asks again.
+
+A descriptor travels as one message, so the owner also ends a page before the descriptor would pass
+the class's payload bound. A page whose sections together pass the request's byte bound, or a single
+row whose own section passes the snapshot section bound, is refused as `reply_too_large`. No
+operator payload crosses the interconnect as Row frames or row maps; the reader writes Row frames at
+the session reporting boundary.
+
+The reader takes its memory one step ahead of what spends it. It reads the descriptor's length and
+admits what the descriptor's bytes and decoded value take. Once the descriptor is decoded, it checks
+it against the request: no more rows than it asked for; a position for each row, of the kind the
+table names its rows by and in ascending order within each branch; one row at most for a branch of a
+kind that keeps one; a branch without rows only when it asked for every branch; and a position the
+read has not come to before, since a read that asked again from the same position would never end.
+Then it admits everything the sections take on its node, each section's exact length and its
+decoder's charge, before it reads any of them. Each admission holds nothing charged while it waits
+for room. It may wait as long as the read's time limit, counted from when it begins to wait: the
+owner may have looked for rows until the reply's time was over, and what it found is not given up
+for memory that others hold only for a moment. A page the reader's whole bulk class could never hold
+is refused at once as `reply_too_large`. One that finds no room in that time counts as a page that
+has looked at nothing, so the reply ends with what it has. Receiving and decoding then draw only on
+that memory: the stream copies its bytes straight into it in exact lengths, every digest is verified
+before its section is decoded, each section is decoded with exactly the fields the reader's own
+committed schedule gives the table, and the decoded rows keep the memory until they are presented.
+When the reader writes them as Row frames, it also holds the branches to the order of their keys,
+the first row to one behind the place the read goes on from, and the end of the page to one that no
+row lies behind. A page that breaks one of these rules is malformed, and the read is refused.
+
+The reader names one end for everything the page waits for before it has looked at anything: a free
+stream to the owner, memory to write the request in, memory at the owner to read it in, and whatever
+the page itself waits for there. It builds the request only once it has the stream, so the request
+carries the time that is left by then. Say other work holds all of the owner's bulk memory for a
+minute. The owner then cannot even read the request, and still gives it back in time, because that
+answer needs no memory.
+
+Nothing cuts off a page that has looked at something. The owner ends it by the time the request
+gives it for looking, though encoding the answer can still wait for a processor permit, and the
+stream is received without a deadline. So only the owner's end, which liveness and membership
+report, leaves a request unanswered, and the read is then refused as `owner_unavailable`. A reader
+that is told to stop waiting resets the stream, which ends the owner's work for it.
+
+A reader whose request has waited in vain asks its [link](#the-link-to-each-member) to the owner.
+With a connection, the page counts as one that has looked at nothing, and the next reply asks for it
+again. Without one, the read is refused as `owner_unavailable`. A read that fails or is cancelled
+leaves nothing behind: neither side keeps a cursor or a page between two requests.
+
+## State Count Operations
+
+A `DESCRIBE` summary counts the state of a unit and reads none of its rows. Its three operations are
+process-targeted typed requests in the Bulk class, on the Snapshot subquota, without a deadline of
+their own, as [Liveness And Deadlines](#liveness-and-deadlines) states: the serving node waits for
+an owner for as long as it lives.
+
+`count_processor_state` counts one unit of a deduplicator, reorderer, correlator or window
+processor, and `count_materialized_state` one unit of a materialized relay. Each names the domain,
+the entity, the unit, the exact owner process and what the committed state the summary was planned
+by says: its control revision, the fingerprint of the entity's schema, the partition epoch and the
+partition count. An answer carries the complete counts: branches, rows, logical bytes and, for the
+kinds that measure it, resident memory. The owner measures full Arrow backing allocations, so a
+shared allocation counts once however many rows refer to it.
+
+The owner answers `owner_unavailable` when the unit runs elsewhere, and `not_ready` until it has
+applied the revision and installed the unit as the state it has applied places it. A later revision
+serves as well, since the unit keeps the same branches under it, unless the schema, the epoch or the
+count is another one. That is `not_ready` too. A serving node that is answered `not_ready` waits,
+holding neither memory nor a stream, until the owner has prepared the revision, and then asks once
+more. The second answer stands. The wait follows the owner's [application
+progress](#application-progress) with no deadline, and ends early when the owner failed to prepare
+the revision or left the live set.
+
+While the partitions of a materialized relay move, `read_materialized_key_catalog` first asks each
+unit for the fingerprints of the keys it holds, up to the memory the serving node keeps for them. A
+key that an external system placed comes with the origin it was admitted under. A unit can hold keys
+with and without one, while the partitions change from one kind to the other, and names them in one
+catalog.
+The serving node chooses one copy of each key, and each count then carries the catalog its unit
+named and the keys whose copy another unit counts. A unit that holds other keys by then answers
+`not_ready`.
 
 ## Declared Transport Policy
 
@@ -4582,89 +4690,9 @@ captured, and from the installed committed `REMOTE_RELAY_TOTAL_TIMEOUT` for an o
 membership and for the sweep's cadence; installing a revision wakes the sweep. A grant lives for its
 delivery's admission bound, a progress report waits for its connection like any other send, and a
 sender asks a receiver to cancel an abandoned delivery again, after the transport's retry
-back-off, until the receiver answers or that delivery's retention passes. Admission lifetime, row acknowledgements, cancellation choice and watermark
-ordering retain their existing owners and guarantees.
-## Processor State Page Operation
-
-`read_processor_state_page` is the process-targeted Bulk stream request, on the Snapshot subquota,
-that reads one execution unit of a stateful processor from the
-unit's owner. It names the domain, the processor's kind and name, the execution unit, the committed
-control revision, the schema fingerprint, the resolved branch selector, optional target `table`
-(`ProcessorStateSection`), optional `WHERE` condition (`Expression`), the optional branch/offset
-position, the row and byte limits and the exact owner process. When `table` and `where_clause` are
-present, the owner projects only the requested table's referenced columns, evaluates the predicate
-behind `CpuSemaphore::DataPath`, counts `LIMIT` against matching rows, and reports
-`examined_offsets` on the descriptor. The handler verifies the control
-cut, the kind, the schema, the unit owner and the target incarnation, then asks the unit's branch
-tasks for bounded copies, as [Data-Plane
-Concurrency](data-plane-concurrency.md#processor-state-inspection-requests) describes, and gathers
-the returned rows into Arrow columns on the bounded Bulk executor. Deduplicator and window reads
-capture published generations instead of asking branch tasks. Inferencer pages retain the current
-native tensor generation through projection and build only selected tensor rows as Arrow lists.
-Sealed window metadata and columns
-are decoded under bounded admission, with cancellation and storage charges retained through
-encoding. A zero-row request returns only counts for the processor's `DESCRIBE` summary.
-
-A processor page request carries its hard encoded byte limit and the encoded-body size that
-fits the reader's free bulk memory beside the decoding charge. Each value uses 32 bits. The owner
-uses the reader's room when selecting optional rows of its captured page. It still offers the first
-row when the reader needs time for memory to free. The reader admits the bodies from their exact
-encoded lengths in the descriptor. The request carries the time that remains of its read's
-deadline, which bounds the owner's page; a `DESCRIBE` count carries none, and its owner answers for
-as long as it takes.
-
-A deduplicator, window or inferencer inspection during repartitioning additionally requests the complete
-selected branch-fingerprint catalog and a set of copies to exclude. Count-only census requests
-use an empty exclusion set. The returned catalog precedes exclusion, while counts, rows and
-continuation positions describe only the selected authoritative copies. The coordinator compares
-each page's catalog with its census and refuses raced membership as `not_ready`. Ordinary requests
-carry no partition selection or catalog. The receiver checks catalog presence, selector membership
-and the filtered branch count before accepting a page. Catalog metadata stays inside the existing
-bounded descriptor, with no new stream framing or checkpoint-transfer operation.
-
-The stream frames an eight-byte little-endian descriptor length, a bounded typed rkyv descriptor and
-each returned section's rows as one or more native Arrow snapshot sections, in row order, each
-within the owner's snapshot section bound. The descriptor carries the read origin, the complete
-counts, the returned offset and last branch, the returned rows as runs of one section and one
-branch with the branch's typed key fields, and each section's complete field list, held row count
-and the identity of each of its bodies, in order: exact byte length and SHA-256 digest. Rows whose
-body would pass the bound travel in halves until each part fits; a single row whose own body passes
-it refuses the page as `reply_too_large`. A descriptor names the sections of
-its committed processor layout: reorderer `pending`; correlator `left` and `right`; deduplicator
-`keys`; window `rows`, `header` and `accumulators`; or inferencer `header` and one typed tensor-index
-section per declared state entry. Tensor indices address the declared order directly and are
-checked before body access. The existing section, descriptor and reply-byte bounds govern every
-kind. Window and inferencer metadata runs count toward section
-bodies and bytes, while only retained-row runs advance the row offset or consume its limit. The
-receiver takes its memory one step ahead of what spends it. It reads the descriptor's length and
-admits what the descriptor's bytes and decoded value take. Once the descriptor is decoded and
-checked, it admits everything the bodies take on its node, each body's exact length and its
-decoder's charge, before it reads any body. Each admission holds nothing charged while it waits for
-room until the read deadline; a page the receiver's whole bulk class could never hold is refused at
-once as `reply_too_large`, and one that finds no room before the deadline as `deadline`. Receiving
-and decoding then draw only on that memory: the stream copies its bytes straight into it in exact
-lengths, taking no charge per chunk, and the decoded rows keep it until they are presented.
-The receiver bounds all buffering, verifies every digest before decoding,
-checks each section's payload fields against its own committed schema, decodes each body with
-exactly its section's declared field list, requires every body to hold at least one row and a
-section's bodies to hold exactly its returned rows, and checks the run rows, the returned offset and
-the row counts against the descriptor before any row reaches a Row frame. A typed refusal carries no body. No operator payload crosses as Row frames or row maps; the
-coordinator writes Row frames at the session reporting boundary, as for materialized pages.
-The read's own deadline is the caller's deadline of the stream's opening, as for the materialized
-page operation.
-
-An owner that serves a processor page to another node reads the page and encodes its stream as one
-attempt within allowances of the state-read, restore metadata and bulk classes, as for a
-materialized page. It sets aside, before it admits any row, what encoding the descriptor, the
-eight-byte length that frames it on the stream, the job that computes each body's digest and each
-section body's Arrow framing take, and every row it admits sets aside the bytes of the body that
-carries it. The first row is required; every later row joins only while the share has room for its
-working memory and its body together, so the page ends where the share's room ends, with complete
-counts and a continuation. The owner encodes the bodies and the descriptor from that memory and
-never waits for memory while the reply holds a body: what the set-aside memory falls short of, and
-the descriptor of a reply that holds bodies but set nothing aside, is a charge the reply requires,
-and a share without room for it runs the attempt again within a larger one. The memory that held
-the rows goes back to the pool as soon as the bodies carry them.
+back-off, until the receiver answers or that delivery's retention passes. Admission lifetime, row
+acknowledgements, cancellation choice and watermark ordering retain their existing owners and
+guarantees.
 
 Duplex setup selects its bound through `DuplexSetupDeadline`. Client producer and consumer links
 select the active transport connection-setup budget; every other duplex stream, the consensus
@@ -4692,14 +4720,14 @@ relationship checks applied before publication and at receipt.
 domain, the WASM processor, one execution unit, the committed control revision the coordinator
 planned the read at, the resolved branch selector, the key of the last entry an earlier page
 returned, entry, section and byte limits, the remaining time and the exact owner process. The
-opening frame also ends the request direction, so the owner can send and finish a reply as soon
-as it has an answer. The owner waits until it has applied that
-control revision and refuses a newer one as a stale continuation, so any change committed between
-two pages, a reset included, ends the read rather than mixing two schedules. It then checks that it executes the unit and
-that the target names its own incarnation, and reads the unit's committed lifetimes, reset and
-recoveries beside what its runtime publishes of the unit's branches: the revision of each branch's
-newest save, the one on its disk and each replica's. Selection, counting
-and the entry limit apply on the owner, so only the selected page crosses the interconnect.
+opening frame also ends the request direction, so the owner can send and finish a reply as soon as
+it has an answer. The owner checks that the target names its own incarnation and waits until it has
+applied that control revision. An owner already past it answers `not_ready`, so the pages of one
+reply never mix two schedules; a continuation is planned again, at the revision the next reply
+finds. The owner then checks that it executes the unit, and reads the unit's committed lifetimes,
+reset and recoveries beside what its runtime publishes of the unit's branches: the revision of each
+branch's newest save, the one on its disk and each replica's. Selection, counting and the entry
+limit apply on the owner, so only the selected page crosses the interconnect.
 
 The owner streams typed rkyv records. Its first record carries the unit's summary and read origin
 (the owner's identity, a SHA-256 fingerprint of the unit's selected facts, its newest lifetime and

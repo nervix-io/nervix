@@ -527,9 +527,7 @@ impl ReplicatedDeduplicatorState {
         let line = super::state_memory::line(runtime.executor());
         Self::from_checkpoint(placement, initial, Some(&line)).map(|state| {
             state.account(runtime, |generation, memory| {
-                memory.add_private(
-                    generation.owner_bytes + published_slots(generation.value.keys.capacity()),
-                );
+                memory.add_private(generation.index_bytes());
                 for entry in &generation.value.keys {
                     memory.add_private(entry.key.state_allocation_bytes());
                 }
@@ -678,6 +676,16 @@ impl BranchSnapshotCodec for DeduplicatorSnapshotCodec {
             .persist_captured_snapshot(&state.placement, &snapshot)
             .change_context(RuntimeStateOperationError::Persistence)?;
         Ok(Some(snapshot.lsm))
+    }
+}
+
+impl Generation<PublishedKeys> {
+    /// What the branch keeps in memory for its keys beside the keys themselves: the list it
+    /// published and the index it looks a key up in.
+    pub(super) fn index_bytes(&self) -> u64 {
+        self.owner_bytes
+            .checked_add(published_slots(self.value.keys.capacity()))
+            .assured("what one branch keeps in memory fits the address space")
     }
 }
 
