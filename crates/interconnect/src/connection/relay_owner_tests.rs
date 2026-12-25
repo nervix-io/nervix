@@ -630,8 +630,8 @@ fn a_late_connection_binding_cannot_restore_a_previous_peer_epoch() {
     let record = fixture.register(1, 1);
     assert!(fixture.owner.bind_epoch(102, 3, true));
     assert!(!fixture.owner.bind_epoch(101, 2, true));
-    assert!(fixture.owner.accepts_epoch(102));
-    assert!(!fixture.owner.accepts_epoch(101));
+    assert_eq!(fixture.owner.standing(102), PeerRunStanding::Live);
+    assert_eq!(fixture.owner.standing(101), PeerRunStanding::Ended);
     assert_eq!(record.status(), RelayAdmissionStatus::Cancelled);
     assert_eq!(fixture.items.available_permits(), 1);
     assert!(fixture.owner.bind_epoch(102, 1, true));
@@ -896,14 +896,16 @@ fn grant_expiry_and_idle_reconciliation_reclaim_every_protocol_collection() {
 fn discovery_can_bind_before_membership_but_relay_work_waits_for_the_live_run() {
     let capacity = RelayPeerCapacity { attempts: 1 };
     let owner = RelayPeerOwner::new(capacity);
+    assert_eq!(owner.standing(101), PeerRunStanding::Ended);
     assert!(owner.bind_epoch(101, 1, false));
-    assert!(!owner.accepts_epoch(101));
+    assert_eq!(owner.standing(101), PeerRunStanding::AwaitingMembership);
+    assert_eq!(owner.standing(100), PeerRunStanding::Ended);
     assert!(owner.awaiting_membership());
     owner.activate();
-    assert!(owner.accepts_epoch(101));
+    assert_eq!(owner.standing(101), PeerRunStanding::Live);
     owner.end();
     owner.activate();
-    assert!(!owner.accepts_epoch(101));
+    assert_eq!(owner.standing(101), PeerRunStanding::Ended);
 
     // An owner still awaiting membership ends once the committed retention has passed since it
     // was created, the committed retention whatever it is.
@@ -923,6 +925,115 @@ fn discovery_can_bind_before_membership_but_relay_work_waits_for_the_live_run() 
     unobserved.sweep(expiry, committed);
     assert!(unobserved.closed.is_cancelled());
     assert!(!unobserved.bind_epoch(102, 3, true));
+}
+
+/// How the standing of a peer run that awaits live membership is decided.
+#[derive(Clone, Copy)]
+enum Settlement {
+    /// Membership lists the peer, as applying a live membership does.
+    Listed,
+    /// A connection binds a newer run of the peer, which membership does not list either.
+    NewerRunBound,
+    /// The owner ends, as the sweep ends one that awaited membership for its whole retention. That
+    /// republishes nothing.
+    OwnerEnded,
+}
+
+impl Settlement {
+    /// Decide the standing of the run `owner` is bound to, and republish the peer runs of `owners`
+    /// where the transport does.
+    fn apply(
+        self,
+        owner: &RelayPeerOwner,
+        runs: &PeerRuns,
+        owners: &ArcSwap<RelayOwnersPublication>,
+    ) {
+        match self {
+            Self::Listed => owner.activate(),
+            Self::NewerRunBound => assert!(
+                owner.bind_epoch(UnlistedPeer::NEXT_RUN, 3, false),
+                "a later binding replaces the run"
+            ),
+            Self::OwnerEnded => {
+                owner.end();
+                return;
+            }
+        }
+        runs.republish(owners);
+    }
+
+    /// How the run stands once this has decided it.
+    fn standing(self) -> PeerRunStanding {
+        match self {
+            Self::Listed => PeerRunStanding::Live,
+            Self::NewerRunBound | Self::OwnerEnded => PeerRunStanding::Ended,
+        }
+    }
+}
+
+/// A peer whose run a connection bound before live membership lists the peer, with the published
+/// runs a grant of that run waits on.
+struct UnlistedPeer {
+    owner: StdArc<RelayPeerOwner>,
+    owners: ArcSwap<RelayOwnersPublication>,
+    runs: PeerRuns,
+}
+
+impl UnlistedPeer {
+    /// The run that asks for a grant.
+    const RUN: u64 = 101;
+    /// The peer's next run, which a later connection binds.
+    const NEXT_RUN: u64 = 202;
+
+    fn bound() -> Self {
+        let peer = ClusterNodeName::parse("node-a")
+            .assured("the test node name follows the public node-name grammar");
+        let owner = StdArc::new(RelayPeerOwner::new(RelayPeerCapacity { attempts: 1 }));
+        assert!(
+            owner.bind_epoch(Self::RUN, 1, false),
+            "a new owner accepts its first run"
+        );
+        let mut publication = RelayOwnersPublication::default();
+        publication.owners.insert(peer, StdArc::clone(&owner));
+        let owners = ArcSwap::from_pointee(publication);
+        let runs = PeerRuns::default();
+        runs.republish(&owners);
+        Self {
+            owner,
+            owners,
+            runs,
+        }
+    }
+
+    /// Another pooled connection binds the same run while membership still does not list the peer.
+    fn bind_again(&self) {
+        assert!(
+            self.owner.bind_epoch(Self::RUN, 2, false),
+            "a second connection binds the same run"
+        );
+        self.runs.republish(&self.owners);
+    }
+}
+
+/// A grant of a run that awaits membership waits until the run's standing is decided. Another
+/// connection of the same run republishes the peer runs and decides nothing.
+#[nervix_primitives::test]
+async fn a_wait_for_membership_ends_only_once_the_runs_standing_is_decided() {
+    for settlement in [
+        Settlement::Listed,
+        Settlement::NewerRunBound,
+        Settlement::OwnerEnded,
+    ] {
+        let peer = UnlistedPeer::bound();
+        let settled = peer.runs.settled(&peer.owner, UnlistedPeer::RUN);
+        tokio::pin!(settled);
+        assert!(futures_util::poll!(settled.as_mut()).is_pending());
+        peer.bind_again();
+        assert!(futures_util::poll!(settled.as_mut()).is_pending());
+
+        settlement.apply(&peer.owner, &peer.runs, &peer.owners);
+        assert_eq!(settled.await, settlement.standing());
+    }
 }
 
 #[test]
@@ -1394,6 +1505,51 @@ fn shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_pee
     check_interleavings(|| {
         a_republication_after_a_waiters_read_ends_its_wait(RunEnd::ReceiverRetired);
     });
+}
+
+/// A grant waits for the standing of its sender's run while another connection binds that run,
+/// which wakes the wait and decides nothing, and `settlement` then decides it. A decision that lands
+/// between the waiter's read of the standing and its registration for the next republication must
+/// still end the wait: lost, the grant would wait for its whole bound, and Shuttle, whose timers
+/// never fire, would report the deadlock.
+#[cfg(feature = "shuttle")]
+fn a_decision_after_a_waiters_read_ends_its_wait(settlement: Settlement) {
+    const MODEL_TASK_JOINS: &str =
+        "Shuttle fails the whole execution when a model task panics, so no join observes one";
+
+    shuttle::future::block_on(async move {
+        let peer = Arc::new(UnlistedPeer::bound());
+        let waiter = nervix_primitives::task::spawn({
+            let peer = Arc::clone(&peer);
+            async move {
+                assert_eq!(
+                    peer.runs.settled(&peer.owner, UnlistedPeer::RUN).await,
+                    settlement.standing(),
+                    "a wait for the run's standing ends with the decision"
+                );
+            }
+        });
+        let transport = nervix_primitives::task::spawn(async move {
+            peer.bind_again();
+            settlement.apply(&peer.owner, &peer.runs, &peer.owners);
+        });
+        transport.await.assured(MODEL_TASK_JOINS);
+        waiter.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_grants_wait_for_membership_is_never_missed_when_its_sender_is_listed() {
+    use nervix_model_harness::shuttle::check_interleavings;
+    check_interleavings(|| a_decision_after_a_waiters_read_ends_its_wait(Settlement::Listed));
+}
+
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_grants_wait_for_membership_is_never_missed_when_its_owner_ends() {
+    use nervix_model_harness::shuttle::check_interleavings;
+    check_interleavings(|| a_decision_after_a_waiters_read_ends_its_wait(Settlement::OwnerEnded));
 }
 
 /// A retained binding wakes once a relay needs a fresh binding and membership lists the peer

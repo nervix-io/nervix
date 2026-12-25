@@ -1,4 +1,4 @@
-//! Relay deliveries to a node that restarts before it decided them.
+//! Relay deliveries to a node that restarts, or does not list their sender, before it decided them.
 //!
 //! Layer: test harness.
 //!
@@ -10,9 +10,11 @@
 //!   answer while this node can. A delivery of a relay owner that leaves this node, whose routes
 //!   stay open until it ended, waits longer: until its receiver has failed this node's probes for
 //!   the whole node-unavailability interval. It waits as long for a consumer's node that membership
-//!   lists as gone, and hands its batch on once that node is back. It also owns the Deloxide lane's
-//!   entry points for the interrupted-body and cancelled-grant tests, which start the deadlock
-//!   detector before the fixture binds its transports.
+//!   lists as gone, and hands its batch on once that node is back. A receiver that does not list
+//!   the sender as a live member yet keeps any delivery waiting, and gets its batch once when it
+//!   does. It also owns the Deloxide lane's entry points for the interrupted-body and
+//!   cancelled-grant tests, which start the deadlock detector before the fixture binds its
+//!   transports.
 //! - **Depends on.** Production remote dispatch over authenticated loopback transports, the
 //!   runtime test fixtures and, in a `deloxide` build, the diagnostic run of `nervix-deadlock`.
 //! - **Must not know.** Relay graphs, placement or connector behavior.
@@ -32,7 +34,7 @@ use nervix_execution::{Executor, MemoryClass};
 use nervix_interconnect::{
     ConnectionDirection, ControlEnvelope, Envelope, HealthProbeAnswer, PoolClass,
     RelayAdmissionOutcome, RelayAdmissionStatus, RelayDelivery, RelayMessagePosition, RelayPayload,
-    RelayPayloadRoute, Transport, TransportOptions, TransportSnapshot,
+    RelayPayloadRoute, RelayUndecidedRun, Transport, TransportOptions, TransportSnapshot,
 };
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName, NodeEndpoint, RemoteAckTiming,
@@ -136,12 +138,20 @@ impl RelaySender {
 
     /// Delivers one batch on the channel, which ends with the receiver run that admitted it.
     async fn deliver(self) -> error_stack::Result<RelayAdmitted, RemoteDispatchError> {
+        self.deliver_under(RemoteAckTiming::default()).await
+    }
+
+    /// As [`Self::deliver`], with a delivery that captures `timing`.
+    async fn deliver_under(
+        self,
+        timing: RemoteAckTiming,
+    ) -> error_stack::Result<RelayAdmitted, RemoteDispatchError> {
         let _gate = self
             .slot
             .lock_for_delivery()
             .await
             .expect("the channel stays open");
-        let mut payload = self.next_payload(RemoteAckTiming::default());
+        let mut payload = self.next_payload(timing);
         let deadline = self.dispatcher.delivery_deadline(payload.ack_timing);
         self.dispatcher
             .dispatch_admitted_relay_payload(
@@ -272,6 +282,33 @@ impl RestartingReceiver {
             .expect("the run admits the batch that opens the channel");
         opened
     }
+}
+
+/// Asserts how the settlement of delivery `sequence` to `receiver` ended when no answer of its
+/// receiver came: nothing tells what became of a batch a run was handed, and none admitted a batch
+/// that no run was handed. Answers with the error, which also names why no answer came.
+fn assert_unanswered(
+    resolution: FailedRelayAdmissionResolution,
+    undecided: RelayUndecidedRun,
+    receiver: &ClusterNodeName,
+    sequence: u64,
+) -> Report<RemoteDispatchError> {
+    let target = receiver.clone();
+    let (error, expected) = match (undecided, resolution) {
+        (RelayUndecidedRun::NoRun, FailedRelayAdmissionResolution::Unsent(error)) => {
+            (error, RemoteDispatchError::Unadmitted { target, sequence })
+        }
+        (
+            RelayUndecidedRun::Addressed | RelayUndecidedRun::Earlier,
+            FailedRelayAdmissionResolution::Indeterminate(error),
+        ) => (
+            error,
+            RemoteDispatchError::AdmissionIndeterminate { target, sequence },
+        ),
+        _ => panic!("the settlement of a batch with {undecided:?} undecided ended as another one"),
+    };
+    assert_eq!(*error.current_context(), expected, "{error:?}");
+    error
 }
 
 /// How many batches the transport of `snapshot` took the body of and refused.
@@ -501,9 +538,14 @@ async fn a_batch_the_ended_run_may_have_admitted_ends_as_indeterminate() {
 /// A run that never opened a channel holds nothing of a delivery that continues it, and nothing
 /// that still reaches this run can open the channel at that position. Its answer to the delivery's
 /// reconciliation is therefore final, so the sender stops asking and the channel's next delivery
-/// goes on.
+/// goes on. That next delivery carries the same batch where no run was handed it.
+#[rstest::rstest]
+#[case::a_batch_a_run_was_handed(RelayUndecidedRun::Addressed)]
+#[case::a_batch_no_run_was_handed(RelayUndecidedRun::NoRun)]
 #[nervix_primitives::test]
-async fn a_delivery_on_a_channel_the_new_run_never_opened_is_reconciled_at_once() {
+async fn a_delivery_on_a_channel_the_new_run_never_opened_is_reconciled_at_once(
+    #[case] undecided: RelayUndecidedRun,
+) {
     let (fixture, run) = RestartingReceiver::start(8).await;
     let timing = RemoteAckTiming::default();
     let delivery = RelayDelivery {
@@ -533,22 +575,145 @@ async fn a_delivery_on_a_channel_the_new_run_never_opened_is_reconciled_at_once(
             }),
             &mut guard,
             timing,
-            false,
+            undecided,
         ),
     )
     .await
     .expect("the run's answer ends the reconciliation");
-    let FailedRelayAdmissionResolution::Indeterminate(error) = resolution else {
-        panic!("no run can tell what became of the delivery");
-    };
-    assert!(
-        matches!(
-            error.current_context(),
-            RemoteDispatchError::AdmissionIndeterminate { target, sequence: 1 }
-                if target == receiver
+    let target = receiver.clone();
+    let (error, expected) = match (undecided, resolution) {
+        (RelayUndecidedRun::NoRun, FailedRelayAdmissionResolution::Unsent(error)) => (
+            error,
+            RemoteDispatchError::AdmissionCancelled {
+                target,
+                sequence: 1,
+            },
         ),
-        "{error:?}"
+        (RelayUndecidedRun::Addressed, FailedRelayAdmissionResolution::Indeterminate(error)) => (
+            error,
+            RemoteDispatchError::AdmissionIndeterminate {
+                target,
+                sequence: 1,
+            },
+        ),
+        _ => panic!("only a batch that a run was handed is in doubt"),
+    };
+    assert_eq!(*error.current_context(), expected, "{error:?}");
+    run.stop().await;
+}
+
+/// A sender whose own transport has ended gets no answer from any node any more. It stops asking at
+/// once, and what it says of the batch still depends on whether a run was handed it.
+#[rstest::rstest]
+#[case::a_batch_a_run_was_handed(RelayUndecidedRun::Addressed)]
+#[case::a_batch_no_run_was_handed(RelayUndecidedRun::NoRun)]
+#[nervix_primitives::test]
+async fn a_delivery_is_settled_at_once_when_its_sender_can_ask_nobody_any_more(
+    #[case] undecided: RelayUndecidedRun,
+) {
+    let (fixture, run) = RestartingReceiver::start(8).await;
+    let timing = RemoteAckTiming::default();
+    let RelaySender {
+        dispatcher,
+        receiver,
+        slot,
+        ..
+    } = &fixture.sender;
+    let delivery = slot.next_delivery();
+    let mut guard =
+        dispatcher
+            .interconnect
+            .relay_cancellation_guard(receiver.clone(), delivery, timing);
+    dispatcher
+        .interconnect
+        .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+        .await;
+    let resolution = timeout(
+        HANG_GUARD,
+        dispatcher.resolve_failed_relay_admission(
+            FailedRelayAttempt {
+                receiver,
+                delivery,
+                route: slot,
+            },
+            Report::new(RemoteDispatchError::Send {
+                target: receiver.clone(),
+            }),
+            &mut guard,
+            timing,
+            undecided,
+        ),
+    )
+    .await
+    .expect("the end of the sender's own transport ends the settlement");
+    let cancellation = RemoteDispatchError::AdmissionCancellation {
+        target: receiver.clone(),
+        sequence: delivery.sequence,
+    };
+    match (undecided, resolution) {
+        (RelayUndecidedRun::NoRun, FailedRelayAdmissionResolution::Unsent(error)) => {
+            assert_eq!(
+                *error.current_context(),
+                RemoteDispatchError::Unadmitted {
+                    target: receiver.clone(),
+                    sequence: delivery.sequence,
+                },
+                "{error:?}"
+            );
+            assert!(
+                format!("{error:?}").contains(&cancellation.to_string()),
+                "the outcome names the question that could not be asked: {error:?}"
+            );
+        }
+        (RelayUndecidedRun::Addressed, FailedRelayAdmissionResolution::Indeterminate(error)) => {
+            assert_eq!(*error.current_context(), cancellation, "{error:?}");
+        }
+        _ => panic!("only a batch that a run was handed is in doubt"),
+    }
+    run.stop().await;
+}
+
+/// A timing under which a receiver may hold a grant back for 200 milliseconds before it answers.
+fn short_holds() -> RemoteAckTiming {
+    RemoteAckTiming {
+        remote_ack_alive_interval: Duration::from_millis(8),
+        ..RemoteAckTiming::default()
+    }
+}
+
+/// A receiver that does not list the sender's node as a live member grants it nothing, and that
+/// says nothing about the batch. A node that was frozen meets such receivers when it wakes up,
+/// because each of the others lists it again in its own time. The sender keeps the batch for longer
+/// than the receiver holds one grant back, and the receiver gets it once as soon as it lists the
+/// sender. That holds for the first batch of a channel, and for a later one, whose channel the
+/// receiver forgot when it lost the sender.
+#[rstest::rstest]
+#[case::the_first_of_its_channel(false)]
+#[case::a_later_one_of_its_channel(true)]
+#[nervix_primitives::test]
+async fn a_batch_waits_for_a_receiver_that_does_not_list_its_sender_yet(
+    #[case] channel_is_open: bool,
+) {
+    let (fixture, mut run) = RestartingReceiver::start(8).await;
+    if channel_is_open {
+        fixture.open_channel(&mut run).await;
+    }
+    run.lose_every_other_node();
+    let delivery = spawn(fixture.sender.clone().deliver_under(short_holds()));
+    sleep(Duration::from_millis(600)).await;
+    assert!(
+        !delivery.is_finished(),
+        "the sender keeps the batch while its receiver does not list it"
     );
+
+    run.hear_from(&fixture.sender.dispatcher.interconnect);
+    assert_eq!(
+        run.admit_next().await.sequence,
+        0,
+        "the receiver knows no earlier batch of the channel"
+    );
+    assert_admitted(delivery).await;
+    assert!(run.received.try_recv().is_err(), "the batch arrives once");
     run.stop().await;
 }
 
@@ -590,10 +755,16 @@ fn owner_route() -> (CancellationToken, StdArc<RelayOutboundSlot>) {
 /// A forced swap's route change ends every delivery that named the owner it replaced. One still
 /// asking that owner what became of its batch, which membership lists live although the cluster
 /// recorded its run lost, as during a one-way loss, stops asking once this node's own probes of the
-/// owner fail: it ends as indeterminate, so the swap waiting for its dispatch gates goes on, and its
-/// cancellation guard keeps cancelling it in the background.
+/// owner fail, so the swap waiting for its dispatch gates goes on, and its cancellation guard keeps
+/// cancelling it in the background. It ends as indeterminate where the owner was handed the batch.
+/// Where no run was, none admitted it, and its rows can go to the unit's next owner.
+#[rstest::rstest]
+#[case::a_batch_the_owner_was_handed(RelayUndecidedRun::Addressed)]
+#[case::a_batch_no_run_was_handed(RelayUndecidedRun::NoRun)]
 #[nervix_primitives::test]
-async fn a_delivery_to_an_owner_failover_replaced_ends_once_this_node_cannot_reach_it() {
+async fn a_delivery_to_an_owner_failover_replaced_ends_once_this_node_cannot_reach_it(
+    #[case] undecided: RelayUndecidedRun,
+) {
     let (fixture, run) = RestartingReceiver::start(8).await;
     let timing = RemoteAckTiming::default();
     let delivery = RelayDelivery {
@@ -624,7 +795,7 @@ async fn a_delivery_to_an_owner_failover_replaced_ends_once_this_node_cannot_rea
         }),
         &mut guard,
         timing,
-        false,
+        undecided,
     );
     // The settlement waits before any of it holds: the forced swap withdraws the route from the
     // owner it moves and ends that route, and this node's probe of that owner's run fails.
@@ -636,17 +807,7 @@ async fn a_delivery_to_an_owner_failover_replaced_ends_once_this_node_cannot_rea
     let (resolution, ()) = timeout(HANG_GUARD, async { tokio::join!(settling, replacing) })
         .await
         .expect("the replaced owner this node cannot reach ends the settlement");
-    let FailedRelayAdmissionResolution::Indeterminate(error) = resolution else {
-        panic!("no answer tells what became of the delivery");
-    };
-    assert!(
-        matches!(
-            error.current_context(),
-            RemoteDispatchError::AdmissionIndeterminate { target, sequence: 1 }
-                if target == receiver
-        ),
-        "{error:?}"
-    );
+    let error = assert_unanswered(resolution, undecided, receiver, delivery.sequence);
     let replaced = RemoteDispatchError::ReceiverRouteWithdrawn {
         target: receiver.clone(),
     }
@@ -690,7 +851,7 @@ async fn a_delivery_takes_its_owners_answer_unless_failover_replaced_an_owner_it
                 }),
                 &mut guard,
                 timing,
-                false,
+                RelayUndecidedRun::Addressed,
             ),
         )
         .await
@@ -853,6 +1014,40 @@ async fn a_leaving_owners_delivery_waits_for_a_receiver_that_seems_gone() {
     run.stop().await;
 }
 
+/// Two nodes that lost each other list each other again one after the other. The receiver holds the
+/// grant of an owner that leaves this node back, because it does not list this node yet, and
+/// meanwhile this node loses the receiver. No run was handed the batch, so the owner keeps it, and
+/// the receiver gets it once when both nodes list each other again.
+#[nervix_primitives::test]
+async fn a_leaving_owner_keeps_a_batch_whose_receiver_seems_gone_before_it_granted_it() {
+    let (fixture, mut run) = RestartingReceiver::start(8).await;
+    run.lose_every_other_node();
+    let (withdrawing, sender) = leaving_owner(&fixture);
+    withdrawing.cancel();
+    let delivery = spawn(sender.deliver());
+    let sending = &fixture.sender.dispatcher.interconnect;
+    wait_until(
+        sending,
+        "the receiver holds the grant of the batch back",
+        |snapshot| snapshot.leased_streams[PoolClass::Management.index()] == 1,
+    )
+    .await;
+    sleep(A_WHILE).await;
+    lose_the_receiver(&fixture);
+    sleep(A_WHILE).await;
+    assert!(
+        !delivery.is_finished(),
+        "the owner keeps a batch that never left it"
+    );
+
+    hear_from_the_receiver_again(&fixture, &run);
+    run.hear_from(sending);
+    assert_eq!(run.admit_next().await.sequence, 0);
+    assert_admitted(delivery).await;
+    assert!(run.received.try_recv().is_err(), "the batch arrives once");
+    run.stop().await;
+}
+
 /// What tells an owner that leaves this node to wait no longer for a receiver that seems gone.
 #[derive(Debug, Clone, Copy)]
 enum WaitEnds {
@@ -965,9 +1160,15 @@ async fn any_other_delivery_ends_with_a_receiver_that_seems_gone(
 /// A delivery of an owner that leaves this node may have reached its receiver, and only that
 /// receiver can tell. Nothing waits for the end of the owner's routes, which stay open, so the
 /// failed probe that ends the question for an owner failover replaced says too little here: a node
-/// that was frozen fails its first one. The receiver's silence ends it.
+/// that was frozen fails its first one. The receiver's silence ends it. Then nothing tells what
+/// became of a batch the receiver was handed, and none admitted one that no run was handed.
+#[rstest::rstest]
+#[case::a_batch_the_receiver_was_handed(RelayUndecidedRun::Addressed)]
+#[case::a_batch_no_run_was_handed(RelayUndecidedRun::NoRun)]
 #[nervix_primitives::test]
-async fn a_leaving_owner_asks_what_became_of_a_delivery_until_its_receiver_stays_silent() {
+async fn a_leaving_owner_asks_what_became_of_a_delivery_until_its_receiver_stays_silent(
+    #[case] undecided: RelayUndecidedRun,
+) {
     let (fixture, run) = RestartingReceiver::start(8).await;
     let timing = RemoteAckTiming::default();
     let delivery = RelayDelivery {
@@ -1001,7 +1202,7 @@ async fn a_leaving_owner_asks_what_became_of_a_delivery_until_its_receiver_stays
         }),
         &mut guard,
         timing,
-        false,
+        undecided,
     );
     tokio::pin!(settling);
     assert!(
@@ -1014,9 +1215,7 @@ async fn a_leaving_owner_asks_what_became_of_a_delivery_until_its_receiver_stays
     let resolution = timeout(HANG_GUARD, settling)
         .await
         .expect("the receiver's silence ends the settlement");
-    let FailedRelayAdmissionResolution::Indeterminate(error) = resolution else {
-        panic!("no answer tells what became of the delivery");
-    };
+    let error = assert_unanswered(resolution, undecided, receiver, delivery.sequence);
     let withdrawn = RemoteDispatchError::ReceiverRouteWithdrawn {
         target: receiver.clone(),
     }

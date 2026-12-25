@@ -4840,13 +4840,21 @@ closed. Then the change gives the relay up, node-3 logs `runtime node failed to 
 errors`, and these four orders never arrive. The other 996 do. The arm sends one branch after
 another, so it gets to them only after the change, when the way leads to the relay's new owner.
 
-**As node-3 wakes.** For a few tenths of a second node-3 lists no other node as live, and by then it
-can already have the change. Its log shows the order: `cluster node left`, `published the registry
-view of an admitted revision`, `cluster node joined`. The owner of the relay behind the junction
-then waits for node-2, where the emitter runs, and sends it the orders once node-2 is back ([Cluster
-Interconnect](./interconnect.md#cancellation-and-branch-changes)). An owner that refused them at
-once would lose all the arm sends in that time. That was 940 of the 1,000 orders in a run where
-node-3 had the change 9 ms before it heard from the others.
+**As node-3 wakes.** For a few tenths of a second node-3 and node-2, where the emitter runs, do not
+both list each other as live, and by then node-3 can already have the change. The logs show the
+order: `cluster node left` and `published the registry view of an admitted revision` on node-3, and
+`cluster node joined`, each node naming the other, on both. The owner of the relay behind the
+junction then has orders for node-2 and must not give them up:
+
+- While node-3 does not list node-2, the owner keeps the orders and sends them once node-2 is back
+  ([Consumers That Leave The Receiver](./interconnect.md#consumers-that-leave-the-receiver)).
+- While node-2 does not list node-3, node-2 holds the orders' grants back until it does ([Held
+  Deliveries](./interconnect.md#held-deliveries)).
+
+An owner that gave them up instead lost all the arm sent in that time: 940 and 552 of the 1,000
+orders in two runs, where node-3 had the change about 175 ms before node-2 logged it as joined. In
+most runs node-2 is the earlier one, so a run that passes need not have met this. The unit tests of
+the swap force both cases.
 
 The verdict is strict. [`verify-strict-delivery.sh`](#the-strict-verdict) requires every order
 exactly once, with every field unchanged and no duplicate of any kind, and names `missing-records`,

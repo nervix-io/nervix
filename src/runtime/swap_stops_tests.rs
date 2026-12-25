@@ -7,8 +7,9 @@
 //!   its parts, their error arms and the relays that leave still hold exactly once, also when it
 //!   fails and is tried again, when a reader keeps it from finishing, when it takes the partition
 //!   of their branches from an owner that is gone, while that partition moves elsewhere, and when
-//!   this node has not heard from the node of a reader since it was frozen. Tests that a try that
-//!   fails gives up the routes to a lost relay owner, so the next one gets through.
+//!   this node and the node of a reader have not both heard from each other since this one was
+//!   frozen. Tests that a try that fails gives up the routes to a lost relay owner, so the next one
+//!   gets through.
 //! - **Depends on.** The production swap, the order the registry decides for it, the swap fault
 //!   injection, authenticated loopback transports and the runtime's test fixtures.
 //! - **Must not know.** Control-plane orchestration, or how a part finishes the work it holds.
@@ -1207,26 +1208,45 @@ async fn a_junction_a_swap_replaces_gives_back_the_row_that_finds_no_relay_owner
     acknowledged(vec![reaches_the_next_owner]).await;
 }
 
+/// Which node still takes the other one for gone when the node of the junctions wakes up.
+#[derive(Debug, Clone, Copy)]
+enum NotHeardYet {
+    /// The node that wakes up has not heard from the reader's node.
+    ThisNode,
+    /// The reader's node has not heard from the one that wakes up.
+    TheReadersNode,
+}
+
 /// This node was frozen, and the cluster gave every part of it to node-3. As it wakes, it applies
-/// that change before it has heard from any other node, so the node of the reader behind the relay
-/// `between` seems gone too. The first junction lets its row go and ends, and the relay's owner,
-/// which ends as well, is the row's only way to that reader. The row gets there once, as soon as
-/// this node hears from the reader's node. That also holds for the row of a tenant, whose branch
-/// this node then has in no list any more: node-3 owns the partition too, and is not heard from.
+/// that change before it and the node of the reader behind the relay `between` list each other
+/// again: either this node has not heard from any other one yet, or the reader's node has not heard
+/// from this one. The first junction lets its row go and ends, and the relay's owner, which ends as
+/// well, is the row's only way to that reader. The row gets there once, as soon as both nodes list
+/// each other. That also holds for the row of a tenant, whose branch this node then has in no list
+/// any more: node-3 owns the partition too, and is not heard from.
 #[rstest::rstest]
 #[nervix_primitives::test]
-async fn a_row_of_a_node_that_wakes_up_reaches_a_reader_it_has_not_heard_from_yet(
+async fn a_row_of_a_node_that_wakes_up_waits_until_it_and_its_readers_node_list_each_other(
     #[values(None, Some("node-1"))] partition_on: Option<&'static str>,
+    #[values(NotHeardYet::ThisNode, NotHeardYet::TheReadersNode)] not_heard_yet: NotHeardYet,
 ) {
     let (junctions, mut reader) =
         RunningJunctions::start_with_a_reader_on_another_node(partition_on).await;
     let held = junctions.send("incoming", 1).await;
     junctions.until_the_junctions_hold_every_row().await;
 
-    junctions.wake_up_alone(&reader);
+    match not_heard_yet {
+        NotHeardYet::ThisNode => junctions.wake_up_alone(&reader),
+        NotHeardYet::TheReadersNode => reader.lose_every_other_node(),
+    }
     let taken_after_a_while = async {
         sleep(Duration::from_millis(500)).await;
-        junctions.hear_from(&reader);
+        match not_heard_yet {
+            NotHeardYet::ThisNode => junctions.hear_from(&reader),
+            NotHeardYet::TheReadersNode => {
+                reader.hear_from(&junctions.dispatcher().interconnect);
+            }
+        }
         reader.admit_next_batch().await
     };
     let (swapped, taken) = futures_util::future::join(

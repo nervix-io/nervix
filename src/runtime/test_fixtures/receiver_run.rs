@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Receiving a relay batch, admitting it and returning the outcome as the receiving
-//!   node's application does. Handing the sending node's runtime the outcomes that come back, as
-//!   that node's application does.
+//!   node's application does. Which nodes the receiving node lists as live members. Handing the
+//!   sending node's runtime the outcomes that come back, as that node's application does.
 //! - **Depends on.** The interconnect's transport and the runtime's acknowledgement registry.
 //! - **Must not know.** What a test sends, or what it expects of a batch.
 
@@ -13,7 +13,7 @@
 )]
 
 use nervix_interconnect::{Envelope, IncomingEnvelopes, RelayAdmissionDecision, RelayPayload};
-use nervix_models::RemoteAckOutcome;
+use nervix_models::{NodeEndpoint, RemoteAckOutcome};
 use nervix_primitives::time::timeout;
 
 use super::{super::Runtime, *};
@@ -55,6 +55,27 @@ impl ReceiverRun {
             .await
             .expect("the admission outcome reaches the sender");
         payload
+    }
+
+    /// Has the receiving node take every other node for gone, as it does with one that was frozen
+    /// or cut off for a while. It still accepts that node's connections, and lists the node again
+    /// only once [`Self::hear_from`] says so.
+    pub(in crate::runtime) fn lose_every_other_node(&self) {
+        let transport = &self.transport;
+        transport.replace_live_nodes(&BTreeSet::from([transport.node_id().clone()]));
+    }
+
+    /// Has the receiving node hear from the node of `sending` again.
+    pub(in crate::runtime) fn hear_from(&self, sending: &Transport) {
+        let transport = &self.transport;
+        transport.replace_live_nodes(&BTreeSet::from([
+            transport.node_id().clone(),
+            sending.node_id().clone(),
+        ]));
+        transport.register_outbound_target(
+            sending.node_id().clone(),
+            NodeEndpoint::from(sending.local_addr()),
+        );
     }
 
     pub(in crate::runtime) async fn stop(self) {

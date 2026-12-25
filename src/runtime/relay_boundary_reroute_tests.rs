@@ -6,7 +6,7 @@
 //!   admitted it follows the unit to its new owner, from the ingest path and from a relay producer,
 //!   whether nothing of it reached that owner or a live one held it undecided, that one the owner
 //!   admitted does not, that a producer whose own branch ended fails such a delivery instead, and
-//!   that a delivery whose owner left before the delivery reached it waits, holding no dispatch
+//!   that a delivery whose owner left before it was handed the batch waits, holding no dispatch
 //!   gate, for the route that replaces that owner or for the owner's return, and fails only when its
 //!   admission bound passes or its node is stopping.
 //! - **Depends on.** The runtime relay boundary, a loopback cluster, authenticated loopback
@@ -18,12 +18,12 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{net::SocketAddr, time::Duration};
+use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
 
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    Envelope, IncomingEnvelopes, RelayAdmission, RelayAdmissionDecision, RelayPayload, Transport,
-    TransportOptions,
+    Envelope, IncomingEnvelopes, PoolClass, RelayAdmission, RelayAdmissionDecision, RelayPayload,
+    Transport, TransportOptions,
 };
 use nervix_models::{AckMode, ClusterNodeName, NodeEndpoint, ParseAsType, RelayName};
 use nervix_primitives::{
@@ -34,7 +34,10 @@ use nervix_primitives::{
 use super::*;
 use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
-    runtime::{remote_dispatch::RemoteDispatchError, test_fixtures::attach_loopback_cluster_over},
+    runtime::{
+        remote_dispatch::RemoteDispatchError,
+        test_fixtures::{attach_loopback_cluster_over, connect_transports},
+    },
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
 };
 
@@ -737,6 +740,102 @@ async fn a_delivery_whose_owner_left_goes_to_that_owner_when_it_returns() {
         .expect("the unit's new owner admits the batch");
     new_owner.assert_delivers_once(acks, completion).await;
     new_owner.stop().await;
+}
+
+/// Forwards `batch` to `node-2`, which does not list `node-1`, the node of `runtime`, as a member
+/// yet and so holds the delivery's grant back, and then has `node-2` leave the membership of
+/// `node-1` too. The delivery goes on, because no run of the owner was handed the batch.
+async fn forward_to_an_owner_that_leaves_before_it_grants(
+    runtime: &Runtime,
+    services: &Arc<RelayBoundaryServices>,
+    owner: &LiveFormerOwner,
+    batch: RelayRecordBatch,
+) -> nervix_primitives::task::JoinHandle<RelayDispatchResult> {
+    owner
+        .transport
+        .replace_live_nodes(&BTreeSet::from([owner.transport.node_id().clone()]));
+    let forward = spawn_forward(runtime, services, batch);
+    let sending = runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .assured("attaching the loopback cluster attaches the dispatcher")
+        .interconnect
+        .clone();
+    timeout(HANG_GUARD, async {
+        while sending.snapshot().leased_streams[PoolClass::Management.index()] == 0 {
+            nervix_primitives::task::consume_budget().await;
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the delivery asks the owner for its grant");
+    sleep(Duration::from_millis(100)).await;
+    publish_membership(runtime, &["node-1"]);
+    sleep(Duration::from_millis(100)).await;
+    assert!(
+        !forward.is_finished(),
+        "the delivery keeps rows that never left this node"
+    );
+    forward
+}
+
+/// The owner of a relay unit can leave this node's membership after it was asked for a grant and
+/// before it was handed the batch. The delivery then waits as one that never reached the owner,
+/// holding no dispatch gate, and the batch goes exactly once to the owner that the failover's route
+/// names.
+#[nervix_primitives::test]
+async fn a_batch_whose_owner_left_before_it_granted_it_follows_the_route_that_replaces_it() {
+    let (runtime, services, former) = runtime_forwarding_to_a_live_owner().await;
+    let (batch, acks, completion) = acknowledged_batch();
+    let forward =
+        forward_to_an_owner_that_leaves_before_it_grants(&runtime, &services, &former, batch).await;
+
+    let mut installation = FailoverInstallation::begin(&services);
+    installation
+        .wait_quiescent("the waiting delivery holds no dispatch permit")
+        .await;
+    let mut new_owner = installation.complete(&runtime, &services);
+    timeout(HANG_GUARD, forward)
+        .await
+        .expect("the delivery ends once the new route is in force")
+        .expect("the delivery task joins")
+        .expect("the unit's new owner admits the batch");
+    new_owner.assert_delivers_once(acks, completion).await;
+    new_owner.stop().await;
+    former.stop_with_nothing_more().await;
+}
+
+/// The owner can also come back before any route replaces it. It then gets the batch it was asked to
+/// grant, exactly once, as soon as it lists this node as well.
+#[nervix_primitives::test]
+async fn a_batch_whose_owner_left_before_it_granted_it_goes_to_that_owner_when_it_returns() {
+    let (runtime, services, mut owner) = runtime_forwarding_to_a_live_owner().await;
+    let (batch, _acks, _completion) = acknowledged_batch();
+    let forward =
+        forward_to_an_owner_that_leaves_before_it_grants(&runtime, &services, &owner, batch).await;
+
+    publish_membership(&runtime, &["node-1", "node-2"]);
+    let sending = runtime
+        .inner
+        .remote_dispatcher
+        .load_full()
+        .assured("attaching the loopback cluster attaches the dispatcher")
+        .interconnect
+        .clone();
+    owner.transport.replace_live_nodes(&BTreeSet::from([
+        sending.node_id().clone(),
+        owner.transport.node_id().clone(),
+    ]));
+    connect_transports(&sending, &owner.transport);
+    let held = owner.hold_next().await;
+    assert_eq!(held.admission.admit(), RelayAdmissionDecision::Admitted);
+    timeout(HANG_GUARD, forward)
+        .await
+        .expect("the delivery ends once its owner admitted the batch")
+        .expect("the delivery task joins")
+        .expect("the owner that returned admits the batch");
+    owner.stop_with_nothing_more().await;
 }
 
 /// A delivery whose owner left and that no route change or return of that owner ever lets carry

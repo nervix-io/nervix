@@ -52,6 +52,8 @@ checks = [
   "connection::relay_owner::tests::shuttle_peer_retirement_racing_runtime_admission_releases_the_exact_intake",
   "connection::relay_owner::tests::shuttle_a_wait_for_a_runs_end_is_never_missed_when_its_next_run_binds",
   "connection::relay_owner::tests::shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_peer",
+  "connection::relay_owner::tests::shuttle_a_grants_wait_for_membership_is_never_missed_when_its_sender_is_listed",
+  "connection::relay_owner::tests::shuttle_a_grants_wait_for_membership_is_never_missed_when_its_owner_ends",
   "connection::relay_owner::tests::shuttle_a_requested_relay_rebind_waits_for_the_peer_to_return",
   "connection::relay_owner::tests::shuttle_a_claimed_body_racing_cancellation_keeps_one_reconcilable_verdict",
   "connection::relay_owner::tests::shuttle_another_peer_progresses_while_one_peer_holds_its_protocol_guard",

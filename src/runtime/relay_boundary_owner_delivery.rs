@@ -427,17 +427,17 @@ impl RelayBoundaryServices {
                 .verified("the unadmitted suffix lies within this batch"),
         );
         let mut owner_returned = false;
-        if let RemoteDispatchError::Unreached { .. } = error.current_context()
+        if error.current_context().leaves_rows_unadmitted()
             && !channel.slot.cancellation().is_cancelled()
             && RemoteDispatchError::receiver_left(&error)
         {
-            // The owner the route names left the cluster before any send of the delivery reached
-            // it, and this node has not installed the route that replaces that owner yet, which
-            // failover publishes and every node installs on its own. Nothing of the delivery
-            // reached the owner, so it waits for that route, or for the owner's return, within its
-            // admission bound, unless this node is stopping. It gives its channel and its dispatch
-            // gates back first: the installation of that route, or of any other change, takes
-            // them without waiting for this delivery.
+            // The owner the route names left the cluster before it was handed these rows, and this
+            // node has not installed the route that replaces that owner yet, which failover
+            // publishes and every node installs on its own. No run of the owner admitted the rows,
+            // so they wait for that route, or for the owner's return, within the delivery's
+            // admission bound, unless this node is stopping. The delivery gives its channel and its
+            // dispatch gates back first: the installation of that route, or of any other change,
+            // takes them without waiting for this delivery.
             drop(slot);
             drop(permits);
             match dispatcher
@@ -467,7 +467,7 @@ impl RelayBoundaryServices {
             // A route change retired the channel before the owner the delivery had named admitted
             // these rows: nothing of them reached that owner, or it gave them back unadmitted, as
             // a node that runs no graph does with all it holds. Or that owner returned to the
-            // cluster it had left before the delivery reached it. The rows go to the unit's owner
+            // cluster it had left before it was handed the rows. The rows go to the unit's owner
             // on its current route instead.
             debug!(
                 domain = domain.as_str(),
@@ -520,8 +520,8 @@ impl RelayBoundaryServices {
 }
 
 impl RemoteDispatcher {
-    /// Waits, for a delivery that found `owner` gone from membership before any send of the
-    /// delivery reached that owner, until the delivery can carry on or must end: `channel` ends,
+    /// Waits, for a delivery that found `owner` gone from membership before that owner was handed
+    /// the delivery's rows, until the delivery can carry on or must end: `channel` ends,
     /// as the route change that replaces the owner or the end of the delivery's producer ends it,
     /// membership lists `owner` live again, this node is stopping, or `deadline`, the delivery's
     /// admission bound, passes. A node already stopping ends the wait at once.

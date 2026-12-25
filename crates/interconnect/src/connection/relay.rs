@@ -72,11 +72,17 @@ impl RelaySendProgress {
         self.undecided.get()
     }
 
-    /// A prior receiver run may have admitted the batch even if the latest run refused it.
-    /// Its verdict must not cause a replay until that prior run decides its own body.
-    pub fn earlier_run_may_have_admitted(&self) -> bool {
-        self.undecided_run()
-            .is_some_and(|run| Some(run) != self.receiver_run())
+    /// Which run may have admitted the delivery without its sender knowing it, against the run its
+    /// latest exchange addressed.
+    pub fn undecided(&self) -> RelayUndecidedRun {
+        let Some(undecided) = self.undecided_run() else {
+            return RelayUndecidedRun::NoRun;
+        };
+        if self.receiver_run() == Some(undecided) {
+            RelayUndecidedRun::Addressed
+        } else {
+            RelayUndecidedRun::Earlier
+        }
     }
 
     fn record_exchange_start(&self, receiver_epoch: u64) {
@@ -98,6 +104,21 @@ impl RelaySendProgress {
             self.undecided.clear();
         }
     }
+}
+
+/// Which run of its receiver may have admitted a delivery without its sender knowing it, against
+/// the run the delivery's latest exchange addressed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelayUndecidedRun {
+    /// None can have. No run was handed the body, or the run that was refused the batch. The
+    /// sender may send the batch again, or to another receiver, whatever its receiver still knows
+    /// of the delivery.
+    NoRun,
+    /// The run the latest exchange addressed. Its answer decides the delivery.
+    Addressed,
+    /// An earlier run than the latest exchange addressed. The later run's refusal must not cause a
+    /// replay, because only the earlier one can tell what became of the body it took.
+    Earlier,
 }
 
 /// The process epoch of one receiver run, or none, as the sends of one delivery record it.
@@ -512,6 +533,8 @@ impl TransportState {
                 return Err(Report::new(TransportError::RelayCancelled));
             }
             RelayGrantDisposition::Retired => {
+                // The receiver forgot the delivery, or does not list this node as a member. That is
+                // no verdict, so a run that was handed the body stays the one to decide it.
                 relay_owner.retire_outbound(&outbound_key);
                 return Err(Report::new(TransportError::RelayIndeterminate));
             }
@@ -975,6 +998,34 @@ impl TransportState {
         Ok(())
     }
 
+    /// How the peer run with process epoch `peer_epoch`, which asks for a grant, stands with
+    /// `relay_owner` once live membership has decided about it. It still awaits membership where
+    /// that has not happened by `held_until`, and there is no answer once the sender reset its
+    /// request.
+    ///
+    /// A connection binds the run of a node that starts, or of one that was frozen or cut off and
+    /// returns, before this node's failure detector lists that node. The grant such a run asks for
+    /// waits for the membership that lists it.
+    async fn settled_standing(
+        &self,
+        relay_owner: &RelayPeerOwner,
+        peer_epoch: u64,
+        held_until: Instant,
+        respond: &mut server::SendResponse<Bytes>,
+    ) -> Result<Option<PeerRunStanding>, Report<TransportError>> {
+        let settling = nervix_primitives::declare_timer!(
+            deadline,
+            "Bounds the wait by the operation's deadline",
+            timeout_at(held_until, self.peer_runs.settled(relay_owner, peer_epoch))
+        );
+        let settling = async { Ok::<_, Report<TransportError>>(settling.await) };
+        match until_reset(respond, settling).await? {
+            None => Ok(None),
+            Some(Ok(settled)) => Ok(Some(settled)),
+            Some(Err(_)) => Ok(Some(PeerRunStanding::AwaitingMembership)),
+        }
+    }
+
     pub(super) async fn handle_relay_grant(
         &self,
         peer_node_id: ClusterNodeName,
@@ -983,13 +1034,15 @@ impl TransportState {
         request: Request<RecvStream>,
         mut respond: server::SendResponse<Bytes>,
     ) -> Result<(), Report<TransportError>> {
-        // A full relay class holds the grant back, as it holds back every charge: the request is
-        // read and decoded under one charge, and once it is known the operation's whole charge is
-        // waited for while the grant holds nothing of the class. The sender declares how long the
-        // grant may be held, the longest it waits between asks. A grant still without room by then
-        // is answered with the capacity refusal the sender holds its delivery back on and asks
-        // again with, so the hold never outlasts the wait its sender declared. The sender's reset
-        // also ends every wait.
+        // A full relay class holds a grant back, as it holds back every charge: the request is read
+        // and decoded under one charge, and once it is known the operation's whole charge is waited
+        // for. Between the two, live membership holds back the grant of a sender it does not list
+        // yet. The grant holds nothing of the class while it waits for any of the three. The sender
+        // declares how long the grant may be held, the longest it waits between asks. A grant that
+        // still waits by then is answered so that its sender holds the delivery back and asks
+        // again: with a capacity refusal where the class has no room, and without a verdict where
+        // membership has not listed the sender. The hold therefore never outlasts the wait its
+        // sender declared. The sender's reset also ends every wait.
         let held_for = Duration::from_nanos(header_u64(&request, GRANT_WAIT_HEADER)?);
         let held_until = Instant::now().checked_add(held_for).ok_or_else(|| {
             Report::new(TransportError::RelayGrant(
@@ -1081,9 +1134,35 @@ impl TransportState {
             registration: admission.clone(),
         };
         let attempt = self.relay_attempt_key(peer_node_id, peer_epoch, grant.delivery);
-        if !relay_owner.accepts_epoch(peer_epoch) {
+        let metadata_bytes = metadata_memory.bytes();
+        let (standing, metadata_memory) = match relay_owner.standing(peer_epoch) {
+            PeerRunStanding::AwaitingMembership => {
+                // What makes membership list the sender crosses the same connection. The request
+                // was read, so it takes nothing of the connection's receive window from that. The
+                // metadata's charge is given back and is taken again as a part of the operation's;
+                // the connection's stream places bound the metadata meanwhile.
+                drop(metadata_memory);
+                let settled = self
+                    .settled_standing(&relay_owner, peer_epoch, held_until, &mut respond)
+                    .await?;
+                let Some(settled) = settled else {
+                    return Ok(());
+                };
+                (settled, None)
+            }
+            standing => (standing, Some(metadata_memory)),
+        };
+        if standing != PeerRunStanding::Live {
+            // This node keeps nothing of the run's earlier exchanges, so it cannot say that it
+            // refused the batch. It says that it can tell nothing of the delivery.
+            debug!(
+                target: "nervix_relay_admission",
+                source_node = %attempt.channel.peer_node_id,
+                ?standing,
+                "relay grant answered without a verdict: live membership does not list its sender"
+            );
             return self
-                .send_relay_grant_response(respond, RelayGrantDisposition::Cancelled)
+                .send_relay_grant_response(respond, RelayGrantDisposition::Retired)
                 .await;
         }
         // The retention the delivery captured decides which retired-channel floors refuse it, so a
@@ -1162,7 +1241,7 @@ impl TransportState {
         // stream places bound the metadata meanwhile. A grant whose wait ends without room is
         // refused as a capacity refusal the sender holds its delivery back on.
         let delivery_charge =
-            RelayDeliveryCharge::of(&grant, metadata_memory.bytes(), self.executor.limits())?;
+            RelayDeliveryCharge::of(&grant, metadata_bytes, self.executor.limits())?;
         drop(metadata_memory);
         let grant_trace = tracing::debug_span!(
             target: "nervix_relay_admission",
@@ -1581,6 +1660,7 @@ mod send_progress_tests {
     fn only_the_run_that_took_the_body_decides_the_delivery() {
         let progress = RelaySendProgress::default();
         assert_eq!(progress.undecided_run(), None);
+        assert_eq!(progress.undecided(), RelayUndecidedRun::NoRun);
         progress.record_refusal(7);
         assert_eq!(progress.undecided_run(), None, "no run was handed the body");
 
@@ -1588,16 +1668,17 @@ mod send_progress_tests {
         progress.record_body_start(9);
         assert_eq!(progress.undecided_run(), Some(7));
         progress.record_exchange_start(9);
-        assert!(progress.earlier_run_may_have_admitted());
+        assert_eq!(progress.undecided(), RelayUndecidedRun::Earlier);
         progress.record_refusal(9);
         assert_eq!(progress.undecided_run(), Some(7));
-        assert!(progress.earlier_run_may_have_admitted());
+        assert_eq!(progress.undecided(), RelayUndecidedRun::Earlier);
 
         progress.record_refusal(7);
         assert_eq!(progress.undecided_run(), None);
-        assert!(!progress.earlier_run_may_have_admitted());
+        assert_eq!(progress.undecided(), RelayUndecidedRun::NoRun);
         progress.record_body_start(9);
         assert_eq!(progress.undecided_run(), Some(9));
+        assert_eq!(progress.undecided(), RelayUndecidedRun::Addressed);
     }
 }
 
