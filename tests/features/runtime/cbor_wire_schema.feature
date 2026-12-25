@@ -95,7 +95,7 @@ Feature: CBOR wire schemas use CBOR values
     When these Plexus commands are executed on the leader node
       """
       CREATE SCHEMA payment (
-        price DECIMAL<10, 2>, reading F32, temperature F64, history VEC<F32>, adjustments VEC<F64>
+        price DECIMAL<10, 2>, reading F32, temperature F64, history VEC< F32 >, adjustments VEC< F64 >
       );
       CREATE WIRE CBOR SCHEMA payment_wire MODE STRICT (
         price decimal, reading float, temperature float, history array, adjustments array
