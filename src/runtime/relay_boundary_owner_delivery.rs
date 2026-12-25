@@ -561,12 +561,7 @@ impl RelayBoundaryServices {
             _permits: permits,
         };
         let timing = dispatcher.registry.timing();
-        let course = DeliveryCourse {
-            node: &owner.node,
-            channel,
-            deadline: dispatcher.delivery_deadline(timing),
-            timing,
-        };
+        let deadline = dispatcher.delivery_deadline(timing);
         let whole = !in_parts
             && dispatcher
                 .delivers_whole(
@@ -580,6 +575,13 @@ impl RelayBoundaryServices {
             batch.acks.len()
         } else {
             dispatcher.rows_in_a_part([&owner.node])
+        };
+        let course = DeliveryCourse {
+            node: &owner.node,
+            channel,
+            deadline,
+            timing,
+            parts_memory: (!whole).then(|| dispatcher.interconnect.relay_parts_memory()),
         };
         let part = if rows < batch.acks.len() {
             debug!(
@@ -728,6 +730,7 @@ impl RemoteDispatcher {
             channel,
             deadline,
             timing,
+            ..
         } = course;
         let admitted = records.admitted_rows();
         let unadmitted = Box::new(batch.after(admitted));

@@ -27,6 +27,7 @@ use error_stack::ResultExt as _;
 use nervix_execution::Reservation;
 #[cfg(test)]
 use nervix_execution::{Executor, MemoryClass};
+use nervix_interconnect::RelayPartsHold;
 use nervix_models::RemoteAckTiming;
 use nervix_primitives::{
     collections::{ConcurrentQueue, PopError, PushError},
@@ -132,6 +133,8 @@ enum DeliveryRow {
         /// end with their delivery's last record, and dropping this tells that delivery, however
         /// the record ended: by its outcome, by a sweep or by the registry's shutdown.
         returned: Option<oneshot::Sender<Infallible>>,
+        /// What the records count as held for a batch in parts, when their rows are a part of one.
+        _in_parts: Option<RelayPartsHold>,
     },
     Record(Option<PendingRemoteAck>),
 }
@@ -288,6 +291,7 @@ impl DeliveryRows {
     )]
     fn new(
         capacity: usize,
+        in_parts: Option<RelayPartsHold>,
         timing: RemoteAckTiming,
         epoch: Instant,
         now: impl FnOnce() -> Instant,
@@ -301,6 +305,7 @@ impl DeliveryRows {
             timing: SweepPolicy::new(timing),
             next: sweep_tick_after(epoch, now(), timing.remote_ack_sweep_interval),
             returned: None,
+            _in_parts: in_parts,
         });
         Self(rows)
     }
@@ -704,15 +709,17 @@ impl RemoteDispatchRegistry {
 
     /// Stores the records of `acks`, to be resolved by `receiver`, in `memory`: the records' share
     /// of their delivery's one charge, which [`Self::record_storage_bytes`] sized. Storing them
-    /// never waits for memory.
+    /// never waits for memory. `in_parts`, what the records count as held for a batch in parts, ends
+    /// with the last of them.
     pub(super) fn store_charged_acks(
         &self,
         receiver: ClusterNodeName,
         acks: Vec<AckSet>,
         memory: Reservation,
+        in_parts: Option<RelayPartsHold>,
         timing: RemoteAckTiming,
     ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
-        self.register_charged_acks(receiver, acks, memory, timing, Instant::now)
+        self.register_charged_acks(receiver, acks, memory, in_parts, timing, Instant::now)
     }
 
     /// Stores the records of `acks` at once, charged to `executor`'s relay class, or refuses them
@@ -741,7 +748,7 @@ impl RemoteDispatchRegistry {
         let memory = executor
             .try_reserve(MemoryClass::Relay, bytes)
             .change_context(RemoteDispatchError::CorrelationMemory)?;
-        self.register_charged_acks(receiver, acks, memory, self.timing(), now)
+        self.register_charged_acks(receiver, acks, memory, None, self.timing(), now)
     }
 
     /// Registers the records of `acks`, which `memory` was charged for, to be resolved by
@@ -751,11 +758,12 @@ impl RemoteDispatchRegistry {
         receiver: ClusterNodeName,
         acks: Vec<AckSet>,
         memory: Reservation,
+        in_parts: Option<RelayPartsHold>,
         timing: RemoteAckTiming,
         now: impl FnOnce() -> Instant,
     ) -> error_stack::Result<Vec<Option<u64>>, RemoteDispatchError> {
         let remaining = acks.iter().filter(|acks| !acks.is_empty()).count();
-        let mut rows = DeliveryRows::new(acks.len(), timing, self.sweep_epoch, now);
+        let mut rows = DeliveryRows::new(acks.len(), in_parts, timing, self.sweep_epoch, now);
         let mut registrations = Vec::with_capacity(acks.len());
         for (row, acks) in acks.into_iter().enumerate() {
             if acks.is_empty() {

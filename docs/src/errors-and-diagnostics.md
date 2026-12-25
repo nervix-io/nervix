@@ -3302,8 +3302,8 @@ the relay memory its reading, decoding and operation need, as one charge taken w
 nothing of the budget, for as long as its sender declared it may be held: half the delivery's
 dispatch timeout. A grant still without room when that wait ends is answered with the memory
 refusal, a capacity refusal the delivery is held back on, and so is a budget closed because the node
-stops. A delivery larger than the whole relay budget is answered with the receive bound its sender
-cuts the batch to, and with the memory refusal only when its batch is too small to cut. The sender's
+stops. A delivery with more rows than the receiver's relay budget has room for is refused with
+`RowDescriptions` before it waits, and its sender goes on with fewer rows at a time. The sender's
 transport reports the refusal as `TransportError::RelayGrantRefused`. A capacity refusal is
 temporary: the delivery is held back, the refusal counts as the receiver's progress, and the sender
 asks for the grant again. A permanent refusal fails the delivery at once with

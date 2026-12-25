@@ -174,8 +174,8 @@ impl RelayOwnerDelivery {
 
 impl RemoteHandOn {
     /// Delivers the rows whose channels this hand-on took, and then answers the owner's share of
-    /// them, as the owner's fan-out does once every audience has them. `part`, given for rows that
-    /// others of their batch come after, gets what each consumer was sent and has to answer.
+    /// them, as the owner's fan-out does once every audience has them. `part`, given for the rows of
+    /// a batch in parts, gets what each consumer was sent and has to answer.
     pub(super) async fn deliver(
         self,
         services: &RelayBoundaryServices,
@@ -318,12 +318,15 @@ impl RelayBoundaryServices {
         told: ToldOwner<'_>,
     ) -> RelayDispatchResult {
         let OwnerHandOn { mut part, mut rest } = hand_on;
+        // A batch in parts leaves rows after its first one, and its last one is a part as well.
+        let in_parts = rest.is_some();
         let mut out = PartsOut::default();
         let mut handed_on = Ok(());
         loop {
             nervix_primitives::task::consume_budget().await;
             let Some(after) = rest else {
-                let last = part.deliver(self, None).await;
+                let mut sent = SentPart::default();
+                let last = part.deliver(self, in_parts.then_some(&mut sent)).await;
                 return handed_on.and(last);
             };
             // The owner holds the rows after the part until it hands them on, so it reports them

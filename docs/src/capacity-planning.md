@@ -223,7 +223,8 @@ body is decoded the delivery keeps only its body, its decoded columns and its wa
 arrive faster than the owner reports
 them, their watches fill the budget and the owner grants further deliveries only as reported
 rows return their share. A delivery that needs more than the whole budget arrives in parts that
-fit it. Sustained remote delivery with acknowledgements is then bounded by how
+fit it, and so does one that needs more than the batches this node sends in parts itself leave of
+the budget. Sustained remote delivery with acknowledgements is then bounded by how
 fast acknowledgements return to the sending node, not by the budget's size, and an ingestor that sends
 there waits instead of failing. A grant reserves the largest decoded batch and the scratch room
 whatever the body's size, so the budget grants about three deliveries at once. A grant waits for

@@ -356,6 +356,16 @@ needs the row right after the cut. The limit ends the wait of rows that the ones
 without being able to reach them, such as the right side of a correlation whose left side alone
 fills two parts.
 
+The rows of a part can come back to the node that sent it, in a delivery that needs the room of
+their own records. `RelayPartsMemory`, one atomic count on the node's transport, therefore holds how
+much of the relay class the node's parts take: each counts its body, its question and its records
+from before it asks for its charge, the first two until its delivery ends, and the records until
+their allocation ends with the last of them. A grant reads the count once before it waits for its
+charge, and a delivery that could not fit beside the parts is refused for its rows, so its sender
+asks again for fewer. The count orders nothing, wakes nobody and reserves nothing. A grant that
+reads it a moment too early waits as every other does, and its sender's next question is judged by
+the count of that moment.
+
 Relay services retain the domain drain tracker resolved during construction. Received rows create
 ACK roots through that handle; they never register or discover the tracker per row. Watchers read
 the membership writer's immutable incarnation publication, so registrar retirement ends their

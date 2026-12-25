@@ -1,16 +1,17 @@
-//! Relay batches with more rows than one of their two nodes describes in one message, or with
-//! more data than their receiver decodes at once.
+//! Relay batches with more rows than one of their two nodes describes in one message or than their
+//! receiver has relay memory to follow, or with more data than their receiver decodes at once.
 //!
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests that such a batch reaches its receiver in parts, whichever of the two
 //!   nodes has the smaller limit: every row once and in order, on contiguous positions of its
 //!   channel, with its own acknowledgement. A part of a batch with lists is as long as the lists of
-//!   its own rows allow. A single row no part can make smaller fails with an error that names the
-//!   node whose limit it met, and gives its position back. A refusal for size leads to parts even
-//!   when an earlier send of the batch failed before it asked anybody. When the earlier send
-//!   reached the receiver and its answer was lost, the sender first learns what became of it: rows
-//!   the receiver admitted are not sent again, and the parts of others follow behind it.
+//!   its own rows allow, and a part for a receiver that follows few rows at once is as long as that
+//!   allows, however long one of its rows is. A single row no part can make smaller fails with an
+//!   error that names the node whose limit it met, and gives its position back. A refusal for size
+//!   leads to parts even when an earlier send of the batch failed before it asked anybody. When the
+//!   earlier send reached the receiver and its answer was lost, the sender first learns what became
+//!   of it: rows the receiver admitted are not sent again, and the parts of others follow behind it.
 //! - **Depends on.** Production relay slicing and remote dispatch over authenticated loopback
 //!   transports, and the runtime test fixtures.
 //! - **Must not know.** Relay graphs, placement or connector behavior.
@@ -23,7 +24,7 @@
 use std::{future::Future, net::SocketAddr, pin::pin, time::Duration};
 
 use arrow_array::RecordBatch;
-use nervix_execution::{ExecutionConfig, Executor, OperationLimits};
+use nervix_execution::{ExecutionConfig, Executor, MemoryBudgets, OperationLimits};
 use nervix_interconnect::{
     ConnectionDirection, Envelope, IncomingEnvelopes, PoolClass, ReceivedEnvelope,
     RelayAdmissionDecision, RelayGrantRefusal, RelayMessagePosition, RelayPayloadRoute, Transport,
@@ -81,6 +82,16 @@ const LISTED: usize = 128;
 /// [`SMALL_LIMIT`].
 const LIST_PART_ROWS: usize = 8;
 
+/// Where the long row of [`rows_with_one_long_row`] lies among the short ones.
+const LONG_ROW: i64 = 600;
+
+/// How long that row's note is: far longer than everything else the batch carries.
+const LONG_NOTE: usize = 40 * 1024;
+
+/// The longest part of [`ROWS`] rows, halved from the whole batch, whose acknowledgements
+/// [`node_following_few_rows`] has room to follow.
+const FOLLOWED_ROWS: usize = 250;
+
 /// A node with `limits` for its operations and otherwise default capacities.
 fn node_limited_to(limits: OperationLimits) -> Executor {
     Executor::new(ExecutionConfig {
@@ -96,6 +107,25 @@ fn small_node() -> Executor {
         relay_encoded_bytes: SMALL_LIMIT,
         ..OperationLimits::default()
     })
+}
+
+/// A node that describes and decodes [`ROWS`] rows at once, and whose relay memory has no room to
+/// follow the acknowledgements of half of them.
+fn node_following_few_rows() -> Executor {
+    Executor::new(ExecutionConfig {
+        budgets: MemoryBudgets {
+            relay: ByteUnit::Kibibyte(512),
+            ..MemoryBudgets::default()
+        },
+        limits: OperationLimits {
+            relay_encoded_bytes: ByteUnit::Kibibyte(96),
+            relay_decoded_bytes: ByteUnit::Kibibyte(96),
+            relay_scratch_bytes: ByteUnit::Kibibyte(32),
+            ..OperationLimits::default()
+        },
+        ..ExecutionConfig::default()
+    })
+    .expect("the smaller relay memory holds two of the smaller relay operations")
 }
 
 /// `rows` rows that each carry their own number.
@@ -123,6 +153,26 @@ fn rows_with_lists() -> RuntimeRecordBatch {
         element: Box::new(ParseAsType::I64),
     };
     test_schema(&[("number", ParseAsType::I64), ("history", history)])
+        .batch_from_test_rows(rows)
+        .expect("batch should build")
+}
+
+/// [`ROWS`] rows that each carry their own number and a note, which is empty in every row but
+/// [`LONG_ROW`].
+fn rows_with_one_long_row() -> RuntimeRecordBatch {
+    let numbers = 0..i64::try_from(ROWS).expect("a test batch's rows fit i64");
+    let mut rows = Vec::with_capacity(ROWS);
+    for number in numbers {
+        let letters = if number == LONG_ROW { LONG_NOTE } else { 0 };
+        rows.push([
+            ("number".to_string(), RuntimeValue::I64(number)),
+            (
+                "note".to_string(),
+                RuntimeValue::String("x".repeat(letters)),
+            ),
+        ]);
+    }
+    test_schema(&[("number", ParseAsType::I64), ("note", ParseAsType::String)])
         .batch_from_test_rows(rows)
         .expect("batch should build")
 }
@@ -228,6 +278,7 @@ impl TwoNodes {
             channel: RelayDeliveryChannel::new(slot, None),
             deadline: self.dispatcher.delivery_deadline(timing),
             timing,
+            parts_memory: None,
         }
     }
 
@@ -295,6 +346,7 @@ impl TwoNodes {
             payload,
             mut records,
             mut question,
+            ..
         } = self.prepare(&self.slot, &mut outbound, key, shares).await;
         let course = self.course(&node, &self.slot);
         let sending = self.dispatcher.dispatch_sliced_relay_payload(
@@ -316,7 +368,7 @@ impl TwoNodes {
         commit_relay_batch_bound(&self.sender, &self.receiver, relay_batch_bytes);
     }
 
-    /// How many grants the receiver refused because they described too many rows.
+    /// How many grants the receiver refused because they were for too many rows at once.
     fn refused_descriptions(&self) -> u64 {
         let refusals = self.receiver.snapshot().counters.relay_grant_refusals;
         refusals[ConnectionDirection::Inbound.index()][RelayGrantRefusal::RowDescriptions.index()]
@@ -552,6 +604,41 @@ async fn a_batch_with_lists_its_receiver_cannot_decode_at_once_arrives_in_parts(
     delivered.outcome.expect("the receiver admits every part");
     let acks = [None; LIST_ROWS];
     assert_every_row_arrived_once(&delivered.parts, &batch, 0, LIST_PART_ROWS, &acks);
+    nodes.stop().await;
+}
+
+/// A receiver follows the acknowledgement of every row it takes in, and has room for only so many.
+/// It asks for a batch with more rows in parts of fewer rows, and says nothing about how much a part
+/// may carry. So a row that is longer than all the others together arrives too, in a part beside
+/// short rows, and so does every row after it.
+#[nervix_primitives::test]
+async fn a_batch_with_one_long_row_and_more_rows_than_its_receiver_follows_arrives_in_parts() {
+    let options = TransportOptions::default();
+    let receiving = node_following_few_rows();
+    let mut nodes = TwoNodes::connect(Executor::default(), options, receiving).await;
+    let (acks, completions): (Vec<_>, Vec<_>) = (0..ROWS).map(|_| AckSet::root()).unzip();
+    let batch = rows_with_one_long_row();
+
+    let Delivered {
+        outcome,
+        parts,
+        records,
+    } = nodes
+        .deliver(&batch, RemoteBranchKey::Unparametrized, Some(acks))
+        .await;
+
+    outcome.expect("the receiver admits every part");
+    let acknowledgements = records.expect("the delivery stores the records of every row");
+    let registered = registered_acknowledgements(acknowledgements.registrations());
+    assert_every_row_arrived_once(&parts, &batch, 0, FOLLOWED_ROWS, &registered);
+    assert_eq!(
+        nodes.refused_descriptions(),
+        2,
+        "the receiver refuses the whole batch and its half, and follows the rows of every part \
+         after that"
+    );
+    drop(acknowledgements);
+    drop(completions);
     nodes.stop().await;
 }
 

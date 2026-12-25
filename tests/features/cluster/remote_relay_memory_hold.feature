@@ -134,7 +134,7 @@ Feature: Remote relay delivery while the relay memory budget is full
     And node "node-2" observability metric "nervix_interconnect_relay_grant_refusals_total" with labels eventually reaches at least 1
       """
       direction="inbound"
-      reason="receive_bounds"
+      reason="row_descriptions"
       """
 
   Scenario Outline: A batch of <rows> rows whose description <node> has no room for arrives in parts from a source <name>
@@ -346,6 +346,11 @@ Feature: Remote relay delivery while the relay memory budget is full
   # finds its partner in the correlator until the first route is done. A batch in parts sends two
   # parts ahead of the answers, and here nothing answers them: once a whole
   # REMOTE_RELAY_TOTAL_TIMEOUT passed so, the rows after them are refused and the junction goes on.
+  #
+  # The pairs then come back to node-1, whose emitter publishes them. node-1 still keeps the records
+  # of the rows they are made of, and the pairs of one part need more room there than those records
+  # leave. Those records come back only once the pairs are through, so node-1 asks for fewer pairs
+  # at once instead of waiting for them.
   Scenario: A batch in parts whose rows wait for rows behind them holds up its route no longer than a delivery may take
     Given Kafka is running
     And the production sticky scheduler is configured
@@ -419,6 +424,8 @@ Feature: Remote relay delivery while the relay memory budget is full
       RELOCATE RELAY paired_first ONTO NODE node-2 IGNORE PREFERENCES;
       RELOCATE RELAY paired_second ONTO NODE node-2 IGNORE PREFERENCES;
       RELOCATE CORRELATOR paired_match ONTO NODE node-2 IGNORE PREFERENCES;
+      RELOCATE RELAY paired_results ONTO NODE node-3 IGNORE PREFERENCES;
+      RELOCATE EMITTER paired_emitter ONTO NODE node-1 IGNORE PREFERENCES;
       SHOW CLUSTER STATUS;
       """
     Then the last command output contains
@@ -436,6 +443,14 @@ Feature: Remote relay delivery while the relay memory budget is full
     And the last command output contains
       """
       - domain={{domain}} kind=correlator name=paired_match owner=node-2
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=relay name=paired_results owner=node-3
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=emitter name=paired_emitter owner=node-1
       """
     When 12000 Kafka messages with distinct tenants and sequence 1 are published to topic "paired_in_{{test_id}}"
     Then within "60s" the observed broker receives payloads

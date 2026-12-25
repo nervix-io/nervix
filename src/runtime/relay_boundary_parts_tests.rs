@@ -5,7 +5,8 @@
 //!
 //! - **Owns.** Focused tests that such a batch leaves its node in parts, for its relay's owner and
 //!   for consumers on other nodes: the records of two parts at a time, the next part once the last
-//!   of either was answered, and no gate or relay memory held or asked for in between. That a row
+//!   of either was answered, and no gate or relay memory held or asked for in between. That the
+//!   node counts all it holds for such a batch, and nothing for one that goes whole. That a row
 //!   can wait for one in the part after it, that a batch waits for as long as its rows are
 //!   answered, and that it ends when none of them is for a whole delivery's bound. That a route
 //!   change, the end of the batch's producer, a drop of the relay, state left behind and a part
@@ -573,36 +574,64 @@ pub(super) async fn end_of(delivery: &mut JoinHandle<RelayDispatchResult>) -> Re
         .expect("the delivery's task joins")
 }
 
-/// Asserts that the records of `deliveries`, each given by the shares of its rows, are soon all the
-/// relay memory `runtime` holds, and that nothing waits for the rest of it: a class that a charge
-/// waits for reports no room.
+/// The bytes the records of a delivery to the other node take, whose rows have the shares `rows`.
+fn bytes_of_records(rows: &[AckSet]) -> u64 {
+    RemoteDispatchRegistry::record_storage_bytes(&named("node-2"), rows)
+        .expect("a delivery can name the fixture's rows")
+        .expect("the fixture's rows carry acknowledgements")
+}
+
+/// Asserts that the records of `parts`, each given by the shares of its rows, are soon all the
+/// relay memory `runtime` holds, that they count as held for a batch in parts, and that nothing
+/// waits for the rest of the memory: a class that a charge waits for reports no room.
 async fn assert_holds_only_the_records_of<'a>(
     runtime: &Runtime,
-    deliveries: impl IntoIterator<Item = &'a [AckSet]>,
+    parts: impl IntoIterator<Item = &'a [AckSet]>,
 ) {
-    let receiver = named::<ClusterNodeName>("node-2");
-    let mut records = 0;
-    for rows in deliveries {
-        records += RemoteDispatchRegistry::record_storage_bytes(&receiver, rows)
-            .expect("a delivery can name the fixture's rows")
-            .expect("the fixture's rows carry acknowledgements");
-    }
-    assert_relay_memory_comes_to(runtime, records).await;
+    let records = parts.into_iter().map(bytes_of_records).sum();
+    let expected = HeldRelayMemory {
+        all: records,
+        for_parts: records,
+    };
+    assert_relay_memory_comes_to(runtime, expected).await;
 }
 
 /// Asserts that `runtime` soon holds no relay memory, and never asked for more than its whole relay
 /// memory.
 pub(super) async fn assert_relay_memory_is_back(runtime: &Runtime) {
-    assert_relay_memory_comes_to(runtime, 0).await;
+    let nothing = HeldRelayMemory {
+        all: 0,
+        for_parts: 0,
+    };
+    assert_relay_memory_comes_to(runtime, nothing).await;
     assert_eq!(runtime.executor().memory(MemoryClass::Relay).refused, 0);
 }
 
-/// Asserts that `runtime` soon holds `bytes` of relay memory. Its transport lets go of the bytes it
-/// sent in its own time.
-async fn assert_relay_memory_comes_to(runtime: &Runtime, bytes: u64) {
-    let relay = || runtime.executor().memory(MemoryClass::Relay).reserved_bytes;
+/// The relay memory a node holds, and how much of it the node counts as held for batches in parts.
+#[derive(Debug, PartialEq)]
+struct HeldRelayMemory {
+    all: u64,
+    for_parts: u64,
+}
+
+impl HeldRelayMemory {
+    /// What the node of `runtime` holds now.
+    fn of(runtime: &Runtime) -> Self {
+        Self {
+            all: runtime.executor().memory(MemoryClass::Relay).reserved_bytes,
+            for_parts: dispatcher_of(runtime)
+                .interconnect
+                .relay_parts_memory()
+                .held_bytes(),
+        }
+    }
+}
+
+/// Asserts that `runtime` soon holds the relay memory `expected`. Its transport lets go of the
+/// bytes it sent in its own time.
+async fn assert_relay_memory_comes_to(runtime: &Runtime, expected: HeldRelayMemory) {
     let settled = timeout(HANG_GUARD, async {
-        while relay() != bytes {
+        while HeldRelayMemory::of(runtime) != expected {
             nervix_primitives::task::consume_budget().await;
             sleep(Duration::from_millis(10)).await;
         }
@@ -610,8 +639,8 @@ async fn assert_relay_memory_comes_to(runtime: &Runtime, bytes: u64) {
     .await;
     assert!(
         settled.is_ok(),
-        "the node holds {} bytes of relay memory instead of {bytes}",
-        relay()
+        "the node holds {:?} instead of {expected:?}",
+        HeldRelayMemory::of(runtime)
     );
 }
 
@@ -832,7 +861,9 @@ fn branch_pairing_orders(
 /// The records of a batch take more than all the relay memory of its node, so the batch reaches its
 /// relay's owner in parts. The node keeps the records of two parts at a time. Until the last record
 /// of one of them is answered the rest holds nothing and asks for nothing, and then it goes on the
-/// channel's next position. Nothing waits for the records of the last parts.
+/// channel's next position. Nothing waits for the records of the last parts. All the while the node
+/// counts at least what it holds for the batch: a part on its way with its body and its question,
+/// and an admitted one with its records alone.
 #[nervix_primitives::test]
 async fn a_batch_with_more_records_than_relay_memory_reaches_its_owner_in_parts() {
     let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
@@ -851,6 +882,12 @@ async fn a_batch_with_more_records_than_relay_memory_reaches_its_owner_in_parts(
         }
         let arrived = ArrivedPart::next(&mut owner, &mut forward).await;
         assert_eq!(arrived.numbers, numbers(part));
+        let held = HeldRelayMemory::of(&runtime);
+        let records: u64 = rows.of_each(&out).map(bytes_of_records).sum();
+        assert!(
+            records < held.all && held.all <= held.for_parts,
+            "with a part on its way beside records of {records} bytes the node holds {held:?}"
+        );
         positions.push(arrived.held.payload.delivery);
         let taken = TakenPart::of(arrived, &runtime);
         taken.acknowledge_all_but_the_last(&runtime);
@@ -918,6 +955,7 @@ async fn a_consumer_gets_every_part_of_such_a_batch_before_the_batch_that_follow
     assert_eq!(arrived.numbers, numbers(ROWS..ROWS + 1));
     arrived.admit(&runtime);
     arrived.acknowledge_all(&runtime);
+    assert_holds_only_the_records_of(&runtime, rows.of_each(&out)).await;
     for part in out {
         part.acknowledge_the_last(&runtime);
     }
@@ -1061,8 +1099,8 @@ async fn an_owner_whose_consumer_answers_no_row_within_the_bound_goes_on_with_it
 }
 
 /// The records of a batch take most of its node's relay memory, but all of the batch just fits. So
-/// the relay's owner hands it on whole, and none of its rows waits for an answer to those before
-/// it.
+/// the relay's owner hands it on whole, none of its rows waits for an answer to those before it, and
+/// the node counts nothing as held for a batch in parts.
 #[nervix_primitives::test]
 async fn a_batch_that_just_fits_relay_memory_reaches_its_consumer_without_waiting_for_an_answer() {
     let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
@@ -1087,7 +1125,11 @@ async fn a_batch_that_just_fits_relay_memory_reaches_its_consumer_without_waitin
     end_of(&mut hand_on)
         .await
         .expect("the consumer admitted every row");
-    assert_holds_only_the_records_of(&runtime, [&rows.batch.acks[..]]).await;
+    let held = HeldRelayMemory {
+        all: bytes_of_records(&rows.batch.acks),
+        for_parts: 0,
+    };
+    assert_relay_memory_comes_to(&runtime, held).await;
 
     acknowledge_rows(&runtime, &unanswered);
     rows.assert_each_answered_once(0..JUST_HELD).await;

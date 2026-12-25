@@ -93,6 +93,7 @@ pub(in crate::runtime) fn course<'a>(
         channel: RelayDeliveryChannel::new(slot, None),
         deadline: dispatcher.delivery_deadline(timing),
         timing,
+        parts_memory: None,
     }
 }
 
@@ -333,6 +334,74 @@ async fn a_delivery_takes_its_body_records_and_question_in_one_charge_while_it_h
     // The second batch keeps its body for a next destination until it is dropped.
     drop(second_body);
     drop(others);
+    assert_eq!(fixture.reserved(), 0);
+    fixture.shutdown().await;
+}
+
+/// A part of a batch in parts counts all it takes of its node's relay memory from before it asks for
+/// it, since what comes free goes to no delivery that asks later. It counts its body and its
+/// question until its delivery ends, and its records until its rows are answered.
+#[nervix_primitives::test]
+async fn a_part_counts_what_it_takes_from_before_it_has_room_until_its_rows_are_answered() {
+    let fixture = LoopbackDispatcher::attached().await;
+    let receiver = named::<ClusterNodeName>("receiver");
+    let batch_rows = 200;
+    let rows = short_rows(batch_rows);
+    let parts_memory = fixture.dispatcher.interconnect.relay_parts_memory();
+    let slot = RelayOutboundSlot::new();
+    let _gate = slot
+        .lock_for_delivery()
+        .await
+        .expect("the channel stays open");
+    let others = fixture
+        .executor()
+        .try_reserve(MemoryClass::Relay, fixture.available())
+        .expect("other work takes all of the relay memory");
+
+    let part = DeliveryCourse {
+        parts_memory: Some(parts_memory),
+        ..course(&fixture.dispatcher, &receiver, &slot)
+    };
+    let mut body = OutboundRelayBody::new(&rows);
+    let mut preparing = Box::pin(prepare(
+        &fixture.dispatcher,
+        part,
+        &mut body,
+        Some(shares(batch_rows)),
+    ));
+    assert!(
+        timeout(WAITING, preparing.as_mut()).await.is_err(),
+        "the part waits for its charge"
+    );
+    let records = RemoteDispatchRegistry::record_storage_bytes(&receiver, &shares(batch_rows))
+        .expect("one delivery can name the fixture's rows")
+        .expect("the fixture's rows carry acknowledgements");
+    let waiting = parts_memory.held_bytes();
+    assert!(
+        waiting > records,
+        "a part that waits counts {waiting} bytes, and its records alone take {records}"
+    );
+    drop(others);
+    let prepared = timeout(HANG_GUARD, preparing)
+        .await
+        .expect("the part takes its charge once the other work gave it back");
+    assert_eq!(parts_memory.held_bytes(), fixture.reserved());
+    assert!(fixture.reserved() > records);
+
+    let PreparedDelivery {
+        payload,
+        records: stored,
+        question,
+        on_its_way,
+    } = prepared;
+    drop(payload);
+    drop(question);
+    drop(on_its_way);
+    drop(body);
+    assert_eq!(parts_memory.held_bytes(), records);
+    assert_eq!(fixture.reserved(), records);
+    drop(stored);
+    assert_eq!(parts_memory.held_bytes(), 0);
     assert_eq!(fixture.reserved(), 0);
     fixture.shutdown().await;
 }

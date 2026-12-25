@@ -473,7 +473,7 @@ impl TwoRecords {
             .try_reserve(MemoryClass::Relay, bytes)
             .assured("an idle relay class holds two records");
         let ids: Vec<_> = registry
-            .store_charged_acks(receiver(), acks, memory, RemoteAckTiming::default())
+            .store_charged_acks(receiver(), acks, memory, None, RemoteAckTiming::default())
             .assured("the fixture has a free delivery position")
             .into_iter()
             .flatten()

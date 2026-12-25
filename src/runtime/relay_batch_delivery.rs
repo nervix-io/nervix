@@ -299,7 +299,7 @@ impl RemoteDispatcher {
 
     /// Makes `outbound`'s rows ready and sends them along `course` as one delivery, and adds the
     /// records it stored for them to `records`. The room its question was written in goes back as
-    /// the delivery ends.
+    /// the delivery ends, and what a part counts as held beside its records ends with it.
     async fn send_rows(
         &self,
         course: DeliveryCourse<'_>,
@@ -315,6 +315,7 @@ impl RemoteDispatcher {
             payload,
             records: mut stored,
             mut question,
+            on_its_way: _on_its_way,
         } = match prepared {
             DeliveryPreparation::Prepared(prepared) => *prepared,
             DeliveryPreparation::TooMuchAtOnce { unstored } => {

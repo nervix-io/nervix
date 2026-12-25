@@ -8,8 +8,8 @@
 //!   a time when it cannot, the largest charge a delivery waits for behind other work, taking the
 //!   parts as one charge while the delivery holds nothing of the class, giving all of it back to
 //!   take a larger one when the body outgrows its share, sending rows back for smaller deliveries
-//!   when their body outgrows what this node encodes for one, and the question every attempt asks in
-//!   the room the charge kept for it.
+//!   when their body outgrows what this node encodes for one, counting what a part of a batch in
+//!   parts holds, and the question every attempt asks in the room the charge kept for it.
 //! - **Depends on.** The execution budgets, the dispatcher's record storage, the batch's Arrow body
 //!   and the interconnect's relay question.
 //! - **Must not know.** Branches, routes, relay units, or what a row carries.
@@ -28,11 +28,13 @@
 
 use std::ops::Range;
 
+use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
 use nervix_execution::{AdmissionError, ChargedBytes, MemoryClass, Reservation};
 use nervix_interconnect::{
-    RelayDelivery, RelayPayload, RelayQuestion, RelayQuestionWrite, Transport, TransportError,
+    RelayDelivery, RelayPartsHold, RelayPartsMemory, RelayPayload, RelayQuestion,
+    RelayQuestionWrite, Transport, TransportError,
 };
 use nervix_models::{ClusterNodeName, RemoteAckRegistration, RemoteAckTiming};
 use nervix_primitives::time::{Instant, timeout_at};
@@ -142,9 +144,18 @@ pub(super) struct DeliveryCourse<'a> {
     /// The delivery's bound, which its wait for its charge counts towards.
     pub(super) deadline: Instant,
     pub(super) timing: RemoteAckTiming,
+    /// Where the delivery counts what it takes of the relay memory, when it carries a part of a
+    /// batch in parts. A batch that goes whole counts nowhere.
+    pub(super) parts_memory: Option<&'a RelayPartsMemory>,
 }
 
 impl DeliveryCourse<'_> {
+    /// Counts `bytes` of the relay memory as held for a batch in parts until the hold ends, when
+    /// the delivery carries a part of one.
+    fn hold_for_parts(self, bytes: u64) -> Option<RelayPartsHold> {
+        self.parts_memory.map(|memory| memory.hold(bytes))
+    }
+
     /// The room `returned` gives back to the delivery at the position of `sequence`, once nothing
     /// holds the bytes written into it: at once, unless the transport still holds bytes it sent
     /// from it, which it lets go of as it writes them out or as their exchange or connection ends.
@@ -215,6 +226,8 @@ pub(super) struct PreparedDelivery {
     /// The records of the rows, when the delivery reports acknowledgements to their sources.
     pub(super) records: Option<PendingRemoteAckDelivery>,
     pub(super) question: OutboundQuestion,
+    /// What the body and the question count as held for a batch in parts, until the delivery ends.
+    pub(super) on_its_way: Option<RelayPartsHold>,
 }
 
 /// How preparing a delivery ended.
@@ -302,6 +315,11 @@ impl ChargeParts {
 
     fn total(self) -> Option<u64> {
         self.body.checked_add(self.rest()?)
+    }
+
+    /// Everything the delivery gives back as it ends: all but the records.
+    fn on_its_way(self) -> Option<u64> {
+        self.body.checked_add(self.question)
     }
 }
 
@@ -414,6 +432,14 @@ impl RemoteDispatcher {
         let reports = !shares.is_empty();
         loop {
             nervix_primitives::task::consume_budget().await;
+            // A part counts from before it asks for its charge, since what the class has for it
+            // goes to no delivery that asks later.
+            let records_in_parts = course.hold_for_parts(parts.records);
+            let on_its_way = course.hold_for_parts(
+                parts
+                    .on_its_way()
+                    .assured("two shares of a charge the class can hold fit in u64"),
+            );
             let charge = match self.take_charge(course, outbound, parts, &shares).await {
                 Ok(ChargeTaking::Taken(charge)) => charge,
                 Ok(ChargeTaking::Cancelled) => {
@@ -473,6 +499,7 @@ impl RemoteDispatcher {
                         course.node.clone(),
                         shares,
                         room,
+                        records_in_parts,
                         course.timing,
                     );
                     match stored {
@@ -493,11 +520,20 @@ impl RemoteDispatcher {
             let records = reports.then(|| {
                 PendingRemoteAckDelivery::new(self.registry.clone(), registrations.clone())
             });
+            // The body's charge is its own length now, whatever its share was.
+            drop(on_its_way);
+            let body_bytes: u64 = body.batch_ipc.len().arch_into();
+            let on_its_way = course.hold_for_parts(
+                body_bytes
+                    .checked_add(question.bytes())
+                    .assured("two charges the class holds fit in u64"),
+            );
             let delivery = course.channel.slot.next_delivery_with_policy(course.timing);
             return DeliveryPreparation::Prepared(Box::new(PreparedDelivery {
                 payload: payload_of(outbound.range(), body, registrations, delivery),
                 records,
                 question: OutboundQuestion::new(question),
+                on_its_way,
             }));
         }
     }

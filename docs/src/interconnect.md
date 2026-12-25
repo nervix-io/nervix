@@ -1249,8 +1249,9 @@ The reasons, protocol by protocol:
   still without room, or without a data-path permit to decode it, when that wait ends is answered
   with the capacity refusal `RelayGrantRefusal::Memory`, which the delivery is held back on and asks
   again with, so the exchange never outlasts the stall bound its sender gives it. A budget closed
-  because the node stops is refused with it too, and a delivery the whole relay budget could never
-  hold is asked for in parts, as [Held Deliveries](#held-deliveries) describes. A request that
+  because the node stops is refused with it too. A delivery with more rows than the receiver has
+  relay memory for does not wait and is asked for in parts, as [Held Deliveries](#held-deliveries)
+  describes. A request that
   describes more rows than the receiver reads about at once waits for nothing: its declared length
   says so, and the refusal answers it before any of it is read. A grant the receiver
   issued already holds its relay memory, so losing its answer would leave the grant held until the
@@ -1775,9 +1776,8 @@ The sender reads the claim through its already leased peer pool, without another
 lookup. Publication retains connection slots and stream-release waiters. An absent claim does not
 prevent bootstrap transport; the receiver still enforces its actual local limits.
 
-Before creating an attempt, a receiver answers a new grant with `Resize` and typed bounds when the
-batch exceeds the receiver's own limits, which it then names, or when its whole relay budget could
-never hold the delivery, for which it names half of what the batch decodes into. Existing attempts
+Before creating an attempt, a receiver answers a new grant with `Resize` and its typed bounds when
+the batch exceeds them. Existing attempts
 and terminal positions are resolved first. The sender then halves the rows until a part fits. It
 measures a part by what the part's own rows hold, so a part of a batch with `VEC` columns counts
 its own lists and none of the batch's others.
@@ -1789,7 +1789,9 @@ name is longer than eight characters. Sender and receiver each limit one request
 `--execution-relay-encoded-bytes`. A sender whose request outgrows that limit stops before it asks
 the receiver for anything. A receiver whose limit the request's declared length exceeds answers
 `RowDescriptions` before it reads any of the request, and its sender hears that answer while it is
-still sending. Neither names a number of rows, so the sender halves the part and asks for that. The
+still sending. A receiver whose relay memory has no room for so many rows gives the same answer once
+it has read the request, as [Held Deliveries](#held-deliveries) describes.
+None of them names a number of rows, so the sender halves the part and asks for that. The
 delivery then goes on in parts exactly as it does under receive bounds, and both limits can shape one
 delivery. A single row whose request alone outgrows a limit, as a row under a very long branch key
 does on a node with a very small one, fails with `RowAboveDescriptionLimit`, which names the node.
@@ -2279,11 +2281,29 @@ submissions can be collected into the same branch delivery under `FLUSH EACH`.
 
 A delivery that needs more than the receiver's whole relay budget is not held back, because no room
 that returns would be enough for it. A batch with very many acknowledged rows is one, since each row
-adds a watch to its charge. The receiver answers its grant with a receive bound of half of what the
-batch decodes into. The sender halves the batch's rows until a part decodes into no more than that,
-and asks for that part. A part that is still too large is halved again. The bound shapes this
-delivery alone, and the next one on the channel is asked for whole. A batch that decodes into too
-little to halve is refused for memory.
+adds a watch to its charge. The receiver refuses its grant as `row_descriptions`, and the sender
+goes on with half of the rows at a time. A part that is still too large is halved again. The refusal
+names no size, so it stops no row the receiver's bounds allow, even one that holds most of the
+batch's data. It shapes this delivery alone, and the next one on the channel is asked for whole.
+
+A delivery can also need room that only the receiver's own batches in parts can give back. The
+receiver sends such batches too, and the way of their rows can lead back to it. For example, node-1
+sends a batch in parts to a relay on node-2, and an emitter on node-1 publishes what node-2 makes of
+it. node-1 keeps the records of the rows it sent until they are answered, which is once they are
+published. A delivery that brings them back and waited for the room of those records would wait for
+itself. A node therefore counts what the batches it sends in parts hold of its relay budget: the
+records of their unanswered rows, and what a part on its way holds beside them. It compares each
+delivery that asks for a grant with the rest of the budget. When a delivery of several rows needs
+more than that, its sender hears `row_descriptions` at once and goes on with half of the rows, as
+above. The count reserves nothing, and a node that sends no batch in parts counts nothing.
+
+The receiver asks for fewer rows in this way only while the rest of its budget has room for one
+whole operation: `--execution-relay-encoded-bytes`, `--execution-relay-decoded-bytes` and
+`--execution-relay-scratch-bytes` together, five twelfths of its relay memory by default. One batch
+in parts leaves that much at the default settings, whatever its rows hold. Several at once can leave
+less. A smaller delivery would then carry only a few rows, and so would all that follow it from the
+same batch, since a sender never goes back to more rows within a batch. So the delivery waits for
+the answers to the parts instead, no longer than its `REMOTE_RELAY_TOTAL_TIMEOUT`.
 
 A receiver refuses a grant for capacity when its relay budget cannot reserve the body, the largest
 decoded batch, decode scratch and the acknowledgement watches of the batch's rows, when its
@@ -2298,8 +2318,8 @@ budget has no room for yet waits for that room like the grant it asks for, for a
 lets the receiver hold the grant, and is then refused for memory. Every other refusal is permanent
 for the grant that asked: its sender epoch, body length or admission registration is wrong, its
 content conflicts with what its delivery identity was first granted with, its channel was never
-opened, its sequence is out of order, its admission registration is already active, or it describes
-more rows than the receiver reads about at once. The refusal
+opened, its sequence is out of order, its admission registration is already active, or it has more
+rows than the receiver takes at once. The refusal
 crosses the wire as a typed `RelayGrantRefusal`, never as an HTTP status or text, and the sender
 decides from its class alone. A permanent refusal fails that grant at once. Two of them leave the
 batch deliverable all the same: a definitely unadmitted `channel_unopened` continuation can open a
@@ -2413,7 +2433,9 @@ second part follows the first right away, because a row can need the one after i
 answered. The first record of a correlated pair does, for one, and the cut can fall between the two.
 Each later part goes once the records of either of the two parts before it returned, which is once
 its receivers reported the outcome of every row of that part. The rest of the budget stays free
-meanwhile for what other nodes send this one. Until then the rows after the two parts hold no gate,
+meanwhile for what other nodes send this one, the parts' own rows on their way back included, and
+this node asks for no more rows at once than fit there.
+Until then the rows after the two parts hold no gate,
 no channel and no relay memory. They have no place in the budget's queue either, where they would
 keep back everything behind them, the grants included that the answers to the parts can need.
 
@@ -2455,7 +2477,7 @@ ingestor in `MODE NO ACK` loses its rows and an acknowledged ingestor delivers t
 [Ingestor loops while a delivery is held](./connector-contract.md#ingestor-loops-while-a-delivery-is-held)
 describes what a held delivery means for the ingestor that produced it.
 
-The parts that a receiver's bounds or a long description ask for share that one bound, because they
+The parts that a receiver or a long description asks for share that one bound, because they
 go one after another within one delivery. A receiver grants a part only while it has room for the
 watches of its rows, and the watches of earlier rows return their room as those rows are reported. A
 node with little relay memory therefore takes a batch of very many rows about as fast as it reports
@@ -2472,7 +2494,10 @@ room of its grant as soon as it is decoded, keeping only its body, its decoded c
 rows' watches charged.
 Such a cycle then needs the decoded data of the deliveries waiting on full buffers, together with
 the encoded bodies of held senders, to fill the relay budgets of both nodes. The five-minute
-admission bound ends it, failing the held deliveries.
+admission bound ends it, failing the held deliveries. The rows of a batch that went whole can also
+come back to its sender in one delivery that needs nearly the whole budget, of which the records of
+those rows keep a part. With 1 GiB of memory and the default settings that takes more than 42,000
+rows in one batch. Such a delivery waits for itself, and the same bound ends it.
 
 A batch routed to another node's consumers counts as held relay work there before the receiver
 acknowledges runtime admission. That count spans the admission response, local subscription fan-out

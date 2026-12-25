@@ -233,9 +233,8 @@ impl RelayBoundaryServices {
         }
     }
 
-    /// Delivers `batch` to the remote consumers whose channels `channels` holds, in order. When the
-    /// batch is a part of one that has rows after it, `part` gets what each destination was sent
-    /// and has to answer.
+    /// Delivers `batch` to the remote consumers whose channels `channels` holds, in order. When it is
+    /// a part of a batch in parts, `part` gets what each destination was sent and has to answer.
     pub(super) async fn deliver_through_channels(
         &self,
         domain: &DomainName,
@@ -317,6 +316,9 @@ impl RelayBoundaryServices {
                 channel: RelayDeliveryChannel::new(&outbound_slot, None),
                 deadline,
                 timing,
+                parts_memory: part
+                    .is_some()
+                    .then(|| dispatcher.interconnect.relay_parts_memory()),
             };
             let payload_of = |rows: Range<usize>, encoded: EncodedRelayBody, acks, delivery| {
                 routed_payload(RoutedDelivery {

@@ -999,6 +999,8 @@ impl RemoteDispatcher {
                 channel,
                 deadline,
                 timing: payload.ack_timing,
+                // The delivery counted what the attempt uses.
+                parts_memory: None,
             };
             let dispatch = async move {
                 let asked = question
@@ -1538,6 +1540,7 @@ impl RemoteDispatcher {
                 channel: RelayDeliveryChannel::new(&outbound_slot, None),
                 deadline,
                 timing,
+                parts_memory: None,
             };
             let payload_of =
                 |rows: Range<usize>, encoded: EncodedRelayBody, acks, delivery| RelayPayload {
