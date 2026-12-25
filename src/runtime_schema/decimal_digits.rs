@@ -41,6 +41,10 @@ pub(crate) fn field_beyond_decimal_digits(batch: &RecordBatch) -> Option<String>
 
 /// Rows whose visible decimal values do not fit the declared precision. A null list owns no
 /// values, and a sliced list can share child values that lie outside the slice.
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(reason = "the external Arrow array supplies its immutable logical row count")
+)]
 pub(crate) fn rows_beyond_decimal_digits(array: &dyn Array) -> impl Iterator<Item = usize> + '_ {
     let end = if values_fit(array) { 0 } else { array.len() };
     (0..end).filter(|row| !value_fits(array, *row))

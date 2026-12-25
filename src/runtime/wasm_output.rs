@@ -546,21 +546,22 @@ impl WasmOutputValidator<'_> {
             .collect::<Result<Vec<_>, _>>()?;
         let mut decimal_errors = Vec::with_capacity(invalid_decimal_fields.len());
         for (row, field) in invalid_decimal_fields {
-            let input = acks.rows[row]
-                .source_token
-                .map(|token| {
-                    let source = self
-                        .ack_map
-                        .get(&token.0)
-                        .verified("the source token of each output row was validated above");
+            let input = if let Some(token) = acks.rows[row].source_token {
+                let source = self
+                    .ack_map
+                    .get(&token.0)
+                    .verified("the source token of each output row was validated above");
+                Some(
                     RuntimeRow::new(
                         source.input_batch.clone(),
                         source.input_row,
                         source.metadata.clone(),
                     )
-                    .change_context(WasmOutputError::MessageErrorInputRow)
-                })
-                .transpose()?;
+                    .change_context(WasmOutputError::MessageErrorInputRow)?,
+                )
+            } else {
+                None
+            };
             decimal_errors.push(WasmOutputDecimalError { row, field, input });
         }
         let batch_failure = || WasmOutputError::OutputBatchBuild {
