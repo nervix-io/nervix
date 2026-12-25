@@ -692,6 +692,13 @@
           "run": ["interrupted-copy"]
         },
         {
+          "id": "interrupted-takeover",
+          "shard": 12,
+          "budget_minutes": 15,
+          "note": "the four-node chaos reproduction of a forced recovery that never asked a surviving replica again when the connection broke mid-copy; budget estimated before the first CI measurement",
+          "run": ["interrupted-takeover"]
+        },
+        {
           "id": "database-failure-node-volume",
           "shard": 5,
           "budget_minutes": 20,
