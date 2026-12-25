@@ -7229,10 +7229,16 @@ A few soak entries need explanation:
   verifier self-check, which a suite runs once for every entry. Two of them went to the wait for
   records that never arrive there. The first runs on the CI worker against the image of the fix
   measure it again.
-- **`many-rows`.** The chaos reproduction of [Node Memory 38](https://app.clickup.com/t/1k5v1m797f0)
-  and [Node Memory 39](https://app.clickup.com/t/1k5v1m79a6m), so a node that gives a batch up
-  because the batch has too many rows to describe, to follow or to take at once cannot return
-  unnoticed. It joins shard 9, one of the lightest, with 12 minutes.
+- **`many-rows`.** The chaos reproduction of [Node Memory
+  38](https://app.clickup.com/t/1k5v1m797f0) and [Node Memory
+  39](https://app.clickup.com/t/1k5v1m79a6m), so a node that gives a batch up because the batch has
+  too many rows to describe, to follow or to take at once cannot return unnoticed. It joins shard
+  9, one of the lightest, with 12 minutes. On a developer worker shared with other builds, five
+  runs against the image of the fix took between four and just over five minutes without the
+  verifier self-check, which a suite runs once for every entry. The run against the image of the
+  base revision took just over eight, five of them the wait for records that never arrive there, so
+  the budget holds either image. The first runs on the CI worker against the image of the fix
+  measure it again.
 - **`crowded-links`.** The chaos reproduction of [a server that forgets a message while it waits for
   memory](https://app.clickup.com/t/1k5v1m79aw6), so a confirmation or a batch that gets no answer
   cannot return unnoticed. It joins shard 10, one of the lightest, with 12 minutes. On a loaded
