@@ -266,6 +266,8 @@ impl LaneTask {
                     &mut link,
                     &sent,
                     PoolClass::Management,
+                    // The stream travels in a class the transport connects ahead of any request.
+                    || {},
                     &mut backoff,
                     options,
                     self.ended(),

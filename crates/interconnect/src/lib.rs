@@ -2082,6 +2082,18 @@ impl TransportError {
         }
     }
 
+    /// Whether the connection under an exchange ended: its socket failed, one of its ends closed
+    /// it, or it had closed before the exchange began. It leaves open how much of the exchange the
+    /// peer took. Every other failure is of the exchange itself, as a reset of its stream is, and
+    /// says nothing about the connection.
+    pub(crate) fn is_connection_loss(&self) -> bool {
+        match self {
+            Self::Io(_) | Self::Closed(_) => true,
+            Self::Http2(error) => error.is_io() || error.is_go_away(),
+            _ => false,
+        }
+    }
+
     /// Whether the peer reset the stream this failed on. A peer does so to a stream of its own once
     /// nobody there waits for what the stream still owes it.
     pub(crate) fn is_peer_reset(&self) -> bool {

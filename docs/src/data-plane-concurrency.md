@@ -2594,9 +2594,13 @@ is ready again; offers it takes never reach it.
 A replica's requests to its owner are sent until the owner answers them: one that fails on the way
 is sent again at once when a new connection to the owner exists, with no timer while none does, and
 after the interconnect's shared back-off while the connection that carried the failure stays. The
-owner leaving or its run ending, and a failure no later send avoids, end them. A copy that arrives
-damaged or that the replica's store fails to take is reported and never fetched again: the replica
-declines the placement's offers from then on.
+transfer of a copy or of a list of branches belongs to the request that asked for it. When its
+connection breaks after a part arrived, that part is dropped and the request is sent again the same
+way, so a replica gets its copy without a new offer of the owner
+([Sending A Request Again](interconnect.md#sending-a-request-again)). The owner leaving or its run
+ending, and a failure no later send avoids, end the requests. A copy that arrives damaged or that
+the replica's store fails to take is reported and never fetched again: the replica declines the
+placement's offers from then on.
 
 The owner of a node's metric totals saves and offers totals that changed at most once every
 publication interval while the placement has replicas, and its offer describes the stored copy
@@ -2868,9 +2872,14 @@ entity's branches. It synchronizes the lifecycle, reads the catalog's changes, a
 branches that changed, that the lifecycle names for the first time, that the owner announced, or
 whose earlier step failed. It takes those branches in the order of their keys, unparametrized work
 first, so its requests never follow the order of a hash map, which every process draws anew.
-A request of the round whose owner leaves the live set waits for the owner's return, which
-membership announces, and is sent again, so the round still reaches everything the owner holds. The
-task's stop ends that wait and with it the round.
+A request of the round whose connection breaks, a copy that has arrived in part included, is sent
+again once a connection to the owner can carry it. One whose owner leaves the live set waits for the
+owner's return, which membership announces, and is sent again too. So the round still reaches
+everything the owner holds, and an owner that gets no more input, and so offers nothing more, still
+gets its replica. The task's stop ends the wait for the owner's return and with it the round. The
+scenario `A replica's copy whose link broke on the way is fetched again when the link returns` and
+the external chaos scenario [interrupted-copy](./cluster-chaos.md#interrupted-copy) break the first
+copies of a state on their way and then lose its owner.
 
 Each node installs a schedule on its own, so an owner can start the state of a reset while a replica's
 node is still busy with an earlier schedule, or is cut off. The replica can therefore read of that
@@ -3805,24 +3814,26 @@ A topology that changed under the step, or a unit the installed revision gives n
 the next installed revision. A state identity not published yet waits for the next published state
 assignment. A request that fails on the way is sent again by the transport once a connection to the
 owner can carry it ([Sending A Request Again](interconnect.md#sending-a-request-again)), as is the
-fetch of a released checkpoint. One whose owner's run ended is taken again at once for the owner's
-next run. One whose owner left waits for the owner's return, since membership can drop an owner for
-a moment without any change of the schedule, or for the revision that names the unit's next owner,
-whichever comes first. Each attempt of a request has no deadline of its own: it waits as long as the
-holder and the connection to it live. A holder that refused the step as not ready or unknown, or
-holders that hold indistinguishable copies of the key, are waited for until what they publish about
-the transition changes: on this node's own holdings registry when this node owns the holder, and
-through the node's held question to the holder's owner otherwise ([Awaited Partition
-Holdings](interconnect.md#awaited-partition-holdings)). A holder that a planned move gave to another
-node is waited for there, once that node refused the step as well. Every other failure fails the same
-way however often it is taken: a request this node cannot send because it has no interconnect, which a
-node attaches as it joins, before any graph runs, a refusal the holder failed, an answer of another
-kind, a key or a placement this node cannot read, a fetched checkpoint or row that does not decode
-or install, a lookup larger than its whole memory class. The step reports it once, at `error`, and
-is not taken again; the key's parked input stays parked, holding the unit's input back once its
-bound is full. A save that installed claims or forgets wait for is not taken again either when it
-fails: it is reported once, and they wait for the unit's next snapshot. The end of the unit's moves
-ends every step that waits.
+fetch of a released checkpoint, which starts again from its beginning when its connection breaks
+after a part of it arrived. The scenario `A moved key's state whose link broke on the way is fetched
+again when the link returns` breaks such a fetch. A request whose owner's run ended is taken again
+at once for the owner's next run. One whose owner left waits for the owner's return, since
+membership can drop an owner for a moment without any change of the schedule, or for the revision
+that names the unit's next owner, whichever comes first. Each attempt of a request has no deadline
+of its own: it waits as long as the holder and the connection to it live. A holder that refused the
+step as not ready or unknown, or holders that hold indistinguishable copies of the key, are waited
+for until what they publish about the transition changes: on this node's own holdings registry when
+this node owns the holder, and through the node's held question to the holder's owner otherwise
+([Awaited Partition Holdings](interconnect.md#awaited-partition-holdings)). A holder that a planned
+move gave to another node is waited for there, once that node refused the step as well. Every other
+failure fails the same way however often it is taken: a request this node cannot send because it has
+no interconnect, which a node attaches as it joins, before any graph runs, a refusal the holder
+failed, an answer of another kind, a key or a placement this node cannot read, a fetched checkpoint
+or row that does not decode or install, a lookup larger than its whole memory class. The step
+reports it once, at `error`, and is not taken again; the key's parked input stays parked, holding
+the unit's input back once its bound is full. A save that installed claims or forgets wait for is
+not taken again either when it fails: it is reported once, and they wait for the unit's next
+snapshot. The end of the unit's moves ends every step that waits.
 
 A parametrizer's own partitions move the lifetimes of their keys by the same steps, with no
 checkpoint to fetch. Each partition has one turn to claim, which a place request for a key another
@@ -3970,7 +3981,8 @@ unit the current count places it in:
 4. **When a record arrives meanwhile.** It parks behind the claim in flight, as behind any other. If
    the offered claim fails, the parked record starts an ordinary claim at once. A step of an offered
    claim is taken once and never waits for what could end its failure, so an unready holder holds up
-   neither the other offers nor a drain.
+   neither the other offers nor a drain. Only a request of the step whose connection breaks is sent
+   again, once a connection to the holder can carry it, as every claim's is.
    Without a record the claimant drops the claim, and the holder offers the key after a later scan.
 5. **Forgetting.** The claimant answers that the holder keeps its copy. A round that kept a key is
    followed by one more round at once. The first repeated offer makes the claimant store its
