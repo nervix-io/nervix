@@ -18,17 +18,17 @@ use aws_sdk_sqs::{
 };
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector as _, ClientConfigError, DeadlineElapsed, EmitterConnector as _,
-    EmitterLifecycle as _, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterResume,
-    EmitterWriteError, EntityVerificationError, EntityVerificationResult, HostServiceError,
-    IngestorBatch, IngestorBatchRequest, IngestorConnector as _, IngestorError, IngestorHost,
-    IngestorReadCancellation, IngestorResume, MissingExternalEntity, PemDamage, RecordEmitter as _,
-    TlsClientConfigError,
+    BrokerIngestorConnector as _, ClientConfigError, ClientConfigKey, DeadlineElapsed,
+    EmitterConnector as _, EmitterLifecycle as _, EmitterOpenError, EmitterRecord, EmitterRecordId,
+    EmitterResume, EmitterWriteError, EntityVerificationError, EntityVerificationResult,
+    HostServiceError, IngestorBatch, IngestorBatchRequest, IngestorConnector as _, IngestorError,
+    IngestorHost, IngestorReadCancellation, IngestorResume, MissingExternalEntity, PemDamage,
+    RecordEmitter as _, TlsClientConfigError,
 };
 use nervix_connector_fake::{DamagedKeyFile, FakeEmitterHost, FakeIngestorHost};
 use nervix_dns::{DnsConfiguration, DnsLookupError, DnsLookupFailure, DnsResolver, NameServers};
 use nervix_models::{
-    ClientConfigEntry, ConnectorOutcome, DeadlineKey, ExternalErrorCode, RejectedErrorClass,
+    ClientConfigEntry, ConnectorOutcome, ExternalErrorCode, RejectedErrorClass,
     SQS_EMITTER_OUTCOMES, SqsQueueName, SqsSend, Timestamp,
 };
 use nervix_primitives::{
@@ -1499,7 +1499,7 @@ async fn a_queue_lookup_the_service_never_answers_ends_within_timeout_ms_after_o
     let elapsed = report.downcast_ref::<DeadlineElapsed>().copied();
     assert_eq!(
         elapsed.map(|elapsed| (elapsed.operation, elapsed.key, elapsed.bound)),
-        Some(("the SQS queue lookup", DeadlineKey::Timeout, budget)),
+        Some(("the SQS queue lookup", ClientConfigKey::TIMEOUT, budget)),
         "the lookup ran out of the client's timeout_ms: {report:?}"
     );
     assert_eq!(
@@ -1809,7 +1809,7 @@ async fn a_send_the_service_never_answers_ends_within_timeout_ms_in_both_modes()
                 elapsed.key,
                 elapsed.bound
             )),
-            Some((request, DeadlineKey::Timeout, budget)),
+            Some((request, ClientConfigKey::TIMEOUT, budget)),
             "{send:?}: {failure:?}"
         );
         assert_eq!(message_of(&failure), Some(message), "{send:?}");

@@ -17,7 +17,6 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use error_stack::{AttachmentKind, FrameKind};
 use nervix_connector::{DeadlineElapsed, MappedEmitterCarrier};
-use nervix_models::DeadlineKey;
 use nervix_primitives::sync::StdArc;
 
 use super::*;
@@ -53,9 +52,14 @@ fn first_description<C>(report: &Report<C>) -> Option<String> {
     })
 }
 
+fn config_reader(entries: &[ClientConfigEntry]) -> ClientConfigReader<'_> {
+    ClientConfigReader::for_connector::<PostgresDeclarations>(entries)
+}
+
 #[test]
 fn a_client_that_leaves_the_pool_keys_out_takes_their_declared_defaults() {
-    let policy = PostgresPoolPolicy::read(&client_config(&[]))
+    let config = client_config(&[]);
+    let policy = PostgresPoolPolicy::read(config_reader(&config))
         .assured("every omitted key takes its declared default");
     let options = policy.pool_options(pool_bounds());
     assert_eq!(options.get_min_connections(), 2);
@@ -68,14 +72,15 @@ fn a_client_that_leaves_the_pool_keys_out_takes_their_declared_defaults() {
 
 #[test]
 fn the_pool_takes_every_key_the_client_declares() {
-    let policy = PostgresPoolPolicy::read(&client_config(&[
+    let config = client_config(&[
         ("pool_acquire_timeout_ms", "1500"),
         ("pool_idle_timeout_ms", "45000"),
         ("pool_max_lifetime_ms", "90000"),
         ("pool_test_before_acquire", "false"),
-    ]))
-    .assured("each declared value keeps its rule");
-    assert_eq!(policy.checkout.key(), DeadlineKey::PoolAcquireTimeout);
+    ]);
+    let policy = PostgresPoolPolicy::read(config_reader(&config))
+        .assured("each declared value keeps its rule");
+    assert_eq!(policy.checkout.key(), ClientConfigKey::POOL_ACQUIRE_TIMEOUT);
     let options = policy.pool_options(pool_bounds());
     assert_eq!(options.get_acquire_timeout(), Duration::from_millis(1500));
     assert_eq!(options.get_idle_timeout(), Some(Duration::from_secs(45)));
@@ -91,7 +96,8 @@ fn a_pool_key_that_breaks_its_rule_fails_the_open_and_is_named_beneath_it() {
         ("pool_max_lifetime_ms", "-1"),
         ("pool_test_before_acquire", "yes"),
     ] {
-        let refusal = PostgresPoolPolicy::read(&client_config(&[(key, value)]))
+        let config = client_config(&[(key, value)]);
+        let refusal = PostgresPoolPolicy::read(config_reader(&config))
             .expect_err("the committed value breaks its declared rule");
         assert_eq!(
             refusal.current_context(),
@@ -109,7 +115,8 @@ fn a_pool_key_that_breaks_its_rule_fails_the_open_and_is_named_beneath_it() {
 
 #[test]
 fn a_checkout_that_runs_out_of_its_deadline_reports_the_key_and_its_bound() {
-    let checkout = PostgresPoolPolicy::read(&client_config(&[("pool_acquire_timeout_ms", "1000")]))
+    let config = client_config(&[("pool_acquire_timeout_ms", "1000")]);
+    let checkout = PostgresPoolPolicy::read(config_reader(&config))
         .assured("one second is a valid deadline")
         .checkout;
     let failure = checkout_failure(
@@ -122,7 +129,7 @@ fn a_checkout_that_runs_out_of_its_deadline_reports_the_key_and_its_bound() {
     let elapsed = failure
         .downcast_ref::<DeadlineElapsed>()
         .assured("the deadline stays beneath the failure's context");
-    assert_eq!(elapsed.key, DeadlineKey::PoolAcquireTimeout);
+    assert_eq!(elapsed.key, ClientConfigKey::POOL_ACQUIRE_TIMEOUT);
     assert_eq!(elapsed.bound, Duration::from_secs(1));
     assert_eq!(
         first_description(&failure).as_deref(),
@@ -132,7 +139,8 @@ fn a_checkout_that_runs_out_of_its_deadline_reports_the_key_and_its_bound() {
 
 #[test]
 fn any_other_checkout_failure_keeps_the_driver_cause() {
-    let checkout = PostgresPoolPolicy::read(&client_config(&[]))
+    let config = client_config(&[]);
+    let checkout = PostgresPoolPolicy::read(config_reader(&config))
         .assured("every omitted key takes its declared default")
         .checkout;
     let failure = checkout_failure(
@@ -523,7 +531,10 @@ fn an_insert_answer_tells_a_run_from_a_retyped_table_and_a_lost_column() {
 
 #[test]
 fn connection_options_read_the_declared_tls_policy() {
-    let refusal = match connect_options("postgres://127.0.0.1/nervix?sslmode=require", &[]) {
+    let refusal = match connect_options(
+        "postgres://127.0.0.1/nervix?sslmode=require",
+        config_reader(&[]),
+    ) {
         Ok(_) => panic!("only a declared policy connects"),
         Err(refusal) => refusal,
     };
@@ -532,13 +543,19 @@ fn connection_options_read_the_declared_tls_policy() {
         EmitterOpenError::InvalidConfiguration { .. }
     ));
     assert!(refusal.contains::<nervix_models::ClientConfigSchemaError>());
-    connect_options("postgres://127.0.0.1/nervix?ssl-mode=verify-full", &[])
-        .expect("the driver's alias spells the same declared option");
+    connect_options(
+        "postgres://127.0.0.1/nervix?ssl-mode=verify-full",
+        config_reader(&[]),
+    )
+    .expect("the driver's alias spells the same declared option");
 }
 
 #[test]
 fn malformed_addresses_keep_the_url_parsers_refusal() {
-    let Err(report) = connect_options("postgres://[bad]/events?sslmode=disable", &[]) else {
+    let Err(report) = connect_options(
+        "postgres://[bad]/events?sslmode=disable",
+        config_reader(&[]),
+    ) else {
         panic!("the URL parser must refuse the malformed host");
     };
     assert!(matches!(
@@ -554,7 +571,7 @@ fn malformed_addresses_keep_the_url_parsers_refusal() {
 #[test]
 fn invalid_driver_options_keep_the_sqlx_refusal() {
     let address = "postgres://user:fixture-secret@localhost/events?sslmode=disable&port=invalid";
-    let Err(report) = connect_options(address, &[]) else {
+    let Err(report) = connect_options(address, config_reader(&[])) else {
         panic!("SQLx must refuse the nonnumeric port");
     };
     assert!(matches!(
@@ -574,16 +591,20 @@ fn tls_configuration_refusals_keep_their_typed_causes() {
         key: "tls_cert_file".to_string(),
         value: "cert.pem".to_string(),
     }];
-    let Err(verification) = connect_options("postgres://localhost/events?sslmode=disable", &config)
-    else {
+    let Err(verification) = connect_options(
+        "postgres://localhost/events?sslmode=disable",
+        config_reader(&config),
+    ) else {
         panic!("a TLS file requires certificate verification");
     };
     assert!(matches!(
         verification.downcast_ref::<PostgresConfigurationError>(),
         Some(PostgresConfigurationError::TlsFilesRequireVerification)
     ));
-    let Err(identity) = connect_options("postgres://localhost/events?sslmode=verify-full", &config)
-    else {
+    let Err(identity) = connect_options(
+        "postgres://localhost/events?sslmode=verify-full",
+        config_reader(&config),
+    ) else {
         panic!("a client certificate requires its private key");
     };
     assert!(matches!(
@@ -599,7 +620,7 @@ async fn a_pool_with_no_address_names_the_missing_key() {
     };
     assert!(matches!(
         report.downcast_ref::<ClientConfigSchemaError>(),
-        Some(ClientConfigSchemaError::MissingRequired { key }) if *key == POSTGRES_ADDRESS_KEY
+        Some(ClientConfigSchemaError::MissingRequired { key }) if *key == postgres_decl::ADDR.name
     ));
 }
 
@@ -1044,13 +1065,13 @@ async fn an_unsupported_mapping_fails_the_publish_with_its_typed_cause() {
 /// checkout runs out of its deadline.
 fn refused_pool() -> PostgresPool {
     let config = client_config(&[("pool_acquire_timeout_ms", "200")]);
+    let reader = config_reader(&config);
     let PostgresConnectionOptions { driver, statement } = connect_options(
         "postgres://nervix@127.0.0.1:1/nervix?sslmode=disable",
-        &config,
+        reader,
     )
     .expect("the address is a valid Postgres URL");
-    let policy =
-        PostgresPoolPolicy::read(&config).expect("the declared checkout deadline is valid");
+    let policy = PostgresPoolPolicy::read(reader).expect("the declared checkout deadline is valid");
     let bounds =
         ClientPoolBounds::new(0, NonZeroU32::MIN).expect("an empty minimum fits any maximum");
     PostgresPool {
@@ -1131,7 +1152,7 @@ async fn an_emitter_checks_out_of_the_pool_its_host_leased_and_publishes_the_wai
     let elapsed = error
         .downcast_ref::<DeadlineElapsed>()
         .expect("the deadline the checkout ran out of stays beneath the pool's failure");
-    assert_eq!(elapsed.key, DeadlineKey::PoolAcquireTimeout);
+    assert_eq!(elapsed.key, ClientConfigKey::POOL_ACQUIRE_TIMEOUT);
     assert_eq!(elapsed.bound, Duration::from_millis(200));
     let published = waits.observations();
     assert_eq!(

@@ -45,8 +45,9 @@ fn tls_files_extend_the_urls_trust_and_identity_policy() {
                 value: "/mount/client-key.pem".to_string(),
             },
         ];
+        let reader = ClientConfigReader::for_connector::<MySqlDeclarations>(&config);
         let configured =
-            Opts::from(MySqlPool::options(&config).expect("paired paths configure the driver"));
+            Opts::from(MySqlPool::options(reader).expect("paired paths configure the driver"));
         let original_tls = original.ssl_opts().expect("the URL requires TLS");
         let tls = configured
             .ssl_opts()
@@ -87,7 +88,8 @@ fn an_incomplete_identity_retains_the_shared_typed_refusal() {
             value: "/mount/client.pem".to_string(),
         },
     ];
-    let report = MySqlPool::options(&config).expect_err("an identity needs both files");
+    let reader = ClientConfigReader::for_connector::<MySqlDeclarations>(&config);
+    let report = MySqlPool::options(reader).expect_err("an identity needs both files");
     assert!(report.contains::<ClientConfigError>());
     assert!(matches!(
         report.current_context(),
@@ -99,10 +101,10 @@ fn an_incomplete_identity_retains_the_shared_typed_refusal() {
 #[nervix_primitives::test]
 async fn silent_mysql_handshakes_keep_their_effective_deadline_key_and_bound() {
     for (key, expected_key) in [
-        ("timeout_ms", nervix_models::DeadlineKey::Timeout),
+        ("timeout_ms", nervix_connector::ClientConfigKey::TIMEOUT),
         (
             "pool_acquire_timeout_ms",
-            nervix_models::DeadlineKey::PoolAcquireTimeout,
+            nervix_connector::ClientConfigKey::POOL_ACQUIRE_TIMEOUT,
         ),
     ] {
         let listener = TcpListener::bind("127.0.0.1:0")

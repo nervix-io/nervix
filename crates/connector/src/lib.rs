@@ -80,9 +80,10 @@ mod websocket_signaling;
 pub use backoff_hint::{BackoffHint, BackoffHintSource};
 pub use bounded_body::{BodyChunk, BoundedBody, ReadBody};
 pub use client_config::{
-    ClientConfigError, ClientConfigResult, ClientResourceMounts, ClientTlsPaths,
-    OfflineClientConfigError, ParsedRetryPolicy, ResolvedClientConfig, TlsFile, UnreadHostTrust,
-    client_tls_paths, next_retry_delay, read_tls_file, render_client_config_template,
+    ClientConfigError, ClientConfigReaderExt, ClientConfigResult, ClientResourceMounts,
+    ClientTlsPaths, OfflineClientConfigError, ParsedRetryPolicy, ResolvedClientConfig, TlsFile,
+    UnreadHostTrust, client_tls_paths, next_retry_delay, read_tls_file,
+    render_client_config_template,
 };
 pub use client_deadline::{ConfiguredDeadline, DeadlineElapsed};
 pub use client_places::{

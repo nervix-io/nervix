@@ -56,16 +56,17 @@ use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_connector::{
-    BrokerIngestorConnector, ConfiguredDeadline, EntityVerificationError, IngestMessageHeaders,
-    IngestMessageMetadata, IngestMetadataFailure, IngestMetadataRow, IngestMetadataValues,
-    IngestRowHeaders, IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError,
-    IngestorHost, IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume,
-    IngestorSettlement, MissingExternalEntity, client_config_value,
+    BrokerIngestorConnector, ClientConfigReader, ClientConfigReaderExt as _, ConfiguredDeadline,
+    EntityVerificationError, IngestMessageHeaders, IngestMessageMetadata, IngestMetadataFailure,
+    IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest,
+    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
+    IngestorResult, IngestorResume, IngestorSettlement, MissingExternalEntity,
 };
+use nervix_connector_nats_declarations::{MAX_PULL_BYTES, NatsDeclarations};
 use nervix_execution::Executor;
 use nervix_models::{
-    ClientConfigEntry, ConnectorKind, ConnectorOutcome, IngestorMetadataType,
-    NATS_MAX_PULL_BYTES_KEY, NatsConsumerName, NatsStreamName, Timestamp,
+    ClientConfigEntry, ConnectorKind, ConnectorOutcome, IngestorEntityCapabilities,
+    IngestorMetadataType, NatsConsumerName, NatsStreamName, Timestamp,
 };
 use nervix_primitives::sync::mpsc;
 use thiserror::Error;
@@ -103,7 +104,10 @@ impl fmt::Display for NatsPullRefusal {
 /// Why a NATS STREAM ingestor could not bind its consumer, pull from it, or settle a delivery.
 #[derive(Debug, Error)]
 pub enum NatsStreamIngestorError {
-    #[error("max_pull_bytes must be a positive byte count that fits JetStream's signed integer")]
+    #[error(
+        "{key} must be a positive byte count that fits JetStream's signed integer",
+        key = MAX_PULL_BYTES.name
+    )]
     PullByteLimit,
     #[error(
         "NATS consumer '{consumer}' of stream '{stream}' allows {consumer_limit} bytes per pull, \
@@ -265,8 +269,9 @@ impl NatsStreamIngestorPlan {
         receive_stop: nervix_connector::ClientReceiveStop,
     ) -> NatsStreamIngestorResult<NatsStreamPull> {
         let (lost, connection_lost) = mpsc::channel(PENDING_LOSS_SIGNALS);
-        let (refusals, mut refused) =
-            NatsRefusals::channel(NatsStreamIngestor::KIND.external_outcomes());
+        let (refusals, mut refused) = NatsRefusals::channel(
+            IngestorEntityCapabilities::external_outcomes_of(NatsStreamIngestor::KIND),
+        );
         let inbox = NatsPullInbox::for_window(self.window);
         let client = NatsSubjectIngestorPlan::client_from_config(
             executor,
@@ -647,7 +652,10 @@ impl NatsStreamIngestor {
     }
 
     fn prevented_by_setup(failure: &Report<NatsStreamIngestorError>) -> bool {
-        if NatsAnswer::misconfigures(failure, Self::KIND.external_outcomes()) {
+        if NatsAnswer::misconfigures(
+            failure,
+            IngestorEntityCapabilities::external_outcomes_of(Self::KIND),
+        ) {
             return true;
         }
         if let Some(verification) = failure.downcast_ref::<EntityVerificationError>() {
@@ -691,6 +699,10 @@ impl NatsStreamIngestor {
     }
 }
 
+impl nervix_connector::ConnectorDeclarations for NatsStreamIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames = NatsDeclarations::DEFINED_NAMES;
+}
+
 #[async_trait]
 impl IngestorConnector for NatsStreamIngestor {
     const KIND: nervix_models::IngestorEntityKind =
@@ -711,11 +723,12 @@ impl IngestorConnector for NatsStreamIngestor {
             let misconfigured = IngestorError::Misconfigured {
                 connector: ConnectorKind::Nats.keyword(),
             };
+            let reader = ClientConfigReader::for_connector::<NatsDeclarations>(&plan.config);
             let release_timeout =
-                ConfiguredDeadline::timeout(&plan.config).change_context(misconfigured)?;
-            let pull_bytes =
-                client_config_value(&plan.config, NATS_MAX_PULL_BYTES_KEY, ConnectorKind::Nats)
-                    .change_context(misconfigured)?;
+                ConfiguredDeadline::timeout(reader).change_context(misconfigured)?;
+            let pull_bytes = reader
+                .required_config(&MAX_PULL_BYTES)
+                .change_context(misconfigured)?;
             let pull_bytes = pull_bytes
                 .parse::<NonZeroUsize>()
                 .change_context(NatsStreamIngestorError::PullByteLimit)
@@ -903,7 +916,7 @@ mod tests {
                     value: "1048576".into(),
                 },
                 ClientConfigEntry {
-                    key: NATS_MAX_PULL_BYTES_KEY.to_string(),
+                    key: MAX_PULL_BYTES.name.to_string(),
                     value: max_pull_bytes.to_string(),
                 },
             ],
@@ -2013,7 +2026,7 @@ mod tests {
         let elapsed = report
             .downcast_ref::<nervix_connector::DeadlineElapsed>()
             .assured("release preserves the typed client deadline");
-        assert_eq!(elapsed.key, nervix_models::DeadlineKey::Timeout);
+        assert_eq!(elapsed.key, nervix_connector::ClientConfigKey::TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(250));
         assert!(ingestor.needs_resume());
         ingestor
@@ -2163,7 +2176,7 @@ mod tests {
                     value: path.to_string(),
                 },
                 ClientConfigEntry {
-                    key: NATS_MAX_PULL_BYTES_KEY.to_string(),
+                    key: MAX_PULL_BYTES.name.to_string(),
                     value: PULL_BYTES.to_string(),
                 },
             ],
@@ -2240,7 +2253,10 @@ mod tests {
                 &Executor::default(),
                 &config,
                 lost,
-                NatsRefusals::channel(NatsStreamIngestor::KIND.external_outcomes()).0,
+                NatsRefusals::channel(IngestorEntityCapabilities::external_outcomes_of(
+                    NatsStreamIngestor::KIND,
+                ))
+                .0,
                 NatsSubscriptionCapacity::Driver,
                 nervix_connector::ClientReceiveStop::default(),
             ),

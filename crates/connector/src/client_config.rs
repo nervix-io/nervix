@@ -24,7 +24,7 @@ use std::{collections::BTreeMap, fs, io, path::PathBuf, time::Duration};
 
 use error_stack::{Report, ResultExt as _};
 use nervix_connector_declarations::{
-    ClientConfigKey, ClientConfigReader, InvalidDeclaredBool, MissingDeclaredKey,
+    ClientConfigKey, ClientConfigReader, InvalidDeclaredBool, MissingDeclaredKey, MissingSecretKey,
 };
 use nervix_primitives::sync::Arc;
 use nervix_tls::{PemDamage, PemText};
@@ -115,12 +115,48 @@ impl From<MissingDeclaredKey> for ClientConfigError {
     }
 }
 
+impl From<MissingSecretKey> for ClientConfigError {
+    fn from(error: MissingSecretKey) -> Self {
+        Self::MissingRequired {
+            connector: error.connector,
+            key: error.key,
+        }
+    }
+}
+
 impl From<InvalidDeclaredBool> for ClientConfigError {
     fn from(error: InvalidDeclaredBool) -> Self {
         Self::InvalidBoolean {
             key: error.key.to_string(),
             value: error.value,
         }
+    }
+}
+
+/// Extension methods adapting [`ClientConfigReader`] results into [`ClientConfigResult`].
+pub trait ClientConfigReaderExt<'a> {
+    fn required_config(self, key: &ClientConfigKey) -> ClientConfigResult<&'a str>;
+    fn optional_bool_config(self, key: &ClientConfigKey) -> ClientConfigResult<Option<bool>>;
+    fn secret_key_config(self, key: &str) -> ClientConfigResult<&'a str>;
+}
+
+impl<'a> ClientConfigReaderExt<'a> for ClientConfigReader<'a> {
+    fn required_config(self, key: &ClientConfigKey) -> ClientConfigResult<&'a str> {
+        self.required(key).map_err(|report| {
+            Report::new(ClientConfigError::from(report.current_context().clone()))
+        })
+    }
+
+    fn optional_bool_config(self, key: &ClientConfigKey) -> ClientConfigResult<Option<bool>> {
+        self.optional_bool(key).map_err(|report| {
+            Report::new(ClientConfigError::from(report.current_context().clone()))
+        })
+    }
+
+    fn secret_key_config(self, key: &str) -> ClientConfigResult<&'a str> {
+        self.secret_key(key).map_err(|report| {
+            Report::new(ClientConfigError::from(report.current_context().clone()))
+        })
     }
 }
 

@@ -52,14 +52,17 @@ use std::num::NonZeroUsize;
 use async_trait::async_trait;
 use error_stack::{Report, ResultExt as _};
 use nervix_connector::{
-    BrokerIngestorConnector, ConfiguredDeadline, HostTrustReading, IngestMessageHeaders,
-    IngestMessageMetadata, IngestMetadataRow, IngestMetadataValues, IngestRowHeaders,
-    IngestorBatch, IngestorBatchRequest, IngestorConnector, IngestorError, IngestorHost,
-    IngestorMessage, IngestorReadCancellation, IngestorResult, IngestorResume, NoIngestHeaders,
-    optional_client_config_value,
+    BrokerIngestorConnector, ClientConfigReader, ConfiguredDeadline, ConnectorDeclarations,
+    ConnectorDefinedNames, HostTrustReading, IngestMessageHeaders, IngestMessageMetadata,
+    IngestMetadataRow, IngestMetadataValues, IngestRowHeaders, IngestorBatch, IngestorBatchRequest,
+    IngestorConnector, IngestorError, IngestorHost, IngestorMessage, IngestorReadCancellation,
+    IngestorResult, IngestorResume, NoIngestHeaders,
 };
+use nervix_connector_redis_declarations::{IDLE_TIMEOUT, MAX_MESSAGE_SIZE, RedisDeclarations};
 use nervix_dns::{DnsResolver, LookupShare};
-use nervix_models::{ClientConfigEntry, ConnectorKind, RedisSubscriptionTarget};
+use nervix_models::{
+    ClientConfigEntry, ConnectorKind, IngestorEntityCapabilities, RedisSubscriptionTarget,
+};
 use nervix_primitives::time::timeout;
 use subscription::{DeliveredMessage, Delivery, RedisSubscription};
 use thiserror::Error;
@@ -132,10 +135,11 @@ impl RedisPubSubIngestorPlan {
     pub(crate) fn max_message_size(
         config: &[ClientConfigEntry],
     ) -> RedisPubSubIngestorResult<NonZeroUsize> {
-        let Some(value) = optional_client_config_value(config, MAX_MESSAGE_SIZE) else {
+        let reader = ClientConfigReader::for_connector::<RedisDeclarations>(config);
+        let Some(value) = reader.optional(&MAX_MESSAGE_SIZE) else {
             return Err(Report::new(
                 RedisPubSubIngestorError::MissingConfiguration {
-                    key: MAX_MESSAGE_SIZE,
+                    key: MAX_MESSAGE_SIZE.name,
                 },
             ));
         };
@@ -154,9 +158,6 @@ impl RedisPubSubIngestorPlan {
     }
 }
 
-/// The client key that limits the longest reply a subscription reads.
-pub(crate) const MAX_MESSAGE_SIZE: &str = "max_message_size";
-
 /// The bounds a plan's client entries set on the subscription's reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SubscriptionBounds {
@@ -166,12 +167,13 @@ struct SubscriptionBounds {
 
 impl SubscriptionBounds {
     fn read(config: &[ClientConfigEntry]) -> RedisPubSubIngestorResult<Self> {
-        let idle_timeout = ConfiguredDeadline::idle(config)
+        let reader = ClientConfigReader::for_connector::<RedisDeclarations>(config);
+        let idle_timeout = ConfiguredDeadline::idle(reader)
             .change_context(RedisPubSubIngestorError::InvalidIdleTimeout)?;
         let Some(idle_timeout) = idle_timeout else {
             return Err(Report::new(
                 RedisPubSubIngestorError::MissingConfiguration {
-                    key: "idle_timeout_ms",
+                    key: IDLE_TIMEOUT.name,
                 },
             ));
         };
@@ -321,7 +323,7 @@ impl RedisPubSubIngestor {
         error: Report<RedisPubSubIngestorError>,
         operation: IngestorError,
     ) -> Report<IngestorError> {
-        let declared = Self::KIND.external_outcomes();
+        let declared = IngestorEntityCapabilities::external_outcomes_of(Self::KIND);
         if outcomes::misconfiguration(declared, &error).is_some() {
             return error.change_context(IngestorError::Misconfigured {
                 connector: Self::KIND.connector().keyword(),
@@ -329,6 +331,10 @@ impl RedisPubSubIngestor {
         }
         error.change_context(operation)
     }
+}
+
+impl ConnectorDeclarations for RedisPubSubIngestor {
+    const DEFINED_NAMES: ConnectorDefinedNames = RedisDeclarations::DEFINED_NAMES;
 }
 
 #[async_trait]
@@ -456,10 +462,9 @@ mod tests {
     use std::{net::Ipv4Addr, time::Duration};
 
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_connector::{DeadlineElapsed, TlsClientConfigError};
+    use nervix_connector::{ClientConfigKey, DeadlineElapsed, TlsClientConfigError};
     use nervix_dns::{DnsLookupError, DnsLookupFailure};
     use nervix_execution::Executor;
-    use nervix_models::DeadlineKey;
     use nervix_primitives::net::TcpListener;
     use nervix_test_environment::dns_authority::DnsAnswer;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -476,7 +481,7 @@ mod tests {
         for size in [1, 64, 1 << 20, largest] {
             let value = size.to_string();
             let parsed =
-                RedisPubSubIngestorPlan::max_message_size(&[entry(MAX_MESSAGE_SIZE, &value)])
+                RedisPubSubIngestorPlan::max_message_size(&[entry(MAX_MESSAGE_SIZE.name, &value)])
                     .assured("the table contains admitted message sizes");
             assert_eq!(parsed.get(), size);
         }
@@ -495,7 +500,7 @@ mod tests {
             "18446744073709551616",
         ] {
             let error =
-                RedisPubSubIngestorPlan::max_message_size(&[entry(MAX_MESSAGE_SIZE, value)])
+                RedisPubSubIngestorPlan::max_message_size(&[entry(MAX_MESSAGE_SIZE.name, value)])
                     .expect_err("the value is not an admitted positive message size");
             assert!(
                 matches!(
@@ -509,9 +514,8 @@ mod tests {
             .expect_err("a subscription requires max_message_size");
         assert!(matches!(
             missing.current_context(),
-            RedisPubSubIngestorError::MissingConfiguration {
-                key: MAX_MESSAGE_SIZE
-            }
+            RedisPubSubIngestorError::MissingConfiguration { key }
+                if *key == MAX_MESSAGE_SIZE.name
         ));
     }
 
@@ -527,7 +531,7 @@ mod tests {
         RedisPubSubIngestorPlan::new(
             vec![
                 entry("addr", addr),
-                entry(MAX_MESSAGE_SIZE, "1048576"),
+                entry(MAX_MESSAGE_SIZE.name, "1048576"),
                 entry("idle_timeout_ms", "30000"),
             ],
             subscription,
@@ -654,13 +658,13 @@ mod tests {
     #[test]
     fn a_delivered_message_hands_over_its_channel_then_its_pattern_as_declared() {
         use nervix_connector::RetainedIngestMetadataValue::{Absent, String as Text};
-        let declared: Vec<_> = <RedisPubSubIngestor as IngestorConnector>::KIND
-            .capabilities()
-            .metadata
-            .fields()
-            .iter()
-            .map(|field| field.name())
-            .collect();
+        let declared: Vec<_> =
+            IngestorEntityCapabilities::of(<RedisPubSubIngestor as IngestorConnector>::KIND)
+                .metadata
+                .fields()
+                .iter()
+                .map(|field| field.name())
+                .collect();
         assert_eq!(declared, ["channel", "pattern"]);
         let bulk = |bytes: &[u8]| redis::Value::BulkString(bytes.to_vec());
         assert_eq!(
@@ -703,7 +707,7 @@ mod tests {
                 vec![
                     entry("addr", "redis://127.0.0.1:6379"),
                     entry("connect_timeout_ms", value),
-                    entry(MAX_MESSAGE_SIZE, "1048576"),
+                    entry(MAX_MESSAGE_SIZE.name, "1048576"),
                     entry("idle_timeout_ms", "30000"),
                 ],
                 events(),
@@ -717,10 +721,10 @@ mod tests {
                 "{value}: {invalid:?}"
             );
         }
-        for key in ["idle_timeout_ms", MAX_MESSAGE_SIZE] {
+        for key in [IDLE_TIMEOUT.name, MAX_MESSAGE_SIZE.name] {
             let mut entries = vec![
                 entry("addr", "redis://127.0.0.1:6379"),
-                entry(MAX_MESSAGE_SIZE, "1048576"),
+                entry(MAX_MESSAGE_SIZE.name, "1048576"),
                 entry("idle_timeout_ms", "30000"),
             ];
             entries.retain(|entry| entry.key != key);
@@ -745,7 +749,7 @@ mod tests {
                 vec![
                     entry("addr", addr),
                     entry("tls_ca_file", &missing.to_string_lossy()),
-                    entry(MAX_MESSAGE_SIZE, "1048576"),
+                    entry(MAX_MESSAGE_SIZE.name, "1048576"),
                     entry("idle_timeout_ms", "30000"),
                 ],
                 events(),
@@ -822,7 +826,7 @@ mod tests {
             vec![
                 entry("addr", &format!("redis://127.0.0.1:{port}")),
                 entry("connect_timeout_ms", "200"),
-                entry(MAX_MESSAGE_SIZE, "1048576"),
+                entry(MAX_MESSAGE_SIZE.name, "1048576"),
                 entry("idle_timeout_ms", "30000"),
             ],
             events(),
@@ -837,7 +841,7 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .expect("the elapsed deadline is the innermost cause");
-        assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert!(
             format!("{error:#}").contains("within connect_timeout_ms 200ms"),
@@ -1006,7 +1010,7 @@ mod tests {
         let plan = RedisPubSubIngestorPlan::new(
             vec![
                 entry("addr", &format!("redis://{address}")),
-                entry(MAX_MESSAGE_SIZE, "64"),
+                entry(MAX_MESSAGE_SIZE.name, "64"),
                 entry("idle_timeout_ms", "30000"),
             ],
             events(),

@@ -14,10 +14,9 @@ use std::{
 };
 
 use meticulous::ResultExt as _;
-use nervix_connector::{DeadlineElapsed, TlsClientConfigError};
+use nervix_connector::{ClientConfigKey, DeadlineElapsed, TlsClientConfigError};
 use nervix_crypto_policy::{TlsCipherSuites, TlsKeyExchangeGroups};
 use nervix_dns::DnsLookupError;
-use nervix_models::DeadlineKey;
 use nervix_primitives::{
     net::TcpListener,
     sync::StdArc,
@@ -642,7 +641,7 @@ async fn a_handshake_no_server_answers_ends_at_connect_timeout() {
         let elapsed = refused
             .downcast_ref::<DeadlineElapsed>()
             .unwrap_or_else(|| panic!("the elapsed deadline is the cause: {refused:?}"));
-        assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(300));
         assert_eq!(elapsed.operation, "connecting to the Redis server");
     }

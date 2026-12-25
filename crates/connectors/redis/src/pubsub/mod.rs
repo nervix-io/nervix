@@ -47,6 +47,11 @@
     )
 )]
 
+impl nervix_connector::ConnectorDeclarations for RedisPubSubEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_redis_declarations::RedisDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for RedisPubSubEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = RedisPubSubEmitterConfig;
@@ -76,23 +81,26 @@ use std::{fmt, num::NonZeroU32, time::Duration};
 
 use async_trait::async_trait;
 use error_stack::{FrameKind, Report, ResultExt as _};
-pub(crate) use ingestor::MAX_MESSAGE_SIZE;
 pub use ingestor::{
     RedisPubSubIngestor, RedisPubSubIngestorError, RedisPubSubIngestorMessage,
     RedisPubSubIngestorPlan,
 };
-use meticulous::{OptionExt as _, ResultExt as _};
+use meticulous::ResultExt as _;
 use nervix_connector::{
-    ClientConfigError, ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
-    EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId,
-    EmitterStartResult, EmitterWriteError, HostTrustReading, PerRecordOutcome, PooledClient,
-    PooledClientHost, PooledClientLease, RecordEmitter, optional_client_config_value,
+    ClientConfigError, ClientConfigKey, ClientConfigReader, ClientPlaces, ConfiguredDeadline,
+    ConnectorDeclarations, ConnectorDefinedNames, EmitterFinish, EmitterFinishResult, EmitterHost,
+    EmitterLifecycle, EmitterOpenError, EmitterRecord, EmitterRecordId, EmitterStartResult,
+    EmitterWriteError, HostTrustReading, PerRecordOutcome, PooledClient, PooledClientHost,
+    PooledClientLease, RecordEmitter,
+};
+use nervix_connector_redis_declarations::{
+    POOL_IDLE_TIMEOUT, POOL_MAX_LIFETIME, RedisDeclarations,
 };
 use nervix_dns::{DnsResolver, LookupShare};
 use nervix_models::{
-    ClientConfigEntry, ClientConfigSchema, ClientDeadline, ClientPoolBounds, ConnectorKind,
-    ConnectorOutcome, DEFAULT_REDIS_COMMAND_TIMEOUT, ExternalOutcomeDeclaration,
-    REDIS_PUBSUB_EXTERNAL_CODES, RedisChannelName,
+    ClientConfigEntry, ClientDeadline, ClientPoolBounds, ConnectorKind, ConnectorOutcome,
+    DEFAULT_REDIS_COMMAND_TIMEOUT, ExternalOutcomeDeclaration, REDIS_PUBSUB_EXTERNAL_CODES,
+    RedisChannelName,
 };
 use nervix_primitives::{
     publication::ArcSwapOption,
@@ -469,10 +477,11 @@ impl RedisCommandPool {
         )
         .await
         .change_context(RedisCommandPoolError::Client)?;
+        let reader = ClientConfigReader::for_connector::<RedisDeclarations>(config);
         let connect_timeout = server.connect_timeout();
-        let command_timeout = ConfiguredDeadline::timeout_or(config, DEFAULT_REDIS_COMMAND_TIMEOUT)
+        let command_timeout = ConfiguredDeadline::timeout_or(reader, DEFAULT_REDIS_COMMAND_TIMEOUT)
             .change_context(RedisCommandPoolError::InvalidTimeout)?;
-        let lifetimes = RedisPoolLifetimes::read(config)?;
+        let lifetimes = RedisPoolLifetimes::read(reader)?;
         let closures = ConnectionClosures::default();
         let refusals = CommandConnectionRefusals::default();
         let manager = RedisCommandManager {
@@ -537,31 +546,21 @@ struct RedisPoolLifetimes {
 }
 
 impl RedisPoolLifetimes {
-    fn read(config: &[ClientConfigEntry]) -> Result<Self, Report<RedisCommandPoolError>> {
-        let schema = ConnectorKind::Redis
-            .client()
-            .assured("the Redis connector declares a configured client")
-            .config;
-        let effective = schema.effective_entries(config);
+    fn read(reader: ClientConfigReader<'_>) -> Result<Self, Report<RedisCommandPoolError>> {
         Ok(Self {
-            idle: Self::lifetime(schema, &effective, "pool_idle_timeout_ms")?,
-            maximum: Self::lifetime(schema, &effective, "pool_max_lifetime_ms")?,
+            idle: Self::lifetime(reader, &POOL_IDLE_TIMEOUT)?,
+            maximum: Self::lifetime(reader, &POOL_MAX_LIFETIME)?,
         })
     }
 
-    /// The lifetime the declared key `name` sets in `effective`, held to its declared value rule.
+    /// The lifetime the declared `key` sets in `reader`, held to its declared value rule.
     fn lifetime(
-        schema: ClientConfigSchema,
-        effective: &[ClientConfigEntry],
-        name: &'static str,
+        reader: ClientConfigReader<'_>,
+        key: &ClientConfigKey,
     ) -> Result<Duration, Report<RedisCommandPoolError>> {
-        let key = schema
-            .key(name)
-            .assured("the Redis client schema declares both command pool lifetimes");
-        let value = optional_client_config_value(effective, name)
-            .assured("the effective configuration supplies every defaulted key");
+        let value = reader.defaulted(key);
         key.validate(value)
-            .change_context(RedisCommandPoolError::InvalidPoolLifetime { key: name })?;
+            .change_context(RedisCommandPoolError::InvalidPoolLifetime { key: key.name })?;
         let lifetime = ClientDeadline::parse(value)
             .verified("the declared value rule checked above parses the same milliseconds");
         Ok(lifetime.duration())
@@ -591,6 +590,10 @@ impl RedisCommandPoolError {
         let description = deepest.to_string();
         error.attach_printable(description)
     }
+}
+
+impl ConnectorDeclarations for RedisCommandPool {
+    const DEFINED_NAMES: ConnectorDefinedNames = RedisDeclarations::DEFINED_NAMES;
 }
 
 /// The node's shared command pool is the pooled client of a Redis `CLIENT`, which the host opens
@@ -828,10 +831,11 @@ impl RecordEmitter for RedisPubSubEmitter {
 mod tests {
     use std::{io, net::Ipv4Addr, time::Duration};
 
+    use meticulous::OptionExt as _;
     use nervix_connector::{DeadlineElapsed, OutwardTlsPolicy, TlsClientConfigError};
     use nervix_dns::{DnsLookupError, DnsLookupFailure, DnsSettingValues};
     use nervix_execution::Executor;
-    use nervix_models::{ClientConfigSchemaError, DeadlineKey, ExternalErrorCode};
+    use nervix_models::{ClientConfigSchemaError, EmitterEntityCapabilities, ExternalErrorCode};
     use nervix_primitives::net::TcpListener;
     use nervix_test_environment::{
         counting_redis::{ConnectionCounts, CountingRedis, NO_LOGIN},
@@ -847,7 +851,8 @@ mod tests {
 
     /// The deadline a client that leaves `connect_timeout_ms` out connects within.
     fn default_connect_timeout() -> ConfiguredDeadline {
-        ConfiguredDeadline::connect(&[]).expect("a client without the key takes the default")
+        ConfiguredDeadline::connect(ClientConfigReader::for_connector::<RedisDeclarations>(&[]))
+            .expect("a client without the key takes the default")
     }
 
     #[test]
@@ -927,17 +932,20 @@ mod tests {
 
     /// A manager of command connections to the server at `addr`, which closes nothing it counts.
     async fn manager(fixture: &Fixture, entries: &[(&str, &str)]) -> RedisCommandManager {
+        let entries = config(entries);
         let server = RedisServer::open(
-            &config(entries),
+            &entries,
             HostTrustReading::EachConnection,
             &OutwardTlsPolicy::default(),
             &Executor::default(),
         )
         .await
         .assured("the fixture's client is valid");
-        let command_timeout =
-            ConfiguredDeadline::timeout_or(&config(entries), DEFAULT_REDIS_COMMAND_TIMEOUT)
-                .assured("the fixture's client is valid");
+        let command_timeout = ConfiguredDeadline::timeout_or(
+            ClientConfigReader::for_connector::<RedisDeclarations>(&entries),
+            DEFAULT_REDIS_COMMAND_TIMEOUT,
+        )
+        .assured("the fixture's client is valid");
         RedisCommandManager {
             server,
             dns: fixture.dns.clone(),
@@ -1119,7 +1127,7 @@ mod tests {
         let elapsed = error
             .downcast_ref::<DeadlineElapsed>()
             .assured("the elapsed deadline stays beneath the connection failure");
-        assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         assert_eq!(
             shown(&RedisCommandPoolError::described(error)),
@@ -1174,10 +1182,13 @@ mod tests {
 
     #[test]
     fn a_checkout_that_outlasts_connect_timeout_names_the_key_and_its_bound() {
-        let connect_timeout = ConfiguredDeadline::connect(&[ClientConfigEntry {
+        let entries = [ClientConfigEntry {
             key: "connect_timeout_ms".to_string(),
             value: "1000".to_string(),
-        }])
+        }];
+        let connect_timeout = ConfiguredDeadline::connect(ClientConfigReader::for_connector::<
+            RedisDeclarations,
+        >(&entries))
         .expect("one second is a valid deadline");
         let error =
             RedisPubSubEmitter::publish_pool_error(bb8::RunError::TimedOut, connect_timeout);
@@ -1191,7 +1202,7 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .expect("the elapsed deadline stays beneath the publish failure");
-        assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_secs(1));
         assert!(format!("{error:#}").contains("within connect_timeout_ms 1s"));
         let leading = error
@@ -1502,7 +1513,7 @@ mod tests {
             .await
             .expect("a pool with no minimum opens without a connection");
         let answers = pool.shared.commands.command_timeout;
-        assert_eq!(answers.key(), DeadlineKey::Timeout);
+        assert_eq!(answers.key(), ClientConfigKey::TIMEOUT);
         assert_eq!(answers.bound(), Duration::from_secs(60));
         let pool = open_unconnected_pool(&fixture, &[])
             .await
@@ -1846,7 +1857,7 @@ mod tests {
             let elapsed = waited
                 .downcast_ref::<DeadlineElapsed>()
                 .assured("the elapsed deadline stays beneath the connection failure");
-            assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+            assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
             assert_eq!(elapsed.bound, Duration::from_millis(300));
             assert_eq!(elapsed.operation, "preparing TLS for the Redis server");
         });
@@ -1969,7 +1980,7 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .expect("the checkout's elapsed deadline stays beneath the restoration");
-        assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
 
         let refused = Report::new(RedisCommandPoolError::CommandCheck);
@@ -2018,7 +2029,7 @@ mod tests {
     #[nervix_primitives::test]
     async fn an_emitter_whose_host_leased_no_pool_fails_to_open_and_names_the_lease() {
         let host = nervix_connector_fake::FakeEmitterHost::declaring(
-            RedisPubSubEmitter::KIND.capabilities().events,
+            EmitterEntityCapabilities::of(RedisPubSubEmitter::KIND).events,
         );
         let opened = <RedisPubSubEmitter as nervix_connector::EmitterConnector>::open(
             emitter_config(),
@@ -2059,7 +2070,7 @@ mod tests {
         let waits = nervix_connector_fake::FakePooledClientWaits::default();
         let lease = PooledClientLease::new(Arc::new(pool), waits, ());
         let host = nervix_connector_fake::FakeEmitterHost::declaring(
-            RedisPubSubEmitter::KIND.capabilities().events,
+            EmitterEntityCapabilities::of(RedisPubSubEmitter::KIND).events,
         );
         let emitter = <RedisPubSubEmitter as nervix_connector::EmitterConnector>::open(
             emitter_config(),
@@ -2103,7 +2114,7 @@ mod tests {
             (),
         );
         let host = nervix_connector_fake::FakeEmitterHost::declaring(
-            RedisPubSubEmitter::KIND.capabilities().events,
+            EmitterEntityCapabilities::of(RedisPubSubEmitter::KIND).events,
         );
         <RedisPubSubEmitter as nervix_connector::EmitterConnector>::open(
             emitter_config(),
@@ -2168,7 +2179,7 @@ mod tests {
             }
         );
         let elapsed = unanswered_within(&failure);
-        assert_eq!(elapsed.key, DeadlineKey::Timeout);
+        assert_eq!(elapsed.key, ClientConfigKey::TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(300));
         // The driver's own report of the late answer stays beneath the deadline.
         assert!(failure.frames().any(|frame| {
@@ -2194,7 +2205,7 @@ mod tests {
             .infrastructure_error
             .expect("an answer later than the default fails the publish");
         let elapsed = unanswered_within(&failure);
-        assert_eq!(elapsed.key, DeadlineKey::Timeout);
+        assert_eq!(elapsed.key, ClientConfigKey::TIMEOUT);
         assert_eq!(elapsed.bound, nervix_models::DEFAULT_REDIS_COMMAND_TIMEOUT);
     }
 
@@ -2208,7 +2219,7 @@ mod tests {
         let waits = nervix_connector_fake::FakePooledClientWaits::default();
         let lease = PooledClientLease::new(Arc::new(pool), waits.clone(), ());
         let host = nervix_connector_fake::FakeEmitterHost::declaring(
-            RedisPubSubEmitter::KIND.capabilities().events,
+            EmitterEntityCapabilities::of(RedisPubSubEmitter::KIND).events,
         );
         let mut emitter = <RedisPubSubEmitter as nervix_connector::EmitterConnector>::open(
             emitter_config(),
@@ -2243,7 +2254,7 @@ mod tests {
             .frames()
             .find_map(|frame| frame.downcast_ref::<DeadlineElapsed>())
             .expect("the deadline the checkout ran out of stays beneath the publish failure");
-        assert_eq!(elapsed.key, DeadlineKey::ConnectTimeout);
+        assert_eq!(elapsed.key, ClientConfigKey::CONNECT_TIMEOUT);
         assert_eq!(elapsed.bound, Duration::from_millis(200));
         let published = waits.observations();
         assert_eq!(
