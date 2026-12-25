@@ -661,32 +661,38 @@ pub(in crate::registry) fn classify_quiesce(
 }
 
 /// The state a processor keeps under its named key that an edit of the key schema's fields
-/// invalidates, when `before` and `after` are one deduplicator or one reorderer whose key schema's
-/// fields differ between `base` and `candidate`.
+/// invalidates, when `before` and `after` are one deduplicator, one reorderer or one correlator
+/// whose key schema's fields differ between `base` and `candidate`.
 fn key_schema_change_purge(
     base: &ModelIndex,
     candidate: &ModelIndex,
     before: &Model,
     after: &Model,
 ) -> Option<StatePurge> {
-    let (before_key, after_key, purge) = match (before, after) {
+    let (before_schema, after_schema, purge) = match (before, after) {
         (Model::Deduplicator(before), Model::Deduplicator(after)) => (
-            &before.deduplicate_on,
-            &after.deduplicate_on,
+            &before.deduplicate_on.schema,
+            &after.deduplicate_on.schema,
             StatePurge::DeduplicatorKeyspace,
         ),
         (Model::Reorderer(before), Model::Reorderer(after)) => (
-            &before.order_by,
-            &after.order_by,
+            &before.order_by.schema,
+            &after.order_by.schema,
             StatePurge::ReordererBuffer,
+        ),
+        // A changed key schema changes what every waiting record's key means.
+        (Model::Correlator(before), Model::Correlator(after)) => (
+            &before.correlate_by.schema,
+            &after.correlate_by.schema,
+            StatePurge::CorrelationBuffer,
         ),
         _ => return None,
     };
     let before_fields = base
-        .configured::<nervix_models::CreateSchema>(&before_key.schema)
+        .configured::<nervix_models::CreateSchema>(before_schema)
         .map(|schema| &schema.fields);
     let after_fields = candidate
-        .configured::<nervix_models::CreateSchema>(&after_key.schema)
+        .configured::<nervix_models::CreateSchema>(after_schema)
         .map(|schema| &schema.fields);
     (before_fields != after_fields).then_some(purge)
 }
