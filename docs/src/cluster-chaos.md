@@ -6901,17 +6901,18 @@ A few soak entries need explanation:
   verifier self-check, which a suite runs once for every entry. About two of them went to moves that
   wait for their 30-second limit there. The first runs on the CI worker measure it again.
 - **`drained-expiry`.** The chaos reproduction of [Graceful Lifecycle
-12](https://app.clickup.com/t/86bd1jvtg), so a branch that expires while it holds records cannot
-return unnoticed. It joins the lightest shard, 1, with 12 minutes. On a developer worker, a run
-against the image of the base revision took under seven and a half minutes without the verifier
-self-check, which a suite runs once for every entry. Nearly four of them went to waits for branches
-and sources that never settle there, so the budget holds either image. The first runs on the CI
-worker against the image of the fix measure it again. - **`moved-partition`.** The chaos
-reproduction of [Branch Ownership 16](https://app.clickup.com/t/1k5v1m794te), so a planned move that
-forgets the branches beginning meanwhile cannot return unnoticed. It joins shard 8, the lightest,
-with 12 minutes. On a busy developer worker, a run against an image that still has the defect took
-under four minutes without the verifier self-check, which a suite runs once for every entry. The
-first runs on the CI worker against the image of the fix measure it again.
+  12](https://app.clickup.com/t/86bd1jvtg), so a branch that expires while it holds records cannot
+  return unnoticed. It joins the lightest shard, 1, with 12 minutes. On a developer worker, a run
+  against the image of the base revision took under seven and a half minutes without the verifier
+  self-check, which a suite runs once for every entry. Nearly four of them went to waits for
+  branches and sources that never settle there, so the budget holds either image. The first runs on
+  the CI worker against the image of the fix measure it again.
+- **`moved-partition`.** The chaos reproduction of [Branch Ownership
+  16](https://app.clickup.com/t/1k5v1m794te), so a planned move that forgets the branches beginning
+  meanwhile cannot return unnoticed. It joins shard 8, the lightest, with 12 minutes. On a busy
+  developer worker, a run against an image that still has the defect took under four minutes
+  without the verifier self-check, which a suite runs once for every entry. The first runs on the CI
+  worker against the image of the fix measure it again.
 - **`moved-branch`.** The chaos reproduction of [Partition moves: Ask the holder to forget a claimed
   key only after the claimant has persisted a lifecycle that names
   it](https://app.clickup.com/t/1k5v1m793x6), so a partition change that loses readings when a node
