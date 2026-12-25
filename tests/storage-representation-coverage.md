@@ -79,7 +79,7 @@ assignments, each inferencer's state declaration, with its state schema, `INITIA
 values and `SAVE` outputs, and the `INPUTS` bindings that read a state field, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `raft_cff66a2b001a16a9_` consensus namespace identifies the current Model layout before decoding.
+The `raft_811e0e51ed7ba3cd_` consensus namespace identifies the current Model layout before decoding.
 The endpoint generator covers HTTP, WebSockets with optional signaling, and Prometheus, and the
 emitter generator covers `PROMETHEUS EXPOSITION EMITTER` with `COUNTER` and `GAUGE` families,
 `LABELS` and `MAX SERIES`. The Model archive and canonical Plexus properties compare the complete
@@ -122,7 +122,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_cff66a2b001a16a9_` consensus namespace identifies the
+and the `raft_811e0e51ed7ba3cd_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -130,7 +130,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_cff66a2b001a16a9_` namespace and `ClusterState` encoding 113
+`raft_811e0e51ed7ba3cd_` namespace and `ClusterState` encoding 113
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of

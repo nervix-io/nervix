@@ -436,7 +436,7 @@ impl RelayStateRun {
         match change {
             // The task's next turn goes on with it.
             RecordsChange::Find(lookup) => self.sought = Some(lookup),
-            RecordsChange::Drop {
+            RecordsChange::Apply {
                 work,
                 records,
                 ticket,
@@ -446,7 +446,7 @@ impl RelayStateRun {
                 };
                 let ends = match self
                     .runtime
-                    .drop_materialized_records(&mut self.state, self.moves.as_ref(), &records)
+                    .change_materialized_records(&mut self.state, self.moves.as_ref(), records)
                     .await
                 {
                     Ok(ends) => ends,
@@ -455,7 +455,7 @@ impl RelayStateRun {
                             domain = self.domain.as_str(),
                             relay = self.relay.as_str(),
                             error = %format_args!("{error:#}"),
-                            "materialized relay assignment changed while a statement dropped \
+                            "materialized relay assignment changed while a statement changed \
                              records"
                         );
                         return ControlFlow::Break(());

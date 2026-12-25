@@ -303,18 +303,23 @@ fn no_statement_changes_rows_that_wait_to_be_sent() {
     }
 }
 
-#[test]
-fn exactly_a_deduplicators_keys_and_a_relays_record_accept_a_delete() {
+/// Every table a statement may change by `operation`, with the kind that keeps it.
+fn tables_accepting(operation: StateChangeOperation) -> Vec<(ModelKind, StateTable)> {
     let mut accepting = Vec::new();
     for kind in ModelKind::iter() {
         for table in kind.state_tables() {
-            if table.accepts(StateChangeOperation::Delete) {
+            if table.accepts(operation) {
                 accepting.push((kind, table));
             }
         }
     }
+    accepting
+}
+
+#[test]
+fn exactly_a_deduplicators_keys_and_a_relays_record_accept_a_delete() {
     assert_eq!(
-        accepting,
+        tables_accepting(StateChangeOperation::Delete),
         [
             (ModelKind::Relay, StateTable::Record),
             (
@@ -322,6 +327,14 @@ fn exactly_a_deduplicators_keys_and_a_relays_record_accept_a_delete() {
                 StateTable::Section(ProcessorStateSection::Keys)
             ),
         ]
+    );
+}
+
+#[test]
+fn only_a_relays_record_accepts_an_update() {
+    assert_eq!(
+        tables_accepting(StateChangeOperation::Update),
+        [(ModelKind::Relay, StateTable::Record)]
     );
 }
 

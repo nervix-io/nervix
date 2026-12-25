@@ -131,6 +131,8 @@ pub enum StateOrigin {
 pub enum StateChangeOperation {
     /// `DELETE`: the selected rows leave the state.
     Delete,
+    /// `UPDATE`: the selected rows stay in the state with other values.
+    Update,
 }
 
 impl StateChangeOperation {
@@ -142,6 +144,7 @@ impl StateChangeOperation {
     pub const fn keyword(self) -> &'static str {
         match self {
             Self::Delete => "DELETE",
+            Self::Update => "UPDATE",
         }
     }
 }
@@ -180,9 +183,9 @@ impl StateTable {
     /// so. The match names every table, so a new table does not compile until it says.
     pub const fn accepted_changes(self) -> &'static [StateChangeOperation] {
         match self {
-            Self::Record | Self::Section(ProcessorStateSection::Keys) => {
-                &[StateChangeOperation::Delete]
-            }
+            Self::Record => &[StateChangeOperation::Delete, StateChangeOperation::Update],
+            // A remembered key is all its row says, so it is forgotten and never rewritten.
+            Self::Section(ProcessorStateSection::Keys) => &[StateChangeOperation::Delete],
             // Rows that wait to be sent, the rows and accumulators a window computes its result
             // from, the record an inferencer carries, and facts about a branch.
             Self::Section(

@@ -2175,7 +2175,9 @@ table StopReport {
 /// What a statement does with the rows it selects in a state table.
 enum StateChangeOperation : ubyte {
   /// DELETE: the rows go.
-  Delete
+  Delete,
+  /// UPDATE: the rows stay, with the values the statement sets.
+  Update
 }
 
 /// Why a statement did not finish its change of a partition.
@@ -2200,7 +2202,10 @@ enum StateChangeFailure : ubyte {
   /// known.
   Interrupted,
   /// The node that runs the partition refused the change.
-  Refused
+  Refused,
+  /// A value of the SET list could not be computed for the branch's row, so the row stays as it
+  /// was.
+  AssignmentFailed
 }
 
 /// Every branch of the partition was changed as the statement asks.

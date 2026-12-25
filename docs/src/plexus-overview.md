@@ -425,9 +425,9 @@ is refused at once and the transaction keeps what it holds, so run them after `C
 A statement that waits with no time limit, such as `STOP`, is ended by its id from any session:
 `CANCEL '<id>';` calls it off and `ENFORCE '<id>';` forces it through. `SHOW OPERATIONS;` lists every
 operation that waits, with its id and what it waits for. See [Ending A Waiting Operation By
-Hand](domains-and-time.md#ending-a-waiting-operation-by-hand). A `DELETE ... STATE` can wait too, but
-it has no id: it ends with Ctrl-C in the command line client, with the session that sent it, or after
-the `CANCEL AFTER <duration>` it was written with ([Ending A Change
+Hand](domains-and-time.md#ending-a-waiting-operation-by-hand). A `DELETE ... STATE` or `UPDATE ...
+STATE` can wait too, but it has no id: it ends with Ctrl-C in the command line client, with the session
+that sent it, or after the `CANCEL AFTER <duration>` it was written with ([Ending A Change
 Early](state-inspection.md#ending-a-change-early)).
 `SHOW TRANSACTIONS;` and `DESCRIBE TRANSACTION` run separately beside an attached
 transaction without entering its queue or changing its binding. Use `SHOW TRANSACTIONS;`
@@ -1123,8 +1123,9 @@ RELOCATE <selection> ONTO NODE <node_id>
 ```
 
 `<state table clauses>` are, in this order, an optional `WHERE <condition>` over `partition`,
-`branch.<field>`, `state.<column>` and, on a reorderer's `pending` table, `ordering_key.<field>`, an
-optional `LIMIT <n> [AFTER '<continuation>']` and an
+`branch.<field>`, `state.<column>` and the key a table's rows carry (`ordering_key.<field>` on a
+reorderer's `pending` table, `correlation_key.<field>` on a correlator's `left` and `right` tables),
+an optional `LIMIT <n> [AFTER '<continuation>']` and an
 optional `FORMAT TEXT | JSON`. `<wasm state clauses>` keep the optional `FOR ALL BRANCHES`,
 `FOR UNPARAMETRIZED` or `FOR BRANCH KEY { <field> = <literal>, ... }` selector, `LIMIT` and
 `FORMAT TEXT | JSONL`. Every state read returns one typed envelope; see
@@ -1144,15 +1145,19 @@ State statements, which change rows a running graph keeps:
 ```plexus,ignore
 DELETE DEDUPLICATOR <name> STATE keys [WHERE <condition>] [CANCEL AFTER <duration>];
 DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];
+UPDATE RELAY <name> MATERIALIZED STATE record SET <field> = <expression>[, ...]
+  [WHERE <condition>] [CANCEL AFTER <duration>];
 ```
 
 The condition is that of `<state table clauses>`, so a `SHOW` with the same condition lists beforehand
-the rows that will go, and without `WHERE` every row of every branch goes. The graph keeps running,
-and the reply reports each partition by itself. `CANCEL AFTER <duration>` ends the statement early and
-leaves the work it did in place. The statement runs on any node and outside a transaction, and any
-other state table refuses it. See [Delete Remembered
-Keys](processors.md#delete-remembered-keys), [Delete Materialized
-Records](relay.md#delete-materialized-records) and [Changing
+the rows a statement will change, and without `WHERE` it changes every row of every branch. An
+expression of a `SET` list reads `state.<field>`, `branch.<field>` and constants, and an updated record
+keeps its timestamp. The graph keeps running, and the reply reports each partition by itself. `CANCEL
+AFTER <duration>` ends the statement early and leaves the work it did in place. The statement runs on
+any node and outside a transaction, and a state table refuses a statement it is not listed with here.
+See [Delete Remembered Keys](processors.md#delete-remembered-keys), [Delete Materialized
+Records](relay.md#delete-materialized-records), [Correct A Materialized
+Record](relay.md#correct-a-materialized-record) and [Changing
 State](state-inspection.md#changing-state).
 
 For a wire schema, `<kind>` is the exact multi-word kind: `WIRE JSON SCHEMA`, `WIRE CBOR SCHEMA`,
