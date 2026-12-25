@@ -417,7 +417,7 @@ macro_rules! connector_emitters {
         pub enum $Entity:ident {
             $(
                 $(#[$variant_meta:meta])*
-                $Variant:ident($Model:ident, $Mode:ident, $EntityChange:ident) = $keyword:literal;
+                $Variant:ident($Model:ident, $(@ $no_mode:ident)? $Mode:ident, $EntityChange:ident) = $keyword:literal;
             )+
         }
     ) => {
@@ -496,52 +496,8 @@ macro_rules! connector_emitters {
         }
 
         $(
-            impl $crate::EmitterEntityModel for $Model {
-                type PublishingMode = $Mode;
-                type Change = $EntityChange;
-                const KIND: $crate::EmitterEntityKind = $crate::EmitterEntityKind::$Connector($Entity::$Variant);
-            }
-            impl $crate::EmitterPublication for $Model {
-                fn publishing(&self) -> $crate::EmitterPublishing<'_> { self.mode.publishing() }
-                fn mode_change(&self) -> $crate::EmitterModeChange { self.mode.clone().into() }
-                fn replace_mode(&mut self, requested: &$crate::EmitterModeChange)
-                    -> ::error_stack::Result<(), $crate::AlterEmitterError> {
-                    if let $crate::EmitterModeChange::$Connector($ModeChange::$Variant(mode)) = requested {
-                        self.mode = mode.clone();
-                        Ok(())
-                    } else {
-                        Err(::error_stack::Report::new($crate::AlterEmitterError::DestinationKindMismatch {
-                            stored: <Self as $crate::EmitterEntityModel>::KIND,
-                            requested: requested.kind(),
-                        }))
-                    }
-                }
-                fn apply_change(&mut self, requested: &$crate::EmitterChange)
-                    -> ::error_stack::Result<(), $crate::AlterEmitterError> {
-                    if let $crate::EmitterChange::$Connector($Change::$Variant(change)) = requested {
-                        $crate::EmitterEntityChange::apply_to(change, self)
-                    } else {
-                        Err(::error_stack::Report::new($crate::AlterEmitterError::DestinationKindMismatch {
-                            stored: <Self as $crate::EmitterEntityModel>::KIND,
-                            requested: requested.kind(),
-                        }))
-                    }
-                }
-                fn set_lost_in_flight(&mut self, action: $crate::LostInFlightAction) {
-                    self.mode.retry_policy_mut().lost_in_flight = Some(action);
-                }
-            }
-            impl From<$Mode> for $ModeChange {
-                fn from(mode: $Mode) -> Self { Self::$Variant(mode) }
-            }
-            impl From<$Mode> for $crate::EmitterModeChange {
-                fn from(mode: $Mode) -> Self { Self::$Connector($ModeChange::$Variant(mode)) }
-            }
-            impl From<$EntityChange> for $Change {
-                fn from(change: $EntityChange) -> Self { Self::$Variant(change) }
-            }
-            impl From<$EntityChange> for $crate::EmitterChange {
-                fn from(change: $EntityChange) -> Self { Self::$Connector($Change::$Variant(change)) }
+            $crate::connector::entity_union::connector_emitter_impl! {
+                $Connector, $Entity, $ModeChange, $Change, $Variant, $Model, $Mode, $EntityChange $(, $no_mode)?
             }
         )+
 
@@ -958,6 +914,149 @@ macro_rules! ingestor_alteration_union {
     };
 }
 
+macro_rules! connector_emitter_impl {
+    ($Connector:ident, $Entity:ident, $ModeChange:ident, $Change:ident, $Variant:ident, $Model:ident, $Mode:ident, $EntityChange:ident) => {
+        impl $crate::EmitterEntityModel for $Model {
+            type PublishingMode = $Mode;
+            type Change = $EntityChange;
+            const KIND: $crate::EmitterEntityKind =
+                $crate::EmitterEntityKind::$Connector($Entity::$Variant);
+        }
+        impl $crate::EmitterPublication for $Model {
+            fn publishing(&self) -> $crate::EmitterPublishing<'_> {
+                self.mode.publishing()
+            }
+            fn mode_change(&self) -> $crate::EmitterModeChange {
+                self.mode.clone().into()
+            }
+            fn replace_mode(
+                &mut self,
+                requested: &$crate::EmitterModeChange,
+            ) -> ::error_stack::Result<(), $crate::AlterEmitterError> {
+                if let $crate::EmitterModeChange::$Connector($ModeChange::$Variant(mode)) =
+                    requested
+                {
+                    self.mode = mode.clone();
+                    Ok(())
+                } else {
+                    Err(::error_stack::Report::new(
+                        $crate::AlterEmitterError::DestinationKindMismatch {
+                            stored: <Self as $crate::EmitterEntityModel>::KIND,
+                            requested: requested.kind(),
+                        },
+                    ))
+                }
+            }
+            fn apply_change(
+                &mut self,
+                requested: &$crate::EmitterChange,
+            ) -> ::error_stack::Result<(), $crate::AlterEmitterError> {
+                if let $crate::EmitterChange::$Connector($Change::$Variant(change)) = requested {
+                    $crate::EmitterEntityChange::apply_to(change, self)
+                } else {
+                    Err(::error_stack::Report::new(
+                        $crate::AlterEmitterError::DestinationKindMismatch {
+                            stored: <Self as $crate::EmitterEntityModel>::KIND,
+                            requested: requested.kind(),
+                        },
+                    ))
+                }
+            }
+            fn set_lost_in_flight(&mut self, action: $crate::LostInFlightAction) {
+                self.mode.retry_policy_mut().lost_in_flight = Some(action);
+            }
+        }
+        impl From<$Mode> for $ModeChange {
+            fn from(mode: $Mode) -> Self {
+                Self::$Variant(mode)
+            }
+        }
+        impl From<$Mode> for $crate::EmitterModeChange {
+            fn from(mode: $Mode) -> Self {
+                Self::$Connector($ModeChange::$Variant(mode))
+            }
+        }
+        impl From<$EntityChange> for $Change {
+            fn from(change: $EntityChange) -> Self {
+                Self::$Variant(change)
+            }
+        }
+        impl From<$EntityChange> for $crate::EmitterChange {
+            fn from(change: $EntityChange) -> Self {
+                Self::$Connector($Change::$Variant(change))
+            }
+        }
+    };
+    ($Connector:ident, $Entity:ident, $ModeChange:ident, $Change:ident, $Variant:ident, $Model:ident, $Mode:ident, $EntityChange:ident, no_mode) => {
+        impl $crate::EmitterEntityModel for $Model {
+            type PublishingMode = $Mode;
+            type Change = $EntityChange;
+            const KIND: $crate::EmitterEntityKind =
+                $crate::EmitterEntityKind::$Connector($Entity::$Variant);
+        }
+        impl $crate::EmitterPublication for $Model {
+            fn publishing(&self) -> $crate::EmitterPublishing<'_> {
+                $crate::EmitterPublishing::None
+            }
+            fn mode_change(&self) -> $crate::EmitterModeChange {
+                $Mode.into()
+            }
+            fn replace_mode(
+                &mut self,
+                requested: &$crate::EmitterModeChange,
+            ) -> ::error_stack::Result<(), $crate::AlterEmitterError> {
+                if let $crate::EmitterModeChange::$Connector($ModeChange::$Variant(_)) = requested {
+                    Ok(())
+                } else {
+                    Err(::error_stack::Report::new(
+                        $crate::AlterEmitterError::DestinationKindMismatch {
+                            stored: <Self as $crate::EmitterEntityModel>::KIND,
+                            requested: requested.kind(),
+                        },
+                    ))
+                }
+            }
+            fn apply_change(
+                &mut self,
+                requested: &$crate::EmitterChange,
+            ) -> ::error_stack::Result<(), $crate::AlterEmitterError> {
+                if let $crate::EmitterChange::$Connector($Change::$Variant(change)) = requested {
+                    $crate::EmitterEntityChange::apply_to(change, self)
+                } else {
+                    Err(::error_stack::Report::new(
+                        $crate::AlterEmitterError::DestinationKindMismatch {
+                            stored: <Self as $crate::EmitterEntityModel>::KIND,
+                            requested: requested.kind(),
+                        },
+                    ))
+                }
+            }
+            fn set_lost_in_flight(&mut self, _action: $crate::LostInFlightAction) {}
+        }
+        impl From<$Mode> for $ModeChange {
+            fn from(mode: $Mode) -> Self {
+                Self::$Variant(mode)
+            }
+        }
+        impl From<$Mode> for $crate::EmitterModeChange {
+            fn from(mode: $Mode) -> Self {
+                Self::$Connector($ModeChange::$Variant(mode))
+            }
+        }
+        impl From<$EntityChange> for $Change {
+            fn from(change: $EntityChange) -> Self {
+                Self::$Variant(change)
+            }
+        }
+        impl From<$EntityChange> for $crate::EmitterChange {
+            fn from(change: $EntityChange) -> Self {
+                Self::$Connector($Change::$Variant(change))
+            }
+        }
+    };
+}
+
+pub(crate) use connector_emitter_impl;
 pub(crate) use connector_emitters;
 pub(crate) use connector_ingestor_kinds;
 pub(crate) use connector_ingestors;

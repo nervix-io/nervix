@@ -106,6 +106,30 @@ impl<'revision> ScheduledPartition<'revision> {
     }
 }
 
+impl ParametrizerPartitionService {
+    /// Whether this service stays in its place as its node installs `revision`: the partition goes on
+    /// in the same epoch under the same owner.
+    pub(super) fn goes_on_in(&self, revision: &ExecutionRevision) -> bool {
+        let parametrizer = &self.subject.parametrizer;
+        let node = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
+        let Some(scheduled) = revision.nodes.get(&node) else {
+            return false;
+        };
+        let Some(owner) = scheduled.unit_execution_node(self.subject.unit) else {
+            return false;
+        };
+        let epoch = match revision.partition_epochs.get(parametrizer) {
+            Some(epoch) => epoch.number,
+            None => PartitionEpochNumber::FIRST,
+        };
+        let subject = BranchPartitionSubject {
+            epoch,
+            ..self.subject.clone()
+        };
+        self.stands_for(&subject, owner)
+    }
+}
+
 /// The nodes other than `local_node_id` that run a part of `revision`'s graph.
 ///
 /// Scheduled graph peers receive every publication. An entry point on another node joins this set
