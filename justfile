@@ -1034,6 +1034,13 @@ test-inferencer-handoff *args: build-deps
     export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
     cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/cluster/inferencer_state_handoff*.feature") }} {{ quote(args) }}
 
+# Give both replicas of a busy stateful inferencer a copy of its state in every publication interval.
+test-inferencer-replicas *args: build-deps
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)"
+    cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/cluster/inferencer_state_replicas*.feature") }} {{ quote(args) }}
+
 # Acknowledge every record a stateful inferencer admits in a batch, before and after an owner loss.
 test-inferencer-acknowledgement *args: build-deps
     #!/usr/bin/env bash
@@ -6177,6 +6184,12 @@ test-chaos-wasm-reset-owner-loss:
 test-chaos-replaced-owner:
     exec bash scripts/chaos/tests/replaced-owner-self-test.sh
 
+# Run the returned-replica option checks, its deployment, the parts it gives the nodes, the place it
+# requires of the parametrizer's partition, its records and its strict verdict without the other
+# external harness checks.
+test-chaos-returned-replica:
+    exec bash scripts/chaos/tests/returned-replica-self-test.sh
+
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
 # without the other external harness checks.
@@ -6217,6 +6230,12 @@ test-chaos-observed-handoff:
 # strict verdict without the other external harness checks.
 test-chaos-moved-partition:
     exec bash scripts/chaos/tests/moved-partition-self-test.sh
+
+# Run the moved-rows option checks, its order generator and expected orders, where it places the graph,
+# the partitions it reads from a description, the drains that count as exercised, the end of the change
+# it reads and its strict verdict without the other external harness checks.
+test-chaos-moved-rows:
+    exec bash scripts/chaos/tests/moved-rows-self-test.sh
 
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.

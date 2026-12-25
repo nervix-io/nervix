@@ -223,27 +223,6 @@ moving_keys_negative_snapshot() {
         || moving_keys_fail observation "could not read the negative-outcome counters ${label} the orders of ${domain}"
 }
 
-# Slows the link from the node whose partitions begin first until moving_keys_heal_link, and proves on
-# the link itself that it is slow.
-moving_keys_slow_link() {
-    local link_dir="$1/link"
-    mkdir -p "${link_dir}"
-    link_ping "${link_dir}/ping-baseline.txt" "${moving_keys_early_host}" "${moving_keys_far_host}" baseline
-    link_degradation_start "${link_dir}" "${moving_keys_early_host}" "${moving_keys_far_host}" delay \
-        "${project_name}-slow-link" "${overall_timeout}"
-    link_degradation_verify "${link_dir}" "${moving_keys_early_host}" "${moving_keys_far_host}" delay
-    link_ping "${link_dir}/ping-fault.txt" "${moving_keys_early_host}" "${moving_keys_far_host}" delay
-    "${script_dir}/verify-degraded-evidence.sh" effect delay "${link_dir}/ping-baseline.json" \
-        "${link_dir}/ping-fault.json" >"${link_dir}/effect-verdict.txt" 2>&1 \
-        || moving_keys_fail injection "the link from ${moving_keys_early_host} to ${moving_keys_far_host} did not slow down"
-}
-
-moving_keys_heal_link() {
-    local link_dir="$1/link"
-    link_degradation_heal "${link_dir}" "${moving_keys_early_host}" "${moving_keys_far_host}" \
-        "${link_degradation_injector_id}" "${link_dir}/ping-baseline.json"
-}
-
 # Starts the backup in the background. ARCHIVE_DIR/backup.exit holds its exit status once it ended. The
 # exit trap ends a backup that outlives the scenario.
 moving_keys_start_backup() {
@@ -294,7 +273,7 @@ moving_keys_change_and_backup() {
     while ((SECONDS < slow_until)) && [[ ! -s "${archive_dir}/backup.exit" ]]; do
         sleep 1
     done
-    moving_keys_heal_link "${case_dir}"
+    link_delay_heal "${case_dir}/link" "${moving_keys_early_host}" "${moving_keys_far_host}"
     moving_keys_finish_backup "${archive_dir}"
     moving_keys_near_nodes "${case_dir}" UNCORDON
     moving_keys_describe "${case_dir}/after-backup" \
@@ -450,7 +429,7 @@ run_backup_moving_keys() {
 
     phase 'backup moving keys: slow the link of the node that begins first'
     failure_category=injection
-    moving_keys_slow_link "${case_dir}"
+    link_delay_start "${case_dir}/link" "${moving_keys_early_host}" "${moving_keys_far_host}"
 
     phase 'backup moving keys: change the count and back the domain up'
     failure_category=product

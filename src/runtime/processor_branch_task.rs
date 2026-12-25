@@ -33,6 +33,7 @@ use super::{
     entity_drop,
     materialized_wait::MaterializedStateWait,
     parametrizer_partition::PartitionMoveWait,
+    partition_holdings::ClaimStepTurn,
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart, OfferedKey,
@@ -100,6 +101,11 @@ pub(super) enum ProcessorBranchTaskError {
         incarnation: u64,
         lsm: u64,
     },
+    #[error(
+        "the owner of the unit's partition has yet to tell whether the unit can have claimed the \
+         key ({branch})"
+    )]
+    ClaimUnanswered { branch: BranchScope },
 }
 
 #[derive(Debug)]
@@ -462,6 +468,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
         commands,
         reads,
         change_turn,
+        claim_turn: ClaimStepTurn::default(),
         held_rows,
         told_to_end,
         task,

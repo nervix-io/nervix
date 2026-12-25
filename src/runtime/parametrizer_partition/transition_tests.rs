@@ -7,9 +7,9 @@
 //!   drops; the expiry of an inherited branch during its transition and after it; what keeps a
 //!   branch that was taken over in a full partition, and whom that makes wait; what a claim in
 //!   progress keeps from another partition's claim, a copy of its owner, another request and a
-//!   retirement; what the followers of both partitions learn of a claim that ends early; what the
-//!   former partition keeps of a claim whose owner was already replaced; and what a backup's cut
-//!   keeps from the former partition.
+//!   retirement; what the followers of both partitions learn of a claim that ends early, and when a
+//!   branch counts as known to all of them; what the former partition keeps of a claim whose owner
+//!   was already replaced; and what a backup's cut keeps from the former partition.
 //! - **Depends on.** The production schedule application, partition owner services and a loopback
 //!   cluster of one node.
 //! - **Must not know.** How the leader finds a transition settled, or how a processor or relay unit
@@ -76,12 +76,12 @@ fn lifetimes_after(instant: Timestamp, lifetimes: u32) -> Timestamp {
 pub(super) const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// The node under test.
-fn local() -> ClusterNodeName {
+pub(super) fn local() -> ClusterNodeName {
     named("node-1")
 }
 
 /// A node the schedule names and this test never starts.
-fn elsewhere() -> ClusterNodeName {
+pub(super) fn elsewhere() -> ClusterNodeName {
     named("node-2")
 }
 
@@ -94,7 +94,7 @@ pub(super) fn parametrizer_node() -> NodeRef {
     NodeRef::new(ModelKind::Parametrizer, ModelName::from(&by_tenant()))
 }
 
-pub(super) fn direct(count: u16) -> ResolvedParametrizerPartitions {
+pub(in crate::runtime) fn direct(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Direct(partitions(count))
 }
 
@@ -118,7 +118,7 @@ pub(super) fn first_epoch(
 }
 
 /// The epoch the change of `from` to `to` partitions begins, in transition.
-pub(super) fn changed_epoch(
+pub(in crate::runtime) fn changed_epoch(
     from: ResolvedParametrizerPartitions,
     to: ResolvedParametrizerPartitions,
 ) -> ParametrizerPartitionEpoch {
@@ -128,7 +128,7 @@ pub(super) fn changed_epoch(
 /// `default` in `epoch` of `by_tenant`, with every unit on the node under test: the parametrizer
 /// with the units its transition still holds keys in, a relay of its branches, and a junction
 /// outside them that a change can replace.
-pub(super) fn scheduled(epoch: &ParametrizerPartitionEpoch) -> ScheduledDomain {
+pub(in crate::runtime) fn scheduled(epoch: &ParametrizerPartitionEpoch) -> ScheduledDomain {
     let key = CreateSchema {
         labels: Default::default(),
         name: named("tenant_key"),
@@ -205,7 +205,7 @@ fn with_replaced_junction(mut scheduled: ScheduledDomain) -> ScheduledDomain {
 }
 
 /// `scheduled` with the parametrizer's partition `unit` owned by `owner`.
-fn with_partition_on(
+pub(super) fn with_partition_on(
     mut scheduled: ScheduledDomain,
     unit: Unit,
     owner: ClusterNodeName,
@@ -276,6 +276,62 @@ pub(super) async fn let_others_wait() {
 /// Whether `owner` still executes in a partition transition, or keeps anything only one needs.
 fn in_transition(owner: &ParametrizerPartition) -> bool {
     owner.transition.is_some()
+}
+
+impl Runtime {
+    /// Installs the service of `parametrizer`'s partition `unit` in `domain`, in the count that
+    /// `epoch` began, as this node, `owner`, owns it, with an empty registry of up to 64 branches.
+    pub(in crate::runtime) fn install_test_owned_branch_partition_of_epoch(
+        &self,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        epoch: PartitionEpochNumber,
+        owner: ClusterNodeName,
+    ) -> TestBranchPartition {
+        let subject = BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: parametrizer.clone(),
+            unit,
+            epoch,
+        };
+        let registry = ParametrizerPartition::new(
+            subject.clone(),
+            nonzero!(64usize),
+            Duration::from_secs(3600),
+            Vec::new(),
+            BranchRegistry::new(),
+            CheckpointLineage::new(1).into(),
+        );
+        self.install_test_partition_service(subject, Some(registry), owner)
+    }
+
+    /// Installs `partition` anew with the table of its owner that names `branches`, as a node does
+    /// once one plan gave the partition to another owner and the next one gave it back.
+    #[cfg(feature = "testing")]
+    pub(in crate::runtime) fn install_test_branch_partition_anew(
+        &self,
+        partition: &TestBranchPartition,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) -> TestBranchPartition {
+        let former = &partition.service;
+        let generation = former
+            .generation
+            .checked_add(1)
+            .assured("a test installs a partition a handful of times");
+        let service = ParametrizerPartitionService::new(
+            former.subject.clone(),
+            None,
+            former.scheduled_owner.clone(),
+            former.partitioning,
+            generation,
+            Default::default(),
+        );
+        let next = TestBranchPartition { service };
+        next.replace(1, branches);
+        self.install_partition_service(&next.service);
+        next
+    }
 }
 
 /// One node that applies the test domain's schedules as the control plane does.
@@ -1065,6 +1121,55 @@ async fn a_claim_cut_short_while_it_tells_followers_leaves_the_branch_with_its_f
     moving.stays_while_a_follower_may_not_know_it(&node).await;
     follower.answer_again();
     moving.moves_once_every_follower_knows_it(&node).await;
+}
+
+/// The node of a partition's owner has a branch in its table before any follower hears of it. The
+/// unit that takes the branch over may restore on such a follower next, so a holder on this node may
+/// not offer it before the round that tells the followers is over, whatever ended that round.
+#[nervix_primitives::test]
+async fn the_owners_node_announces_a_branch_only_once_the_round_about_it_is_over() {
+    let (node, moving) = KeyToMove::start().await;
+    let follower = node.follow_silently(moving.claimant).await;
+    let transition = node
+        .owner(moving.holder, |owner| {
+            owner
+                .transition
+                .as_ref()
+                .map(|transition| transition.unit.clone())
+        })
+        .await
+        .expect("the former partition still gives the key away");
+
+    let mut placing = Box::pin(node.place(&moving.key, at(2)));
+    timeout(HANG_GUARD, async {
+        nervix_primitives::select! {
+            placed = &mut placing => panic!("the round waits for its follower: {placed:?}"),
+            () = follower.heard.notified() => {}
+        }
+    })
+    .await
+    .expect("the owner tells its follower about the branch");
+    let used = node
+        .runtime
+        .partition_using_key(&domain("default"), &transition, &moving.key)
+        .expect("the owner's node names the branch while its follower has yet to take it");
+    assert_eq!(used.unit, moving.claimant);
+    let default = domain("default");
+    let mut announced = pin!(
+        node.runtime
+            .announced_table(&default, &transition, used.unit)
+    );
+    assert!(
+        announced.as_mut().now_or_never().is_none(),
+        "the follower has yet to take the branch"
+    );
+
+    drop(placing);
+    let announced = timeout(HANG_GUARD, announced)
+        .await
+        .expect("no round holds the owner any more")
+        .expect("the owner stays on this node");
+    assert!(announced.names(&used));
 }
 
 /// The former partition tells its followers that a branch left before it answers the claimant. When

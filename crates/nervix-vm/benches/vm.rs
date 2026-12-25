@@ -1038,28 +1038,39 @@ fn compile_window_aggregate_input() -> Arc<CompiledProgram> {
     .expect("window aggregate input benchmark program must compile")
 }
 
-/// `CORRELATE WHERE` over one arriving record and the candidates retained for it. Its row count
-/// is the retained candidate count, so this is the stateful shape whose batches grow with the
-/// correlation window rather than with the arrival rate.
-fn compile_correlate_where() -> Arc<CompiledProgram> {
-    let program =
-        parse_program("WHERE left.tenant = right.tenant AND left.sequence = right.sequence")
-            .expect("correlate where benchmark program must parse");
+/// The key one correlator side constructs for every record of an arriving batch, read through
+/// that side's own scope. An arrival then looks only at the records waiting under an equal key, so
+/// this per-batch projection is the whole of the correlator's VM work before its pairs.
+fn compile_correlate_key() -> Arc<CompiledProgram> {
+    let program = parse_program(
+        "SET output.tenant = left.tenant, output.sequence = left.sequence, output.reference = \
+         lower(left.region)",
+    )
+    .expect("correlate key benchmark program must parse");
     compile_program_with_options_for_bindings(
         &program,
-        stateful_schema(),
+        correlation_key_schema(),
         [
-            CompileBinding::writable("left", stateful_schema()),
-            CompileBinding::readonly("right", stateful_schema()),
+            CompileBinding::readonly("left", stateful_schema()),
+            CompileBinding::writeonly("output", correlation_key_schema()),
         ],
-        CompileOptions::default(),
+        explicit_only_options(),
     )
     .map(Arc::new)
-    .expect("correlate where benchmark program must compile")
+    .expect("correlate key benchmark program must compile")
 }
 
-/// The set-only construction a correlator runs over the pairs `CORRELATE WHERE` matched, reading
-/// both sides through explicit `left` and `right` scopes.
+/// The fields of the key the correlate-key benchmark constructs.
+fn correlation_key_schema() -> StdArc<Schema> {
+    StdArc::new(Schema::new(vec![
+        Field::new("tenant", DataType::Utf8, true),
+        Field::new("sequence", DataType::Int64, true),
+        Field::new("reference", DataType::Utf8, true),
+    ]))
+}
+
+/// The set-only construction a correlator runs over the pairs its keys matched, reading both
+/// sides through explicit `left` and `right` scopes.
 fn compile_correlate_output() -> Arc<CompiledProgram> {
     let program = parse_program(
         "SET output.tenant = left.tenant, output.region = right.region, output.sequence = \
@@ -2985,7 +2996,7 @@ fn batch_size_sweep_benches(c: &mut Criterion) {
     let ragged_collection_compiled = compile_ragged_collection();
     let key_projection_compiled = compile_key_projection();
     let window_aggregate_input_compiled = compile_window_aggregate_input();
-    let correlate_where_compiled = compile_correlate_where();
+    let correlate_key_compiled = compile_correlate_key();
     let correlate_output_compiled = compile_correlate_output();
     let literal_operands_compiled = compile_literal_operands();
     let regex_constant_compiled = compile_regex_constant_patterns();
@@ -3088,9 +3099,9 @@ fn batch_size_sweep_benches(c: &mut Criterion) {
             },
         );
 
-        let batch = correlation_batch(&correlate_where_compiled, rows);
-        group.bench_with_input(BenchmarkId::new("correlate_where", rows), &rows, |b, _| {
-            b.iter(|| runtime.execute(black_box(&correlate_where_compiled), black_box(&batch)))
+        let batch = stateful_batch(&correlate_key_compiled, rows);
+        group.bench_with_input(BenchmarkId::new("correlate_key", rows), &rows, |b, _| {
+            b.iter(|| runtime.execute(black_box(&correlate_key_compiled), black_box(&batch)))
         });
 
         let batch = correlation_batch(&correlate_output_compiled, rows);
