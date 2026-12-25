@@ -167,6 +167,17 @@ path = "src/runtime/state_store/power_failure.rs"
 reason = "Every test build of the state store flushes through this stand-in, and the production database has no such cell, so a selected one would add scheduling points to each flush a model makes."
 
 [[permission]]
+items = [
+  "sync::atomic::AtomicBool",
+  "sync::atomic::AtomicUsize",
+  "sync::atomic::Ordering",
+]
+limit = "The records observe how many batches the processor is done with, and whether its guest let go of a row, and never synchronize the swap's wait; the queue, the work counts, the flushes and the wakeups under test are modeled."
+owner = "The Shuttle checks of a swap's wait until the processors it ends are empty."
+path = "src/runtime/swap_stops/emptying_shuttle_tests.rs"
+reason = "Each record must change in the same scheduling step as what it records, so recording adds no scheduling point."
+
+[[permission]]
 items = ["sync::atomic::AtomicBool", "sync::atomic::Ordering"]
 limit = "Records observe the hold on a callback's inputs and never synchronize it; the owner's own atomics are modeled."
 owner = "The Shuttle checks of what a WASM callback completes."

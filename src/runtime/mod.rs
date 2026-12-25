@@ -187,7 +187,7 @@ use crate::{
         PulsarIngestorStartPlan, PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan,
         RabbitMqQueueIngestorStartPlan, RedisIngestorStartPlan, RedisPubSubIngestorStartPlan,
         ReingestorInputPlan, ReingestorPlan, SqsIngestorStartPlan, SqsQueueIngestorStartPlan,
-        SwapStopOrder, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
+        SwapStopStage, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
         TransportInputPlan, WasmModulePlan, WebsocketsConnectionIngestorStartPlan,
         WebsocketsEndpointIngestorStartPlan, WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan,
         ZeroMqPullIngestorStartPlan,
@@ -388,6 +388,7 @@ mod relay_interaction;
 #[doc(hidden)]
 pub mod relay_interaction_benchmark;
 mod relay_memory_hold;
+mod relay_owner_order;
 mod relay_processor_node;
 mod relay_refusal;
 mod relay_repartition;
@@ -420,6 +421,7 @@ mod schedule_apply;
 mod snapshot_staging;
 pub(crate) mod state_inspection_exchange;
 mod state_inspection_read;
+mod state_left_behind;
 pub(crate) mod state_row_update;
 pub(crate) mod state_table_filter;
 pub(crate) mod state_table_read;
@@ -740,12 +742,13 @@ use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionFailure,
     RelayInteractionInput,
 };
+use relay_owner_order::{RelayOwnerHandOn, RelayOwnerOrder};
 use relay_processor_node::RelayProcessorError;
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
-    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayReceivedAdmission,
-    RelayTransit,
+    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayOwnerSend,
+    RelayReceivedAdmission, RelayTransit,
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
@@ -791,9 +794,9 @@ use test_fixtures::{
     named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings, paced_domain_state,
     parametrized_by, parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, receiving_relay,
-    row_value, runtime_with_dns, scheduled_model, scheduled_statement,
-    scheduled_unit_without_reads, single_unit_base, single_unit_target, string_branch_key,
-    tenant_parametrizer_schedule, test_correlation_key_plan, test_domain_clock,
+    row_value, runtime_with_dns, scheduled_model, scheduled_statement, scheduled_statements,
+    scheduled_unit_without_reads, single_unit_base, single_unit_target, staying_unit,
+    string_branch_key, tenant_parametrizer_schedule, test_correlation_key_plan, test_domain_clock,
     test_domain_clock_authority, test_event_relays, test_execution_revision,
     test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
     test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
@@ -810,9 +813,12 @@ use test_fixtures::{
 pub(crate) use test_fixtures::{FilledCpuPlace, RecordInMotion, single_worker_executor};
 #[cfg(all(test, feature = "shuttle"))]
 pub(crate) use test_fixtures::{RowHolder, let_the_raced_work_go_on, picked};
-pub(in crate::runtime) use unit_course::{BranchCourse, OwedResults, UnitCourse};
+pub(in crate::runtime) use unit_course::{
+    BranchCourse, OwedResults, ProvisionalCourse, UnitCourse,
+};
 use unit_sync::{AskedUnitSave, UnitCopies, UnitSaves};
 pub(crate) use unit_sync::{SavedUnit, UnitSave, UnitSaveError};
+use unit_tenure::UnitTenure;
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
@@ -896,6 +902,7 @@ use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
 pub(crate) mod report_observer;
 mod unit_course;
 mod unit_sync;
+mod unit_tenure;
 mod vm_compile;
 mod vm_input;
 mod wasm_checkpoint;

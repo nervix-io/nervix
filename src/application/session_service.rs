@@ -1155,6 +1155,7 @@ fn choices_for(request: &ChoiceLookupRequest) -> Result<Vec<Choice>, ChoiceStatu
         | ChoiceTarget::EmitterMySqlTableReference
         | ChoiceTarget::EmitterMongoDbCollectionReference
         | ChoiceTarget::EmitterIcebergTableReference
+        | ChoiceTarget::EmitterPrometheusExpositionReference
         | ChoiceTarget::EmitterIcebergCatalog
         | ChoiceTarget::EmitterCodec
         | ChoiceTarget::EmitterCompatibleInputRelay
@@ -1457,6 +1458,7 @@ impl SessionServiceImpl {
             | ChoiceTarget::EmitterMySqlTableReference
             | ChoiceTarget::EmitterMongoDbCollectionReference
             | ChoiceTarget::EmitterIcebergTableReference
+            | ChoiceTarget::EmitterPrometheusExpositionReference
             | ChoiceTarget::EmitterIcebergCatalog
             | ChoiceTarget::EmitterCodec
             | ChoiceTarget::EmitterCompatibleInputRelay

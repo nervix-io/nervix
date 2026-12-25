@@ -159,13 +159,13 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         mut reads,
         mut claim_reports,
         restore: restore_state,
-        told_to_end,
     } = channels;
     let ProcessorRuntimeContext {
         runtime_handle,
         domain,
         course,
         saves,
+        tenure,
     } = context;
     // Builds that wait for capacity go on on tasks of their own, which share the template rather
     // than copy it.
@@ -218,13 +218,15 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // the restore would resume. An attempt that makes progress keeps every command waiting behind
     // it; one that waits for a CPU permit, or for room in a memory class, keeps
     // its place in line while the task answers its commands as unrestored.
-    // Every branch this unit starts reads the unit's own publication of what becomes of the unit,
-    // whether a restore, a first batch, a claimed key or a reset of its guest's state starts it.
+    // Every branch this unit starts reads the unit's own publications, whether a restore, a first
+    // batch, a claimed key or a reset of its guest's state starts it: what becomes of the unit, and
+    // whether anybody goes on from its state.
     let restore_context = ProcessorRuntimeContext {
         runtime_handle: runtime_handle.clone(),
         domain: domain.clone(),
         course,
         saves,
+        tenure,
     };
     let mut pending_restore = Some(PendingProcessorBranchRestore::new(restored_handoffs));
     let mut restore_attempt = None::<ProcessorBranchRestoreAttempt>;
@@ -836,7 +838,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     built = until_built(&mut pending_build), if pending_build.is_some() => {
                         UnitEvent::Built(built.map(Box::new))
                     }
-                    () = until_input_asks_again(&mut resting, &told_to_end, &stop),
+                    () = until_input_asks_again(&mut resting, &restore_context.tenure, &stop),
                         if resting.is_some() => UnitEvent::AskAgain,
                     next = interaction.next_with_command_drain(wake.clone(), receive_input, command_drain),
                         if takes_events => UnitEvent::Relay(next),
@@ -962,8 +964,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain_clock: &domain_clock,
                     course: &restore_context.course,
                     saves: &restore_context.saves,
-                    told_to_end: &told_to_end,
                     stop: &stop,
+                    tenure: &restore_context.tenure,
                 };
                 let branches = instances.len();
                 nervix_primitives::expect_lint!(
@@ -1104,8 +1106,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         domain_clock: &domain_clock,
                         course: &restore_context.course,
                         saves: &restore_context.saves,
-                        told_to_end: &told_to_end,
                         stop: &stop,
+                        tenure: &restore_context.tenure,
                     },
                     &mut instances,
                     input.relay,
@@ -1555,8 +1557,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     domain_clock: &domain_clock,
                     course: &restore_context.course,
                     saves: &restore_context.saves,
-                    told_to_end: &told_to_end,
                     stop: &stop,
+                    tenure: &restore_context.tenure,
                 },
                 &mut instances,
                 input.relay,
@@ -1649,8 +1651,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             domain_clock: &domain_clock,
             course: &restore_context.course,
             saves: &restore_context.saves,
-            told_to_end: &told_to_end,
             stop: &stop,
+            tenure: &restore_context.tenure,
         };
         nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -1691,8 +1693,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 domain_clock: &domain_clock,
                                 course: &restore_context.course,
                                 saves: &restore_context.saves,
-                                told_to_end: &told_to_end,
                                 stop: &stop,
+                                tenure: &restore_context.tenure,
                             },
                             &mut instances,
                             input,

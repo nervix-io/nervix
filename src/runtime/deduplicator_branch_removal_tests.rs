@@ -173,8 +173,8 @@ impl DeduplicatorUnit {
             domain_clock: &self.domain_clock,
             course: &self.context.course,
             saves: &self.context.saves,
-            told_to_end: &CancellationToken::new(),
             stop: &stop,
+            tenure: &staying_unit(),
         };
         let held = dispatch_processor_node_input(
             context,

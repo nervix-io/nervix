@@ -75,8 +75,9 @@ impl EntitySwapPauses {
         armed.pause.clone()
     }
 
-    /// Holds the swap of `key` that steps over `entity`, when a scenario armed that pause, until the
-    /// scenario releases it.
+    /// Holds the swap of `key` that steps over `entity`, when a scenario armed that pause, until
+    /// the scenario releases it. A scenario can arm the next pause before the swap has left this
+    /// one, so the swap takes only this one away.
     async fn hold_if_armed(&self, key: EntitySwapFaultKey, entity: &NodeRef) {
         let pause = match self.armed.get(&key) {
             Some(armed) if armed.entity == *entity => armed.pause.clone(),
@@ -84,7 +85,8 @@ impl EntitySwapPauses {
         };
         pause.reach();
         pause.wait_until_released().await;
-        self.armed.remove(&key);
+        self.armed
+            .remove_if(&key, |_, armed| Arc::ptr_eq(&armed.pause, &pause));
     }
 }
 

@@ -1289,6 +1289,14 @@ runtime afterwards, finds no attached consumer and fails its attached acknowledg
 ingestor redelivers the record to the new owner rather than committing it; see
 [Consumers That Leave The Receiver](interconnect.md#consumers-that-leave-the-receiver).
 
+What the moved runtime still holds leaves along the routes it had before it stops. State is another
+matter. The new owner went on from an earlier copy, so nobody keeps what this node still adds. From
+when it starts to apply the schedule, the node therefore refuses each row that would end there, such
+as one a window would count or a WASM guest would save, and the row's source sends it again to the
+new owner. [The holds of a schedule swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap)
+names the rows this covers and who refuses them. Rows the node confirmed before that are lost with
+its state, as after a crash.
+
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
 the destination's checkpoint inventory under the destination's process incarnation and the
 fingerprint of the unit's target ownership, and applying staged checkpoints accepts only that exact

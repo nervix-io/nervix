@@ -407,8 +407,8 @@ Operationally that means:
   [Bounded Correlation And Peer Owners](interconnect.md#bounded-correlation-and-peer-owners)
 - an owner batch that starts fan-out while a schedule swap fences its consumer routes waits for the
   swap and fans out along the routes it published; fan-out already holding a dispatch permit
-  finishes before those routes change, and only an owner told to stop meanwhile fails the batch's
-  record acknowledgements, which its ingestor redelivers
+  finishes before those routes change, and an owner the swap ends hands on every batch its buffer
+  holds before any of the relay's consumers on its node stops
 - an acknowledgement a receiver returns after the sending node restarted names that node's earlier
   run, so the restarted node rejects it and its own records stay pending until their own
   acknowledgements resolve; see

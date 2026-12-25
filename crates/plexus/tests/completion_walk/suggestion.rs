@@ -39,6 +39,7 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     // the ordering check rather than the branch it set out to reach.
     ("max_pool_size", "8"),
     ("max_requests", "2"),
+    ("max_series", "100"),
     ("min_pool_size", "1"),
     ("mqtt_qos", "1"),
     ("operation_number", "1"),
@@ -94,6 +95,8 @@ const LITERAL_FILLERS: &[(&str, &str)] = &[
     ("otel_scope_name", "'nx/scope'"),
     ("otel_scope_version", "'1.0'"),
     ("placement_rank", "1"),
+    ("prometheus_metric_help", "'nx metric help'"),
+    ("prometheus_metric_name", "'nx_metric'"),
     ("pulsar_subscription", "'nx-subscription'"),
     ("pulsar_topic", "'nx-topic'"),
     ("rabbitmq_exchange", "'nx.exchange'"),
@@ -257,7 +260,7 @@ impl Materializer {
         label: &str,
         occurrence: usize,
     ) -> Result<Materialized, MaterializeError> {
-        if label == "label_key" {
+        if label == "label_key" || label == "prometheus_label_name" {
             return Ok(Materialized::verbatim(&format!(
                 "'{}'",
                 synthetic_name("label", occurrence)
