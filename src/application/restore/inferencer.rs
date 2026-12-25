@@ -76,7 +76,8 @@ impl<'a> InferencerConversion<'a> {
         lifecycles: &[&BranchLifecycleRecord],
     ) -> Result<Self, Report<InferencerRestoreError>> {
         let reference = NodeRef::new(ModelKind::Inferencer, descriptor.entity.clone());
-        let scheduled = scheduled.ok_or_else(|| Report::new(InferencerRestoreError::NotScheduled))?;
+        let scheduled =
+            scheduled.ok_or_else(|| Report::new(InferencerRestoreError::NotScheduled))?;
         let PlacedNode { node, placement } = scheduled
             .node(&reference)
             .ok_or_else(|| Report::new(InferencerRestoreError::NotScheduled))?;

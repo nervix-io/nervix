@@ -10,7 +10,10 @@
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(data_plane, reason = "writes a large copy of published held rows part by part")
+    nervix::layer(
+        data_plane,
+        reason = "writes a large copy of published held rows part by part"
+    )
 )]
 
 use super::{portions::PortionSide, *};

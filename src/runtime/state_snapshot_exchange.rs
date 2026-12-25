@@ -302,8 +302,9 @@ impl Runtime {
                     .open_reader()
                     .await
                     .map_err(StreamHandlerError::with_cause)?;
-                let chunks =
-                    stream::try_unfold((artifact, reader), move |(artifact, mut reader)| async move {
+                let chunks = stream::try_unfold(
+                    (artifact, reader),
+                    move |(artifact, mut reader)| async move {
                         let chunk = reader
                             .next_chunk(chunk_bytes)
                             .await
@@ -311,20 +312,24 @@ impl Runtime {
                         Ok::<_, Report<StreamHandlerError>>(
                             chunk.map(|chunk| (chunk, (artifact, reader))),
                         )
-                    });
+                    },
+                );
                 Ok(StreamingResponse::new(offered.length, chunks))
             }
             // One group's section is held while its bytes are taken. A reader takes the disk and
             // the memory it needs before it opens the transfer, so it always takes the next bytes.
             OfferedSource::Rows(parts) => {
                 let executor = self.inner.executor.clone();
-                let parts = stream::try_unfold((executor, parts), |(executor, mut parts)| async move {
-                    let part = parts
-                        .next(&executor)
-                        .await
-                        .map_err(StreamHandlerError::with_cause)?;
-                    Ok::<_, Report<StreamHandlerError>>(part.map(|part| (part, (executor, parts))))
-                });
+                let parts =
+                    stream::try_unfold((executor, parts), |(executor, mut parts)| async move {
+                        let part = parts
+                            .next(&executor)
+                            .await
+                            .map_err(StreamHandlerError::with_cause)?;
+                        Ok::<_, Report<StreamHandlerError>>(
+                            part.map(|part| (part, (executor, parts))),
+                        )
+                    });
                 Ok(StreamingResponse::new(offered.length, parts))
             }
         }
@@ -547,12 +552,13 @@ impl Runtime {
         // EOF ends transport ownership. File verification and Arrow materialization are local
         // work and must not retain a shared Snapshot request or connection-stream permit.
         drop(body);
-        let staged = staged.finish(envelope.digest).await.change_context_lazy(|| {
-            MaterializedSnapshotExchangeError::Verify {
+        let staged = staged
+            .finish(envelope.digest)
+            .await
+            .change_context_lazy(|| MaterializedSnapshotExchangeError::Verify {
                 target: target_node_id.clone(),
                 placement: placement.clone(),
-            }
-        })?;
+            })?;
         let mut restored = RestoredMaterializedSnapshot::open_relay(
             &self.inner.executor,
             schema,

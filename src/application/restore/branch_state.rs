@@ -473,8 +473,8 @@ impl<'a> WindowStateConversion<'a> {
     ) -> Result<Self, Report<BranchStateRestoreError>> {
         let accumulators = window_accumulators(descriptor, schemas)?;
         let branch = super::steps::remote_branch_key(&descriptor.branch);
-        let branch =
-            BranchKey::from_remote_key(branch).change_context(BranchStateRestoreError::BranchKey)?;
+        let branch = BranchKey::from_remote_key(branch)
+            .change_context(BranchStateRestoreError::BranchKey)?;
         let window = ArchivedWindow {
             revision: descriptor.revision,
             incarnation: descriptor.incarnation,
@@ -533,7 +533,9 @@ impl CheckpointConversion for WindowStateConversion<'_> {
         let share = conversion_bulk_share(self.executor, self.sections());
         self.executor
             .within_allowance(MemoryClass::Bulk, share, |bulk| async move {
-                convert_window(self, expected, &bulk, outputs).await.map(Some)
+                convert_window(self, expected, &bulk, outputs)
+                    .await
+                    .map(Some)
             })
             .await
             .change_context(BranchStateRestoreError::Admission)?

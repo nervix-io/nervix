@@ -623,9 +623,7 @@ impl RegroupedMaterializedConversion<'_> {
         for source in self.archived {
             let descriptor = source.descriptor;
             newest.revision = newest.revision.max(descriptor.revision);
-            newest.branch_generation = newest
-                .branch_generation
-                .max(descriptor.branch_generation);
+            newest.branch_generation = newest.branch_generation.max(descriptor.branch_generation);
         }
         newest
     }

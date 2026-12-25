@@ -95,7 +95,9 @@ impl DescriptionCharge {
         &self,
         bytes: u64,
     ) -> Result<Reservation, Report<AdmissionError>> {
-        self.share.reserve(MemoryClass::RestoreMetadata, bytes).await
+        self.share
+            .reserve(MemoryClass::RestoreMetadata, bytes)
+            .await
     }
 }
 

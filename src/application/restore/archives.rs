@@ -99,9 +99,9 @@ pub(in crate::application) enum StagingRefusal {
     )]
     TooLarge { declared: u64, limit: u64 },
     #[error(
-        "the leader's staging area had no room for the archive's {declared} bytes before the retry \
-         validity of the restore's execution reference ended; send the restore again as a new one \
-         once running backups and transfers finish"
+        "the leader's staging area had no room for the archive's {declared} bytes before the \
+         retry validity of the restore's execution reference ended; send the restore again as a \
+         new one once running backups and transfers finish"
     )]
     NoRoomInTime { declared: u64 },
     #[error("the leader could not stage the archive")]
@@ -454,10 +454,7 @@ pub(super) mod test_staging {
 
     impl MemoryStaging {
         pub(in crate::application) fn new(quota: StdArc<Quota>) -> Self {
-            Self {
-                quota,
-                opens: true,
-            }
+            Self { quota, opens: true }
         }
     }
 

@@ -597,7 +597,10 @@ mod tests {
                 .assured("the archive holds a checkpoint");
             let mut sizes = Vec::new();
             let together = take_all(pieces, |size| sizes.push(size)).await;
-            assert!(together == whole, "the pieces are the bytes of the whole file");
+            assert!(
+                together == whole,
+                "the pieces are the bytes of the whole file"
+            );
             let last = sizes.pop().assured("there is a last piece");
             assert_eq!(sizes, [MIB, MIB, MIB]);
             assert!(last < MIB);
