@@ -1,4 +1,5 @@
-//! The copies the partitions of a paused domain make of themselves while keys move between them.
+//! What the partitions of a paused domain do with their branches: the copies they make of
+//! themselves while keys move between them, and whom they remove.
 //!
 //! Layer: test harness.
 //! - **Owns.** What a backup with a pause relies on: between them, the copies of two partitions
@@ -6,10 +7,11 @@
 //!   takeover under way holds a copy back no longer than its current key, and that none begins
 //!   during the copy. That a pause without a copy holds no key back. That the change goes on as soon
 //!   as the domain runs again, and that neither the pause nor its end moves a partition's own scans.
-//! - **Depends on.** The production schedule application, partition owner services and the domain
-//!   status and capture this node has installed.
-//! - **Must not know.** How a backup pauses a domain or asks its nodes for copies, or how a relay
-//!   or processor unit moves the state of a key.
+//!   That a partition removes no branch while the domain's units rest, and makes up for it afterwards.
+//! - **Depends on.** The production schedule application, partition owner services, the steps of a
+//!   paused domain's drain and the domain status and capture this node has installed.
+//! - **Must not know.** How a backup pauses a domain or asks its nodes for copies, how a relay or
+//!   processor unit moves the state of a key, or what a resting unit holds.
 
 #![cfg_attr(
     nervix_lint,
@@ -21,11 +23,13 @@ use std::{pin::pin, time::Duration};
 use ahash::HashSet;
 use futures_util::FutureExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_interconnect::PausedDrainStep;
 use nervix_models::DomainStatus;
 use nervix_primitives::time::{sleep, timeout};
+use nonzero_ext::nonzero;
 
 use super::{
-    tests::at,
+    tests::{at, tenant},
     transition_tests::{
         HANG_GUARD, KeyToMove, TestNode, changed_epoch, direct, first_epoch, let_others_wait,
         moved_tenants, parametrizer_node, scheduled,
@@ -39,6 +43,19 @@ use crate::runtime::{
 
 /// How often a partition of a node with default settings scans its branches and takes keys over.
 const SCAN_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The runtime revision whose application paused the domain. The schedules of these tests are
+/// applied without one, so nothing let the units run on since.
+const PAUSED_AT: u64 = 1;
+
+/// How the units of a paused domain that rested on a node come to run on.
+#[derive(Clone, Copy, Debug)]
+enum RestEnd {
+    /// The domain's drain goes back a step, for a record that waits for a state.
+    DrainGoesBack,
+    /// The domain runs again.
+    PauseEnds,
+}
 
 /// The branches named by the copy a backup makes now of partition `unit`, which `runtime` owns.
 pub(super) async fn copied_branches(runtime: &Runtime, unit: Unit) -> HashSet<BranchKey> {
@@ -60,6 +77,22 @@ impl TestNode {
     /// and when the pause ends.
     fn install_status(&self, status: DomainStatus) {
         install_test_domain_status(&self.runtime, &domain("default"), status);
+    }
+
+    /// Begins `step` of the drain that the change behind the domain's pause waits for.
+    fn begin_drain_step(&self, step: PausedDrainStep) {
+        self.runtime
+            .begin_paused_drain_step(&domain("default"), PAUSED_AT, step, &[]);
+    }
+
+    /// What the domain's clock says now.
+    fn now(&self) -> Timestamp {
+        self.runtime
+            .bind_domain_clock(&domain("default"))
+            .assured("a running domain has its clock")
+            .snapshot()
+            .assured("a running domain's clock can be read")
+            .now()
     }
 
     /// Installs the pause of a backup and begins the copy the backup asks this node for.
@@ -101,14 +134,7 @@ impl KeyToMove {
             "the test counts its time in scans"
         );
         node.apply(&scheduled(&first_epoch(from))).await;
-        let now = node
-            .runtime
-            .bind_domain_clock(&domain("default"))
-            .assured("a running domain has its clock")
-            .snapshot()
-            .assured("a running domain's clock can be read")
-            .now();
-        node.begin_branch(holder, &key, now).await;
+        node.begin_branch(holder, &key, node.now()).await;
         node.apply_and_maintain(&scheduled(&epoch)).await;
         node.activate().await;
         (
@@ -461,4 +487,59 @@ async fn the_end_of_a_pause_never_puts_off_the_next_scan_of_a_partition() {
         !node.holds(moving.claimant, &idle).await,
         "the scan came later than it was due"
     );
+}
+
+/// A result that falls due in a resting unit stays in the state of its branch, for whoever goes on
+/// from that state. So while the units rest, a partition removes neither an idle branch nor one over
+/// its limit. Its scan waits for the units to run on and then comes with the next look, whether the
+/// pause has ended by then or not.
+#[nervix_primitives::test(start_paused = true)]
+async fn a_partition_removes_no_branch_while_the_units_of_its_domain_rest() {
+    for end in [RestEnd::DrainGoesBack, RestEnd::PauseEnds] {
+        nervix_primitives::task::consume_budget().await;
+        let node = TestNode::start().await;
+        node.apply_and_maintain(&scheduled(&first_epoch(direct(1))))
+            .await;
+        let (idle, over_the_limit, kept) = (tenant("acme"), tenant("globex"), tenant("initech"));
+        let now = node.now();
+        let earlier = now
+            .checked_sub(Duration::from_secs(1))
+            .assured("the clock is past the first second it can say");
+        for (key, accepted_at) in [(&idle, at(1)), (&over_the_limit, earlier), (&kept, now)] {
+            nervix_primitives::task::consume_budget().await;
+            node.begin_branch(Unit::SINGLE, key, accepted_at).await;
+        }
+        node.owner(Unit::SINGLE, |owner| {
+            owner.limit = nonzero!(1usize);
+            owner.limit_needs_trim = true;
+        })
+        .await;
+        node.install_status(DomainStatus::Paused);
+        node.begin_drain_step(PausedDrainStep::Rest);
+
+        // Between two looks of the partition, so none falls on the end of a wait.
+        sleep(SCAN_INTERVAL / 3).await;
+        sleep(SCAN_INTERVAL).await;
+        for key in [&idle, &over_the_limit, &kept] {
+            nervix_primitives::task::consume_budget().await;
+            assert!(
+                node.holds(Unit::SINGLE, key).await,
+                "a scan removed a branch while the units rested, {end:?}"
+            );
+        }
+
+        match end {
+            RestEnd::DrainGoesBack => node.begin_drain_step(PausedDrainStep::Release),
+            RestEnd::PauseEnds => node.install_status(DomainStatus::Running),
+        }
+        sleep(SCAN_INTERVAL).await;
+        for (key, stays) in [(&idle, false), (&over_the_limit, false), (&kept, true)] {
+            nervix_primitives::task::consume_budget().await;
+            assert_eq!(
+                node.holds(Unit::SINGLE, key).await,
+                stays,
+                "the scan that was due comes once the units run on, {end:?}"
+            );
+        }
+    }
 }

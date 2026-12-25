@@ -2106,7 +2106,7 @@ async fn forget_branch(
         ModelName::from(&template.owner.node.identifier),
         &branch.key,
         task,
-        ProcessorBranchStopMode::Evict,
+        ProcessorBranchStopMode::Forget,
         context.runtime_handle.graceful_task_stop(),
     )
     .await;

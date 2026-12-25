@@ -686,12 +686,13 @@ impl Runtime {
             // What the unit retained without admitting it ends with it, and each sender that still
             // waits there for its answer is refused.
             if let Some((_, control)) = quiesce {
-                released.add(
-                    DiscardedWorkKind::RetainedPayloads,
-                    control
-                        .terminate(IngestorQuiesceEnd::InputRetired)
-                        .arch_into(),
-                );
+                if control.listener_replacement.retains_listener() {
+                    self.inner.ingestor_statuses.remove(&key);
+                }
+                let (discarded, close) =
+                    control.terminate_and_take_listener(IngestorQuiesceEnd::InputRetired);
+                close.await;
+                released.add(DiscardedWorkKind::RetainedPayloads, discarded.arch_into());
             }
         }
         released

@@ -26,7 +26,12 @@ fn text_key(value: &str) -> CorrelationKeyValue {
 /// A record of identity `id`, arriving at `received_at`, with the completion its source observes.
 fn arriving(id: u32, received_at: Timestamp) -> (CorrelatorPendingMessage, AckCompletion) {
     let (acks, completion) = AckSet::root();
-    let pending = CorrelatorPendingMessage::arriving(
+    (arriving_with(id, received_at, acks), completion)
+}
+
+/// A record of identity `id`, arriving at `received_at` with `acks`.
+fn arriving_with(id: u32, received_at: Timestamp, acks: AckSet) -> CorrelatorPendingMessage {
+    CorrelatorPendingMessage::arriving(
         received_at,
         RelayMessage {
             key: None,
@@ -34,8 +39,7 @@ fn arriving(id: u32, received_at: Timestamp) -> (CorrelatorPendingMessage, AckCo
             acks,
         },
         Arc::new(CorrelatorSideInputs::default()),
-    );
-    (pending, completion)
+    )
 }
 
 /// The identity a record carries in its `id` field.
@@ -303,6 +307,48 @@ fn a_key_is_charged_once_while_records_wait_under_it_and_released_when_they_leav
     assert_eq!(runtime.held_memory_report().total_bytes, 0);
 }
 
+#[test]
+fn a_branch_owes_an_answer_until_no_record_with_a_source_waits() {
+    let mut state = CorrelatorBranchState::default();
+    for (id, side) in (1..).zip(CorrelatorSide::BOTH) {
+        let nobodys = arriving_with(id, at(0), AckSet::empty());
+        state.wait_on(side, text_key("o1"), nobodys);
+    }
+    assert!(
+        !state.owes_an_answer(),
+        "nobody waits for a record of a DETACHED input"
+    );
+
+    let (pending, _source) = arriving(3, at(0));
+    state.wait_on(CorrelatorSide::Right, text_key("o2"), pending);
+    assert!(state.owes_an_answer());
+    let timed_out = state.take_timed_out(Duration::from_nanos(10), at(10));
+    assert_eq!(timed_out.len(), 3);
+    assert!(!state.owes_an_answer(), "every record timed out");
+
+    for id in [4, 5] {
+        let (pending, _source) = arriving(id, at(10));
+        state.wait_on(CorrelatorSide::Left, text_key("o1"), pending);
+    }
+    let (partner, _source) = arriving(6, at(10));
+    let pair = state.correlate(
+        CorrelatorSide::Right,
+        CorrelatorMatchPolicy::Earliest,
+        text_key("o1"),
+        partner,
+    );
+    assert!(pair.is_some());
+    assert!(
+        !state.owes_an_answer(),
+        "one match left with the pair and the other one was acknowledged"
+    );
+
+    let (pending, _source) = arriving(7, at(10));
+    state.wait_on(CorrelatorSide::Left, text_key("o1"), pending);
+    assert_eq!(state.release_all().len(), 1);
+    assert!(!state.owes_an_answer(), "the branch let go of every record");
+}
+
 /// One step of an arrival sequence.
 #[derive(Debug, Clone, Copy)]
 enum Step {
@@ -540,6 +586,11 @@ fn bolero_correlator_key_arrivals_match_the_reference_for_every_pair_waiting_rec
                 assert_eq!(
                     state.waiting_records(),
                     reference.left.len() + reference.right.len()
+                );
+                assert_eq!(
+                    state.owes_an_answer(),
+                    !reference.left.is_empty() || !reference.right.is_empty(),
+                    "after step {record}, the branch owes an answer while a record waits"
                 );
                 for (id, completion) in &mut completions {
                     assert!(
