@@ -150,7 +150,9 @@ written with two offsets makes two keys, and so do `0.0` and `-0.0`. They stand 
 
 The order only says where a branch stands. Which branch a full partition evicts, and when an idle
 one expires, is still decided by the partition's registry, which keeps the branches in the order of
-their last use.
+their last use. A branch that may not leave yet, because its key is moving to another partition or
+has just come from one, can stand [outside that
+order](data-plane-concurrency.md#partition-transitions-and-key-claims) until the move is settled.
 
 A table is never changed in place. Each change makes a new version, which shares every other entry
 with the one before. So a page of a state read takes the version of that moment and walks it
