@@ -830,15 +830,17 @@ failure is a misconfiguration and how long remains before it gives up its oldest
 the partition-transition holdings question and its answer with each unit's held, claiming, waiting
 and claimed key counts, the four claim requests of a partition transition with the release of one
 key and the forget of several, the [joint streams](#joint-streams) that two of them travel on, with
-their numbered requests, withdrawals and answers, the
-`branch_publication` request with the revision a change follows and its answer with the revision a
-follower holds, and the [drain exchange](#drain-exchange)'s questions of every kind, each step of an
-entity gate's drain with the hold it asks about, a paused domain's with the revision that paused it,
-each step of a backup cut's, a drop's report and the delivery of the records an ingestor's hold
-waits for, with their readings and answers. It also covers the states a forced recovery reports it
-reset, among them those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the
-`no_replica` cause, in the committed schedule's ownership transitions and in a destination's answer
-to the recovery's preparation. Peers must match it exactly.
+their numbered requests, withdrawals and answers, the `branch_publication` request with the revision
+a change follows and its answer with the revision a follower holds, the question by which a follower
+has its branch table confirmed, with the revision it holds, and the [drain
+exchange](#drain-exchange)'s questions of every kind, each step of an entity gate's drain with the
+hold it asks about, each step of a paused domain's with the revision that paused it, the processors
+whose state its change ends and what a node also reads while the domain's units rest, each step of a
+backup cut's, a drop's report and the delivery of the records an ingestor's hold waits for, with
+their readings and answers. It also covers the states a forced recovery reports it reset, among them
+those [no replica keeps](./control-plane.md#what-each-graph-node-keeps), with the `no_replica` cause,
+in the committed schedule's ownership transitions and in a destination's answer to the recovery's
+preparation. Peers must match it exactly.
 
 Execution-unit identities use an eight-byte rank with four-byte archive alignment. Single and
 partition relay grants retain that bounded footprint when other entities declare external
@@ -972,7 +974,7 @@ every kind of command that others wait for:
 | Use | Reserved slots | What its answer may wait for |
 | --- | ---: | --- |
 | Claims on a processor's or a relay's state | 32 | For a processor's release, the branch's last work: its activity reports, and room in the next relay for its output. For a forget, a save on the node that answers |
-| Shared commands, among them branch placements and activity reports | 32 | A claim of the partition's owner on another partition, and what the owner tells its followers |
+| Shared commands, among them branch placements, activity reports and a follower's question about its branch table | 32 | A claim of the partition's owner on another partition, and what the owner tells its followers |
 | Claims of one partition's owner on another partition | 32 | What the other partition's owner tells its followers |
 | What a partition's owner tells its followers | 32 | The pages of the owner's complete table |
 | Branch-table pages | 1 | Nothing |
@@ -1436,12 +1438,18 @@ withdraws it:
   unresolved or an emitter holds a message. The coordinator finishes once every node's newest
   reading shows none of them. The question names the runtime revision whose application paused the
   domain on the coordinator, and the node announces nothing until it applied that revision itself,
-  so no reading comes from a state older than the pause. It also names the reorderers whose ordering
-  key the change that paused the domain replaces: once the node applied that revision, every branch
-  of theirs it runs releases the rows it holds, in the order of the key that admitted them, and
-  every row that reaches it during the pause at once, so the rows leave while the rest of the domain
-  still carries them on. A node whose domain runs on without the change, as after a drain that ran
-  out, holds its rows again.
+  so no reading comes from a state older than the pause. The question also names one of two steps.
+  In the release step the domain's units run on. In the rest step windows and WASM processors start
+  no result of their own any more, and the reading adds what those processors have in hand on the
+  node, whether a record waits there for what only another record brings, and how many rows the
+  domain's graph there ever started itself. [A Paused Domain At
+  Rest](./data-plane-concurrency.md#a-paused-domain-at-rest) explains how the coordinator compares
+  the readings of two rounds. The question names the processors whose state the change that paused
+  the domain ends, too. In both steps their units go on to send what falls due in them, and every
+  branch of a reorderer among them releases the rows it holds, in the order of the key that admitted
+  them, and every row that reaches it during the pause at once, so the rows leave while the rest of
+  the domain still carries them on. A node whose domain runs on without the change, as after a drain
+  that ran out, lets all of its units run on and holds its rows again.
 - **Backup cut.** One step of a backup cut's drain: the quiet step stands, the confirming
   force-flush generation and the last look settle.
   [Backup And Restore Architecture](./backup-and-restore-architecture.md#the-quiesced-cut) owns the
@@ -1500,9 +1508,10 @@ progress. While it holds a paused domain's question, a cut's quiet step or a sto
 drives the force flushes that release the work it holds, including work another node's flush sends
 it after its own part drained; a standing question is how the coordinator keeps every node doing so
 until the last one drains. A record delivery question drives flushes of the graph nodes it names
-alone, and a rehearsal's records step asks each of their units for one. The node takes a backup
-cut's, a drop report's, a stop's, a partition transition's, a record delivery's or a publication
-rehearsal's question only from a coordinator it sees leading, and holds the question until it does.
+alone, and a rehearsal's records step asks each of their units for one. The node takes a paused
+domain's, a backup cut's, a drop report's, a stop's, a partition transition's, a record delivery's or
+a publication rehearsal's question only from a coordinator it sees leading, and holds the question
+until it does.
 Answering never installs runtime state.
 
 The exchange uses one of the management connection's eight progress slots per peer for all of a
@@ -1577,7 +1586,9 @@ forgotten. A waiter names the member and the pool class of the request it will s
 `Transport::link` subscribes, and `LinkState::usable` resolves once a connection of that class
 exists, at once when one exists now. A subscription starts from the link as it is, so a change
 between a waiter's read and its wait wakes it, and a burst of changes costs it one wake. A class the
-transport dials only for a request, such as bulk, starts dialing when a waiter asks for it.
+transport dials only for a request, such as bulk, starts dialing when a waiter asks for it. The
+waiter asks at each link it reads that cannot carry its class, so a target that replaces the
+member's while it waits, as after a restart at another address, is asked too.
 
 The link reports the connection lifecycle that the pings, the health probes and membership above
 already govern. It is not liveness: it changes no health verdict, availability view or membership
@@ -1626,6 +1637,19 @@ taken resets the opening with `REFUSED_STREAM` before it reads any of it, so tha
 as well. When a stream ends while its opener or a sender of frames still writes, the failure names
 what ended it, the peer's answer, its reset or the lost connection, because that decides what follows.
 
+A one-way stream, such as a replica's copy of a checkpoint, a listing of branches or the state of a
+key that moved, only reads at its peer. `Transport::retry_stream` therefore requests it again when
+its connection is lost, while the stream opens or after a part of it arrived, as soon as a
+connection can carry it. A request whose answer names or carries such a stream is one attempt with
+it, so both are sent again. What had arrived is dropped, and the stream starts again from its
+beginning. A stream that its peer resets, or that breaks the length or the chunk bound it declared,
+ends the retries, as a copy whose digest does not match does.
+
+The opening of a duplex stream may already have had its effect at the peer when the connection is
+lost, so the loss ends its retries and its caller decides what follows. The [drain
+exchange](#drain-exchange) moves its outstanding questions to the replacement connection with the
+same identities.
+
 An envelope another node needs and that has no answer, a record acknowledgement, a progress report,
 a relay admission outcome or a replica's acknowledgement of a checkpoint, is sent again the same way
 by `Transport::retry_envelope` until the member takes it. Such an envelope is sent for every
@@ -1641,6 +1665,8 @@ Transfer](#membership-consensus-and-bulk-transfer) describes.
 | Failure on the way | Sent again | What clears it |
 | --- | --- | --- |
 | The connection under the request failed, closed or was reset (`RequestError::Transport` over a transient transport error) | Yes | A connection to the member that can carry the request, which the link announces; while the connection that failed stays, the retry back-off |
+| The connection under a one-way stream was lost while the stream opened or after a part of it arrived (`RequestError::StreamConnectionLost`) | Yes, from its beginning | A connection to the member that can carry the stream, which the link announces; while one stays, the retry back-off |
+| The connection under a duplex stream was lost (`RequestError::Stream`) | No | Nothing: the opening may have had its effect, so the stream's caller decides |
 | The peer sent a GOAWAY, so its connection refuses new requests | Yes | The next connection, which the slot dials at the first refused request and the link announces |
 | A full pool on this node (`ConnectionCapacityExhausted`) or a full queue the peer reports | Yes | Room in the pool or the queue, which nothing announces to the sender: the retry back-off |
 | A stream opening that a connection without a free stream place refused (`REFUSED_STREAM`) | Yes | A free place on the connection, which nothing announces to the sender: the retry back-off |
@@ -1650,6 +1676,7 @@ Transfer](#membership-consensus-and-bulk-transfer) describes.
 | A newer run of the member, or a stale route (`PeerProcessChanged`) | No | The run's end, `Transport::peer_run_ended`, ends the retries of a request addressed to that run |
 | This node's transport stopped (`ShuttingDown`) | No | Nothing: the retries end |
 | The deadline the caller named passed (`DeadlinePassed`) | No | Nothing: the caller's deadline ends them |
+| A stream its peer reset, or one that breaks the length or the chunk bound it declared | No | Nothing: its caller surfaces the failure |
 | A request or answer that cannot be encoded or decoded, a wrong answer, a payload above its class limit, a wrong pool class or a coordination identity of another sender | No | Nothing: every later send meets the same failure, a defect to surface |
 
 Whether a request that finds a pool or a peer's queue full waits for room or is refused is decided
@@ -2492,11 +2519,23 @@ The owner keeps the last revision each follower confirmed in this way, and nothi
 follower that confirmed the revision before a change gets the change alone. Any other follower that
 is behind has missed something. The request the owner was serving ended before the news was out, an
 answer was lost, the follower's node restarted or it was out of reach. The change alone would leave
-that out, so the follower gets the complete table instead. A follower out of reach is passed over
-and stays behind, so it gets the table once it is back: with the owner's next answer, or, when
-nothing else happens, with the owner's next expiry scan or snapshot, whichever comes first. A follower
+that out, so the follower gets the complete table instead: with the owner's next answer, or, when
+nothing else happens, with the owner's next expiry scan or snapshot, whichever comes first. A
+follower out of reach is passed over and stays behind. Its return wakes the owner, so it gets the
+table as soon as membership lists its node again, with no other answer or scan to wait for. A follower
 that fails does not keep the news from the others. An owner that restarted or took the partition over
 has a confirmation from nobody, so each follower gets the complete table before any single change.
+
+A follower cannot tell from its own table that it missed something, least of all when its process
+stood still meanwhile. So a unit that restored branches [has the table
+confirmed](branch-owned-runtime.md) before it ends one that the table does not name. It sends the
+owner a `ConfirmTable` request with the revision its node holds, or with none. The owner answers once
+the node holds the owner's present table: at once when the node had confirmed that revision, and
+otherwise after the node took the complete table as above. The request makes the node a follower if
+it was none. It travels on a shared command slot, because its answer can wait for what the owner
+tells its followers. For the same reason the answer shows that no round is still telling them about
+a branch the asking node's table names, so a unit asks as well before it [offers a key to another
+unit](data-plane-concurrency.md#keys-whose-records-never-arrive).
 
 A live node may hold no part of the partition although the schedule names it, because it [could not
 build the committed graphs](control-plane.md#a-node-that-runs-no-graph) and runs none. It answers the
@@ -4312,9 +4351,10 @@ and application progress reports, so their request counts, outcomes and latency 
 be evaluated independently. Operation `branch_publication` counts what partition owners tell their
 followers, `branch_table` the pages followers read, `branch_claim` the claims of one partition's
 owner on another, and `state_claim` those on a processor's or a relay's state, each apart from the
-shared placements and activity reports. A request on a [joint stream](#joint-streams) counts there
-like one with a stream of its own, while the stream itself counts as one leased stream however many
-requests wait on it. Only typed requests are counted there; a streamed
+shared placements, activity reports and questions about a branch table. A request on a [joint
+stream](#joint-streams) counts there like one with a stream of its own, while the stream itself
+counts as one leased stream however many requests wait on it. Only typed requests are counted
+there; a streamed
 response, such as a backup section fetch, appears in the bulk-transfer byte series. A client
 producer link's opening, failure, silence, and the producers it ends or detaches are logged at
 `debug` on both ends; the owning node's client-ingestor metrics count forwarded producers apart

@@ -6183,6 +6183,12 @@ test-chaos-wasm-reset-owner-loss:
 test-chaos-replaced-owner:
     exec bash scripts/chaos/tests/replaced-owner-self-test.sh
 
+# Run the returned-replica option checks, its deployment, the parts it gives the nodes, the place it
+# requires of the parametrizer's partition, its records and its strict verdict without the other
+# external harness checks.
+test-chaos-returned-replica:
+    exec bash scripts/chaos/tests/returned-replica-self-test.sh
+
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
 # without the other external harness checks.
@@ -6198,6 +6204,11 @@ test-chaos-held-rows:
 # names as lost and its strict verdict without the other external harness checks.
 test-chaos-relocated-chain:
     exec bash scripts/chaos/tests/relocated-chain-self-test.sh
+
+# Run the moved-timers option checks, its load generator, its expected results, its count of the
+# windows that fell due during a move and its strict verdict without the other external harness checks.
+test-chaos-moved-timers:
+    exec bash scripts/chaos/tests/moved-timers-self-test.sh
 
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
@@ -6229,6 +6240,12 @@ test-chaos-moved-partition:
 # it reads and its strict verdict without the other external harness checks.
 test-chaos-moved-rows:
     exec bash scripts/chaos/tests/moved-rows-self-test.sh
+
+# Run the interrupted-copy option checks, its record generator, the parts it gives the nodes, how it
+# reads what a node received, which cuts count and its strict verdict without the other external
+# harness checks.
+test-chaos-interrupted-copy:
+    exec bash scripts/chaos/tests/interrupted-copy-self-test.sh
 
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.

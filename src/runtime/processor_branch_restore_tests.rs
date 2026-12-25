@@ -1,5 +1,5 @@
 //! A restarted processor resumes every branch and open window its checkpoints hold, or none of them
-//! until a later attempt can, and offers its replicas the lifecycle that names a new branch.
+//! until a later attempt can.
 
 use std::{
     collections::{BTreeSet, VecDeque},
@@ -8,16 +8,15 @@ use std::{
 
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
-use nervix_interconnect::BranchDecisionKind;
 use nervix_models::{
-    ClusterNodeName, CommandExecutionReference, ModelKind, ModelName, ParametrizerName,
-    ParseAsType, RelayName, WasmStateResetReason, WasmStateResetScope,
+    CommandExecutionReference, ModelKind, ModelName, ParametrizerName, ParseAsType, RelayName,
+    WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::{
     publication::ArcSwap,
     sync::{Arc, StdArc, mpsc, oneshot, watch},
     task::JoinHandle,
-    time::{Instant, sleep, timeout},
+    time::{sleep, timeout},
 };
 
 use super::*;
@@ -33,7 +32,7 @@ use crate::{
             ClaimProgress, ClaimedKey, ProcessorPartitionMoves, ReleasedProcessorBranch,
         },
         processor_template::RetainedStateOpening,
-        test_fixtures::schedule_parametrizer,
+        test_fixtures::{SilentOwner, schedule_parametrizer},
         window_state::{
             WindowSnapshotSchemas, decode_window_processor_snapshot,
             encode_window_processor_snapshot,
@@ -217,20 +216,25 @@ impl OpenWindowFixture {
         (runtime, domain)
     }
 
+    /// The routing with the schemas of the relays the processor reads and writes.
+    fn routing(&self) -> DomainRoutingSnapshot {
+        DomainRoutingSnapshot {
+            relay_schemas: [
+                (self.input_relay.clone(), self.input_schema.clone()),
+                (self.output_relay.clone(), self.output_schema.clone()),
+            ]
+            .into_iter()
+            .collect(),
+            ..DomainRoutingSnapshot::default()
+        }
+    }
+
     /// Publishes the input and output schemas and runs the relay owner that receives completed
     /// windows, so it can resolve the acknowledgements of rows contained in them.
     fn start_output(&self, runtime: &Runtime, domain: &DomainName) -> RelayOwnerTask {
         runtime.inner.domain_routings.insert(
             domain.clone(),
-            StdArc::new(ArcSwap::from_pointee(DomainRoutingSnapshot {
-                relay_schemas: [
-                    (self.input_relay.clone(), self.input_schema.clone()),
-                    (self.output_relay.clone(), self.output_schema.clone()),
-                ]
-                .into_iter()
-                .collect(),
-                ..DomainRoutingSnapshot::default()
-            })),
+            StdArc::new(ArcSwap::from_pointee(self.routing())),
         );
         let output = self
             .template
@@ -699,15 +703,15 @@ impl HeldBulkMemory {
 }
 
 /// Run one attempt of `restore` to its end and install what it built, as the processor task does
-/// when nothing it opens waits for capacity. Returns whether the partition's list of branches
-/// decides about any copy the installed branches continued from.
+/// when nothing it opens waits for capacity. Returns what the unit still has to compare with its
+/// partition's list of branches.
 async fn attempt_once(
     restore: &mut PendingProcessorBranchRestore,
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     last_persisted_lru_lsm: &mut u64,
-) -> error_stack::Result<bool, ProcessorBranchTaskError> {
+) -> error_stack::Result<FinishedRestore, ProcessorBranchTaskError> {
     let mut attempt = restore.begin(context, template);
     while let AttemptProgress::Waiting = attempt.run_until_waiting().await {
         attempt.until_no_longer_waiting().await;
@@ -1132,6 +1136,7 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
             &context,
             &template,
             &mut instances,
+            &ListConfirmation::without_restored_branches(),
             ClaimProgress::Located {
                 key: beta_key.clone(),
                 result: Ok(Some(unit)),
@@ -1430,13 +1435,13 @@ async fn a_promoted_window_unit_ends_and_reports_the_branch_its_partitions_list_
         )
         .await;
     schedule_parametrizer(&runtime, &domain);
-    let _partition = runtime.install_test_branch_partition(
+    let partition = runtime.install_test_owned_branch_partition(
         &domain,
         &named("by_tenant"),
         Unit::SINGLE,
         named("node-1"),
-        [(acme.clone().expect("acme is a concrete key"), 3)],
     );
+    partition.replace(1, [(acme.clone().expect("acme is a concrete key"), 3)]);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
@@ -1458,73 +1463,6 @@ async fn a_promoted_window_unit_ends_and_reports_the_branch_its_partitions_list_
             .await,
         Some(vec![10]),
         "the branch the list names keeps the window it had open"
-    );
-    processor.stop().await;
-}
-
-/// The partition's list can reach a node after the windows are back. Until it does, no branch ends
-/// and nothing is reported. Then beta, which the list lacks, is reported as lost. Acme, which the
-/// partition removes later by a decision of its own, is not.
-#[nervix_primitives::test]
-async fn a_promoted_window_unit_reports_lost_branches_once_its_partitions_list_arrives() {
-    let fixture = OpenWindowFixture::promoted();
-    let directory = tempfile::tempdir().expect("the state directory opens");
-    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
-    let acme = string_branch_key("tenant", "acme");
-    let beta = string_branch_key("tenant", "beta");
-    let acme_key = acme.clone().expect("acme is a concrete key");
-    fixture
-        .store_checkpoints(
-            &runtime,
-            &domain,
-            5,
-            &[
-                OpenBranch {
-                    key: acme.clone(),
-                    incarnation: 3,
-                    latency: 10,
-                },
-                OpenBranch {
-                    key: beta.clone(),
-                    incarnation: 4,
-                    latency: 100,
-                },
-            ],
-        )
-        .await;
-    schedule_parametrizer(&runtime, &domain);
-    let partition = runtime.install_test_branch_partition_without_table(
-        &domain,
-        &named("by_tenant"),
-        Unit::SINGLE,
-        named("node-1"),
-    );
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
-    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
-
-    processor
-        .until_it_runs(&[(acme.clone(), 3), (beta.clone(), 4)])
-        .await;
-    assert_eq!(
-        window_counter(&runtime, "nervix_window_lost_branches_total"),
-        None,
-        "a list the node does not know yet ends no branch"
-    );
-
-    partition.replace(3, [(acme_key.clone(), 3)]);
-    processor.until_it_runs(&[(acme.clone(), 3)]).await;
-    assert_eq!(
-        window_counter(&runtime, "nervix_window_lost_branches_total"),
-        Some(1),
-        "the branch the arrived list lacks is reported as lost"
-    );
-
-    partition.publish(4, [(acme_key, 3, BranchDecisionKind::Remove)]);
-    processor.until_it_runs(&[]).await;
-    assert_eq!(
-        window_counter(&runtime, "nervix_window_lost_branches_total"),
-        Some(1),
-        "a branch the partition removes by its own decision is not lost"
     );
     processor.stop().await;
 }
@@ -1580,11 +1518,13 @@ async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
         .persist_latest_snapshot(&lifecycle, 7, &stale)
         .expect("the stale branch lifecycle is stored");
     schedule_parametrizer(&runtime, &domain);
+    let owner = SilentOwner::beside(&runtime).await;
+    owner.confirm_table();
     let _partition = runtime.install_test_branch_partition(
         &domain,
         &named("by_tenant"),
         Unit::SINGLE,
-        named("node-1"),
+        owner.node.clone(),
         [
             (acme.clone().expect("acme is a concrete key"), PRESENT),
             (beta.clone().expect("beta is a concrete key"), 5),
@@ -2719,6 +2659,24 @@ mod claim_settlement;
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
 )]
+#[path = "processor_branch_handover_tests.rs"]
+mod handover;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_lifecycle_offer_tests.rs"]
+mod lifecycle_offers;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_list_confirmation_tests.rs"]
+mod list_confirmation;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
 #[path = "processor_owner_history_tests.rs"]
 mod owner_history;
 #[cfg_attr(
@@ -2747,36 +2705,6 @@ mod unit_steps;
 )]
 #[path = "processor_unit_teardown_tests.rs"]
 mod unit_teardown;
-
-/// Give the fixture's processor, which runs on `node-1`, the replicas `replicas`.
-fn assign_replicas(
-    fixture: &OpenWindowFixture,
-    runtime: &Runtime,
-    domain: &DomainName,
-    replicas: BTreeSet<ClusterNodeName>,
-) {
-    let local = named::<ClusterNodeName>("node-1");
-    runtime.publish_state_assignment(
-        DomainNodeRef::node_in(
-            domain.clone(),
-            ModelKind::WindowProcessor,
-            fixture.processor.clone(),
-        ),
-        ScheduledStateAssignment {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
-            identity: ScheduledStateIdentity {
-                schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
-                inferencer_model: None,
-                wasm_state_generations: None,
-            },
-            checkpoint_owners: Some(CheckpointOwners {
-                primary: Some(local.clone()),
-                executors: BTreeSet::from([local]),
-                replicas,
-            }),
-        },
-    );
-}
 
 /// Parametrize the fixture's window processor by `by_tenant`, whose one partition this node owns,
 /// as a committed schedule running both on this node does. A processor of a parametrizer offers its
@@ -2833,19 +2761,6 @@ fn lifecycle_branches(payload: &[u8]) -> BTreeSet<String> {
         .collect()
 }
 
-/// The branches named by the lifecycle the processor last offered its replicas, or nothing before
-/// it offered one.
-fn offered_branches(
-    fixture: &OpenWindowFixture,
-    runtime: &Runtime,
-    domain: &DomainName,
-) -> Option<BTreeSet<String>> {
-    let placement = branch_lru_placement(runtime, domain, &fixture.template)
-        .expect("the window processor's lifecycle is placed");
-    let offered = runtime.branch_lifecycle(&placement)?.offered()?;
-    Some(lifecycle_branches(&offered.snapshot().payload))
-}
-
 /// The branches named by the lifecycle the processor last stored, or nothing before it stored one.
 fn stored_branches(
     fixture: &OpenWindowFixture,
@@ -2858,129 +2773,4 @@ fn stored_branches(
         .stored_runtime_state_snapshot(&placement)
         .expect("the state store reads the lifecycle")?;
     Some(lifecycle_branches(&stored.payload))
-}
-
-/// Wait until the lifecycle the processor offered names each of `branches`.
-async fn until_offered(
-    fixture: &OpenWindowFixture,
-    runtime: &Runtime,
-    domain: &DomainName,
-    branches: &[&Option<BranchKey>],
-) {
-    let expected: BTreeSet<String> = branches
-        .iter()
-        .map(|branch| {
-            let key = branch.as_ref().expect("the fixture's branches have keys");
-            key.as_str().to_string()
-        })
-        .collect();
-    timeout(WAIT, async {
-        while offered_branches(fixture, runtime, domain).as_ref() != Some(&expected) {
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the processor offers the lifecycle that names its new branches before its snapshot");
-    // The fixture's lifecycle snapshot comes a minute after the processor starts, so only the
-    // offer stored this lifecycle.
-    assert_eq!(
-        stored_branches(fixture, runtime, domain),
-        Some(expected),
-        "the processor stores each lifecycle before it offers it"
-    );
-}
-
-/// A replica installs a branch's state only once a lifecycle names the branch. The processor stores
-/// and offers one as its first branch appears, long before its lifecycle snapshot, and the branches
-/// that appear within a publication interval of that offer share the next one.
-#[nervix_primitives::test]
-async fn a_processor_offers_its_new_branches_at_most_once_every_publication_interval() {
-    let mut fixture = OpenWindowFixture::new();
-    let directory = tempfile::tempdir().expect("the state directory opens");
-    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
-    attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
-    let partition = parametrize(&mut fixture, &runtime, &domain);
-    assign_replicas(
-        &fixture,
-        &runtime,
-        &domain,
-        BTreeSet::from([named::<ClusterNodeName>("node-2")]),
-    );
-    let output = fixture.start_output(&runtime, &domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
-    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
-    let acme = string_branch_key("tenant", "acme");
-    let beta = string_branch_key("tenant", "beta");
-    let gamma = string_branch_key("tenant", "gamma");
-
-    // The first offer comes after this instant, so the second comes no sooner than one interval
-    // after it, however slowly this test observes either.
-    let before_the_first_offer = Instant::now();
-    place(&partition, &acme, 1).await;
-    input
-        .broadcast(fixture.input_batch(&acme, 10, AckSet::empty()))
-        .await
-        .expect("the first branch's row queues");
-    until_offered(&fixture, &runtime, &domain, &[&acme]).await;
-    for (branch, latency) in [(&beta, 20), (&gamma, 30)] {
-        place(&partition, branch, latency).await;
-        input
-            .broadcast(fixture.input_batch(branch, latency, AckSet::empty()))
-            .await
-            .expect("a later branch's row queues");
-    }
-    until_offered(&fixture, &runtime, &domain, &[&acme, &beta, &gamma]).await;
-    assert!(
-        before_the_first_offer.elapsed() >= *runtime.inner.state_publication_interval.value(),
-        "the later branches were offered within an interval of the first offer"
-    );
-
-    processor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
-}
-
-/// A processor without a replica forms no lifecycle for its new branches. Once an assignment gives
-/// it a replica, it offers the lifecycle that names the branches that appeared before.
-#[nervix_primitives::test]
-async fn a_processor_offers_its_branches_once_an_assignment_gives_it_a_replica() {
-    let mut fixture = OpenWindowFixture::new();
-    let directory = tempfile::tempdir().expect("the state directory opens");
-    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
-    attach_loopback_cluster(&runtime, &named::<ClusterNodeName>("node-1")).await;
-    let partition = parametrize(&mut fixture, &runtime, &domain);
-    assign_replicas(&fixture, &runtime, &domain, BTreeSet::new());
-    let output = fixture.start_output(&runtime, &domain);
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
-    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
-    let acme = string_branch_key("tenant", "acme");
-    place(&partition, &acme, 1).await;
-    let (acks, completion) = AckSet::root();
-    input
-        .broadcast(fixture.input_batch(&acme, 10, acks))
-        .await
-        .expect("the branch's row queues");
-    // A window confirms a row as it admits it, so the branch exists once the row is confirmed.
-    assert_eq!(ack_outcome(completion).await, AckOutcome::Ack);
-    assert_eq!(
-        offered_branches(&fixture, &runtime, &domain),
-        None,
-        "a processor without a replica has nobody to offer its lifecycle to"
-    );
-
-    assign_replicas(
-        &fixture,
-        &runtime,
-        &domain,
-        BTreeSet::from([named::<ClusterNodeName>("node-2")]),
-    );
-    until_offered(&fixture, &runtime, &domain, &[&acme]).await;
-
-    processor.stop().await;
-    output
-        .stop(TaskStopWait::Finish { report_after: WAIT })
-        .await
-        .expect("the fixture relay owner stops");
 }

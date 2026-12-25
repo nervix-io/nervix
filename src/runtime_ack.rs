@@ -158,6 +158,10 @@ pub struct AckRootTracker {
     /// Where a wait for the roots counted at one moment registers. The tasks of the ingestor that
     /// begins the roots keep a reference of their own beside this tracker's.
     older_roots: Arc<OlderRootsWaits>,
+    /// Every row that the domain's graph ever started itself, which only rises.
+    new_rows: AtomicU64,
+    /// The shares of the domain's roots that are parked now, each in an [`AckRequiredWait`].
+    parked_shares: AtomicUsize,
 }
 
 /// Where one root counts from its beginning until it is released.
@@ -211,6 +215,15 @@ pub(crate) struct AckConfirmationReading {
 #[derive(Debug)]
 pub(crate) struct AckParkGuard {
     parked: AckSet,
+}
+
+/// The wait of one message on `REQUIRED WAIT`, for a state that only another record brings.
+///
+/// It parks the message's shares for as long as it lives, and shows the domain that they are
+/// parked, for [`AckRootTracker::holds_parked_share`].
+#[derive(Debug)]
+pub(crate) struct AckRequiredWait {
+    parked: AckParkGuard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -522,6 +535,29 @@ impl AckRootTracker {
         &self.confirmations.confirmed
     }
 
+    /// Every row that the domain's graph ever started itself, each with a root of its own. It only
+    /// rises, so two readings that agree had no such row start between them, although its root may
+    /// have resolved again.
+    ///
+    /// A row counts here once its root has begun. A reader takes this count before it takes the roots
+    /// with [`Self::outstanding`]: a row whose root begins after that reading of the roots acquires
+    /// it, so the row counts later than this. The count itself orders nothing. Whoever reads it to
+    /// learn what a graph node started finds that node at rest first, which acquires what it did.
+    pub(crate) fn new_rows(&self) -> u64 {
+        self.new_rows.load(Ordering::Relaxed)
+    }
+
+    /// Whether a share of a root that counts in this domain is parked: some record waits on
+    /// `REQUIRED WAIT` for a state that only another record brings.
+    ///
+    /// The count orders nothing itself. Whoever begins an [`AckRequiredWait`] lets go of the work it
+    /// counted the record as only afterwards, so a reader that acquired the end of that work finds
+    /// the share. The record's outcome can be known before its wait ends, when another share failed
+    /// the root.
+    pub(crate) fn holds_parked_share(&self) -> bool {
+        self.parked_shares.load(Ordering::Relaxed) != 0
+    }
+
     /// Where a wait for the roots this tracker counts registers, for the tasks that begin them.
     pub(crate) fn older_roots(&self) -> Arc<OlderRootsWaits> {
         self.older_roots.clone()
@@ -546,6 +582,16 @@ impl AckRootTracker {
     /// Stops counting a root that finished.
     fn finish(&self) {
         self.release_from(&self.outstanding);
+    }
+
+    /// Counts a share that parked.
+    fn count_parked_share(&self) {
+        self.parked_shares.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Stops counting a parked share that is about to become active again.
+    fn uncount_parked_share(&self) {
+        self.parked_shares.fetch_sub(1, Ordering::Relaxed);
     }
 
     /// Counts a root that resolved and waits for its owner to confirm the outcome.
@@ -588,6 +634,16 @@ impl RootCounts {
 
     fn is_tracked(&self) -> bool {
         !matches!(self, Self::Untracked)
+    }
+
+    /// The tracker of the domain the root counts in.
+    fn domain(&self) -> Option<&AckRootTracker> {
+        match self {
+            Self::Untracked => None,
+            Self::Domain(domain) | Self::Ingestor { domain, .. } | Self::Joined { domain, .. } => {
+                Some(domain)
+            }
+        }
     }
 
     /// Counts the root as it begins, with its own share active.
@@ -1090,6 +1146,26 @@ impl AckParkGuard {
             parked: AckSet::from_parts(roots, parked_rows),
         }
     }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the required wait counts the same parked shares at entry and at drop"
+        )
+    )]
+    fn for_each_parked_domain(&self, mut visit: impl FnMut(&AckRootTracker)) {
+        let (roots, rows) = self.parked.parts();
+        for root in roots {
+            if let Some(domain) = root.0.counts.domain() {
+                visit(domain);
+            }
+        }
+        for row in rows {
+            if let Some(domain) = row.domain() {
+                visit(domain);
+            }
+        }
+    }
 }
 
 impl Drop for AckParkGuard {
@@ -1101,6 +1177,29 @@ impl Drop for AckParkGuard {
         for row in rows {
             row.unpark();
         }
+    }
+}
+
+impl AckRequiredWait {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the caller supplies iteration over the acknowledgement sets of the message \
+                      that waits"
+        )
+    )]
+    pub(crate) fn new<'a>(sets: impl IntoIterator<Item = &'a AckSet>) -> Self {
+        let parked = AckParkGuard::new(sets);
+        parked.for_each_parked_domain(AckRootTracker::count_parked_share);
+        Self { parked }
+    }
+}
+
+impl Drop for AckRequiredWait {
+    /// The guard makes the shares active again right after this.
+    fn drop(&mut self) {
+        self.parked
+            .for_each_parked_domain(AckRootTracker::uncount_parked_share);
     }
 }
 
@@ -1127,6 +1226,17 @@ impl AckSet {
             },
             completion,
         )
+    }
+
+    /// The acknowledgement set of a row that the graph of `tracker`'s domain starts itself, such as a
+    /// window's result. It carries no share of the rows the new one was made from, and nobody waits
+    /// for its outcome.
+    pub(crate) fn new_row(tracker: &Arc<AckRootTracker>) -> Self {
+        let (acks, _unobserved) = Self::tracked_root(Arc::clone(tracker));
+        // The root begins first, so a reader that finds no trace of it takes the row for one that
+        // has yet to start. A billion rows a second take over five centuries to reach the limit.
+        tracker.new_rows.fetch_add(1, Ordering::Relaxed);
+        acks
     }
 
     /// A root counted where `counts` names, which releases it as it resolves.
@@ -1322,7 +1432,10 @@ mod tests {
 
     use nervix_primitives::{sync::Arc, time::timeout};
 
-    use super::{AckOutcome, AckProgress, AckRootTracker, AckSet, AckWaitOutcome, RootCounts};
+    use super::{
+        AckOutcome, AckProgress, AckRequiredWait, AckRootTracker, AckSet, AckWaitOutcome,
+        RootCounts,
+    };
 
     const STOPPED_WAITING: &str = "node stopped while waiting for required materialized state";
 
@@ -1394,6 +1507,59 @@ mod tests {
         );
         assert_eq!(tracker.outstanding(), 0);
         assert_eq!(tracker.outstanding_for_ownership_handoff(), 0);
+    }
+
+    /// One record can reach a consumer in two batches, of which the second queues behind the one that
+    /// waits. So the domain tells whether a share waits, not whether every share of a root does.
+    #[nervix_primitives::test]
+    async fn a_domain_shows_a_parked_share_whatever_the_others_of_its_root_do() {
+        let domain = Arc::new(AckRootTracker::default());
+        let ingestor = Arc::new(AckRootTracker::default());
+        let (first, completion) = AckSet::tracked_roots(RootCounts::Ingestor {
+            domain: domain.clone(),
+            ingestor: ingestor.clone(),
+        });
+        let second = first.attached();
+        assert!(!domain.holds_parked_share());
+
+        let first_wait = AckRequiredWait::new([&first]);
+        assert_eq!(domain.outstanding_for_ownership_handoff(), 1);
+        assert!(domain.holds_parked_share());
+        assert!(
+            !ingestor.holds_parked_share(),
+            "a share counts once, in the domain"
+        );
+        let second_wait = AckRequiredWait::new([&second]);
+        drop(first_wait);
+        assert!(domain.holds_parked_share());
+        drop(second_wait);
+        assert!(!domain.holds_parked_share());
+
+        first.ack_success();
+        second.ack_success();
+        assert_eq!(completion.wait().await, AckOutcome::Ack);
+    }
+
+    /// Another share can fail the root while this one waits. The wait then goes on for a record whose
+    /// source has the answer, and ends the count it began.
+    #[test]
+    fn a_share_that_waits_beyond_the_outcome_of_its_root_stays_parked_until_its_wait_ends() {
+        let tracker = Arc::new(AckRootTracker::default());
+        let (waiting, _completion) = AckSet::tracked_root(tracker.clone());
+        let failing = waiting.attached();
+        let wait = AckRequiredWait::new([&waiting]);
+
+        failing.no_ack("emitter rejected the message");
+        assert_eq!(tracker.outstanding(), 0);
+        assert!(tracker.holds_parked_share());
+        drop(wait);
+        assert!(!tracker.holds_parked_share());
+
+        let _wait_without_a_share = AckRequiredWait::new([&waiting]);
+        assert!(
+            !tracker.holds_parked_share(),
+            "a root whose outcome is known has no share left to park"
+        );
     }
 
     #[nervix_primitives::test]
@@ -1690,8 +1856,8 @@ mod shuttle_tests {
     };
 
     use super::{
-        AckCompletion, AckHandle, AckHandoffState, AckOutcome, AckParkGuard, AckRootTracker,
-        AckSet, Ordering, RootCounts,
+        AckCompletion, AckHandle, AckHandoffState, AckOutcome, AckParkGuard, AckRequiredWait,
+        AckRootTracker, AckSet, Ordering, RootCounts,
     };
 
     // Models with more than three tasks have too many interleavings to enumerate, so they sample
@@ -2270,7 +2436,7 @@ mod shuttle_tests {
                     output
                 });
                 let parking = thread::spawn(move || {
-                    let required_wait = AckParkGuard::new([&fanned_payload]);
+                    let required_wait = AckRequiredWait::new([&fanned_payload]);
                     (fanned_payload, required_wait)
                 });
                 let fan_out = thread::spawn(move || {
@@ -2287,6 +2453,7 @@ mod shuttle_tests {
                 failing.assert_quiescent(0);
                 fanned.assert_quiescent(1);
                 trackers.assert_counts(&[&batched, &fanned], &[&failing]);
+                assert!(trackers.domain.holds_parked_share());
 
                 let output_consumer = thread::spawn(move || output.ack_success());
                 let connector = thread::spawn(move || {
@@ -2312,6 +2479,7 @@ mod shuttle_tests {
                 failing.assert_quiescent(0);
                 fanned.assert_quiescent(0);
                 trackers.assert_counts(&[&batched, &fanned], &[&failing]);
+                assert!(!trackers.domain.holds_parked_share());
                 assert_eq!(batched.outcome(), Some(&AckOutcome::Ack));
                 assert_eq!(fanned.outcome(), Some(&AckOutcome::Ack));
                 match failing.outcome() {

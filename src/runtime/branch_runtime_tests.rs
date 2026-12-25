@@ -110,10 +110,8 @@ async fn runtime_report_chain_branch_routing_logs() {
         branch.retry_processor_parked(Some(&mut calculate)).await;
         branch.processors.insert(named("calculate"), calculate);
         branch.retry_materialized_waiters(&named("profiles")).await;
-        branch.tick(&snapshot).await;
-        branch
-            .force_flush(HeldRowOrdering::Continues, &snapshot)
-            .await;
+        branch.tick(UnitCourse::RunsOn, &snapshot).await;
+        branch.force_flush(UnitCourse::RunsOn, &snapshot).await;
     })
     .await;
     for message in [
@@ -224,7 +222,7 @@ async fn pending_materialized_batches_remain_visible_in_entity_drain_status() {
         runtime.node_quiesce_counters(&domain, NodeRef::new(ModelKind::Junction, &processor));
     let mut gauges = BranchQuiesceGauges::new(counters.clone());
 
-    gauges.observe(&branch, &processor);
+    gauges.observe(&branch, &processor, UnitCourse::RunsOn);
 
     assert_eq!(counters.admitted_work(), 0);
     assert_eq!(counters.parked_work(), 1);

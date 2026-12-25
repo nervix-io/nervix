@@ -4,7 +4,7 @@ Feature: A planned move keeps every row that is on its way to a graph node it mo
   row that reaches the graph node after its freeze is missing from the copy. So a moved graph node
   freezes only when nothing can still reach it: every moved graph node that feeds it has handed on
   what it held, and every relay it reads has handed on what it accepted, whichever servers they run
-  on. Every relay here takes a second to hand a batch on, as on a busy server, and every move waits
+  on. The relays here take a second to hand a batch on, as on a busy server, and the moves wait
   three seconds between copying the state and changing the schedule. A row that was still on its way
   when its graph node froze reaches that graph node in between, where its move no longer takes it
   along.
@@ -401,6 +401,103 @@ Feature: A planned move keeps every row that is on its way to a graph node it mo
       | relay  |
       | node-1 |
       | node-3 |
+
+  # A WASM guest can keep a row where no count of its server shows it, and gives it out when it is
+  # asked to flush. A move asks for that as the guest's server joins it, before the relay closes. Here
+  # two records reach the guest right after that. The copy of a guest's state never holds a row, so
+  # the move has to ask the guest once more before it takes the copy. The guest passes on every second
+  # record of a branch. The domain's time stands almost still, so the guest's own timeout of one
+  # second never comes to the rescue.
+  @moved_chain_guest
+  Scenario: A WASM guest moved alone hands on the records it takes in after its server flushed for the move, on 3 nodes
+    Given the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" has WASM processor fixture resource directory "wasm_processor"
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE PACED DOMAIN {{domain}} WITH PERIOD 100ms SKEW 10ms;
+      """
+    When these Plexus commands are executed through the client on the leader node
+      """
+      CREATE RESOURCE wasm_filter;
+      UPLOAD RESOURCE wasm_filter VERSION '{{wasm_processor}}';
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA reading ( value I32, tenant STRING );
+      CREATE SCHEMA tenant_key ( tenant STRING );
+      CREATE WIRE JSON SCHEMA reading_wire MODE STRICT ( value integer, tenant string );
+      CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
+      CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 16 EVICT LRU;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY even_readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE VHOST edge http-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT ingress ON edge PATH '/readings';
+      CREATE HTTP ENDPOINT INGESTOR source FROM ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING reading_codec
+        TIMESTAMP NOW
+        TO readings INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+      CREATE WASM PROCESSOR keeping_even FROM readings
+        USING RESOURCE wasm_filter VERSION 1
+        FILE 'processors/filter_even.wasm'
+        MAX FUEL 1000000000
+        MAX MEMORY 64MiB
+        MAX TABLE ELEMENTS 4096
+        PARAMETRIZED BY by_tenant
+        TO even_readings SET value = value, tenant = tenant;
+      START AT '2000-01-01T00:00:00Z' TIME RATE 0.0001;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE RELAY readings, RELAY even_readings ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE WASM PROCESSOR keeping_even ONTO NODE node-1 IGNORE PREFERENCES;
+      CREATE SUBSCRIPTION observed TO even_readings;
+      """
+    # The guest counts these records and drops them.
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","value":1}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"globex","value":101}
+      """
+    And physical time passes for "2s"
+    # A guest passes its first record on only once it is asked to flush, and this move starts new ones.
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE WASM PROCESSOR keeping_even ONTO NODE node-2 IGNORE PREFERENCES;
+      """
+    Given relay owner fan-out for domain "{{domain}}" is paused before dispatch
+    And ownership handoff for domain "{{domain}}" pauses after requesting flush
+    When http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"acme","value":2}
+      """
+    And http payload is posted to node "node-1" with host "http-{{test_id}}.example.com" path "/readings"
+      """
+      {"tenant":"globex","value":102}
+      """
+    Then the relay owner fan-out pause for domain "{{domain}}" is reached
+    When these Plexus commands begin executing in the background
+      """
+      RELOCATE WASM PROCESSOR keeping_even ONTO NODE node-3 IGNORE PREFERENCES;
+      """
+    # The guest's server joins first, because the relays are on node-1.
+    Then the ownership handoff flush pause for domain "{{domain}}" is reached
+    When physical time passes for "1s"
+    And the relay owner fan-out pause for domain "{{domain}}" is released
+    Then relay owner fan-out for domain "{{domain}}" has finished
+    When physical time passes for "500ms"
+    And the ownership handoff flush pause for domain "{{domain}}" is released
+    Then the background Plexus execution succeeds
+    And within "90s" the relay subscription receives exactly one payload for each fragment set
+      """
+      "tenant":"acme","value":2
+      "tenant":"globex","value":102
+      """
+    And the relay subscription does not receive a payload within "2s"
 
   # A generator makes new records for as long as the relay it samples is open, so a move has to close
   # that relay for the generator to stop, also when only the moved junction writes into it. The test

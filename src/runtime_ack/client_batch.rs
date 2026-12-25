@@ -9,7 +9,8 @@ use nervix_primitives::sync::atomic::AtomicBool;
 
 use super::{
     ACK_SHARES_FIT_IN_MEMORY, AckHandle, AckHandoffRemoval, AckHandoffState, AckHandoffTracking,
-    AckOutcome, AckSet, AckSetStorage, AckShareResolution, Arc, AtomicUsize, Ordering,
+    AckOutcome, AckRootTracker, AckSet, AckSetStorage, AckShareResolution, Arc, AtomicUsize,
+    Ordering,
 };
 
 /// The state shared by the dispatched rows and the owner that answers the producer.
@@ -196,6 +197,10 @@ impl ClientRowAck {
         &self.batch.rows[row]
     }
 
+    pub(super) fn domain(&self) -> Option<&AckRootTracker> {
+        self.batch.root.0.counts.domain()
+    }
+
     pub(super) fn attach(&self, shares: usize) -> Self {
         let state = self.state();
         if state
@@ -291,7 +296,42 @@ impl ClientRowAck {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime_ack::AckRootTracker;
+    use crate::runtime_ack::{AckRequiredWait, RootCounts};
+
+    #[nervix_primitives::test]
+    async fn each_parked_client_row_keeps_the_domain_waiting_until_it_resumes() {
+        let domain = Arc::new(AckRootTracker::default());
+        let ingestor = Arc::new(AckRootTracker::default());
+        let (root, completion) = AckSet::tracked_roots(RootCounts::Ingestor {
+            domain: domain.clone(),
+            ingestor: ingestor.clone(),
+        });
+        let batch = root.attach_client_batch(NonZeroU32::new(2).assured("two rows"));
+        let [first, second]: [AckSet; 2] = batch
+            .row_sets()
+            .try_into()
+            .assured("the batch gives the graph one ACK per row");
+        root.ack_success();
+
+        let first_wait = AckRequiredWait::new([&first]);
+        assert!(domain.holds_parked_share());
+        assert!(!ingestor.holds_parked_share());
+        let second_wait = AckRequiredWait::new([&second]);
+        assert_eq!(domain.outstanding_for_ownership_handoff(), 0);
+
+        drop(first_wait);
+        first.ack_success();
+        assert!(domain.holds_parked_share(), "the second row still waits");
+        assert_eq!(domain.outstanding(), 1, "the batch still owns one root");
+        drop(second_wait);
+        assert!(!domain.holds_parked_share());
+        assert_eq!(domain.outstanding_for_ownership_handoff(), 1);
+
+        second.ack_success();
+        assert_eq!(completion.wait().await, AckOutcome::Ack);
+        assert_eq!(batch.completed(), ClientSubmissionOutcome::Completed);
+        assert_eq!(domain.outstanding(), 0);
+    }
 
     #[nervix_primitives::test]
     async fn a_rejected_row_keeps_other_rows_and_their_parked_shares_alive() {
