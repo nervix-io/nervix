@@ -29,12 +29,10 @@ use std::future::IntoFuture as _;
 
 use error_stack::{Report, ResultExt as _};
 use futures_util::FutureExt as _;
-use meticulous::OptionExt as _;
 use mongodb::options::{ClientOptions, ConnectionString, HostInfo};
-use nervix_connector::{
-    OfflineClientConfigError, client_config_value, optional_client_config_value,
-};
-use nervix_models::{ClientConfigEntry, ConnectorKind};
+use nervix_connector::{ClientConfigReader, ClientConfigReaderExt as _, OfflineClientConfigError};
+use nervix_connector_mongodb_declarations::{ADDR, DATABASE, MongoDbDeclarations};
+use nervix_models::ClientConfigEntry;
 
 use crate::tls_identity::MongoDbClientOptions;
 
@@ -57,20 +55,20 @@ impl MongoDbClientConfiguration {
     pub(crate) fn parse(
         config: &[ClientConfigEntry],
     ) -> error_stack::Result<Self, OfflineClientConfigError> {
-        ConnectorKind::MongoDb
-            .client()
-            .assured("MongoDB declares a client")
-            .config
-            .validate_rendered(config)
+        let reader = ClientConfigReader::for_connector::<MongoDbDeclarations>(config);
+        reader
+            .schema()
+            .validate_rendered(reader.raw_entries())
             .change_context(OfflineClientConfigError::Configuration)?;
-        let address = client_config_value(config, "addr", ConnectorKind::MongoDb)
-            .change_context(OfflineClientConfigError::key("addr"))?;
+        let address = reader
+            .required_config(&ADDR)
+            .change_context(OfflineClientConfigError::key(ADDR.name))?;
         let connection = ConnectionString::parse(address)
-            .change_context(OfflineClientConfigError::key("addr"))?;
+            .change_context(OfflineClientConfigError::key(ADDR.name))?;
         // Only explicit seed addresses belong to this declaration. Check the driver's typed
         // address form before polling its parser, so parsing never initiates DNS discovery.
         let HostInfo::HostIdentifiers(_) = &connection.host_info else {
-            return Err(Report::new(OfflineClientConfigError::key("addr")));
+            return Err(Report::new(OfflineClientConfigError::key(ADDR.name)));
         };
         for (key, value) in [
             ("maxPoolSize", connection.max_pool_size),
@@ -91,13 +89,13 @@ impl MongoDbClientConfiguration {
         else {
             return Err(Report::new(OfflineClientConfigError::IncompleteInspection));
         };
-        let mut options = parsed.change_context(OfflineClientConfigError::key("addr"))?;
-        let database = if let Some(database) = optional_client_config_value(config, "database") {
+        let mut options = parsed.change_context(OfflineClientConfigError::key(ADDR.name))?;
+        let database = if let Some(database) = reader.optional(&DATABASE) {
             database.to_string()
         } else if let Some(database) = options.default_database.take() {
             database
         } else {
-            return Err(Report::new(OfflineClientConfigError::key("database")));
+            return Err(Report::new(OfflineClientConfigError::key(DATABASE.name)));
         };
         if database.is_empty()
             || database.len() > MAX_DATABASE_BYTES
@@ -105,13 +103,13 @@ impl MongoDbClientConfiguration {
                 .chars()
                 .any(|ch| matches!(ch, '\0' | '/' | '\\' | '.' | ' ' | '"' | '$'))
         {
-            return Err(Report::new(OfflineClientConfigError::key("database")));
+            return Err(Report::new(OfflineClientConfigError::key(DATABASE.name)));
         }
         // The emitter selects this required database explicitly. The driver holds no second
         // independently optional copy of the database this configuration already resolved.
         options.default_database = None;
-        let options = MongoDbClientOptions::new(options, config)
-            .change_context(OfflineClientConfigError::key("addr"))?;
+        let options = MongoDbClientOptions::new(options, reader)
+            .change_context(OfflineClientConfigError::key(ADDR.name))?;
         Ok(Self { options, database })
     }
 

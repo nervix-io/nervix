@@ -778,7 +778,13 @@ mod tests {
                     value: addr.to_string(),
                 },
                 nervix_models::ClientConfigEntry {
-                    key: nervix_models::PULSAR_MAX_MESSAGE_SIZE_KEY.to_string(),
+                    key: nervix_models::defined_names(nervix_models::ConnectorKind::Pulsar)
+                        .client_schema(nervix_models::ConnectorKind::Pulsar)
+                        .assured("Pulsar declares a client schema")
+                        .key("max_message_size")
+                        .assured("Pulsar declares 'max_message_size'")
+                        .name
+                        .to_string(),
                     value: "5242880".to_string(),
                 },
             ]
@@ -1101,7 +1107,11 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         let mut resolving = std::collections::BTreeSet::new();
         for kind in nervix_models::IngestorEntityKind::all() {
-            if kind.capabilities().host.resolver.is_required() {
+            if nervix_models::IngestorEntityCapabilities::of(kind)
+                .host
+                .resolver
+                .is_required()
+            {
                 resolving.insert(kind.phrase());
             }
         }

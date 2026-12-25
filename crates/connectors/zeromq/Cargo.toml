@@ -20,6 +20,7 @@ shuttle = [
 async-trait = { workspace = true }
 error-stack = { workspace = true }
 nervix-connector = { workspace = true }
+nervix-connector-zeromq-declarations = { workspace = true }
 nervix-models = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 thiserror = { workspace = true }

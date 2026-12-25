@@ -149,12 +149,13 @@ fn a_client_tls_file_that_cannot_be_read_stops_the_emitter_naming_its_client() {
         key: "tls_ca_file".to_string(),
         value: missing.display().to_string(),
     }];
-    for client in [
-        IcebergClientTlsError::Catalog,
-        IcebergClientTlsError::ObjectStore,
+    for (client, connector) in [
+        (IcebergClientTlsError::Catalog, ConnectorKind::IcebergRest),
+        (IcebergClientTlsError::ObjectStore, ConnectorKind::S3),
     ] {
+        let reader = ClientConfigReader::for_client::<IcebergDeclarations>(connector, &config);
         let refusal = client
-            .client_config(&config, &Default::default())
+            .client_config(reader, &Default::default())
             .expect_err("an unreadable CA file cannot configure a client");
         // The refusal names the connector as the vocabulary spells it, as every connector does.
         let iceberg = nervix_models::ConnectorKind::Iceberg.keyword();
@@ -176,8 +177,10 @@ fn a_client_tls_file_that_cannot_be_read_stops_the_emitter_naming_its_client() {
                 if *path == missing
         ));
     }
+    let empty_catalog =
+        ClientConfigReader::for_client::<IcebergDeclarations>(ConnectorKind::IcebergRest, &[]);
     IcebergClientTlsError::Catalog
-        .client_config(&[], &Default::default())
+        .client_config(empty_catalog, &Default::default())
         .assured("a client without TLS files trusts the bundled and platform roots");
 }
 
@@ -349,8 +352,12 @@ async fn iceberg_catalog_authentication_uses_the_node_dns_client() {
             value: format!("http://{AUTH}:{auth_port}/token"),
         },
     ];
+    let catalog_reader = ClientConfigReader::for_client::<IcebergDeclarations>(
+        ConnectorKind::IcebergRest,
+        &catalog_config,
+    );
     let tls = IcebergClientTlsError::Catalog
-        .client_config(&catalog_config, &Default::default())
+        .client_config(catalog_reader, &Default::default())
         .assured("a catalog client without TLS files trusts the default roots");
     let storage_root = Url::parse("s3://bucket/table").assured("the fixture storage root is a URL");
     let storage =
@@ -673,8 +680,12 @@ async fn fixture_catalog_with_config(
     dns: &DnsResolver,
     catalog_config: &[ClientConfigEntry],
 ) -> RestCatalog {
+    let catalog_reader = ClientConfigReader::for_client::<IcebergDeclarations>(
+        ConnectorKind::IcebergRest,
+        catalog_config,
+    );
     let tls = IcebergClientTlsError::Catalog
-        .client_config(catalog_config, &Default::default())
+        .client_config(catalog_reader, &Default::default())
         .assured("a catalog client without TLS files trusts the default roots");
     let storage_root = Url::parse("s3://bucket/table").assured("the fixture storage root is a URL");
     let storage = DnsStorageFactory::new(IcebergStorageBackend::S3, dns, &storage_root, None, &tls)

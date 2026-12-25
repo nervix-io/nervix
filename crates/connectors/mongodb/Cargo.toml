@@ -27,6 +27,7 @@ futures-util = { workspace = true }
 meticulous = { workspace = true }
 mongodb = { workspace = true }
 nervix-connector = { workspace = true }
+nervix-connector-mongodb-declarations = { workspace = true }
 nervix-execution = { workspace = true }
 nervix-models = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }

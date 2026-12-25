@@ -15,7 +15,6 @@
 )]
 
 use std::{
-    collections::BTreeMap,
     num::{NonZeroU16, NonZeroU32, ParseIntError},
     str::FromStr,
     time::Duration,
@@ -23,63 +22,21 @@ use std::{
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_connector_websockets_declarations::{
+    CLIENT_CONFIG, CONNECT_TIMEOUT, ENDPOINT, HANDSHAKE_BUFFER_CAPACITY, IDLE_TIMEOUT,
+    MAX_FRAME_SIZE, MAX_MESSAGE_SIZE, PING_INTERVAL, WRITE_BUFFER_SIZE,
+};
 use thiserror::Error;
 use url::Url;
 
 use crate::{
-    ClientConfigEntry, ClientConfigKey, ClientConfigSchema, ClientConfigValue, ClientDeadline,
-    DEFAULT_CONNECT_TIMEOUT,
+    ClientConfigEntry, ClientConfigKey, ClientConfigReader, ClientDeadline, DEFAULT_CONNECT_TIMEOUT,
 };
-
-const ENDPOINT: ClientConfigKey =
-    ClientConfigKey::required("endpoint", ClientConfigValue::Url(&["ws", "wss"]));
-const HANDSHAKE_BUFFER_CAPACITY: ClientConfigKey = ClientConfigKey::defaulted(
-    "handshake_buffer_capacity",
-    ClientConfigValue::PositiveInteger,
-    "16",
-);
-const MAX_FRAME_SIZE: ClientConfigKey = ClientConfigKey::defaulted(
-    "max_frame_size",
-    ClientConfigValue::PositiveInteger,
-    "16777216",
-);
-const MAX_MESSAGE_SIZE: ClientConfigKey = ClientConfigKey::defaulted(
-    "max_message_size",
-    ClientConfigValue::PositiveInteger,
-    "67108864",
-);
-const PING_INTERVAL: ClientConfigKey =
-    ClientConfigKey::optional("ping_interval_ms", ClientConfigValue::Milliseconds);
-const WRITE_BUFFER_SIZE: ClientConfigKey = ClientConfigKey::defaulted(
-    "write_buffer_size",
-    ClientConfigValue::UnsignedInteger,
-    "131072",
-);
 
 /// The idle deadline when neither `idle_timeout_ms` nor a ping interval supplies one, in CONFIG's
 /// milliseconds. It depends on the ping interval, so the schema cannot declare it as the idle
 /// key's default.
 const IDLE_TIMEOUT_WITHOUT_PINGS: &str = "30000";
-
-/// The keys a WebSockets client reads, shared by validation, completion, inspection and the typed
-/// configuration below.
-pub(super) const CLIENT_CONFIG: ClientConfigSchema = ClientConfigSchema::new(
-    &[
-        ClientConfigKey::CONNECT_TIMEOUT,
-        ENDPOINT,
-        HANDSHAKE_BUFFER_CAPACITY,
-        ClientConfigKey::IDLE_TIMEOUT,
-        MAX_FRAME_SIZE,
-        MAX_MESSAGE_SIZE,
-        PING_INTERVAL,
-        ClientConfigKey::TLS_CA.only_for_scheme(ENDPOINT.name, "wss"),
-        ClientConfigKey::TLS_CERT.only_for_scheme(ENDPOINT.name, "wss"),
-        ClientConfigKey::TLS_KEY.only_for_scheme(ENDPOINT.name, "wss"),
-        WRITE_BUFFER_SIZE,
-    ],
-    &[],
-    &[],
-);
 
 /// A refusal names its key without printing endpoint or credential values. The schema's own
 /// refusal stays beneath `Schema`.
@@ -145,14 +102,10 @@ impl WebsocketsClientConfig {
         CLIENT_CONFIG
             .validate_rendered(config)
             .change_context(WebsocketsClientConfigError::Schema)?;
-        let effective = CLIENT_CONFIG.effective_entries(config);
-        // The schema refused repeated keys above, so each key maps to its one value.
-        let mut values = BTreeMap::new();
-        for entry in &effective {
-            values.insert(entry.key.as_str(), entry.value.as_str());
-        }
-        let endpoint = values
-            .get(ENDPOINT.name)
+        let reader =
+            ClientConfigReader::new(crate::ConnectorKind::Websockets, CLIENT_CONFIG, config);
+        let endpoint = reader
+            .required(&ENDPOINT)
             .verified("the schema requires an endpoint");
         let endpoint = Url::parse(endpoint).verified("the schema parsed the endpoint as a URL");
         if endpoint.fragment().is_some() {
@@ -163,12 +116,12 @@ impl WebsocketsClientConfig {
                 WebsocketsClientConfigError::EndpointUserInformation,
             ));
         }
-        let connect_timeout = match Self::duration(&values, ClientConfigKey::CONNECT_TIMEOUT) {
+        let connect_timeout = match Self::duration(reader, &CONNECT_TIMEOUT) {
             Some(timeout) => timeout,
             None => DEFAULT_CONNECT_TIMEOUT,
         };
-        let ping_interval = Self::duration(&values, PING_INTERVAL);
-        let idle_timeout = match Self::duration(&values, ClientConfigKey::IDLE_TIMEOUT) {
+        let ping_interval = Self::duration(reader, &PING_INTERVAL);
+        let idle_timeout = match Self::duration(reader, &IDLE_TIMEOUT) {
             Some(timeout) => timeout,
             None => Self::derived_idle_timeout(ping_interval)?,
         };
@@ -177,10 +130,10 @@ impl WebsocketsClientConfig {
             connect_timeout,
             ping_interval,
             idle_timeout,
-            handshake_buffer_capacity: Self::count(&values, HANDSHAKE_BUFFER_CAPACITY)?,
-            max_message_size: Self::count(&values, MAX_MESSAGE_SIZE)?,
-            max_frame_size: Self::count(&values, MAX_FRAME_SIZE)?,
-            write_buffer_size: Self::count(&values, WRITE_BUFFER_SIZE)?,
+            handshake_buffer_capacity: Self::count(reader, &HANDSHAKE_BUFFER_CAPACITY)?,
+            max_message_size: Self::count(reader, &MAX_MESSAGE_SIZE)?,
+            max_frame_size: Self::count(reader, &MAX_FRAME_SIZE)?,
+            write_buffer_size: Self::count(reader, &WRITE_BUFFER_SIZE)?,
         })
     }
 
@@ -217,12 +170,10 @@ impl WebsocketsClientConfig {
     /// The schema admitted a decimal count, positive where the key declares it, so only a count
     /// above what the representation holds is refused here.
     fn count<T: Count>(
-        values: &BTreeMap<&str, &str>,
-        key: ClientConfigKey,
+        reader: ClientConfigReader<'_>,
+        key: &ClientConfigKey,
     ) -> error_stack::Result<T, WebsocketsClientConfigError> {
-        let value = values
-            .get(key.name)
-            .verified("effective entries fill every defaulted count");
+        let value = reader.defaulted(key);
         value
             .parse::<T>()
             .change_context(WebsocketsClientConfigError::AboveMaximum {
@@ -231,8 +182,8 @@ impl WebsocketsClientConfig {
             })
     }
 
-    fn duration(values: &BTreeMap<&str, &str>, key: ClientConfigKey) -> Option<Duration> {
-        let value = values.get(key.name)?;
+    fn duration(reader: ClientConfigReader<'_>, key: &ClientConfigKey) -> Option<Duration> {
+        let value = reader.optional(key)?;
         let deadline =
             ClientDeadline::parse(value).verified("the schema admitted schedulable milliseconds");
         Some(deadline.duration())

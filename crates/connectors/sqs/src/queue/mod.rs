@@ -1008,6 +1008,11 @@ impl RecordEmitter for SqsQueueEmitter {
     }
 }
 
+impl nervix_connector::ConnectorDeclarations for SqsQueueEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_sqs_declarations::SqsDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for SqsQueueEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = SqsQueueEmitterConfig;

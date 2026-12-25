@@ -115,7 +115,7 @@ impl Arbitrary<'_> {
         if self.domain != Domain::Plexus {
             return self.quiesce_mode();
         }
-        let declared = kind.capabilities().quiesce;
+        let declared = IngestorEntityCapabilities::of(kind).quiesce;
         let count = NonZeroUsize::new(declared.len())
             .assured("every entity declares at least one quiesce mode");
         let quiesce = declared[self.entropy.index(count)].kind;
@@ -632,7 +632,7 @@ impl Arbitrary<'_> {
     /// and any in the vocabulary. `None` where the entity declares none.
     pub fn envelope_clause_kind(&mut self, kind: EmitterEntityKind) -> Option<EnvelopeClauseKind> {
         let clauses: Vec<EnvelopeClauseKind> = if self.domain == Domain::Plexus {
-            kind.capabilities().envelope.to_vec()
+            EmitterEntityCapabilities::of(kind).envelope.to_vec()
         } else {
             <EnvelopeClauseKind as strum::IntoEnumIterator>::iter().collect()
         };
@@ -660,7 +660,7 @@ impl Arbitrary<'_> {
             }
             return Some(properties);
         }
-        let declared = kind.capabilities().properties;
+        let declared = defined_names(kind.connector()).properties_for(kind);
         let first = declared.first()?;
         let mut properties = vec![EnvelopeProperty {
             name: first.name.to_string(),

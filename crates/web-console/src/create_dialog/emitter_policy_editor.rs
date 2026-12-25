@@ -11,7 +11,10 @@
 )]
 
 use leptos::prelude::*;
-use nervix_models::{EmitterBatchLegality, EmitterPublishingModeKind, LostInFlightAction};
+use nervix_models::{
+    EmitterBatchLegality, EmitterEntityCapabilities, EmitterPublishingModeKind, LostInFlightAction,
+    defined_names,
+};
 
 use super::{
     CreateSignals, RequestSender,
@@ -31,17 +34,16 @@ pub(super) fn EmitterPublicationEditor(signals: CreateSignals) -> impl IntoView 
             .with(|draft| draft.destination.lost_in_flight_required())
     };
     let has_publishing_modes = move || {
-        signals
-            .emitter
-            .get()
-            .destination
-            .kind
-            .is_some_and(|kind| !kind.capabilities().publishing_modes.is_empty())
+        signals.emitter.get().destination.kind.is_some_and(|kind| {
+            !EmitterEntityCapabilities::of(kind)
+                .publishing_modes
+                .is_empty()
+        })
     };
     view! {
         <Show when=has_publishing_modes fallback=|| ()>
             <fieldset class="create-field create-emitter-publishing"><legend>"Publishing mode"</legend>
-                <For each={move || match signals.emitter.get().destination.kind { Some(kind) => kind.capabilities().publishing_modes.to_vec(), None => Vec::new() }} key=|mode| mode.kind children=move |mode| view! {
+                <For each={move || match signals.emitter.get().destination.kind { Some(kind) => EmitterEntityCapabilities::of(kind).publishing_modes.to_vec(), None => Vec::new() }} key=|mode| mode.kind children=move |mode| view! {
                     <button type="button" data-mode=mode.kind.label() class:active=move || signals.emitter.get().destination.publication.kind == Some(mode.kind)
                         disabled=move || pending() || !signals.emitter.get().destination.publication_allowed(mode.kind)
                         on:click=move |_| { signals.emitter.update(|draft| draft.destination.select_publishing(mode.kind)); signals.edit(); }>{mode.kind.label()}</button>
@@ -89,7 +91,7 @@ pub(super) fn EmitterPublicationEditor(signals: CreateSignals) -> impl IntoView 
 fn EmitterEnvelopeEditor(signals: CreateSignals) -> impl IntoView {
     view! {
         <section class="create-emitter-envelope">
-            <For each={move || match signals.emitter.get().destination.kind { Some(kind) => kind.capabilities().envelope.to_vec(), None => Vec::new() }} key=|kind| *kind children=move |kind| view! {
+            <For each={move || match signals.emitter.get().destination.kind { Some(kind) => EmitterEntityCapabilities::of(kind).envelope.to_vec(), None => Vec::new() }} key=|kind| *kind children=move |kind| view! {
                 <div data-clause=kind.keywords()>
                     <label class="create-check"><input type="checkbox" prop:checked=move || signals.emitter.get().envelope.clauses.contains_key(&kind) disabled=move || signals.progress.get().is_pending()
                         on:change=move |event| { let enabled = event_target_checked(&event); signals.emitter.update(|draft| draft.envelope.toggle(kind, enabled)); signals.edit(); } />{kind.keywords()}</label>
@@ -100,9 +102,9 @@ fn EmitterEnvelopeEditor(signals: CreateSignals) -> impl IntoView {
                     </Show>
                 </div>
             } />
-            <Show when=move || signals.emitter.get().destination.kind.is_some_and(|kind| !kind.capabilities().properties.is_empty()) fallback=|| ()>
+            <Show when=move || signals.emitter.get().destination.kind.is_some_and(|kind| !defined_names(kind.connector()).properties_for(kind).is_empty()) fallback=|| ()>
                 <h3>"PROPERTIES"</h3>
-                <p>{move || signals.emitter.with(|draft| match draft.destination.kind { Some(kind) => kind.capabilities().properties.iter().map(|property| format!("{}: {}", property.name, property.ty)).collect::<Vec<_>>().join(", "), None => String::new() })}</p>
+                <p>{move || signals.emitter.with(|draft| match draft.destination.kind { Some(kind) => defined_names(kind.connector()).properties_for(kind).iter().map(|property| format!("{}: {}", property.name, property.ty)).collect::<Vec<_>>().join(", "), None => String::new() })}</p>
                 <ValueRows signals=signals area=ValueArea::Properties class_name="create-emitter-properties" />
             </Show>
         </section>
@@ -120,13 +122,13 @@ pub(super) fn EmitterPolicyEditor(
     let batch_required = move || {
         signals.emitter.get().destination.kind.is_some_and(|kind| {
             matches!(
-                kind.capabilities().batch,
+                EmitterEntityCapabilities::of(kind).batch,
                 EmitterBatchLegality::Required { .. }
             )
         })
     };
     view! {
-        <Show when=move || signals.emitter.get().destination.kind.is_some_and(|kind| kind.capabilities().batch.is_available()) fallback=|| ()>
+        <Show when=move || signals.emitter.get().destination.kind.is_some_and(|kind| EmitterEntityCapabilities::of(kind).batch.is_available()) fallback=|| ()>
             <label class="create-check"><input class="create-emitter-batch-enabled" type="checkbox" prop:checked=move || signals.emitter.get().batch.enabled disabled=move || pending() || batch_required()
                 on:change=move |event| { let enabled = event_target_checked(&event); signals.emitter.update(|draft| draft.batch.enabled = enabled); signals.edit(); } />"BATCH"</label>
             <Show when=move || signals.emitter.get().batch.enabled fallback=|| ()>

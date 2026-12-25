@@ -186,7 +186,7 @@ async fn a_pause_that_ends_between_two_copies_leaves_what_it_kept_to_the_next_on
 
     let buffering = IngestorEntityKind::all()
         .filter(|kind| {
-            kind.capabilities()
+            nervix_models::IngestorEntityCapabilities::of(*kind)
                 .declared_quiesce(IngestQuiesceKind::Buffer)
                 .is_some()
         })
