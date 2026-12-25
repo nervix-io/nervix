@@ -1506,7 +1506,7 @@ impl Runtime {
                     stop.client_stop(self),
                 )
                 .await;
-            self.clear_domain_ingestor_quiescence(&domain);
+            self.clear_domain_ingestor_quiescence(&domain).await;
             cuts.extend(held.list());
             if !cuts.is_empty() {
                 cuts_by_domain.insert(domain, cuts);

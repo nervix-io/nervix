@@ -6115,6 +6115,7 @@ the scenario without Docker.
 ```bash
 just chaos run kept-records --image nervix:al2023
 just chaos run kept-records --image <image of the base revision> --expect-failure missing-records
+just chaos run kept-records --kept-records-session clean --image nervix:al2023
 ```
 
 This is the chaos reproduction of [Graceful Lifecycle: Deliver the records an ingestor kept during
@@ -6124,12 +6125,18 @@ the ingestor's pause buffer, and its next copy delivers it, also when the pause 
 copy starts. [Kept Connections](#kept-connections) makes endpoint ingestors go through the same
 moment. This scenario does it for an ingestor that reads a broker, which runs on one node only.
 
+Use `--kept-records-session clean` to check that a decoder change keeps the subscription itself
+reading between graph copies. This uses a clean MQTT session at QoS 0 and applies the same strict
+delivery verdict. The broker keeps no backlog for the ingestor during a disconnect.
+
 **The graph.** `fixtures/kept-records.plexus` runs in its own domain, `chaos_kept_records`:
 
 - The MQTT ingestor `chaos_kept_records_source` reads the topic `chaos/kept-records` with `SESSION
   PERSISTENT QOS 1 MODE ACK SEQUENTIAL` and `ON QUIESCE BUFFER MAX SIZE 1MiB ON OVERFLOW DROP
   OLDEST`. It acknowledges a record as soon as its pause buffer has it, so the broker never sends
   that record again: one the buffer loses is gone.
+- The clean-session run starts the same graph with `SESSION CLEAN QOS 0 MODE NO ACK` on that
+  ingestor. The broker observer and publisher use the same ledger and delivery checks.
 - Its records go through a relay parametrized by branch, with two partitions, to an emitter in `MODE
   ACK SEQUENTIAL`, which writes `chaos_kept_records_output`. So the output keeps the order of each
   branch.
@@ -6173,6 +6180,10 @@ leaves out. A run that shows no symptom passes only if three such pauses had kep
 run without them and without a symptom fails as an injection failure. A symptom needs none of it: it
 fails the run as the product's. A single node has no other to wait for and starts the next copy
 within two milliseconds, too soon to aim at, so the scenario takes three.
+
+The clean-session run requires three pauses with at least 20 publications between graph copies,
+with a five millisecond margin at each end. Its verdict reports how many of those messages were
+delivered or missing.
 
 The delay also keeps the limit away from the moment the old copy stops. When a limit passes before
 that, the copy reads again and is then replaced with a record in hand. The broker has no

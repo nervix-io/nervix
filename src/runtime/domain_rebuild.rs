@@ -406,6 +406,24 @@ impl Runtime {
         // Their futures stay indirect to bound this coordinator's debug poll frame.
         let retiring =
             self.retiring_ingestor_inputs(domain, revision.as_deref(), Some(local_node_id));
+        if let Some(revision) = revision.as_deref()
+            && self.inner.domains.get(domain).is_some_and(|state| {
+                matches!(
+                    state.status,
+                    nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Paused
+                )
+            })
+        {
+            for plan in revision.entrypoints.ingestors() {
+                nervix_primitives::task::consume_budget().await;
+                self.keep_ingestor_listener(
+                    revision,
+                    &plan.ingestor.name,
+                    plan.ingestor.unit,
+                    Some(local_node_id),
+                );
+            }
+        }
         Box::pin(self.stop_replaced_ingestor_layouts(domain, revision.as_deref())).await?;
         Box::pin(self.stop_domain_ingestors(
             domain,
@@ -485,7 +503,7 @@ impl Runtime {
 
         let Some(revision) = revision else {
             self.withdraw_undeclared_relay_subscriptions(domain, |_| false);
-            self.clear_domain_ingestor_quiescence(domain);
+            self.clear_domain_ingestor_quiescence(domain).await;
             self.inner.compiled_domain_udfs.remove(domain);
             self.clear_state_identities(domain);
             return Ok(());
@@ -524,7 +542,7 @@ impl Runtime {
             .change_context_lazy(build)?;
         }
         if stopped {
-            self.clear_domain_ingestor_quiescence(domain);
+            self.clear_domain_ingestor_quiescence(domain).await;
             let execution =
                 Box::pin(self.build_passive_execution_from_revision(domain, revision)).await?;
             KeptDomainRoutes::replace(kept_routes);
