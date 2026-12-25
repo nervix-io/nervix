@@ -217,6 +217,11 @@ A record that [`DELETE RELAY ... MATERIALIZED STATE`](relay.md#delete-materializ
 is missing like one that never arrived. From its next batch on, each consumer of that branch does
 what its dependency declares, until the relay's next record for the branch arrives.
 
+A record that [`UPDATE RELAY ... MATERIALIZED STATE`](relay.md#correct-a-materialized-record)
+corrected is read with its new values from each consumer's next batch on, until the relay's next newer
+record for the branch arrives. It wakes no retained message, like any newer row of a key that already
+has one.
+
 `REQUIRED SKIP` and `REQUIRED WAIT` gate a node's input. Dependencies resolve once per batch, and
 every output route of that batch reads the same resolved values, including the constants bound by
 `DEFAULT`. Routes never observe a partially resolved or per-route view of state.

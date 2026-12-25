@@ -1186,6 +1186,183 @@ async fn lost_begin_append_and_commit_replies_retry_the_exact_request() {
     }
 }
 
+/// A client with its first session, and the seed it goes on at once that session is lost.
+struct SessionToLose {
+    client: Client,
+    /// The server of the first session, which runs as long as this value.
+    _primary: TestServer,
+    exchange: ServerExchange,
+    seed: TestServer,
+}
+
+impl SessionToLose {
+    async fn open() -> Self {
+        let mut primary = TestServer::start().await;
+        let seed = TestServer::start().await;
+        let seed_url = Url::parse(&format!("http://{}", seed.address))
+            .assured("the test seed is an HTTP origin");
+        let client = primary
+            .connect_with(ConnectOptions {
+                seed_servers: vec![seed_url],
+                retry_timeout: Duration::from_secs(5),
+                ..ConnectOptions::default()
+            })
+            .await;
+        let exchange = primary.next_exchange().await;
+        Self {
+            client,
+            _primary: primary,
+            exchange,
+            seed,
+        }
+    }
+}
+
+/// Completes the next request of `exchange`, which has to be the command `query`.
+async fn complete_command(exchange: &mut ServerExchange, query: &str) {
+    let request = exchange.next_request().await;
+    let ClientRequest::Command(sent) = request.request else {
+        panic!("the client submits a command");
+    };
+    assert_eq!(sent.query, query);
+    exchange
+        .reply(
+            request.request_id,
+            command_outcome(&sent.execution_reference, completed(), "done"),
+            &limits(),
+        )
+        .await;
+}
+
+const UPDATE_STATE: &str =
+    "UPDATE RELAY profiles MATERIALIZED STATE record SET quota = state.quota + 1;";
+
+/// The server keeps no outcome of a statement that changes state rows. A second DELETE removes
+/// what still matches, so the client sends it again by itself.
+#[nervix_primitives::test]
+async fn a_delete_of_state_rows_whose_answer_was_lost_runs_again() {
+    let delete = "DELETE DEDUPLICATOR seen STATE keys;";
+    let mut session = SessionToLose::open().await;
+    let deleting = session.client.clone();
+    let task = nervix_primitives::task::spawn(async move { deleting.execute(delete).await });
+    session.exchange.next_request().await;
+    drop(session.exchange);
+
+    let mut next = session.seed.next_exchange().await;
+    complete_command(&mut next, delete).await;
+    let outcome = within_deadline(task)
+        .await
+        .assured("the command task completes")
+        .assured("the second run is answered");
+    assert!(outcome.succeeded());
+}
+
+/// A second UPDATE computes its values from the ones the first one wrote, so the client leaves it
+/// to its caller. The next statement goes out alone on the session the client opens for it.
+#[nervix_primitives::test]
+async fn an_update_of_state_rows_whose_answer_was_lost_is_not_sent_again() {
+    let mut session = SessionToLose::open().await;
+    let execution = session.client.prepare_execution(UPDATE_STATE).await;
+    let expected = execution.reference().clone();
+    let updating = session.client.clone();
+    let task =
+        nervix_primitives::task::spawn(async move { updating.execute_prepared(&execution).await });
+    let request = session.exchange.next_request().await;
+    let ClientRequest::Command(sent) = request.request else {
+        panic!("the client submits a command");
+    };
+    assert_eq!(sent.query, UPDATE_STATE);
+    drop(session.exchange);
+
+    let error = within_deadline(task)
+        .await
+        .assured("the command task completes")
+        .expect_err("no answer says what the update changed");
+    let ClientError::UncertainCommand { reference } = error.current_context() else {
+        panic!("the lost answer leaves the outcome uncertain: {error:?}");
+    };
+    assert_eq!(reference, &expected);
+
+    let reading = session.client.clone();
+    let task =
+        nervix_primitives::task::spawn(
+            async move { reading.execute("SHOW CLUSTER STATUS;").await },
+        );
+    let mut next = session.seed.next_exchange().await;
+    complete_command(&mut next, "SHOW CLUSTER STATUS;").await;
+    let outcome = within_deadline(task)
+        .await
+        .assured("the command task completes")
+        .assured("the next statement is answered on the new session");
+    assert!(outcome.succeeded());
+}
+
+/// An answer that leaves the outcome unknown says that a server received the update. It is the
+/// call's outcome, whatever the client would wait for with another command, and the next statement
+/// goes out alone.
+#[nervix_primitives::test]
+async fn an_update_of_state_rows_whose_answer_leaves_it_unknown_is_not_sent_again() {
+    for cause in [
+        crate::wire::UnknownOutcomeCause::StillApplying,
+        crate::wire::UnknownOutcomeCause::LeadershipLost,
+    ] {
+        let mut server = TestServer::start().await;
+        let client = server.connect().await;
+        let mut exchange = server.next_exchange().await;
+        let updating = client.clone();
+        let task =
+            nervix_primitives::task::spawn(async move { updating.execute(UPDATE_STATE).await });
+        let request = exchange.next_request().await;
+        let ClientRequest::Command(sent) = request.request else {
+            panic!("the client submits a command");
+        };
+        assert_eq!(sent.query, UPDATE_STATE);
+        let unknown = CommandDisposition::OutcomeUnknown(cause);
+        exchange
+            .reply(
+                request.request_id,
+                command_outcome(&sent.execution_reference, unknown.clone(), "not known yet"),
+                &limits(),
+            )
+            .await;
+        let outcome = within_deadline(task)
+            .await
+            .assured("the command task completes")
+            .assured("the server's answer is the call's outcome");
+        assert_eq!(outcome.disposition, unknown);
+
+        let task =
+            nervix_primitives::task::spawn(
+                async move { client.execute("SHOW CLUSTER STATUS;").await },
+            );
+        complete_command(&mut exchange, "SHOW CLUSTER STATUS;").await;
+        let outcome = within_deadline(task)
+            .await
+            .assured("the command task completes")
+            .assured("the next statement is answered");
+        assert!(outcome.succeeded());
+    }
+}
+
+/// A session that ended before the update was sent took nothing of it, so the client opens another
+/// one and sends the update there.
+#[nervix_primitives::test]
+async fn an_update_of_state_rows_that_no_session_took_is_sent_on_the_next_one() {
+    let mut session = SessionToLose::open().await;
+    drop(session.exchange);
+    session_closed(&session.client).await;
+
+    let updating = session.client.clone();
+    let task = nervix_primitives::task::spawn(async move { updating.execute(UPDATE_STATE).await });
+    let mut next = session.seed.next_exchange().await;
+    complete_command(&mut next, UPDATE_STATE).await;
+    let outcome = within_deadline(task)
+        .await
+        .assured("the command task completes")
+        .assured("the update is answered on the new session");
+    assert!(outcome.succeeded());
+}
+
 #[nervix_primitives::test]
 async fn a_smaller_peer_cannot_make_an_unresolved_native_command_definitively_unsent() {
     for unknown_answer in [false, true] {

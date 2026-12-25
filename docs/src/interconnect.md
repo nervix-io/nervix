@@ -708,8 +708,8 @@ keys, materialized records and other runtime values carry between nodes as their
 with its digits. A receiver refuses a value that holds more digits than its declared precision.
 
 The fingerprint also covers [state change runs](#state-change-runs): the change a run carries with
-its condition, the branches it visits, its end with its counts, failed branches and visited keys,
-and the start of the holding unit that a claimed key's release names.
+its condition and the `SET` list of an update, the branches it visits, its end with its counts, failed
+branches and visited keys, and the start of the holding unit that a claimed key's release names.
 
 The fingerprint also covers bounded entity labels on configuration Models and the typed label edits
 retained in transactions, with their committed acceptance limits. It identifies the combined label,
@@ -4767,9 +4767,10 @@ run, and no request stays open while the owner works.
 
 1. **Start.** `start_state_change` is a typed request of the Commands class. It carries the run's
    coordination identity, the unit, the branches to visit and the change: the domain, the graph
-   node, the table, the operation, the condition as a structured `Expression`, the committed
-   revision in which the coordinator last read the unit's owner, the fingerprint of the definition the
-   statement was planned for, and the partition epoch. The owner answers as soon as it has the run
+   node, the table, the operation, for an update with its `SET` list as structured assignments in
+   their written order, the condition as a structured `Expression`, the committed revision in which
+   the coordinator last read the unit's owner, the fingerprint of the definition the statement was
+   planned for, and the partition epoch. The owner answers as soon as it has the run
    and asks no other node before that, so a start waits for no other
    [command](#traffic-and-resource-isolation). A request delivered twice finds the run it started.
    A statement whose request no node could carry is refused before it changes anything.

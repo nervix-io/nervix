@@ -87,8 +87,8 @@ UTF-8 byte offsets, so convert them before indexing a Java string containing non
 A cancelled or expired wait does not prove that the command had no effect. Keep its prepared
 `Execution` and execute that object again to recover the same operation. A new execution reference
 could apply the statement again. The exception's `executionReference()` identifies the operation.
-A `DELETE ... STATE` keeps no outcome, and executing it again deletes again: see [Read What A State
-Change Did](#read-what-a-state-change-did).
+A `DELETE ... STATE` or `UPDATE ... STATE` keeps no outcome, and executing it again changes rows
+again: see [Read What A State Change Did](#read-what-a-state-change-did).
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:recover_execution}}
@@ -172,10 +172,11 @@ Reports](client-session-protocol.md#drop-and-stop-reports)).
 
 ### Read What A State Change Did
 
-`outcome.stateChange()` returns a `StateChangeReport` record after a `DELETE ... STATE <table>` that
-began, also when it was cancelled or failed on part of the table, and `null` otherwise. The
-disposition is `COMPLETED` only when every partition was changed as asked; otherwise it is `FAILED`,
-and what the report counts as changed stays changed. Each `PartitionStateChange` has its
+`outcome.stateChange()` returns a `StateChangeReport` record after a `DELETE ... STATE <table>` or
+`UPDATE ... STATE <table>` that began, also when it was cancelled or failed on part of the table, and
+`null` otherwise. The disposition is `COMPLETED` only when every partition was changed as asked;
+otherwise it is `FAILED`, and what the report counts as changed stays changed. `operation()` says
+which of the two statements it was. Each `PartitionStateChange` has its
 `partition()`, or `null` for a graph node that runs as one unit, how many branches the statement
 examined and changed, how many rows it changed, how many it left alone because a message that brought
 them is still in flight, and its `outcome()` with the `cancellation()` or the `failure()` behind it.
@@ -186,10 +187,16 @@ their counts keep unsigned bits. `FailedBranchChange` compares its fingerprint a
 Java records do.
 
 A token or a deadline ends only your wait. The statement goes on, and the session's next command
-waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed. The cluster
-keeps no outcome of it: executing the same `Execution` again deletes the rows that match then, and a
-`SHOW` with the same condition lists what is left. A statement that meets a stopped domain or a
-partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where that must end.
+waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed. A statement
+that meets a stopped domain or a partition whose node is gone waits for it, so write a `CANCEL AFTER
+<duration>` where that must end.
+
+The cluster keeps no outcome of it, so executing the same `Execution` again runs the statement again
+on the rows that match then. After a `DELETE`, a `SHOW` with the same condition lists what is left.
+After an `UPDATE`, a `SHOW` of the table lists the values its rows have. Look there before you execute
+an `UPDATE` again: a second `SET quota = state.quota + 1` raises a quota twice. For the same reason the
+client never sends one again by itself, and an `UPDATE` whose session was lost throws
+`UncertainOutcomeException`.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/CommandReportTests.java:state_change}}

@@ -321,21 +321,7 @@ impl CompiledStateTableFilter {
     where
         I: IntoIterator<Item = Option<&'a BranchKey>> + Clone,
     {
-        let mut columns = Vec::with_capacity(self.branch_fields.len());
-        for field in &self.branch_fields {
-            let arrow_field = field.arrow_field();
-            let column = runtime_values_input_column(
-                branches
-                    .clone()
-                    .into_iter()
-                    .map(|branch| branch.and_then(|key| key.field_value(field.name.as_str()))),
-                row_count,
-                &arrow_field,
-            )
-            .change_context(StateTableFilterError::Projection)?;
-            columns.push(column);
-        }
-        Ok(columns)
+        project_branch_columns(&self.branch_fields, branches, row_count)
     }
 
     /// Projects the `state.` columns this condition reads from rows of a deduplicator's `keys`
@@ -361,11 +347,7 @@ impl CompiledStateTableFilter {
         payload_columns: usize,
         rows: &[&RuntimeRow],
     ) -> error_stack::Result<Vec<TypedArray>, StateTableFilterError> {
-        let mut columns = Vec::with_capacity(self.state_columns.len());
-        for &column in &self.state_columns {
-            columns.push(materialized_record_column(payload_columns, column, rows)?);
-        }
-        Ok(columns)
+        project_record_columns(&self.state_columns, payload_columns, rows)
     }
 
     /// Evaluates the condition over one projected chunk of `row_count` rows, waiting for the bulk
@@ -532,6 +514,47 @@ pub(in crate::runtime) fn materialized_record_column(
     }
 }
 
+/// Builds the `branch.` column of each of `fields` over `row_count` rows, one for each of
+/// `branches`, the branches the rows belong to.
+pub(super) fn project_branch_columns<'a, I>(
+    fields: &[SchemaField],
+    branches: I,
+    row_count: usize,
+) -> error_stack::Result<Vec<TypedArray>, StateTableFilterError>
+where
+    I: IntoIterator<Item = Option<&'a BranchKey>> + Clone,
+{
+    let mut columns = Vec::with_capacity(fields.len());
+    for field in fields {
+        let arrow_field = field.arrow_field();
+        let column = runtime_values_input_column(
+            branches
+                .clone()
+                .into_iter()
+                .map(|branch| branch.and_then(|key| key.field_value(field.name.as_str()))),
+            row_count,
+            &arrow_field,
+        )
+        .change_context(StateTableFilterError::Projection)?;
+        columns.push(column);
+    }
+    Ok(columns)
+}
+
+/// Projects `columns` of a materialized relay's `record` table from its `rows`: the record's
+/// `payload_columns` fields, then the low and the high watermark of its ingestion.
+pub(super) fn project_record_columns(
+    columns: &[usize],
+    payload_columns: usize,
+    rows: &[&RuntimeRow],
+) -> error_stack::Result<Vec<TypedArray>, StateTableFilterError> {
+    let mut projected = Vec::with_capacity(columns.len());
+    for &column in columns {
+        projected.push(materialized_record_column(payload_columns, column, rows)?);
+    }
+    Ok(projected)
+}
+
 /// Projects column `column_index` from a slice of `RuntimeRow`s without decoding any row value:
 /// - contiguous rows in one Arrow batch slice in zero-copy `O(1)`;
 /// - rows spanning multiple batches or non-contiguous indices interleave directly in Arrow.
@@ -602,11 +625,12 @@ pub(crate) fn typed_array_from_arrow(
     TypedArray::try_from_array_ref(array).change_context(StateTableFilterError::Projection)
 }
 
+/// The columns the expressions over a state table read, by the scope that names them.
 #[derive(Default)]
-struct ReferencedColumns {
+pub(super) struct ReferencedColumns {
     partition: bool,
-    branch: ahash::HashSet<String>,
-    state: ahash::HashSet<String>,
+    pub(super) branch: ahash::HashSet<String>,
+    pub(super) state: ahash::HashSet<String>,
     ordering_key: ahash::HashSet<String>,
     correlation_key: ahash::HashSet<String>,
 }
@@ -621,7 +645,7 @@ impl ReferencedColumns {
     }
 }
 
-fn collect_referenced_columns(expr: &Expr, out: &mut ReferencedColumns) {
+pub(super) fn collect_referenced_columns(expr: &Expr, out: &mut ReferencedColumns) {
     match expr {
         Expr::FieldRef(field) => match field.relay.as_str() {
             "partition" => out.partition = true,
@@ -828,7 +852,7 @@ fn full_bindings(scopes: StateTableScopes<'_>) -> Vec<CompileBinding> {
     bindings
 }
 
-fn arrow_schema_and_sensitivity(
+pub(super) fn arrow_schema_and_sensitivity(
     fields: &[SchemaField],
 ) -> (StdArc<ArrowSchema>, SchemaSensitivity) {
     let schema = StdArc::new(SchemaField::arrow_schema(fields));

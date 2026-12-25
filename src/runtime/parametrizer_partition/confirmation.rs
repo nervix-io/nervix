@@ -334,7 +334,8 @@ impl Runtime {
 
     /// The tables of `parametrizer` that decide about the branches of `unit` and that this node
     /// follows. While the partition count changes, a branch may still belong to a partition of the
-    /// previous count. Only an answer to a question that is asked after this call counts for them.
+    /// previous count. Only an answer to a question that is asked after this call counts for them,
+    /// and until it came, nobody on this node lists branches by such a table.
     pub(in crate::runtime) fn followed_partition_tables(
         &self,
         domain: &DomainName,

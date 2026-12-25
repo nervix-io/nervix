@@ -41,9 +41,9 @@ branches asks the partition's owner first whether that table is current:
 
 - Until the owner has confirmed the table, no restored branch ends because the table doesn't name
   it. The branch waits with its state, as it does on a node that has no table yet.
-- Until then nobody on the node lists the partition's branches by that table either. A `SHOW ...
-  STATE` and a `DELETE ... STATE` wait for the owner's answer, so neither leaves the rows of `beta`
-  out.
+- Until then nobody on the node lists the partition's branches by that table either.
+  `SHOW ... STATE`, `DELETE ... STATE` and `UPDATE ... STATE` wait for the owner's answer, so none
+  of them leaves the rows of `beta` out.
 - A node that missed something gets the owner's table with the answer. `beta` goes on with its rows,
   and a branch that ended while the node was away ends there too, together with its state.
 - An owner that itself goes on from an older copy of its registry decides by that copy. A branch

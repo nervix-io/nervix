@@ -146,7 +146,7 @@ impl VisitedPage {
 /// How the change of one branch ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BranchEnd {
-    /// The branch has no selected row left, and this many went.
+    /// The change is made to every selected row of the branch, which were this many.
     Changed {
         rows: u64,
     },
@@ -393,7 +393,8 @@ impl ChangePage {
         self.branches[position].own_rows = true;
     }
 
-    /// Records that the branch at `position` has no selected row left, after `rows` of them went.
+    /// Records that the change is made to every selected row of the branch at `position`, which
+    /// were `rows`.
     pub(super) fn changed(&mut self, position: usize, rows: u64) {
         self.branches[position].end = Some(BranchEnd::Changed { rows });
     }
@@ -420,7 +421,7 @@ impl ChangePage {
     ///
     /// A unit that ended leaves the branches the page did not reach to the unit's next task, which
     /// goes on after the last branch before the first unreached one. A branch past that position
-    /// is examined there again, so it counts as examined there, while the rows it lost here count
+    /// is examined there again, so it counts as examined there, while the rows changed here count
     /// here.
     pub(super) fn finish(
         self,
@@ -515,11 +516,11 @@ impl ChangePage {
     }
 
     /// What the page's branches add to the report of `unit`. A branch behind the first `reached`
-    /// ones is examined again later, so it counts here only by the rows it lost.
+    /// ones is examined again later, so it counts here only by its changed rows.
     ///
-    /// A branch that a unit of `visits` settled is counted there with the rows it lost there. When
+    /// A branch that a unit of `visits` settled is counted there with the rows changed there. When
     /// that unit gave the branch away and then started anew with its own copy, the copy here has
-    /// the same rows and loses them too, and neither they nor the branch count again. A failure
+    /// the same rows and is changed too, and neither they nor the branch count again. A failure
     /// here is named all the same, since the rows it leaves are the branch's. Rows that are the
     /// unit's own are none of those another unit counted, so the branch counts here as well.
     fn tally(&self, unit: Unit, visits: &RangeVisits, reached: usize) -> PageTally {
