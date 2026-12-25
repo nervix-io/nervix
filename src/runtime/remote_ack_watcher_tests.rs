@@ -97,7 +97,6 @@ fn task_share() -> u64 {
 /// A node that takes deliveries in, and the node that registered their acknowledgements.
 struct WatchingNode {
     runtime: Runtime,
-    dispatcher: StdArc<RemoteDispatcher>,
     registrar: Transport,
     /// What the registrar's transport received for its application.
     reports: IncomingEnvelopes,
@@ -131,10 +130,8 @@ impl WatchingNode {
         transport.register_outbound_target(registering, NodeEndpoint::from(registrar.local_addr()));
         let runtime = Runtime::with_executor(executor);
         attach_loopback_cluster_over(&runtime, &watching, transport).await;
-        let dispatcher = attached_dispatcher(&runtime);
         Self {
             runtime,
-            dispatcher,
             registrar,
             reports,
         }
@@ -323,7 +320,7 @@ async fn a_row_that_waits_is_reported_alive_until_its_outcome() {
 async fn an_outcome_whose_send_failed_is_sent_again() {
     let mut node =
         WatchingNode::beside_a_registrar(TransportOptions::default().incoming_queue_capacity).await;
-    let watching = node.dispatcher.local_node_id().clone();
+    let watching = attached_dispatcher(&node.runtime).local_node_id().clone();
     let registering = node.registrar.node_id().clone();
     let faults = node.runtime.inner.fault_injection.clone();
     faults.fail_next_remote_acknowledgement_send(watching.clone(), registering.clone());
