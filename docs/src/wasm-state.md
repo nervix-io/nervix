@@ -589,8 +589,9 @@ again:
   generation the committed schedule names for its branch, so a snapshot of an earlier generation is
   never current, whatever revision it carries;
 - a branch that moves to another partition takes only state of the lifetime that the new partition's
-  node knows as the current one in both partitions, so state from before a transition never goes on in
-  a lifetime the transition began;
+  node knows as the current one in both partitions, so state from before a transition of both never
+  goes on in a lifetime the transition began. A reset of one branch leaves [one
+  gap](#branches-that-are-moving);
 - a replica records what it holds of each placement apart, and its report counts only toward the
   placement it names, so a checkpoint of a replaced generation never speaks for the current one;
 - a handoff or forced-recovery preparation is bound to the fingerprint of the unit's target
@@ -756,6 +757,12 @@ so one of the two partitions can learn of a new lifetime before the other:
   branch again. After a reset of every branch the former partition has nothing left to hand over, and
   the branch starts with a fresh guest. After a forced recovery of the former partition, its next
   owner hands over the state it recovered.
+
+A reset of one branch begins a new lifetime only in the partition the branch belongs to now. Right
+after a move, the former partition still keeps its copy, until it hears that the new one has stored
+the branch. Until [WASM State 2-12](https://app.clickup.com/t/1k5v1m79bru), a crash of the new
+partition's owner in that moment can bring the branch back from that copy, with state from before its
+reset. A reset of every branch begins a new lifetime in both partitions and has no such gap.
 
 A reset does not wait for a branch whose start waits for memory either, since it may need that memory
 for its own fresh guests. The start is given up and begins again after the reset.
