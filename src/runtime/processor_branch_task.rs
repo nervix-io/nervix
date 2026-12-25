@@ -33,6 +33,7 @@ use super::{
     entity_drop,
     materialized_wait::MaterializedStateWait,
     parametrizer_partition::PartitionMoveWait,
+    partition_holdings::ClaimStepTurn,
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
         ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart, OfferedKey,
@@ -474,6 +475,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
         reads,
         restore,
         change_turn,
+        claim_turn: ClaimStepTurn::default(),
         held_rows,
         told_to_end,
         task,

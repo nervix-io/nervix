@@ -367,6 +367,7 @@ impl TableNode {
             reads: unit_reads,
             restore: restored,
             change_turn: crate::runtime::state_change::ChangeTurn::default(),
+            claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
             held_rows,
             told_to_end: CancellationToken::new(),
             task: nervix_primitives::task::spawn(std::future::pending()),
