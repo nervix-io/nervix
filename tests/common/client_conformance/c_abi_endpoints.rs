@@ -25,8 +25,10 @@ use nervix_client_ffi::{
     nx_producer_state, nx_producer_submit, nx_producer_submit_ipc, nx_schema_field,
     nx_schema_field_count, nx_schema_field_level, nx_schema_field_level_decimal,
     nx_schema_field_levels, nx_schema_free, nx_session_open_ingestor, nx_session_subscribe_emitter,
-    nx_submission_outcome_defect, nx_submission_outcome_failure, nx_submission_outcome_free,
-    nx_submission_outcome_refusal, nx_submission_outcome_result, nx_submission_outcome_uncertainty,
+    nx_submission_outcome_defect, nx_submission_outcome_free,
+    nx_submission_outcome_incomplete_count, nx_submission_outcome_refusal,
+    nx_submission_outcome_result, nx_submission_outcome_row, nx_submission_outcome_row_count,
+    nx_submission_outcome_uncertainty,
 };
 use nervix_primitives::{thread, time::Instant};
 
@@ -1237,13 +1239,28 @@ impl OwnedSubmission {
                     }
                     text
                 }
-                SubmissionResult::ProcessingFailed => {
-                    let mut failure = nervix_client_ffi::ProcessingFailure::Rejected;
-                    check(nx_submission_outcome_failure(self.0, &mut failure))?;
-                    format!("processing_failed {}", snake(&format!("{failure:?}")))
+                SubmissionResult::RowOutcomes => {
+                    let mut text = format!(
+                        "row_outcomes rows={}",
+                        nx_submission_outcome_row_count(self.0)
+                    );
+                    for position in 0..nx_submission_outcome_incomplete_count(self.0) {
+                        let mut row = 0;
+                        let mut result = nervix_client_ffi::SubmissionRowResult::Interrupted;
+                        check(nx_submission_outcome_row(
+                            self.0,
+                            position,
+                            &mut row,
+                            &mut result,
+                            ptr::null_mut(),
+                            ptr::null_mut(),
+                        ))?;
+                        text.push_str(&format!(" {row}:{}", snake(&format!("{result:?}"))));
+                    }
+                    text
                 }
                 SubmissionResult::OutcomeUnknown => {
-                    let mut cause = nervix_client_ffi::Uncertainty::Interrupted;
+                    let mut cause = nervix_client_ffi::Uncertainty::OwnerLost;
                     check(nx_submission_outcome_uncertainty(self.0, &mut cause))?;
                     format!("outcome_unknown {}", snake(&format!("{cause:?}")))
                 }
@@ -1939,16 +1956,35 @@ pub(super) fn run(
     drop(retained_batch);
     emit(&format!("OUTCOME {}", producer.outcome(first)?))?;
 
-    // An application rejection finishes the batch through the emitter's error arms.
-    let second_batch = BatchReference::build(&input_schema, &[Row::plain(10, "beta")])?;
+    // Settle each branch separately and check the result of their shared submission.
+    let second_batch = BatchReference::build(
+        &input_schema,
+        &[Row::plain(11, "acme"), Row::plain(10, "beta")],
+    )?;
     let second = producer.submit(&second_batch, None).map_err(failed)?;
     emit("SUBMITTED second")?;
-    let rejected = consumer.next()?;
+    let mut accepted = None;
+    let mut rejected = None;
+    for _ in 0..2 {
+        let delivery = consumer.next()?;
+        match delivery.batch()?.ids(&output)?.as_slice() {
+            [11] => accepted = Some(settled(delivery.ack())?),
+            [10] => rejected = Some(settled(delivery.reject("application refused"))?),
+            _ => {
+                return Err(io::Error::other(
+                    "a mixed batch delivered an unexpected row",
+                ));
+            }
+        }
+    }
+    emit(&format!(
+        "ACK {}",
+        accepted.ok_or_else(|| io::Error::other("missing accepted row"))?
+    ))?;
     emit(&format!(
         "REJECT {}",
-        settled(rejected.reject("application refused"))?
+        rejected.ok_or_else(|| io::Error::other("missing rejected row"))?
     ))?;
-    drop(rejected);
     emit(&format!("OUTCOME {}", producer.outcome(second)?))?;
 
     // Two outstanding batches use up the producer's credit, so a third waits for an outcome.

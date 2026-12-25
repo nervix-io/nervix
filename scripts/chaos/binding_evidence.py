@@ -72,23 +72,36 @@ class Evidence:
             self.failures.append(f"record {sequence} has more than one outcome")
         if self.submissions.get(sequence) != event["submission"]:
             self.failures.append(f"outcome for record {sequence} has no matching submission")
-        if event["result"] == "processing_failed":
-            failure = event["failure"]
-            if failure not in ("rejected", "ack_timed_out") or not isinstance(event["message"], str):
-                raise ValueError("processing failure needs its declared typed cause and server message")
-            self.processing_failure_kinds[failure] += 1
-        elif event["result"] == "not_admitted":
+        result = event["result"]
+        if result == "row_outcomes":
+            entries = event.get("incomplete")
+            if event.get("row_count") != 1 or not isinstance(entries, list) or len(entries) != 1:
+                raise ValueError("a row outcome needs exactly the one submitted row")
+            entry = entries[0]
+            if not isinstance(entry, dict) or entry.get("row") != 0:
+                raise ValueError("a row outcome needs the original row index")
+            cause, message = entry.get("result"), entry.get("message")
+            if not isinstance(message, str) or len(message.encode("utf-8")) > 256:
+                raise ValueError("a row outcome needs a bounded textual diagnostic")
+            if cause == "interrupted" and not message:
+                result = "outcome_unknown"
+            elif cause in ("rejected", "ack_timed_out"):
+                result = "processing_failed"
+                self.processing_failure_kinds[cause] += 1
+            else:
+                raise ValueError("a row outcome needs a declared typed cause")
+        elif result == "not_admitted":
             refusal = event.get("refusal")
             message = event.get("message")
             if refusal not in SUBMISSION_REFUSALS or not isinstance(message, str):
                 raise ValueError("a record that was not admitted needs its declared refusal and message")
             self.failures.append(f"record {sequence} was not admitted: {refusal}: {message}")
-        elif event["result"] == "completed":
+        elif result == "completed":
             if sequence in self.held_at_interruption:
                 self.carried.add(sequence)
-        elif event["result"] != "outcome_unknown":
-            self.failures.append(f"record {sequence} ended with {event['result']}")
-        self.outcomes[sequence] = event["result"]
+        elif result != "outcome_unknown":
+            self.failures.append(f"record {sequence} ended with {result}")
+        self.outcomes[sequence] = result
 
     def interrupted(self):
         """The client lost its session. A batch it had sent has no outcome any more, so a record it
