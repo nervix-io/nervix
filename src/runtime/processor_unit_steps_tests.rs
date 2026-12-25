@@ -432,6 +432,7 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
         template: &template,
         domain_clock: &domain_clock,
         course: &course,
+        saves: &UnitSaves::default(),
         told_to_end: &CancellationToken::new(),
         stop: &stop,
     };

@@ -20,7 +20,7 @@ use nervix_models::{
     LocalDatabase, LocalDatabaseOperation, LocalDatabaseStore, StateInspectionBranchSelection,
 };
 
-use super::*;
+use super::{lifecycle_offers::offered_branches, *};
 use crate::local_database::testing::RecordedFailures;
 
 /// The number of the list the unit left in the store.
