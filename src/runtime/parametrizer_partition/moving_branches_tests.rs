@@ -876,14 +876,16 @@ async fn a_restarted_owner_says_of_a_branch_it_may_have_given_away_that_it_may_g
     for leaving in [Leaving::Forgotten, Leaving::MakesRoom, Leaving::Idle] {
         for restarts in [false, true] {
             let ((node, moving), staying) = match leaving {
-                Leaving::Forgotten | Leaving::MakesRoom => (
+                Leaving::Forgotten => (
                     KeyToMove::start().await,
                     moved_tenants(direct(4), PARTITION, direct(8), PARTITION)
                         .next()
                         .assured("some tenant of ten thousand stays in the partition"),
                 ),
-                // Only an inherited key can be idle where no record of it arrives any more.
-                Leaving::Idle => {
+                // Where the count places the keys, one outside its place stays until its next
+                // partition has it forgotten. Only an inherited one can be idle, and an owner that
+                // started again ends only such a one to make room.
+                Leaving::MakesRoom | Leaving::Idle => {
                     let (node, moving) = KeyToMove::start_inherited().await;
                     let staying = inherited_tenant("beta", 1, &moving.epoch);
                     ((node, moving), staying)

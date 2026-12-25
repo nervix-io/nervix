@@ -27,6 +27,14 @@ enum MaintenanceWake {
     MembersReturned,
 }
 
+/// An owner's turn to take branches over from the partitions of the previous count. Whoever copies
+/// or replaces the owner waits until it ends.
+struct TakeoverTurn<'service> {
+    turn: MutexGuard<'service, ()>,
+    /// The owner's table as the turn began.
+    table: BranchTable,
+}
+
 /// Resolves once a member returned after `returns` was subscribed or last resolved. A node without
 /// an interconnect has no members.
 async fn members_returned(returns: &mut Option<MemberReturns>) {
@@ -107,6 +115,51 @@ impl Runtime {
         service: &Arc<ParametrizerPartitionService>,
         clock: &DomainClockLifecycle,
     ) {
+        let Some(TakeoverTurn { turn, table }) = self.begin_takeover(service, clock).await else {
+            return;
+        };
+        self.retry_claimed_key_forgets(service, &turn, &table).await;
+        if clock.is_held_for_capture() {
+            return;
+        }
+        self.reconcile_claim_catalogs(service, &turn, clock).await;
+    }
+
+    /// Has the partitions of the previous count forget the branches this owner already took over, as
+    /// [`Self::claim_moved_keys`] does first. It takes over none.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each return of a node during a transition ends the wait of the branches \
+                      that were not forgotten for its sake"
+        )
+    )]
+    async fn forget_moved_keys(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        clock: &DomainClockLifecycle,
+    ) {
+        if let Some(TakeoverTurn { turn, table }) = self.begin_takeover(service, clock).await {
+            self.retry_claimed_key_forgets(service, &turn, &table).await;
+        }
+    }
+
+    /// The turn of the partition's owner to take branches over, if it is in a transition and ready
+    /// for that, and no capture of this node holds the domain of `clock`.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each pass over the keys that other partitions still hold for this one \
+                      begins with the turn"
+        )
+    )]
+    async fn begin_takeover<'service>(
+        &self,
+        service: &'service Arc<ParametrizerPartitionService>,
+        clock: &DomainClockLifecycle,
+    ) -> Option<TakeoverTurn<'service>> {
         #[cfg(feature = "testing")]
         self.inner
             .fault_injection
@@ -116,7 +169,7 @@ impl Runtime {
             )
             .await;
         if clock.is_held_for_capture() {
-            return;
+            return None;
         }
         let turn = nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
@@ -124,7 +177,7 @@ impl Runtime {
              copies or replaces the owner finds it complete",
             service.claims.lock().await,
         );
-        let table = match self.partition_owner_readiness(service).await {
+        match self.partition_owner_readiness(service).await {
             // No key is taken over before the ones this owner has are stored and every follower
             // within reach has its table. No key is taken over beside this turn, and no move
             // copies the owner before the pass ends, so that stays so for the whole pass. A
@@ -133,15 +186,11 @@ impl Runtime {
             OwnerReadiness::Decides(owner)
                 if owner.transition.is_some() && service.claim_steps_are_settled(&owner, self) =>
             {
-                owner.table.clone()
+                let table = owner.table.clone();
+                Some(TakeoverTurn { turn, table })
             }
-            OwnerReadiness::Decides(_) | OwnerReadiness::Rests | OwnerReadiness::NotOwner => return,
-        };
-        self.retry_claimed_key_forgets(service, &turn, &table).await;
-        if clock.is_held_for_capture() {
-            return;
+            OwnerReadiness::Decides(_) | OwnerReadiness::Rests | OwnerReadiness::NotOwner => None,
         }
-        self.reconcile_claim_catalogs(service, &turn, clock).await;
     }
 
     /// Asks the partitions this owner took the branches of `table` over from to forget them, where
@@ -518,7 +567,7 @@ impl Runtime {
                     MaintenanceWake::MembersReturned => {
                         runtime.tell_returned_followers(&service).await;
                         // A former partition may keep a key until such a node knows where it is.
-                        runtime.claim_moved_keys(&service, &lifecycle).await;
+                        runtime.forget_moved_keys(&service, &lifecycle).await;
                         continue;
                     }
                 }
