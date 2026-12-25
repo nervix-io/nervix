@@ -640,14 +640,14 @@ impl Nodes {
         runtime.install_partition_service(&self.home);
         let domain = &self.home.subject.domain;
         let transition = transition_into(&self.home);
-        let mut changes = self.home.changed.subscribe();
+        let mut created = self.home.created.subscribe();
         let used = loop {
             nervix_primitives::task::consume_budget().await;
             let named = runtime.partition_using_key(domain, &transition, &tenant("beta"));
             if let Some(used) = named {
                 break used;
             }
-            changes
+            created
                 .changed()
                 .await
                 .assured("the owner's service lives as long as its node");
@@ -662,8 +662,8 @@ impl Nodes {
 
 /// The partition takes `beta` over, and a unit on the owner's node that holds the key offers it. The
 /// unit that takes the offer stores the key it claimed, and restores from that on the follower's
-/// node. Whether the news of the key reaches that node before or during the restore, the unit never
-/// learns that it cannot have claimed the key.
+/// node, which also reads the table by itself. Whether that node learns of the key before or during
+/// the restore, the unit never learns that it cannot have claimed the key.
 fn a_restore_after_a_claim_by_an_offer(ending: RoundsEnd) {
     shuttle::future::block_on(async move {
         let (mut owner, home) = owner_from(Stored::default(), vec![node("node-2")]);
@@ -681,6 +681,10 @@ fn a_restore_after_a_claim_by_an_offer(ending: RoundsEnd) {
                 Way { nodes }.restore_a_unit().await
             }
         });
+        let reading = nervix_primitives::task::spawn({
+            let nodes = nodes.clone();
+            async move { nodes.read_table().await }
+        });
         match ending {
             RoundsEnd::Answered => way.place_beside_others("beta", 2).await,
             RoundsEnd::CutShort => {
@@ -690,6 +694,7 @@ fn a_restore_after_a_claim_by_an_offer(ending: RoundsEnd) {
             }
         }
         let restored = moved.await.assured(MODEL_TASK_JOINS);
+        reading.await.assured(MODEL_TASK_JOINS);
         assert_eq!(
             restored.prior_claim,
             PriorClaim::Possible,
