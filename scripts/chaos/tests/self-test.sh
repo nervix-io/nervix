@@ -1117,6 +1117,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/observed-handoff-self-test.sh"
 "${script_dir}/moved-partition-self-test.sh"
 "${script_dir}/moved-rows-self-test.sh"
+"${script_dir}/interrupted-copy-self-test.sh"
 "${script_dir}/traded-keys-self-test.sh"
 "${script_dir}/new-keys-self-test.sh"
 "${script_dir}/backup-moving-keys-self-test.sh"

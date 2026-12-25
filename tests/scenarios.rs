@@ -16228,12 +16228,15 @@ fn link_break_request(request: &str) -> LinkBreakRequest {
         "domain clock progress" => LinkBreakRequest::DomainClockProgress,
         "record acknowledgement" => LinkBreakRequest::RecordAcknowledgement,
         "application progress report" => LinkBreakRequest::ApplicationProgressReport,
+        "state copy" => LinkBreakRequest::StateCopy,
+        "moved key state" => LinkBreakRequest::MovedKeyState,
         other => panic!("no scenario breaks a link under a request named '{other}'"),
     }
 }
 
 /// Arms the transport of whichever node next sends `request` to `node_id` to close the connection
-/// that request leased before it is sent, as a link that breaks while the request is on its way.
+/// that request leased before it is sent, or once a part of what it fetches has arrived, as a link
+/// that breaks while the request is on its way.
 #[when(expr = "the link to node {string} breaks under the next {string} sent to it")]
 fn when_link_breaks_under_next_request(
     world: &mut ScenarioWorld,
@@ -16247,6 +16250,27 @@ fn when_link_breaks_under_next_request(
     );
 }
 
+/// Arms the same break under each of the next `count` requests of the kind. A sender that is told
+/// to send again by something else than the link's return goes on after one break, and so passes
+/// for one that sends again by itself.
+#[when(
+    expr = "the link to node {string} breaks under each of the next {int} {string} requests sent \
+            to it"
+)]
+fn when_link_breaks_under_each_of_the_next_requests(
+    world: &mut ScenarioWorld,
+    node_id: String,
+    count: usize,
+    request: String,
+) {
+    let node_id = expand_placeholders(world, &node_id);
+    world.fault_injection.break_link_under_each_of_next(
+        crate::common::cluster::node_name(&node_id),
+        link_break_request(&request),
+        count,
+    );
+}
+
 /// Waits for a sender to take the link break armed under `request` to `node_id`, and for its
 /// link to break, so a scenario that releases several senders knows which one took it.
 #[then(expr = "within {string} the link to node {string} broke under a {string}")]
@@ -16256,18 +16280,44 @@ async fn then_link_eventually_broke_under_request(
     node_id: String,
     request: String,
 ) {
-    let node_id = expand_placeholders(world, &node_id);
-    let bound = parse_duration_text(&duration).expect("step duration must be a valid duration");
+    wait_for_broken_links(world, &duration, &node_id, &request, 1).await;
+}
+
+#[then(expr = "within {string} the link to node {string} broke under {int} {string} requests")]
+async fn then_link_eventually_broke_under_requests(
+    world: &mut ScenarioWorld,
+    duration: String,
+    node_id: String,
+    count: usize,
+    request: String,
+) {
+    wait_for_broken_links(world, &duration, &node_id, &request, count).await;
+}
+
+/// Waits until the link to `node_id` broke under `count` of the requests a scenario armed.
+async fn wait_for_broken_links(
+    world: &ScenarioWorld,
+    duration: &str,
+    node_id: &str,
+    request: &str,
+    count: usize,
+) {
+    let node_id = expand_placeholders(world, node_id);
+    let bound = parse_duration_text(duration).expect("step duration must be a valid duration");
     let receiver = crate::common::cluster::node_name(&node_id);
-    let request_kind = link_break_request(&request);
+    let request_kind = link_break_request(request);
     let deadline = Instant::now() + bound;
-    while !world
-        .fault_injection
-        .link_broke_under(&receiver, request_kind)
-    {
+    loop {
+        let broken = world
+            .fault_injection
+            .links_broken_under(&receiver, request_kind);
+        if broken >= count {
+            return;
+        }
         assert!(
             Instant::now() < deadline,
-            "no node broke its link to node '{node_id}' under a {request} within {duration}"
+            "within {duration}, the link to node '{node_id}' broke under {broken} {request} \
+             requests, not under {count}: no further one was sent"
         );
         nervix_primitives::time::sleep(Duration::from_millis(20)).await;
     }

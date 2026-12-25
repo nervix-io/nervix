@@ -1,6 +1,7 @@
 //! Layer: test harness.
 //! Owns: replica checkpoint and catalog response deadlines over a real loopback transport, and what
-//! a replica's request does while membership does not list its owner.
+//! a replica's request does while membership does not list its owner or its connection to the owner
+//! is lost.
 //! May depend on: the runtime's remote owner, typed interconnect requests and runtime test fixtures.
 //! Must not know: production scheduling or control-plane orchestration.
 
@@ -14,7 +15,7 @@ use std::collections::BTreeSet;
 use futures_util::FutureExt as _;
 use nervix_interconnect::{
     BranchCheckpointListing, BranchCheckpointListingResponse, FetchStateCheckpoint, RequestError,
-    StateCheckpointRead, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
+    RetryEnd, StateCheckpointRead, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
     StreamHandlerError, StreamingResponse, Transport,
 };
 use nervix_models::NodeEndpoint;
@@ -24,8 +25,15 @@ use nervix_primitives::{
 };
 
 use super::*;
-use crate::runtime::test_fixtures::{
-    attach_loopback_cluster, domain, named, publish_state_identity,
+use crate::{
+    application::test_fixtures::TestCertificateAuthority,
+    runtime::{
+        checkpoint_server_fixtures::{CheckpointServer, PATIENCE},
+        test_fixtures::{
+            attach_loopback_cluster, attach_loopback_cluster_over, domain, named,
+            publish_state_identity,
+        },
+    },
 };
 
 /// The real owner answers after the replica's polling cadence, within the operation's deadline.
@@ -288,6 +296,137 @@ async fn a_request_to_an_owner_that_left_ends_when_its_task_is_told_to_stop() {
         "{failure:#}"
     );
     asked.shut_down().await;
+}
+
+/// A replica whose owner runs on another node and stops midway in every copy it sends.
+struct OwnerOnAnotherNode {
+    replica: RemoteStateOwner,
+    placement: RuntimeStatePlacement,
+    owner: CheckpointServer,
+    /// Tells the replica task to stop.
+    stop: watch::Sender<bool>,
+    _directory: tempfile::TempDir,
+}
+
+impl OwnerOnAnotherNode {
+    async fn start() -> Self {
+        let directory = tempfile::tempdir().expect("the replica state directory opens");
+        let db = fjall::Database::builder(directory.path())
+            .open()
+            .expect("the replica state database opens");
+        let runtime = Runtime::with_persistence(Some(db), Duration::from_secs(3_600))
+            .expect("the replica runtime opens its state store");
+        let authority = TestCertificateAuthority::generate();
+        let node = named::<ClusterNodeName>("node-1");
+        let transport = authority.interconnect("test", &node).await;
+        attach_loopback_cluster_over(&runtime, &node, transport.clone()).await;
+        let owner = CheckpointServer::start(&authority, &transport, "node-2").await;
+        owner
+            .transport
+            .register_handler::<StateSyncRequest, _, _>(|_context, _request| async {
+                StateSyncResponse {
+                    result: Ok(Some(CheckpointServer::description())),
+                }
+            })
+            .expect("the owner describes its checkpoint once");
+        let domain = domain("default");
+        let identifier = named::<ModelName>("dedup_orders");
+        publish_state_identity(
+            &runtime,
+            &domain,
+            ModelKind::Deduplicator,
+            identifier.clone(),
+        );
+        let placement = runtime
+            .state_placement(
+                &domain,
+                RuntimeStateKind::BranchLru,
+                ModelKind::Deduplicator,
+                identifier,
+                None,
+            )
+            .expect("the published identity places the branch lifecycle");
+        let (stop, stopping) = watch::channel(false);
+        Self {
+            replica: RemoteStateOwner::new(
+                runtime,
+                owner.transport.node_id().clone(),
+                node,
+                Arc::default(),
+                stopping,
+            ),
+            placement,
+            owner,
+            stop,
+            _directory: directory,
+        }
+    }
+}
+
+/// A connection can break while an owner sends a copy, and both nodes live on. The owner offers
+/// nothing new meanwhile, so the replica itself fetches the copy again, from its beginning, once
+/// they are connected.
+#[nervix_primitives::test]
+async fn a_copy_whose_connection_is_lost_is_fetched_again() {
+    let nodes = OwnerOnAnotherNode::start().await;
+    let mut fetch = Box::pin(
+        nodes
+            .replica
+            .checkpoint_after(&nodes.placement, Some(rev(6))),
+    );
+    nodes.owner.until_opened(fetch.as_mut()).await;
+
+    nodes.owner.disconnect().await;
+    assert!(
+        fetch.as_mut().now_or_never().is_none(),
+        "the replica waits for a connection to its owner"
+    );
+    nodes.owner.finish_streams();
+    nodes.owner.connect();
+
+    let copy = timeout(PATIENCE, fetch)
+        .await
+        .expect("the fetch goes on once the nodes are connected")
+        .expect("the owner sends the whole copy")
+        .expect("the owner holds a newer checkpoint");
+    assert_eq!(
+        copy.metadata().length,
+        CheckpointServer::description().length
+    );
+    assert_eq!(nodes.owner.opened_streams(), 2);
+}
+
+/// An owner can also leave the cluster after the connection under a copy broke. Membership ends the
+/// wait for a connection then, so a replica task that was told to stop ends, and whoever stops the
+/// node or the domain does not wait for an owner that is gone.
+#[nervix_primitives::test]
+async fn a_copy_whose_owner_leaves_after_its_connection_is_lost_holds_up_no_stop() {
+    let nodes = OwnerOnAnotherNode::start().await;
+    let mut fetch = Box::pin(
+        nodes
+            .replica
+            .checkpoint_after(&nodes.placement, Some(rev(6))),
+    );
+    nodes.owner.until_opened(fetch.as_mut()).await;
+    nodes.owner.disconnect().await;
+    nodes.stop.send_replace(true);
+    assert!(
+        fetch.as_mut().now_or_never().is_none(),
+        "a replica task that stops still takes the copy of an owner that lives"
+    );
+
+    nodes.owner.leaves();
+
+    let failure = timeout(PATIENCE, fetch)
+        .await
+        .expect("the owner's leaving ends the wait for a connection to it")
+        .expect_err("the copy never arrived whole");
+    assert_eq!(
+        RetryEnd::of(&failure),
+        Some(RetryEnd::MemberLeft),
+        "{failure:#}"
+    );
+    assert_eq!(nodes.owner.opened_streams(), 1);
 }
 
 #[nervix_primitives::test]

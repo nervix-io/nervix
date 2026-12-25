@@ -1795,9 +1795,10 @@ acknowledges its revision. Native conversion checks cancellation between entries
 publication; the replica's assignment token still fences installation if ownership changed.
 
 A replica task of any other state finishes the round it is in before it ends, so it still takes the
-copies a live owner is sending it. An owner that is gone holds up no stop: once membership drops it,
-every request to it ends, the opening of a copy's stream included, and a task that was told to stop
-does not wait for the owner's return, as [Liveness And
+copies a live owner is sending it, and one whose connection broke on the way once a connection to
+the owner can carry it again. An owner that is gone holds up no stop: once membership drops it,
+every request to it ends, the opening of a copy's stream and the wait for a connection to it
+included, and a task that was told to stop does not wait for the owner's return, as [Liveness And
 Deadlines](./interconnect.md#liveness-and-deadlines) describes.
 
 A replica that has to acknowledge a copy to an owner that left the cluster waits for the owner's
