@@ -1,16 +1,15 @@
 //! A partition owner's rounds against what is left of the rounds that were cut short before them,
-//! against a follower whose node runs its first graphs or comes back meanwhile, against the
-//! questions of a follower, and against a unit that restores its branches there, explored under
-//! Shuttle.
+//! against a follower whose node runs its first graphs or comes back meanwhile, and against the
+//! questions of a follower and of a unit that offers a key, explored under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The invariants that a follower keeps the table its owner brought it to, whenever the
 //!   news of a round that was cut short still reaches it, that a node which begins to run graphs or
 //!   comes back during a round never stays at an older table than its owner's, that a unit never
-//!   goes by a table older than its question about it, and that a unit tells the copy of a key it
-//!   claimed from an outdated one whenever its node can.
-//! - **Depends on.** The production owner, its rounds, the production views of both nodes, what
-//!   they tell of a unit's prior claims and the model harness's Shuttle runner.
+//!   goes by a table older than its question about it, and that a unit which takes an offered key
+//!   over and restores next finds the key in the table it goes by.
+//! - **Depends on.** The production owner, its rounds, the production views of both nodes, the
+//!   question of a unit that offers a key and the model harness's Shuttle runner.
 //! - **Must not know.** Connections, sockets, or whose request a round ended with.
 //!
 //! A round ends with the request it serves. The follower's node may only then begin with the news
@@ -24,11 +23,9 @@
 //! A node out of reach misses what the owner decides, and does not know that it does. The owner
 //! hears of its return, and a unit on that node asks before it goes by the table.
 //!
-//! A unit's stored lifecycle can name a key that a change of the partition count moves to it. When
-//! the partition got the key before the unit read that lifecycle, the unit can have claimed it. A
-//! copy whose key the partition gets later is outdated. The unit can also claim a key without a
-//! record of it, once the key's holder offers it, and the holder's node can hear of the key before
-//! the node on which the unit restores next.
+//! While the partition count changes, a unit can claim a key without a record of it, once the key's
+//! holder offers it. The holder's node can hear of the key before the node on which the claimant
+//! restores next, and a unit ends a branch that no table names.
 
 #![cfg_attr(
     nervix_lint,
@@ -49,7 +46,6 @@ use nervix_recovery::Discarded as _;
 use super::{
     super::{
         confirmation::TableAnswer,
-        prior_claims::PriorClaim,
         tests::{at, tenant},
     },
     tests::{Stored, Table, complete_table, node, owner_from, owning, served_table, service},
@@ -503,126 +499,6 @@ fn transition_into(service: &ParametrizerPartitionService) -> UnitPartitionTrans
     }
 }
 
-/// What a unit on the follower's node found out about its copy of `beta`.
-struct RestoredCopy {
-    /// Whether the node's table named the key as the unit began to read its lifecycle.
-    named_before: bool,
-    prior_claim: PriorClaim,
-}
-
-impl Way {
-    /// A unit on the follower's node restores its branches from a lifecycle that names `beta`, in
-    /// a change of the partition count that moves the key to it.
-    async fn restore_a_unit(self) -> RestoredCopy {
-        let runtime = Runtime::default();
-        let service = &self.nodes.follower;
-        runtime.install_partition_service(service);
-        let table = runtime
-            .table_of_claims(&service.subject.domain, &transition_into(service))
-            .assured("the follower holds a table of its owner from the start");
-        let named_before = service.view.load().entry(&tenant("beta")).is_some();
-        // Here the unit reads its lifecycle, while the owner can go on.
-        nervix_primitives::task::yield_now().await;
-        let at_read = table.lifecycle_read();
-        let confirmation = &service.confirmation;
-        confirmation
-            .confirm(confirmation.next_question(), || self.ask())
-            .await;
-        RestoredCopy {
-            named_before,
-            prior_claim: at_read
-                .evidence()
-                .prior_claim(&tenant("beta"), BETAS_LIFETIME),
-        }
-    }
-}
-
-/// The partition takes `beta` over while a unit restores from a lifecycle that names an outdated
-/// copy of the key. The unit's node hears of everything the owner decides, and also reads the table
-/// by itself. Unless the table named the key before the unit read its lifecycle, the unit learns
-/// that it cannot have claimed the key.
-fn a_restore_beside_the_takeover_of_its_key() {
-    shuttle::future::block_on(async {
-        let (mut owner, home) = owner_from(Stored::default(), vec![node("node-2")]);
-        let nodes = Arc::new(Nodes::new(home));
-        let way = Way {
-            nodes: nodes.clone(),
-        };
-        way.place(&mut owner, "acme", 1).await;
-        *nodes.home.owner.lock().await = Some(owner);
-
-        let restoring = nervix_primitives::task::spawn(
-            Way {
-                nodes: nodes.clone(),
-            }
-            .restore_a_unit(),
-        );
-        let reading = nervix_primitives::task::spawn({
-            let nodes = nodes.clone();
-            async move { nodes.read_table().await }
-        });
-        way.place_beside_others("beta", 2).await;
-        let restored = restoring.await.assured(MODEL_TASK_JOINS);
-        reading.await.assured(MODEL_TASK_JOINS);
-
-        let present = nodes.home.view.load_full();
-        let taken_over = present.entry(&tenant("beta"));
-        assert_eq!(
-            taken_over.map(|entry| entry.incarnation),
-            Some(BETAS_LIFETIME)
-        );
-        if !restored.named_before {
-            assert_eq!(
-                restored.prior_claim,
-                PriorClaim::Excluded,
-                "the partition had yet to take the key over as the unit read its lifecycle"
-            );
-        }
-    });
-}
-
-#[test]
-fn shuttle_a_unit_never_takes_a_key_that_comes_in_as_it_restores_for_a_claimed_one() {
-    check_interleavings(a_restore_beside_the_takeover_of_its_key);
-}
-
-/// A unit restores from a lifecycle that names `beta`, which it claimed before. Its node missed that
-/// the partition had taken the key over. It comes back while the unit restores, and reads the table
-/// by itself while the owner goes on. Whatever reaches the node first, the unit never learns that it
-/// cannot have claimed the key.
-fn a_restore_on_a_node_that_missed_the_takeover() {
-    shuttle::future::block_on(async {
-        let nodes = follower_that_missed_a_branch().await;
-        let restoring = nervix_primitives::task::spawn(
-            Way {
-                nodes: nodes.clone(),
-            }
-            .restore_a_unit(),
-        );
-        let reading = nervix_primitives::task::spawn({
-            let nodes = nodes.clone();
-            async move { nodes.read_table().await }
-        });
-        let way = Way {
-            nodes: nodes.clone(),
-        };
-        way.place_as_the_follower_returns().await;
-        let restored = restoring.await.assured(MODEL_TASK_JOINS);
-        reading.await.assured(MODEL_TASK_JOINS);
-
-        assert_eq!(
-            restored.prior_claim,
-            PriorClaim::Possible,
-            "the unit had claimed the key, and its holder may have forgotten it since"
-        );
-    });
-}
-
-#[test]
-fn shuttle_a_unit_never_gives_up_a_key_whose_takeover_its_node_missed() {
-    check_interleavings(a_restore_on_a_node_that_missed_the_takeover);
-}
-
 /// How the round about `beta` ends.
 #[derive(Clone, Copy)]
 enum RoundsEnd {
@@ -661,9 +537,9 @@ impl Nodes {
 }
 
 /// The partition takes `beta` over, and a unit on the owner's node that holds the key offers it. The
-/// unit that takes the offer stores the key it claimed, and restores from that on the follower's
-/// node, which also reads the table by itself. Whether that node learns of the key before or during
-/// the restore, the unit never learns that it cannot have claimed the key.
+/// unit that takes the offer restores its branches on the follower's node next, which also reads the
+/// table by itself. However the round about the key ended, the table names the key once the owner
+/// has answered that unit's question about it.
 fn a_restore_after_a_claim_by_an_offer(ending: RoundsEnd) {
     shuttle::future::block_on(async move {
         let (mut owner, home) = owner_from(Stored::default(), vec![node("node-2")]);
@@ -674,11 +550,18 @@ fn a_restore_after_a_claim_by_an_offer(ending: RoundsEnd) {
         way.place(&mut owner, "acme", 1).await;
         *nodes.home.owner.lock().await = Some(owner);
 
-        let moved = nervix_primitives::task::spawn({
+        let restoring = nervix_primitives::task::spawn({
             let nodes = nodes.clone();
             async move {
                 nodes.until_beta_may_be_offered().await;
-                Way { nodes }.restore_a_unit().await
+                let way = Way {
+                    nodes: nodes.clone(),
+                };
+                let confirmation = &nodes.follower.confirmation;
+                confirmation
+                    .confirm(confirmation.next_question(), || way.ask())
+                    .await;
+                nodes.follower.view.load().entry(&tenant("beta"))
             }
         });
         let reading = nervix_primitives::task::spawn({
@@ -693,23 +576,23 @@ fn a_restore_after_a_claim_by_an_offer(ending: RoundsEnd) {
                 way.place_for_a_request_that_ends(owner, "beta", 2).await;
             }
         }
-        let restored = moved.await.assured(MODEL_TASK_JOINS);
+        let named = restoring.await.assured(MODEL_TASK_JOINS);
         reading.await.assured(MODEL_TASK_JOINS);
         assert_eq!(
-            restored.prior_claim,
-            PriorClaim::Possible,
-            "the unit had claimed the key, and its holder may have forgotten it since"
+            named.map(|entry| entry.incarnation),
+            Some(BETAS_LIFETIME),
+            "the unit finds the key it took over in the table it goes by"
         );
         nodes.until_all_is_answered().await;
     });
 }
 
 #[test]
-fn shuttle_a_unit_never_gives_up_a_key_it_claimed_by_an_offer() {
+fn shuttle_a_unit_finds_the_key_it_took_from_an_offer_in_its_table() {
     check_interleavings(|| a_restore_after_a_claim_by_an_offer(RoundsEnd::Answered));
 }
 
 #[test]
-fn shuttle_a_unit_never_gives_up_an_offered_key_whose_round_was_cut_short() {
+fn shuttle_a_unit_finds_an_offered_key_in_its_table_although_its_round_was_cut_short() {
     check_interleavings(|| a_restore_after_a_claim_by_an_offer(RoundsEnd::CutShort));
 }

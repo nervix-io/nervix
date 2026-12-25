@@ -50,6 +50,7 @@ impl FinalLifecycle {
         {
             return handoff_branch_lru_snapshot(
                 runtime,
+                template,
                 previous.clone(),
                 placement,
                 live_branches,
@@ -802,7 +803,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     .assured("a unit ends fewer than 2^64 steps and builds over its lifetime");
                 match done {
                     StepDone::Checkpointed(checkpointed) => {
-                        finish_checkpoint(&instances, checkpointed);
+                        finish_checkpoint(&template, &instances, checkpointed);
                     }
                     StepDone::Prepared(prepared) => {
                         let reset_context =

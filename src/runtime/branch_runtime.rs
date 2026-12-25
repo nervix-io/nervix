@@ -2718,7 +2718,7 @@ fn checkpoint_branch_lru_snapshot<V>(
         }
     })?;
     let _publication = runtime.backup_publication(domain);
-    let mut snapshot = branch_lru_snapshot(instances)
+    let mut snapshot = branch_lru_snapshot(template, instances)
         .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
     snapshot.lineage = placement.checkpoint_lineage.current();
     runtime
@@ -2752,14 +2752,14 @@ pub(super) fn persist_branch_lru_snapshot<V>(
     let placement = branch_lru_placement(runtime, domain, template)
         .change_context(BranchLruSnapshotError::Unplaced)?;
     let _publication = runtime.backup_publication(domain);
-    let snapshot = branch_lru_snapshot(instances)?;
+    let snapshot = branch_lru_snapshot(template, instances)?;
     runtime.persist_branch_lru_snapshot(placement, snapshot)?;
     *last_persisted_lsm = lsm;
     Ok(())
 }
 
-/// Keeps the outgoing lifecycle available for rollback and makes it readable by the successor.
-/// A unit still restoring already has its lifecycle at the previous identity.
+/// Keeps the outgoing lifecycle of `template`'s unit available for rollback and makes it readable
+/// by the successor. A unit still restoring already has its lifecycle at the previous identity.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -2769,6 +2769,7 @@ pub(super) fn persist_branch_lru_snapshot<V>(
 )]
 pub(super) fn handoff_branch_lru_snapshot<V>(
     runtime: &Runtime,
+    template: &BranchTemplate,
     previous: RuntimeStatePlacement,
     replacement: RuntimeStatePlacement,
     live_branches: Option<&BranchRegistry<Option<BranchKey>, V>>,
@@ -2782,18 +2783,22 @@ pub(super) fn handoff_branch_lru_snapshot<V>(
         return Ok(());
     }
     let _publication = runtime.backup_publication(&previous.domain);
-    let snapshot = branch_lru_snapshot(instances)?;
+    let snapshot = branch_lru_snapshot(template, instances)?;
     runtime.persist_branch_lru_snapshot(previous, snapshot.clone())?;
     runtime.persist_branch_lru_snapshot(replacement, snapshot)
 }
 
+/// The lifecycle that `instances` form in the unit that runs `template`.
 fn branch_lru_snapshot<V>(
+    template: &BranchTemplate,
     instances: &BranchRegistry<Option<BranchKey>, V>,
 ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchLruSnapshotError> {
+    let payload =
+        encode_branch_lru_snapshot(&instances.snapshot_entries(), template.transition_epoch())?;
     Ok(PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm: instances.version(),
-        payload: encode_branch_lru_snapshot(&instances.snapshot_entries())?,
+        payload,
     })
 }
 
@@ -2816,7 +2821,7 @@ pub(super) fn publish_branch_lru_snapshot<V>(
     let placement = branch_lru_placement(runtime, domain, template)
         .change_context(BranchLruSnapshotError::Unplaced)?;
     let _publication = runtime.backup_publication(domain);
-    let snapshot = branch_lru_snapshot(instances)?;
+    let snapshot = branch_lru_snapshot(template, instances)?;
     runtime.publish_branch_lru_snapshot(placement, snapshot);
     Ok(())
 }

@@ -305,33 +305,6 @@ impl Runtime {
         );
         self.install_test_partition_service(subject, Some(registry), owner)
     }
-
-    /// Installs `partition` anew with the table of its owner that names `branches`, as a node does
-    /// once one plan gave the partition to another owner and the next one gave it back.
-    #[cfg(feature = "testing")]
-    pub(in crate::runtime) fn install_test_branch_partition_anew(
-        &self,
-        partition: &TestBranchPartition,
-        branches: impl IntoIterator<Item = (BranchKey, u64)>,
-    ) -> TestBranchPartition {
-        let former = &partition.service;
-        let generation = former
-            .generation
-            .checked_add(1)
-            .assured("a test installs a partition a handful of times");
-        let service = ParametrizerPartitionService::new(
-            former.subject.clone(),
-            None,
-            former.scheduled_owner.clone(),
-            former.partitioning,
-            generation,
-            Default::default(),
-        );
-        let next = TestBranchPartition { service };
-        next.replace(1, branches);
-        self.install_partition_service(&next.service);
-        next
-    }
 }
 
 /// One node that applies the test domain's schedules as the control plane does.
@@ -379,6 +352,25 @@ impl TestNode {
         for service in &self.runtime.inner.parametrizer_partitions {
             drop(service.maintenance.lock().take());
         }
+    }
+
+    /// Ends the owner of partition `unit`, as the end of this node's process does. The node keeps
+    /// the registry the owner stored.
+    pub(super) async fn stop_partition(&self, unit: Unit) {
+        let partition = partition_key(&self.service(unit).subject);
+        self.runtime
+            .retire_parametrizer_partition_service(&partition, true)
+            .await;
+    }
+
+    /// Starts the partitions of `scheduled` that this node does not run.
+    pub(super) async fn start_partitions(&self, scheduled: &ScheduledDomain) {
+        let revision = ExecutionRevision::from_scheduled(scheduled)
+            .assured("the test schedule forms a complete revision");
+        self.runtime
+            .install_parametrizer_partitions(&domain("default"), &revision, &local())
+            .await
+            .assured("the node installs its partitions");
     }
 
     /// Ends the services this node kept for nodes still running the revision before the applied one,

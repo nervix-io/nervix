@@ -156,6 +156,22 @@ impl UnitPartitionTransition {
         !self.misplaces(key) && self.may_lie_elsewhere(key)
     }
 
+    /// Whether a list that names `key` was stored before this unit can have claimed the key, which
+    /// the change of the count moves here. `stored_during` is the transition the unit took part in
+    /// as it stored the list.
+    ///
+    /// The unit stores a list during this transition once it claimed the key. An older one names
+    /// the key only because the unit had it before an earlier change. The key's newest state then
+    /// lies in the unit that the previous count placed the key in, which forgets it only once every
+    /// replica of this unit has a list that names the claimed key.
+    pub(super) fn is_listed_before_its_claim(
+        &self,
+        key: &Option<BranchKey>,
+        stored_during: Option<PartitionEpochNumber>,
+    ) -> bool {
+        stored_during != Some(self.epoch) && self.moves_here(key)
+    }
+
     /// Whether the handle `key` by itself shows that the key belongs to this unit in the epoch. A
     /// count that computes a key's place does so from any handle of the key. Where the external
     /// producer decides it, only the handle of a record from this epoch tells.

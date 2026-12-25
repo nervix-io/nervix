@@ -592,7 +592,9 @@ Keys then move one at a time, when they are needed:
 - The holder keeps its copy until every replica of the claimant has the key too, which takes a
   second or two with the default settings and holds up no record. Only then does the claimant tell
   the holder to **forget** the key. So the key also survives when the claimant's server is lost for
-  good right after the move. The holder confirms that it forgot the key only once it has saved that
+  good right after the move. A graph node that has a key's state already keeps it as well when only
+  the server of the key's parametrizer partition is lost: the partition takes the key over again
+  from its former partition. The holder confirms that it forgot the key only once it has saved that
   as well, so its server never comes back with an outdated copy that nobody asks for any more. The
   copies other nodes keep for the holder go with its next regular save, as when any other branch
   ends, and not with the save the confirmation waits for. A holder that is itself being moved to

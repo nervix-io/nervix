@@ -151,9 +151,12 @@ state](./data-plane-concurrency.md#periodically-snapshotted-branch-state).
 
 A branch that is created reads the newest snapshot of its placement before it admits any work: the
 newest on the node's own storage, which is also where a planned handoff or a forced recovery left
-the copy it transferred. The snapshot is decoded as a charged job behind the node's data-path semaphore; its revision must be the revision it was
-stored under, and its tensors must have exactly the declared shapes. The branch then compares the
-snapshot's incarnation with its own:
+the copy it transferred. The snapshot is decoded as a charged job behind the node's data-path
+semaphore; its revision must not be greater than the revision it is stored under, and its tensors
+must have exactly the declared shapes. The two revisions differ when the branch's partition took the
+snapshot over from another partition and [stored it under a greater
+one](./data-plane-concurrency.md#checkpoint-replication). The branch then compares the snapshot's
+incarnation with its own:
 
 - the same incarnation: the branch continues from the restored generation;
 - an earlier incarnation: the branch starts from `INITIALIZE`, and the generation is withdrawn by

@@ -347,6 +347,12 @@ impl RelayPartitioning {
         }
     }
 
+    /// Whether the declared partition count gives `key` to another unit than `unit`. The external
+    /// producer of an inherited parametrizer places its keys, so no count declares their unit.
+    pub(super) fn declares_outside(self, unit: Unit, key: &Option<BranchKey>) -> bool {
+        !self.is_inherited() && self.places_outside(unit, key)
+    }
+
     /// The unit that owns the branch `key` names. A relay divided into partitions has a concrete
     /// key on every batch, so an absent key there is refused rather than given a unit.
     pub(crate) fn unit_of(

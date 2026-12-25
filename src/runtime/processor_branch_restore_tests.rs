@@ -9,8 +9,8 @@ use std::{
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use nervix_models::{
-    CommandExecutionReference, ModelKind, ModelName, ParametrizerName, ParseAsType, RelayName,
-    WasmStateResetReason, WasmStateResetScope,
+    CommandExecutionReference, ModelKind, ModelName, ParametrizerName, ParseAsType,
+    PartitionEpochNumber, RelayName, WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::{
     publication::ArcSwap,
@@ -271,9 +271,24 @@ impl OpenWindowFixture {
     }
 
     /// Store what a node writes before it stops: the processor's branch lifecycle at revision
-    /// `lsm`, naming every branch with its lifetime, and the window each branch has open.
+    /// `lsm`, naming every branch with its lifetime, and the window each branch has open. The unit
+    /// stores the lifecycle in the partition transition its template takes part in.
     async fn store_checkpoints(
         &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        lsm: u64,
+        branches: &[OpenBranch],
+    ) {
+        let transition = self.template.transition_epoch();
+        self.store_checkpoints_during(transition, runtime, domain, lsm, branches)
+            .await;
+    }
+
+    /// The same for a unit that took part in `transition` as it stored its lifecycle.
+    async fn store_checkpoints_during(
+        &self,
+        transition: Option<PartitionEpochNumber>,
         runtime: &Runtime,
         domain: &DomainName,
         lsm: u64,
@@ -288,8 +303,8 @@ impl OpenWindowFixture {
             });
             self.store_window(runtime, domain, 1, branch).await;
         }
-        let lifecycle =
-            encode_branch_lru_snapshot(&lifetimes).expect("a current branch lifecycle encodes");
+        let lifecycle = encode_branch_lru_snapshot(&lifetimes, transition)
+            .expect("a current branch lifecycle encodes");
         let placement = branch_lru_placement(runtime, domain, &self.template)
             .expect("the window processor's lifecycle is placed");
         runtime
@@ -805,7 +820,7 @@ async fn a_retired_transition_runs_the_input_its_processor_unit_parked() {
     // Unit 5 of a parametrizer growing from four partitions to eight: four placed `beta` in unit 1.
     let transition = partition_claims::UnitPartitionTransition {
         parametrizer: named::<ParametrizerName>("by_tenant"),
-        epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
+        epoch: PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(partitions(8)),
         previous: RelayPartitioning::of_partitions(partitions(4)),
         unit,
@@ -910,7 +925,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
     // Unit 5 of a parametrizer growing from four partitions to eight: four placed `beta` in unit 1.
     let transition = partition_claims::UnitPartitionTransition {
         parametrizer: named::<ParametrizerName>("by_tenant"),
-        epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
+        epoch: PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(partitions(8)),
         previous: RelayPartitioning::of_partitions(partitions(4)),
         unit,
@@ -1093,7 +1108,7 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
     };
     let transition = partition_claims::UnitPartitionTransition {
         parametrizer: named::<ParametrizerName>("by_tenant"),
-        epoch: nervix_models::PartitionEpochNumber::FIRST.next(),
+        epoch: PartitionEpochNumber::FIRST.next(),
         current: RelayPartitioning::of_partitions(partitions(8)),
         previous: RelayPartitioning::of_partitions(partitions(4)),
         unit,
@@ -1510,7 +1525,8 @@ async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
             incarnation,
         });
     }
-    let stale = encode_branch_lru_snapshot(&former).expect("a current branch lifecycle encodes");
+    let stale =
+        encode_branch_lru_snapshot(&former, None).expect("a current branch lifecycle encodes");
     let lifecycle = branch_lru_placement(&runtime, &domain, &fixture.template)
         .expect("the window processor's lifecycle is placed");
     runtime
@@ -1675,11 +1691,14 @@ async fn a_stale_branch_list_leaves_the_present_branchs_window_alone() {
             }],
         )
         .await;
-    let stale = encode_branch_lru_snapshot(&[BranchSnapshotEntry {
-        key: acme.clone(),
-        last_ingestion: Timestamp::from_unix_nanos(1_000),
-        incarnation: REPLACED,
-    }])
+    let stale = encode_branch_lru_snapshot(
+        &[BranchSnapshotEntry {
+            key: acme.clone(),
+            last_ingestion: Timestamp::from_unix_nanos(1_000),
+            incarnation: REPLACED,
+        }],
+        None,
+    )
     .expect("a current branch lifecycle encodes");
     let lifecycle = branch_lru_placement(&runtime, &domain, &fixture.template)
         .expect("the window processor's lifecycle is placed");

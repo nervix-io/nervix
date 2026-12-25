@@ -10,21 +10,19 @@
 //!   lists that decide about the restored branches are asked about them; and what a failed attempt
 //!   waits for before the next one.
 //! - **Depends on.** Planned processor templates, processor branch startup, the runtime's
-//!   restorable branch lifecycle, the confirmation of its branch lists, what the unit's partition
-//!   tells of the keys the unit can have claimed, the bounded executor's capacity waits and the
-//!   runtime's announcements of published state assignments and installed branch lifecycles.
+//!   restorable branch lifecycle with the partition transition it was stored in, the confirmation of
+//!   the unit's branch lists, the bounded executor's capacity waits and the runtime's announcements
+//!   of published state assignments and installed branch lifecycles.
 //! - **Must not know.** Plexus text, control-plane transactions, consensus, or connector protocols.
 //!
 //! An attempt that fails because what it reads has not arrived on this node yet waits for it: a
-//! state identity for the next published state assignment, the lifecycle of handed-over branches
-//! for the next lifecycle this node installs, and whether a unit can have claimed a key that a
-//! change of the partition count moved to it for the word of its partition's owner. Each attempt
-//! subscribes to the first two before it reads anything, so one that arrives while the attempt runs
-//! starts the next one, and the owner's word stays known. Any other failure, such as a checkpoint
-//! that does not decode or a window larger than its whole memory class, fails the same way however
-//! often it is tried: the restore makes no further attempt on this node, and its branches stay
-//! pending for a successor to restore. A node database that cannot be read stops the node where the
-//! read fails, so no attempt sees that failure.
+//! state identity for the next published state assignment, and the lifecycle of handed-over branches
+//! for the next lifecycle this node installs. Each attempt subscribes to both before it reads
+//! anything, so one that arrives while the attempt runs starts the next one. Any other failure,
+//! such as a checkpoint that does not decode or a window larger than its whole memory class, fails
+//! the same way however often it is tried: the restore makes no further attempt on this node, and
+//! its branches stay pending for a successor to restore. A node database that cannot be read stops
+//! the node where the read fails, so no attempt sees that failure.
 
 #![cfg_attr(
     nervix_lint,
@@ -44,8 +42,6 @@ use nervix_execution::CapacityWaits;
 
 use super::{
     capacity_attempt::CapacityAttempt,
-    parametrizer_partition::{PriorClaim, TableAtRead, TableBeforeRead},
-    partition_claims::UnitPartitionTransition,
     reorderer::held_copy::{report_continued_branches, report_lost_branches},
     *,
 };
@@ -78,8 +74,6 @@ enum NextAttempt {
     Running(RestoreAnnouncements),
     /// Once this announcement, which ends the cause the last attempt failed on, changes.
     Awaiting(watch::Receiver<u64>),
-    /// Once the unit's partition tells whether the unit can have claimed every key it names.
-    AwaitingOwner(Arc<TableAtRead>),
     /// Never on this node: the last attempt failed on a cause nothing announces the end of.
     Failed,
 }
@@ -97,9 +91,6 @@ struct AskedLists {
     /// The lifecycle the restore had read before it asked. Another one can name other branches, so
     /// an attempt that reads another one asks anew.
     lifecycle: nervix_models::CheckpointRevision,
-    /// What tells which keys the unit can have claimed by then, while a partition transition moves
-    /// keys to it and this node knows the table of its partition.
-    claims: Option<Arc<TableAtRead>>,
     confirmation: ListConfirmation,
 }
 
@@ -190,7 +181,6 @@ impl PendingProcessorBranchRestore {
                     std::future::pending::<()>().await;
                 }
             }
-            NextAttempt::AwaitingOwner(claims) => claims.until_answered().await,
             NextAttempt::Due | NextAttempt::Running(_) | NextAttempt::Failed => {
                 std::future::pending::<()>().await;
             }
@@ -258,11 +248,6 @@ impl PendingProcessorBranchRestore {
         template: &BranchTemplate,
     ) -> error_stack::Result<Option<RestorePlan>, ProcessorBranchTaskError> {
         let runtime = &context.runtime_handle;
-        // Taken before the lifecycle is read: the partition can take a key over meanwhile.
-        let table = match &template.partition_transition {
-            Some(transition) => runtime.table_of_claims(&context.domain, transition),
-            None => None,
-        };
         let placement = branch_lru_placement(runtime, &context.domain, template)
             .change_context(ProcessorBranchTaskError::ReadLruSnapshot)?;
         let lifecycle = runtime
@@ -273,27 +258,23 @@ impl PendingProcessorBranchRestore {
                 let Some(lifecycle) = lifecycle else {
                     return Ok(None);
                 };
-                let mut lifetimes = lifecycle
-                    .branches()
+                let StoredLifecycle {
+                    branches: mut lifetimes,
+                    transition: stored_during,
+                } = lifecycle
+                    .stored()
                     .change_context(ProcessorBranchTaskError::DecodeLruSnapshot)?;
                 let named = lifetimes.len();
-                lifetimes.retain(|lifetime| !template.has_moved_away(&lifetime.key));
+                lifetimes.retain(|lifetime| !template.has_moved_away(&lifetime.key, stored_during));
                 let moved_away = named
                     .checked_sub(lifetimes.len())
                     .assured("retaining some of the branches leaves no more than there were");
-                let mut plan = RestorePlan {
+                let plan = RestorePlan {
                     lifecycle,
                     lifetimes,
                     moved_away,
                 };
-                let claims = self.ask_about_lists(context, template, &plan, table);
-                if let (Some(transition), Some(claims)) =
-                    (template.partition_transition.as_ref(), claims)
-                    && let Err(error) = plan.leave_out_unclaimed(transition, &claims)
-                {
-                    self.next = NextAttempt::AwaitingOwner(claims);
-                    return Err(error);
-                }
+                self.ask_about_lists(context, template, &plan);
                 Ok(Some(plan))
             }
             ProcessorBranchRestoreSource::Handoffs(handoffs) => {
@@ -324,17 +305,14 @@ impl PendingProcessorBranchRestore {
                     lifetimes,
                     moved_away: 0,
                 };
-                // The unit had every one of these branches, so no table has to tell that.
-                self.ask_about_lists(context, template, &plan, None);
+                self.ask_about_lists(context, template, &plan);
                 Ok(Some(plan))
             }
         }
     }
 
     /// Asks the owners of the lists that decide about the branches of `plan` whether the lists this
-    /// node knows still are theirs, unless an earlier attempt asked for the same lifecycle. Returns
-    /// what tells which of the keys that a partition transition moves to the unit it can have
-    /// claimed, by the `table` this node held before the unit read the lifecycle.
+    /// node knows still are theirs, unless an earlier attempt asked for the same lifecycle.
     ///
     /// The question comes after the lifecycle was read: whatever that names began before, so the
     /// answers cover it.
@@ -343,19 +321,19 @@ impl PendingProcessorBranchRestore {
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
         plan: &RestorePlan,
-        table: Option<TableBeforeRead>,
-    ) -> Option<Arc<TableAtRead>> {
-        let parametrizer = template.parametrizer.as_ref()?;
+    ) {
+        let Some(parametrizer) = template.parametrizer.as_ref() else {
+            return;
+        };
         if plan.lifetimes.is_empty() {
-            return None;
+            return;
         }
         let lifecycle = plan.lifecycle.revision();
         if let Some(asked) = &self.asked
             && asked.lifecycle == lifecycle
         {
-            return asked.claims.clone();
+            return;
         }
-        let claims = table.map(|table| Arc::new(table.lifecycle_read()));
         let confirmation = ListConfirmation::ask(
             &context.runtime_handle,
             &context.domain,
@@ -365,10 +343,8 @@ impl PendingProcessorBranchRestore {
         );
         self.asked = Some(AskedLists {
             lifecycle,
-            claims: claims.clone(),
             confirmation,
         });
-        claims
     }
 
     /// Install every branch `attempt` built into `instances` and release the lifecycle that names
@@ -475,8 +451,6 @@ impl PendingProcessorBranchRestore {
     fn failed(&mut self, error: &Report<ProcessorBranchTaskError>) {
         self.next = match std::mem::replace(&mut self.next, NextAttempt::Failed) {
             NextAttempt::Running(announcements) => announcements.awaited_after(error),
-            // The attempt found that only the partition's owner can end its cause.
-            NextAttempt::AwaitingOwner(claims) => NextAttempt::AwaitingOwner(claims),
             NextAttempt::Due | NextAttempt::Awaiting(_) | NextAttempt::Failed => {
                 NextAttempt::Failed
             }
@@ -502,47 +476,6 @@ impl RestoreAnnouncements {
 }
 
 impl RestorePlan {
-    /// Leave out every branch of a key that `transition` moves to this unit and that the unit
-    /// cannot have claimed yet, by what `claims` tells. The lifecycle is older than that move: the
-    /// key's newest state lies in the unit that holds it, and the key's next input claims it from
-    /// there.
-    ///
-    /// Fails, and leaves the plan unusable, while the owner of the unit's partition has yet to tell
-    /// about one of the keys. Input that ran on an outdated branch would have the holder forget the
-    /// newest state.
-    fn leave_out_unclaimed(
-        &mut self,
-        transition: &UnitPartitionTransition,
-        claims: &TableAtRead,
-    ) -> error_stack::Result<(), ProcessorBranchTaskError> {
-        let evidence = claims.evidence();
-        let named = std::mem::take(&mut self.lifetimes);
-        self.lifetimes.reserve(named.len());
-        for lifetime in named {
-            let claim = match &lifetime.key {
-                Some(key) if transition.moves_here(&lifetime.key) => {
-                    evidence.prior_claim(key, lifetime.incarnation)
-                }
-                Some(_) | None => PriorClaim::Possible,
-            };
-            match claim {
-                PriorClaim::Possible => self.lifetimes.push(lifetime),
-                PriorClaim::Excluded => {
-                    self.moved_away = self
-                        .moved_away
-                        .checked_add(1)
-                        .assured("a plan leaves out at most the branches its lifecycle names");
-                }
-                PriorClaim::Unanswered => {
-                    return Err(Report::new(ProcessorBranchTaskError::ClaimUnanswered {
-                        branch: BranchScope::from(&lifetime.key),
-                    }));
-                }
-            }
-        }
-        Ok(())
-    }
-
     /// Build every branch the plan names under the lifetime it resumes, opening its retained state
     /// on `executor` and waiting for a permit or for room in a full class rather than being
     /// refused.

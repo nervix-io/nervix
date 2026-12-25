@@ -539,11 +539,14 @@ async fn a_forget_of_a_key_the_holder_lacks_waits_for_a_stored_list_that_lacks_i
     let held_in_memory = PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm: 6,
-        payload: encode_branch_lru_snapshot(&[BranchSnapshotEntry {
-            key: Some(gamma.clone()),
-            last_ingestion: Timestamp::from_unix_nanos(1_000),
-            incarnation: 4,
-        }])
+        payload: encode_branch_lru_snapshot(
+            &[BranchSnapshotEntry {
+                key: Some(gamma.clone()),
+                last_ingestion: Timestamp::from_unix_nanos(1_000),
+                incarnation: 4,
+            }],
+            None,
+        )
         .expect("the list encodes"),
     };
     unit.runtime

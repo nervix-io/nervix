@@ -879,6 +879,7 @@ async fn a_replica_keeps_its_copy_of_a_forgotten_branch_until_the_owners_next_re
         replica.branch_lru.clone(),
         without_forgotten.lsm,
         decode_branch_lru_snapshot(&without_forgotten.payload).expect("the lifecycle decodes"),
+        None,
         LifecycleReach::Node,
     );
     let saved = save.until_ended().await;

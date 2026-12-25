@@ -117,7 +117,7 @@ fn project_checkpoint(
             .change_context(OwnershipHandoffError::IngestorUnitLayout)?
         }
         RuntimeStateKind::BranchLru if source_index % selection.count == index => snapshot.payload,
-        RuntimeStateKind::BranchLru => encode_branch_lru_snapshot(&[])
+        RuntimeStateKind::BranchLru => encode_branch_lru_snapshot(&[], None)
             .change_context(OwnershipHandoffError::IngestorUnitLayout)?,
         _ => return Err(refuse(IngestorUnitLayoutError::Component)),
     };
@@ -719,7 +719,7 @@ fn merge_checkpoints(
         ),
         (
             RuntimeState::BranchLru { schema },
-            encode_branch_lru_snapshot(&branches)
+            encode_branch_lru_snapshot(&branches, None)
                 .change_context(OwnershipHandoffError::IngestorUnitLayout)?,
         ),
     ];

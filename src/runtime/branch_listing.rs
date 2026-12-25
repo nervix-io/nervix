@@ -134,8 +134,9 @@ impl ContinuedCopy {
 /// it read which branches it restores. Whatever a list says later comes from its owner by then, and
 /// so does the word that another branch began.
 ///
-/// The list of the unit's own partition decides about the unit's own keys whether or not another
-/// partition's owner answers.
+/// The list of the unit's own partition decides about every one of the unit's own keys that it names
+/// whether or not another partition's owner answers. One it does not name can still be on its way
+/// from the partition that has given it away, so the lists of the others decide about it too.
 #[derive(Debug)]
 pub(super) struct ListConfirmation {
     /// The list of the unit's own partition.
@@ -282,9 +283,10 @@ impl ListQuestion {
 pub(super) enum ListedLifetime {
     /// A list names it.
     Named,
-    /// The list that decides about the key names another lifetime of it, or none.
+    /// Its own list names another lifetime of the key, or no list that decides about the key names
+    /// one.
     Unnamed,
-    /// This node does not know that list yet, or its owner has yet to confirm it.
+    /// This node does not know one of those lists yet, or its owner has yet to confirm it.
     Unknown,
 }
 
@@ -357,6 +359,13 @@ impl<'a> UnitBranchLists<'a> {
 
     /// What the lists say about the lifetime `incarnation` of `key`. Nothing lists the one branch
     /// of unparametrized work, and nothing removes it.
+    ///
+    /// The list of the unit's own partition decides about every key it names. While the partition
+    /// count changes, a key that it does not name can still go on in another partition. The key's
+    /// former partition keeps it until every replica of the new one has it. When the new
+    /// partition's owner is lost before that, its successor's list lacks the key until it has taken
+    /// the key over again. The unit that claimed the key's state, and whose holder may have
+    /// forgotten it since, keeps it meanwhile. An eviction leaves the key in no list.
     pub(super) fn find(&self, key: &Option<BranchKey>, incarnation: u64) -> ListedLifetime {
         let Some(branch) = key else {
             return ListedLifetime::Named;
@@ -396,15 +405,19 @@ impl<'a> UnitBranchLists<'a> {
                 ListedLifetime::Unnamed
             };
         }
-        // The owner can move the lifetime to another partition before that partition's processor
-        // claims the state. The lifetime goes on while any published owner view still holds it,
-        // including a draining old view. An eviction has no such owner.
         let Some(transition) = self.transition else {
             return ListedLifetime::Unnamed;
         };
-        if own_key {
+        if own_key && !transition.may_lie_elsewhere(key) {
+            // Both counts place the key here, so no other partition has it.
             return ListedLifetime::Unnamed;
         }
+        if !self.every_list_decides {
+            return ListedLifetime::Unknown;
+        }
+        // A partition can take the lifetime over before its processor units claim their state, and
+        // its owner can be lost right after them. The lifetime goes on while any published owner
+        // view still holds it, including a draining old view. An eviction leaves it in none.
         let held = self.runtime.branch_partition_views_hold_incarnation(
             self.domain,
             self.parametrizer,

@@ -101,7 +101,9 @@ impl ReplicatedInferencerState {
                     let snapshot =
                         Snapshot::decode(initial.payload, limit.min(snapshot_bytes), cancellation)
                             .change_context(RuntimePersistenceError::InferencerSnapshot)?;
-                    if snapshot.revision != revision {
+                    // A snapshot states the revision it was published at. A unit that takes it
+                    // over from another unit can keep it under a greater one.
+                    if snapshot.revision > revision {
                         return Err(Report::new(RuntimePersistenceError::InferencerSnapshot));
                     }
                     let Some(branch) = snapshot.branch else {

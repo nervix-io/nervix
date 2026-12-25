@@ -100,7 +100,9 @@ impl CapturedInferencer {
             .inspect(charge, move |bytes, charge, cancellation| {
                 let snapshot = Snapshot::decode(bytes.to_vec(), limit, cancellation)
                     .change_context(SnapshotStagingError::Read)?;
-                if snapshot.revision != opened.revision {
+                // A snapshot states the revision it was published at. A unit that took it over
+                // from another unit can keep it under a greater one.
+                if snapshot.revision > opened.revision {
                     return Err(Report::new(SnapshotStagingError::Read));
                 }
                 Ok::<_, Report<SnapshotStagingError>>((snapshot, charge))
@@ -114,7 +116,7 @@ impl CapturedInferencer {
             .change_context(SnapshotStagingError::Admission)?;
         drop(excess);
         Ok(Some(Self {
-            revision: snapshot.revision,
+            revision: opened.revision,
             source: Source::Stored(branch),
             charge: Some(retained),
         }))

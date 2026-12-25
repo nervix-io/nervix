@@ -162,7 +162,10 @@ impl Runtime {
             .read_prepared_copy(&list, &copy)
             .await
             .change_context(OwnershipHandoffError::Persistence)?;
-        let mut branches = decode_branch_lru_snapshot(&snapshot.payload)
+        let StoredLifecycle {
+            mut branches,
+            transition: stored_during,
+        } = StoredLifecycle::decode(&snapshot.payload)
             .map_err(|error| OwnershipHandoffError::state(error.to_string()))?;
         drop(snapshot);
         drop(charge);
@@ -233,22 +236,28 @@ impl Runtime {
                  parametrizer's partition count changes, so the unit takes them over again from \
                  the units that still hold them, and a branch that no unit holds begins anew"
             );
-            self.shortened_lifecycle(&list, &copy, &branches).await?
+            let shortened = StoredLifecycle {
+                branches,
+                transition: stored_during,
+            };
+            self.shortened_lifecycle(&list, &copy, &shortened).await?
         };
         checkpoints.push((list, copy));
         Ok(checkpoints)
     }
 
-    /// The list of a unit's branches that follows `copy` and names `branches` alone, which are some
-    /// of those `copy` names.
+    /// Writes `shortened`, which names some of the branches `copy` names, as the list of a unit's
+    /// branches that follows `copy`.
     ///
     /// It takes the next revision, because other nodes hold `copy` under its own. Two different
     /// lists of one revision would pass for a conflict in a later recovery, which trusts neither.
+    /// The unit stored it in the partition transition it stored `copy` in: that decides which of
+    /// the keys that are moving in the unit has claimed.
     async fn shortened_lifecycle(
         &self,
         list: &RuntimeStatePlacement,
         copy: &HeldCopy,
-        branches: &[BranchSnapshotEntry<Option<BranchKey>>],
+        shortened: &StoredLifecycle,
     ) -> OwnershipHandoffResult<HeldCopy> {
         let store = self.inner.state_store.as_ref().ok_or_else(|| {
             OwnershipHandoffError::participant("this node has no state store to prepare into")
@@ -267,7 +276,7 @@ impl Runtime {
                 .lsm
                 .checked_add(1)
                 .assured("a unit saves the list of its branches fewer than 2^64 times"),
-            payload: encode_branch_lru_snapshot(branches)
+            payload: encode_branch_lru_snapshot(&shortened.branches, shortened.transition)
                 .map_err(|error| OwnershipHandoffError::state(error.to_string()))?,
         };
         store

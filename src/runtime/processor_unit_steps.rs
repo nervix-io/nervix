@@ -433,10 +433,14 @@ pub(super) fn start_checkpoint(
 
 /// Answers a checkpoint whose visit ended with the branch lifecycle it captured. Nothing changed
 /// the unit's branches while the visit ran.
-pub(super) fn finish_checkpoint(instances: &ProcessorBranches, checkpointed: Checkpointed) {
+pub(super) fn finish_checkpoint(
+    template: &BranchTemplate,
+    instances: &ProcessorBranches,
+    checkpointed: Checkpointed,
+) {
     let Checkpointed { response, visited } = checkpointed;
     let result = match visited {
-        Ok(()) => checkpointed_lifecycle(instances),
+        Ok(()) => checkpointed_lifecycle(template, instances),
         Err(error) => Err(error),
     };
     response
@@ -445,10 +449,12 @@ pub(super) fn finish_checkpoint(instances: &ProcessorBranches, checkpointed: Che
 }
 
 fn checkpointed_lifecycle(
+    template: &BranchTemplate,
     instances: &ProcessorBranches,
 ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
-    let payload = encode_branch_lru_snapshot(&instances.snapshot_entries())
-        .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
+    let payload =
+        encode_branch_lru_snapshot(&instances.snapshot_entries(), template.transition_epoch())
+            .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
     Ok(PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm: instances.version(),

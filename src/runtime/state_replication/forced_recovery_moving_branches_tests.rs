@@ -5,7 +5,8 @@
 //! - **Owns.** What a server that takes over a lost deduplicator's unit prepares for each branch the
 //!   unit's list names while the parametrizer's partition count changes, and what it reports as
 //!   reset: for a branch that keeps its place, one that was moving in, one whose copies cannot be
-//!   used, and one in no change at all.
+//!   used, and one in no change at all. Also that the list it prepares keeps the change the lost
+//!   server stored it in.
 //! - **Depends on.** The production recovery of a unit, the state store, a connection to another
 //!   replica and the runtime's test fixtures.
 //! - **Must not know.** Schedule planning, how a claim finds a branch's former unit, or connectors.
@@ -25,8 +26,8 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     AckMode, CreateDeduplicator, ErrorArms, FlushPolicy, NodeParametrization,
-    ParametrizerPartitionEpoch, ProcessorInputs, ProcessorOutputs, ResolvedParametrizerPartitions,
-    Unit,
+    ParametrizerPartitionEpoch, PartitionEpochNumber, ProcessorInputs, ProcessorOutputs,
+    ResolvedParametrizerPartitions, Timestamp, Unit,
 };
 use nonzero_ext::nonzero;
 use tempfile::{TempDir, tempdir};
@@ -34,11 +35,14 @@ use tempfile::{TempDir, tempdir};
 use super::*;
 use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_teardown_ceiling},
-    runtime::test_fixtures::{
-        attach_loopback_cluster_over, branch_lifecycle_snapshot, connect_transports, domain,
-        inherited_tenant_key, install_test_domain_revision, install_unpaced_test_domain, named,
-        string_branch_key, test_key_declaration, test_repartitioning_revision, test_tenant_relay,
-        with_inherit_all,
+    runtime::{
+        BranchSnapshotEntry,
+        test_fixtures::{
+            attach_loopback_cluster_over, connect_transports, domain, inherited_tenant_key,
+            install_test_domain_revision, install_unpaced_test_domain, named, string_branch_key,
+            test_key_declaration, test_repartitioning_revision, test_tenant_relay,
+            with_inherit_all,
+        },
     },
 };
 
@@ -107,6 +111,9 @@ struct TakeOver {
     transport: Transport,
     authority: TestCertificateAuthority,
     request: PrepareForcedOwnershipRecoveryRequest,
+    /// The change of the partition count the schedule is in. The lost server stored the unit's list
+    /// in it.
+    change: Option<PartitionEpochNumber>,
     _directory: TempDir,
 }
 
@@ -197,6 +204,7 @@ impl TakeOver {
             transport,
             authority,
             request,
+            change: epoch.transition.as_ref().map(|_| epoch.number),
             _directory: directory,
         };
         // Its metrics are complete, so whatever a test finds reset belongs to its branches.
@@ -238,13 +246,18 @@ impl TakeOver {
 
     /// The server stored the unit's list, which names `tenants`.
     fn has_list_of(&self, tenants: &[&BranchKey]) {
-        let mut named = Vec::new();
+        let mut listed = Vec::new();
         for tenant in tenants {
-            named.push(Some((*tenant).clone()));
+            listed.push(BranchSnapshotEntry {
+                key: Some((*tenant).clone()),
+                last_ingestion: Timestamp::from_unix_nanos(1),
+                incarnation: 1,
+            });
         }
-        let list = branch_lifecycle_snapshot(LISTED, &named);
+        let list = encode_branch_lru_snapshot(&listed, self.change)
+            .expect("a current list of branches encodes");
         let placement = self.placement(RuntimeStateKind::BranchLru, None);
-        self.store(&placement, list.lsm, &list.payload);
+        self.store(&placement, LISTED, &list);
     }
 
     /// The server stored the state of `tenant`.
@@ -322,9 +335,14 @@ impl TakeOver {
                         "the list keeps the revision it is held as"
                     );
                     prepared.list = list.lsm;
-                    for branch in decode_branch_lru_snapshot(&list.payload)
-                        .expect("the prepared list decodes")
-                    {
+                    let list =
+                        StoredLifecycle::decode(&list.payload).expect("the prepared list decodes");
+                    assert_eq!(
+                        list.transition, self.change,
+                        "the change the list was stored in tells which moving branches the unit \
+                         has claimed"
+                    );
+                    for branch in list.branches {
                         let tenant = branch.key.expect("the list names tenants alone");
                         prepared.listed.push(tenant.as_str().to_owned());
                     }

@@ -115,6 +115,14 @@ impl RestorableBranchLifecycle {
     {
         decode_branch_lru_snapshot(&self.snapshot.payload)
     }
+
+    /// What the unit stored: the branches the lifecycle names, and the partition transition it
+    /// was stored in.
+    pub(in crate::runtime) fn stored(
+        &self,
+    ) -> error_stack::Result<StoredLifecycle, BranchLruSnapshotError> {
+        StoredLifecycle::decode(&self.snapshot.payload)
+    }
 }
 
 mod forced_recovery;
@@ -756,7 +764,7 @@ impl Runtime {
             }
             RuntimeStateKind::MaterializedRelay => empty_sealed_container()
                 .map_err(|error| OwnershipHandoffError::state(error.to_string()))?,
-            RuntimeStateKind::BranchLru => encode_branch_lru_snapshot(&[])
+            RuntimeStateKind::BranchLru => encode_branch_lru_snapshot(&[], None)
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
             RuntimeStateKind::Correlator
             | RuntimeStateKind::Deduplicator
@@ -933,7 +941,7 @@ impl Runtime {
             lsm: lsm.checked_add(1).ok_or_else(|| {
                 OwnershipHandoffError::checkpoint("branch lifecycle checkpoint revision overflowed")
             })?,
-            payload: encode_branch_lru_snapshot(&entries)
+            payload: encode_branch_lru_snapshot(&entries, None)
                 .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?,
         }))
     }

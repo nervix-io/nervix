@@ -18,7 +18,10 @@ use nervix_interconnect::HandoffRelease;
 use nervix_recovery::Discarded as _;
 
 use super::{
-    super::{ExecutionBuildError, RuntimeError, schedule_apply::StandingExecution},
+    super::{
+        ExecutionBuildError, RuntimeError, branch_lru_state::StoredLifecycle,
+        schedule_apply::StandingExecution,
+    },
     *,
 };
 use crate::registry::{ExecutionNode, PlannedClusterRevision};
@@ -30,6 +33,8 @@ struct ScheduledPartition<'revision> {
     /// The node that decides about the partition's branches.
     owner: ClusterNodeName,
     partitioning: RelayPartitioning,
+    /// The transition the partition takes part in, while its parametrizer is in one.
+    transition: Option<UnitPartitionTransition>,
     /// The partition's share of the branches the declaration allows.
     limit: NonZeroUsize,
     ttl: Duration,
@@ -79,6 +84,7 @@ impl<'revision> ScheduledPartition<'revision> {
                     },
                     owner,
                     partitioning,
+                    transition: UnitPartitionTransition::of(node, unit),
                     limit,
                     ttl,
                 });
@@ -90,6 +96,23 @@ impl<'revision> ScheduledPartition<'revision> {
     /// Whether `node` decides about the partition's branches.
     fn runs_on(&self, node: &ClusterNodeName) -> bool {
         self.node.unit_executes_on(self.subject.unit, node)
+    }
+
+    /// Whether another partition decides about `key`, so that a registry this one stored which
+    /// names the key is outdated. `stored_during` is the transition this partition took part in as
+    /// it stored that registry.
+    ///
+    /// `BranchTemplate::has_moved_away` says how a unit comes to start from such a list, and why the
+    /// partition counts tell which of its keys moved.
+    fn has_moved_away(
+        &self,
+        key: &Option<BranchKey>,
+        stored_during: Option<PartitionEpochNumber>,
+    ) -> bool {
+        match &self.transition {
+            Some(transition) => transition.is_listed_before_its_claim(key, stored_during),
+            None => self.partitioning.declares_outside(self.subject.unit, key),
+        }
     }
 
     /// Whether `running` declares the keys of the partition's parametrizer as this revision does.
@@ -237,31 +260,33 @@ impl Runtime {
             .announce(HandoffRelease::ServicesChanged);
     }
 
-    /// Builds the owner of partition `subject`, which goes on from `former`, the partition's owner in
-    /// the epoch before on this node, or else from the stored registry.
+    /// Builds the owner of `partition`, which goes on from `former`, the partition's owner in the
+    /// epoch before on this node, or else from the stored registry.
+    ///
+    /// A key the stored registry names although another partition decides about it is left out, as if
+    /// this one had stored a registry after it forgot the key. While the partition count changes, the
+    /// owner then takes the key over from that partition as every other one its catalog names.
     fn build_partition_owner(
         &self,
-        node: &ExecutionNode,
-        subject: &BranchPartitionSubject,
-        limit: NonZeroUsize,
-        ttl: Duration,
+        partition: &ScheduledPartition<'_>,
         peers: &[ClusterNodeName],
         former: Option<&ParametrizerPartition>,
     ) -> error_stack::Result<ParametrizerPartition, BranchOwnershipError> {
+        let subject = &partition.subject;
         let placement = self
             .run_state_placement_for_unit(
                 &subject.domain,
                 RuntimeStateKind::BranchLru,
                 ModelKind::Parametrizer,
-                &node.identifier,
+                &partition.node.identifier,
                 subject.unit,
                 None,
             )
             .change_context(BranchOwnershipError::StatePlacement)?;
         let mut owner = ParametrizerPartition::new(
             subject.clone(),
-            limit,
-            ttl,
+            partition.limit,
+            partition.ttl,
             peers.to_vec(),
             BranchRegistry::new(),
             placement.checkpoint_lineage.clone(),
@@ -286,23 +311,45 @@ impl Runtime {
             }
         } else if let Some(restored) = restored {
             let lsm = restored.lsm();
+            let StoredLifecycle {
+                mut branches,
+                transition: stored_during,
+            } = restored
+                .stored()
+                .change_context(BranchOwnershipError::Restore)?;
+            let named = branches.len();
+            branches.retain(|branch| !partition.has_moved_away(&branch.key, stored_during));
+            let moved_away = named
+                .checked_sub(branches.len())
+                .assured("retaining some of the branches leaves no more than there were");
             for BranchSnapshotEntry {
                 key,
                 last_ingestion,
                 incarnation,
-            } in restored
-                .branches()
-                .change_context(BranchOwnershipError::Restore)?
+            } in branches
             {
                 let key = key.ok_or_else(|| Report::new(BranchOwnershipError::Restore))?;
                 owner.restore_entry(key, last_ingestion, incarnation);
             }
             owner.registry.set_version(lsm);
-            owner.table.version = lsm;
             owner.last_persisted_lsm = lsm;
+            if moved_away > 0 {
+                // The owner's next save stores a registry that names them no longer.
+                owner
+                    .registry
+                    .set_version(owner.registry.next_incarnation());
+                tracing::info!(
+                    domain = subject.domain.as_str(),
+                    parametrizer = subject.parametrizer.as_str(),
+                    unit = ?subject.unit,
+                    branches = moved_away,
+                    "left out branches that had moved to other partitions before the node stopped"
+                );
+            }
+            owner.table.version = owner.registry.version();
             self.release_restored_branch_lru_snapshot(restored);
         }
-        if let Some(unit) = UnitPartitionTransition::of(node, subject.unit) {
+        if let Some(unit) = partition.transition.clone() {
             owner.transition = Some(OwnerTransition::begin(self, subject, unit, &owner.registry));
         }
         if let Some(former) = former {
@@ -397,10 +444,7 @@ impl Runtime {
         }
         let owner = if runs_here {
             Some(self.build_partition_owner(
-                partition.node,
-                &partition.subject,
-                partition.limit,
-                partition.ttl,
+                partition,
                 peers,
                 former.as_deref().and_then(Option::as_ref),
             )?)
@@ -724,6 +768,10 @@ impl Runtime {
         .change_context_lazy(build)
     }
 }
+
+#[cfg(test)]
+#[path = "install_tests.rs"]
+mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "install_shuttle_tests.rs"]

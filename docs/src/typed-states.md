@@ -419,10 +419,11 @@ parametrizer whose count changed, and the statements a transaction keeps, includ
 `ALTER INGESTOR` and `ALTER EMITTER` operations, `SHOW INFERENCER ... STATE` and a `RESET WASM PROCESSOR ... STATE` that takes
 its domain from the transaction, a `START` command's execution with the revision of the start it committed and a durable
 transaction request's refusal of a queued `START` or `STOP`. The runtime state store's
-`lineaged-checkpoint-pieces` format identifies the checkpoints it keeps, including the
+`transition-marked-lifecycles` format identifies the checkpoints it keeps, including the
 unsigned 64-bit instance identity, the unit every branch-aggregated metric series carries, chunk
 sets named by their local revision and digest, the committed owner history that orders checkpoint
-revisions, and handoff and forced-recovery preparations that
+revisions, the partition transition during which a unit stored its list of branches, and handoff and
+forced-recovery preparations that
 reference stored copies instead of embedding payloads.
 Inherited schedules also retain configuration-fenced source sets, common grouping and suspended
 producers. Inherited keys carry the external coordinate, admitting epoch and actual unit through

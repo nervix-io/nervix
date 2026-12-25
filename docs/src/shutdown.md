@@ -2207,11 +2207,10 @@ An attempt that fails because what it reads has not arrived on this node yet wai
 timer: an unpublished state identity waits for the node's next published state assignment, and a
 handed-over branch whose lifecycle is missing, or older than the branch, waits for the next lifecycle
 the node installs. Each attempt subscribes to both before it reads anything, so one that arrives
-while the attempt runs starts the next attempt at once. While a partition count changes, the
-checkpoint can also name a key that the change moves to the unit, and the node cannot always tell
-whether the unit has taken the key over or only holds an outdated copy of it. Such a restore waits
-for the word of the node that owns the unit's partition, and no longer than that node is a member, as
-[Settling an installed claim](data-plane-concurrency.md#settling-an-installed-claim) describes. Every
+while the attempt runs starts the next attempt at once. An older checkpoint can also name a branch
+whose key another unit holds since the partition count changed. A restore leaves such a branch out,
+and it asks no other node for that, as [Claimed Keys And Outdated
+Copies](data-plane-concurrency.md#claimed-keys-and-outdated-copies) describes. Every
 other failure fails the same way
 however often it is tried: a checkpoint that does not decode, a window larger than the whole
 state-read pool, or an inferencer session or domain clock that cannot be bound. The task then

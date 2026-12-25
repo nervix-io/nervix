@@ -2,9 +2,9 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Encoding and validating branch keys, last activity, and incarnations in the
-//!   lifecycle snapshot, measuring what encoding one takes, and walking a validated stored snapshot
-//!   one branch at a time.
-//! - **Depends on.** Typed branch identities, timestamps, and the state codec.
+//!   lifecycle snapshot, beside the partition transition its unit stored it in, measuring what
+//!   encoding one takes, and walking a validated stored snapshot one branch at a time.
+//! - **Depends on.** Typed branch identities, partition epochs, timestamps, and the state codec.
 //! - **Must not know.** Plexus parsing, graph scheduling, connector protocols, or record payloads.
 
 #![cfg_attr(
@@ -21,7 +21,10 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_execution::Cancellation;
-use nervix_models::{RemoteRuntimeElementValue, RemoteRuntimeField, RemoteRuntimeValue, Timestamp};
+use nervix_models::{
+    PartitionEpochNumber, RemoteRuntimeElementValue, RemoteRuntimeField, RemoteRuntimeValue,
+    Timestamp,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use thiserror::Error;
 
@@ -53,6 +56,42 @@ impl From<&BranchSnapshotEntry<Option<BranchKey>>> for BranchLruSnapshotEntry {
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct BranchLruSnapshot {
     entries: Vec<BranchLruSnapshotEntry>,
+    /// See [`StoredLifecycle::transition`].
+    transition: Option<PartitionEpochNumber>,
+}
+
+/// What a unit stored about its branches.
+#[derive(Debug)]
+pub(super) struct StoredLifecycle {
+    /// The branches the unit had, least recently active first.
+    pub(super) branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+    /// The partition transition the unit took part in as it stored them, or nothing when it took
+    /// part in none.
+    ///
+    /// A unit starts a transition without a copy of any key that the transition moves to it, and it
+    /// stores a new lifecycle after each such key it claims. So a lifecycle stored during a
+    /// transition names of those keys only ones the unit had claimed, and one stored before it
+    /// names none the unit can have claimed.
+    pub(super) transition: Option<PartitionEpochNumber>,
+}
+
+impl StoredLifecycle {
+    /// Reads the lifecycle `payload` holds.
+    pub(super) fn decode(payload: &[u8]) -> error_stack::Result<Self, BranchLruSnapshotError> {
+        let snapshot = access_snapshot(payload)?;
+        let mut branches = Vec::with_capacity(snapshot.entries.len());
+        for (index, entry) in snapshot.entries.iter().enumerate() {
+            branches.push(entry.instance(index)?);
+        }
+        let transition = rkyv::deserialize::<Option<PartitionEpochNumber>, rkyv::rancor::Error>(
+            &snapshot.transition,
+        )
+        .map_err(|error| Report::new(BranchLruSnapshotError::Decode).attach_printable(error))?;
+        Ok(Self {
+            branches,
+            transition,
+        })
+    }
 }
 
 /// A serialization view of the current archived lifecycle root.
@@ -62,11 +101,14 @@ struct BranchLruSnapshot {
 struct StreamingBranchLruSnapshot<'a, I: ExactSizeIterator<Item = BranchLruSnapshotEntry> + Clone> {
     #[rkyv(with = IteratorAsVec<CancellableEntry<'a, BranchLruSnapshotEntry>>, omit_bounds)]
     entries: CancellableIterator<'a, I>,
+    transition: Option<PartitionEpochNumber>,
 }
 
 /// Writes the current native shape without retaining converted entries or encoded output.
 /// The caller holds the archive's preparation charge, including these bounded resolver and
 /// per-entry conversion allocations, for the complete storage job.
+///
+/// A restored domain starts outside every partition transition, so the lifecycle names none.
 pub(super) fn write_branch_lru_snapshot(
     entries: impl ExactSizeIterator<Item = BackupBranchLifecycleEntry> + Clone,
     writer: &mut dyn Write,
@@ -102,11 +144,11 @@ pub(super) fn write_branch_lru_snapshot(
             incarnation: entry.incarnation,
         }
     });
-    stream_branch_lru_snapshot(entries, nested, writer, cancellation)
+    stream_branch_lru_snapshot(entries, None, nested, writer, cancellation)
 }
 
 /// Streams `entries` into `writer` in the current native shape, byte for byte what
-/// [`encode_branch_lru_snapshot`] writes for the same branches. Each entry is converted when it is
+/// [`encode_branch_lru_snapshot`] writes for the same lifecycle. Each entry is converted when it is
 /// serialized and again when it is resolved, so one converted entry exists at a time. `nested` is
 /// the most serializer scratch the key of any one entry takes.
 #[cfg_attr(
@@ -118,6 +160,7 @@ pub(super) fn write_branch_lru_snapshot(
 )]
 fn stream_branch_lru_snapshot(
     entries: impl ExactSizeIterator<Item = BranchLruSnapshotEntry> + Clone,
+    transition: Option<PartitionEpochNumber>,
     nested: usize,
     writer: &mut dyn Write,
     cancellation: &Cancellation,
@@ -132,6 +175,7 @@ fn stream_branch_lru_snapshot(
             cancellation,
             entries,
         },
+        transition,
     };
     rkyv::api::low::to_bytes_in_with_alloc::<_, _, rkyv::rancor::Error>(
         &snapshot,
@@ -192,11 +236,13 @@ impl LifecycleFootprint {
         usize::try_from(self.nested).ok()
     }
 
-    /// Encodes the lifecycle of `branches`, the branches this footprint counted, into one buffer
-    /// of the measured size, checking `cancellation` before each branch.
+    /// Encodes the lifecycle of `branches`, the branches this footprint counted, that a unit
+    /// stores during `transition` into one buffer of the measured size, checking `cancellation`
+    /// before each branch.
     pub(super) fn encode(
         &self,
         branches: &[BranchSnapshotEntry<Option<BranchKey>>],
+        transition: Option<PartitionEpochNumber>,
         cancellation: &Cancellation,
     ) -> error_stack::Result<Vec<u8>, BranchLruSnapshotError> {
         debug_assert_eq!(self.branches, branches.len(), "every branch was counted");
@@ -210,6 +256,7 @@ impl LifecycleFootprint {
         let mut payload = Vec::with_capacity(capacity);
         stream_branch_lru_snapshot(
             branches.iter().map(BranchLruSnapshotEntry::from),
+            transition,
             nested,
             &mut payload,
             cancellation,
@@ -278,11 +325,15 @@ pub(super) enum BranchLruSnapshotError {
     Handoff,
 }
 
+/// Encodes the lifecycle of `entries` as a unit stores it that takes part in `transition`, or in
+/// none.
 pub(super) fn encode_branch_lru_snapshot(
     entries: &[BranchSnapshotEntry<Option<BranchKey>>],
+    transition: Option<PartitionEpochNumber>,
 ) -> error_stack::Result<Vec<u8>, BranchLruSnapshotError> {
     let snapshot = BranchLruSnapshot {
         entries: entries.iter().map(BranchLruSnapshotEntry::from).collect(),
+        transition,
     };
     {
         let mapping_input =
@@ -297,15 +348,15 @@ pub(super) fn encode_branch_lru_snapshot(
     }
 }
 
+/// The branches of the lifecycle `payload` holds.
 pub(super) fn decode_branch_lru_snapshot(
     payload: &[u8],
 ) -> error_stack::Result<Vec<BranchSnapshotEntry<Option<BranchKey>>>, BranchLruSnapshotError> {
-    let snapshot = access_snapshot(payload)?;
-    let mut entries = Vec::with_capacity(snapshot.entries.len());
-    for (index, entry) in snapshot.entries.iter().enumerate() {
-        entries.push(entry.instance(index)?);
-    }
-    Ok(entries)
+    let StoredLifecycle {
+        branches,
+        transition: _,
+    } = StoredLifecycle::decode(payload)?;
+    Ok(branches)
 }
 
 fn access_snapshot(
@@ -469,7 +520,8 @@ fn assert_same_entries(
 }
 
 /// A generated lifecycle snapshot stores through `stored`, the checkpoint envelope a node keeps it
-/// in, and restores every branch's typed key, last activity and incarnation in order.
+/// in, and restores every branch's typed key, last activity and incarnation in order, beside the
+/// partition transition its unit stored it in.
 #[cfg(test)]
 pub(in crate::runtime) fn assert_generated_lifecycle_survives(
     arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
@@ -482,16 +534,22 @@ pub(in crate::runtime) fn assert_generated_lifecycle_survives(
         last_ingestion: arbitrary.timestamp(),
         incarnation: arbitrary.positive_u64().get(),
     });
-    let payload =
-        encode_branch_lru_snapshot(&entries).assured("a bounded generated lifecycle encodes");
+    let transition = if arbitrary.entropy().flag() {
+        Some(PartitionEpochNumber::new(arbitrary.positive_u64()))
+    } else {
+        None
+    };
+    let payload = encode_branch_lru_snapshot(&entries, transition)
+        .assured("a bounded generated lifecycle encodes");
     assert_eq!(
-        measured_encoding(&entries),
+        measured_encoding(&entries, transition),
         payload,
         "the measured encoding writes the bytes of the ordinary one"
     );
-    let restored = decode_branch_lru_snapshot(&stored(payload))
+    let restored = StoredLifecycle::decode(&stored(payload))
         .assured("a stored lifecycle decodes from its own encoding");
-    assert_same_entries(&restored, &entries);
+    assert_same_entries(&restored.branches, &entries);
+    assert_eq!(restored.transition, transition);
 }
 
 #[cfg(test)]
@@ -510,7 +568,10 @@ fn footprint_of(entries: &[BranchSnapshotEntry<Option<BranchKey>>]) -> Lifecycle
 /// `entries` encoded as a save beside its unit encodes them: measured first, then written into a
 /// buffer of the measured size, which the encoding stays within.
 #[cfg(test)]
-fn measured_encoding(entries: &[BranchSnapshotEntry<Option<BranchKey>>]) -> Vec<u8> {
+fn measured_encoding(
+    entries: &[BranchSnapshotEntry<Option<BranchKey>>],
+    transition: Option<PartitionEpochNumber>,
+) -> Vec<u8> {
     use meticulous::{OptionExt as _, ResultExt as _};
 
     let footprint = footprint_of(entries);
@@ -518,7 +579,7 @@ fn measured_encoding(entries: &[BranchSnapshotEntry<Option<BranchKey>>]) -> Vec<
         .payload_bytes()
         .assured("a bounded lifecycle's size fits the address space");
     let payload = footprint
-        .encode(entries, &Cancellation::cooperative())
+        .encode(entries, transition, &Cancellation::cooperative())
         .assured("a counted lifecycle encodes");
     assert!(
         payload.len() <= bound,
@@ -530,18 +591,18 @@ fn measured_encoding(entries: &[BranchSnapshotEntry<Option<BranchKey>>]) -> Vec<
 }
 
 /// Arbitrary bytes read as a stored lifecycle either fail with the snapshot's typed decode, key or
-/// incarnation failure, or restore entries that store back unchanged.
+/// incarnation failure, or restore a lifecycle that stores back unchanged.
 #[cfg(test)]
 pub(in crate::runtime) fn assert_lifecycle_payload_decodes_typed(payload: &[u8]) {
     use meticulous::ResultExt as _;
 
-    match decode_branch_lru_snapshot(payload) {
-        Ok(entries) => {
-            let encoded =
-                encode_branch_lru_snapshot(&entries).assured("a decoded lifecycle encodes");
-            let again =
-                decode_branch_lru_snapshot(&encoded).assured("a re-encoded lifecycle decodes");
-            assert_same_entries(&again, &entries);
+    match StoredLifecycle::decode(payload) {
+        Ok(lifecycle) => {
+            let encoded = encode_branch_lru_snapshot(&lifecycle.branches, lifecycle.transition)
+                .assured("a decoded lifecycle encodes");
+            let again = StoredLifecycle::decode(&encoded).assured("a re-encoded lifecycle decodes");
+            assert_same_entries(&again.branches, &lifecycle.branches);
+            assert_eq!(again.transition, lifecycle.transition);
         }
         Err(report) => assert!(
             matches!(
@@ -573,7 +634,7 @@ mod tests {
             last_ingestion: Timestamp::from_unix_nanos(42),
             incarnation: 7,
         }];
-        let encoded = encode_branch_lru_snapshot(&entries)
+        let encoded = encode_branch_lru_snapshot(&entries, None)
             .expect("a current lifecycle snapshot should encode");
         let decoded = decode_branch_lru_snapshot(&encoded)
             .expect("a current lifecycle snapshot should decode");
@@ -581,6 +642,26 @@ mod tests {
         assert_eq!(decoded[0].key, None);
         assert_eq!(decoded[0].last_ingestion, Timestamp::from_unix_nanos(42));
         assert_eq!(decoded[0].incarnation, 7);
+    }
+
+    /// Whether a lifecycle was stored in the transition that runs decides which of its keys the
+    /// unit goes on with, so a lifecycle tells a transition from another one and from none.
+    #[test]
+    fn lifecycle_snapshot_preserves_the_transition_it_was_stored_in() {
+        let entries = [BranchSnapshotEntry {
+            key: super::super::string_branch_key("tenant", "beta"),
+            last_ingestion: Timestamp::from_unix_nanos(42),
+            incarnation: 7,
+        }];
+        let changed = PartitionEpochNumber::FIRST.next();
+        for transition in [None, Some(changed), Some(changed.next())] {
+            let encoded = encode_branch_lru_snapshot(&entries, transition)
+                .expect("a current lifecycle snapshot should encode");
+            let decoded = StoredLifecycle::decode(&encoded)
+                .expect("a current lifecycle snapshot should decode");
+            assert_eq!(decoded.transition, transition);
+            assert_same_entries(&decoded.branches, &entries);
+        }
     }
 
     #[test]
@@ -591,6 +672,7 @@ mod tests {
                 last_ingestion_unix_nanos: 42,
                 incarnation: 0,
             }],
+            transition: None,
         };
         let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)
             .expect("the malformed current snapshot shape should encode");
@@ -666,9 +748,10 @@ mod tests {
             let held = footprint
                 .encoding_bytes()
                 .assured("a test lifecycle's measure fits a u64");
+            let transition = Some(PartitionEpochNumber::FIRST.next());
             let (peak, payload) = crate::test_allocator::peak_of(|| {
                 footprint
-                    .encode(&entries, &cancellation)
+                    .encode(&entries, transition, &cancellation)
                     .assured("a counted lifecycle encodes")
             });
             assert!(
@@ -679,7 +762,7 @@ mod tests {
             );
             assert_eq!(
                 payload,
-                encode_branch_lru_snapshot(&entries).assured("the lifecycle encodes"),
+                encode_branch_lru_snapshot(&entries, transition).assured("the lifecycle encodes"),
                 "the measured encoding writes the bytes of the ordinary one"
             );
         }
@@ -704,7 +787,8 @@ mod tests {
                 incarnation: 8,
             },
         ];
-        let payload = encode_branch_lru_snapshot(&entries).assured("a current lifecycle encodes");
+        let payload =
+            encode_branch_lru_snapshot(&entries, None).assured("a current lifecycle encodes");
         let executor = nervix_execution::Executor::default();
         let reservation = executor
             .reserve_admission(nervix_execution::MemoryClass::Bulk)
@@ -748,6 +832,7 @@ mod tests {
                 last_ingestion_unix_nanos: 42,
                 incarnation: 0,
             }],
+            transition: None,
         };
         let zero = rkyv::to_bytes::<rkyv::rancor::Error>(&zero)
             .assured("the malformed current snapshot shape encodes")
@@ -758,6 +843,7 @@ mod tests {
                 last_ingestion_unix_nanos: 0,
                 incarnation: 1,
             }],
+            transition: None,
         };
         let empty_key = rkyv::to_bytes::<rkyv::rancor::Error>(&empty_key)
             .assured("the malformed current snapshot shape encodes")
@@ -776,6 +862,7 @@ mod tests {
                 last_ingestion_unix_nanos: 0,
                 incarnation: 1,
             }],
+            transition: None,
         };
         let unordered_key = rkyv::to_bytes::<rkyv::rancor::Error>(&unordered_key)
             .assured("the unordered current snapshot shape encodes")
@@ -830,6 +917,7 @@ mod tests {
                 last_ingestion_unix_nanos: 0,
                 incarnation: 1,
             }],
+            transition: None,
         };
         let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)
             .expect("the current snapshot shape must encode");

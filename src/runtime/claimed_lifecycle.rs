@@ -32,6 +32,7 @@ use error_stack::{Report, ResultExt as _};
 use nervix_execution::{
     AdmissionError, CooperativeUnits, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
+use nervix_models::PartitionEpochNumber;
 use nervix_primitives::{
     sync::{CancellationToken, StdArc},
     task::AbortOnDropHandle,
@@ -223,14 +224,16 @@ impl ClaimedLifecycleSave {
         self.running.is_some()
     }
 
-    /// Starts storing `branches`, the unit's lifecycle of `revision`, under `placement`, for whoever
-    /// `reach` names to go on from. The caller starts one save at a time.
+    /// Starts storing `branches`, the lifecycle of `revision` that the unit has in `transition`,
+    /// under `placement`, for whoever `reach` names to go on from. The caller starts one save at a
+    /// time.
     pub(super) fn start(
         &mut self,
         runtime: &Runtime,
         placement: RuntimeStatePlacement,
         revision: u64,
         branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+        transition: Option<PartitionEpochNumber>,
         reach: LifecycleReach,
     ) {
         debug_assert!(self.running.is_none(), "one save of a lifecycle at a time");
@@ -240,6 +243,7 @@ impl ClaimedLifecycleSave {
             placement,
             revision,
             branches,
+            transition,
             reach,
             waits.clone(),
         );
@@ -270,8 +274,9 @@ impl ClaimedLifecycleSave {
     }
 }
 
-/// Stores `branches` as the lifecycle of `placement` at `revision`, for whoever `reach` names to go
-/// on from, until `waits` ends it before it has begun to write.
+/// Stores `branches` as the lifecycle that the unit of `placement` has at `revision` in
+/// `transition`, for whoever `reach` names to go on from, until `waits` ends it before it has begun
+/// to write.
 ///
 /// The node holds the lifecycle in memory before the store does. A task ended while it waits for
 /// the store never learns that the write completed, and a unit restored in this process reads the
@@ -292,6 +297,7 @@ async fn store_lifecycle(
     placement: RuntimeStatePlacement,
     revision: u64,
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+    transition: Option<PartitionEpochNumber>,
     reach: LifecycleReach,
     waits: CancellationToken,
 ) -> LifecycleSaveEnd {
@@ -306,6 +312,7 @@ async fn store_lifecycle(
             placement.checkpoint_lineage.clone(),
             revision,
             branches,
+            transition,
         ))
         .await;
     let EncodedLifecycle {
@@ -348,13 +355,14 @@ struct EncodedLifecycle {
     charge: Reservation,
 }
 
-/// Encodes the lifecycle of `branches` at `revision`, in the owner history `lineage` names by then,
-/// once the bulk class has room for all the save holds.
+/// Encodes the lifecycle that `branches` form at `revision` in `transition`, in the owner history
+/// `lineage` names by then, once the bulk class has room for all the save holds.
 async fn encode_lifecycle(
     executor: &Executor,
     lineage: CheckpointLineageHandle,
     revision: u64,
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+    transition: Option<PartitionEpochNumber>,
 ) -> error_stack::Result<EncodedLifecycle, BranchLruSnapshotError> {
     let entries = branches.len();
     let mut footprint = LifecycleFootprint::default();
@@ -375,7 +383,7 @@ async fn encode_lifecycle(
             CpuForm::BySize(CpuSemaphore::DataPath),
             charge,
             move |charge, cancellation| {
-                let payload = footprint.encode(&branches, cancellation)?;
+                let payload = footprint.encode(&branches, transition, cancellation)?;
                 let snapshot = PersistedRuntimeStateEntry {
                     lineage: lineage.current(),
                     lsm: revision,

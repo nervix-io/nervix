@@ -53,7 +53,7 @@ use super::{
     OwnershipHandoffFreezeWatch, ProcessorBranchLifetime, ProcessorBranchTask,
     ProcessorNodeCommand, ProcessorRuntimeContext, RetainedStateOpening, Runtime, RuntimeStateKind,
     RuntimeStatePlacement, WindowRecoveries,
-    branch_listing::ListConfirmation,
+    branch_listing::{ListConfirmation, ListedLifetime, UnitBranchLists},
     branch_lru_state::BranchLruSnapshotError,
     branch_runtime::branch_lru_placement,
     capacity_attempt::CapacityAttempt,
@@ -503,7 +503,8 @@ impl ProcessorPartitionMoves {
             Ok(placement) => {
                 let revision = instances.version();
                 let branches = instances.snapshot_entries();
-                save.start(runtime, placement, revision, branches, reach);
+                let transition = Some(self.transition.epoch);
+                save.start(runtime, placement, revision, branches, transition, reach);
                 self.holdings
                     .leave_once_stored(revision, |key| instances.contains_key(&Some(key.clone())));
             }
@@ -1167,22 +1168,17 @@ impl ProcessorPartitionMoves {
 
     /// Tells every holder the read catalog still names for a key this unit restored to forget the
     /// key, once a lifecycle this unit stored names it. The unit calls this when its catalog was
-    /// read, and again whenever it compared its branches with its partition's table.
+    /// read, and again whenever it compared its branches with its partitions' lists.
     ///
-    /// Not every branch a lifecycle names is one this unit claimed. The unit confirms a forget once
-    /// its own node has stored it, but a replica's copy of the unit's lifecycle can be older. So a
-    /// unit that restores from such a copy can find a key there that another unit has taken over
-    /// since, and its restore leaves the key out, also inside a later transition whose count places
-    /// the key here again. Whether a branch it did bring back is one this unit claimed, the table
-    /// tells: the partition stores and publishes a key's lifetime before this unit takes a record of
-    /// the key in and before the key's holder offers it, so this unit claimed no branch whose
-    /// lifetime the table does not name.
+    /// The unit had claimed every such key: its restore leaves out each key that the change moves
+    /// here and that only a lifecycle from before the change names. The lists say whether the key's
+    /// lifetime still goes on. This unit stops a branch whose lifetime ended, and the holder stops
+    /// its own, so nobody has to ask it.
     ///
-    /// A key stays undecided while this node does not know that table, and while a step changes the
-    /// key's branch: the partition can take over the key's lifetime while the unit stops a branch
-    /// the table did not name, and the table then names that branch as well. Every key is undecided
-    /// until the owner of the table confirmed it, since a table this node held from before can
-    /// still name a lifetime that ended.
+    /// A key stays undecided while this node does not know a list that may name it, or the list's
+    /// owner has yet to confirm it, since a list this node held from before can still name a
+    /// lifetime that ended. It also stays undecided while a step changes the key's branch, because
+    /// the step may end it.
     pub(super) fn settle_owed_forgets(
         &mut self,
         runtime: &Runtime,
@@ -1190,12 +1186,16 @@ impl ProcessorPartitionMoves {
         instances: &mut ProcessorBranches,
         confirmation: &ListConfirmation,
     ) {
-        if !self.may_owe_forgets
-            || !self.claimant.has_read_catalog()
-            || !confirmation.own_list_decides()
-        {
+        if !self.may_owe_forgets || !self.claimant.has_read_catalog() {
             return;
         }
+        let lists = UnitBranchLists::new(
+            runtime,
+            domain,
+            &self.transition.parametrizer,
+            Some(&self.transition),
+            confirmation,
+        );
         let mut owed = ReadCatalog::default();
         let mut undecided = false;
         for (branch, slot) in instances.branches() {
@@ -1214,8 +1214,11 @@ impl ProcessorPartitionMoves {
                 // The key moves on to another unit, which settles with this one.
                 ProcessorBranchSlot::Released(_) => continue,
             }
-            match runtime.transition_branch_incarnation(domain, &self.transition, key) {
-                Ok(Some(published)) if instances.incarnation_of(branch) == Some(published) => {
+            let incarnation = instances
+                .incarnation_of(branch)
+                .verified("the registry holds the key it just listed");
+            match lists.find(branch, incarnation) {
+                ListedLifetime::Named => {
                     self.claimant.drop_holder(key);
                     owed.insert(
                         key.fingerprint(),
@@ -1225,8 +1228,8 @@ impl ProcessorPartitionMoves {
                         },
                     );
                 }
-                Ok(_) => {}
-                Err(_) => undecided = true,
+                ListedLifetime::Unnamed => {}
+                ListedLifetime::Unknown => undecided = true,
             }
         }
         self.may_owe_forgets = undecided;
@@ -2245,7 +2248,7 @@ impl Runtime {
             // connection to the holder can carry it. The holder keeps what it released until this
             // unit asks it to forget. Nobody waits for the key any more once this unit's moves
             // ended.
-            let received = match self.inner.remote_dispatcher.load_full() {
+            let mut received = match self.inner.remote_dispatcher.load_full() {
                 Some(dispatcher) if !self.is_local_node(&holder_owner) => {
                     dispatcher
                         .retry_stream::<nervix_interconnect::FetchStateCheckpoint>(&holder_owner)
@@ -2259,15 +2262,20 @@ impl Runtime {
                 unit: subject.holder,
                 branch: BranchScope::from(&branch),
             })?;
+            let install = || PartitionClaimError::Install {
+                branch: BranchScope::from(&branch),
+            };
             if let OwnCopy::Outdated = own {
                 self.end_outdated_branch(subject, key).await?;
                 own = OwnCopy::Absent;
+                received = self
+                    .file_after_stored(received)
+                    .await
+                    .change_context_lazy(install)?;
             }
             self.install_claimed_checkpoint(&target, received)
                 .await
-                .change_context_lazy(|| PartitionClaimError::Install {
-                    branch: BranchScope::from(&branch),
-                })?;
+                .change_context_lazy(install)?;
         }
         // A branch that never published any state was released without a checkpoint.
         if let OwnCopy::Outdated = own {

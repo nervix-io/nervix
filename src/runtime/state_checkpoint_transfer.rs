@@ -26,6 +26,7 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use futures_util::stream;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_checkpoint_replication::taken_over_revision;
 use nervix_execution::{ChargedBytes, Executor, MemoryClass};
 use nervix_interconnect::{
     FetchStateCheckpoint, StateCheckpointRead, StateSnapshotEnvelope, StreamHandlerError,
@@ -76,6 +77,8 @@ pub(super) enum CheckpointTransferError {
     NoStore { lsm: u64 },
     #[error("checkpoint revision {lsm} could not be read where it is held")]
     Read { lsm: u64 },
+    #[error("checkpoint revision {lsm} could not be filed after what this node has stored since")]
+    File { lsm: u64 },
 }
 
 /// The checkpoint this node describes or sends. Neither form is a copy made for the transfer: the
@@ -302,6 +305,17 @@ struct ReceivedAs<'a> {
 }
 
 impl Runtime {
+    /// The store this node keeps checkpoints in, asked for because of the one with revision `lsm`.
+    fn checkpoint_store(
+        &self,
+        lsm: u64,
+    ) -> error_stack::Result<&Arc<RuntimeStateStore>, CheckpointTransferError> {
+        self.inner
+            .state_store
+            .as_ref()
+            .ok_or_else(|| Report::new(CheckpointTransferError::NoStore { lsm }))
+    }
+
     /// The source of a copy this node holds for `placement`.
     pub(super) fn held_copy_source(
         &self,
@@ -312,10 +326,7 @@ impl Runtime {
             placement: placement.clone(),
         };
         let store = self
-            .inner
-            .state_store
-            .as_ref()
-            .ok_or_else(|| Report::new(CheckpointTransferError::NoStore { lsm: copy.lsm() }))
+            .checkpoint_store(copy.lsm())
             .change_context_lazy(failure)?;
         let reader = store
             .held_copy_reader(placement, copy)
@@ -592,10 +603,8 @@ impl Runtime {
     /// `holder` into this node's store, as a copy of `into`. A holder on this node that still holds
     /// the revision copies it from itself; any other holder serves it over the interconnect.
     ///
-    /// The copy keeps its number and changes to the history in which this node forms the state of
-    /// `into`. The holder's history can be the later one. Filed under it, the copy would count as
-    /// newer than whatever this node saves next, so the store would refuse those saves and no
-    /// replica would take the copy as this node's.
+    /// The copy leaves the holder's history for the one in which this node forms the state of
+    /// `into`, under the revision [`taken_over_revision`] gives it.
     pub(super) async fn receive_released_checkpoint_into(
         &self,
         holder: &ClusterNodeName,
@@ -603,6 +612,10 @@ impl Runtime {
         into: &RuntimeStatePlacement,
         descriptor: &StateSnapshotEnvelope,
     ) -> error_stack::Result<ReceivedCopy, StateReplicationError> {
+        let failure = || StateReplicationError::Request {
+            target: holder.clone(),
+            placement: placement.clone(),
+        };
         let local = match self.inner.remote_dispatcher.load().as_deref() {
             Some(dispatcher) => dispatcher.local_node_id() == holder,
             None => true,
@@ -618,10 +631,18 @@ impl Runtime {
                 )
                 .await?;
         }
+        let kept = self
+            .checkpoint_store(descriptor.lsm)
+            .change_context_lazy(failure)?
+            .latest_checkpoint_revision(into)
+            .change_context_lazy(failure)?;
+        let history = into.checkpoint_lineage.current();
+        let revision = taken_over_revision(descriptor.revision(), history, kept);
         let into = ReceivedAs {
             placement: into,
             metadata: CheckpointMetadata {
-                lineage: into.checkpoint_lineage.current(),
+                lineage: revision.lineage,
+                lsm: revision.lsm,
                 ..metadata_of(descriptor)
             },
         };
@@ -634,6 +655,43 @@ impl Runtime {
             source,
         )
         .await
+    }
+
+    /// `received`, a released copy, filed after everything this node has stored of the same
+    /// placement by now. An outdated branch of the key that ran here until the copy had arrived can
+    /// have saved its state since the copy got its number, and stores once more as it ends.
+    ///
+    /// The copy changes its number on this node alone, because the holder it came from can be lost
+    /// by now.
+    pub(super) async fn file_after_stored(
+        &self,
+        received: ReceivedCopy,
+    ) -> error_stack::Result<ReceivedCopy, CheckpointTransferError> {
+        let metadata = received.metadata();
+        let filing = || CheckpointTransferError::File { lsm: metadata.lsm };
+        let store = self.checkpoint_store(metadata.lsm)?;
+        let stored = store
+            .latest_checkpoint_revision(received.placement())
+            .change_context_lazy(filing)?;
+        let revision = taken_over_revision(metadata.revision(), metadata.lineage, stored);
+        if revision == metadata.revision() {
+            return Ok(received);
+        }
+        let placement = received.placement().clone();
+        let held = received.into_held().await.change_context_lazy(filing)?;
+        let source = self
+            .held_copy_source(&placement, &held)
+            .change_context_lazy(filing)?;
+        let metadata = CheckpointMetadata {
+            lsm: revision.lsm,
+            ..metadata
+        };
+        self.copy_held_source(store, source, &placement, metadata)
+            .await
+            .change_context_lazy(filing)?
+            .finish()
+            .await
+            .change_context_lazy(filing)
     }
 
     /// Receive the revision `descriptor` names into this node's store as `into` says, from `local`
@@ -651,12 +709,9 @@ impl Runtime {
             target: target.clone(),
             placement: placement.clone(),
         };
-        let store = self.inner.state_store.as_ref().ok_or_else(|| {
-            Report::new(CheckpointTransferError::NoStore {
-                lsm: descriptor.lsm,
-            })
-            .change_context(failure())
-        })?;
+        let store = self
+            .checkpoint_store(descriptor.lsm)
+            .change_context_lazy(failure)?;
         let receiver = if let Some(source) = local {
             self.copy_held_source(store, source, into.placement, into.metadata)
                 .await
@@ -716,7 +771,7 @@ impl Runtime {
                             dispatcher.local_node_id(),
                             target,
                             placement.unit,
-                            into.unit,
+                            into.placement.unit,
                             &body,
                         )
                         .await;
@@ -1047,3 +1102,7 @@ impl Runtime {
         ))
     }
 }
+
+#[cfg(test)]
+#[path = "state_checkpoint_transfer_tests.rs"]
+mod tests;

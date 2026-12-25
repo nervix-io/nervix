@@ -1,11 +1,12 @@
-//! What the replicas of a stateful inferencer branch are told of, and what they can still fetch
-//! while the branch goes on.
+//! What the replicas of a stateful inferencer branch are told of, what they can still fetch while
+//! the branch goes on, and under which revision a unit keeps a copy it took over.
 //!
 //! Layer: test harness.
 //! - **Owns.** The guarantees of a copy a replica was told of: it stays readable through every
 //!   later write of the branch until the replica fetched it, asked again or left the schedule, the
 //!   store keeps one replaced copy for each replica and no more, and a copy a question stored is
-//!   announced without being written again.
+//!   announced without being written again. Also that a branch and a backup go by the revision a
+//!   copy is kept under, which can be greater than the one it states.
 //! - **Depends on.** One owned branch of the fixture, over a state store in a directory of its own.
 //! - **Must not know.** Model runs, the interconnect, or how the store lays a copy out.
 
@@ -260,4 +261,34 @@ async fn a_node_that_is_no_longer_a_replica_is_kept_no_copy() {
         assert_eq!(branch.chunks_kept(), size.selected_chunks());
         assert!(branch.fetch(SECOND, &later).await);
     }
+}
+
+/// A unit that takes a branch over can keep its copy under a greater revision than the one the copy
+/// states. The branch goes on from the copy's tensors under the revision its unit gave the copy. No
+/// copy states a revision after the one it is kept under, so one that does is refused.
+#[nervix_primitives::test]
+async fn a_branch_goes_on_from_the_revision_its_copy_is_kept_under() {
+    let directory = state_directory();
+    let branch = started(&directory, CopySize::Whole).await;
+
+    let taken_over = branch
+        .restored_under(2, 51)
+        .await
+        .assured("a copy opens under a greater revision than its own");
+    assert_eq!(branch.published_batch(&taken_over, 2), 51);
+
+    let refused = branch.restored_under(2, 1).await;
+    assert!(
+        refused.is_err(),
+        "a copy opened under a smaller revision than its own"
+    );
+}
+
+/// A backup states the revision a copy is kept under, as it does for a branch that runs.
+#[nervix_primitives::test]
+async fn a_backup_takes_a_copy_under_the_revision_it_is_kept_under() {
+    let directory = state_directory();
+    let branch = started(&directory, CopySize::Whole).await;
+
+    assert_eq!(branch.archived_revision(2, 51).await, 51);
 }

@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //! - **Owns.** Which question's answer is enough for a caller, what else than an answer makes a
 //!   table good enough, what a node that missed changes holds once its table is confirmed, which
-//!   partitions a unit asks about, and what ends a question whose owner is away or refuses.
+//!   partitions a unit asks about, what ends a question whose owner is away or refuses, and the
+//!   owner's complete table as the tests of other modules have it reach a node.
 //! - **Depends on.** The production questions, a partition's owner and follower on two nodes over
 //!   loopback transports, and a node that applies the schedules of a partition transition.
 //! - **Must not know.** What a unit does with the branches it compares with a table.
@@ -28,6 +29,7 @@ use nervix_primitives::{
 use super::{
     super::{
         follower_tests::{HANG_GUARD, NO_MAINTENANCE_TICK, OwnerAndFollower, by_tenant},
+        test_table_view,
         transition_tests::{
             TestNode, changed_epoch, direct, elsewhere, first_epoch, local, scheduled,
             with_partition_on,
@@ -36,6 +38,29 @@ use super::{
     *,
 };
 use crate::runtime::test_fixtures::{domain, named};
+
+impl TestBranchPartition {
+    /// The owner brings this node its complete table, which holds `branches` at `version`, as it
+    /// does when this node missed something. It answers whatever was asked before that.
+    pub(in crate::runtime) async fn receive_complete_table(
+        &self,
+        version: u64,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) {
+        let owner = self.service.scheduled_owner.clone();
+        let table = test_table_view(owner.clone(), version, branches);
+        let news = BranchPublicationRequest::ReplaceTable {
+            subject: self.service.subject.clone(),
+            version: table.version,
+        };
+        let held = self
+            .service
+            .take_news(&owner, news, |_version| async { Ok(table.clone()) })
+            .await
+            .assured("a follower takes the table of the partition's scheduled owner");
+        assert_eq!(held.version, Some(table.version));
+    }
+}
 
 /// An owner that answers a question once the test lets it.
 struct AskedOwner {

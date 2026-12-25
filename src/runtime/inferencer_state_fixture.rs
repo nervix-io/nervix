@@ -30,11 +30,13 @@ use crate::{
     inferencer_state_snapshot::TensorSnapshot,
     registry::InferencerStatePortPlan,
     runtime::{
-        RESTORE_STATE_CHUNK_BYTES, Runtime, RuntimeState, ScheduledStateIdentity,
+        CapturedInferencer, RESTORE_STATE_CHUNK_BYTES, Runtime, RuntimeState, RuntimeStateKind,
+        ScheduledStateIdentity,
+        backup_state::stored_branch::StoredBranchCheckpoint,
         state_assignment::{CheckpointOwners, ScheduledStateAssignment},
         state_checkpoint_transfer::envelope_of,
         state_replication::routing::StateReplicationRequest,
-        state_store::generation::CheckpointMetadata,
+        state_store::{checkpoint_reader::ListedCheckpoint, generation::CheckpointMetadata},
         test_fixtures::{domain, named, string_branch_key},
     },
 };
@@ -366,6 +368,76 @@ impl OwnedInference {
             )
             .await
             .assured("the state store takes every write of the test")
+    }
+
+    /// The branch as a unit restores it that keeps the copy of batch number `batch` under
+    /// `revision`.
+    pub(super) async fn restored_under(
+        &self,
+        batch: u8,
+        revision: u64,
+    ) -> error_stack::Result<ReplicatedInferencerState, RuntimePersistenceError> {
+        let executor = self.runtime.executor();
+        let copy = PersistedRuntimeStateEntry {
+            lineage: CheckpointLineage::new(0),
+            lsm: revision,
+            payload: self.generations.at(u64::from(batch)).copy.clone(),
+        };
+        let charge = executor.charge_nothing(MemoryClass::Bulk);
+        ReplicatedInferencerState::new(
+            self.placement.clone(),
+            Some((copy, charge)),
+            &self.generations.0.plan,
+            executor,
+        )
+        .await
+    }
+
+    /// What `state` publishes now, whose values are those of batch number `batch`. Returns its
+    /// revision.
+    pub(super) fn published_batch(&self, state: &ReplicatedInferencerState, batch: u8) -> u64 {
+        let newest = state.generations.load();
+        let published = newest.value.as_ref().assured("the branch has not ended");
+        assert_eq!(published.incarnation, INCARNATION);
+        let tensors = published
+            .generation
+            .snapshot(&Cancellation::cooperative())
+            .assured("the tensor holds F32 values");
+        for tensor in &tensors {
+            assert!(
+                tensor.values.iter().all(|value| *value == f32::from(batch)),
+                "the branch holds other values than those of batch number {batch}"
+            );
+        }
+        newest.revision
+    }
+
+    /// The revision a backup states for the copy of batch number `batch` that this node keeps under
+    /// `revision`.
+    pub(super) async fn archived_revision(&self, batch: u8, revision: u64) -> u64 {
+        let copy = &self.generations.at(u64::from(batch)).copy;
+        self.store()
+            .persist_latest_snapshot(&self.placement, revision, copy)
+            .assured("the state store takes every write of the test");
+        let listed = self
+            .store()
+            .snapshot_backup_domain(&self.placement.domain, &[RuntimeStateKind::Inferencer])
+            .assured("the state store lists what it holds");
+        let Ok([checkpoint]) = <[ListedCheckpoint; 1]>::try_from(listed.checkpoints) else {
+            panic!("the node keeps one copy of the branch");
+        };
+        let checkpoint =
+            StoredBranchCheckpoint::new(checkpoint).assured("the listed copy has a size");
+        CapturedInferencer::stored(
+            checkpoint,
+            &self.runtime,
+            self.runtime.executor(),
+            self.generations.0.snapshot_bytes,
+        )
+        .await
+        .assured("a backup reads the copy its node keeps")
+        .assured("the branch has not ended")
+        .revision()
     }
 
     /// Capture the branch for the next owner of its unit, once its last batch is published.

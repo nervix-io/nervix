@@ -593,6 +593,46 @@ async fn a_key_claimed_from_a_later_history_keeps_the_rows_it_took_after_its_cla
     );
 }
 
+/// A unit's node and its replicas keep the state of a key that left the unit. The key can end
+/// elsewhere, begin anew and come back, as when the count grows, shrinks and grows again, and its
+/// state then has a smaller number than what the unit kept. A replica tells the newer of two states
+/// by their numbers, so what comes back is filed after what was kept, and a replica that reports
+/// what it kept hasn't confirmed what came back.
+#[nervix_primitives::test]
+async fn a_replica_with_the_state_a_key_left_has_not_confirmed_the_state_it_comes_back_with() {
+    let unit = RepartitionedUnit::replicated(&["node-2"]).await;
+    let beta = tenant("beta");
+    let kept = OpenBranch {
+        key: Some(beta.clone()),
+        incarnation: 2,
+        latency: 5,
+    };
+    unit.fixture
+        .store_window(&unit.runtime, &unit.domain, 50, &kept)
+        .await;
+    let holder = RunningHolder::beside(&unit, &beta, CheckpointLineage::new(7)).await;
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let claimant = unit
+        .fixture
+        .start_in_transition(&unit.runtime, &unit.domain, &input);
+    let row = unit.send(&input, &beta, 20).await;
+    report_catalog(&claimant, &[&beta]).await;
+    assert_eq!(ack_outcome(row).await, AckOutcome::Ack);
+    unit.until_window_holds(&beta, &[10, 20]).await;
+
+    unit.replica_stored_list("node-2");
+    unit.replica_stored("node-2", unit.window_of(&beta), 50);
+    holder
+        .still_has(&beta, "the replica has what the key once left here alone")
+        .await;
+    unit.replica_stored("node-2", unit.window_of(&beta), 51);
+    holder.processor.until_it_runs(&[]).await;
+    claimant.stop().await;
+    holder.processor.stop().await;
+
+    assert_eq!(unit.stored_window(&beta).await, Some(vec![10, 20]));
+}
+
 /// The holder of one key as a unit that runs on its claimant's node.
 struct RunningHolder {
     processor: RunningProcessor,
@@ -639,5 +679,16 @@ impl RunningHolder {
             processor,
             _input: input,
         }
+    }
+
+    /// Checks that the holder still has `key`, because of `reason`. A claimant that waits for
+    /// nothing has it forgotten within the pause.
+    async fn still_has(&self, key: &BranchKey, reason: &str) {
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            branch_lifetimes(&self.processor.restored_lifecycle().await),
+            [(Some(key.clone()), 4)],
+            "{reason}"
+        );
     }
 }

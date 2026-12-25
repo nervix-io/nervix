@@ -266,3 +266,54 @@ async fn a_key_that_comes_back_to_a_unit_goes_on_from_its_newest_copy() {
 
     assert_eq!(unit.stored_window(&beta).await, Some(vec![10, 20]));
 }
+
+/// The outdated copy can still run here as the key's branch. That branch ends only once the newer
+/// copy is here, and it saves its end, which a replica can take over too. The newer copy is filed
+/// after that save as well, so a replica that reports the save hasn't confirmed the copy.
+#[nervix_primitives::test]
+async fn a_replica_with_the_end_of_an_outdated_branch_has_not_confirmed_the_newer_copy() {
+    let mut unit = RepartitionedUnit::replicated(&["node-2"]).await;
+    unit.inherit_partitions();
+    let beta = beta();
+    let outdated = || OpenBranch {
+        key: Some(beta.clone()),
+        incarnation: 4,
+        latency: 5,
+    };
+    unit.fixture
+        .store_checkpoints(&unit.runtime, &unit.domain, 5, &[outdated()])
+        .await;
+    unit.fixture
+        .store_window(&unit.runtime, &unit.domain, 50, &outdated())
+        .await;
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let claimant = unit.start(&input).await;
+    unit.run_beside(CLAIMANT, claimant.commands.clone());
+    let holder = RunningHolder::beside(&unit, &beta, HISTORY).await;
+    let row = unit.send(&input, &beta, 20).await;
+    // A checkpoint takes every queued input before it answers.
+    claimant
+        .checkpoint()
+        .await
+        .expect("the claimant checkpoints its branches");
+    let copies = LocatedKey {
+        holder: HOLDER,
+        outdated: vec![CLAIMANT],
+    };
+    report(&claimant, located(&beta, copies)).await;
+    assert_eq!(ack_outcome(row).await, AckOutcome::Ack);
+    unit.until_window_holds(&beta, &[10, 20]).await;
+
+    unit.replica_stored_list("node-2");
+    // The outdated branch went on from number 50, and its end is number 51.
+    unit.replica_stored("node-2", unit.window_of(&beta), 51);
+    holder
+        .still_has(&beta, "the replica has the outdated branch's end alone")
+        .await;
+    unit.replica_stored("node-2", unit.window_of(&beta), 52);
+    holder.processor.until_it_runs(&[]).await;
+    claimant.stop().await;
+    holder.processor.stop().await;
+
+    assert_eq!(unit.stored_window(&beta).await, Some(vec![10, 20]));
+}

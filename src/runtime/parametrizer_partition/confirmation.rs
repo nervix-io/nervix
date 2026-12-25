@@ -116,7 +116,7 @@ impl TableConfirmation {
     }
 
     /// Whether the owner answered `question` or a later one.
-    pub(super) fn is_confirmed(&self, question: u64) -> bool {
+    fn is_confirmed(&self, question: u64) -> bool {
         *self.confirmed.borrow() >= question
     }
 
@@ -127,7 +127,7 @@ impl TableConfirmation {
 
     /// Resolves once the owner answered `question` or a later one, at once when it did already. It
     /// asks nothing itself.
-    pub(super) async fn until_confirmed(&self, question: u64) {
+    async fn until_confirmed(&self, question: u64) {
         let mut confirmed = self.confirmed.subscribe();
         confirmed
             .wait_for(|confirmed| *confirmed >= question)
@@ -185,11 +185,12 @@ pub(in crate::runtime) struct FollowedTables {
 
 /// The tables on this node that decide about the branches of one unit and that other nodes own.
 pub(in crate::runtime) struct UnitTables {
-    /// The table of the unit's own partition. It alone decides about the keys the unit has under
-    /// the present partition count.
+    /// The table of the unit's own partition. It alone decides about each key it names of those the
+    /// unit has under the present partition count.
     pub(in crate::runtime) own: FollowedTables,
     /// The tables of the other partitions, while the count changes. A branch the unit still holds
-    /// for another partition can be in any of them.
+    /// for another partition can be in any of them, and so can one of its own whose partition has
+    /// yet to take it over.
     pub(in crate::runtime) others: FollowedTables,
 }
 
@@ -267,8 +268,8 @@ impl Runtime {
             if service.decides_here {
                 continue;
             }
-            // While the count changes, the unit compares the keys of its own partition with the
-            // table of the epoch it runs in alone.
+            // While the count changes, the unit first compares the keys of its own partition with
+            // the table of the epoch it runs in.
             let decides_own_keys = match transition {
                 Some(transition) => {
                     service.subject.unit == unit && service.subject.epoch == transition.epoch

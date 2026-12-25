@@ -28,7 +28,6 @@ mod owed_forgets;
 #[cfg(test)]
 mod paused_takeover_tests;
 mod planned_move;
-mod prior_claims;
 mod publication;
 #[cfg(test)]
 mod replica_confirmation_tests;
@@ -76,7 +75,6 @@ use self::{
 };
 pub(super) use self::{
     confirmation::{FollowedTables, UnitTables},
-    prior_claims::{PriorClaim, TableAtRead, TableBeforeRead},
     transition::{AnnouncedTable, KeyInUse},
 };
 use super::{
@@ -113,9 +111,6 @@ pub(super) struct BranchTableEntry {
     /// that they forgot the branch. The branch stays here at least until then. Only an owner in a
     /// partition transition reads it.
     pending_forget: Option<Arc<OwedForget>>,
-    /// Whether this node was following the table as the branch came into it. One that came with a
-    /// complete table may have been in it for long. Only a follower's view reads this.
-    witnessed: bool,
 }
 
 impl BranchTableEntry {
@@ -125,7 +120,6 @@ impl BranchTableEntry {
             incarnation,
             draining: false,
             pending_forget: None,
-            witnessed: false,
         }
     }
 }
@@ -177,20 +171,17 @@ impl BranchTableView {
                 .flatten()?;
             match change.kind {
                 BranchDecisionKind::Create => {
-                    let mut entry = BranchTableEntry::live(change.incarnation);
-                    entry.witnessed = true;
-                    next.branches.insert(key, entry);
+                    next.branches
+                        .insert(key, BranchTableEntry::live(change.incarnation));
                 }
                 BranchDecisionKind::Keep => {
-                    let held = next.branches.remove(&key)?;
-                    if held.incarnation != change.incarnation {
+                    if next.branches.remove(&key)?.incarnation != change.incarnation {
                         return None;
                     }
                     // The owner can keep a branch whose key came from another external partition
                     // since. The key it names takes the place of the one held here.
-                    let mut entry = BranchTableEntry::live(change.incarnation);
-                    entry.witnessed = held.witnessed;
-                    next.branches.insert(key, entry);
+                    next.branches
+                        .insert(key, BranchTableEntry::live(change.incarnation));
                 }
                 BranchDecisionKind::Drain => {
                     let entry = next.branches.get_mut(&key)?;
@@ -413,8 +404,12 @@ impl ParametrizerPartition {
                 incarnation: entry.incarnation,
             })
             .collect::<Vec<_>>();
-        let payload =
-            encode_branch_lru_snapshot(&entries).change_context(BranchOwnershipError::Encode)?;
+        let transition = self
+            .transition
+            .as_ref()
+            .map(|transition| transition.unit.epoch);
+        let payload = encode_branch_lru_snapshot(&entries, transition)
+            .change_context(BranchOwnershipError::Encode)?;
         Ok(PersistedRuntimeStateEntry {
             lineage: self.checkpoint_lineage.current(),
             lsm: self.registry.version(),
@@ -1040,12 +1035,10 @@ impl ParametrizerPartitionService {
         self.view.rcu(|current| {
             // As for a change, the answer must describe the final attempt.
             taken.set(current.owner != view.owner || current.version <= view.version);
-            if !taken.get() {
-                current.clone()
-            } else if self.decides_here {
+            if taken.get() {
                 StdArc::new(view.clone())
             } else {
-                StdArc::new(view.clone().read_beside(current))
+                current.clone()
             }
         });
         taken.get()

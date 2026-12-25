@@ -18,18 +18,15 @@
 )]
 
 use meticulous::ResultExt as _;
-use nervix_models::{ParametrizerPartitionEpoch, ScheduledDomain};
+use nervix_models::ParametrizerPartitionEpoch;
 use nervix_primitives::time::timeout;
 
 use super::super::{
     replica_confirmation_tests::{REPLICA, scheduled_with_copies},
     tests::at,
-    transition_tests::{
-        HANG_GUARD, KeyToMove, TestNode, inherited, inherited_tenant, local, scheduled,
-    },
+    transition_tests::{HANG_GUARD, KeyToMove, TestNode, inherited, inherited_tenant, scheduled},
     *,
 };
-use crate::runtime::{ExecutionRevision, test_fixtures::domain};
 
 /// The epoch that begins when the topic of `epoch`'s partitions changes again, to `partitions`
 /// partitions, before the change of `epoch` has ended.
@@ -41,15 +38,6 @@ fn changed_again(
 }
 
 impl TestNode {
-    /// Ends the owner of partition `unit`, as the end of this node's process does. The node keeps
-    /// the registry the owner stored.
-    async fn stop_partition(&self, unit: Unit) {
-        let partition = partition_key(&self.service(unit).subject);
-        self.runtime
-            .retire_parametrizer_partition_service(&partition, true)
-            .await;
-    }
-
     /// Takes the registry of the stopped partition `unit` from this node, which then stands for one
     /// that takes the partition over and got nothing from the node that ran it.
     fn lose_registry(&self, unit: Unit) {
@@ -59,16 +47,6 @@ impl TestNode {
             .replicated_branch_lifecycles
             .remove(&self.registry_of(unit));
         assert!(lost.is_some(), "the partition stored a registry");
-    }
-
-    /// Starts the partitions of `scheduled` that this node does not run.
-    async fn start_partitions(&self, scheduled: &ScheduledDomain) {
-        let revision = ExecutionRevision::from_scheduled(scheduled)
-            .assured("the test schedule forms a complete revision");
-        self.runtime
-            .install_parametrizer_partitions(&domain("default"), &revision, &local())
-            .await
-            .assured("the node installs its partitions");
     }
 }
 
