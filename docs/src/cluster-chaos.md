@@ -6875,8 +6875,8 @@ A few soak entries need explanation:
 - **`returned-replica`.** The chaos reproduction of [State Replication: Give a returned server the
   current list of branches before it takes a graph node
   over](https://app.clickup.com/t/1k5v1m798da), so a node that takes a window over again and drops
-  the rows of a branch that began while it was away cannot return unnoticed. It joins shard 8, one
-  of the three lightest, with the 15 minutes of `replaced-owner`, whose steps it repeats.
+  the rows of a branch that began while it was away cannot return unnoticed. It joins shard 14, one
+  of the two lightest, with the 15 minutes of `replaced-owner`, whose steps it repeats.
 - **`traded-keys` and `new-keys`.** The chaos reproductions of [Branch Ownership
   14](https://app.clickup.com/t/1k5v1m793x5). With them, neither a count change that never ends
   because two partitions wait for each other nor a new customer whom a partition refuses for good

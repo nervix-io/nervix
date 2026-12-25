@@ -368,7 +368,10 @@ impl Runtime {
         }
     }
 
-    async fn request_table_confirmation(
+    /// Asks the owner of `service`'s partition whether this node's table is still the owner's. An
+    /// owner tells its followers of a branch in one round and answers no question during it, so its
+    /// answer also says that the round which told this node of a branch is over.
+    pub(super) async fn request_table_confirmation(
         &self,
         service: &ParametrizerPartitionService,
     ) -> error_stack::Result<(), BranchOwnershipError> {

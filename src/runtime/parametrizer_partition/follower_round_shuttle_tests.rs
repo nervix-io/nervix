@@ -26,7 +26,9 @@
 //!
 //! A unit's stored lifecycle can name a key that a change of the partition count moves to it. When
 //! the partition got the key before the unit read that lifecycle, the unit can have claimed it. A
-//! copy whose key the partition gets later is outdated.
+//! copy whose key the partition gets later is outdated. The unit can also claim a key without a
+//! record of it, once the key's holder offers it, and the holder's node can hear of the key before
+//! the node on which the unit restores next.
 
 #![cfg_attr(
     nervix_lint,
@@ -127,6 +129,14 @@ impl Nodes {
             .await
             .assured("these nodes keep the sending side");
         table
+    }
+
+    /// Resolves once the follower's node is done with everything it heard so far.
+    async fn until_all_is_answered(&self) {
+        let answering = std::mem::take(&mut *self.answering.lock());
+        for answering in answering {
+            answering.await.assured(MODEL_TASK_JOINS);
+        }
     }
 
     /// What the follower's node answers to `news` of the owner.
@@ -307,10 +317,7 @@ fn rounds_against_the_remains_of_rounds_cut_short() {
         way.place(&mut owner, "delta", 4).await;
         way.place(&mut owner, "acme", 5).await;
 
-        let answering = std::mem::take(&mut *nodes.answering.lock());
-        for answering in answering {
-            answering.await.assured(MODEL_TASK_JOINS);
-        }
+        nodes.until_all_is_answered().await;
         assert_eq!(
             Table::held_by(&nodes.follower),
             Some(Table::of_owner(&owner)),
@@ -485,6 +492,17 @@ fn shuttle_a_unit_never_goes_by_a_table_older_than_its_question() {
 /// The lifetime `beta` has as the second branch its partition gets.
 const BETAS_LIFETIME: u64 = 2;
 
+/// A change of the partition count that moves `beta` to the unit of `service`'s partition.
+fn transition_into(service: &ParametrizerPartitionService) -> UnitPartitionTransition {
+    UnitPartitionTransition {
+        parametrizer: service.subject.parametrizer.clone(),
+        epoch: service.subject.epoch,
+        current: RelayPartitioning::Whole,
+        previous: RelayPartitioning::Whole,
+        unit: service.subject.unit,
+    }
+}
+
 /// What a unit on the follower's node found out about its copy of `beta`.
 struct RestoredCopy {
     /// Whether the node's table named the key as the unit began to read its lifecycle.
@@ -499,16 +517,8 @@ impl Way {
         let runtime = Runtime::default();
         let service = &self.nodes.follower;
         runtime.install_partition_service(service);
-        let transition = UnitPartitionTransition {
-            parametrizer: service.subject.parametrizer.clone(),
-            epoch: service.subject.epoch,
-            current: RelayPartitioning::Whole,
-            previous: RelayPartitioning::Whole,
-            unit: service.subject.unit,
-        };
-
         let table = runtime
-            .table_of_claims(&service.subject.domain, &transition)
+            .table_of_claims(&service.subject.domain, &transition_into(service))
             .assured("the follower holds a table of its owner from the start");
         let named_before = service.view.load().entry(&tenant("beta")).is_some();
         // Here the unit reads its lifecycle, while the owner can go on.
@@ -611,4 +621,90 @@ fn a_restore_on_a_node_that_missed_the_takeover() {
 #[test]
 fn shuttle_a_unit_never_gives_up_a_key_whose_takeover_its_node_missed() {
     check_interleavings(a_restore_on_a_node_that_missed_the_takeover);
+}
+
+/// How the round about `beta` ends.
+#[derive(Clone, Copy)]
+enum RoundsEnd {
+    /// Its request waits for it, so it ends once the follower has taken the news.
+    Answered,
+    /// Its request ends as soon as the news has left the owner's node.
+    CutShort,
+}
+
+impl Nodes {
+    /// A unit on the owner's node holds `beta`, which its partition takes over now. Resolves once
+    /// that unit may offer the key to the partition's unit.
+    async fn until_beta_may_be_offered(&self) {
+        let runtime = Runtime::default();
+        runtime.install_partition_service(&self.home);
+        let domain = &self.home.subject.domain;
+        let transition = transition_into(&self.home);
+        let mut changes = self.home.changed.subscribe();
+        let used = loop {
+            nervix_primitives::task::consume_budget().await;
+            let named = runtime.partition_using_key(domain, &transition, &tenant("beta"));
+            if let Some(used) = named {
+                break used;
+            }
+            changes
+                .changed()
+                .await
+                .assured("the owner's service lives as long as its node");
+        };
+        let table = runtime
+            .announced_table(domain, &transition, used.unit)
+            .await
+            .assured(OWNER_STAYS);
+        assert!(table.names(&used), "no other decision takes the key away");
+    }
+}
+
+/// The partition takes `beta` over, and a unit on the owner's node that holds the key offers it. The
+/// unit that takes the offer stores the key it claimed, and restores from that on the follower's
+/// node. Whether the news of the key reaches that node before or during the restore, the unit never
+/// learns that it cannot have claimed the key.
+fn a_restore_after_a_claim_by_an_offer(ending: RoundsEnd) {
+    shuttle::future::block_on(async move {
+        let (mut owner, home) = owner_from(Stored::default(), vec![node("node-2")]);
+        let nodes = Arc::new(Nodes::new(home));
+        let way = Way {
+            nodes: nodes.clone(),
+        };
+        way.place(&mut owner, "acme", 1).await;
+        *nodes.home.owner.lock().await = Some(owner);
+
+        let moved = nervix_primitives::task::spawn({
+            let nodes = nodes.clone();
+            async move {
+                nodes.until_beta_may_be_offered().await;
+                Way { nodes }.restore_a_unit().await
+            }
+        });
+        match ending {
+            RoundsEnd::Answered => way.place_beside_others("beta", 2).await,
+            RoundsEnd::CutShort => {
+                let mut guard = nodes.home.owner.lock().await;
+                let owner = guard.as_mut().assured(OWNER_STAYS);
+                way.place_for_a_request_that_ends(owner, "beta", 2).await;
+            }
+        }
+        let restored = moved.await.assured(MODEL_TASK_JOINS);
+        assert_eq!(
+            restored.prior_claim,
+            PriorClaim::Possible,
+            "the unit had claimed the key, and its holder may have forgotten it since"
+        );
+        nodes.until_all_is_answered().await;
+    });
+}
+
+#[test]
+fn shuttle_a_unit_never_gives_up_a_key_it_claimed_by_an_offer() {
+    check_interleavings(|| a_restore_after_a_claim_by_an_offer(RoundsEnd::Answered));
+}
+
+#[test]
+fn shuttle_a_unit_never_gives_up_an_offered_key_whose_round_was_cut_short() {
+    check_interleavings(|| a_restore_after_a_claim_by_an_offer(RoundsEnd::CutShort));
 }

@@ -7,8 +7,10 @@
 //! claimed it.
 //!
 //! The unit's own partition tells the two apart. It takes a key's lifetime over, and tells every
-//! node that runs its branches, before any record of the key reaches the unit. So the unit cannot
-//! have claimed a key whose lifetime its partition got only once the unit read its lifecycle.
+//! node that runs its branches, before the unit claims the key: its owner answers neither the unit
+//! that has a record of the key nor the holder that is about to offer it before that is done. So
+//! the unit cannot have claimed a key whose lifetime its partition got only once the unit read its
+//! lifecycle.
 //!
 //! Layer: data plane.
 //!

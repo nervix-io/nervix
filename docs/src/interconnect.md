@@ -2433,7 +2433,9 @@ owner a `ConfirmTable` request with the revision its node holds, or with none. T
 the node holds the owner's present table: at once when the node had confirmed that revision, and
 otherwise after the node took the complete table as above. The request makes the node a follower if
 it was none. It travels on a shared command slot, because its answer can wait for what the owner
-tells its followers.
+tells its followers. For the same reason the answer shows that no round is still telling them about
+a branch the asking node's table names, so a unit asks as well before it [offers a key to another
+unit](data-plane-concurrency.md#keys-whose-records-never-arrive).
 
 A live node may hold no part of the partition although the schedule names it, because it [could not
 build the committed graphs](control-plane.md#a-node-that-runs-no-graph) and runs none. It answers the

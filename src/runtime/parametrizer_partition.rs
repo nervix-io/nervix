@@ -72,6 +72,7 @@ use self::{
 pub(super) use self::{
     confirmation::{FollowedTables, UnitTables},
     prior_claims::{PriorClaim, TableAtRead, TableBeforeRead},
+    transition::{AnnouncedTable, KeyInUse},
 };
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,

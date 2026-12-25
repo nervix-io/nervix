@@ -23,15 +23,18 @@ use super::*;
 pub(super) struct OwnerQuestions {
     /// About one of its branches.
     pub(super) about_branches: bool,
-    /// Whether the table another node holds is still its own.
-    about_table: bool,
+    /// How many times whether the table another node holds is still its own.
+    about_table: u64,
 }
 
 impl OwnerQuestions {
     /// Takes note of `request`.
     pub(super) fn note(&mut self, request: &BranchOwnershipRequest) {
         if let BranchOwnershipRequest::ConfirmTable { .. } = request {
-            self.about_table = true;
+            self.about_table = self
+                .about_table
+                .checked_add(1)
+                .assured("a test asks an owner a handful of times");
         } else {
             self.about_branches = true;
         }
@@ -99,11 +102,22 @@ impl SilentOwner {
             .send_replace(Some(LateAnswer::ActivityTaken));
     }
 
+    /// From now on the owner answers nothing again. Whatever it answered so far stays answered.
+    #[cfg(not(any(feature = "shuttle", feature = "turmoil")))]
+    pub(in crate::runtime) fn fall_silent(&self) {
+        self.late_answer.send_replace(None);
+    }
+
     /// Waits until this owner was asked whether the table of the node beside it is still its own.
     pub(in crate::runtime) async fn until_asked_about_its_table(&mut self) {
+        self.until_asked_about_its_table_times(1).await;
+    }
+
+    /// The same until it was asked `times` times in all.
+    pub(in crate::runtime) async fn until_asked_about_its_table_times(&mut self, times: u64) {
         timeout(
             Duration::from_secs(30),
-            self.asked.wait_for(|asked| asked.about_table),
+            self.asked.wait_for(|asked| asked.about_table >= times),
         )
         .await
         .expect("the partition's owner is asked about its table")
@@ -111,6 +125,6 @@ impl SilentOwner {
     }
 
     pub(in crate::runtime) fn was_asked_about_its_table(&self) -> bool {
-        self.asked.borrow().about_table
+        self.asked.borrow().about_table > 0
     }
 }

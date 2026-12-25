@@ -1075,8 +1075,9 @@ impl ProcessorPartitionMoves {
     /// unit that restores from such a copy can find a key there that another unit has taken over
     /// since, and its restore leaves the key out, also inside a later transition whose count places
     /// the key here again. Whether a branch it did bring back is one this unit claimed, the table
-    /// tells: the partition stores and publishes a key's lifetime before any record of the key
-    /// reaches this unit, so this unit claimed no branch whose lifetime the table does not name.
+    /// tells: the partition stores and publishes a key's lifetime before this unit takes a record of
+    /// the key in and before the key's holder offers it, so this unit claimed no branch whose
+    /// lifetime the table does not name.
     ///
     /// A key stays undecided while this node does not know that table, and while a step changes the
     /// key's branch: the partition can take over the key's lifetime while the unit stops a branch
