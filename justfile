@@ -6264,6 +6264,11 @@ test-chaos-moved-rows:
 test-chaos-interrupted-copy:
     exec bash scripts/chaos/tests/interrupted-copy-self-test.sh
 
+# Run the stale-claim option checks, its record generator, the parts it gives the nodes, how it
+# reads partition placement and its strict verdict without the other external harness checks.
+test-chaos-stale-claim:
+    exec bash scripts/chaos/tests/stale-claim-self-test.sh
+
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.
 test-chaos-traded-keys:
