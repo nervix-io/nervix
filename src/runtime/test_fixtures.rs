@@ -19,7 +19,7 @@ use std::{
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
-use self::owner_questions::{LateAnswer, OwnerQuestions};
+pub(super) use self::owner_questions::SilentOwner;
 
 mod owner_questions;
 
@@ -699,75 +699,6 @@ impl RelayOffers {
         // An announcement ends once nobody is left to offer it to.
         self.announcer = Self::announcer(&self.read);
         newest
-    }
-}
-
-/// The owner of a partition on another node, which takes every question and answers none, as an
-/// owner does that is itself held up while its connection stays alive.
-pub(super) struct SilentOwner {
-    pub(super) node: ClusterNodeName,
-    /// The transport of the node beside the owner, which hears of the owner's departure.
-    local: Transport,
-    /// Kept so that the owner's listener stays up for as long as the test runs.
-    _transport: Transport,
-    asked: watch::Receiver<OwnerQuestions>,
-    late_answer: watch::Sender<Option<LateAnswer>>,
-}
-
-impl SilentOwner {
-    /// Attaches `runtime` to a cluster as `node-1`, whose peer `node-2` is a silent owner.
-    pub(super) async fn beside(runtime: &Runtime) -> Self {
-        let authority = crate::application::test_fixtures::TestCertificateAuthority::generate();
-        let local_node = named::<ClusterNodeName>("node-1");
-        let node = named::<ClusterNodeName>("node-2");
-        let transport = authority.interconnect("test", &node).await;
-        let (asking, asked) = watch::channel(OwnerQuestions::default());
-        let (late_answer, answers) = watch::channel(None);
-        transport
-            .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
-                move |_context, request| {
-                    asking.send_modify(|asked| asked.note(&request));
-                    LateAnswer::to(request, answers.clone())
-                },
-            )
-            .expect("the owner registers its handler once");
-        let local = authority.interconnect("test", &local_node).await;
-        local.register_outbound_target(node.clone(), transport.local_addr().into());
-        attach_loopback_cluster_over(runtime, &local_node, local.clone()).await;
-        Self {
-            node,
-            local,
-            _transport: transport,
-            asked,
-            late_answer,
-        }
-    }
-
-    /// From now on the owner's node runs no graph, as one that restarted and could not build the
-    /// committed ones, and says so to everybody who asks or has asked.
-    pub(super) fn lose_graphs(&self) {
-        self.late_answer.send_replace(Some(LateAnswer::RunsNoGraph));
-    }
-
-    /// Waits until this owner was asked about a branch.
-    pub(super) async fn until_asked(&mut self) {
-        timeout(
-            Duration::from_secs(30),
-            self.asked.wait_for(|asked| asked.about_branches),
-        )
-        .await
-        .expect("the partition's owner is asked about a branch")
-        .expect("the owner keeps its handler");
-    }
-
-    /// Takes the owner's node out of the membership of the node beside it, as a node that died or
-    /// left is taken out, so that no question to the owner is answered any more.
-    pub(super) fn leave(&self) {
-        self.local
-            .replace_live_nodes(&std::collections::BTreeSet::from([self
-                .local
-                .node_id()
-                .clone()]));
     }
 }
 
