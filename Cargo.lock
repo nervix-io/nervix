@@ -7421,6 +7421,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-clickhouse-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
+name = "nervix-connector-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "arrow-schema",
+ "error-stack",
+ "meticulous",
+ "percent-encoding",
+ "rkyv",
+ "rstest",
+ "serde",
+ "strum 0.28.0",
+ "thiserror 2.0.24",
+ "url",
+]
+
+[[package]]
 name = "nervix-connector-fake"
 version = "0.1.0-dev"
 dependencies = [
@@ -7475,6 +7498,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-http-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-iceberg"
 version = "0.1.0-dev"
 dependencies = [
@@ -7522,6 +7552,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-iceberg-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-kafka"
 version = "0.1.0-dev"
 dependencies = [
@@ -7548,6 +7585,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-kafka-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-mongodb"
 version = "0.1.0-dev"
 dependencies = [
@@ -7570,6 +7614,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tracing",
+]
+
+[[package]]
+name = "nervix-connector-mongodb-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7603,6 +7654,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-mqtt-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-mysql"
 version = "0.1.0-dev"
 dependencies = [
@@ -7629,6 +7687,13 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "nervix-connector-mysql-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7660,6 +7725,13 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "zeroize",
+]
+
+[[package]]
+name = "nervix-connector-nats-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7698,6 +7770,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-otel-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-postgres"
 version = "0.1.0-dev"
 dependencies = [
@@ -7726,6 +7805,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-postgres-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "error-stack",
+ "meticulous",
+ "nervix-connector-declarations",
+ "strum 0.28.0",
+ "url",
+]
+
+[[package]]
 name = "nervix-connector-prometheus"
 version = "0.1.0-dev"
 dependencies = [
@@ -7744,6 +7834,13 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "url",
+]
+
+[[package]]
+name = "nervix-connector-prometheus-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7769,6 +7866,13 @@ dependencies = [
  "tokio-util",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "nervix-connector-pulsar-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7807,6 +7911,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-rabbitmq-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-redis"
 version = "0.1.0-dev"
 dependencies = [
@@ -7840,6 +7951,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-redis-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-sentry"
 version = "0.1.0-dev"
 dependencies = [
@@ -7859,6 +7977,13 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "nervix-connector-sentry-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7890,6 +8015,13 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
+]
+
+[[package]]
+name = "nervix-connector-sqs-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
@@ -7927,6 +8059,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-syslog-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+ "strum 0.28.0",
+]
+
+[[package]]
 name = "nervix-connector-websockets"
 version = "0.1.0-dev"
 dependencies = [
@@ -7961,6 +8101,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "nervix-connector-websockets-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
+]
+
+[[package]]
 name = "nervix-connector-zeromq"
 version = "0.1.0-dev"
 dependencies = [
@@ -7975,6 +8122,13 @@ dependencies = [
  "thiserror 2.0.24",
  "tokio",
  "zeromq",
+]
+
+[[package]]
+name = "nervix-connector-zeromq-declarations"
+version = "0.1.0-dev"
+dependencies = [
+ "nervix-connector-declarations",
 ]
 
 [[package]]
