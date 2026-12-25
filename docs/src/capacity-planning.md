@@ -389,11 +389,14 @@ The claim does not itself resize executor pools or memory budgets.
   handoff requests sharing the replication pool never wait behind it. A Raft snapshot is sealed
   and moved one bounded section at a time, so neither construction nor transfer grows with the size
   of the replicated state.
-  Keep `MAX BATCH SIZE` well below 32 MiB on any route whose consumer may be scheduled on another
-  node, and on a route that feeds an Iceberg emitter, whose commit reads a staged batch above the
-  bulk budget only once the whole budget is free. Each node publishes what its pools and budgets
-  are actually holding; see the [interconnection metrics](metrics-and-observability.md) for the
-  series to size against.
+  Keep `MAX BATCH SIZE` well below 32 MiB on a route that feeds an Iceberg emitter, whose commit
+  reads a staged batch above the bulk budget only once the whole budget is free. On a route whose
+  consumer may be scheduled on another node, a batch whose encoded body is longer than the sending
+  node's `--execution-relay-encoded-bytes`, 32 MiB at most by default, arrives all the same, in
+  smaller deliveries one right after another. The node finds that out while it encodes the batch, so
+  smaller batches spare it work it would do twice. A single row longer than that fails. Each node
+  publishes what its pools and budgets are actually holding; see the
+  [interconnection metrics](metrics-and-observability.md) for the series to size against.
 - A batch of very many small rows goes to another cluster node in parts. Before a node sends a
   batch, it describes every row to the receiver in one message: when the row was ingested and where
   its acknowledgement goes. That takes at least 48 bytes a row, and each of the two nodes limits the
@@ -411,13 +414,18 @@ The claim does not itself resize executor pools or memory budgets.
   reported the row's outcome. The rows of an ingestor in `MODE NO ACK` need a record too; rows
   handed to a `DETACHED` consumer, and those it passes on, need none. A batch whose records do not
   fit the node's relay memory, one sixteenth of the node's memory by default, also goes in parts.
-  With 1 GiB of memory a part has about 175,000 rows, and with 3 GiB or more about 520,000. The node
-  sends the next part once the receiver has reported every row of the one before, so such a batch
-  takes as long as its parts take one after another, and what follows it waits as long. The
-  ingestors hear all that time that the batch's own rows are still under way, but not about the rows
-  that wait behind it on the same node. Where batches of this size follow each other, set the
-  ingestors' `ACK TIMEOUT` longer than that wait. More relay memory,
-  `--execution-relay-memory-bytes`, lets a node send larger batches whole.
+  With 1 GiB of memory a part has about 87,000 rows, and with 3 GiB or more about 260,000. Two parts
+  are out at once, and the node sends the next one once the receiver has reported every row of
+  either. So such a batch takes as long as its rows take to be processed, a part or two at a time,
+  and what follows it waits as long. The ingestors hear all that time that the batch's own rows are
+  still under way, but not about the rows that wait behind it on the same node. Where batches of
+  this size follow each other, set the ingestors' `ACK TIMEOUT` longer than that wait. When the
+  receiver reports no row of the two parts for a whole `REMOTE_RELAY_TOTAL_TIMEOUT`, five minutes by
+  default, the rest of the batch fails: an ingestor with acknowledgements reads it again, and one
+  without loses it. An emitter with a longer flush interval, or rows that wait that long for
+  materialized state, can cause that. Set the parameter longer than your graph holds rows, or give
+  the sending node more relay memory, `--execution-relay-memory-bytes`, which lets it send larger
+  batches whole.
 - A batch that fits the relay memory can still find it full of other work, such as rows from other
   nodes that wait to be written out. A batch that takes much of that memory then goes in smaller
   deliveries, one right after another, and never holds up the work that has to finish before the

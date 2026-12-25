@@ -5,9 +5,9 @@
 //!
 //! - **Owns.** Taking a batch's remote delivery channels in the order its owner buffer holds the
 //!   batches, the delivery that keeps the batch's hand-on permits and the owner's count of it until
-//!   the remote consumers admitted it, the parts a batch is handed on in, one after another, when
-//!   this node can never hold all of its delivery to a remote consumer at once, and what follows
-//!   the batch's whole fan-out.
+//!   the remote consumers admitted it, the parts a batch is handed on in, in order, when this node
+//!   can never hold all of its delivery to a remote consumer at once, and what follows the batch's
+//!   whole fan-out.
 //! - **Depends on.** The relay boundary's services, its remote consumer channels and the owner's
 //!   branch state.
 //! - **Must not know.** Plexus text, transactions, consensus operations, or connector internals.
@@ -26,7 +26,11 @@
 )]
 
 use super::*;
-use crate::runtime::{relay_batch::CutRelayBatch, remote_ack_owner::RecordsReturn};
+use crate::runtime::{
+    relay_batch::CutRelayBatch,
+    relay_batch_parts::{PartsOut, SentPart},
+    remote_dispatch::RemoteDispatchError,
+};
 
 /// Rows of one batch whose turn it is to be handed on.
 pub(super) enum RowsToHandOn {
@@ -128,12 +132,12 @@ impl RelayOwnerDelivery {
 
 impl RemoteHandOn {
     /// Delivers the rows whose channels this hand-on took, and then answers the owner's share of
-    /// them, as the owner's fan-out does once every audience has them. `returns`, given for a part
-    /// whose rest waits for its records, collects their return.
+    /// them, as the owner's fan-out does once every audience has them. `part`, given for rows that
+    /// others of their batch come after, gets what each consumer was sent and has to answer.
     pub(super) async fn deliver(
         self,
         services: &RelayBoundaryServices,
-        returns: Option<&mut Vec<RecordsReturn>>,
+        part: Option<&mut SentPart>,
     ) -> RelayDispatchResult {
         let Self {
             domain,
@@ -143,7 +147,7 @@ impl RemoteHandOn {
             channels,
         } = self;
         let result = services
-            .deliver_through_channels(&domain, unit, &rows, channels, returns)
+            .deliver_through_channels(&domain, unit, &rows, channels, part)
             .await;
         rows.ack_success();
         result
@@ -155,11 +159,11 @@ impl PartHandOn {
     async fn deliver(
         self,
         services: &RelayBoundaryServices,
-        returns: Option<&mut Vec<RecordsReturn>>,
+        part: Option<&mut SentPart>,
     ) -> RelayDispatchResult {
         match self {
             Self::Done(result) => result,
-            Self::Remote(remote) => remote.deliver(services, returns).await,
+            Self::Remote(remote) => remote.deliver(services, part).await,
         }
     }
 }
@@ -226,37 +230,42 @@ impl RelayBoundaryServices {
         } else {
             (batch, None)
         };
-        self.fanout_local_subscriptions(&rows).await;
-        self.fanout_remote_subscriptions(domain, relay, unit, &rows)
-            .await;
-        if let Err(failed) = self
-            .dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Owner, unit, &rows)
-            .await
-        {
-            rows.ack_success();
-            return OwnerHandOn {
-                part: PartHandOn::Done(Err(failed)),
-                rest,
-            };
-        }
-        // An earlier delivery of the branch can hold a channel for long. The owner holds the rows
-        // after these meanwhile too, so it reports them alive to their sources as well.
+        // A consumer here without room for these rows, or an earlier delivery of the branch that
+        // holds a channel, can keep them for long. The owner holds the rows after them meanwhile
+        // too, so it reports those alive to their sources.
         let after: &[AckSet] = match &rest {
             Some(rest) => &rest.acks,
             None => &[],
         };
-        let channels = {
-            let taking = std::pin::pin!(self.take_remote_delivery_channels(unit, &rows));
+        let handed_on_here = {
+            let handing_on = std::pin::pin!(async {
+                self.fanout_local_subscriptions(&rows).await;
+                self.fanout_remote_subscriptions(domain, relay, unit, &rows)
+                    .await;
+                self.dispatch_local_runtime_consumers(RuntimeConsumerDispatch::Owner, unit, &rows)
+                    .await?;
+                Ok(self.take_remote_delivery_channels(unit, &rows).await)
+            });
             self.remote_ack_timing
-                .keep_alive_while_pending(after, taking)
+                .keep_alive_while_pending(after, handing_on)
                 .await
         };
-        let Some(channels) = channels else {
-            rows.ack_success();
-            return OwnerHandOn {
-                part: PartHandOn::Done(Ok(())),
-                rest,
-            };
+        let channels = match handed_on_here {
+            Ok(Some(channels)) => channels,
+            Ok(None) => {
+                rows.ack_success();
+                return OwnerHandOn {
+                    part: PartHandOn::Done(Ok(())),
+                    rest,
+                };
+            }
+            Err(failed) => {
+                rows.ack_success();
+                return OwnerHandOn {
+                    part: PartHandOn::Done(Err(failed)),
+                    rest,
+                };
+            }
         };
         OwnerHandOn {
             part: PartHandOn::Remote(Box::new(RemoteHandOn {
@@ -275,12 +284,14 @@ impl RelayBoundaryServices {
     /// the first part that failed.
     ///
     /// Each part is a hand-on of its own, with the routes of its moment. A part that failed refuses
-    /// its own rows only, and the rows after it go on as the owner's next batch would. The next
-    /// part is handed on once the records of the one before it returned, so a batch in parts never
-    /// keeps more of this node's relay memory than one part takes. Until then the rows after it
-    /// hold no gate, no channel and no relay memory, so a swap passes between two parts, and they
-    /// have no place in the queue for that memory, whose head keeps back everything behind it, the
-    /// answers the records wait for included.
+    /// its own rows only, and the rows after it go on as the owner's next batch would. Two parts are
+    /// out at once, and the next one is handed on once the last row of either was answered, see
+    /// [`PartsOut`], so a batch in parts never keeps more of this node's relay memory than the
+    /// records of two parts take. Until then the rows after them hold no gate, no channel and no
+    /// relay memory, and a swap passes between two parts.
+    ///
+    /// The rows after the parts wait for as long as rows of those are answered. Once none was for
+    /// as long as a delivery may take, they fail, and the owner goes on with its next batch.
     pub(super) async fn finish_owner_hand_on(
         &self,
         domain: &DomainName,
@@ -291,6 +302,7 @@ impl RelayBoundaryServices {
         owner_stop: &watch::Receiver<bool>,
     ) -> RelayDispatchResult {
         let OwnerHandOn { mut part, mut rest } = hand_on;
+        let mut out = PartsOut::default();
         let mut handed_on = Ok(());
         loop {
             nervix_primitives::task::consume_budget().await;
@@ -299,17 +311,16 @@ impl RelayBoundaryServices {
                 return handed_on.and(last);
             };
             // The owner holds the rows after the part until it hands them on, so it reports them
-            // alive to their sources while the part is on its way and its records are out.
-            let delivered = {
-                let delivery = std::pin::pin!(async {
-                    let mut records = Vec::new();
-                    let delivered = part.deliver(self, Some(&mut records)).await;
-                    self.until_next_part(unit, records, owner_stop).await;
-                    delivered
+            // alive to their sources while the part is on its way and while they wait for it.
+            let (delivered, waited) = {
+                let turn = std::pin::pin!(async {
+                    let mut sent = SentPart::default();
+                    let delivered = part.deliver(self, Some(&mut sent)).await;
+                    out.add(sent);
+                    let waited = self.until_next_part(unit, &mut out, owner_stop).await;
+                    (delivered, waited)
                 });
-                self.remote_ack_timing
-                    .keep_alive_while(&after, delivery)
-                    .await
+                self.remote_ack_timing.keep_alive_while(&after, turn).await
             };
             handed_on = handed_on.and(delivered);
             if self.is_dropped() {
@@ -317,6 +328,22 @@ impl RelayBoundaryServices {
                 // are released as done, like everything else its owner still held.
                 after.ack_success();
                 return handed_on;
+            }
+            if let Err(unanswered) = waited {
+                warn!(
+                    domain = domain.as_str(),
+                    relay = relay.as_str(),
+                    scope = %BranchScope::from(&after.key),
+                    rows = after.acks.len(),
+                    error = %format_args!("{unanswered:#}"),
+                    "failed the rest of a relay batch that goes to its consumers in parts"
+                );
+                let refused = RelayRejection::undelivered(
+                    after,
+                    unanswered,
+                    RelayRefusal::RemoteAcknowledgements,
+                );
+                return handed_on.and(Err(refused));
             }
             let next = RowsToHandOn::Rest(after);
             let hand_on = self
@@ -327,43 +354,42 @@ impl RelayBoundaryServices {
         }
     }
 
-    /// Waits until the rows after a part can be handed on: until `records`, those of the part,
-    /// returned, and no gate holds the owner's hand-on back.
+    /// Waits until the rows after the parts `out` can be handed on: until those parts let them go,
+    /// and no gate holds the owner's hand-on back. It fails when the parts are answered no more.
     ///
-    /// An owner that is told to stop waits for the records as well, since a graceful stop waits for
+    /// An owner that is told to stop waits for the parts as well, since a graceful stop waits for
     /// it to hand on what it holds. Only while a gate holds its hand-on back does it wait no
-    /// longer: a swap that waits for the owner to stop can hold back what the records wait for, and
-    /// the hand-on that follows refuses the rows for it.
+    /// longer: a swap that waits for the owner to stop can hold back what the answers need, and the
+    /// hand-on that follows refuses the rows for it.
     async fn until_next_part(
         &self,
         unit: Unit,
-        records: Vec<RecordsReturn>,
+        out: &mut PartsOut,
         owner_stop: &watch::Receiver<bool>,
-    ) {
-        let returned = async {
-            for records in records {
-                nervix_primitives::task::consume_budget().await;
-                records.returned().await;
-            }
-        };
-        let mut returned = std::pin::pin!(returned);
+    ) -> Result<(), Report<RemoteDispatchError>> {
+        let bound = self.remote_ack_timing.load().remote_relay_total_timeout;
+        let mut may_go = std::pin::pin!(out.until_next_may_go(bound));
         let mut stop = owner_stop.clone();
         let stopped = nervix_primitives::select! {
             biased;
-            () = &mut returned => false,
+            answered = &mut may_go => {
+                answered?;
+                false
+            }
             stopped = stop.wait_for(|stopped| *stopped) => {
                 stopped.discarded("an ended stop signal ends the owner as a stop does");
                 true
             }
         };
         let Ok(permits) = self.acquire_owner_hand_on(unit, Some(owner_stop)).await else {
-            return;
+            return Ok(());
         };
         // The next part takes permits of its own, which it holds only while it is handed on.
         drop(permits);
         if stopped {
-            returned.await;
+            may_go.await?;
         }
+        Ok(())
     }
 }
 

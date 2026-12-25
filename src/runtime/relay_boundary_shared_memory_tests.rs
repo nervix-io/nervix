@@ -8,8 +8,9 @@
 //!   an idle node, to its relay's owner, to consumers of either mode and to subscribers on another
 //!   node. That such a batch arrives once and in order in several deliveries, and that a failure,
 //!   the end of its producer, its bound and a route change in one of them reach only the rows no
-//!   node admitted yet. And that a consumer that answers for no row and gets none of them fails
-//!   none either, and keeps none from the consumer after it.
+//!   node admitted yet. That a batch whose body is longer than its node encodes at once goes in
+//!   several deliveries too, whether or not the node has room. And that a consumer that answers for
+//!   no row and gets none of them fails none either, and keeps none from the consumer after it.
 //! - **Depends on.** The runtime relay boundary, authenticated loopback transports between two
 //!   nodes and the fixtures of the tests for a batch in parts.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -34,8 +35,9 @@ use ubyte::ByteUnit;
 use super::{
     parts_tests::{
         ArrivedPart, NO_ROW, NumberedRows, ROWS, WAITING, assert_consumes_the_rest,
-        assert_relay_memory_is_back, assert_waits, carried, commit_body_bound, dispatcher_of,
-        end_of, numbers, orders_consumed_by, small_node, spawn_hand_on,
+        assert_relay_memory_is_back, assert_waits, carried, commit_body_bound, delivery_bound,
+        dispatcher_of, end_of, let_time_pass, numbers, orders_consumed_by, small_node,
+        spawn_hand_on,
     },
     reroute_tests::{
         FailoverInstallation, HANG_GUARD, HeldBatch, LiveFormerOwner,
@@ -51,6 +53,13 @@ use crate::runtime::{
 /// [`UnfinishedWork`] does, they go in two, and the second finds no room before the records of the
 /// first returned.
 const WHOLE: usize = 300;
+
+/// The letters of a note that make the body of [`WHOLE`] rows longer than a [`small_node`] encodes
+/// at once, while the node has room for everything one delivery of them takes.
+const NOTED: usize = 64;
+
+/// The row of [`rows_with_one_too_long`] its node cannot encode.
+const TOO_LONG: usize = 100;
 
 /// A node that needs less relay memory to decode a batch than it takes to send [`WHOLE`] rows
 /// nobody answers for.
@@ -178,16 +187,9 @@ fn take_all_that_is_free(runtime: &Runtime) -> Reservation {
         .expect("nothing else asks for the memory of an idle node")
 }
 
-/// Lets the bound of every delivery of `runtime` that waits by now pass. Nothing is on its way
-/// between the two nodes meanwhile, so the clock runs on at once.
+/// Lets the bound of every delivery of `runtime` that waits by now pass.
 async fn let_the_bound_pass(runtime: &Runtime) {
-    let bound = dispatcher_of(runtime)
-        .registry
-        .timing()
-        .remote_relay_total_timeout;
-    nervix_primitives::time::pause();
-    sleep(bound).await;
-    nervix_primitives::time::resume();
+    let_time_pass(delivery_bound(runtime)).await;
 }
 
 /// Asserts that `refused` says its rows found no room within the bound of their delivery.
@@ -209,13 +211,45 @@ fn assert_found_no_room(refused: &RelayRejection) {
     );
 }
 
-/// Takes in everything `delivery` sends `receiver` until it ends, and succeeds every row that asks
-/// what became of it. Returns what arrived, in the order it did.
+/// A batch of [`WHOLE`] rows of which row [`TOO_LONG`] alone is longer than `runtime` encodes for
+/// one delivery.
+fn rows_with_one_too_long(runtime: &Runtime) -> NumberedRows {
+    let encoded = runtime.executor().limits().relay_encoded_bytes.as_u64();
+    let too_long = numbers(TOO_LONG..TOO_LONG + 1);
+    NumberedRows::with_notes(0..WHOLE, |number| {
+        if too_long.contains(&number) {
+            encoded.arch_into()
+        } else {
+            0
+        }
+    })
+}
+
+/// What a delivery that ended had sent by then, in the order it arrived, and how it ended.
+struct EndedDelivery {
+    taken: Vec<TakenDelivery>,
+    result: RelayDispatchResult,
+}
+
+/// Takes in everything `delivery` sends `receiver`, which admits all of it, and succeeds every row
+/// that asks what became of it. Returns what arrived, in the order it did.
 async fn take_everything(
     sender: &Runtime,
     receiver: &mut LiveFormerOwner,
     delivery: &mut JoinHandle<RelayDispatchResult>,
 ) -> Vec<TakenDelivery> {
+    let EndedDelivery { taken, result } = take_until_it_ends(sender, receiver, delivery).await;
+    result.expect("the receiver admits every row");
+    taken
+}
+
+/// Takes in what `delivery` sends `receiver`, as [`take_everything`] does, until it ends in either
+/// way.
+async fn take_until_it_ends(
+    sender: &Runtime,
+    receiver: &mut LiveFormerOwner,
+    delivery: &mut JoinHandle<RelayDispatchResult>,
+) -> EndedDelivery {
     let mut taken = Vec::new();
     loop {
         nervix_primitives::task::consume_budget().await;
@@ -227,10 +261,8 @@ async fn take_everything(
                 taken.push(TakenDelivery::of(arrived, sender));
             }
             ended = &mut *delivery => {
-                ended
-                    .expect("the delivery's task joins")
-                    .expect("the receiver admits every row");
-                return taken;
+                let result = ended.expect("the delivery's task joins");
+                return EndedDelivery { taken, result };
             }
             () = sleep(HANG_GUARD) => panic!("the delivery neither sends its next rows nor ends"),
         }
@@ -392,6 +424,116 @@ async fn a_batch_without_room_for_all_of_it_goes_to_each_consumer_in_several_del
         assert_carry_every_row_in_order(&sent_to(&arrived, relay), WHOLE);
     }
     rows.assert_each_answered_once(0..WHOLE).await;
+    assert_relay_memory_is_back(&runtime).await;
+    consumer.stop_with_nothing_more().await;
+}
+
+/// The body of a batch is longer than its node encodes for one delivery, though the node has room
+/// for everything else the batch takes. The batch goes in several deliveries, each with a body the
+/// node encodes.
+#[nervix_primitives::test]
+async fn a_batch_whose_body_is_too_long_for_one_delivery_goes_to_its_owner_in_several() {
+    let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
+    let mut rows = NumberedRows::with_notes(0..WHOLE, |_| NOTED);
+    let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
+
+    let arrived = take_everything(&runtime, &mut owner, &mut forward).await;
+
+    let deliveries = sent_to(&arrived, "orders");
+    assert!(
+        deliveries.len() > 1,
+        "the node encodes the whole body at once"
+    );
+    assert_carry_every_row_in_order(&deliveries, WHOLE);
+    rows.assert_each_answered_once(0..WHOLE).await;
+    assert_relay_memory_is_back(&runtime).await;
+    owner.stop_with_nothing_more().await;
+}
+
+/// Such a batch goes to two consumers. Its node has no room for all of it at the first one's turn,
+/// and has room again at the second one's. Each consumer gets every row. The owner would otherwise
+/// fail rows the first consumer took, and their source would send them to it again.
+#[nervix_primitives::test]
+async fn each_consumer_gets_a_batch_with_too_long_a_body_whether_its_node_has_room_or_not() {
+    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let relays = ["orders", "orders_again"];
+    let services = orders_consumed_by(&runtime, &relays);
+    let work = UnfinishedWork::begin(&runtime);
+    let mut rows = NumberedRows::with_notes(0..WHOLE, |_| NOTED);
+    let mut hand_on = spawn_hand_on(&services, &rows.batch);
+
+    let mut arrived = Vec::new();
+    let last_row = numbers(WHOLE - 1..WHOLE);
+    let last = loop {
+        nervix_primitives::task::consume_budget().await;
+        let delivery = ArrivedPart::next(&mut consumer, &mut hand_on).await;
+        if delivery.numbers.ends_with(&last_row) {
+            break delivery;
+        }
+        arrived.push(TakenDelivery::of(delivery, &runtime));
+    };
+    drop(work);
+    arrived.push(TakenDelivery::of(last, &runtime));
+    arrived.extend(take_everything(&runtime, &mut consumer, &mut hand_on).await);
+
+    for relay in relays {
+        assert_carry_every_row_in_order(&sent_to(&arrived, relay), WHOLE);
+    }
+    rows.assert_each_answered_once(0..WHOLE).await;
+    assert_relay_memory_is_back(&runtime).await;
+    consumer.stop_with_nothing_more().await;
+}
+
+/// One row of a batch is longer on its own than its node encodes. The rows before it go. The
+/// delivery ends at it, and fails it with the rows after it for their source to send again.
+#[nervix_primitives::test]
+async fn a_row_its_node_cannot_encode_fails_with_the_rows_after_it_and_none_before_it() {
+    let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
+    let mut rows = rows_with_one_too_long(&runtime);
+    let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
+
+    let ended = take_until_it_ends(&runtime, &mut owner, &mut forward).await;
+
+    let refused = ended
+        .result
+        .expect_err("no delivery carries a row its node cannot encode");
+    assert_carry_every_row_in_order(&sent_to(&ended.taken, "orders"), TOO_LONG);
+    assert_eq!(carried(&refused.rows.batch), numbers(TOO_LONG..WHOLE));
+    assert!(matches!(
+        refused.cause.current_context(),
+        RelayRefusal::RemoteEncoding
+    ));
+    rows.assert_each_refused(TOO_LONG..WHOLE).await;
+    rows.assert_each_answered_once(0..TOO_LONG).await;
+    assert_relay_memory_is_back(&runtime).await;
+    owner.stop_with_nothing_more().await;
+}
+
+/// Such a batch goes to a consumer that answers for no row first. What ends its delivery there
+/// decides about none of the rows, so the consumer after it gets the ones before the long row too,
+/// and only those neither of them got fail.
+#[nervix_primitives::test]
+async fn a_row_its_node_cannot_encode_fails_no_row_that_went_to_a_detached_consumer_first() {
+    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let relays = [
+        ("orders", AckMode::Detached),
+        ("orders_again", AckMode::Attached),
+    ];
+    let services = orders_consumed_as(&runtime, &relays);
+    let mut rows = rows_with_one_too_long(&runtime);
+    let mut hand_on = spawn_hand_on(&services, &rows.batch);
+
+    let ended = take_until_it_ends(&runtime, &mut consumer, &mut hand_on).await;
+
+    let refused = ended
+        .result
+        .expect_err("no delivery carries a row its node cannot encode");
+    for (relay, _) in relays {
+        assert_carry_every_row_in_order(&sent_to(&ended.taken, relay), TOO_LONG);
+    }
+    assert_eq!(carried(&refused.rows.batch), numbers(TOO_LONG..WHOLE));
+    rows.assert_each_refused(TOO_LONG..WHOLE).await;
+    rows.assert_each_answered_once(0..TOO_LONG).await;
     assert_relay_memory_is_back(&runtime).await;
     consumer.stop_with_nothing_more().await;
 }

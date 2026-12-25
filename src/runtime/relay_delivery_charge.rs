@@ -7,8 +7,9 @@
 //!   question to the receiver), whether the relay class can ever hold them and how many rows go at
 //!   a time when it cannot, the largest charge a delivery waits for behind other work, taking the
 //!   parts as one charge while the delivery holds nothing of the class, giving all of it back to
-//!   take a larger one when the body outgrows its share, and the question every attempt asks in the
-//!   room the charge kept for it.
+//!   take a larger one when the body outgrows its share, sending rows back for smaller deliveries
+//!   when their body outgrows what this node encodes for one, and the question every attempt asks in
+//!   the room the charge kept for it.
 //! - **Depends on.** The execution budgets, the dispatcher's record storage, the batch's Arrow body
 //!   and the interconnect's relay question.
 //! - **Must not know.** Branches, routes, relay units, or what a row carries.
@@ -37,6 +38,7 @@ use nervix_models::{ClusterNodeName, RemoteAckRegistration, RemoteAckTiming};
 use nervix_primitives::time::{Instant, timeout_at};
 
 use super::{
+    relay_batch_parts::PARTS_OUT,
     relay_boundary::RelayDeliveryChannel,
     relay_refusal::RelayRefusal,
     relay_slicing::{EncodedRelayBody, OutboundRelayBody},
@@ -45,7 +47,7 @@ use super::{
 };
 use crate::{
     runtime_ack::AckSet,
-    runtime_schema::{RelayBodyWrite, batch_payload_bytes},
+    runtime_schema::{ArrowBodyError, RelayBodyWrite, batch_payload_bytes},
 };
 
 /// The question a delivery asks its receiver, kept across the delivery's attempts in the room its
@@ -224,10 +226,11 @@ pub(super) enum DeliveryPreparation {
     Cancelled {
         unstored: Vec<AckSet>,
     },
-    /// The delivery's charge is larger than a delivery of several rows waits for, and the relay
-    /// class had no room for it at once. Nothing was stored, and the shares the delivery was handed
-    /// come back unresolved, for smaller deliveries of the same rows.
-    NoRoomAtOnce {
+    /// The delivery's rows, which are several, are too much for one delivery: its charge is larger
+    /// than such a delivery waits for and the relay class had no room for it at once, or its body is
+    /// longer than this node encodes for one delivery. Nothing was stored, and the shares the
+    /// delivery was handed come back unresolved, for smaller deliveries of the same rows.
+    TooMuchAtOnce {
         unstored: Vec<AckSet>,
     },
     /// The delivery's charge could not be taken or its records not be stored, or its body or its
@@ -367,9 +370,11 @@ impl RemoteDispatcher {
     ///
     /// A delivery of several rows waits for no more than [`Self::longest_charge_waited_for`]: it
     /// takes a larger charge only when the class has room for it at once, and otherwise its rows
-    /// come back for smaller deliveries. A charge larger than the whole class fails before the
-    /// class is asked for any of it, which rows never meet that go whole only when
-    /// [`Self::delivers_whole`] says so.
+    /// come back for smaller deliveries. So do several rows whose body is longer than this node
+    /// encodes for one delivery, whether or not it has room. Rows that found no room at their first
+    /// destination and went there in smaller deliveries can find it at the next one, which gets
+    /// them all the same. A charge larger than the whole class fails before the class is asked for
+    /// any of it, which rows never meet that go whole only when [`Self::delivers_whole`] says so.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the delivery's owner supplies how the encoded body, the \
@@ -384,6 +389,7 @@ impl RemoteDispatcher {
         payload_of: &PayloadOf<'_>,
     ) -> DeliveryPreparation {
         let rows = outbound.rows().batch().num_rows();
+        let divisible = rows > 1;
         let shares = acks.unwrap_or_default();
         let sized = self
             .size_charge(course.node, outbound, &shares, payload_of)
@@ -414,7 +420,7 @@ impl RemoteDispatcher {
                     return DeliveryPreparation::Cancelled { unstored: shares };
                 }
                 Ok(ChargeTaking::NoRoomAtOnce) => {
-                    return DeliveryPreparation::NoRoomAtOnce { unstored: shares };
+                    return DeliveryPreparation::TooMuchAtOnce { unstored: shares };
                 }
                 Err(failure) => {
                     return DeliveryPreparation::Failed {
@@ -442,6 +448,11 @@ impl RemoteDispatcher {
                         continue;
                     }
                     Some(Err(error)) => {
+                        if divisible
+                            && let ArrowBodyError::EncodedPastLimit { .. } = error.current_context()
+                        {
+                            return DeliveryPreparation::TooMuchAtOnce { unstored: shares };
+                        }
                         return DeliveryPreparation::Failed {
                             unstored: shares,
                             failure: error.change_context(RemoteDispatchError::Send {
@@ -493,8 +504,8 @@ impl RemoteDispatcher {
 
     /// Whether the relay class can hold everything `outbound`'s rows take on their way to `node`,
     /// whose sources wait for the acknowledgement shares `shares`. Rows it can never hold go to
-    /// `node` in parts of [`Self::rows_in_a_part`] rows, each once the records of the part before
-    /// it returned.
+    /// `node` in parts of [`Self::rows_in_a_part`] rows, each once at most one part before it still
+    /// has rows to be answered.
     ///
     /// Rows that could not be measured are not divided: their delivery meets the reason and answers
     /// for it.
@@ -529,18 +540,19 @@ impl RemoteDispatcher {
         RemoteDispatchRegistry::rows_recorded_within([node], beside_the_body)
     }
 
-    /// How many rows of a batch this node can never hold whole go to `receivers` at a time: as many
-    /// as have their records for all of the receivers in the memory one delivery may wait for, and
-    /// at least one, since a delivery carries no fewer.
+    /// How many rows of a batch this node can never hold whole go to `receivers` in one part: as
+    /// many as have their records for all of the receivers in their share of the memory one
+    /// delivery may wait for, which the parts that are out at once divide, and at least one, since a
+    /// delivery carries no fewer.
     ///
     /// The records of a part are out until its receivers answered for every row. As small as this,
-    /// they leave the rest of the class to the deliveries other nodes send this one meanwhile, the
-    /// part's own rows included when their way leads back here.
+    /// those of all the parts that are out leave the rest of the class to the deliveries other nodes
+    /// send this one meanwhile, the parts' own rows included when their way leads back here.
     pub(super) fn rows_in_a_part<'n>(
         &self,
         receivers: impl IntoIterator<Item = &'n ClusterNodeName>,
     ) -> usize {
-        let room = self.longest_charge_waited_for();
+        let room = self.longest_charge_waited_for() / PARTS_OUT;
         RemoteDispatchRegistry::rows_recorded_within(receivers, room).max(1)
     }
 

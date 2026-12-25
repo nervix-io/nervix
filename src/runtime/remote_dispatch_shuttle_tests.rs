@@ -531,7 +531,7 @@ fn shuttle_a_delivery_learns_that_its_records_returned_however_the_last_one_ends
             });
             let asking = records.registry.clone();
             let delivery = thread::spawn(move || {
-                if let Some(returning) = asking.records_return(first) {
+                if let Some(mut returning) = asking.records_return(first) {
                     shuttle::future::block_on(returning.returned());
                 }
                 assert!(!asking.holds_ack(first), "the first record has ended");

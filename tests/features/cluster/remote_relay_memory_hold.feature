@@ -206,6 +206,70 @@ Feature: Remote relay delivery while the relay memory budget is full
       | node-2 | 48KiB | 1200 | with acknowledgements    | ACK PARALLEL MAX 2048 BATCH TIMEOUT 3s ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 1s |
       | node-2 | 72KiB | 2000 | without acknowledgements | NO ACK                                                                                  |
 
+  Scenario Outline: A batch longer than what the sending node encodes at once arrives in parts from a source <name>
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And node-1 starts with execution-relay-encoded-bytes = 16KiB
+    And a 3 node nervix cluster is started
+    And Kafka topic "long_body_in_{{test_id}}" exists with 1 partitions
+    And Kafka topic "long_body_out_{{test_id}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA long_body_event ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA long_body_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC long_body_codec
+        FROM WIRE SCHEMA long_body_wire TO SCHEMA long_body_event;
+      CREATE RELAY long_body_records SCHEMA long_body_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT long_body_kafka CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      };
+      CREATE KAFKA TOPIC INGESTOR long_body_ingestor
+        FROM long_body_kafka TOPIC 'long_body_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'long_body_group_{{test_id}}' START AT EARLIEST
+          INSTANCES 1
+          MODE <mode>
+          ON QUIESCE SUSPEND DECODE USING long_body_codec
+        TO long_body_records INHERIT ALL UNPARAMETRIZED
+          FLUSH EACH 3s MAX BATCH SIZE 1MiB;
+      CREATE KAFKA TOPIC EMITTER long_body_emitter
+        FROM long_body_records
+        TO long_body_kafka TOPIC 'long_body_out_{{test_id}}'
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING long_body_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE INGESTOR long_body_ingestor ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY long_body_records ONTO NODE node-2 IGNORE PREFERENCES;
+      RELOCATE EMITTER long_body_emitter ONTO NODE node-2 IGNORE PREFERENCES;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      - domain={{domain}} kind=ingestor name=long_body_ingestor unit=instance:0 owner=node-1
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=relay name=long_body_records owner=node-2
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=emitter name=long_body_emitter owner=node-2
+      """
+    When 1200 Kafka messages with distinct tenants and sequence 1 are published to topic "long_body_in_{{test_id}}"
+    Then within "60s" the observed broker receives every generated payload exactly once
+
+    # A row of these messages is longer than 20 bytes, so the whole batch is longer than 16 KiB.
+    Examples:
+      | name                     | mode                                                                                    |
+      | without acknowledgements | NO ACK                                                                                  |
+      | with acknowledgements    | ACK PARALLEL MAX 2048 BATCH TIMEOUT 3s ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 1s |
+
   Scenario Outline: A batch of <rows> rows whose records the sending node has no room for arrives in parts from a source <name>
     Given Kafka is running
     And the production sticky scheduler is configured
@@ -277,6 +341,115 @@ Feature: Remote relay delivery while the relay memory budget is full
       | rows  | name                     | mode                                                                                      |
       | 12000 | without acknowledgements | NO ACK                                                                                    |
       | 12000 | with acknowledgements    | ACK PARALLEL MAX 16384 BATCH TIMEOUT 10s ACK TIMEOUT 1m RETRY POLICY BACKOFF 100ms MAX 1s |
+
+  # The junction hands its first route a whole batch before it hands the second any of it, so no row
+  # finds its partner in the correlator until the first route is done. A batch in parts sends two
+  # parts ahead of the answers, and here nothing answers them: once a whole
+  # REMOTE_RELAY_TOTAL_TIMEOUT passed so, the rows after them are refused and the junction goes on.
+  Scenario: A batch in parts whose rows wait for rows behind them holds up its route no longer than a delivery may take
+    Given Kafka is running
+    And the production sticky scheduler is configured
+    And node-1 starts with execution-relay-memory-bytes = 1MiB
+    And node-1 starts with execution-relay-encoded-bytes = 384KiB
+    And node-1 starts with execution-relay-decoded-bytes = 64KiB
+    And node-1 starts with execution-relay-scratch-bytes = 64KiB
+    And a 3 node nervix cluster is started
+    And Kafka topic "paired_in_{{test_id}}" exists with 1 partitions
+    And Kafka topic "paired_out_{{test_id}}" is observed
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      """
+    When these Plexus commands are executed on the leader node
+      """
+      ALTER CLUSTER SET REMOTE_RELAY_TOTAL_TIMEOUT = 10s;
+      """
+    Then node "node-1" eventually reports status containing "node=node-1 remote-relay-total-timeout running=10s"
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SCHEMA paired_event ( tenant STRING, seq I64 );
+      CREATE SCHEMA paired_key ( tenant STRING, seq I64 );
+      CREATE WIRE JSON SCHEMA paired_wire MODE STRICT ( tenant string, seq integer );
+      CREATE WIRE JSON CODEC paired_codec
+        FROM WIRE SCHEMA paired_wire TO SCHEMA paired_event;
+      CREATE RELAY paired_records SCHEMA paired_event UNPARAMETRIZED;
+      CREATE RELAY paired_first SCHEMA paired_event UNPARAMETRIZED;
+      CREATE RELAY paired_second SCHEMA paired_event UNPARAMETRIZED;
+      CREATE RELAY paired_results SCHEMA paired_event UNPARAMETRIZED;
+      CREATE KAFKA CLIENT paired_kafka CONFIG {
+        'bootstrap.servers' = '{{kafka_addr}}'
+      };
+      CREATE KAFKA TOPIC INGESTOR paired_ingestor
+        FROM paired_kafka TOPIC 'paired_in_{{test_id}}'
+          OFFSET BY CONSUMER GROUP 'paired_group_{{test_id}}' START AT EARLIEST
+          INSTANCES 1
+          MODE NO ACK
+          ON QUIESCE SUSPEND DECODE USING paired_codec
+        TO paired_records INHERIT ALL UNPARAMETRIZED
+          FLUSH EACH 10s MAX BATCH SIZE 1MiB;
+      CREATE JUNCTION paired_split
+        FROM paired_records
+        UNPARAMETRIZED
+        TO paired_first INHERIT ALL FLUSH IMMEDIATE
+        TO paired_second INHERIT ALL FLUSH IMMEDIATE;
+      CREATE CORRELATOR paired_match
+        LEFT FROM paired_first
+        RIGHT FROM paired_second
+        CORRELATE BY SCHEMA paired_key LEFT INHERIT ALL RIGHT INHERIT ALL
+        MATCH EARLIEST
+        MAX TIME 1h
+        ON CORRELATION TIMEOUT DROP, DROP
+        UNPARAMETRIZED
+        TO paired_results
+          SET tenant = left.tenant,
+              seq = right.seq
+          FLUSH IMMEDIATE;
+      CREATE KAFKA TOPIC EMITTER paired_emitter
+        FROM paired_results
+        TO paired_kafka TOPIC 'paired_out_{{test_id}}'
+          MODE NO ACK RETRY POLICY BACKOFF 100ms MAX 1s ENCODE USING paired_codec
+        INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      """
+    And these Plexus commands are executed on the leader node
+      """
+      RELOCATE INGESTOR paired_ingestor ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY paired_records ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE JUNCTION paired_split ONTO NODE node-1 IGNORE PREFERENCES;
+      RELOCATE RELAY paired_first ONTO NODE node-2 IGNORE PREFERENCES;
+      RELOCATE RELAY paired_second ONTO NODE node-2 IGNORE PREFERENCES;
+      RELOCATE CORRELATOR paired_match ONTO NODE node-2 IGNORE PREFERENCES;
+      SHOW CLUSTER STATUS;
+      """
+    Then the last command output contains
+      """
+      - domain={{domain}} kind=junction name=paired_split owner=node-1
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=relay name=paired_first owner=node-2
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=relay name=paired_second owner=node-2
+      """
+    And the last command output contains
+      """
+      - domain={{domain}} kind=correlator name=paired_match owner=node-2
+      """
+    When 12000 Kafka messages with distinct tenants and sequence 1 are published to topic "paired_in_{{test_id}}"
+    Then within "60s" the observed broker receives payloads
+      """
+      {"tenant":"tenant-0000","seq":1}
+      """
+    When these Kafka messages are rapidly published to topic "paired_in_{{test_id}}"
+      """
+      {"tenant":"next","seq":2}
+      """
+    Then within "60s" the observed broker receives payloads
+      """
+      {"tenant":"next","seq":2}
+      """
 
   Scenario Outline: A batch whose lists the relay's owner cannot decode at once arrives in parts from a source <name>
     Given Kafka is running

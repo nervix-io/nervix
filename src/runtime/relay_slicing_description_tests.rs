@@ -267,8 +267,8 @@ impl TwoNodes {
         {
             DeliveryPreparation::Prepared(prepared) => *prepared,
             DeliveryPreparation::Cancelled { .. } => panic!("the test's channel stays open"),
-            DeliveryPreparation::NoRoomAtOnce { .. } => {
-                panic!("an idle relay budget has room for the whole batch")
+            DeliveryPreparation::TooMuchAtOnce { .. } => {
+                panic!("an idle relay budget has room for the whole batch, which is short")
             }
             DeliveryPreparation::Failed { failure, .. } => {
                 panic!("an idle relay budget prepares the batch: {failure:#}")

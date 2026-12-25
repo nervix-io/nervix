@@ -21,7 +21,7 @@ use nervix_execution::{Executor, MemoryClass};
 use nervix_models::ClusterNodeName;
 use nonzero_ext::nonzero;
 
-use super::{DeliveryRow, RemoteDispatchRegistry, TestMembership};
+use super::{DeliveryRow, RecordsReturn, RemoteDispatchRegistry, TestMembership};
 use crate::runtime_ack::{AckCompletion, AckOutcome, AckSet};
 
 const CASE_BYTES: usize = 256;
@@ -137,8 +137,8 @@ impl<'bytes> PartsCase<'bytes> {
         NonZeroUsize::new(rows).assured("the generated room holds the records of a row")
     }
 
-    /// Sends the batch as its node does: in parts of as many rows as the node can follow, each of
-    /// them once the records of the part before it have returned.
+    /// Sends the batch in parts of as many rows as its node can follow, and has every row of a part
+    /// answered before the next one goes.
     fn run(mut self) {
         let rows_at_once = self.rows_at_once();
         let batch = std::mem::take(&mut self.waiting);
@@ -214,7 +214,8 @@ impl<'bytes> PartsCase<'bytes> {
     }
 
     /// Answers the records of one delivery in a generated order. The delivery asks for their return
-    /// at some moment and learns of it with the last answer, or at once when it asks after it.
+    /// at some moment and learns of it with the last answer, or at once when it asks after it. Until
+    /// then the registry tells it how many of them are out.
     fn answer(&mut self, mut rows: Vec<WaitingRow>) {
         let Some(first) = rows.first() else {
             return;
@@ -222,7 +223,7 @@ impl<'bytes> PartsCase<'bytes> {
         let asked_with = first.id;
         let held = self.reserved();
         let asked_after = self.entropy.count(rows.len());
-        let mut returning = None;
+        let mut returning: Option<RecordsReturn> = None;
         let mut answered = 0;
         while let Some(left) = NonZeroUsize::new(rows.len()) {
             if answered == asked_after {
@@ -230,18 +231,23 @@ impl<'bytes> PartsCase<'bytes> {
                     .registry
                     .records_return(asked_with)
                     .assured("records that nobody answered have not returned");
-                returning = Some(Box::pin(records.returned()));
+                returning = Some(records);
             }
             assert_eq!(self.reserved(), held, "records return all at once");
-            if let Some(returning) = &mut returning {
-                assert_eq!(returning.now_or_never(), None, "a record is still held");
+            if let Some(records) = &mut returning {
+                let returned = records.returned().now_or_never();
+                assert_eq!(returned, None, "a record is still held");
+                assert_eq!(self.registry.records_out(records), left.get());
             }
             let row = rows.swap_remove(self.entropy.index(left));
             self.end(row);
             answered += 1;
         }
         match returning {
-            Some(returning) => assert_eq!(returning.now_or_never(), Some(())),
+            Some(mut records) => {
+                assert_eq!(records.returned().now_or_never(), Some(()));
+                assert_eq!(self.registry.records_out(&records), 0);
+            }
             None => assert!(self.registry.records_return(asked_with).is_none()),
         }
         assert!(
@@ -328,15 +334,16 @@ pub(in crate::runtime) fn records_return_however_they_end() {
         for id in &ids {
             registry.admit_ack(*id, RECEIVER_RUN);
         }
-        let records = registry
+        let mut records = registry
             .records_return(ids[0])
             .assured("three records are held");
-        let mut returned = Box::pin(records.returned());
         assert!(registry.resolve_ack(ids[0], AckOutcome::Ack));
-        assert_eq!((&mut returned).now_or_never(), None);
+        assert_eq!(records.returned().now_or_never(), None);
+        assert_eq!(registry.records_out(&records), 2);
 
         end(&registry);
-        assert_eq!(returned.now_or_never(), Some(()));
+        assert_eq!(records.returned().now_or_never(), Some(()));
+        assert_eq!(registry.records_out(&records), 0);
         assert_eq!(executor.memory(MemoryClass::Relay).reserved_bytes, 0);
         let outcomes = completions
             .into_iter()

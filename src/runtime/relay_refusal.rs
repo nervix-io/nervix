@@ -18,7 +18,7 @@ use error_stack::Report;
 use meticulous::OptionExt as _;
 use thiserror::Error;
 
-use super::RelayRecordBatch;
+use super::{RelayRecordBatch, remote_dispatch::RemoteDispatchError};
 use crate::runtime_ack::AckSet;
 
 /// The outcome of handing a batch to a relay: every row taken, or the rows the relay did not take
@@ -104,6 +104,20 @@ impl RelayRejection {
             ack.no_ack(reason.clone());
         }
         Self::new(batch.clone(), Report::new(refusal))
+    }
+
+    /// Refuses `rows` for `refusal`, since their delivery to another node failed with `failure`,
+    /// and answers each share they hold as not processed, with the failure as the reason.
+    pub(super) fn undelivered(
+        rows: RelayRecordBatch,
+        failure: Report<RemoteDispatchError>,
+        refusal: RelayRefusal,
+    ) -> Box<Self> {
+        let reason = format!("{failure:#}");
+        for ack in &rows.acks {
+            ack.no_ack(reason.clone());
+        }
+        Self::new(rows, failure.change_context(refusal))
     }
 
     /// The dispatch outcome that refuses every row of `batch` for `refusal`, answering its shares

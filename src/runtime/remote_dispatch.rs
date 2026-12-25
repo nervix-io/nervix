@@ -206,6 +206,16 @@ pub(super) enum RemoteDispatchError {
         target: ClusterNodeName,
         timeout: Duration,
     },
+    /// The rows after the parts of a batch that went last waited for the answers to those parts,
+    /// and none came for as long as a delivery may take.
+    #[error(
+        "node '{target}' answered no row of the last parts of a relay batch for {timeout:?}, and \
+         the rows after them go only once it has"
+    )]
+    PartsUnanswered {
+        target: ClusterNodeName,
+        timeout: Duration,
+    },
     /// The receiver left the cluster before the delivery reached it, and this node is stopping,
     /// so the delivery awaits no route that replaces the receiver.
     #[error("this node is stopping, so it awaits no route that replaces node '{target}'")]

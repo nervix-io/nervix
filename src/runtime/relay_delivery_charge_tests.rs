@@ -120,7 +120,7 @@ pub(in crate::runtime) async fn prepare(
     match preparation(dispatcher, course, outbound, acks).await {
         DeliveryPreparation::Prepared(prepared) => *prepared,
         DeliveryPreparation::Cancelled { .. } => panic!("the fixture's channel stays open"),
-        DeliveryPreparation::NoRoomAtOnce { .. } => {
+        DeliveryPreparation::TooMuchAtOnce { .. } => {
             panic!("the fixture's delivery finds room or waits for it")
         }
         DeliveryPreparation::Failed { failure, .. } => {
@@ -842,7 +842,7 @@ async fn a_delivery_of_several_rows_waits_for_no_more_than_its_node_needs_to_dec
                     .await
                     .expect("the delivery takes its charge once it is free")
             }
-            Ok(DeliveryPreparation::NoRoomAtOnce { unstored }) => {
+            Ok(DeliveryPreparation::TooMuchAtOnce { unstored }) => {
                 assert!(!waits, "{rows} rows do not wait for their charge");
                 assert_eq!(unstored.len(), rows);
                 drop(preparing);
@@ -912,8 +912,9 @@ async fn a_large_charge_for_a_part_of_a_batch_counts_the_rows_of_the_part_alone(
 
 /// A batch goes to its receiver whole as long as its node's relay memory holds everything the
 /// delivery takes, down to the last byte. With one byte less it goes in parts, each of as many rows
-/// as have their records in what the node needs to decode a batch. The node knows it before it asks
-/// its memory for any of it, so nothing counts as refused.
+/// as have their records in half of what the node needs to decode a batch, since two parts are out
+/// at once. The node knows it before it asks its memory for any of it, so nothing counts as
+/// refused.
 #[nervix_primitives::test]
 async fn a_batch_goes_whole_up_to_the_last_byte_its_node_has_room_for() {
     const ROWS: usize = 400;
@@ -959,6 +960,13 @@ async fn a_batch_goes_whole_up_to_the_last_byte_its_node_has_room_for() {
         );
         let part = node.dispatcher.rows_in_a_part([&receiver]);
         assert!((1..ROWS).contains(&part), "{part} rows");
+        let records_of = |rows: usize| {
+            RemoteDispatchRegistry::record_storage_bytes(&receiver, &acks[..rows])
+                .expect("one delivery numbers the fixture's rows")
+                .expect("every row waits for its acknowledgement")
+        };
+        assert!(2 * records_of(part) <= DECODING.as_u64());
+        assert!(2 * records_of(part + 1) > DECODING.as_u64());
         let delivered = if goes_whole { ROWS } else { part };
 
         let slot = RelayOutboundSlot::new();

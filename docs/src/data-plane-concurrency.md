@@ -331,13 +331,14 @@ decoded. `RemoteDispatcher::deliver_batch` keeps every delivery within that rule
 whose larger charge finds no room at once, until a charge finds room or is small enough to wait, and
 sends the rows in order along the channel slot it holds, each delivery with its own records and
 position. The rule adds no wait, no notification and no shared state: a charge that finds no room at
-once leaves the class as it was.
+once leaves the class as it was. Rows whose body is longer than the sender encodes for one delivery
+are halved in the same way.
 
 The sender counts that charge before it asks for it. When the charge of a batch is larger than the
-whole class, the batch goes in parts, each with a charge of its own, and the next part waits until
-the records of the one before it returned. That wait is outside the class's queue as well: a part
-waiting there would keep back the grants behind it, and with them the answers its own earlier
-records wait for. The records of one delivery are one allocation, which
+whole class, the batch goes in parts, each with a charge of its own. `PartsOut` keeps two of them
+out at once, and the rows after them wait until the records of either returned. That wait is outside
+the class's queue as well: a part waiting there would keep back the grants behind it, and with them
+the answers its own earlier records wait for. The records of one delivery are one allocation, which
 keeps a one-shot sender for the delivery that asked for their return. The allocation ends with the
 last record, and dropping the sender ends the wait, however that record ended: by its outcome, by
 the sweep that gives up the shares of an ended receiver run, or by the registry's shutdown. Asking
@@ -345,6 +346,15 @@ for the return and ending a record both hold the delivery position's guard, so a
 too late learns that nothing is left to wait for. The production-owner Shuttle check
 `shuttle_a_delivery_learns_that_its_records_returned_however_the_last_one_ends` races the request
 with each of those ends.
+
+Nothing says when a single record ends, so an answered row costs no notification. The wait measures
+instead: it reads under the position's guard how many records of the two parts are out, waits one
+committed `REMOTE_RELAY_TOTAL_TIMEOUT` for the return of either, and reads the number again. While
+it falls, the wait goes on for another such time. When it stands still, the rows that wait fail, and
+whoever sends them goes on with its next batch. Two parts out at once let a row be answered that
+needs the row right after the cut. The limit ends the wait of rows that the ones before them need
+without being able to reach them, such as the right side of a correlation whose left side alone
+fills two parts.
 
 Relay services retain the domain drain tracker resolved during construction. Received rows create
 ACK roots through that handle; they never register or discover the tracker per row. Watchers read
@@ -4731,13 +4741,15 @@ attached remote destination. When one of them would need more than the whole rel
 cuts the batch and hands on its first rows, as many as it can follow to all attached destinations
 together. Every audience gets the same rows from one hand-on, this node's subscriptions and
 consumers included. The owner delivers such a batch itself and takes no other batch before the last
-part, so none overtakes its rows. Between two parts it waits for the records of the earlier one with
-no permit, no delivery channel and no relay memory, so a fence or a swap passes there, and the next
-part reads the routes that were published meanwhile. The owner reports the rows it still holds alive
-to their ingestors, also while an earlier batch of the branch keeps a channel the first part waits
-for. A part that fails refuses its own rows only, and the rows after it go on as the next batch
-would. The relay counts the batch as held until its last part, so a hold that waits for the relay to
-empty waits for the answers to the earlier parts as well.
+part, so none overtakes its rows. It keeps two parts out at once, and before each later one it waits
+for the records of either with no permit, no delivery channel and no relay memory. A fence or a swap
+passes there, and the next part reads the routes that were published meanwhile. The owner reports
+the rows it still holds alive to their ingestors, also while a consumer on this node has no room for
+the part before them, or an earlier batch of the branch keeps a channel that part waits for. A part
+that fails refuses its own rows only, and the rows after it go on as the next batch would. When no
+row of the two parts is answered for a whole `REMOTE_RELAY_TOTAL_TIMEOUT`, the rows after them fail
+and the owner takes its next batch. The relay counts the batch as held until its last part, so a
+hold that waits for the relay to empty waits for the answers to the earlier parts as well.
 
 The relay holds the two halves of a cut batch as two batches: each half's message range is published
 before the whole batch's range ends, and each counts by the bytes of its own rows. A DROP therefore

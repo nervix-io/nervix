@@ -905,7 +905,7 @@ The primary payload limits are:
 | Management event | 68 KiB | fixed: the largest gossip exchange, a 65,510-byte Chitchat message with its typed request fields and envelope, with room to spare; every member must bring the same bound to join |
 | Command | 1 MiB | fixed |
 | Replication batch | 2 MiB | fixed |
-| Encoded relay batch | 32 MiB | `--execution-relay-encoded-bytes`, one sixth of the relay pool at most 32 MiB; a receiver announces `--interconnect-relay-batch-bytes`, which defaults to it |
+| Encoded relay batch | 32 MiB | `--execution-relay-encoded-bytes`, one sixth of the relay pool at most 32 MiB; a receiver announces `--interconnect-relay-batch-bytes`, which defaults to it; a longer batch of several rows travels in parts, as [Remote Relay Delivery](#remote-relay-delivery) describes |
 | Relay grant request, which describes every row of its batch | 32 MiB | `--execution-relay-encoded-bytes` of the sender and of the receiver; a batch with more rows than either describes at once travels in parts, as [Remote Relay Delivery](#remote-relay-delivery) describes |
 | Decoded relay batch | 32 MiB | `--execution-relay-decoded-bytes`, one sixth of the relay pool at most 32 MiB; a receiver announces `--interconnect-relay-decoded-bytes`, which defaults to it |
 | Relay decode scratch space | 16 MiB | `--execution-relay-scratch-bytes`, one twelfth of the relay pool at most 16 MiB |
@@ -1750,7 +1750,8 @@ record of every row whose acknowledgement it waits for, about 100 bytes a row, u
 has reported the row's outcome. When the records of a batch, together with its body and its
 question, take more than the node's whole relay budget, the node sends some of its rows at a time.
 A batch the budget could hold goes in smaller deliveries too, while other work leaves too little
-room for all of it. The bounds and descriptions above can divide each of these deliveries further.
+room for all of it, and so does one whose body is longer than the sender encodes for one message.
+The bounds and descriptions above can divide each of these deliveries further.
 [Held Deliveries](#held-deliveries) describes how they follow each other.
 
 A definitive refusal of a batch's size, for its bounds or for its descriptions, advances
@@ -2323,34 +2324,42 @@ most: every grant took it in addition to the watches, and gives it back once its
 
 A delivery of several rows with a larger charge takes it only while the budget has room for all of
 it at once. Otherwise the sender halves the rows until their charge finds room at once or is small
-enough to wait for, and sends the first of them. The others follow in deliveries of as many rows,
-halved again whenever there is no room for so many. All of them go along the same channel in the
-order of the rows, take their own charge each, and share the batch's one
-`REMOTE_RELAY_TOTAL_TIMEOUT`. None waits for the records of the one before it. When one of them
-fails, the rows the receiver admitted before keep their outcomes, and only the others fail. So a
-node with room sends the batch whole, and a busy one sends as much of it as it can without holding
-up what has to finish first. A single row cannot be divided and waits for its charge whatever its
-size.
+enough to wait for, and sends the first of them. It halves rows whose body is longer than it encodes
+for one message, `--execution-relay-encoded-bytes`, in the same way, however much room there is. The
+others follow in deliveries of as many rows, halved again whenever so many are too much for one. All
+of them go along the same channel in the order of the rows, take their own charge each, and share
+the batch's one `REMOTE_RELAY_TOTAL_TIMEOUT`. None waits for the records of the one before it. When
+one of them fails, the rows the receiver admitted before keep their outcomes, and only the others
+fail. So a node with room sends the batch whole, and a busy one sends as much of it as it can
+without holding up what has to finish first. A single row cannot be divided: it waits for its charge
+whatever its size, and fails when its body alone is longer than the sender encodes.
 
 No room that returns would be enough for a charge larger than the sender's whole budget. The sender
 therefore counts what a batch takes before the batch asks for any of it, and sends a batch that
 takes too much in parts. A batch with very many acknowledged rows is one, since each row adds its
-record. A part has as many rows as have their records, for every node the part goes to, in the
-memory a delivery may wait for. With 1 GiB of memory and the default settings that is about 175,000
-rows for one receiver, and with 3 GiB or more about 520,000. A part's body and question come on top,
-so a part that finds no room for all of it at once is halved as above. A batch that only just fits
-the budget still goes whole.
+record. Two parts of a batch are out at once, so a part has as many rows as have their records, for
+every node the part goes to, in half of the memory a delivery may wait for. With 1 GiB of memory and
+the default settings that is about 87,000 rows for one receiver, and with 3 GiB or more about
+260,000. A part's body and question come on top, so a part that is too much for one delivery is
+halved as above. A batch that only just fits the budget still goes whole.
 
 Each part is a delivery of its own. It passes the relay's gates, reads the current route, takes its
 turn on the channel, takes its own charge and has a `REMOTE_RELAY_TOTAL_TIMEOUT` of its own. The
-next part goes once the records of the one before it returned, which is once the receiver reported
-the outcome of every row of that part. The rest of the budget stays free meanwhile for what other
-nodes send this one. Until then the rows after the part hold no gate, no channel and no relay
-memory. They have no place in the budget's queue either, where they would keep back everything
-behind them, the grants included that the answers to the earlier part can need. This wait has no
-bound of its own. It ends with the records, however the last of them ends: with its row's outcome,
-because the receiver's run ended, or because this node stops. The wait of a producer's batch also
-ends with its producer.
+second part follows the first right away, because a row can need the one after it before it is
+answered. The first record of a correlated pair does, for one, and the cut can fall between the two.
+Each later part goes once the records of either of the two parts before it returned, which is once
+its receivers reported the outcome of every row of that part. The rest of the budget stays free
+meanwhile for what other nodes send this one. Until then the rows after the two parts hold no gate,
+no channel and no relay memory. They have no place in the budget's queue either, where they would
+keep back everything behind them, the grants included that the answers to the parts can need.
+
+They wait for as long as rows of the two parts are answered, however slowly that goes. When a whole
+`REMOTE_RELAY_TOTAL_TIMEOUT` passes without an answer to any of them, the rest of the batch fails
+with `PartsUnanswered`, which names a node that owes answers, and the relay or producer goes on with
+its next batch. The rows that are out can then need some that lie further back than the next part,
+and those would wait behind them for good. The wait takes no longer than the records do. They end
+with their rows' outcomes, because the receiver's run ended, or because this node stops. The wait of
+a producer's batch also ends with its producer.
 
 The ingestors of the rows that wait hear meanwhile that the rows are still in hand. On the way to a
 relay's owner, the node reports the rows of the earlier parts alive as well, until the last part is
@@ -2359,8 +2368,8 @@ all of its rows together, once the last one is in the relay. A row the owner ans
 otherwise go silent, and its ingestor could read it again. The node goes on reporting every row when
 the rest of the batch follows its unit to a new owner, on this node or another. A relay's owner that
 hands a batch on in parts answers for the rows of each part as soon as their consumers admitted
-them. So it reports only the rows after that part, and it does so too while an earlier batch still
-holds a channel the first part waits for.
+them. So it reports only the rows after that part. It does so too while a consumer on its own node
+has no room for the part, or an earlier batch still holds a channel the part waits for.
 
 A part that was admitted stays delivered, whatever happens to the parts after it. When a part on its
 way to a relay's owner is refused or cancelled, its rows that the owner did not admit and all rows
@@ -2368,10 +2377,12 @@ after them fail, or go on to the unit's owner on the new route, as those of a wh
 When a part from a relay's owner to its consumers is refused, only the rows of that part fail, and
 the rows after it go on as the relay's next batch does.
 
-What keeps the answers to a part waiting therefore keeps the rest of its batch waiting: an emitter's
-long flush interval, or a `REQUIRED WAIT` dependency. That holds for the rows of one batch as it
-does for the rows of several, whose records fill the same budget. More relay memory on the sending
-node, `--execution-relay-memory-bytes`, lets it send larger batches whole.
+What keeps the answers to the parts waiting therefore keeps the rest of their batch waiting: an
+emitter's long flush interval, or a `REQUIRED WAIT` dependency. That holds for the rows of one batch
+as it does for the rows of several, whose records fill the same budget. Where consumers hold rows
+for longer than `REMOTE_RELAY_TOTAL_TIMEOUT` before they answer any, raise that parameter, or give
+the sending node more relay memory, `--execution-relay-memory-bytes`, which lets it send larger
+batches whole.
 
 One five-minute bound, the committed `REMOTE_RELAY_TOTAL_TIMEOUT`, covers the whole delivery:
 taking its charge, holding its grant, and waiting for its admission. It is the operator's ceiling

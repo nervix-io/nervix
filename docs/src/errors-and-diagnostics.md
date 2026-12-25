@@ -3288,10 +3288,12 @@ correlation that has no free position reports `CorrelationCapacity`; an exhauste
 before its body is encoded, or sends fewer of its rows first, because that lack of room is
 temporary. It reports `AdmissionTotalTimeout`, with the budget's typed `AdmissionError` beneath it,
 once its five-minute bound has passed. A batch that takes more than the whole budget is not refused
-either: it goes in parts that fit. `CorrelationMemory`, with the `AdmissionError` beneath it as
-well, is left for a budget that closed because the node stops. A receiver that cannot issue a relay
-grant answers with a typed `RelayGrantRefusal`, never an HTTP status, and the sender decides from
-the refusal's class, a method of the refusal, without reading any text. A grant request waits for
+either: it goes in parts that fit. When the parts that are out get no answer for as long as that
+bound, the rows after them report `PartsUnanswered`, naming a node that owes answers and the bound.
+`CorrelationMemory`, with the `AdmissionError` beneath it as well, is left for a budget that closed
+because the node stops. A receiver that cannot issue a relay grant answers with a typed
+`RelayGrantRefusal`, never an HTTP status, and the sender decides from the refusal's class, a method
+of the refusal, without reading any text. A grant request waits for
 the relay memory its reading, decoding and operation need, as one charge taken while the grant holds
 nothing of the budget, for as long as its sender declared it may be held: half the delivery's
 dispatch timeout. A grant still without room when that wait ends is answered with the memory
@@ -3446,9 +3448,10 @@ that ends its decode job, and the decoder reports it as `ArrowBodyError::Decode`
 as work the node could not execute: decoding the same body again would panic again. On the
 encoding side, a writer whose output outgrows its carriage's limit before the body is complete is
 `ArrowBodyError::EncodedPastLimit`, carrying the bytes it reached and the limit, with Arrow's
-writer error beneath; any other writer failure stays `ArrowBodyError::Encode`. A processor state
-page owner decides on that variant alone to carry the rows in smaller bodies, and refuses a single
-row past the limit as `reply_too_large`. A decoded
+writer error beneath; any other writer failure stays `ArrowBodyError::Encode`. Two owners decide on
+that variant alone to carry the rows in smaller bodies. A processor state page refuses a single row
+past the limit as `reply_too_large`, and a relay delivery fails one with this error beneath
+`RelayRefusal::RemoteEncoding`. A decoded
 batch the local relay boundary refuses is the separate
 `RuntimeError::DispatchRemoteRelay`. Remote payload handling returns these as `error-stack`
 reports: the receiver logs the whole chain, and a payload it refused before admitting it is

@@ -1,12 +1,13 @@
 //! The delivery of one batch's rows to one other node along one channel: whole, or in smaller
-//! deliveries one after another when this node's relay memory has no room for all of them at once.
+//! deliveries one after another when all of them are too much for one.
 //!
 //! Layer: data plane.
 //!
 //! - **Owns.** Making a batch's rows ready and sending them, halving what goes in one delivery as
-//!   long as the relay memory has no room for it, the order and the contiguous rows of those
-//!   deliveries, the records all of them stored, and what is left of the batch when one of them
-//!   ends before its receiver admitted every row.
+//!   long as the relay memory has no room for it or its body is longer than this node encodes for
+//!   one delivery, the order and the contiguous rows of those deliveries, the records all of them
+//!   stored, and what is left of the batch when one of them ends before its receiver admitted every
+//!   row.
 //! - **Depends on.** A delivery's one charge, the parts a receiver asks for within a delivery, and
 //!   the records of the rows sent.
 //! - **Must not know.** Branches, routes, relay units, what a row carries, or who is told what
@@ -80,10 +81,9 @@ impl BatchRecords {
     }
 
     /// The return of the records each delivery stored, of those deliveries that still have any out.
-    pub(super) fn returns(&self) -> Vec<RecordsReturn> {
+    pub(super) fn returns(&self) -> impl Iterator<Item = RecordsReturn> {
         self.deliveries()
             .filter_map(PendingRemoteAckDelivery::records_return)
-            .collect()
     }
 
     /// Has `dispatcher`, which stored them, give up the records of the rows the receiver did not
@@ -166,9 +166,10 @@ impl DeliveryEnd {
 enum RowsSend {
     /// The receiver admitted every row.
     Admitted,
-    /// This node's relay memory had no room at once for all the rows, which are more than one.
-    /// Nothing was sent, and the shares of the rows come back unresolved.
-    NoRoomAtOnce { unstored: Vec<AckSet> },
+    /// The rows, which are more than one, are too much for one delivery, as
+    /// [`DeliveryPreparation::TooMuchAtOnce`] says. Nothing was sent, and the shares of the rows
+    /// come back unresolved.
+    TooMuchAtOnce { unstored: Vec<AckSet> },
     /// The delivery ended before the receiver admitted every row, and `unstored` are the shares of
     /// the rows when it stored no records of them.
     Ended {
@@ -181,13 +182,14 @@ impl RemoteDispatcher {
     /// Delivers `outbound`'s rows, a whole batch, along `course`, whose sources wait for the
     /// acknowledgement shares `shares` when the delivery reports to them.
     ///
-    /// The batch goes in one delivery when this node has room for all of it at once, or when its
-    /// charge is no larger than a delivery waits for, and `outbound` keeps its body for the batch's
-    /// next destination. Otherwise its rows go in smaller deliveries along the same course, in
-    /// order and one after another: each takes its own charge, stores the records of its own rows
-    /// and takes the channel's next position, and all of them share the course's bound. So a batch
-    /// that needs much of this node's relay memory never waits for all of it behind work that has
-    /// to finish first, which would in turn wait behind the batch.
+    /// The batch goes in one delivery when this node encodes all of its body for one and has room
+    /// for all of it at once, or when its charge is no larger than a delivery waits for, and
+    /// `outbound` keeps its body for the batch's next destination. Otherwise its rows go in smaller
+    /// deliveries along the same course, in order and one after another: each takes its own charge,
+    /// stores the records of its own rows and takes the channel's next position, and all of them
+    /// share the course's bound. So a batch that needs much of this node's relay memory never waits
+    /// for all of it behind work that has to finish first, which would in turn wait behind the
+    /// batch.
     pub(super) async fn deliver_batch(
         &self,
         course: DeliveryCourse<'_>,
@@ -206,12 +208,12 @@ impl RemoteDispatcher {
                 unstored,
                 end,
             })),
-            RowsSend::NoRoomAtOnce { unstored } => {
+            RowsSend::TooMuchAtOnce { unstored } => {
                 debug!(
                     target_node = %course.node,
                     rows = outbound.rows().batch().num_rows(),
                     "relay batch goes to its receiver in smaller deliveries, as this node has no \
-                     room for all of it at once"
+                     room for all of it at once or its body is too long for one"
                 );
                 // Few batches get here, so their way on waits on the heap, and no other delivery
                 // keeps room for it.
@@ -221,10 +223,10 @@ impl RemoteDispatcher {
         }
     }
 
-    /// Delivers the rows of `batch`, which this node had no room for at once, along `course` as
-    /// [`Self::deliver_batch`] says: first half of them, and whenever there is no room at once for
-    /// so many either, half as many from there on. `unsent` are the shares of the rows, none when
-    /// the delivery reports no acknowledgements.
+    /// Delivers the rows of `batch`, which are too much for one delivery, along `course` as
+    /// [`Self::deliver_batch`] says: first half of them, and whenever so many are too much for one
+    /// delivery either, half as many from there on. A row too long on its own ends the delivery.
+    /// `unsent` are the shares of the rows, none when the delivery reports no acknowledgements.
     async fn deliver_in_halves(
         &self,
         course: DeliveryCourse<'_>,
@@ -234,13 +236,13 @@ impl RemoteDispatcher {
     ) -> BatchDelivery {
         let mut records = BatchRecords::default();
         let mut cursor = RelaySliceCursor::new(batch.batch().num_rows());
-        let mut found_room = false;
+        let mut too_much = true;
         while cursor.admitted_rows() < cursor.total_rows() {
             nervix_primitives::task::consume_budget().await;
-            if !found_room {
+            if too_much {
                 assert!(
                     cursor.shrink(),
-                    "a single row waits for its room, so rows that found none at once are several"
+                    "a single row is sent or fails, so rows too much for one delivery are several"
                 );
             }
             let part = match batch.slice(cursor.admitted_rows(), cursor.part_rows()) {
@@ -274,11 +276,11 @@ impl RemoteDispatcher {
             match sent {
                 RowsSend::Admitted => {
                     cursor.admit();
-                    found_room = true;
+                    too_much = false;
                     unsent = later;
                 }
-                RowsSend::NoRoomAtOnce { mut unstored } => {
-                    found_room = false;
+                RowsSend::TooMuchAtOnce { mut unstored } => {
+                    too_much = true;
                     unstored.append(&mut later);
                     unsent = unstored;
                 }
@@ -315,8 +317,8 @@ impl RemoteDispatcher {
             mut question,
         } = match prepared {
             DeliveryPreparation::Prepared(prepared) => *prepared,
-            DeliveryPreparation::NoRoomAtOnce { unstored } => {
-                return RowsSend::NoRoomAtOnce { unstored };
+            DeliveryPreparation::TooMuchAtOnce { unstored } => {
+                return RowsSend::TooMuchAtOnce { unstored };
             }
             DeliveryPreparation::Cancelled { unstored } => {
                 return RowsSend::Ended {

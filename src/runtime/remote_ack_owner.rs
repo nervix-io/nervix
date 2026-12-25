@@ -163,12 +163,18 @@ const _: () =
 /// Whoever waits for it holds nothing of the class and has no place in the class's queue. A charge
 /// at the head of that queue keeps back everything behind it, the answers these records wait for
 /// included, so a delivery that needs the memory of its own earlier records waits here first.
-pub(super) struct RecordsReturn(oneshot::Receiver<Infallible>);
+pub(super) struct RecordsReturn {
+    /// The record the return was asked with, by which the registry finds all of them.
+    record: u64,
+    returned: oneshot::Receiver<Infallible>,
+}
 
 impl RecordsReturn {
-    pub(super) async fn returned(self) {
+    /// Resolves once every record ended, and is not asked again after that. A wait given up before
+    /// can be taken up again.
+    pub(super) async fn returned(&mut self) {
         // Nothing is ever sent: the sender ends with the records.
-        let Err(_) = self.0.await;
+        let Err(_) = (&mut self.returned).await;
     }
 }
 
@@ -313,14 +319,14 @@ impl DeliveryRows {
             DeliveryRow::Record(_) => unreachable!("a delivery starts with its cohort"),
         }
     }
-    /// The return of these rows, for the one delivery that waits for it.
-    fn records_return(&mut self) -> RecordsReturn {
+    /// What ends with these rows, for the one delivery that waits for their return.
+    fn returning(&mut self) -> oneshot::Receiver<Infallible> {
         let (sender, receiver) = oneshot::channel();
         match &mut self.0[0] {
             DeliveryRow::Policy { returned, .. } => *returned = Some(sender),
             DeliveryRow::Record(_) => unreachable!("a delivery starts with its cohort"),
         }
-        RecordsReturn(receiver)
+        receiver
     }
     fn iter_mut(&mut self) -> impl Iterator<Item = &mut Option<PendingRemoteAck>> {
         self.0
@@ -840,8 +846,30 @@ impl RemoteDispatchRegistry {
             return None;
         }
         match &mut correlation.state {
-            RemoteCorrelationState::Records(records) => Some(records.rows.records_return()),
+            RemoteCorrelationState::Records(records) => Some(RecordsReturn {
+                record: id,
+                returned: records.rows.returning(),
+            }),
             RemoteCorrelationState::Admission(_) => None,
+        }
+    }
+
+    /// How many of the records whose return `returning` waits for are still out.
+    pub(super) fn records_out(&self, returning: &RecordsReturn) -> usize {
+        let slot = self.slots[self.position(returning.record)].lock();
+        let CorrelationSlot::Open {
+            correlation: Some(correlation),
+            ..
+        } = &*slot
+        else {
+            return 0;
+        };
+        if correlation.route != returning.record / ROW_POSITIONS {
+            return 0;
+        }
+        match &correlation.state {
+            RemoteCorrelationState::Records(records) => records.remaining,
+            RemoteCorrelationState::Admission(_) => 0,
         }
     }
 
