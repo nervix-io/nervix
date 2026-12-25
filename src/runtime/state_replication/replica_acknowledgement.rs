@@ -283,7 +283,7 @@ impl ReplicaAcknowledgementGates {
         });
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(feature = "shuttle")))]
     pub(super) fn phase_state(
         &self,
         unit: &DomainNodeUnitRef,

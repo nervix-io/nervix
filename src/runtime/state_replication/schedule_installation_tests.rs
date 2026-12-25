@@ -66,6 +66,7 @@ impl InstallationFixture {
         }
     }
 
+    #[cfg(not(feature = "shuttle"))]
     fn with_remote_source() -> Self {
         let mut fixture = Self::new();
         let scheduled = fixture
