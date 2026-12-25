@@ -542,6 +542,7 @@ pub(super) enum EmitterConnectorPlan<Config = ResolvedClientConfig> {
     /// Boxed because the Iceberg emitter carries two clients beside its table, mappings, location and
     /// commit cadence, which would otherwise set the size of every emitter variant.
     Iceberg(IcebergEmitterPlan<Config>),
+    Prometheus(PrometheusEmitterPlan),
 }
 
 /// The vocabulary declaration and the configured batch value a typed leaf carries.
@@ -705,6 +706,9 @@ impl<Config> EmitterConnectorPlan<Config> {
             Self::Iceberg(IcebergEmitterPlan::Table(plan)) => {
                 PlannedEmitterDeclaration::of::<nervix_models::IcebergTableEmitter, _>(plan.batch)
             }
+            Self::Prometheus(PrometheusEmitterPlan::Exposition(_)) => {
+                PlannedEmitterDeclaration::of::<nervix_models::PrometheusExpositionEmitter, _>(())
+            }
         }
     }
 }
@@ -777,6 +781,7 @@ impl EmitterConnectorPlan<DeclaredClientConfig> {
             Self::Iceberg(IcebergEmitterPlan::Table(plan)) => EmitterConnectorPlan::Iceberg(
                 IcebergEmitterPlan::Table(Box::new((*plan).resolve_clients(resolve)?)),
             ),
+            Self::Prometheus(plan) => EmitterConnectorPlan::Prometheus(plan),
         };
         Ok(resolved)
     }
@@ -791,13 +796,30 @@ pub(super) struct EmitterClientModels<'a> {
     pub(super) catalog_client: Option<&'a Model>,
 }
 
+/// Whether an emitter carries a reopen/retry policy, or explicitly declares none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EmitterReopenPolicy {
+    Retry(ParsedRetryPolicy),
+    None,
+}
+
+impl EmitterReopenPolicy {
+    pub(super) fn retry_policy(self) -> Option<ParsedRetryPolicy> {
+        match self {
+            Self::Retry(policy) => Some(policy),
+            Self::None => None,
+        }
+    }
+}
+
 /// Everything one emitter's emitter is started with.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct EmitterStartPlan<Config = ResolvedClientConfig> {
     /// The declared connector label, allocated once when the plan is decided.
     pub(super) label: String,
-    /// The backoff the emitter waits between publish retries and emitter reconnects.
-    pub(super) retry_policy: ParsedRetryPolicy,
+    /// The backoff the emitter waits between publish retries and emitter reconnects, or `None`
+    /// for entities such as `PROMETHEUS EXPOSITION` that publish in memory with no reopen policy.
+    pub(super) reopen_policy: EmitterReopenPolicy,
     /// How long after a unit's first failed attempt the emitter gives up on it, absent when its
     /// `RETRY POLICY` declares no `GIVE UP AFTER` and the emitter retries without a limit.
     pub(super) give_up_after: Option<Duration>,
@@ -823,10 +845,64 @@ impl EmitterStartPlan<DeclaredClientConfig> {
         clients: EmitterClientModels<'_>,
     ) -> Result<Self, Report<EmitterStartPlanError>> {
         let connector = emitter.connector.as_ref();
-        let policy = connector.publishing();
-        let retry_policy = Self::decide_retry_policy(&policy.retry_policy().pacing)?;
-        let give_up_after = Self::decide_give_up_after(policy.retry_policy())?;
         let label = EmitterPlanLabel::new(connector.kind().connector());
+        if let EmitterEntity::Prometheus(nervix_models::PrometheusEmitter::Exposition(exposition)) =
+            connector
+        {
+            let value_key = nervix_models::defined_names(nervix_models::ConnectorKind::Prometheus)
+                .values_for(nervix_models::EmitterEntityKind::Prometheus(
+                    nervix_models::PrometheusEmitterEntity::Exposition,
+                ))
+                .assured("Prometheus exposition declares a closed VALUES contract")
+                .shapes[0]
+                .fields
+                .first()
+                .assured("Prometheus exposition declares the value field")
+                .key;
+            let Some(value_mapping) = exposition
+                .values
+                .iter()
+                .find(|mapping| mapping.column == value_key)
+            else {
+                return Err(Report::new(EmitterStartPlanError::InvalidValues {
+                    connector: label.connector,
+                    emitter: emitter.name.clone(),
+                }));
+            };
+            let mut label_names = Vec::with_capacity(exposition.labels.len());
+            let mut combined = vec![value_mapping.clone()];
+            for label_mapping in &exposition.labels {
+                let parsed = nervix_models::PrometheusLabelName::parse(&label_mapping.column)
+                    .change_context(EmitterStartPlanError::InvalidValues {
+                        connector: label.connector,
+                        emitter: emitter.name.clone(),
+                    })?;
+                label_names.push(parsed);
+                combined.push(label_mapping.clone());
+            }
+            let mapping = MappedValuesPlan::decide(&emitter.name, &label, &combined, None)?;
+            return Ok(Self {
+                label: label.namespace,
+                reopen_policy: EmitterReopenPolicy::None,
+                give_up_after: None,
+                lost_in_flight: None,
+                connector: EmitterConnectorPlan::Prometheus(PrometheusEmitterPlan::Exposition(
+                    PrometheusExpositionStartPlan {
+                        endpoint: exposition.endpoint.clone(),
+                        metric: exposition.metric.clone(),
+                        max_series: exposition.max_series,
+                        label_names,
+                        mapping,
+                    },
+                )),
+            });
+        }
+        let policy = connector.publishing();
+        let retry = policy
+            .retry_policy()
+            .assured("every non-exposition emitter declares a MODE retry policy");
+        let retry_policy = Self::decide_retry_policy(&retry.pacing)?;
+        let give_up_after = Self::decide_give_up_after(retry)?;
         let required_batch = || {
             emitter
                 .batch
@@ -843,7 +919,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
         };
         // The registry required the action where a transfer can break partway and refused it
         // elsewhere, against the client this plan is decided with.
-        let lost_in_flight = policy.retry_policy().lost_in_flight;
+        let lost_in_flight = retry.lost_in_flight;
         if let EmitterEntity::Client(ClientEmitter::Consumer(ClientConsumerEmitter {
             schema,
             mode,
@@ -859,7 +935,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
 
             return Ok(Self {
                 label: label.namespace,
-                retry_policy,
+                reopen_policy: EmitterReopenPolicy::Retry(retry_policy),
                 give_up_after,
                 lost_in_flight,
                 connector: EmitterConnectorPlan::Client(ClientEmitterPlan::Consumer(
@@ -1299,7 +1375,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
         };
         Ok(Self {
             label: label.namespace,
-            retry_policy,
+            reopen_policy: EmitterReopenPolicy::Retry(retry_policy),
             give_up_after,
             lost_in_flight,
             connector: emitter_plan,
@@ -1321,7 +1397,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
         let connector = self.connector.resolve_clients(&mut resolve)?;
         Ok(EmitterStartPlan {
             label: self.label,
-            retry_policy: self.retry_policy,
+            reopen_policy: self.reopen_policy,
             give_up_after: self.give_up_after,
             lost_in_flight: self.lost_in_flight,
             connector,

@@ -160,7 +160,7 @@ struct Generated {
     kind: EmitterEntityKind,
     /// An option written besides the destination's required options.
     option: Option<WrittenOption>,
-    mode: &'static str,
+    mode: Option<&'static str>,
     /// The option choices `mode` needs written beside it.
     requires: &'static [ChoiceRequirement],
     body: &'static str,
@@ -170,12 +170,10 @@ struct Generated {
 }
 
 impl Generated {
-    /// An emitter of `kind` in its first declared publishing mode and its first body.
+    /// An emitter of `kind` in its first declared publishing mode (if any) and its first body.
     fn of(kind: EmitterEntityKind) -> Self {
         let declared = EmitterEntityCapabilities::of(kind);
-        let Some(mode) = declared.publishing_modes.first() else {
-            panic!("{kind} declares no publishing mode");
-        };
+        let mode = declared.publishing_modes.first();
         let Some(body) = bodies(declared.body).first().copied() else {
             panic!("every body form writes some body");
         };
@@ -188,24 +186,29 @@ impl Generated {
         Self {
             kind,
             option: None,
-            mode: mode.kind.example(),
-            requires: mode.requires,
+            mode: mode.map(|mode| mode.kind.example()),
+            requires: mode.map_or(&[], |mode| mode.requires),
             body,
             envelope: None,
             batch,
         }
     }
 
-    /// The statement up to the publishing mode `MODE` introduces.
-    fn through_mode(&self) -> String {
+    /// The statement up to the end of its destination (before `MODE` or its body).
+    fn through_destination(&self) -> String {
         let before_mode = self
             .option
             .filter(|option| !self.written_after_body(option));
         format!(
-            "CREATE {} EMITTER generated FROM events TO {} MODE ",
+            "CREATE {} EMITTER generated FROM events TO {}",
             self.kind.phrase(),
             destination(self.kind, before_mode, self.requires)
         )
+    }
+
+    /// The statement up to the publishing mode `MODE` introduces.
+    fn through_mode(&self) -> String {
+        format!("{} MODE ", self.through_destination())
     }
 
     /// Whether the statement writes `option` after its body: a direct `VALUES` emitter writes its
@@ -222,7 +225,10 @@ impl Generated {
     }
 
     fn text(&self) -> String {
-        let mut words = vec![format!("{}{}", self.through_mode(), self.mode)];
+        let mut words = match self.mode {
+            Some(mode) => vec![format!("{}{mode}", self.through_mode())],
+            None => vec![self.through_destination()],
+        };
         if !self.body.is_empty() {
             words.push(self.body.to_owned());
         }
@@ -314,11 +320,31 @@ fn every_destination_writes_the_declared_locator_and_required_options() {
 fn every_declared_mode_body_and_batching_parses_into_its_kind() {
     for kind in EmitterEntityKind::all() {
         let declared = EmitterEntityCapabilities::of(kind);
+        if declared.publishing_modes.is_empty() {
+            for body in bodies(declared.body) {
+                for batched in batching(declared.batch) {
+                    let generated = Generated {
+                        mode: None,
+                        requires: &[],
+                        body,
+                        batch: batched.then(|| BATCH.to_owned()),
+                        ..Generated::of(kind)
+                    };
+                    let emitter = generated.parse();
+                    let text = generated.text();
+                    assert_eq!(emitter.connector.publishing().kind(), None, "{text}");
+                    assert!(wrote(&emitter.body, body), "{text}");
+                    assert_eq!(emitter.batch.is_some(), batched, "{text}");
+                    assert!(emitter.validate_batch().is_ok(), "{text}");
+                }
+            }
+            continue;
+        }
         for mode in declared.publishing_modes {
             for body in bodies(declared.body) {
                 for batched in batching(declared.batch) {
                     let generated = Generated {
-                        mode: mode.kind.example(),
+                        mode: Some(mode.kind.example()),
                         requires: mode.requires,
                         body,
                         batch: batched.then(|| BATCH.to_owned()),
@@ -326,7 +352,11 @@ fn every_declared_mode_body_and_batching_parses_into_its_kind() {
                     };
                     let emitter = generated.parse();
                     let text = generated.text();
-                    assert_eq!(emitter.connector.publishing().kind(), mode.kind, "{text}");
+                    assert_eq!(
+                        emitter.connector.publishing().kind(),
+                        Some(mode.kind),
+                        "{text}"
+                    );
                     assert!(wrote(&emitter.body, body), "{text}");
                     assert_eq!(emitter.batch.is_some(), batched, "{text}");
                     assert!(emitter.validate_batch().is_ok(), "{text}");
@@ -426,7 +456,7 @@ fn a_publishing_mode_the_entity_does_not_declare_is_refused() {
                 continue;
             }
             let generated = Generated {
-                mode: mode.example(),
+                mode: Some(mode.example()),
                 ..Generated::of(kind)
             };
             generated.assert_refused(&format!("MODE {}", mode.label()));
@@ -451,7 +481,7 @@ fn a_publishing_mode_beside_a_choice_it_does_not_admit_is_refused() {
                         continue;
                     }
                     let generated = Generated {
-                        mode: mode.kind.example(),
+                        mode: Some(mode.kind.example()),
                         requires: mode.requires,
                         option: Some(WrittenOption {
                             keywords: option.keywords,
@@ -577,7 +607,10 @@ fn completion_after_the_body_offers_exactly_the_declared_envelope_clauses() {
     for kind in EmitterEntityKind::all() {
         let declared = EmitterEntityCapabilities::of(kind);
         let generated = Generated::of(kind);
-        let mut words = vec![format!("{}{}", generated.through_mode(), generated.mode)];
+        let mut words = match generated.mode {
+            Some(mode) => vec![format!("{}{mode}", generated.through_mode())],
+            None => vec![generated.through_destination()],
+        };
         if !generated.body.is_empty() {
             words.push(generated.body.to_owned());
         }
@@ -610,7 +643,7 @@ fn completion_offers_exactly_the_declared_publishing_modes_the_written_choices_a
                 }
             }
             let generated = Generated {
-                mode: mode.kind.example(),
+                mode: Some(mode.kind.example()),
                 requires: mode.requires,
                 ..Generated::of(kind)
             };
@@ -644,7 +677,11 @@ fn completion_after_the_destination_offers_exactly_the_options_that_may_come_nex
                 }
             }
             if next_required.is_none() {
-                continuations.push("MODE");
+                if !declared.publishing_modes.is_empty() {
+                    continuations.push("MODE");
+                } else if declared.body == EmitterBodyForm::Values {
+                    continuations.push("VALUES");
+                }
             }
             // An expression can go on after its last word, so completion after one offers the
             // expression's continuations too.
@@ -678,6 +715,7 @@ fn through_locator(kind: EmitterEntityKind) -> String {
     let declared = EmitterEntityCapabilities::of(kind);
     let reference = match declared.reference {
         EmitterReferenceKind::Schema => "SCHEMA outgoing".to_owned(),
+        EmitterReferenceKind::Endpoint(_) => "destination_endpoint".to_owned(),
         EmitterReferenceKind::Client(_) | EmitterReferenceKind::StorageClient(_) => {
             "destination_client".to_owned()
         }

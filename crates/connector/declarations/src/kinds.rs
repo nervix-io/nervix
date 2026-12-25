@@ -607,6 +607,14 @@ emitter_entity_enum! {
 }
 
 emitter_entity_enum! {
+    connector Prometheus = "PROMETHEUS";
+    /// The entities a Prometheus emitter writes.
+    pub enum PrometheusEmitterEntity {
+        Exposition = "EXPOSITION";
+    }
+}
+
+emitter_entity_enum! {
     connector Otel = "OTEL";
     /// The entities an OTEL emitter writes: one per signal.
     pub enum OtelEmitterEntity {
@@ -684,6 +692,7 @@ pub enum EmitterEntityKind {
     Sqs(SqsEmitterEntity),
     Sentry(SentryEmitterEntity),
     Syslog(SyslogEmitterEntity),
+    Prometheus(PrometheusEmitterEntity),
     Otel(OtelEmitterEntity),
     ClickHouse(ClickHouseEmitterEntity),
     Postgres(PostgresEmitterEntity),
@@ -715,6 +724,12 @@ impl EmitterEntityKind {
             .chain(SqsEmitterEntity::ALL.iter().copied().map(Self::Sqs))
             .chain(SentryEmitterEntity::ALL.iter().copied().map(Self::Sentry))
             .chain(SyslogEmitterEntity::ALL.iter().copied().map(Self::Syslog))
+            .chain(
+                PrometheusEmitterEntity::ALL
+                    .iter()
+                    .copied()
+                    .map(Self::Prometheus),
+            )
             .chain(OtelEmitterEntity::ALL.iter().copied().map(Self::Otel))
             .chain(
                 ClickHouseEmitterEntity::ALL
@@ -748,6 +763,7 @@ impl EmitterEntityKind {
             Self::Sqs(entity) => entity.connector(),
             Self::Sentry(entity) => entity.connector(),
             Self::Syslog(entity) => entity.connector(),
+            Self::Prometheus(entity) => entity.connector(),
             Self::Otel(entity) => entity.connector(),
             Self::ClickHouse(entity) => entity.connector(),
             Self::Postgres(entity) => entity.connector(),
@@ -772,6 +788,7 @@ impl EmitterEntityKind {
             Self::Sqs(entity) => entity.keyword(),
             Self::Sentry(entity) => entity.keyword(),
             Self::Syslog(entity) => entity.keyword(),
+            Self::Prometheus(entity) => entity.keyword(),
             Self::Otel(entity) => entity.keyword(),
             Self::ClickHouse(entity) => entity.keyword(),
             Self::Postgres(entity) => entity.keyword(),
@@ -796,6 +813,7 @@ impl EmitterEntityKind {
             Self::Sqs(entity) => entity.phrase(),
             Self::Sentry(entity) => entity.phrase(),
             Self::Syslog(entity) => entity.phrase(),
+            Self::Prometheus(entity) => entity.phrase(),
             Self::Otel(entity) => entity.phrase(),
             Self::ClickHouse(entity) => entity.phrase(),
             Self::Postgres(entity) => entity.phrase(),

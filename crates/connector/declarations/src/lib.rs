@@ -338,8 +338,9 @@ mod tests {
                 shape: "LOGS",
                 fields: &[VALUE_FIELD],
             }],
-            attributes_type: MappedValueType::Attribute,
-            resource_type: MappedValueType::Literal,
+            attributes_type: Some(MappedValueType::Attribute),
+            resource_type: Some(MappedValueType::Literal),
+            labels_type: None,
             attributes_encoding: "attrs",
             resource_encoding: "res",
             unsupported: &[UnsupportedValueFeature {

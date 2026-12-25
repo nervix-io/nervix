@@ -160,7 +160,9 @@ async fn batch_request(runtime: &Runtime, intake: &RequestIntake) -> AckOutcome 
                 user: &user,
                 batch: row.one_row_batch(),
                 payload_bytes: 8,
-                acks: root.attached(),
+                acks: root
+                    .attach_client_batch(std::num::NonZeroU32::MIN)
+                    .row_sets(),
                 ingested_at: Timestamp::from_unix_nanos(1),
             },
         )

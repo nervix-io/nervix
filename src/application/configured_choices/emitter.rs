@@ -133,6 +133,18 @@ impl ConfiguredChoices {
                     model.to_public_plexus(),
                 )?
             }
+            (ConfiguredQuestion::EmitterEntity(kind), Model::Endpoint(endpoint))
+                if nervix_models::EmitterEntityCapabilities::of(*kind)
+                    .reference
+                    .admits_endpoint(endpoint.kind.endpoint_type()) =>
+            {
+                ModelCandidate::new(
+                    model.node_ref(),
+                    kind.phrase().to_string(),
+                    "Emitter endpoint",
+                    model.to_public_plexus(),
+                )?
+            }
             (ConfiguredQuestion::EmitterCatalog, model)
                 if model.connector_kind().is_some_and(|connector| {
                     Some(connector) == Self::emitter_catalog_connector()

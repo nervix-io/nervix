@@ -333,6 +333,9 @@ impl Arbitrary<'_> {
             EmitterEntity::Iceberg(IcebergEmitter::Table(entity)) => {
                 self.iceberg_table_emitter_change(entity)
             }
+            EmitterEntity::Prometheus(PrometheusEmitter::Exposition(entity)) => {
+                self.prometheus_exposition_emitter_change(entity)
+            }
         }
     }
 
@@ -510,6 +513,25 @@ impl Arbitrary<'_> {
                 max_commit_size: entity.max_commit_size,
             },
             _ => IcebergTableEmitterChange::Mode(entity.mode),
+        };
+        change.into()
+    }
+
+    /// A change to the body of `entity`, a `PROMETHEUS EXPOSITION` emitter.
+    fn prometheus_exposition_emitter_change(
+        &mut self,
+        entity: PrometheusExpositionEmitter,
+    ) -> EmitterChange {
+        let change = match self.entropy.byte() % 5 {
+            0 => PrometheusExpositionEmitterChange::Metric(entity.metric),
+            1 => PrometheusExpositionEmitterChange::MaxSeries(entity.max_series),
+            2 => PrometheusExpositionEmitterChange::Values(entity.values),
+            3 => PrometheusExpositionEmitterChange::Labels(if entity.labels.is_empty() {
+                self.prometheus_label_mappings(1)
+            } else {
+                entity.labels
+            }),
+            _ => PrometheusExpositionEmitterChange::DropLabels,
         };
         change.into()
     }

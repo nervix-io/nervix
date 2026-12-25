@@ -35,7 +35,10 @@ impl ComposedEmitter for ClientConsumerEmitterPlan {
             unit.context,
             self,
             unit.output_schema.clone(),
-            unit.plan.retry_policy,
+            unit.plan
+                .reopen_policy
+                .retry_policy()
+                .assured("CLIENT CONSUMER emitters declare a MODE retry policy"),
             unit.plan.give_up_after,
         )))
     }

@@ -33,45 +33,54 @@ pub(super) fn EmitterPublicationEditor(signals: CreateSignals) -> impl IntoView 
             .emitter
             .with(|draft| draft.destination.lost_in_flight_required())
     };
+    let has_publishing_modes = move || {
+        signals.emitter.get().destination.kind.is_some_and(|kind| {
+            !EmitterEntityCapabilities::of(kind)
+                .publishing_modes
+                .is_empty()
+        })
+    };
     view! {
-        <fieldset class="create-field create-emitter-publishing"><legend>"Publishing mode"</legend>
-            <For each={move || match signals.emitter.get().destination.kind { Some(kind) => EmitterEntityCapabilities::of(kind).publishing_modes.to_vec(), None => Vec::new() }} key=|mode| mode.kind children=move |mode| view! {
-                <button type="button" data-mode=mode.kind.label() class:active=move || signals.emitter.get().destination.publication.kind == Some(mode.kind)
-                    disabled=move || pending() || !signals.emitter.get().destination.publication_allowed(mode.kind)
-                    on:click=move |_| { signals.emitter.update(|draft| draft.destination.select_publishing(mode.kind)); signals.edit(); }>{mode.kind.label()}</button>
-            } />
-        </fieldset>
-        <Show when=move || matches!(signals.emitter.get().destination.publication.kind, Some(EmitterPublishingModeKind::ClientAck | EmitterPublishingModeKind::BrokerAck)) fallback=|| ()>
-            <fieldset class="create-field create-emitter-window"><legend>"Acknowledgement window"</legend>
-                <button type="button" data-window="sequential" class:active=move || signals.emitter.get().destination.publication.window == WindowDraft::Sequential disabled=pending
-                    on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.window = WindowDraft::Sequential); signals.edit(); }>"ACK SEQUENTIAL"</button>
-                <button type="button" data-window="parallel" class:active=move || matches!(signals.emitter.get().destination.publication.window, WindowDraft::Parallel(_)) disabled=pending
-                    on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.window = WindowDraft::Parallel(String::new())); signals.edit(); }>"ACK PARALLEL"</button>
-            </fieldset>
-            <Show when=move || matches!(signals.emitter.get().destination.publication.window, WindowDraft::Parallel(_)) fallback=|| ()>
-                <EmitterText label="ACK maximum" class_name="create-emitter-ack-max" signals=signals read=|draft| match &draft.destination.publication.window { WindowDraft::Parallel(max) => max.clone(), _ => String::new() } write=|draft, value| { if let WindowDraft::Parallel(max) = &mut draft.destination.publication.window { *max = value; } } />
-            </Show>
-            <EmitterText label="Acknowledgement timeout" class_name="create-emitter-ack-timeout" signals=signals read=|draft| draft.destination.publication.ack_timeout.clone() write=|draft, value| draft.destination.publication.ack_timeout = value />
-        </Show>
-        <EmitterText label="Retry backoff" class_name="create-emitter-retry-backoff" signals=signals read=|draft| draft.destination.publication.retry_backoff.clone() write=|draft, value| draft.destination.publication.retry_backoff = value />
-        <EmitterText label="Maximum retry backoff" class_name="create-emitter-retry-max" signals=signals read=|draft| draft.destination.publication.retry_max.clone() write=|draft, value| draft.destination.publication.retry_max = value />
-        <EmitterText label="Give up after (empty: retry without a limit)" class_name="create-emitter-give-up-after" signals=signals read=|draft| draft.destination.publication.give_up_after.clone() write=|draft, value| draft.destination.publication.give_up_after = value />
-        <Show when=move || signals.emitter.get().destination.lost_in_flight_offered() fallback=|| ()>
-            <fieldset class="create-field create-emitter-lost-in-flight">
-                <legend>{move || if lost_in_flight_required() {
-                    "ON LOST IN FLIGHT (choose an action)"
-                } else {
-                    "ON LOST IN FLIGHT (required over a stream transport, refused over UDP)"
-                }}</legend>
-                <Show when=move || !lost_in_flight_required() fallback=|| ()>
-                    <button type="button" data-lost-in-flight="none" class:active=move || signals.emitter.get().destination.publication.lost_in_flight.is_none() disabled=pending
-                        on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.lost_in_flight = None); signals.edit(); }>"Not written"</button>
-                </Show>
-                <For each=|| LostInFlightAction::ALL.to_vec() key=|action| *action children=move |action| view! {
-                    <button type="button" data-lost-in-flight=action.label() class:active=move || signals.emitter.get().destination.publication.lost_in_flight == Some(action) disabled=pending
-                        on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.lost_in_flight = Some(action)); signals.edit(); }>{action.keywords()}</button>
+        <Show when=has_publishing_modes fallback=|| ()>
+            <fieldset class="create-field create-emitter-publishing"><legend>"Publishing mode"</legend>
+                <For each={move || match signals.emitter.get().destination.kind { Some(kind) => EmitterEntityCapabilities::of(kind).publishing_modes.to_vec(), None => Vec::new() }} key=|mode| mode.kind children=move |mode| view! {
+                    <button type="button" data-mode=mode.kind.label() class:active=move || signals.emitter.get().destination.publication.kind == Some(mode.kind)
+                        disabled=move || pending() || !signals.emitter.get().destination.publication_allowed(mode.kind)
+                        on:click=move |_| { signals.emitter.update(|draft| draft.destination.select_publishing(mode.kind)); signals.edit(); }>{mode.kind.label()}</button>
                 } />
             </fieldset>
+            <Show when=move || matches!(signals.emitter.get().destination.publication.kind, Some(EmitterPublishingModeKind::ClientAck | EmitterPublishingModeKind::BrokerAck)) fallback=|| ()>
+                <fieldset class="create-field create-emitter-window"><legend>"Acknowledgement window"</legend>
+                    <button type="button" data-window="sequential" class:active=move || signals.emitter.get().destination.publication.window == WindowDraft::Sequential disabled=pending
+                        on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.window = WindowDraft::Sequential); signals.edit(); }>"ACK SEQUENTIAL"</button>
+                    <button type="button" data-window="parallel" class:active=move || matches!(signals.emitter.get().destination.publication.window, WindowDraft::Parallel(_)) disabled=pending
+                        on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.window = WindowDraft::Parallel(String::new())); signals.edit(); }>"ACK PARALLEL"</button>
+                </fieldset>
+                <Show when=move || matches!(signals.emitter.get().destination.publication.window, WindowDraft::Parallel(_)) fallback=|| ()>
+                    <EmitterText label="ACK maximum" class_name="create-emitter-ack-max" signals=signals read=|draft| match &draft.destination.publication.window { WindowDraft::Parallel(max) => max.clone(), _ => String::new() } write=|draft, value| { if let WindowDraft::Parallel(max) = &mut draft.destination.publication.window { *max = value; } } />
+                </Show>
+                <EmitterText label="Acknowledgement timeout" class_name="create-emitter-ack-timeout" signals=signals read=|draft| draft.destination.publication.ack_timeout.clone() write=|draft, value| draft.destination.publication.ack_timeout = value />
+            </Show>
+            <EmitterText label="Retry backoff" class_name="create-emitter-retry-backoff" signals=signals read=|draft| draft.destination.publication.retry_backoff.clone() write=|draft, value| draft.destination.publication.retry_backoff = value />
+            <EmitterText label="Maximum retry backoff" class_name="create-emitter-retry-max" signals=signals read=|draft| draft.destination.publication.retry_max.clone() write=|draft, value| draft.destination.publication.retry_max = value />
+            <EmitterText label="Give up after (empty: retry without a limit)" class_name="create-emitter-give-up-after" signals=signals read=|draft| draft.destination.publication.give_up_after.clone() write=|draft, value| draft.destination.publication.give_up_after = value />
+            <Show when=move || signals.emitter.get().destination.lost_in_flight_offered() fallback=|| ()>
+                <fieldset class="create-field create-emitter-lost-in-flight">
+                    <legend>{move || if lost_in_flight_required() {
+                        "ON LOST IN FLIGHT (choose an action)"
+                    } else {
+                        "ON LOST IN FLIGHT (required over a stream transport, refused over UDP)"
+                    }}</legend>
+                    <Show when=move || !lost_in_flight_required() fallback=|| ()>
+                        <button type="button" data-lost-in-flight="none" class:active=move || signals.emitter.get().destination.publication.lost_in_flight.is_none() disabled=pending
+                            on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.lost_in_flight = None); signals.edit(); }>"Not written"</button>
+                    </Show>
+                    <For each=|| LostInFlightAction::ALL.to_vec() key=|action| *action children=move |action| view! {
+                        <button type="button" data-lost-in-flight=action.label() class:active=move || signals.emitter.get().destination.publication.lost_in_flight == Some(action) disabled=pending
+                            on:click=move |_| { signals.emitter.update(|draft| draft.destination.publication.lost_in_flight = Some(action)); signals.edit(); }>{action.keywords()}</button>
+                    } />
+                </fieldset>
+            </Show>
         </Show>
         <EmitterEnvelopeEditor signals=signals />
     }

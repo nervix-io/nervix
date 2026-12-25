@@ -369,6 +369,16 @@ impl DomainExecution {
         }
     }
 
+    /// Stops every reingestor of this execution from resuming parked `REQUIRED WAIT` batches once
+    /// a stop's teardown or a node's save is about to record what it cuts.
+    pub(super) fn freeze_reingestor_required_waits(&self) {
+        for tasks in self.reingestor_tasks.values() {
+            for task in tasks {
+                task.freeze_required_waits();
+            }
+        }
+    }
+
     /// Removes the owner task of every unit of `relay` this execution runs, in unit order.
     pub(super) fn take_relay_owner_tasks(&mut self, relay: &RelayName) -> Vec<RelayOwnerTask> {
         let units = self
@@ -1227,6 +1237,7 @@ impl Runtime {
                         domain,
                         shutdown_tx: &shutdown_tx,
                         codecs: &codecs,
+                        endpoint_routes: &endpoint_routes,
                         deps,
                     },
                     emitter,

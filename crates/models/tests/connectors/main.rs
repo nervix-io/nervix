@@ -34,14 +34,14 @@ use nervix_models::{
     MySqlEmitterEntity, MySqlTableEmitter, NatsEmitterEntity, NatsIngestorEntity, NodeResolverUse,
     OtelEmitter, OtelEmitterEntity, OtelLogsEmitter, OtelMappings, OtelMetric, OtelMetricKind,
     OtelMetricsEmitter, OtelTracesEmitter, PollIntakeBatch, PostgresConflictAction,
-    PostgresEmitter, PostgresEmitterEntity, PostgresTableEmitter, PrometheusIngestorEntity,
-    PulsarEmitterEntity, PulsarIngestorEntity, PulsarTopicEmitter, QuiescedIntake,
-    RabbitMqEmitterEntity, RabbitMqIngestorEntity, RedisEmitter, RedisEmitterEntity, RedisIngestor,
-    RedisIngestorEntity, RedisPubSubEmitter, RedisPubSubIngestMode, RedisPubSubIngestor,
-    RetryPolicy, SchemaName, SentryEmitter, SentryEmitterEntity, SentryEventEmitter,
-    SqsEmitterEntity, SqsIngestorEntity, SyslogEmitterEntity, SyslogIngestorEntity,
-    WebsocketsEndpointIngestor, WebsocketsIngestorEntity, ZeroMqEmitterEntity,
-    ZeroMqIngestorEntity,
+    PostgresEmitter, PostgresEmitterEntity, PostgresTableEmitter, PrometheusEmitterEntity,
+    PrometheusIngestorEntity, PulsarEmitterEntity, PulsarIngestorEntity, PulsarTopicEmitter,
+    QuiescedIntake, RabbitMqEmitterEntity, RabbitMqIngestorEntity, RedisEmitter,
+    RedisEmitterEntity, RedisIngestor, RedisIngestorEntity, RedisPubSubEmitter,
+    RedisPubSubIngestMode, RedisPubSubIngestor, RetryPolicy, SchemaName, SentryEmitter,
+    SentryEmitterEntity, SentryEventEmitter, SqsEmitterEntity, SqsIngestorEntity,
+    SyslogEmitterEntity, SyslogIngestorEntity, WebsocketsEndpointIngestor,
+    WebsocketsIngestorEntity, ZeroMqEmitterEntity, ZeroMqIngestorEntity,
 };
 use rstest::rstest;
 use strum::IntoEnumIterator as _;
@@ -187,6 +187,7 @@ fn the_emitter_kinds_name_every_pair_once_with_its_phrase() {
             "SQS QUEUE",
             "SENTRY EVENT",
             "SYSLOG COLLECTOR",
+            "PROMETHEUS EXPOSITION",
             "OTEL LOGS",
             "OTEL TRACES",
             "OTEL METRICS",
@@ -965,6 +966,15 @@ fn emitter_declaration(kind: EmitterEntityKind) -> EmitterDeclaration {
         | EmitterEntityKind::ClickHouse(ClickHouseEmitterEntity::Table)
         | EmitterEntityKind::MySql(MySqlEmitterEntity::Table)
         | EmitterEntityKind::MongoDb(MongoDbEmitterEntity::Collection) => request(required),
+        EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition) => EmitterDeclaration {
+            headers: None,
+            body: EmitterBodyForm::Values,
+            batch: EmitterBatchLegality::Unavailable {
+                reason: BatchUnavailability::InMemoryExposition,
+            },
+            requires_batch_transformation: false,
+            modes: &[],
+        },
     }
 }
 
@@ -1029,7 +1039,7 @@ fn an_emitter_states_what_its_pair_declares() {
                 entity.requires_batch_transformation(),
                 declared.requires_batch_transformation
             );
-            assert!(declared.accepts_publishing_mode_kind(entity.publishing().kind()));
+            assert!(declared.accepts_publishing(entity.publishing()));
             match entity.reference() {
                 EmitterReference::Client(EmitterClientReference { client, connector }) => {
                     assert_eq!(entity.client(), Some(client));
@@ -1040,6 +1050,13 @@ fn an_emitter_states_what_its_pair_declares() {
                     assert!(matches!(
                         declared.reference,
                         nervix_models::EmitterReferenceKind::StorageClient(_)
+                    ));
+                }
+                EmitterReference::Endpoint(_) => {
+                    assert_eq!(entity.client(), None);
+                    assert!(matches!(
+                        declared.reference,
+                        nervix_models::EmitterReferenceKind::Endpoint(_)
                     ));
                 }
                 EmitterReference::Schema(_) => {

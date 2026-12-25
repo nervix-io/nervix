@@ -278,25 +278,22 @@ pub(in crate::registry) fn validate_emitter_client(
         }
         Some(entry.value.clone())
     };
-    match nervix_models::EmitterEntityCapabilities::of(kind)
-        .lost_in_flight
-        .check(
-            kind,
-            publishing.kind(),
-            publishing.retry_policy().lost_in_flight,
-            &chosen,
-        ) {
-        Ok(()) => schema
-            .validate_entity_requirements(&entries, entity)
-            .change_context_lazy(context),
-        Err(refusal) => Err(Report::new(refusal).change_context(context())),
+    if let (Some(mode_kind), Some(retry)) = (publishing.kind(), publishing.retry_policy())
+        && let Err(refusal) = nervix_models::EmitterEntityCapabilities::of(kind)
+            .lost_in_flight
+            .check(kind, mode_kind, retry.lost_in_flight, &chosen)
+    {
+        return Err(Report::new(refusal).change_context(context()));
     }
+    schema
+        .validate_entity_requirements(&entries, entity)
+        .change_context_lazy(context)
 }
 
 pub(in crate::registry) fn validate_emitter_publishing_contract(
     domain: &DomainName,
     identifier: &ModelName,
-    _models: &ModelIndex,
+    models: &ModelIndex,
     emitter: &CreateEmitter,
 ) -> Result<(), Report<RegistryError>> {
     let invalid = |reason: String| {
@@ -338,14 +335,10 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
     let kind = emitter.connector.kind();
     let publishing = emitter.connector.publishing();
     let unwritten = |_: &str| -> Option<String> { None };
-    if let Err(refusal) = nervix_models::EmitterEntityCapabilities::of(kind)
-        .lost_in_flight
-        .check(
-            kind,
-            publishing.kind(),
-            publishing.retry_policy().lost_in_flight,
-            &unwritten,
-        )
+    if let (Some(mode_kind), Some(retry)) = (publishing.kind(), publishing.retry_policy())
+        && let Err(refusal) = nervix_models::EmitterEntityCapabilities::of(kind)
+            .lost_in_flight
+            .check(kind, mode_kind, retry.lost_in_flight, &unwritten)
     {
         return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
             domain: domain.clone(),
@@ -361,50 +354,7 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
         .validate_batch()
         .map_err(|error| invalid(error.current_context().to_string()))?;
     validate_emitter_envelope_declaration(domain, identifier, emitter)?;
-
-    let retry = emitter.connector.publishing().retry_policy();
-    let pacing = &retry.pacing;
-    let backoff = parse_duration_text(&pacing.backoff).map_err(|error| {
-        invalid(format!(
-            "invalid MODE RETRY POLICY BACKOFF '{}': {error}",
-            pacing.backoff
-        ))
-    })?;
-    let max_backoff = parse_duration_text(&pacing.max_backoff).map_err(|error| {
-        invalid(format!(
-            "invalid MODE RETRY POLICY MAX '{}': {error}",
-            pacing.max_backoff
-        ))
-    })?;
-    if backoff.is_zero() {
-        return Err(invalid(
-            "MODE RETRY POLICY BACKOFF must be greater than zero".to_string(),
-        ));
-    }
-    if max_backoff < backoff {
-        return Err(invalid(format!(
-            "MODE RETRY POLICY MAX '{}' must be at least BACKOFF '{}'",
-            pacing.max_backoff, pacing.backoff
-        )));
-    }
-    // `GIVE UP AFTER 0s` is a limit too: the emitter never retries.
-    if let Some(give_up_after) = &retry.give_up_after {
-        parse_duration_text(give_up_after).map_err(|error| {
-            invalid(format!(
-                "invalid MODE RETRY POLICY GIVE UP AFTER '{give_up_after}': {error}"
-            ))
-        })?;
-    }
-
-    if let Some(timeout) = emitter.connector.publishing().ack_timeout() {
-        let timeout = parse_duration_text(timeout)
-            .map_err(|error| invalid(format!("invalid MODE ACK TIMEOUT '{timeout}': {error}")))?;
-        if timeout.is_zero() {
-            return Err(invalid(
-                "MODE ACK TIMEOUT must be greater than zero".to_string(),
-            ));
-        }
-    }
+    validate_emitter_publishing_durations(domain, identifier, emitter)?;
 
     match emitter.connector.as_ref() {
         EmitterEntity::Sqs(SqsEmitter::Queue(SqsQueueEmitter {
@@ -429,6 +379,11 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
         EmitterEntity::Nats(nervix_models::NatsEmitter::Subject(_)) => {
             validate_nats_reply_subject(domain, identifier, &emitter.envelope)?;
         }
+        EmitterEntity::Prometheus(nervix_models::PrometheusEmitter::Exposition(exposition)) => {
+            validate_prometheus_exposition_contract(
+                domain, identifier, models, emitter, exposition,
+            )?;
+        }
         EmitterEntity::Client(_)
         | EmitterEntity::Http(_)
         | EmitterEntity::Kafka(_)
@@ -448,6 +403,175 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
     }
 
     validate_emitter_value_keys(domain, identifier, emitter)?;
+    Ok(())
+}
+
+/// Validates the durations declared in an emitter's `MODE` retry policy and acknowledgement
+/// timeout, when the entity carries them.
+fn validate_emitter_publishing_durations(
+    domain: &DomainName,
+    identifier: &ModelName,
+    emitter: &CreateEmitter,
+) -> Result<(), Report<RegistryError>> {
+    let invalid = |reason: String| {
+        Report::new(RegistryError::InvalidModel {
+            domain: domain.as_str().to_string(),
+            identifier: identifier.as_str().to_string(),
+            reason,
+        })
+    };
+
+    if let Some(retry) = emitter.connector.publishing().retry_policy() {
+        let pacing = &retry.pacing;
+        let backoff = parse_duration_text(&pacing.backoff).map_err(|error| {
+            invalid(format!(
+                "invalid MODE RETRY POLICY BACKOFF '{}': {error}",
+                pacing.backoff
+            ))
+        })?;
+        let max_backoff = parse_duration_text(&pacing.max_backoff).map_err(|error| {
+            invalid(format!(
+                "invalid MODE RETRY POLICY MAX '{}': {error}",
+                pacing.max_backoff
+            ))
+        })?;
+        if backoff.is_zero() {
+            return Err(invalid(
+                "MODE RETRY POLICY BACKOFF must be greater than zero".to_string(),
+            ));
+        }
+        if max_backoff < backoff {
+            return Err(invalid(format!(
+                "MODE RETRY POLICY MAX '{}' must be at least BACKOFF '{}'",
+                pacing.max_backoff, pacing.backoff
+            )));
+        }
+        // `GIVE UP AFTER 0s` is a limit too: the emitter never retries.
+        if let Some(give_up_after) = &retry.give_up_after {
+            parse_duration_text(give_up_after).map_err(|error| {
+                invalid(format!(
+                    "invalid MODE RETRY POLICY GIVE UP AFTER '{give_up_after}': {error}"
+                ))
+            })?;
+        }
+    }
+
+    if let Some(timeout) = emitter.connector.publishing().ack_timeout() {
+        let timeout = parse_duration_text(timeout)
+            .map_err(|error| invalid(format!("invalid MODE ACK TIMEOUT '{timeout}': {error}")))?;
+        if timeout.is_zero() {
+            return Err(invalid(
+                "MODE ACK TIMEOUT must be greater than zero".to_string(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Validates a `PROMETHEUS EXPOSITION EMITTER`'s `HELP`, required `'value'` key, `LABELS` names,
+/// and cross-emitter family consistency within `domain`.
+fn validate_prometheus_exposition_contract(
+    domain: &DomainName,
+    identifier: &ModelName,
+    models: &ModelIndex,
+    emitter: &CreateEmitter,
+    exposition: &nervix_models::PrometheusExpositionEmitter,
+) -> Result<(), Report<RegistryError>> {
+    let invalid = |issue| {
+        Report::new(RegistryError::InvalidConnectorDeclaration {
+            domain: domain.clone(),
+            node: NodeRef::new(ModelKind::Emitter, identifier.clone()),
+            issue,
+        })
+    };
+    if exposition.metric.help.as_deref() == Some("") {
+        return Err(invalid(ConnectorDeclarationIssue::EmptyPrometheusHelp));
+    }
+    let required_value = nervix_models::defined_names(nervix_models::ConnectorKind::Prometheus)
+        .values_for(nervix_models::EmitterEntityKind::Prometheus(
+            nervix_models::PrometheusEmitterEntity::Exposition,
+        ))
+        .assured("Prometheus exposition declares a closed VALUES contract")
+        .shapes[0]
+        .fields
+        .first()
+        .assured("Prometheus exposition declares the value field")
+        .key;
+    if !exposition
+        .values
+        .iter()
+        .any(|mapping| mapping.column == required_value)
+    {
+        return Err(invalid(ConnectorDeclarationIssue::MissingRequiredValue {
+            key: required_value,
+        }));
+    }
+    let mut labels = std::collections::BTreeSet::new();
+    for mapping in &exposition.labels {
+        if let Err(cause) = nervix_models::PrometheusLabelName::parse(&mapping.column) {
+            return Err(
+                cause.change_context(RegistryError::InvalidConnectorDeclaration {
+                    domain: domain.clone(),
+                    node: NodeRef::new(ModelKind::Emitter, identifier.clone()),
+                    issue: ConnectorDeclarationIssue::InvalidPrometheusLabelName {
+                        key: mapping.column.clone(),
+                    },
+                }),
+            );
+        }
+        if !labels.insert(mapping.column.as_str()) {
+            return Err(invalid(ConnectorDeclarationIssue::DuplicateLabel {
+                key: mapping.column.clone(),
+            }));
+        }
+    }
+    for model in models.models() {
+        let Model::Emitter(other) = model else {
+            continue;
+        };
+        if other.name == emitter.name {
+            continue;
+        }
+        let EmitterEntity::Prometheus(nervix_models::PrometheusEmitter::Exposition(
+            other_exposition,
+        )) = other.connector.as_ref()
+        else {
+            continue;
+        };
+        if other_exposition.metric.name != exposition.metric.name {
+            continue;
+        }
+        let mismatch = if other_exposition.metric.kind != exposition.metric.kind {
+            Some(format!(
+                "metric kind {} does not match {}",
+                exposition.metric.kind.as_ref(),
+                other_exposition.metric.kind.as_ref()
+            ))
+        } else if other_exposition.metric.help != exposition.metric.help {
+            Some("HELP text does not match".to_owned())
+        } else {
+            let other_labels: std::collections::BTreeSet<&str> = other_exposition
+                .labels
+                .iter()
+                .map(|mapping| mapping.column.as_str())
+                .collect();
+            if other_labels != labels {
+                Some("label names do not match".to_owned())
+            } else {
+                None
+            }
+        };
+        if let Some(reason) = mismatch {
+            return Err(Report::new(RegistryError::PrometheusMetricFamilyMismatch {
+                domain: domain.clone(),
+                emitter: identifier.clone(),
+                other: ModelName::from(&other.name),
+                metric: exposition.metric.name.as_str().to_owned(),
+                reason,
+            }));
+        }
+    }
     Ok(())
 }
 
@@ -2354,3 +2478,7 @@ mod syslog_tests;
 #[cfg(test)]
 #[path = "connector_http_tests.rs"]
 mod http_tests;
+
+#[cfg(test)]
+#[path = "connector_prometheus_tests.rs"]
+mod prometheus_tests;

@@ -1,10 +1,12 @@
 //! Driver-free declaration of the names the Prometheus connector defines.
 //!
 //! Layer: connector declarations.
-//! - **Owns.** The Prometheus client `CONFIG` keys, types, defaults and confidentiality exposed
-//!   through [`ConnectorDeclarations`].
+//! - **Owns.** The Prometheus client `CONFIG` keys, types, defaults and confidentiality, and the
+//!   closed `VALUES` contract of `PROMETHEUS EXPOSITION EMITTER`, exposed through
+//!   [`ConnectorDeclarations`].
 //! - **Depends on.** [`nervix_connector_declarations`].
-//! - **Must not know.** The HTTP client library, PromQL responses, Models or registry decisions.
+//! - **Must not know.** The HTTP client library, PromQL responses, the `prometheus` registry
+//!   crate, Models or registry decisions.
 
 #![cfg_attr(
     nervix_lint,
@@ -22,8 +24,10 @@
 )]
 
 use nervix_connector_declarations::{
-    ClientConfigKey, ClientConfigSchema, ClientConfigValue, ConnectorClientDeclaration,
-    ConnectorDeclarations, ConnectorDefinedNames, ConnectorKind,
+    ClientConfigKey, ClientConfigSchema, ClientConfigValue, ClosedValueField,
+    ConnectorClientDeclaration, ConnectorDeclarations, ConnectorDefinedNames, ConnectorKind,
+    EmitterEntityKind, EmitterValuesDeclaration, MappedValueType, PrometheusEmitterEntity,
+    ValueFieldPresence, ValueFieldRule, ValueShapeDeclaration,
 };
 
 pub const ADDR: ClientConfigKey =
@@ -51,6 +55,31 @@ pub const CLIENT_CONFIG: ClientConfigSchema = ClientConfigSchema::new(
     &[],
 );
 
+/// The required closed `VALUES` field of `PROMETHEUS EXPOSITION EMITTER`.
+pub const EXPOSITION_VALUE_FIELD: ClosedValueField = ClosedValueField {
+    key: "value",
+    presence: ValueFieldPresence::Required,
+    rule: ValueFieldRule::IntegerOrF64,
+};
+
+/// Closed `VALUES` fields of `PROMETHEUS EXPOSITION EMITTER`.
+pub const EXPOSITION_VALUE_FIELDS: &[ClosedValueField] = &[EXPOSITION_VALUE_FIELD];
+
+/// Closed `VALUES` contract of `PROMETHEUS EXPOSITION EMITTER`.
+pub const EXPOSITION_VALUES: EmitterValuesDeclaration = EmitterValuesDeclaration {
+    entity: EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition),
+    shapes: &[ValueShapeDeclaration {
+        shape: "EXPOSITION",
+        fields: EXPOSITION_VALUE_FIELDS,
+    }],
+    attributes_type: None,
+    resource_type: None,
+    labels_type: Some(MappedValueType::String),
+    attributes_encoding: "",
+    resource_encoding: "",
+    unsupported: &[],
+};
+
 /// The unified name declaration of the Prometheus connector.
 pub struct PrometheusDeclarations;
 
@@ -63,7 +92,7 @@ impl ConnectorDeclarations for PrometheusDeclarations {
             constraints: &[],
         }],
         properties: &[],
-        values: &[],
+        values: &[EXPOSITION_VALUES],
     };
 }
 
@@ -76,13 +105,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defined_names_expose_prometheus_client_schema_and_empty_properties_and_values() {
+    fn defined_names_expose_prometheus_client_schema_and_exposition_values() {
         let names = PrometheusDeclarations::DEFINED_NAMES;
         assert_eq!(names.connector, ConnectorKind::Prometheus);
         assert_eq!(names.clients.len(), 1);
         assert_eq!(names.clients[0].schema, CLIENT_CONFIG);
         assert_eq!(names.clients[0].schema.keys().len(), 7);
         assert!(names.properties.is_empty());
-        assert!(names.values.is_empty());
+        assert_eq!(names.values, &[EXPOSITION_VALUES]);
+        assert_eq!(
+            names.values_for(EmitterEntityKind::Prometheus(
+                PrometheusEmitterEntity::Exposition
+            )),
+            Some(&EXPOSITION_VALUES)
+        );
     }
 }

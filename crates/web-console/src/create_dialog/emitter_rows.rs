@@ -113,6 +113,7 @@ pub(super) enum ValueArea {
     Values,
     Attributes,
     Resource,
+    Labels,
     Properties,
 }
 
@@ -122,6 +123,7 @@ impl ValueArea {
             Self::Values => &draft.destination.values,
             Self::Attributes => &draft.destination.attributes,
             Self::Resource => &draft.destination.resource,
+            Self::Labels => &draft.destination.labels,
             Self::Properties => &draft.envelope.properties,
         }
     }
@@ -130,6 +132,7 @@ impl ValueArea {
             Self::Values => &mut draft.destination.values,
             Self::Attributes => &mut draft.destination.attributes,
             Self::Resource => &mut draft.destination.resource,
+            Self::Labels => &mut draft.destination.labels,
             Self::Properties => &mut draft.envelope.properties,
         }
     }

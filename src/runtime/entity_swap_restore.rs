@@ -1050,11 +1050,16 @@ impl Runtime {
                 fan_in,
             });
         }
+        let endpoint_routes = match self.inner.executions.get(restore.domain) {
+            Some(execution) => execution.endpoint_routes.clone(),
+            None => Default::default(),
+        };
         let spawned = self.spawn_emitter_task(
             EmitterTaskBuildDeps {
                 domain: restore.domain,
                 shutdown_tx: &restore.shutdown,
                 codecs: &restore.published.codecs,
+                endpoint_routes: &endpoint_routes,
                 deps,
             },
             plan.as_ref().clone(),

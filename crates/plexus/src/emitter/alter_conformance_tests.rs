@@ -130,13 +130,11 @@ fn mode_beside(
     kind: EmitterEntityKind,
     option: &OptionDeclaration,
     example: &str,
-) -> &'static DeclaredPublishing {
+) -> Option<&'static DeclaredPublishing> {
     let modes = EmitterEntityCapabilities::of(kind).publishing_modes;
-    let Some(first) = modes.first() else {
-        panic!("{kind} declares no publishing mode");
-    };
+    let first = modes.first()?;
     let OptionForm::Choice(choices) = option.form else {
-        return first;
+        return Some(first);
     };
     let Some(choice) = choices.iter().find(|choice| choice.example == example) else {
         panic!("{example} is not a choice {} declares", option.keywords);
@@ -147,8 +145,8 @@ fn mode_beside(
             .iter()
             .find(|requirement| requirement.option == option.keywords);
         match requirement {
-            None => return mode,
-            Some(requirement) if requirement.accepts(choice.name) => return mode,
+            None => return Some(mode),
+            Some(requirement) if requirement.accepts(choice.name) => return Some(mode),
             Some(_) => {}
         }
     }
@@ -162,8 +160,8 @@ fn set_writes_each_declared_option_as_a_statement_writes_it() {
             for example in option.examples() {
                 let mode = mode_beside(kind, option, example);
                 let created = Generated {
-                    mode: mode.kind.example(),
-                    requires: mode.requires,
+                    mode: mode.map(|mode| mode.kind.example()),
+                    requires: mode.map_or(&[], |mode| mode.requires),
                     ..Generated::of(kind)
                 };
                 let written = Generated {
@@ -171,8 +169,8 @@ fn set_writes_each_declared_option_as_a_statement_writes_it() {
                         keywords: option.keywords,
                         example,
                     }),
-                    mode: mode.kind.example(),
-                    requires: mode.requires,
+                    mode: mode.map(|mode| mode.kind.example()),
+                    requires: mode.map_or(&[], |mode| mode.requires),
                     ..Generated::of(kind)
                 };
                 let operations = format!("SET {example}");
@@ -247,7 +245,7 @@ fn set_mode_writes_each_declared_publishing_mode() {
             operations.push(format!("SET MODE {}", mode.kind.example()));
             let operations = operations.join(", ");
             let written = Generated {
-                mode: mode.kind.example(),
+                mode: Some(mode.kind.example()),
                 requires: mode.requires,
                 ..Generated::of(kind)
             };
@@ -282,8 +280,18 @@ fn set_mode_refuses_a_publishing_mode_the_entity_does_not_declare() {
 #[test]
 fn completion_after_set_mode_offers_exactly_the_declared_publishing_modes() {
     for kind in EmitterEntityKind::all() {
+        let modes = EmitterEntityCapabilities::of(kind).publishing_modes;
+        if modes.is_empty() {
+            let prefix = format!("ALTER {} EMITTER generated SET ", kind.phrase());
+            let suggestions = crate::statement::suggest_statement(&prefix, prefix.len());
+            assert!(
+                !suggestions.contains(&"MODE".to_owned()),
+                "{kind} declares no publishing mode, so SET must not offer MODE: {suggestions:?}"
+            );
+            continue;
+        }
         let mut spellings = Vec::new();
-        for mode in EmitterEntityCapabilities::of(kind).publishing_modes {
+        for mode in modes {
             spellings.push(mode.kind.example());
         }
         let prefix = format!("ALTER {} EMITTER generated SET MODE ", kind.phrase());
@@ -362,7 +370,10 @@ fn set_and_drop_write_the_declared_properties_and_refuse_them_elsewhere() {
 #[test]
 fn set_client_replaces_the_declared_client_reference_and_is_refused_without_one() {
     for kind in EmitterEntityKind::all() {
-        if let EmitterReferenceKind::Schema = EmitterEntityCapabilities::of(kind).reference {
+        if matches!(
+            EmitterEntityCapabilities::of(kind).reference,
+            EmitterReferenceKind::Schema | EmitterReferenceKind::Endpoint(_)
+        ) {
             assert_alter_refused(kind, "SET CLIENT other_client");
             continue;
         }

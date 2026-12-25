@@ -34,6 +34,64 @@ fn inspection_object<'local>(
 }
 
 #[test]
+fn a_wire_row_result_reaches_the_jvm_as_a_typed_submission() {
+    use nervix_client_core::{
+        ProducerOutcome,
+        wire::{
+            Reply, ReplyBody, ServerMessage, SessionLimits, SubmissionRowsAssembly, VerifiedFrame,
+        },
+    };
+    use nervix_client_host::SubmissionOutcome;
+    use nervix_primitives::sync::Arc;
+
+    let frame = VerifiedFrame::verify(
+        bytes::Bytes::from_static(include_bytes!(
+            "../../client-wire/conformance/server_submission_rows.nxsm"
+        )),
+        &SessionLimits::DEFAULT,
+    )
+    .assured("the current corpus contains a verified producer reply");
+    let ServerMessage::Reply(Reply {
+        body: ReplyBody::SubmissionRowsPart(part),
+        ..
+    }) = ServerMessage::decode(&frame).assured("the producer reply decodes")
+    else {
+        panic!("the fixture contains a typed row result part");
+    };
+    let row_count = part.row_count;
+    let mut malformed = (*part).clone();
+    malformed.incomplete[1].row = malformed.incomplete[0].row;
+    assert!(SubmissionRowsAssembly::start(malformed, row_count).is_err());
+    let rows = SubmissionRowsAssembly::start(*part, row_count)
+        .assured("the ordered part is valid")
+        .finish()
+        .assured("the fixture supplies every entry");
+    let outcome = SubmissionOutcome::new(ProducerOutcome::Rows(Box::new(rows)));
+
+    vm().attach_current_thread(|env| -> jni::errors::Result<()> {
+        let handle = crate::handles::Value::Submission(Arc::new(outcome)).into_handle();
+        let object = env.new_object(
+            jni_str!("io/nervix/client/Nervix$Submission"),
+            jni_sig!("(J)V"),
+            &[JValue::Long(handle)],
+        )?;
+        let checked = env.call_static_method(
+            jni_str!("io/nervix/client/Properties"),
+            jni_str!("submissionRows"),
+            jni_sig!("(Lio/nervix/client/Nervix$Submission;)V"),
+            &[JValue::Object(object.as_ref())],
+        );
+        if checked.is_err() {
+            env.exception_describe();
+            env.exception_clear();
+        }
+        checked?;
+        Ok(())
+    })
+    .assured("the JVM reads the complete typed row results");
+}
+
+#[test]
 fn inspection_metadata_and_frames_outlive_their_java_parents() {
     use nervix_client_core::wire::{StateInspectionResult, StateInspectionStage};
     use nervix_client_host::Inspection;

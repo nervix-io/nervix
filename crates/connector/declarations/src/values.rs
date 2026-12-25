@@ -26,6 +26,7 @@ pub enum MappedValueSection {
     Values,
     Attributes,
     Resource,
+    Labels,
 }
 
 /// An exact type or a declared type family, without coercion between its members.
@@ -43,6 +44,8 @@ pub enum MappedValueType {
     Datetime,
     #[strum(serialize = "an integer-family value")]
     Integer,
+    #[strum(serialize = "an integer-family or F64 value")]
+    IntegerOrF64,
     #[strum(serialize = "an integer-family, F32, or F64 value")]
     Number,
     #[strum(serialize = "a U64 ARRAY or VEC")]
@@ -69,6 +72,7 @@ impl MappedValueType {
                 | (Self::Float, Self::Float)
                 | (Self::Datetime, Self::Datetime)
                 | (Self::Integer, Self::Integer)
+                | (Self::IntegerOrF64, Self::IntegerOrF64)
                 | (Self::Number, Self::Number)
                 | (Self::U64Sequence, Self::U64Sequence)
                 | (Self::FloatSequence, Self::FloatSequence)
@@ -98,6 +102,7 @@ impl MappedValueType {
                     | DataType::UInt64
                     | DataType::Int64
             ),
+            Self::IntegerOrF64 => Self::Integer.admits(actual) || *actual == DataType::Float64,
             Self::Number => {
                 Self::Integer.admits(actual)
                     || matches!(actual, DataType::Float32 | DataType::Float64)
@@ -213,6 +218,7 @@ pub enum ValueFieldRule {
     SpanId,
     SpanKind,
     StatusCode,
+    IntegerOrF64,
     Number,
     Count,
     Float,
@@ -231,6 +237,7 @@ impl ValueFieldRule {
                 | (Self::SpanId, Self::SpanId)
                 | (Self::SpanKind, Self::SpanKind)
                 | (Self::StatusCode, Self::StatusCode)
+                | (Self::IntegerOrF64, Self::IntegerOrF64)
                 | (Self::Number, Self::Number)
                 | (Self::Count, Self::Count)
                 | (Self::Float, Self::Float)
@@ -272,6 +279,7 @@ impl ValueFieldRule {
             }
             Self::Timestamp => MappedValueType::Datetime,
             Self::SeverityNumber => MappedValueType::I32,
+            Self::IntegerOrF64 => MappedValueType::IntegerOrF64,
             Self::Number => MappedValueType::Number,
             Self::Count => MappedValueType::U64,
             Self::Float => MappedValueType::Float,
@@ -290,6 +298,7 @@ impl ValueFieldRule {
             Self::SpanId => "16 hexadecimal characters; not all zero",
             Self::SpanKind => "SERVER, CLIENT, INTERNAL, PRODUCER or CONSUMER; case-sensitive",
             Self::StatusCode => "OK, ERROR or UNSET; case-sensitive",
+            Self::IntegerOrF64 => "no additional value constraint",
             Self::Number => "integer values must fit I64; floating-point values use OTLP as_double",
             Self::Count => "the complete U64 range",
             Self::Float => "no additional value constraint",
@@ -361,11 +370,23 @@ impl UnsupportedValueFeature {
 pub struct EmitterValuesDeclaration {
     pub entity: EmitterEntityKind,
     pub shapes: &'static [ValueShapeDeclaration],
-    pub attributes_type: MappedValueType,
-    pub resource_type: MappedValueType,
+    pub attributes_type: Option<MappedValueType>,
+    pub resource_type: Option<MappedValueType>,
+    pub labels_type: Option<MappedValueType>,
     pub attributes_encoding: &'static str,
     pub resource_encoding: &'static str,
     pub unsupported: &'static [UnsupportedValueFeature],
+}
+
+const fn const_opt_mapped_value_type_eq(
+    left: Option<MappedValueType>,
+    right: Option<MappedValueType>,
+) -> bool {
+    match (left, right) {
+        (Some(left), Some(right)) => left.const_eq(right),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 impl EmitterValuesDeclaration {
@@ -384,8 +405,9 @@ impl EmitterValuesDeclaration {
     pub const fn const_eq(&self, other: &Self) -> bool {
         if !self.entity.const_eq(other.entity)
             || self.shapes.len() != other.shapes.len()
-            || !self.attributes_type.const_eq(other.attributes_type)
-            || !self.resource_type.const_eq(other.resource_type)
+            || !const_opt_mapped_value_type_eq(self.attributes_type, other.attributes_type)
+            || !const_opt_mapped_value_type_eq(self.resource_type, other.resource_type)
+            || !const_opt_mapped_value_type_eq(self.labels_type, other.labels_type)
             || !const_str_eq(self.attributes_encoding, other.attributes_encoding)
             || !const_str_eq(self.resource_encoding, other.resource_encoding)
             || self.unsupported.len() != other.unsupported.len()

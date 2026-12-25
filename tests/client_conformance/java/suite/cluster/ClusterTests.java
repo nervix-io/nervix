@@ -434,7 +434,8 @@ public final class ClusterTests {
                 assertEquals("", info.message());
                 assertNull(info.refusal());
                 assertNull(info.defect());
-                assertNull(info.failure());
+                assertNull(info.rowCount());
+                assertTrue(info.incomplete().isEmpty());
                 assertNull(info.uncertainty());
             }
             // ANCHOR_END: rejoin
@@ -446,7 +447,7 @@ public final class ClusterTests {
     }
 
     @Test
-    void retriesKeepDeliveryIdentityAndRejectsReportProcessingFailure() {
+    void retriesKeepDeliveryIdentityAndRejectionReportsItsRow() {
         try (var producer = cluster.producer(session, "typed_in"); var consumer = cluster.consumer(session);
                 var schema = producer.schema(); var batch = build(schema, 401); var cancel = deadline()) {
             long submitted = producer.submitIpc(batch.ipc(), cancel);
@@ -473,8 +474,13 @@ public final class ClusterTests {
                 assertEquals(Nervix.Settlement.CONFIRMED, delivery.reject("application refused the delivery", cancel));
             }
             try (var outcome = producer.rejoin(rejected, cancel)) {
-                assertEquals(Nervix.SubmissionResult.PROCESSING_FAILED, outcome.info().result());
-                assertEquals(Nervix.ProcessingFailure.REJECTED, outcome.info().failure());
+                var info = outcome.info();
+                assertEquals(Nervix.SubmissionResult.ROW_OUTCOMES, info.result());
+                assertEquals(1L, info.rowCount().longValue());
+                assertEquals(1, info.incomplete().size());
+                assertEquals(0, info.incomplete().getFirst().row());
+                assertEquals(Nervix.SubmissionRowResult.REJECTED, info.incomplete().getFirst().result());
+                assertFalse(info.incomplete().getFirst().message().isEmpty());
             }
             // ANCHOR_END: reject
         }

@@ -55,11 +55,13 @@ pub enum MappedValueTypes {
     /// those, each held as the store's declaration states or refused when the statement is
     /// created.
     Columns(&'static crate::StoreEncodings),
-    /// Named protocol fields have exact types; metadata uses the declared attribute family.
+    /// Named protocol fields have exact types; optional metadata groups (`ATTRIBUTES`, `RESOURCE`,
+    /// `LABELS`) use the declared type families.
     Fields {
         values: &'static [ClosedValueField],
-        attributes: MappedValueType,
-        resource: MappedValueType,
+        attributes: Option<MappedValueType>,
+        resource: Option<MappedValueType>,
+        labels: Option<MappedValueType>,
     },
 }
 
@@ -73,6 +75,7 @@ impl MappedValueTypes {
             values: declaration.shapes[shape_index].fields,
             attributes: declaration.attributes_type,
             resource: declaration.resource_type,
+            labels: declaration.labels_type,
         }
     }
 
@@ -81,12 +84,15 @@ impl MappedValueTypes {
         match self {
             Self::Columns(_) => match section {
                 MappedValueSection::Values => Some(MappedValueType::Column),
-                MappedValueSection::Attributes | MappedValueSection::Resource => None,
+                MappedValueSection::Attributes
+                | MappedValueSection::Resource
+                | MappedValueSection::Labels => None,
             },
             Self::Fields {
                 values,
                 attributes,
                 resource,
+                labels,
             } => match section {
                 MappedValueSection::Values => {
                     // A protocol field table is bounded by its entity declaration (ten keys
@@ -96,8 +102,9 @@ impl MappedValueTypes {
                         .find(|field| field.key == key)
                         .map(|field| field.rule.value_type())
                 }
-                MappedValueSection::Attributes => Some(attributes),
-                MappedValueSection::Resource => Some(resource),
+                MappedValueSection::Attributes => attributes,
+                MappedValueSection::Resource => resource,
+                MappedValueSection::Labels => labels,
             },
         }
     }

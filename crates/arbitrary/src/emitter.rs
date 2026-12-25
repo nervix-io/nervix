@@ -474,7 +474,73 @@ impl Arbitrary<'_> {
                     max_commit_size: self.payload_size_limit(),
                 }))
             }
+            EmitterEntityKind::Prometheus(PrometheusEmitterEntity::Exposition) => {
+                let labels = if self.entropy.flag() {
+                    self.prometheus_label_mappings(1)
+                } else {
+                    Vec::new()
+                };
+                EmitterEntity::Prometheus(PrometheusEmitter::Exposition(
+                    PrometheusExpositionEmitter {
+                        endpoint: self.name(),
+                        metric: self.prometheus_exposition_metric(),
+                        max_series: NonZeroU64::new(self.entropy.boundary_biased(1..=u64::MAX))
+                            .verified("the range above starts at one"),
+                        values: vec![EmitterValueMapping {
+                            column: "value".to_owned(),
+                            expression: self.expression(),
+                        }],
+                        labels,
+                    },
+                ))
+            }
         }
+    }
+
+    /// A Prometheus exposition metric declaration: name, optional non-empty help, and kind.
+    pub fn prometheus_exposition_metric(&mut self) -> PrometheusExpositionMetric {
+        let help = if self.entropy.flag() {
+            let mut text = self.string();
+            if self.domain == Domain::Plexus && text.is_empty() {
+                text.push('h');
+            }
+            Some(text)
+        } else {
+            None
+        };
+        PrometheusExpositionMetric {
+            name: self.prometheus_metric_name(),
+            help,
+            kind: self
+                .entropy
+                .pick([PrometheusMetricKind::Counter, PrometheusMetricKind::Gauge]),
+        }
+    }
+
+    /// At least `minimum` Prometheus label mappings with valid, distinct label names.
+    pub fn prometheus_label_mappings(&mut self, minimum: usize) -> Vec<EmitterValueMapping> {
+        let count = self.bounded_count(minimum);
+        let mut seen = BTreeSet::new();
+        let mut mappings = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut column = self.prometheus_label_name().as_str().to_owned();
+            if !seen.insert(column.clone()) {
+                let mut suffix = index;
+                loop {
+                    let candidate = format!("label_{suffix}");
+                    if seen.insert(candidate.clone()) {
+                        column = candidate;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+            mappings.push(EmitterValueMapping {
+                column,
+                expression: self.expression(),
+            });
+        }
+        mappings
     }
 
     /// The mappings every OTEL signal shares, with an optional instrumentation scope.
@@ -684,7 +750,10 @@ macro_rules! publication_generators {
                 let mut policy = $arbitrary.entropy.pick(policies);
                 let declaration = <$Entity as EmitterDeclaration>::CAPABILITIES.lost_in_flight;
                 if let LostInFlightDeclaration::Partial(partial) = declaration
-                    && partial.modes.contains(&policy.publishing().kind())
+                    && policy
+                        .publishing()
+                        .kind()
+                        .is_some_and(|kind| partial.modes.contains(&kind))
                 {
                     let action = match partial.transports {
                         LostInFlightTransports::Any => {

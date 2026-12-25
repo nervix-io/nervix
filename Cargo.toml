@@ -81,6 +81,7 @@ shuttle = [
   "nervix-connector-nats/shuttle",
   "nervix-connector-otel/shuttle",
   "nervix-connector-postgres/shuttle",
+  "nervix-connector-prometheus/shuttle",
   "nervix-connector-pulsar/shuttle",
   "nervix-connector-rabbitmq/shuttle",
   "nervix-connector-redis/shuttle",
@@ -620,6 +621,7 @@ bigdecimal = { version = "0.4.11", default-features = false, features = [
   "std",
 ] }
 blake3 = "1"
+bnum = { version = "0.13.0", default-features = false }
 # The newest generator derive requires indexmap 2.11.2 exactly. The workspace needs newer IndexMap.
 bolero = "0.13.4"
 byte-unit = "5.2"
