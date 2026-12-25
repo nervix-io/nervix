@@ -1,4 +1,4 @@
-use super::{state_change::ChangeTurn, *};
+use super::{partition_holdings::ClaimStepTurn, state_change::ChangeTurn, *};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(super) enum ScheduledNodeHandoffError {
@@ -136,6 +136,8 @@ pub(super) struct ScheduledNodeTask {
     pub(super) reads: mpsc::Sender<ProcessorUnitRead>,
     /// Where the statements that change the unit's state take turns.
     pub(super) change_turn: ChangeTurn,
+    /// Where the claimants of the unit's keys take turns for a place among its commands.
+    pub(super) claim_turn: ClaimStepTurn,
     /// What becomes of the unit, for its branches to read.
     pub(super) course: watch::Sender<UnitCourse>,
     /// Cancelled once a handover or the drop of the processor tells the unit to end.
@@ -313,6 +315,7 @@ mod tests {
             commands,
             reads,
             change_turn: ChangeTurn::default(),
+            claim_turn: ClaimStepTurn::default(),
             course,
             told_to_end: CancellationToken::new(),
             task,
