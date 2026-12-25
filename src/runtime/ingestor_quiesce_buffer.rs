@@ -691,6 +691,115 @@ mod held_tests {
     }
 }
 
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod next_copy_tests {
+    use nervix_models::IngestQuiesceMode;
+
+    use super::*;
+    use crate::runtime::{
+        Runtime,
+        test_fixtures::{domain, named, test_ingestor_quiesce_control},
+    };
+
+    /// The control of an ingestor that declares `mode`, which nothing pauses.
+    fn open_control(mode: IngestQuiesceMode) -> Arc<IngestorQuiesceControl> {
+        test_ingestor_quiesce_control(
+            &Runtime::default(),
+            &domain("default"),
+            &named("readings"),
+            mode,
+        )
+    }
+
+    /// A mode that buffers two payloads of [`payload`].
+    fn buffering_two(overflow: IngestQuiesceOverflow) -> IngestQuiesceMode {
+        IngestQuiesceMode::Buffer {
+            max_size: "2B".to_string(),
+            overflow,
+        }
+    }
+
+    /// A payload of the one byte `value`.
+    fn payload(value: u8) -> BufferedIngestPayload {
+        BufferedIngestPayload::batch(
+            vec![(vec![value], BufferedIngestMetadata::without_headers())],
+            Timestamp::from_unix_nanos(1),
+        )
+    }
+
+    /// Everything `control` retains, in the order a copy of its unit delivers it.
+    fn delivered(control: &IngestorQuiesceControl) -> Vec<Vec<u8>> {
+        let mut delivered = Vec::new();
+        while let Some(delivery) = control.take_buffered() {
+            delivered.push(delivery.finish().payload().to_vec());
+        }
+        delivered
+    }
+
+    /// No pause is in force as the copy stops, and yet what it has in hand is retained as a pause
+    /// would retain it: behind what an earlier one kept, and by the declared bound and overflow.
+    #[test]
+    fn a_buffering_mode_takes_over_what_a_stopping_copy_has_in_hand() {
+        for (overflow, kept) in [
+            (IngestQuiesceOverflow::DropOldest, [vec![2], vec![3]]),
+            (IngestQuiesceOverflow::DropNewest, [vec![1], vec![2]]),
+        ] {
+            let control = open_control(buffering_two(overflow));
+            control.engage(IngestorQuiesceCause::EntityHold);
+            let paused = control.intake(payload(1), false);
+            assert!(
+                matches!(paused, IngestorQuiesceIntake::Buffered),
+                "{paused:?}"
+            );
+            control.release(IngestorQuiesceCause::EntityHold);
+
+            for value in [2, 3] {
+                let left = control.retain_for_next_copy(payload(value));
+                assert!(
+                    !matches!(left, IngestorQuiesceIntake::Dispatch(_)),
+                    "{left:?}"
+                );
+            }
+            assert!(!control.is_quiesced(), "nothing pauses the unit");
+            assert_eq!(control.counters().dropped_total, 1, "{overflow:?}");
+            assert_eq!(delivered(&control), kept, "{overflow:?}");
+        }
+    }
+
+    /// The copy keeps what it has in hand where no pause would retain it: under a mode that buffers
+    /// nothing, and while a reason holds under which no mode buffers.
+    #[test]
+    fn a_stopping_copy_keeps_what_no_pause_would_retain() {
+        let mut controls = vec![
+            open_control(IngestQuiesceMode::Suspend),
+            open_control(IngestQuiesceMode::Drop),
+        ];
+        for cause in [
+            IngestorQuiesceCause::Shutdown,
+            IngestorQuiesceCause::OwnershipHandoff,
+            IngestorQuiesceCause::DomainStop,
+            IngestorQuiesceCause::MemoryPressure,
+        ] {
+            let control = open_control(buffering_two(IngestQuiesceOverflow::DropOldest));
+            control.engage(cause);
+            controls.push(control);
+        }
+        for control in controls {
+            let left = control.retain_for_next_copy(payload(1));
+            assert!(
+                matches!(left, IngestorQuiesceIntake::Dispatch(_)),
+                "{:?}: {left:?}",
+                control.cause()
+            );
+            assert_eq!(control.counters(), IngestorQuiesceCounters::default());
+        }
+    }
+}
+
 #[cfg(all(test, feature = "shuttle"))]
 #[cfg_attr(
     nervix_lint,

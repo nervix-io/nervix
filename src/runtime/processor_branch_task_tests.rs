@@ -195,7 +195,7 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
         request: other,
         scope: WasmStateResetScope::Unparametrized,
         published: true,
-        branches: Vec::new(),
+        unstarted: VecDeque::new(),
     });
     let error = complete_processor_wasm_state_reset(&processor, &ready, &mut fence, &mut prepared)
         .expect_err("a ready revision cannot clear another request's preparation");
@@ -418,6 +418,95 @@ mod accepted_work_shuttle {
                 }
             });
         });
+    }
+}
+
+#[cfg(feature = "shuttle")]
+mod set_aside_input_shuttle {
+    use nervix_interconnect::{RemoteOperationFailure, RemoteOperationSubject};
+
+    use super::*;
+    use crate::runtime::parametrizer_partition::{BranchOwnershipError, PartitionMove};
+
+    #[derive(Clone, Copy)]
+    enum End {
+        StopWithTheDomain,
+        HandoverOrDrop,
+    }
+
+    /// A batch stays in its relay while a planned move keeps the owner of its partition from
+    /// deciding, and a unit ends only once it is done with that batch. The operation that ends the
+    /// unit can be what keeps the move from ending on this node. So the question about the batch
+    /// ends its wait once the unit is told to stop, to hand over or to end with its processor,
+    /// wherever that finds the wait, and not before. No move ends in this model, so a wait that
+    /// missed the signal would last for good, which Shuttle reports as a deadlock. The check runs
+    /// the wait alone. That a branch and its unit wait this way, and what becomes of the batch, is
+    /// what the owner tests of a planned move show.
+    #[test]
+    fn shuttle_a_units_end_takes_back_a_batch_that_waits_for_a_move() {
+        for end in [End::StopWithTheDomain, End::HandoverOrDrop] {
+            nervix_model_harness::shuttle::check_interleavings(move || {
+                shuttle::future::block_on(an_end_racing_a_wait_for_a_move(end));
+            });
+        }
+    }
+
+    async fn an_end_racing_a_wait_for_a_move(end: End) {
+        let runtime = Runtime::default();
+        let refused_by_a_resting_owner = || {
+            Report::new(BranchOwnershipError::Refused(
+                RemoteOperationFailure::not_ready(RemoteOperationSubject::moving_unit(
+                    &domain("default"),
+                    NodeUnitRef::new(
+                        NodeRef::new(ModelKind::Parametrizer, named::<ModelName>("by_tenant")),
+                        Unit::SINGLE,
+                    ),
+                    &named("node-1"),
+                )),
+            ))
+        };
+        let mut watched = None;
+        let partition_move = loop {
+            nervix_primitives::task::consume_budget().await;
+            let refusal = refused_by_a_resting_owner();
+            match runtime.partition_move(watched, refusal).await {
+                Ok(PartitionMove::Found(found)) => watched = found,
+                Ok(PartitionMove::Underway(partition_move)) => break partition_move,
+                Err(refusal) => panic!("the unit can watch the move that refused it: {refusal:#}"),
+            }
+        };
+
+        let told_to_end = CancellationToken::new();
+        let (domain_ends, stop) = watch::channel(false);
+        let question = BranchQuestion {
+            runtime,
+            domain: domain("default"),
+            parametrizer: named("by_tenant"),
+            stop: stop.clone(),
+            told_to_end: told_to_end.clone(),
+        };
+        let ending = nervix_primitives::task::spawn({
+            let told_to_end = told_to_end.clone();
+            async move {
+                match end {
+                    End::StopWithTheDomain => {
+                        domain_ends.send_replace(true);
+                    }
+                    End::HandoverOrDrop => told_to_end.cancel(),
+                }
+                // A domain keeps its signal until its units have ended.
+                domain_ends
+            }
+        });
+        question.wait_out(partition_move).await;
+
+        assert!(
+            *stop.borrow() || told_to_end.is_cancelled(),
+            "a batch waits for its move until the unit is told to end"
+        );
+        let _domain_ends = ending
+            .await
+            .assured("a panicking check task fails its Shuttle execution");
     }
 }
 
@@ -1174,6 +1263,7 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
             commands: command_rx,
             reads: read_rx,
             claim_reports: None,
+            told_to_end: CancellationToken::new(),
         },
         Vec::new(),
         Duration::from_secs(60),

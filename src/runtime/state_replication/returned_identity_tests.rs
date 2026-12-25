@@ -433,7 +433,8 @@ async fn every_state_of_a_unit_that_returns_has_a_route_to_its_replicas() {
 
 /// A guest state remembers the identity it was built under, and refuses to save under any other. A
 /// WASM processor that is dropped from a stopped domain and created again saves under the identity
-/// it was created with, so its input is confirmed.
+/// it was created with, so its input is acknowledged. Whatever still waits to write the dropped
+/// one's last save finds nothing to store, so the processor created again never starts from it.
 #[nervix_primitives::test]
 async fn a_wasm_processor_created_again_saves_its_guest_state() {
     let runtime = Runtime::default();
@@ -444,12 +445,19 @@ async fn a_wasm_processor_created_again_saves_its_guest_state() {
     let dropped = runtime
         .replicated_wasm_processor_state(placement.clone())
         .expect("the guest state starts");
-    assert!(runtime.wasm_checkpoint_boundary(&dropped).is_ok());
+    assert!(runtime.check_wasm_state_authority(&dropped).is_ok());
+    dropped.save(vec![1], nervix_branches::BranchLifetime::new(Some(1)));
+    assert!(dropped.held_revision().is_some());
 
     runtime.install_schedule_state_identities(&schedule(Vec::new()));
     assert!(
-        runtime.wasm_checkpoint_boundary(&dropped).is_err(),
+        runtime.check_wasm_state_authority(&dropped).is_err(),
         "a processor that is dropped saves nothing any more"
+    );
+    assert_eq!(
+        dropped.held_revision(),
+        None,
+        "nothing writes the save of a dropped processor any more"
     );
 
     runtime.install_schedule_state_identities(&schedule(vec![wasm_processor_node()]));
@@ -457,7 +465,7 @@ async fn a_wasm_processor_created_again_saves_its_guest_state() {
         .replicated_wasm_processor_state(placement)
         .expect("the guest state starts again");
     assert!(
-        runtime.wasm_checkpoint_boundary(&created_again).is_ok(),
+        runtime.check_wasm_state_authority(&created_again).is_ok(),
         "the processor created again saves its guest state"
     );
 }

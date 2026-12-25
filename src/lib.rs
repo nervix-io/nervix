@@ -92,7 +92,7 @@ pub use fault_injection::{
     ForeignExecutionObservation, HeldDomainQuestion, LinkBreakRequest, ModelPublicationRefusalKind,
     ObservedOwnershipHandoffReconciliations, OwnershipHandoffReleaseEvent, RelayCapabilityRefusal,
     RemoteAcknowledgementStep, RestoreStagingKind, StandaloneTransactionBoundary,
-    StartPlacementBoundary, WasmCheckpointWindow, WasmStatePageFault, WasmStateResetRequestError,
+    StartPlacementBoundary, WasmStatePageFault, WasmStateResetRequestError,
 };
 #[cfg(feature = "testing")]
 pub use registry::SchedulerMode;

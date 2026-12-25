@@ -399,19 +399,19 @@ impl OwnerAndFollower {
         }
         owner.registry.set_version(checkpoint.version);
         owner.table.version = checkpoint.version;
-        let service = ParametrizerPartitionService::new(
-            partition(),
-            Some(owner),
-            owning(),
-            RelayPartitioning::Whole,
-            self.owner.service().generation,
+        let runtime = &self.owner.runtime;
+        runtime.install_partition_service(
+            &ParametrizerPartitionService::new(
+                partition(),
+                Some(owner),
+                owning(),
+                RelayPartitioning::Whole,
+                self.owner.service().generation,
+                OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&partition())),
+                None,
+            ),
             None,
         );
-        self.owner
-            .runtime
-            .inner
-            .parametrizer_partitions
-            .insert(partition_key(&partition()), service);
     }
 
     /// The branches the owner decided on.

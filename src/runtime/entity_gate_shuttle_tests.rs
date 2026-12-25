@@ -43,6 +43,7 @@ use super::{
 };
 use crate::runtime::{
     DomainRoutingSnapshot,
+    handoff_releases::HandoffReleases,
     relay_sending::Reached,
     relay_transit::RelayTransitStay,
     test_fixtures::{
@@ -905,12 +906,9 @@ fn releasing_an_ownership_handoff_wakes_every_frozen_waiter(deadline: Instant) {
         let releasing_domain = domain.clone();
         let released_gate = gate.clone();
         let release = nervix_primitives::task::spawn(async move {
-            let ingestors = DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0));
-            let ingestor_quiescence = DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0));
             Runtime::release_entity_alter_hold(
-                &ingestors,
-                &ingestor_quiescence,
                 &releasing_entities,
+                &HandoffReleases::default(),
                 &releasing_domain,
                 EntityAlterHold {
                     coordination: coordination(),
@@ -981,12 +979,9 @@ fn observing_an_ownership_handoff_freeze_never_misses_its_release() {
         let waiter = nervix_primitives::task::spawn(wait_until_thawed(watch));
         let releasing_entities = frozen_entities.clone();
         let release = nervix_primitives::task::spawn(async move {
-            let ingestors = DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0));
-            let ingestor_quiescence = DashMap::with_hasher(RandomState::with_seeds(0, 0, 0, 0));
             Runtime::release_entity_alter_hold(
-                &ingestors,
-                &ingestor_quiescence,
                 &releasing_entities,
+                &HandoffReleases::default(),
                 &domain,
                 EntityAlterHold {
                     coordination: coordination(),

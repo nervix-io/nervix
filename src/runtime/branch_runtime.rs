@@ -645,6 +645,7 @@ impl BranchRuntime {
             processor.evict_deduplicator_state();
             processor.evict_inferencer_state();
             processor.evict_reorderer_state();
+            processor.evict_wasm_state();
         }
     }
 

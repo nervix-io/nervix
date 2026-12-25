@@ -342,20 +342,6 @@ impl ProcessorParts {
             .assured("a unit changes its branch lifecycle fewer than 2^64 times")
     }
 
-    /// The lifetime a branch starts in when the unit starts it anew: the one its partition decided,
-    /// or nothing when the partition no longer holds the branch.
-    pub(super) fn decided_lifetime(&self, key: &Option<BranchKey>) -> Option<u64> {
-        match (&self.held, key) {
-            (HeldProcessorParts::Unparametrized(_), _) => Some(self.next_lifetime()),
-            (HeldProcessorParts::Parametrized { partition, .. }, Some(key)) => {
-                let view = partition.current()?;
-                let entry = view.entry(key)?;
-                Some(entry.incarnation)
-            }
-            (HeldProcessorParts::Parametrized { .. }, None) => None,
-        }
-    }
-
     /// Install the part of a branch that entered the unit, which is a lifecycle change its
     /// replicas must see under a later revision than the branch's own lifetime.
     pub(super) fn install_changed(

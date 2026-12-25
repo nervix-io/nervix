@@ -116,9 +116,9 @@ impl WasmStateResetScope {
 
 /// How far the durable reset transition has progressed.
 ///
-/// `Publishing` already names the new generation, but its initial guest checkpoint has not yet
-/// reached the storage boundary assigned to the processor. Runtime admission for the scope stays
-/// fenced until the same request reaches `Ready`.
+/// `Publishing` already names the new generation, but the first state of its fresh guests is not
+/// saved in their owner's memory yet. Runtime admission for the scope stays fenced until the same
+/// request reaches `Ready`.
 #[derive(
     Debug,
     Clone,
@@ -169,10 +169,11 @@ pub enum WasmStateResetReason {
 /// The latest coordinated reset published for one scheduled WASM processor.
 ///
 /// The request reference makes a lost response idempotent. Reapplying `Publishing` continues the
-/// same generation and durability work; it never starts another lifetime. `Ready` is published
-/// only after every initial checkpoint required for the selected scope is durable. The record
-/// names the generation it begins, which is how the owner of a reset branch learns the lifetime it
-/// starts: one branch's generation is kept by its parametrizer partition, never by the schedule.
+/// same generation; it never starts another lifetime. `Ready` is published only after the first
+/// state of every fresh guest in the selected scope is saved in its owner's memory. Neither phase
+/// waits for a disk or a replica. The record names the generation it begins, which is how the
+/// owner of a reset branch learns the lifetime it starts: one branch's generation is kept by its
+/// parametrizer partition, never by the schedule.
 #[derive(
     Debug,
     Clone,
@@ -731,12 +732,13 @@ mod tests {
 
     use super::*;
     use crate::{
-        AckMode, CreateRelay, CreateWasmProcessor, Model, NodeParametrization, NodeSchedule,
-        ProcessorInputs, ProcessorOutputs, SchemaFingerprint, StateInspectionBranchSelection,
-        WasmBranchRecovery, WasmBranchStateInspection, WasmCheckpointCounts,
-        WasmCheckpointInspection, WasmCheckpointStage, WasmCheckpointState, WasmProcessorLimits,
-        WasmRecoveryCounts, WasmRecoveryInspection, WasmStateEntryKey, WasmStateResetInspection,
-        WasmStateResetReadiness, WasmUnitStateSelection,
+        AckMode, ClusterNodeName, CreateRelay, CreateWasmProcessor, Model, NodeParametrization,
+        NodeSchedule, ProcessorInputs, ProcessorOutputs, SchemaFingerprint,
+        StateInspectionBranchSelection, WasmBranchRecovery, WasmBranchStateInspection,
+        WasmCheckpointCounts, WasmCheckpointInspection, WasmCheckpointState, WasmProcessorLimits,
+        WasmRecoveryCounts, WasmRecoveryInspection, WasmReplicaProgress, WasmStateEntryKey,
+        WasmStateProgress, WasmStateResetInspection, WasmStateResetReadiness,
+        WasmUnitStateSelection,
     };
 
     fn branch(byte: u8) -> BranchKeyFingerprint {
@@ -885,21 +887,29 @@ mod tests {
         }
     }
 
-    /// A checkpoint the owning runtime sampled for `branch` in `generation`.
+    /// What the replica `node` reported holding: `revision`, or nothing for zero.
+    fn replica(node: &str, revision: u64) -> WasmReplicaProgress {
+        WasmReplicaProgress {
+            node: ClusterNodeName::parse(node).assured("the fixture names a valid node"),
+            replicated_revision: NonZeroU64::new(revision),
+        }
+    }
+
+    /// A checkpoint the owning runtime sampled for `branch` in `generation`, whose newest save is
+    /// `published`, or none for zero, and has reached neither the owner's disk nor its one replica.
     fn sampled(
         branch: Option<BranchKeyFingerprint>,
         generation: WasmStateGeneration,
-        stage: WasmCheckpointStage,
+        published: u64,
     ) -> WasmCheckpointInspection {
         WasmCheckpointInspection {
             branch,
             state: WasmCheckpointState {
                 generation,
-                committed_revision: NonZeroU64::new(1),
-                latest_revision: NonZeroU64::new(1),
-                stage,
-                required_replicas: Some(1),
-                confirmed_replicas: Some(1),
+                published_revision: NonZeroU64::new(published),
+                persisted_revision: None,
+                replicas: vec![replica("node-2", 0)],
+                latest_save_failed: false,
             },
         }
     }
@@ -966,7 +976,7 @@ mod tests {
                 2 => generation(5),
                 _ => generation(1),
             };
-            let checkpoint = sampled(Some(fingerprint), lifetime, WasmCheckpointStage::Captured);
+            let checkpoint = sampled(Some(fingerprint), lifetime, 1);
             by_unit.entry(unit).or_default().push(checkpoint);
         }
         let mut counted = Vec::new();
@@ -1258,8 +1268,8 @@ mod tests {
     }
 
     #[test]
-    fn inspection_fences_generations_the_unit_never_handed_out_and_distinguishes_durable_from_usable()
-     {
+    fn inspection_fences_generations_the_unit_never_handed_out_and_distinguishes_saved_from_usable()
+    {
         let mut processor = wasm_processor(1, nonzero!(1_000u64));
         let request = CommandExecutionReference::parse("reset-alpha")
             .assured("reset-alpha uses only permitted reference characters");
@@ -1280,18 +1290,21 @@ mod tests {
             resetting.reset().map(|reset| reset.readiness),
             Some(WasmStateResetReadiness::Resetting)
         );
+        let unsaved = single_unit_selection(
+            &processor,
+            vec![sampled(Some(branch(1)), generation(2), 0)],
+            Vec::new(),
+            StateInspectionBranchSelection::All,
+        );
+        assert_eq!(
+            unsaved.reset().map(|reset| reset.readiness),
+            Some(WasmStateResetReadiness::Resetting),
+            "a fresh lifetime that has saved nothing yet is not waiting for its readiness"
+        );
         let checkpoints = vec![
-            sampled(Some(branch(1)), generation(9), WasmCheckpointStage::Failed),
-            sampled(
-                Some(branch(1)),
-                generation(2),
-                WasmCheckpointStage::ReplicaConfirmed,
-            ),
-            sampled(
-                Some(branch(2)),
-                WasmStateGeneration::FIRST,
-                WasmCheckpointStage::Captured,
-            ),
+            sampled(Some(branch(1)), generation(9), 7),
+            sampled(Some(branch(1)), generation(2), 1),
+            sampled(Some(branch(2)), WasmStateGeneration::FIRST, 3),
         ];
         let inspection = single_unit_selection(
             &processor,
@@ -1309,21 +1322,23 @@ mod tests {
         );
         let page = inspection.page(None, 8);
         assert_eq!(page.state.checkpoints.total, 2);
-        assert_eq!(page.state.checkpoints.failed, 0);
-        assert_eq!(page.state.checkpoints.replica_confirmed, 1);
-        assert_eq!(page.state.checkpoints.captured, 1);
+        assert_eq!(
+            page.state.progress.published_revision,
+            NonZeroU64::new(3),
+            "the newest revision of a fenced lifetime is not this unit's"
+        );
         assert_eq!(
             page.state.branches,
             vec![
                 WasmBranchStateInspection {
                     branch: Some(branch(1)),
-                    checkpoint: Some(checkpoints[1].state),
+                    checkpoint: Some(checkpoints[1].state.clone()),
                     recovery: None,
                     description: None,
                 },
                 WasmBranchStateInspection {
                     branch: Some(branch(2)),
-                    checkpoint: Some(checkpoints[2].state),
+                    checkpoint: Some(checkpoints[2].state.clone()),
                     recovery: None,
                     description: None,
                 },
@@ -1416,22 +1431,34 @@ mod tests {
     }
 
     #[test]
-    fn inspection_counts_every_checkpoint_stage_and_pending_replica() {
+    fn inspection_counts_where_each_newest_save_still_has_to_go() {
         let processor = wasm_processor(1, nonzero!(1_000u64));
-        let checkpoint = |number, stage, required_replicas, confirmed_replicas| {
-            let mut checkpoint = sampled(Some(branch(number)), WasmStateGeneration::FIRST, stage);
-            checkpoint.state.required_replicas = required_replicas;
-            checkpoint.state.confirmed_replicas = confirmed_replicas;
+        let checkpoint = |number, published, persisted, replicated: [u64; 2], failed| {
+            let mut checkpoint =
+                sampled(Some(branch(number)), WasmStateGeneration::FIRST, published);
+            checkpoint.state.persisted_revision = NonZeroU64::new(persisted);
+            checkpoint.state.replicas = vec![
+                replica("node-2", replicated[0]),
+                replica("node-3", replicated[1]),
+            ];
+            checkpoint.state.latest_save_failed = failed;
             checkpoint
         };
         let inspection = single_unit_selection(
             &processor,
             vec![
-                checkpoint(1, WasmCheckpointStage::Empty, None, None),
-                checkpoint(2, WasmCheckpointStage::Captured, Some(2), Some(0)),
-                checkpoint(3, WasmCheckpointStage::LocallyDurable, Some(2), Some(1)),
-                checkpoint(4, WasmCheckpointStage::ReplicaConfirmed, Some(2), Some(2)),
-                checkpoint(5, WasmCheckpointStage::Failed, Some(2), Some(0)),
+                // Nothing saved, so nothing is on its way anywhere.
+                checkpoint(1, 0, 0, [0, 0], false),
+                // The newest save is in memory alone.
+                checkpoint(2, 4, 3, [3, 2], false),
+                // The newest save is on the disk and on one of two replicas.
+                checkpoint(3, 5, 5, [5, 4], false),
+                // The newest save is everywhere.
+                checkpoint(4, 6, 6, [6, 6], false),
+                // The guest's last callback could not be saved; its save before that is everywhere.
+                checkpoint(5, 2, 2, [2, 2], true),
+                // The guest's very first save failed.
+                checkpoint(6, 0, 0, [0, 0], true),
             ],
             Vec::new(),
             StateInspectionBranchSelection::All,
@@ -1441,18 +1468,88 @@ mod tests {
         assert_eq!(
             page.state.checkpoints,
             WasmCheckpointCounts {
-                total: 5,
-                empty: 1,
-                captured: 1,
-                locally_durable: 1,
-                awaiting_replicas: 1,
-                replica_confirmed: 1,
-                failed: 1,
+                total: 6,
+                empty: 2,
+                awaiting_storage: 1,
+                awaiting_replicas: 2,
+                failed: 2,
             }
         );
-        assert_eq!(page.state.entries, 5);
-        assert_eq!(page.state.branches.len(), 5);
+        assert_eq!(page.state.entries, 6);
+        assert_eq!(page.state.branches.len(), 6);
         assert!(!page.more);
+    }
+
+    #[test]
+    fn a_units_progress_is_the_newest_revision_of_its_selected_branches() {
+        let mut processor = wasm_processor(1, nonzero!(1_000u64));
+        let node = |name| ClusterNodeName::parse(name).assured("the fixture names a valid node");
+        let unit = processor
+            .placement
+            .units
+            .get_mut(&crate::Unit::SINGLE)
+            .assured("an unpartitioned processor schedules its single unit");
+        unit.primary_node = Some(node("node-1"));
+        unit.assigned_nodes = vec![node("node-1"), node("node-3"), node("node-2")];
+
+        let idle = single_unit_selection(
+            &processor,
+            Vec::new(),
+            Vec::new(),
+            StateInspectionBranchSelection::All,
+        )
+        .page(None, 8);
+        let unreported = WasmStateProgress {
+            published_revision: None,
+            persisted_revision: None,
+            replicas: vec![replica("node-3", 0), replica("node-2", 0)],
+        };
+        assert_eq!(
+            idle.state.progress, unreported,
+            "a unit without a branch still names the replicas its schedule assigns, in their order"
+        );
+
+        let checkpoint = |number, published, persisted, replicas| {
+            let mut checkpoint =
+                sampled(Some(branch(number)), WasmStateGeneration::FIRST, published);
+            checkpoint.state.persisted_revision = NonZeroU64::new(persisted);
+            checkpoint.state.replicas = replicas;
+            checkpoint
+        };
+        let checkpoints = vec![
+            checkpoint(1, 9, 2, vec![replica("node-3", 4), replica("node-2", 0)]),
+            // The owner sampled this branch before it applied the schedule that names node-2.
+            checkpoint(2, 6, 5, vec![replica("node-3", 1), replica("node-4", 8)]),
+        ];
+        let page = single_unit_selection(
+            &processor,
+            checkpoints.clone(),
+            Vec::new(),
+            StateInspectionBranchSelection::All,
+        )
+        .page(None, 1);
+        assert_eq!(
+            page.state.progress,
+            WasmStateProgress {
+                published_revision: NonZeroU64::new(9),
+                persisted_revision: NonZeroU64::new(5),
+                replicas: vec![replica("node-3", 4), replica("node-2", 0)],
+            },
+            "the maxima cover every selected branch, those beyond the page included"
+        );
+
+        let second = single_unit_selection(
+            &processor,
+            checkpoints,
+            Vec::new(),
+            StateInspectionBranchSelection::Branch(branch(2)),
+        )
+        .page(None, 8);
+        assert_eq!(second.state.progress.published_revision, NonZeroU64::new(6));
+        assert_eq!(
+            second.state.progress.replicas,
+            vec![replica("node-3", 1), replica("node-2", 0)]
+        );
     }
 
     #[test]
@@ -1463,7 +1560,7 @@ mod tests {
                 sampled(
                     Some(branch(number)),
                     WasmStateGeneration::FIRST,
-                    WasmCheckpointStage::ReplicaConfirmed,
+                    u64::from(number),
                 )
             })
             .collect::<Vec<_>>();
@@ -1480,7 +1577,8 @@ mod tests {
             let page = selection.clone().page(after, 2);
             assert_eq!(page.state.entries, 5);
             assert_eq!(page.state.checkpoints.total, 5);
-            assert_eq!(page.state.checkpoints.replica_confirmed, 5);
+            assert_eq!(page.state.checkpoints.awaiting_storage, 5);
+            assert_eq!(page.state.progress.published_revision, NonZeroU64::new(5));
             let listed = page
                 .state
                 .branches
@@ -1520,21 +1618,9 @@ mod tests {
             WasmStateRecoveryOutcome::Attempted,
         )];
         let checkpoints = vec![
-            sampled(
-                Some(branch(1)),
-                generation(2),
-                WasmCheckpointStage::ReplicaConfirmed,
-            ),
-            sampled(
-                Some(branch(2)),
-                WasmStateGeneration::FIRST,
-                WasmCheckpointStage::Captured,
-            ),
-            sampled(
-                Some(branch(3)),
-                WasmStateGeneration::FIRST,
-                WasmCheckpointStage::Failed,
-            ),
+            sampled(Some(branch(1)), generation(2), 1),
+            sampled(Some(branch(2)), WasmStateGeneration::FIRST, 4),
+            sampled(Some(branch(3)), WasmStateGeneration::FIRST, 9),
         ];
 
         let second = single_unit_selection(
@@ -1550,7 +1636,7 @@ mod tests {
         let page = second.page(None, 8);
         assert_eq!(page.state.entries, 1);
         assert_eq!(page.state.checkpoints.total, 1);
-        assert_eq!(page.state.checkpoints.captured, 1);
+        assert_eq!(page.state.progress.published_revision, NonZeroU64::new(4));
         assert!(page.state.recoveries.is_empty());
         assert_eq!(
             page.state
@@ -1571,7 +1657,7 @@ mod tests {
         assert_eq!(third.state.entries, 1);
         assert_eq!(third.state.recoveries.attempted, 1);
         let entry = &third.state.branches[0];
-        assert_eq!(entry.checkpoint, Some(checkpoints[2].state));
+        assert_eq!(entry.checkpoint, Some(checkpoints[2].state.clone()));
         assert_eq!(
             entry.recovery.as_ref().map(|recovery| recovery.outcome),
             Some(WasmStateRecoveryOutcome::Attempted)

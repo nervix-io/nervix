@@ -120,6 +120,7 @@ mod statement;
 mod timestamp;
 mod udf;
 mod unit_placement;
+mod vhost_hostnames;
 mod wasm_state_generation;
 mod wasm_state_inspection;
 mod window_model_digest;
@@ -585,6 +586,9 @@ pub use unit_placement::{
     DomainPlacement, NodePlacement, OwnershipStateRecoveryOutcome, OwnershipStateReset,
     OwnershipStateResetCause, OwnershipTransition, RecordGeneration, ScheduledUnit, UnitRecord,
 };
+pub use vhost_hostnames::{
+    HostnameClaim, HostnameOwner, HostnameOwners, comparable_hostname, vhosts_among,
+};
 pub use wasm_state_generation::{
     BranchWasmState, BranchWasmStates, InvalidWasmStateGeneration, WasmSavedStateRejection,
     WasmStateGeneration, WasmStateGenerations, WasmStateRecovery, WasmStateRecoveryAdmission,
@@ -593,11 +597,11 @@ pub use wasm_state_generation::{
 };
 pub use wasm_state_inspection::{
     WasmBranchRecovery, WasmBranchStateInspection, WasmCheckpointCounts, WasmCheckpointInspection,
-    WasmCheckpointStage, WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField,
-    WasmGuestStateRender, WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts,
-    WasmRecoveryInspection, WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError,
-    WasmStateResetInspection, WasmStateResetReadiness, WasmUnitGuests, WasmUnitStateInspection,
-    WasmUnitStatePage, WasmUnitStateSelection,
+    WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField, WasmGuestStateRender,
+    WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts, WasmRecoveryInspection,
+    WasmReplicaProgress, WasmStateBinding, WasmStateEntryKey, WasmStateInspectionError,
+    WasmStateProgress, WasmStateResetInspection, WasmStateResetReadiness, WasmUnitDescription,
+    WasmUnitGuests, WasmUnitStateInspection, WasmUnitStatePage, WasmUnitStateSelection,
 };
 pub use window_model_digest::WindowModelDigest;
 pub use wire_schema_definition::{WireSchemaDefinition, WireSchemaRef};

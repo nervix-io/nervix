@@ -28,7 +28,7 @@ use rkyv::{
 ///
 /// Unparametrized work names no lifetime.
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, rkyv::Deserialize)]
-pub(super) struct GuestSave {
+pub(super) struct SealedGuestSave {
     lifetime: Option<u64>,
     guest: Vec<u8>,
 }
@@ -78,28 +78,28 @@ impl<S: Fallible + ?Sized> RkyvSerialize<S> for GuestBytesInPlace {
     }
 }
 
-/// The root of a [`GuestSave`] over guest bytes already in the buffer, archived exactly as a
-/// [`GuestSave`] is, so a sealed save opens like any other.
+/// The root of a [`SealedGuestSave`] over guest bytes already in the buffer, archived exactly as a
+/// [`SealedGuestSave`] is, so a sealed save opens like any other.
 #[derive(Archive, RkyvSerialize)]
-#[rkyv(as = ArchivedGuestSave)]
-struct SealedGuestSave {
+#[rkyv(as = ArchivedSealedGuestSave)]
+struct GuestSaveRoot {
     lifetime: Option<u64>,
     guest: GuestBytesInPlace,
 }
 
-impl GuestSave {
+impl SealedGuestSave {
     /// The spare capacity a guest's saved bytes need after them, so that sealing them grows the
     /// buffer without moving it: the record's root and the padding that aligns it.
     #[cfg_attr(
         nervix_lint,
         nervix::constant(
             fixed,
-            reason = "the persisted record's root is exactly one archived GuestSave, aligned \
-                      after the guest's bytes"
+            reason = "the persisted record's root is exactly one archived SealedGuestSave, \
+                      aligned after the guest's bytes"
         )
     )]
-    pub(super) const SEAL_CAPACITY: usize =
-        std::mem::size_of::<ArchivedGuestSave>() + std::mem::align_of::<ArchivedGuestSave>();
+    pub(super) const SEAL_CAPACITY: usize = std::mem::size_of::<ArchivedSealedGuestSave>()
+        + std::mem::align_of::<ArchivedSealedGuestSave>();
 
     /// Seal `guest`, the bytes a guest of the branch of `lifetime` returned, into a stored save.
     /// The bytes stay where they are: only the record's root is written after them, into the
@@ -108,7 +108,7 @@ impl GuestSave {
         guest: Vec<u8>,
         lifetime: BranchLifetime,
     ) -> error_stack::Result<Vec<u8>, GuestSaveError> {
-        let sealed = SealedGuestSave {
+        let sealed = GuestSaveRoot {
             lifetime: lifetime.incarnation(),
             guest: GuestBytesInPlace { len: guest.len() },
         };
@@ -120,7 +120,7 @@ impl GuestSave {
     /// the allocator aligns for the record's root; a misaligned buffer is refused like any other
     /// bytes that are not a save.
     pub(super) fn open(stored: &[u8]) -> error_stack::Result<OpenedGuestSave<'_>, GuestSaveError> {
-        let archived = rkyv::access::<ArchivedGuestSave, rkyv::rancor::Error>(stored)
+        let archived = rkyv::access::<ArchivedSealedGuestSave, rkyv::rancor::Error>(stored)
             .map_err(|error| Report::new(GuestSaveError::Decode).attach_printable(error))?;
         let lifetime = archived
             .lifetime
@@ -159,7 +159,7 @@ mod tests {
     use super::*;
 
     fn guest_bytes(guest: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(guest.len() + GuestSave::SEAL_CAPACITY);
+        let mut bytes = Vec::with_capacity(guest.len() + SealedGuestSave::SEAL_CAPACITY);
         bytes.extend_from_slice(guest);
         bytes
     }
@@ -168,9 +168,10 @@ mod tests {
     fn a_sealed_save_opens_with_its_lifetime_and_guest_bytes() {
         for lifetime in [None, Some(1), Some(u64::MAX)] {
             for guest in [&b""[..], &b"x"[..], &[7_u8; 4099][..]] {
-                let sealed = GuestSave::seal(guest_bytes(guest), BranchLifetime::new(lifetime))
-                    .expect("a save seals");
-                let opened = GuestSave::open(&sealed).expect("a sealed save opens");
+                let sealed =
+                    SealedGuestSave::seal(guest_bytes(guest), BranchLifetime::new(lifetime))
+                        .expect("a save seals");
+                let opened = SealedGuestSave::open(&sealed).expect("a sealed save opens");
                 assert_eq!(opened.lifetime, BranchLifetime::new(lifetime));
                 assert_eq!(opened.guest, guest);
             }
@@ -181,7 +182,8 @@ mod tests {
     fn sealing_writes_the_root_after_the_guest_bytes_without_moving_them() {
         let guest = guest_bytes(&[3_u8; 1024]);
         let start = guest.as_ptr();
-        let sealed = GuestSave::seal(guest, BranchLifetime::new(Some(4))).expect("a save seals");
+        let sealed =
+            SealedGuestSave::seal(guest, BranchLifetime::new(Some(4))).expect("a save seals");
         assert_eq!(sealed.as_ptr(), start, "the guest's bytes were not moved");
         assert_eq!(&sealed[..1024], &[3_u8; 1024][..]);
     }
@@ -189,13 +191,14 @@ mod tests {
     #[test]
     fn a_sealed_save_is_the_encoding_of_its_owned_record() {
         let lifetime = BranchLifetime::new(Some(9));
-        let sealed = GuestSave::seal(guest_bytes(b"guest state"), lifetime).expect("a save seals");
-        let owned = GuestSave::new(lifetime, b"guest state".to_vec());
+        let sealed =
+            SealedGuestSave::seal(guest_bytes(b"guest state"), lifetime).expect("a save seals");
+        let owned = SealedGuestSave::new(lifetime, b"guest state".to_vec());
         assert_eq!(sealed, owned.encode());
     }
 
     #[test]
     fn bytes_that_are_not_a_save_are_refused() {
-        assert!(GuestSave::open(&[0_u8; 3]).is_err());
+        assert!(SealedGuestSave::open(&[0_u8; 3]).is_err());
     }
 }

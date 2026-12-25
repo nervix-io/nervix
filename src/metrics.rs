@@ -4757,12 +4757,17 @@ impl RuntimeMetrics {
 
     /// End one intake's metric lifetime after its final checkpoint has selected its bytes.
     /// Siblings keep both their retained series and their pre-resolved handles.
+    ///
+    /// `quiesce` is the entity of the quiesce the unit still has on this node. It outlasts the
+    /// unit's copies and writes its series through the children it resolved once, so these stay
+    /// until [`Self::remove_ingestor_quiesce`], or a later end of the unit, withdraws them.
     pub(crate) fn remove_ingestor_unit(
         &self,
         domain: &DomainName,
         ingestor: &IngestorName,
         unit: Unit,
         physical_node: Option<&ClusterNodeName>,
+        quiesce: Option<nervix_models::IngestorEntityKind>,
     ) {
         let target = ModelName::from(ingestor);
         let belongs = |key: &MetricKey| key_matches_unit(key, domain, "INGESTOR", &target, unit);
@@ -4798,6 +4803,13 @@ impl RuntimeMetrics {
             DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor),
             unit,
         );
+        // The registration below names the unit's entity, and an earlier withdrawal can have taken
+        // it while the quiesce went on. So a quiesce's series are looked for under every entity.
+        for kind in nervix_models::IngestorEntityKind::all() {
+            if quiesce != Some(kind) {
+                self.remove_ingestor_quiesce(domain, ingestor, unit, physical_node, kind);
+            }
+        }
         for kind in self.remove_ingestor_read_metrics(&entity, physical_node) {
             let connector = kind.connector().to_string();
             let instance = instance_label(unit);
@@ -4810,17 +4822,7 @@ impl RuntimeMetrics {
                 kind.entity_keyword(),
             ];
             let prometheus = &self.series.prometheus;
-            for gauge in [
-                &prometheus.ingestor_quiesce_buffered_records,
-                &prometheus.ingestor_quiesce_buffered_bytes,
-            ] {
-                gauge
-                    .remove_label_values(&labels)
-                    .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
-            }
             for counter in [
-                &prometheus.ingestor_quiesce_dropped_total,
-                &prometheus.ingestor_quiesce_rejected_total,
                 &prometheus.ingestor_unfolding_refused_total,
                 &prometheus.ingestor_transport_redeliveries_total,
                 &prometheus.ingestor_decode_rejections_total,
@@ -4842,12 +4844,53 @@ impl RuntimeMetrics {
         }
     }
 
+    /// Withdraw the series of one unit's quiesce of `kind` once that quiesce has ended for good.
+    pub(crate) fn remove_ingestor_quiesce(
+        &self,
+        domain: &DomainName,
+        ingestor: &IngestorName,
+        unit: Unit,
+        physical_node: Option<&ClusterNodeName>,
+        kind: nervix_models::IngestorEntityKind,
+    ) {
+        let connector = kind.connector().to_string();
+        let instance = instance_label(unit);
+        let labels = [
+            domain.as_str(),
+            ingestor.as_str(),
+            physical_node_label(physical_node),
+            instance.as_ref(),
+            connector.as_str(),
+            kind.entity_keyword(),
+        ];
+        let prometheus = &self.series.prometheus;
+        for gauge in [
+            &prometheus.ingestor_quiesce_buffered_records,
+            &prometheus.ingestor_quiesce_buffered_bytes,
+        ] {
+            gauge
+                .remove_label_values(&labels)
+                .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
+        }
+        for counter in [
+            &prometheus.ingestor_quiesce_dropped_total,
+            &prometheus.ingestor_quiesce_rejected_total,
+        ] {
+            counter
+                .remove_label_values(&labels)
+                .discarded(WITHDRAWN_SERIES_MAY_NOT_EXIST);
+        }
+    }
+
     /// Withdraw a frozen layout before its disjoint prepared unit checkpoints are installed.
+    /// `quiesces` holds the entity of the quiesce of each unit that still has one on this node,
+    /// whose series stay as [`Self::remove_ingestor_unit`] leaves them.
     pub(crate) fn remove_ingestor_metrics(
         &self,
         domain: &DomainName,
         ingestor: &IngestorName,
         physical_node: Option<&ClusterNodeName>,
+        quiesces: &BTreeMap<Unit, nervix_models::IngestorEntityKind>,
     ) {
         let target = ModelName::from(ingestor);
         let units = self
@@ -4866,7 +4909,8 @@ impl RuntimeMetrics {
             .chain(self.ingestor_read_units(domain, ingestor, physical_node))
             .collect::<BTreeSet<_>>();
         for unit in units {
-            self.remove_ingestor_unit(domain, ingestor, unit, physical_node);
+            let quiesce = quiesces.get(&unit).copied();
+            self.remove_ingestor_unit(domain, ingestor, unit, physical_node, quiesce);
         }
     }
 
@@ -7390,20 +7434,14 @@ mod tests {
         let target = ModelName::from(&source);
         let relay = RelayName::parse("events").expect("valid relay");
         let physical = ClusterNodeName::parse("node-1").expect("valid node");
+        let quiesce =
+            nervix_models::IngestorEntityKind::Http(nervix_models::HttpIngestorEntity::Endpoint);
         let children = [
             Unit::FIRST_INSTANCE,
             Unit::try_instance(1).assured("the fixture index fits the execution-unit range"),
         ]
         .map(|unit| {
-            metrics.register_ingestor_quiesce(
-                &domain,
-                &source,
-                unit,
-                Some(&physical),
-                nervix_models::IngestorEntityKind::Http(
-                    nervix_models::HttpIngestorEntity::Endpoint,
-                ),
-            );
+            metrics.register_ingestor_quiesce(&domain, &source, unit, Some(&physical), quiesce);
             metrics.resolve_node_batch_metrics(NodeBatchMetricsSpec {
                 domain: &domain,
                 kind: ModelKind::Ingestor,
@@ -7433,12 +7471,9 @@ mod tests {
             assert!(messages[0].contains(&format!("instance={index}")));
             assert!(messages[0].contains(&format!("total={expected}")));
         }
-        metrics.remove_ingestor_unit(
-            &domain,
-            &source,
-            Unit::try_instance(1).assured("the fixture index fits the execution-unit range"),
-            Some(&physical),
-        );
+        let ended =
+            Unit::try_instance(1).assured("the fixture index fits the execution-unit range");
+        metrics.remove_ingestor_unit(&domain, &source, ended, Some(&physical), Some(quiesce));
         children[0].observe(5, 50, None);
         let retained = metrics.snapshot_global_unit(
             &domain,
@@ -7455,13 +7490,27 @@ mod tests {
                 .value,
             7
         );
-        let text = metrics.prometheus_text();
-        let samples = text
-            .lines()
-            .filter(|line| line.starts_with("nervix_ingestor_quiesce_buffered_records{"))
-            .collect::<Vec<_>>();
-        assert_eq!(samples.len(), 1);
-        assert!(samples[0].contains("instance=\"0\""));
+        let paused_instances = || {
+            let mut instances = Vec::new();
+            for line in metrics.prometheus_text().lines() {
+                if line.starts_with("nervix_ingestor_quiesce_buffered_records{") {
+                    instances.push(line.contains("instance=\"1\""));
+                }
+            }
+            instances.sort_unstable();
+            instances
+        };
+        assert_eq!(
+            paused_instances(),
+            [false, true],
+            "the quiesce the ended unit still has keeps its series"
+        );
+        metrics.remove_ingestor_unit(&domain, &source, ended, Some(&physical), None);
+        assert_eq!(
+            paused_instances(),
+            [false],
+            "they leave with the unit, whose sibling keeps its own"
+        );
     }
 
     #[test]

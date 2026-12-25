@@ -118,14 +118,8 @@ pub(crate) enum WasmLifecycleStage {
     /// The host could not decode or validate what the guest emitted.
     #[strum(to_string = "output emission")]
     OutputEmission,
-    /// Writing the saved state to the node's state store.
-    #[strum(to_string = "local state persistence")]
-    LocalPersistence,
-    /// Confirming the saved state with its replicas.
-    #[strum(to_string = "state replication")]
-    Replication,
-    /// The state's authority refused the state: a peer that is not the state's authority, or this
-    /// node once the state's lifetime or ownership moved on.
+    /// This node no longer holds the state's lifetime or its ownership, so it neither saves the
+    /// guest's state nor restores a guest from it.
     #[strum(to_string = "state authority check")]
     AuthorityRejection,
 }
@@ -134,8 +128,8 @@ impl WasmLifecycleStage {
     /// The guest's verdict on the saved state it was handed, when this stage is one.
     ///
     /// Only a verdict classifies saved bytes as unusable. Compiling the module, initializing the
-    /// guest, an exhausted limit, storage, replication and the state's authority all leave the
-    /// saved state exactly as usable as it was, so none of them answers here.
+    /// guest, an exhausted limit and the state's authority all leave the saved state exactly as
+    /// usable as it was, so none of them answers here.
     pub(super) const fn saved_state_rejection(self) -> Option<WasmSavedStateRejection> {
         match self {
             Self::SnapshotEnvelopeDecoding => Some(WasmSavedStateRejection::SnapshotEnvelope),
@@ -143,8 +137,6 @@ impl WasmLifecycleStage {
             Self::ModuleCompilation
             | Self::Guest(_)
             | Self::OutputEmission
-            | Self::LocalPersistence
-            | Self::Replication
             | Self::AuthorityRejection => None,
         }
     }
@@ -165,17 +157,6 @@ impl WasmLifecycleStage {
             return Self::OutputEmission;
         }
         Self::Guest(failure.current_context().operation())
-    }
-
-    /// The stage a failed save of guest state belongs to once the guest produced the state.
-    pub(super) fn of_state_persistence(failure: &StateReplicationError) -> Self {
-        if failure.is_local_persistence() {
-            return Self::LocalPersistence;
-        }
-        if failure.is_authority_rejection() {
-            return Self::AuthorityRejection;
-        }
-        Self::Replication
     }
 }
 
@@ -229,22 +210,8 @@ impl WasmBranchModule {
         })
     }
 
-    /// Reports that the guest state saved at `revision` could not be persisted or replicated.
-    pub(super) fn persistence_failure(
-        &self,
-        failure: Report<StateReplicationError>,
-        revision: u64,
-    ) -> Report<WasmInstanceError> {
-        let stage = WasmLifecycleStage::of_state_persistence(failure.current_context());
-        failure.change_context(WasmInstanceError::Lifecycle {
-            module: self.clone(),
-            stage,
-            export: None,
-            revision: Some(revision),
-        })
-    }
-
-    /// Reports a save of guest state this node no longer holds the lifetime or ownership of.
+    /// Reports guest state this node no longer holds the lifetime or the ownership of, which it
+    /// was asked to save or to restore a guest from.
     pub(super) fn authority_failure(
         &self,
         failure: Report<StateReplicationError>,
@@ -258,7 +225,7 @@ impl WasmBranchModule {
     }
 
     /// Reports a failure of a state inspection's scratch render of this instance during
-    /// `operation`, before or after the guest ran it. `revision` is the committed revision the
+    /// `operation`, before or after the guest ran it. `revision` is the revision of the save the
     /// render restores, when it restores one.
     pub(super) fn render_failure<C: error_stack::Context>(
         &self,
@@ -527,8 +494,8 @@ pub(super) async fn flush_branch_wasm_processor(
         return;
     }
     // A branch whose guest asked for a new state lifetime runs nothing more in the one it has.
-    // Instantiating the guest again here would restore exactly the committed checkpoint the reset
-    // is replacing, so the input waits for its source to redeliver it into the new lifetime.
+    // Instantiating the guest again here would restore exactly the save the reset is replacing,
+    // so the input waits for its source to redeliver it into the new lifetime.
     if let Some(refusal) = state_reset.refusal(processor) {
         refuse_fenced_wasm_branch_input(
             WasmGuestStateResetContext {
@@ -699,78 +666,20 @@ pub(super) async fn flush_branch_wasm_processor(
         );
         return;
     }
-    let mut holds = WasmCheckpointHolds::default();
-    match process_result {
-        Ok(outputs) => {
-            let output_branch_key = branch.key.clone();
-            let dispatch = dispatch_wasm_output_envelopes(
-                WasmOutputContext {
-                    branch,
-                    node_kind,
-                    processor,
-                    output_routes,
-                    input_schema: &input_schema,
-                    output_schemas: &output_schemas,
-                    key: &output_branch_key,
-                    module: &instance
-                        .as_ref()
-                        .verified(
-                            "the is_none check above returned unless this branch holds an instance",
-                        )
-                        .module,
-                    callback: WasmCallbackOutput::Process,
-                    result_roots,
-                    execution_now,
-                },
-                outputs,
-                ack_map,
-                &mut holds,
-            )
-            .await;
-            if let Err(error) = dispatch {
-                branch.runtime.handle_internal_processor_error_for_acks(
-                    &branch.domain,
-                    node_kind,
-                    processor,
-                    holds.acks(),
-                    &error,
-                );
-            }
-        }
-        Err(error) => {
-            let reporting = WasmCallbackReporting {
-                runtime: &branch.runtime,
-                domain: &branch.domain,
-                node_kind,
-                processor,
-                routing: branch.routing_snapshot.as_deref(),
-                key: &branch.key,
-                execution_now,
-            };
-            reporting
-                .fail_callback(error, instance, ack_map, &mut holds)
-                .await;
-        }
-    }
-    let reporting = WasmCallbackReporting {
-        runtime: &branch.runtime,
-        domain: &branch.domain,
+    WasmCallbackCompletion {
+        branch,
         node_kind,
         processor,
-        routing: branch.routing_snapshot.as_deref(),
-        key: &branch.key,
+        output_routes,
+        input_schema: &input_schema,
+        output_schemas: &output_schemas,
+        replicated_state,
+        callback: WasmCallbackOutput::Process,
+        result_roots,
         execution_now,
-    };
-    reporting
-        .complete_callback(
-            &branch.remote_ack_timing,
-            replicated_state,
-            instance,
-            ack_map,
-            holds,
-            execution_now,
-        )
-        .await;
+    }
+    .complete(process_result, instance, ack_map)
+    .await;
 }
 
 pub(super) struct WasmInstanceContext<'a> {
@@ -993,17 +902,23 @@ pub(super) async fn ensure_wasm_processor_instance(
             file: file.to_string(),
         };
         let init = module.branch_init(guest_input_relay, input_schema, output_schemas);
-        let saved = replicated_state.restore_guest_state();
+        let saved = match replicated_state.newest_save() {
+            Ok(saved) => saved,
+            Err(error) => return Err(module.authority_failure(error)),
+        };
         // A guest continues only from a save its own branch lifetime made. A save of an ended
         // lifetime, which a copy kept after its branch was removed, or of a later one, is not this
         // branch's, so the guest starts empty and its first save replaces it.
-        let opening = lifetime.opening(saved.lifetime());
+        let restorable = match &saved {
+            Some(saved) => saved.restorable(lifetime.opening(saved.lifetime())),
+            None => None,
+        };
         let unit_guests = branch
             .runtime
             .wasm_guest_tally(WasmGuestUnit {
                 domain: branch.domain.clone(),
                 processor: processor.clone(),
-                unit: replicated_state.placement.unit,
+                unit: replicated_state.placement().unit,
             })
             .await;
         let instantiation = compiled_module
@@ -1013,7 +928,7 @@ pub(super) async fn ensure_wasm_processor_instance(
                 limits,
                 init,
                 execution_now,
-                saved.restorable(opening),
+                restorable,
             )
             .await;
         let live = match instantiation {
@@ -1135,21 +1050,6 @@ mod tests {
         }
     }
 
-    fn placement() -> RuntimeStatePlacement {
-        RuntimeStatePlacement {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
-            domain: DomainName::parse("events").expect("valid domain"),
-            state: RuntimeState::WasmProcessor {
-                schema: SchemaFingerprint::from_digest([7; 32]),
-                generation: WasmStateGeneration::FIRST,
-            },
-            kind: ModelKind::WasmProcessor,
-            identifier: ModelName::parse("sessionizer").expect("valid identifier"),
-            unit: nervix_models::Unit::SINGLE,
-            branch_key: tenant_branch("alpha"),
-        }
-    }
-
     #[test]
     fn a_rejected_saved_state_is_a_stage_of_its_own() {
         let envelope =
@@ -1211,36 +1111,36 @@ mod tests {
     }
 
     #[test]
-    fn a_state_persistence_failure_is_classified_by_what_refused_the_state() {
-        let local = StateReplicationError::Persist {
-            placement: placement(),
-            lsm: 4,
+    fn a_guest_state_this_node_no_longer_holds_is_refused_by_its_authority() {
+        let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+            domain: DomainName::parse("events").expect("valid domain"),
+            state: RuntimeState::WasmProcessor {
+                schema: SchemaFingerprint::from_digest([7; 32]),
+                generation: WasmStateGeneration::FIRST,
+            },
+            kind: ModelKind::WasmProcessor,
+            identifier: ModelName::parse("sessionizer").expect("valid identifier"),
+            unit: nervix_models::Unit::SINGLE,
+            branch_key: tenant_branch("alpha"),
         };
-        let replication = StateReplicationError::ReplicaPlanShrunk {
-            placement: placement(),
-            lsm: 4,
-            required: 2,
-            assigned: 1,
-        };
-        let refused = StateReplicationError::RemoteFailure {
-            target: ClusterNodeName::parse("node-2").expect("valid name"),
-            placement: placement(),
-            failure: nervix_interconnect::RemoteOperationFailure::rejected(
-                nervix_interconnect::RemoteOperationSubject::domain(&placement().domain),
-            ),
-        };
+        let superseded = Report::new(StateReplicationError::Superseded { placement });
 
-        assert_eq!(
-            WasmLifecycleStage::of_state_persistence(&local),
-            WasmLifecycleStage::LocalPersistence
-        );
-        assert_eq!(
-            WasmLifecycleStage::of_state_persistence(&replication),
-            WasmLifecycleStage::Replication
-        );
-        assert_eq!(
-            WasmLifecycleStage::of_state_persistence(&refused),
-            WasmLifecycleStage::AuthorityRejection
+        let failure = sessionizer_module(tenant_branch("alpha")).authority_failure(superseded);
+
+        let WasmInstanceError::Lifecycle {
+            stage, revision, ..
+        } = failure.current_context()
+        else {
+            panic!("an authority failure is a lifecycle failure: {failure:#}");
+        };
+        assert_eq!(*stage, WasmLifecycleStage::AuthorityRejection);
+        assert_eq!(*revision, None);
+        assert_eq!(failure.current_context().saved_state_rejection(), None);
+        assert!(
+            format!("{failure:#}")
+                .starts_with("wasm processor 'sessionizer' state authority check failed (branch "),
+            "{failure:#}"
         );
     }
 

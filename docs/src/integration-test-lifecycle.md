@@ -719,7 +719,7 @@ resubmitting an outcome that might already have produced output.
 | HTTP receivers | One dedicated runtime worker per receiver binds the socket and runs the listener and its connection tasks. The scenario owns the receiver and waits for its bounded stop. | The HTTP receiver fixture, `tests/common/http_receiver.rs` |
 | HTTP proxies | Tasks on the binary's runtime, one listener and one task per connection, owned by the scenario that started them | The HTTP proxy fixture, `tests/common/http_proxy.rs` |
 | Unaccepted addresses | No task: a listening socket at a chosen loopback address and the one connection that fills its accept queue, so the kernel drops every later handshake. The scenario world owns both until the scenario ends | `tests/common/unaccepted_address.rs` |
-| Backup cut holds | No harness task: the fault injector's lease, committed-pause, drain or capture gate holds each backup cut that reaches it on that cut's own task in the node, and its pause-application gate holds each node's wait for the cluster to ready a revision that pauses the domain on the task applying that revision, until the scenario releases the gate or for the duration the scenario timed from each arrival | `src/fault_injection/backup_cut.rs`, driven by the backup steps in `tests/backup/mod.rs` and `tests/backup/wait.rs` |
+| Backup cut holds | No harness task: the fault injector's lease, committed-pause, drain or capture gate holds each backup cut that reaches it on that cut's own task in the node, and its pause-application gate holds each node's wait for the cluster to ready a revision that pauses the domain on the task applying that revision, until the scenario releases the gate or for the duration the scenario timed from each arrival. Its copy gate holds one named node, on the task that answers its capture request, after it knows which state to read and before it reads any, until a step lets the node copy | `src/fault_injection/backup_cut.rs`, driven by the backup steps in `tests/backup/mod.rs`, `tests/backup/wait.rs` and `tests/backup/copy_order.rs` |
 | Ingestor intake pauses | No harness task: the fault injector holds the loop of an ingestor the scenario named, on the loop's own task and once, between what the loop read and its host's intake. A step releases it, and teardown releases every pause before it stops the nodes, because a node's shutdown waits for what the loop read | `src/fault_injection/ingestor_intake_pause.rs`, driven by the steps in `tests/ingestor_intake.rs` |
 | Held applications | No harness task: a node's state machine holds back one committed entry the scenario named, a licensing write or the admission or outcome of a command, and every entry after it, on the node's own application task. A step releases it, and teardown releases every held application before it stops the nodes | `crates/consensus/src/application_hold.rs`, driven through `src/fault_injection/consensus.rs` by the steps in `tests/licensing.rs` and `tests/scenarios.rs` |
 | Iceberg staging file removal holds | No harness task: the fault injector's hold for a named Iceberg emitter holds the first removal of the staging files of a commit its catalog applied, on the emitter's own task in whichever node opened it, once the commit has acknowledged its rows and kept its report. The hold lasts until the host ends that commit there, as a drop does, or teardown releases every hold before it stops the nodes | `crates/connectors/iceberg/src/table/staging_removal_hold.rs`, driven through `src/fault_injection/iceberg_staging_removal.rs` by the steps in `tests/iceberg_delivery/mod.rs` |
@@ -916,18 +916,15 @@ so the relay needs a minute to deliver them, and the step ends only once the las
 delivered.
 
 The fixture of guest saves above the bulk budget feeds its WASM processor from a Kafka ingestor in
-`MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest checkpoint that the processor's
-replica confirms before the ingestor reads the next input. Every wait that follows published input
-covers at least one such checkpoint, and a wait for a sent-message total up to two in sequence. A
-checkpoint has no deadline of its own and waits for its replica for as long as the replica lives, so
-these waits are bounded at 300 seconds: on a loaded runner, two checkpoints outlasted the former
-120-second bound of a sent-message total. A sent total counts the inputs the ingestor sent, not the
-ones the guest has saved, so before its first cut the fixture waits until both branches have
-committed the save of their third input, every replica has confirmed it and no checkpoint has
-failed. No cut then drains an input still on its way. It then holds the next guest checkpoint
-before its save across the source domain's three cuts. A cut that asked a guest to save again would
-stall on that checkpoint, so the fixture shows that every cut archives the saves the branches
-committed.
+`MODE ACK SEQUENTIAL`, and every input ends with a 40 MiB guest save in the owner's memory. The disk
+writes and replica copies of earlier saves share the runner's CPU, memory and disk with the input
+that follows them, so every wait after published input is bounded at 300 seconds. A sent total
+counts the inputs the ingestor sent, not the ones the guest has saved, so before its first cut the
+fixture waits until both branches have published the save of their third input. No cut then drains
+an input still on its way. Runtime snapshots wait for stable storage on every node from before that
+third input until the source domain's last cut, so its saves are in the owners' memory alone and
+every cut can take them only from there. After the cuts both branches are still at their third
+revision: a cut that asked a guest to save again would have published another.
 
 The large materialized restore fixture prepares its rows through an acknowledged client producer.
 One round has a 120-second budget and one in-flight batch, including explicit replays of reported

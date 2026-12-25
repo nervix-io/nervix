@@ -11,10 +11,11 @@
 //! A question registers with every owner before it reads the domain, and reads again whenever one
 //! of them announces that work left: a count fell, a relay handed a batch on or a consumer took
 //! one, a force flush finished, an ingestor's quiesce changed or a read it had underway ended, an
-//! emitter's retry began or ended. A newly applied revision, or an emitter task that registered or
-//! retired, can bring or retire owners, so the question then registers afresh. A burst of
-//! announcements during one read costs one more read, and nothing the question waits for is read on
-//! a timer. A node that saves what it holds waits for its domains' owners the same way.
+//! emitter's retry began or ended. An application of a revision that ended, a failed one included,
+//! or an emitter task that registered or retired, can bring or retire owners, so the question then
+//! registers afresh. A burst of announcements during one read costs one more read, and nothing the
+//! question waits for is read on a timer. A node that saves what it holds waits for its domains'
+//! owners the same way.
 //!
 //! A question about a whole domain either stands or settles. A standing question announces each
 //! new reading until its coordinator withdraws it, because only the coordinator sees every node's
@@ -219,8 +220,10 @@ impl DomainDrainOwners {
 /// compares its readings across its flushes starts afresh on a run its registration started.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::runtime) enum DrainRun {
-    /// The first run since the drain registered, or registered afresh.
-    Registered,
+    /// The first run since the drain registered, or registered afresh. This node had ended
+    /// `applications` applications of a revision when the drain chose whom to register with, so a
+    /// later count means that what the node runs can have changed since.
+    Registered { applications: u64 },
     /// A run an announcement started while the drain stayed registered.
     Announced,
 }
@@ -623,24 +626,25 @@ impl Runtime {
         }
     }
 
-    /// Runs `read` over this node's `domains` until it returns a value, registered before each run
-    /// with every owner of their work, so work that leaves any of them while `read` runs wakes the
-    /// next run. A newly applied revision, or an emitter task that registered or retired, can bring
-    /// or retire owners, so the wait registers afresh when one does, and tells `read` which runs a
-    /// registration started. `read` runs once more for a burst of announcements during a run, and
-    /// never on a timer.
+    /// Runs `read` over the domains `name_domains` names until it returns a value, registered
+    /// before each run with every owner of their work, so work that leaves any of them while `read`
+    /// runs wakes the next run. An application of a revision that ended, or an emitter task that
+    /// registered or retired, can bring or retire domains and owners, so the wait names its domains
+    /// and registers afresh when one does, and tells `read` which runs a registration started.
+    /// `read` runs once more for a burst of announcements during a run, and never on a timer.
     pub(in crate::runtime) async fn read_domains_until<Value>(
         &self,
-        domains: &[DomainName],
-        mut read: impl FnMut(&Self, DrainRun) -> Option<Value>,
+        name_domains: impl Fn(&Self) -> Vec<DomainName>,
+        mut read: impl FnMut(&Self, &[DomainName], DrainRun) -> Option<Value>,
     ) -> Value {
         let mut installed = self.inner.applied_runtime_revisions.subscribe();
         loop {
             nervix_primitives::task::consume_budget().await;
-            installed.borrow_and_update();
+            let applications = installed.borrow_and_update().applications();
             let mut emitters_changed = std::pin::pin!(self.inner.emitter_registrations.notified());
+            let domains = name_domains(self);
             let mut owners = Vec::with_capacity(domains.len());
-            for domain in domains {
+            for domain in &domains {
                 owners.push(self.domain_drain_owners(domain, DrainReach::Domain));
             }
             let mut registrations = Vec::with_capacity(owners.len());
@@ -648,7 +652,7 @@ impl Runtime {
                 registrations
                     .push(domain_owners.register(Some(DomainAcknowledgements::OnTheirWay)));
             }
-            let mut run = DrainRun::Registered;
+            let mut run = DrainRun::Registered { applications };
             loop {
                 nervix_primitives::task::consume_budget().await;
                 let mut changed = FuturesUnordered::new();
@@ -658,7 +662,7 @@ impl Runtime {
                 for registration in &registrations {
                     registration.synchronize();
                 }
-                if let Some(value) = read(self, run) {
+                if let Some(value) = read(self, &domains, run) {
                     return value;
                 }
                 run = DrainRun::Announced;

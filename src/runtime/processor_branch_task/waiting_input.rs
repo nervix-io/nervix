@@ -88,6 +88,9 @@ pub(super) enum OpeningTurn {
     Over(FoundInput),
     /// The unit still holds another lifetime of the key, which ends first.
     Superseded(FoundInput),
+    /// The batch waited for a planned move of its key's partition, and that wait is over. The unit
+    /// finds the batch again and accepts it anew.
+    AskAgain,
 }
 
 impl BranchOpening {
@@ -221,6 +224,7 @@ impl WaitingInput<'_> {
                 return self.enter(parts, found, incarnation, accepted_at).await;
             }
             OpeningProgress::Learned(BatchBranch::Ended(error)) => self.refuse(&found, &error),
+            OpeningProgress::Learned(BatchBranch::AskAgain) => return OpeningTurn::AskAgain,
             OpeningProgress::Learned(BatchBranch::UnnamedAtStop(error)) => {
                 debug!(
                     domain = self.context.domain.as_str(),
@@ -392,26 +396,7 @@ impl WaitingInput<'_> {
             scope = %BranchScope::from(&found.key),
             "created processor branch task"
         );
-        // A replica installs a branch's checkpoint only once it knows the branch, and a WASM branch
-        // acknowledges nothing before its replicas hold its checkpoint. Offering the new branch to
-        // them now, rather than on the next lifecycle snapshot, keeps the branch's first checkpoint
-        // from waiting on that snapshot.
-        // An unparametrized processor's one branch is all of its work, and its replicas copy that
-        // branch's state before they hold any lifecycle. A forced recovery continues only the branches
-        // a surviving lifecycle names, so the branch is offered as it appears too, and a promoted
-        // replica continues from the copy it holds.
-        // The unit's loop stores and offers the new branches of every other processor whose branches
-        // publish state, at most once every publication interval.
-        if template.offers_lifecycle_as_branches_appear()
-            && let Err(error) = publish_branch_lru_snapshot(runtime_handle, domain, template, parts)
-        {
-            warn!(
-                domain = domain.as_str(),
-                processor = template.owner.node.identifier.as_str(),
-                error = %format_args!("{error:#}"),
-                "failed to offer a new processor branch to its replicas"
-            );
-        }
+        template.offer_appeared_lifecycle(runtime_handle, domain, parts);
         self.relays.let_read(parts, &found.key);
     }
 
@@ -484,11 +469,44 @@ impl WaitingInput<'_> {
 
 impl BranchTemplate {
     /// Whether a new branch of this processor offers the processor's lifecycle to its replicas as
-    /// the branch is installed: a WASM processor's, whose branch acknowledges nothing before its
-    /// replicas hold its checkpoint, and an unparametrized processor's, whose one branch is all of
-    /// its work. The unit of every other processor offers the branches that appeared from its loop.
+    /// the branch is installed: an unparametrized processor's, whose one branch is all of its work.
+    /// The unit of every other processor offers the branches that appeared from its loop.
     pub(super) fn offers_lifecycle_as_branches_appear(&self) -> bool {
-        self.owner.node.kind == ModelKind::WasmProcessor || self.parametrizer.is_none()
+        self.parametrizer.is_none()
+    }
+
+    /// Offer the lifecycle that names the branches just installed among `parts`, when this
+    /// processor offers them as they appear.
+    ///
+    /// An unparametrized processor's one branch is all of its work, and its replicas copy that
+    /// branch's state before they hold any lifecycle. A forced recovery continues only the branches
+    /// a surviving lifecycle names, so the branch is offered as it appears, and a promoted replica
+    /// continues from the copy it holds. The unit's loop stores and offers the new branches of every
+    /// other processor whose branches publish state, at most once every publication interval.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "an unparametrized processor offers its one branch as the branch is installed"
+        )
+    )]
+    pub(in crate::runtime) fn offer_appeared_lifecycle(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        parts: &ProcessorParts,
+    ) {
+        if !self.offers_lifecycle_as_branches_appear() {
+            return;
+        }
+        if let Err(error) = publish_branch_lru_snapshot(runtime, domain, self, parts) {
+            warn!(
+                domain = domain.as_str(),
+                processor = self.owner.node.identifier.as_str(),
+                error = %format_args!("{error:#}"),
+                "failed to offer a new processor branch to its replicas"
+            );
+        }
     }
 }
 

@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     hash::Hash,
     num::NonZeroU64,
@@ -9,13 +10,13 @@ use arrow_array::{BooleanArray, DurationNanosecondArray, StringArray};
 use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_models::{DecimalType, HeaderValues, ParseAsType};
+use nervix_models::{DecimalTextRefusal, DecimalType, DecimalValue, HeaderValues, ParseAsType};
 use nervix_primitives::sync::StdArc;
 
 use crate::{
     batch::TypedArray,
     cast::{CastTarget, ConversionKind},
-    conversion::{self, Disclosure},
+    conversion::{self, ConversionFailure, Disclosure},
     datetime::UnitLength,
     error::{CompileError, CompileErrorCode, SideErrorReason},
     ip_address::{self, IpNetwork, NetworkSource},
@@ -223,6 +224,8 @@ struct Compiler {
     layouts: RegisterLayouts,
     expr_cache: HashMap<CachedExpr, RegisterRef>,
     expr_cache_generation: usize,
+    /// The exact read of each constant decimal text. Type checking and code generation share it.
+    decimal_constants: RefCell<HashMap<DecimalType, HashMap<Box<str>, DecimalRead>>>,
     current_selection: Option<RegisterRef>,
     /// The scan instruction answering the JSON extractions made so far from each document
     /// register under each selection, so every later extraction from the same documents joins
@@ -234,6 +237,8 @@ struct Compiler {
     udf_signatures: UdfSignatures,
     injector: Option<nervix_primitives::sync::Arc<Box<dyn crate::runtime::FunctionInjector>>>,
 }
+
+type DecimalRead = Result<DecimalValue, DecimalTextRefusal>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct CachedExpr {
@@ -988,6 +993,7 @@ impl Compiler {
                 layouts,
                 expr_cache: HashMap::new(),
                 expr_cache_generation: 0,
+                decimal_constants: RefCell::default(),
                 json_scans: HashMap::new(),
                 current_selection: None,
                 allow_header_reads: false,
@@ -1726,6 +1732,17 @@ impl Compiler {
                                 left_type, right_type
                             ),
                         )
+                    } else if let Some(decimal) =
+                        decimal_comparison_literal(left, right, &left_type, &right_type)
+                    {
+                        (
+                            CompileErrorCode::TypeMismatch,
+                            format!(
+                                "decimal comparison requires a decimal on both sides. Use \
+                                 PARSE::<{decimal}>('<original digits>') for an exact decimal \
+                                 constant"
+                            ),
+                        )
                     } else if left_type == right_type {
                         (
                             CompileErrorCode::UnsupportedBinary,
@@ -1767,6 +1784,12 @@ impl Compiler {
             } => {
                 let input_type = self.infer_expr_type_expected(inner, None)?;
                 cast_descriptor(*on_failure).validate(&input_type, data_type, *kind, expr.span)?;
+                if *kind == ConversionKind::Parse
+                    && let Some(decimal) = DecimalType::of_arrow(data_type)
+                {
+                    let _prepared =
+                        self.prepare_decimal_constant(inner, decimal, *on_failure, expr.span)?;
+                }
                 Ok(data_type.clone())
             }
             Expr::Call { function, args } => {
@@ -2674,11 +2697,18 @@ impl Compiler {
                 kind,
                 on_failure,
             } => {
-                let input = self.compile_expr_expected(inner, None)?;
                 let input_type = self.infer_expr_type_expected(inner, None)?;
                 let target = CastTarget::between(&input_type, data_type, *kind).verified(
                     "type inference above accepted only conversions this pair of types takes",
                 );
+                if *kind == ConversionKind::Parse
+                    && let CastTarget::Scalar(RegisterType::Decimal(decimal)) = &target
+                    && let Some(prepared) =
+                        self.prepare_decimal_constant(inner, *decimal, *on_failure, expr.span)?
+                {
+                    return Ok(self.emit_folded_value(prepared, expr.span));
+                }
+                let input = self.compile_expr_expected(inner, None)?;
                 let disclosure = self.expr_disclosure(inner)?;
                 let dst = self.alloc_temp(target.register_type());
                 self.emit(
@@ -2808,7 +2838,7 @@ impl Compiler {
                 let mut elements = Vec::with_capacity(set.len());
                 let mut includes_null = false;
                 for (index, element) in set.iter().enumerate() {
-                    let value = evaluate_set_element(element, data_type.as_ref())
+                    let value = evaluate_set_element(self, element, data_type.as_ref())
                         .map_err(|defect| defect.into_compile_error(index, element.span))?;
                     match value {
                         Some(value) => elements.push(value),
@@ -3120,6 +3150,47 @@ impl Compiler {
         })
     }
 
+    fn read_decimal_constant(&self, decimal: DecimalType, text: &str) -> DecimalRead {
+        let mut cached = self.decimal_constants.borrow_mut();
+        let by_text = cached.entry(decimal).or_default();
+        if let Some(answer) = by_text.get(text) {
+            return *answer;
+        }
+        *by_text
+            .entry(text.into())
+            .or_insert_with(|| conversion::read_decimal(text, decimal.digits()))
+    }
+
+    fn prepare_decimal_constant(
+        &self,
+        operand: &SpannedExpr,
+        decimal: DecimalType,
+        on_failure: CastFailure,
+        span: Span,
+    ) -> error_stack::Result<Option<FoldedValue>, CompileError> {
+        let Some(FoldedValue::NonNull(ScalarValue::Utf8(text))) = fold_constant_expr(operand)?
+        else {
+            return Ok(None);
+        };
+        match self.read_decimal_constant(decimal, &text) {
+            Ok(value) => Ok(Some(FoldedValue::NonNull(ScalarValue::Decimal(Box::new(
+                value,
+            ))))),
+            Err(_) if on_failure == CastFailure::Null => {
+                Ok(Some(FoldedValue::Null(RegisterType::Decimal(decimal))))
+            }
+            Err(refusal) => {
+                let disclosure = self.expr_disclosure(operand)?;
+                let failure = ConversionFailure::decimal_text(&text, decimal, refusal, disclosure);
+                Err(Report::new(CompileError {
+                    code: CompileErrorCode::InvalidArgument,
+                    message: failure.to_string(),
+                    span,
+                }))
+            }
+        }
+    }
+
     fn emit_folded_value(&mut self, value: FoldedValue, span: Span) -> RegisterRef {
         match value {
             FoldedValue::NonNull(value) => {
@@ -3128,7 +3199,17 @@ impl Compiler {
                 self.emit(InstructionKind::Literal { dst, value }, span);
                 dst
             }
-            FoldedValue::Null(_) => unreachable!("null-valued constant folding is not emitted yet"),
+            FoldedValue::Null(ty) => {
+                let dst = self.alloc_temp(ty);
+                self.emit(
+                    InstructionKind::NullLiteral {
+                        dst,
+                        data_type: ty.data_type(),
+                    },
+                    span,
+                );
+                dst
+            }
         }
     }
 
@@ -3500,6 +3581,7 @@ impl ScalarValue {
             ScalarValue::Boolean(_) => RegisterType::Boolean,
             ScalarValue::Utf8(_) => RegisterType::Utf8,
             ScalarValue::Duration(_) => RegisterType::Duration,
+            ScalarValue::Decimal(value) => RegisterType::Decimal(DecimalType::from(value.digits())),
         }
     }
 }
@@ -3516,6 +3598,21 @@ fn is_integer_data_type(data_type: &DataType) -> bool {
             | DataType::UInt32
             | DataType::UInt64
     )
+}
+
+fn decimal_comparison_literal(
+    left: &SpannedExpr,
+    right: &SpannedExpr,
+    left_type: &DataType,
+    right_type: &DataType,
+) -> Option<DecimalType> {
+    if NumericLiteralKind::of_expr(right).is_some() {
+        DecimalType::of_arrow(left_type)
+    } else if NumericLiteralKind::of_expr(left).is_some() {
+        DecimalType::of_arrow(right_type)
+    } else {
+        None
+    }
 }
 
 fn is_float_data_type(data_type: &DataType) -> bool {
@@ -3832,6 +3929,7 @@ impl SetElementDefect {
 /// same expression computes for a row, and an element that would fail for every row fails the
 /// statement instead.
 fn evaluate_set_element(
+    compiler: &Compiler,
     element: &SpannedExpr,
     expected: Option<&DataType>,
 ) -> Result<Option<TypedArray>, SetElementDefect> {
@@ -3856,7 +3954,7 @@ fn evaluate_set_element(
         }
         Expr::Literal(Literal::Null) => return Ok(None),
         Expr::Unary { op, expr } => {
-            let Some(value) = evaluate_set_element(expr, None)? else {
+            let Some(value) = evaluate_set_element(compiler, expr, None)? else {
                 return Ok(None);
             };
             unary_constant(*op, &value)
@@ -3869,7 +3967,7 @@ fn evaluate_set_element(
             kind,
             on_failure,
         } => {
-            let Some(value) = evaluate_set_element(expr, None)? else {
+            let Some(value) = evaluate_set_element(compiler, expr, None)? else {
                 return Ok(None);
             };
             let target = CastTarget::between(&value.data_type(), data_type, *kind)
@@ -3878,7 +3976,24 @@ fn evaluate_set_element(
             let CastTarget::Scalar(target) = target else {
                 return Err(SetElementDefect::NotConstant);
             };
-            match cast_constant(value, target) {
+            let converted = match (target, value.as_utf8()) {
+                (RegisterType::Decimal(decimal), Some(text)) => {
+                    let text = text.value(0);
+                    match compiler.read_decimal_constant(decimal, text) {
+                        Ok(value) => Ok(conversion::decimal_literal(value)),
+                        Err(refusal) => Err(SideErrorReason::Conversion(
+                            ConversionFailure::decimal_text(
+                                text,
+                                decimal,
+                                refusal,
+                                Disclosure::Shown,
+                            ),
+                        )),
+                    }
+                }
+                _ => cast_constant(value, target),
+            };
+            match converted {
                 Ok(converted) => converted,
                 Err(_) if *on_failure == CastFailure::Null => return Ok(None),
                 Err(reason) => return Err(SetElementDefect::Unevaluable(reason)),

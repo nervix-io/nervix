@@ -82,6 +82,7 @@ impl TestBranchPartition {
             self.service.scheduled_owner.clone(),
             RelayPartitioning::Whole,
             1,
+            self.service.freeze.clone(),
             Some(&*self.service),
         );
         runtime.install_partition_service(&service, Some(&*self.service));
@@ -180,17 +181,18 @@ impl Runtime {
             unit,
             epoch,
         };
+        let replaced = self.installed_branch_partition(domain, parametrizer, unit);
+        let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
         let service = ParametrizerPartitionService::new(
-            subject.clone(),
+            subject,
             None,
             owner,
             RelayPartitioning::Whole,
             1,
-            None,
+            freeze,
+            replaced.as_deref(),
         );
-        self.inner
-            .parametrizer_partitions
-            .insert(partition_key(&subject), service.clone());
+        self.install_partition_service(&service, replaced.as_deref());
         TestBranchPartition { service }
     }
 }
@@ -221,17 +223,17 @@ impl Runtime {
             BranchRegistry::new(),
             nervix_models::CheckpointLineage::new(1).into(),
         );
+        let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
         let service = ParametrizerPartitionService::new(
-            subject.clone(),
+            subject,
             Some(registry),
             owner,
             RelayPartitioning::Whole,
             1,
+            freeze,
             None,
         );
-        self.inner
-            .parametrizer_partitions
-            .insert(partition_key(&subject), service.clone());
+        self.install_partition_service(&service, None);
         TestBranchPartition { service }
     }
 }

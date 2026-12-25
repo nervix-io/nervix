@@ -92,6 +92,7 @@ impl SessionServiceImpl {
             schedule: None,
             basis,
             operation_references: Vec::new(),
+            hostname_owners: control.hostname_owners,
         };
         Registry::plan_transaction(
             snapshot,

@@ -1,5 +1,6 @@
-//! Typed WASM state inspections exercise every current checkpoint, reset and recovery state, and
-//! every guest-state description: described sections of generated fields and every render stage.
+//! Typed WASM state inspections exercise a branch's newest save with every combination of its
+//! copies, every current reset and recovery state, and every guest-state description: described
+//! sections of generated fields and every render stage.
 //!
 //! Layer: test harness.
 //! - **Owns.** Bounded current envelope cases with WASM tables and their complete values.
@@ -11,15 +12,18 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::num::NonZeroU64;
+
 use meticulous::ResultExt as _;
 use nervix_models::{
     BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, DomainNodeRef, ModelKind,
     StateInspectionCounts, StateInspectionOrigin, StateInspectionStage, WasmBranchStateInspection,
-    WasmCheckpointCounts, WasmCheckpointStage, WasmCheckpointState, WasmGuestStateDescription,
-    WasmGuestStateField, WasmGuestStateRender, WasmGuestStateRenderStage, WasmGuestStateSection,
-    WasmRecoveryCounts, WasmRecoveryInspection, WasmSavedStateRejection, WasmStateBinding,
-    WasmStateGeneration, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetInspection,
-    WasmStateResetReadiness, WasmStateResetReason, WasmStateResetScope, WasmUnitStateInspection,
+    WasmCheckpointCounts, WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField,
+    WasmGuestStateRender, WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts,
+    WasmRecoveryInspection, WasmReplicaProgress, WasmSavedStateRejection, WasmStateBinding,
+    WasmStateGeneration, WasmStateProgress, WasmStateRecoveryOutcome, WasmStateReset,
+    WasmStateResetInspection, WasmStateResetReadiness, WasmStateResetReason, WasmStateResetScope,
+    WasmUnitStateInspection,
 };
 
 use super::WireValues;
@@ -44,27 +48,33 @@ impl WireValues<'_> {
         self.arbitrary.entropy().count(usize::MAX)
     }
 
-    fn wasm_checkpoint(&mut self, stage: WasmCheckpointStage) -> WasmCheckpointState {
-        let replicas = if self.arbitrary.entropy().flag() {
-            Some(self.count32().get())
+    fn wasm_revision(&mut self) -> Option<NonZeroU64> {
+        if self.arbitrary.entropy().flag() {
+            Some(self.arbitrary.positive_u64())
         } else {
             None
-        };
+        }
+    }
+
+    /// `count` replicas, each with a revision it reported or none.
+    fn wasm_replicas(&mut self, count: usize) -> Vec<WasmReplicaProgress> {
+        let mut replicas = Vec::with_capacity(count);
+        for _ in 0..count {
+            replicas.push(WasmReplicaProgress {
+                node: self.arbitrary.name(),
+                replicated_revision: self.wasm_revision(),
+            });
+        }
+        replicas
+    }
+
+    fn wasm_checkpoint(&mut self, replicas: usize) -> WasmCheckpointState {
         WasmCheckpointState {
             generation: self.wasm_generation(),
-            committed_revision: if self.arbitrary.entropy().flag() {
-                Some(self.arbitrary.positive_u64())
-            } else {
-                None
-            },
-            latest_revision: if self.arbitrary.entropy().flag() {
-                Some(self.arbitrary.positive_u64())
-            } else {
-                None
-            },
-            stage,
-            required_replicas: replicas,
-            confirmed_replicas: replicas,
+            published_revision: self.wasm_revision(),
+            persisted_revision: self.wasm_revision(),
+            replicas: self.wasm_replicas(replicas),
+            latest_save_failed: self.arbitrary.entropy().flag(),
         }
     }
 
@@ -123,18 +133,11 @@ impl WireValues<'_> {
         }
     }
 
-    /// Branch entries in strictly increasing branch order that reach every checkpoint stage,
-    /// every recovery outcome and rejection, every combination of the two facts, and every
-    /// guest-state description beside a checkpoint: described sections and a failure at every
-    /// render stage.
+    /// Branch entries in strictly increasing branch order that reach a checkpoint of a unit with
+    /// zero to four replicas, every recovery outcome and rejection, every combination of the two
+    /// facts, and every guest-state description beside a checkpoint: described sections and a
+    /// failure at every render stage.
     fn wasm_entries(&mut self) -> Vec<WasmBranchStateInspection> {
-        let stages = [
-            WasmCheckpointStage::Empty,
-            WasmCheckpointStage::Captured,
-            WasmCheckpointStage::LocallyDurable,
-            WasmCheckpointStage::ReplicaConfirmed,
-            WasmCheckpointStage::Failed,
-        ];
         let recoveries = [
             (
                 WasmStateRecoveryOutcome::Attempted,
@@ -160,7 +163,7 @@ impl WireValues<'_> {
         ];
         let mut entries = Vec::new();
         if self.arbitrary.entropy().flag() {
-            let checkpoint = self.wasm_checkpoint(WasmCheckpointStage::ReplicaConfirmed);
+            let checkpoint = self.wasm_checkpoint(1);
             let description = if self.arbitrary.entropy().flag() {
                 Some(self.wasm_description(WasmGuestStateRenderStage::StateDescription, true))
             } else {
@@ -173,11 +176,11 @@ impl WireValues<'_> {
                 description,
             });
         }
-        for (index, stage) in stages.into_iter().enumerate() {
+        for replicas in 0..=4 {
             let mut fingerprint: [u8; 32] = self.digest();
-            fingerprint[0] = u8::try_from(index).assured("five stages index below 256");
-            let checkpoint = self.wasm_checkpoint(stage);
-            let (outcome, rejection) = recoveries[index % recoveries.len()];
+            fingerprint[0] = u8::try_from(replicas).assured("four replicas count below 256");
+            let checkpoint = self.wasm_checkpoint(replicas);
+            let (outcome, rejection) = recoveries[replicas % recoveries.len()];
             let recovery = if self.arbitrary.entropy().flag() {
                 Some(self.wasm_recovery(outcome, rejection))
             } else {
@@ -185,7 +188,7 @@ impl WireValues<'_> {
             };
             let description = if self.arbitrary.entropy().flag() {
                 let described = self.arbitrary.entropy().flag();
-                Some(self.wasm_description(render_stages[index], described))
+                Some(self.wasm_description(render_stages[replicas], described))
             } else {
                 None
             };
@@ -200,7 +203,7 @@ impl WireValues<'_> {
         for (index, stage) in render_stages.into_iter().enumerate() {
             let mut fingerprint: [u8; 32] = self.digest();
             fingerprint[0] = 0x40 | u8::try_from(index).assured("seven stages index below 64");
-            let checkpoint = self.wasm_checkpoint(WasmCheckpointStage::ReplicaConfirmed);
+            let checkpoint = self.wasm_checkpoint(1);
             entries.push(WasmBranchStateInspection {
                 branch: Some(BranchKeyFingerprint::new(fingerprint)),
                 checkpoint: Some(checkpoint),
@@ -210,7 +213,7 @@ impl WireValues<'_> {
         }
         let mut fingerprint: [u8; 32] = self.digest();
         fingerprint[0] = 0x60;
-        let checkpoint = self.wasm_checkpoint(WasmCheckpointStage::ReplicaConfirmed);
+        let checkpoint = self.wasm_checkpoint(1);
         entries.push(WasmBranchStateInspection {
             branch: Some(BranchKeyFingerprint::new(fingerprint)),
             checkpoint: Some(checkpoint),
@@ -268,11 +271,14 @@ impl WireValues<'_> {
             checkpoints: WasmCheckpointCounts {
                 total: self.wasm_count(),
                 empty: self.wasm_count(),
-                captured: self.wasm_count(),
-                locally_durable: self.wasm_count(),
+                awaiting_storage: self.wasm_count(),
                 awaiting_replicas: self.wasm_count(),
-                replica_confirmed: self.wasm_count(),
                 failed: self.wasm_count(),
+            },
+            progress: WasmStateProgress {
+                published_revision: self.wasm_revision(),
+                persisted_revision: self.wasm_revision(),
+                replicas: self.wasm_replicas(2),
             },
             recoveries: WasmRecoveryCounts {
                 attempted: self.wasm_count(),

@@ -64,8 +64,7 @@ pub(in crate::runtime) enum StandstillEnd {
     /// What kept the receiver from taking the rows is over, so it can be asked again.
     ReceiverCanTakeThem,
     /// This node is stopping. No other route is awaited: when every node stops, failover publishes
-    /// none, and a stopping node's save holds its installation turn, so none would reach the node
-    /// while it saves.
+    /// none, and the node's save would wait for it without end.
     NodeStopping,
     /// The delivery's admission bound passed first.
     BoundPassed,

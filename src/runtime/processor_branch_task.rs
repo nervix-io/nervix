@@ -98,6 +98,11 @@ pub(super) enum ProcessorBranchStopMode {
     Evict,
     Detach,
     Handoff(oneshot::Sender<ProcessorBranchHandoff>),
+    /// A reset ends the lifetime of the branch's guest. The branch finishes the work it holds and
+    /// hands over as for a handoff, but it leaves the last write of its state to the runtime, as a
+    /// reset waits for no disk. A reset that is not published starts the branch again from the
+    /// state in memory.
+    Reset(oneshot::Sender<ProcessorBranchHandoff>),
     /// The drop that destroys the processor: the branch publishes nothing more, releases every
     /// message it holds as done and answers what it released.
     Discard(oneshot::Sender<entity_drop::DiscardedWorkCounts>),
@@ -113,10 +118,9 @@ pub(super) enum ProcessorBranchLifetime {
 /// What a processor's branches publish when they are asked to checkpoint, decided by who asks.
 #[derive(Debug, Clone, Copy)]
 pub(super) enum ProcessorCheckpointPurpose {
-    /// A backup capture reads the state store next. A branch publishes the state its periodic
-    /// snapshot may not hold yet. A WASM branch publishes nothing: the checkpoint that completed
-    /// its last callback already holds the guest state on its owner and its replicas, and saving
-    /// the guest again would wait for those replicas inside the cut.
+    /// A backup capture reads the branch's state next. A branch publishes the state its periodic
+    /// snapshot may not hold yet. A WASM branch publishes nothing: its guest saved after its last
+    /// callback, and the capture reads that save from memory while the disk does not hold it.
     BackupCut,
     /// An ownership handoff moves the processor next, so every branch checkpoints its live state,
     /// a WASM guest included.
@@ -363,6 +367,9 @@ pub(super) struct ProcessorNodeChannels {
     /// A sender into `commands` the supervisor hands its claim tasks, present while its
     /// parametrizer's keys move between units.
     pub(super) claim_reports: Option<mpsc::Sender<ProcessorNodeCommand>>,
+    /// Cancelled once a handover or the drop of the processor tells the unit to end, ahead of the
+    /// command that ends it.
+    pub(super) told_to_end: CancellationToken,
 }
 
 /// Whether the key that admitted the rows a reorderer holds outlives the unit that holds them.
@@ -493,10 +500,12 @@ pub(in crate::runtime) fn spawn_processor_unit(
     } else {
         None
     };
+    let told_to_end = CancellationToken::new();
     let channels = ProcessorNodeChannels {
         commands: command_rx,
         reads: read_rx,
         claim_reports,
+        told_to_end: told_to_end.clone(),
     };
     let owner = &start.template.owner;
     let metrics = if owner.node.kind == ModelKind::Inferencer {
@@ -529,6 +538,7 @@ pub(in crate::runtime) fn spawn_processor_unit(
         reads,
         change_turn,
         held_rows,
+        told_to_end,
         task,
     }
 }
@@ -960,6 +970,7 @@ pub(super) async fn stop_processor_snapshot_task(
     branch: &mut BranchRuntime,
     processor: &ModelName,
     snapshot: &mut ProcessorSnapshotTask,
+    stop_mode: Option<&ProcessorBranchStopMode>,
 ) {
     if let Some(requests) = snapshot.requests.as_mut() {
         requests.close();
@@ -989,9 +1000,15 @@ pub(super) async fn stop_processor_snapshot_task(
         );
     }
     snapshot.shutdown_tx.send_replace(true);
-    if let Some(task) = snapshot.task.take()
-        && let Err(error) = task.await
-    {
+    let Some(last_write) = snapshot.task.take() else {
+        return;
+    };
+    if let Some(ProcessorBranchStopMode::Reset(_)) = stop_mode {
+        // The snapshot tasks' owner keeps the write, and nothing here waits for it.
+        drop(last_write);
+        return;
+    }
+    if let Err(error) = last_write.await {
         warn!(
             processor = processor.as_str(),
             error = %error,
@@ -1348,7 +1365,12 @@ async fn run_processor_branch_task(
         .delay_processor_branch_finish_if_armed(&domain, &branch.owner.node)
         .await;
     match &stop_mode {
-        Some(ProcessorBranchStopMode::Detach | ProcessorBranchStopMode::Handoff(_)) | None => {
+        Some(
+            ProcessorBranchStopMode::Detach
+            | ProcessorBranchStopMode::Handoff(_)
+            | ProcessorBranchStopMode::Reset(_),
+        )
+        | None => {
             run_waiting_input(&mut branch, &processor, &mut intake, &mut quiesce_gauges).await;
         }
         // What the evicted branch has not taken belongs to the next lifetime of its key, or is
@@ -1359,9 +1381,11 @@ async fn run_processor_branch_task(
     // publish through the one finalizing flush below: collected input, guest buffers and route
     // output. Only eviction drops branch-local work, which is its contract.
     let finalization_snapshot = match &stop_mode {
-        Some(ProcessorBranchStopMode::Handoff(_)) => Some(handoff_execution_snapshot.verified(
-            "the handoff command arm captures the validated domain time for this stop mode",
-        )),
+        Some(ProcessorBranchStopMode::Handoff(_) | ProcessorBranchStopMode::Reset(_)) => {
+            Some(handoff_execution_snapshot.verified(
+                "the handoff command arm captures the validated domain time for this stop mode",
+            ))
+        }
         Some(ProcessorBranchStopMode::Detach) | None => match domain_clock.snapshot() {
             Ok(snapshot) => Some(snapshot),
             Err(error) => {
@@ -1398,7 +1422,7 @@ async fn run_processor_branch_task(
     if let Some(ProcessorBranchStopMode::Discard(_)) = &stop_mode {
         branch.release_processor_held_work_as_done(&processor, &mut released);
     }
-    stop_processor_snapshot_task(&mut branch, &processor, &mut snapshot).await;
+    stop_processor_snapshot_task(&mut branch, &processor, &mut snapshot, stop_mode.as_ref()).await;
     match stop_mode {
         Some(ProcessorBranchStopMode::Evict) => {
             if let Some(node) = branch.processors.get(&processor) {
@@ -1415,7 +1439,9 @@ async fn run_processor_branch_task(
                 );
             }
         }
-        Some(ProcessorBranchStopMode::Handoff(response)) => {
+        Some(
+            ProcessorBranchStopMode::Handoff(response) | ProcessorBranchStopMode::Reset(response),
+        ) => {
             let restored_at = finalization_snapshot
                 .verified("a handoff stop always finalizes with the snapshot its command captured")
                 .now();

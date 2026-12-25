@@ -14,7 +14,7 @@
 use meticulous::ResultExt as _;
 use nervix_branches::BranchLifetime;
 
-use super::wasm_guest_save::{GuestSave, GuestSaveError};
+use super::wasm_guest_save::{GuestSaveError, SealedGuestSave};
 
 /// The lifetime and guest bytes `bytes` describe: no lifetime, the first, the last, or any between,
 /// and the rest of the input as the guest's bytes.
@@ -43,16 +43,19 @@ fn bolero_guest_saves_seal_in_place_and_open_with_their_lifetime_and_bytes() {
         .with_max_len(4096)
         .for_each(|bytes| {
             let (lifetime, guest) = save_of(bytes);
-            let mut buffer = Vec::with_capacity(guest.len() + GuestSave::SEAL_CAPACITY);
+            let mut buffer = Vec::with_capacity(guest.len() + SealedGuestSave::SEAL_CAPACITY);
             buffer.extend_from_slice(&guest);
             let start = buffer.as_ptr();
-            let sealed = GuestSave::seal(buffer, lifetime).assured("a bounded save seals");
+            let sealed = SealedGuestSave::seal(buffer, lifetime).assured("a bounded save seals");
             assert_eq!(sealed.as_ptr(), start, "sealing moved the guest's bytes");
-            let opened = GuestSave::open(&sealed).assured("a sealed save opens");
+            let opened = SealedGuestSave::open(&sealed).assured("a sealed save opens");
             assert_eq!(opened.lifetime, lifetime);
             assert_eq!(opened.guest, guest.as_slice());
             if !guest.is_empty() {
-                assert_eq!(sealed, GuestSave::new(lifetime, guest.clone()).encode());
+                assert_eq!(
+                    sealed,
+                    SealedGuestSave::new(lifetime, guest.clone()).encode()
+                );
             }
         });
 }
@@ -67,14 +70,14 @@ fn bolero_malformed_guest_saves_fail_typed_or_open_to_a_save_that_seals_alike() 
             // copy rather than from wherever the fuzzer's input happens to start.
             let mut aligned = rkyv::util::AlignedVec::<16>::with_capacity(bytes.len());
             aligned.extend_from_slice(bytes);
-            match GuestSave::open(&aligned) {
+            match SealedGuestSave::open(&aligned) {
                 Ok(opened) => {
                     let mut buffer =
-                        Vec::with_capacity(opened.guest.len() + GuestSave::SEAL_CAPACITY);
+                        Vec::with_capacity(opened.guest.len() + SealedGuestSave::SEAL_CAPACITY);
                     buffer.extend_from_slice(opened.guest);
-                    let sealed =
-                        GuestSave::seal(buffer, opened.lifetime).assured("an opened save seals");
-                    let reopened = GuestSave::open(&sealed).assured("a sealed save opens");
+                    let sealed = SealedGuestSave::seal(buffer, opened.lifetime)
+                        .assured("an opened save seals");
+                    let reopened = SealedGuestSave::open(&sealed).assured("a sealed save opens");
                     assert_eq!(reopened.lifetime, opened.lifetime);
                     assert_eq!(reopened.guest, opened.guest);
                 }

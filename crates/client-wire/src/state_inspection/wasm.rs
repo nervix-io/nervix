@@ -8,15 +8,16 @@
 use std::num::NonZeroU64;
 
 use error_stack::{Report, ResultExt as _};
-use flatbuffers::WIPOffset;
+use flatbuffers::{ForwardsUOffset, Vector, WIPOffset};
+use meticulous::OptionExt as _;
 use nervix_models::{
     BranchKeyFingerprint, CommandExecutionReference, SchemaField, WasmBranchStateInspection,
-    WasmCheckpointCounts, WasmCheckpointStage, WasmCheckpointState, WasmGuestStateDescription,
-    WasmGuestStateField, WasmGuestStateRender, WasmGuestStateRenderStage, WasmGuestStateSection,
-    WasmRecoveryCounts, WasmRecoveryInspection, WasmSavedStateRejection, WasmStateBinding,
-    WasmStateGeneration, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetInspection,
-    WasmStateResetPhase, WasmStateResetReadiness, WasmStateResetReason, WasmStateResetScope,
-    WasmUnitStateInspection,
+    WasmCheckpointCounts, WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateField,
+    WasmGuestStateRender, WasmGuestStateRenderStage, WasmGuestStateSection, WasmRecoveryCounts,
+    WasmRecoveryInspection, WasmReplicaProgress, WasmSavedStateRejection, WasmStateBinding,
+    WasmStateGeneration, WasmStateProgress, WasmStateRecoveryOutcome, WasmStateReset,
+    WasmStateResetInspection, WasmStateResetPhase, WasmStateResetReadiness, WasmStateResetReason,
+    WasmStateResetScope, WasmUnitStateInspection,
 };
 use serde::{Serialize, Serializer, ser::SerializeMap as _};
 
@@ -29,9 +30,6 @@ use crate::{
     wire,
 };
 
-wire_enum!(ALL_WASM_CHECKPOINT_STAGES: WasmCheckpointStage => wire::WasmCheckpointStage {
-    Empty, Captured, LocallyDurable, ReplicaConfirmed, Failed,
-});
 wire_enum!(ALL_WASM_RESET_PHASES: WasmStateResetPhase => wire::WasmResetPhase {
     Publishing, Ready,
 });
@@ -52,20 +50,43 @@ wire_enum!(ALL_WASM_GUEST_STATE_RENDER_STAGES: WasmGuestStateRenderStage => wire
     ApplicationStateRestoration, StateRestore, StateDescription,
 });
 
-/// The encoded size one branch entry's own facts cannot exceed in the session schema: its table
-/// and vtable, a fingerprint table of 32 bytes, a checkpoint table, a recovery table with the
-/// longest command reference the vocabulary admits, and alignment padding for each. A guest-state
-/// description takes the room [`encoded_wasm_branch_entry_bytes`] measures on top.
+/// The encoded size one branch entry's own facts cannot exceed in the session schema without its
+/// replicas: its table and vtable, a fingerprint table of 32 bytes, a checkpoint table with an
+/// empty replica list, a recovery table with the longest command reference the vocabulary admits,
+/// and alignment padding for each.
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
         fixed,
         reason = "the session schema's WasmBranchStateFacts layout with a 32-byte fingerprint, a \
-                  128-byte command reference and no description encodes within 512 bytes; the \
-                  bound test pins it"
+                  128-byte command reference, no replica and no description encodes within 512 \
+                  bytes; the bound test pins it"
     )
 )]
-pub const MAX_ENCODED_WASM_BRANCH_ENTRY_BYTES: usize = 512;
+const MAX_ENCODED_ENTRY_BYTES: usize = 512;
+
+/// The encoded size one replica's progress adds to a branch entry at most: its table, its place in
+/// the replica list, the longest node name and alignment padding.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the session schema's WasmReplicaFacts layout with a 128-byte node name encodes \
+                  within 160 bytes; the bound test pins it"
+    )
+)]
+const MAX_ENCODED_REPLICA_BYTES: usize = 160;
+
+/// The encoded size the facts of a branch entry cannot exceed in the session schema when its unit
+/// has `replicas` assigned replicas. A guest-state description takes the room
+/// [`encoded_wasm_branch_entry_bytes`] measures on top.
+pub fn max_encoded_wasm_branch_entry_bytes(replicas: usize) -> usize {
+    replicas
+        .checked_mul(MAX_ENCODED_REPLICA_BYTES)
+        .assured("a unit's replicas are distinct nodes of one cluster, so their facts fit usize")
+        .checked_add(MAX_ENCODED_ENTRY_BYTES)
+        .assured("a unit's replicas are distinct nodes of one cluster, so their facts fit usize")
+}
 
 /// A guest section's field is at depth 9 from the server frame root. The reply, record envelope,
 /// branch record, entry, description, sections and section each add one level.
@@ -252,10 +273,8 @@ fn encode_checkpoint_counts<'fbb>(
         &wire::WasmCheckpointCountsArgs {
             total: wire_size(counts.total),
             empty: wire_size(counts.empty),
-            captured: wire_size(counts.captured),
-            locally_durable: wire_size(counts.locally_durable),
+            awaiting_storage: wire_size(counts.awaiting_storage),
             awaiting_replicas: wire_size(counts.awaiting_replicas),
-            replica_confirmed: wire_size(counts.replica_confirmed),
             failed: wire_size(counts.failed),
         },
     )
@@ -268,18 +287,13 @@ fn decode_checkpoint_counts(
     Ok(WasmCheckpointCounts {
         total: decoder.size("WasmCheckpointCounts.total", counts.total())?,
         empty: decoder.size("WasmCheckpointCounts.empty", counts.empty())?,
-        captured: decoder.size("WasmCheckpointCounts.captured", counts.captured())?,
-        locally_durable: decoder.size(
-            "WasmCheckpointCounts.locally_durable",
-            counts.locally_durable(),
+        awaiting_storage: decoder.size(
+            "WasmCheckpointCounts.awaiting_storage",
+            counts.awaiting_storage(),
         )?,
         awaiting_replicas: decoder.size(
             "WasmCheckpointCounts.awaiting_replicas",
             counts.awaiting_replicas(),
-        )?,
-        replica_confirmed: decoder.size(
-            "WasmCheckpointCounts.replica_confirmed",
-            counts.replica_confirmed(),
         )?,
         failed: decoder.size("WasmCheckpointCounts.failed", counts.failed())?,
     })
@@ -310,21 +324,96 @@ fn decode_recovery_counts(
     })
 }
 
+/// The replica list of one entry or unit in the session schema.
+type EncodedReplicas<'fbb> = WIPOffset<Vector<'fbb, ForwardsUOffset<wire::WasmReplicaFacts<'fbb>>>>;
+
+fn encode_replicas<'fbb>(
+    field: &'static str,
+    replicas: &[WasmReplicaProgress],
+    encoder: &mut Encoder<'fbb>,
+) -> Result<EncodedReplicas<'fbb>, Report<WireEncodeError>> {
+    encoder.table_vector(field, replicas, |replica, encoder| {
+        let node = encoder.text("WasmReplicaFacts.node", replica.node.as_str())?;
+        Ok(wire::WasmReplicaFacts::create(
+            encoder.fbb(),
+            &wire::WasmReplicaFactsArgs {
+                node: Some(node),
+                replicated_revision: replica.replicated_revision.map(NonZeroU64::get),
+            },
+        ))
+    })
+}
+
+fn decode_replicas<'a>(
+    decoder: Decoder<'_>,
+    field: &'static str,
+    replicas: Vector<'a, ForwardsUOffset<wire::WasmReplicaFacts<'a>>>,
+) -> Result<Vec<WasmReplicaProgress>, Report<WireDecodeError>> {
+    decoder.table_vector(field, replicas, |replica| {
+        Ok(WasmReplicaProgress {
+            node: decoder.name("WasmReplicaFacts.node", replica.node())?,
+            replicated_revision: decode_revision(
+                decoder,
+                "WasmReplicaFacts.replicated_revision",
+                replica.replicated_revision(),
+            )?,
+        })
+    })
+}
+
+fn encode_progress<'fbb>(
+    progress: &WasmStateProgress,
+    encoder: &mut Encoder<'fbb>,
+) -> Result<WIPOffset<wire::WasmProgressFacts<'fbb>>, Report<WireEncodeError>> {
+    let replicas = encode_replicas("WasmProgressFacts.replicas", &progress.replicas, encoder)?;
+    Ok(wire::WasmProgressFacts::create(
+        encoder.fbb(),
+        &wire::WasmProgressFactsArgs {
+            published_revision: progress.published_revision.map(NonZeroU64::get),
+            persisted_revision: progress.persisted_revision.map(NonZeroU64::get),
+            replicas: Some(replicas),
+        },
+    ))
+}
+
+fn decode_progress(
+    decoder: Decoder<'_>,
+    progress: wire::WasmProgressFacts<'_>,
+) -> Result<WasmStateProgress, Report<WireDecodeError>> {
+    Ok(WasmStateProgress {
+        published_revision: decode_revision(
+            decoder,
+            "WasmProgressFacts.published_revision",
+            progress.published_revision(),
+        )?,
+        persisted_revision: decode_revision(
+            decoder,
+            "WasmProgressFacts.persisted_revision",
+            progress.persisted_revision(),
+        )?,
+        replicas: decode_replicas(decoder, "WasmProgressFacts.replicas", progress.replicas())?,
+    })
+}
+
 fn encode_checkpoint<'fbb>(
     checkpoint: &WasmCheckpointState,
     encoder: &mut Encoder<'fbb>,
-) -> WIPOffset<wire::WasmCheckpointFacts<'fbb>> {
-    wire::WasmCheckpointFacts::create(
+) -> Result<WIPOffset<wire::WasmCheckpointFacts<'fbb>>, Report<WireEncodeError>> {
+    let replicas = encode_replicas(
+        "WasmCheckpointFacts.replicas",
+        &checkpoint.replicas,
+        encoder,
+    )?;
+    Ok(wire::WasmCheckpointFacts::create(
         encoder.fbb(),
         &wire::WasmCheckpointFactsArgs {
             generation: u64::from(checkpoint.generation),
-            committed_revision: checkpoint.committed_revision.map(NonZeroU64::get),
-            latest_revision: checkpoint.latest_revision.map(NonZeroU64::get),
-            stage: Some(checkpoint.stage.into()),
-            required_replicas: checkpoint.required_replicas,
-            confirmed_replicas: checkpoint.confirmed_replicas,
+            published_revision: checkpoint.published_revision.map(NonZeroU64::get),
+            persisted_revision: checkpoint.persisted_revision.map(NonZeroU64::get),
+            replicas: Some(replicas),
+            latest_save_failed: checkpoint.latest_save_failed,
         },
-    )
+    ))
 }
 
 fn decode_revision(
@@ -347,19 +436,22 @@ fn decode_checkpoint(
     })?;
     Ok(WasmCheckpointState {
         generation,
-        committed_revision: decode_revision(
+        published_revision: decode_revision(
             decoder,
-            "WasmCheckpointFacts.committed_revision",
-            checkpoint.committed_revision(),
+            "WasmCheckpointFacts.published_revision",
+            checkpoint.published_revision(),
         )?,
-        latest_revision: decode_revision(
+        persisted_revision: decode_revision(
             decoder,
-            "WasmCheckpointFacts.latest_revision",
-            checkpoint.latest_revision(),
+            "WasmCheckpointFacts.persisted_revision",
+            checkpoint.persisted_revision(),
         )?,
-        stage: decoder.required_enumeration("WasmCheckpointFacts.stage", checkpoint.stage())?,
-        required_replicas: checkpoint.required_replicas(),
-        confirmed_replicas: checkpoint.confirmed_replicas(),
+        replicas: decode_replicas(
+            decoder,
+            "WasmCheckpointFacts.replicas",
+            checkpoint.replicas(),
+        )?,
+        latest_save_failed: checkpoint.latest_save_failed(),
     })
 }
 
@@ -570,10 +662,10 @@ pub(super) fn encode_entry<'fbb>(
         }
         None => None,
     };
-    let checkpoint = entry
-        .checkpoint
-        .as_ref()
-        .map(|checkpoint| encode_checkpoint(checkpoint, encoder));
+    let checkpoint = match &entry.checkpoint {
+        Some(checkpoint) => Some(encode_checkpoint(checkpoint, encoder)?),
+        None => None,
+    };
     let recovery = match &entry.recovery {
         Some(recovery) => Some(encode_recovery(recovery, encoder)?),
         None => None,
@@ -642,6 +734,7 @@ pub(super) fn encode_unit<'fbb>(
         None => None,
     };
     let checkpoints = encode_checkpoint_counts(&state.checkpoints, encoder);
+    let progress = encode_progress(&state.progress, encoder)?;
     let recoveries = encode_recovery_counts(&state.recoveries, encoder);
     Ok(wire::WasmUnitStateFacts::create(
         encoder.fbb(),
@@ -650,6 +743,7 @@ pub(super) fn encode_unit<'fbb>(
             reset,
             entries: wire_size(state.entries),
             checkpoints: Some(checkpoints),
+            progress: Some(progress),
             recoveries: Some(recoveries),
         },
     ))
@@ -674,6 +768,7 @@ pub(super) fn decode_unit(
         reset,
         entries,
         checkpoints: decode_checkpoint_counts(decoder, state.checkpoints())?,
+        progress: decode_progress(decoder, state.progress())?,
         recoveries: decode_recovery_counts(decoder, state.recoveries())?,
         branches: Vec::new(),
     })
@@ -689,8 +784,9 @@ pub(super) fn binding_line(binding: &WasmStateBinding) -> String {
     )
 }
 
-/// The lifetime, reset, recovery and checkpoint-count lines of one unit's WASM guest state, which
-/// `DESCRIBE WASM PROCESSOR` and the state inspection both print.
+/// The lifetime, reset, recovery, checkpoint-count and revision lines of one unit's WASM guest
+/// state, which `DESCRIBE WASM PROCESSOR` and the state inspection both print. The revision lines
+/// read as those of `DESCRIBE INFERENCER` do.
 pub fn wasm_unit_summary_lines(state: &WasmUnitStateInspection) -> Vec<String> {
     let mut lines = vec![format!(
         "state default generation: {}",
@@ -726,20 +822,38 @@ pub fn wasm_unit_summary_lines(state: &WasmUnitStateInspection) -> Vec<String> {
     lines.push(format!("state structures: {}", counts.total));
     lines.push(format!(
         "checkpoints awaiting local storage: {}",
-        counts.captured
+        counts.awaiting_storage
     ));
     lines.push(format!(
         "checkpoints awaiting replicas: {}",
         counts.awaiting_replicas
     ));
     lines.push(format!("failed checkpoints: {}", counts.failed));
+    let progress = &state.progress;
+    lines.push(format!(
+        "published revision: {}",
+        unit_revision(progress.published_revision)
+    ));
+    lines.push(format!(
+        "persisted revision: {}",
+        unit_revision(progress.persisted_revision)
+    ));
+    for replica in &progress.replicas {
+        lines.push(format!(
+            "replica {} replicated revision: {}",
+            replica.node.as_str(),
+            unit_revision(replica.replicated_revision)
+        ));
+    }
     lines
 }
 
-fn optional_count(value: Option<u32>) -> String {
+/// A revision of a unit's lines, which name the revision they report, so an absent one reads as a
+/// revision no branch can give.
+fn unit_revision(value: Option<NonZeroU64>) -> String {
     match value {
-        Some(count) => count.to_string(),
-        None => "unknown".to_string(),
+        Some(revision) => revision.to_string(),
+        None => "unavailable".to_string(),
     }
 }
 
@@ -748,6 +862,24 @@ fn optional_revision(value: Option<NonZeroU64>) -> String {
         Some(revision) => revision.to_string(),
         None => "none".to_string(),
     }
+}
+
+/// The revision each replica of a branch reported, in the schedule's replica order, or `-` without
+/// replicas.
+fn replicated_revisions(replicas: &[WasmReplicaProgress]) -> String {
+    if replicas.is_empty() {
+        return "-".to_string();
+    }
+    let mut text = String::new();
+    for (index, replica) in replicas.iter().enumerate() {
+        if index > 0 {
+            text.push(',');
+        }
+        text.push_str(replica.node.as_str());
+        text.push(':');
+        text.push_str(&optional_revision(replica.replicated_revision));
+    }
+    text
 }
 
 /// One line per checkpoint and per recovery of the unit's returned branch entries.
@@ -760,14 +892,13 @@ pub(super) fn entry_lines(state: &WasmUnitStateInspection) -> Vec<String> {
         };
         if let Some(checkpoint) = &entry.checkpoint {
             lines.push(format!(
-                "checkpoint branch={branch} generation={} committed_revision={} \
-                 latest_revision={} stage={} required_replicas={} confirmed_replicas={}",
+                "checkpoint branch={branch} generation={} published_revision={} \
+                 persisted_revision={} replicated_revisions={} latest_save_failed={}",
                 checkpoint.generation,
-                optional_revision(checkpoint.committed_revision),
-                optional_revision(checkpoint.latest_revision),
-                checkpoint.stage.as_ref(),
-                optional_count(checkpoint.required_replicas),
-                optional_count(checkpoint.confirmed_replicas),
+                optional_revision(checkpoint.published_revision),
+                optional_revision(checkpoint.persisted_revision),
+                replicated_revisions(&checkpoint.replicas),
+                checkpoint.latest_save_failed,
             ));
         }
         if let Some(recovery) = &entry.recovery {
@@ -834,16 +965,6 @@ fn guest_fields_text(fields: &[WasmGuestStateField]) -> String {
         }
     }
     text
-}
-
-fn checkpoint_stage_name(stage: WasmCheckpointStage) -> &'static str {
-    match stage {
-        WasmCheckpointStage::Empty => "empty",
-        WasmCheckpointStage::Captured => "captured",
-        WasmCheckpointStage::LocallyDurable => "locally_durable",
-        WasmCheckpointStage::ReplicaConfirmed => "replica_confirmed",
-        WasmCheckpointStage::Failed => "failed",
-    }
 }
 
 fn reset_phase_name(phase: WasmStateResetPhase) -> &'static str {
@@ -945,18 +1066,37 @@ impl Serialize for ResetJson<'_> {
     }
 }
 
+struct ReplicaJson<'a>(&'a WasmReplicaProgress);
+
+impl Serialize for ReplicaJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let replica = self.0;
+        let mut output = serializer.serialize_map(Some(2))?;
+        output.serialize_entry("node", replica.node.as_str())?;
+        output.serialize_entry("replicated_revision", &replica.replicated_revision)?;
+        output.end()
+    }
+}
+
+struct ReplicasJson<'a>(&'a [WasmReplicaProgress]);
+
+impl Serialize for ReplicasJson<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.iter().map(ReplicaJson))
+    }
+}
+
 struct CheckpointJson<'a>(&'a WasmCheckpointState);
 
 impl Serialize for CheckpointJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let checkpoint = self.0;
-        let mut output = serializer.serialize_map(Some(6))?;
+        let mut output = serializer.serialize_map(Some(5))?;
         output.serialize_entry("generation", &checkpoint.generation)?;
-        output.serialize_entry("committed_revision", &checkpoint.committed_revision)?;
-        output.serialize_entry("latest_revision", &checkpoint.latest_revision)?;
-        output.serialize_entry("stage", checkpoint_stage_name(checkpoint.stage))?;
-        output.serialize_entry("required_replicas", &checkpoint.required_replicas)?;
-        output.serialize_entry("confirmed_replicas", &checkpoint.confirmed_replicas)?;
+        output.serialize_entry("published_revision", &checkpoint.published_revision)?;
+        output.serialize_entry("persisted_revision", &checkpoint.persisted_revision)?;
+        output.serialize_entry("replicas", &ReplicasJson(&checkpoint.replicas))?;
+        output.serialize_entry("latest_save_failed", &checkpoint.latest_save_failed)?;
         output.end()
     }
 }
@@ -1086,13 +1226,11 @@ struct CheckpointCountsJson<'a>(&'a WasmCheckpointCounts);
 impl Serialize for CheckpointCountsJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let counts = self.0;
-        let mut output = serializer.serialize_map(Some(7))?;
+        let mut output = serializer.serialize_map(Some(5))?;
         output.serialize_entry("total", &counts.total)?;
         output.serialize_entry("empty", &counts.empty)?;
-        output.serialize_entry("captured", &counts.captured)?;
-        output.serialize_entry("locally_durable", &counts.locally_durable)?;
+        output.serialize_entry("awaiting_storage", &counts.awaiting_storage)?;
         output.serialize_entry("awaiting_replicas", &counts.awaiting_replicas)?;
-        output.serialize_entry("replica_confirmed", &counts.replica_confirmed)?;
         output.serialize_entry("failed", &counts.failed)?;
         output.end()
     }
@@ -1119,17 +1257,22 @@ impl Serialize for EntriesJson<'_> {
     }
 }
 
-/// The JSON object of one unit's WASM guest-state facts.
+/// The JSON object of one unit's WASM guest-state facts. The unit's own revisions stand beside its
+/// counts, as an inferencer unit's do.
 pub(super) struct UnitJson<'a>(pub(super) &'a WasmUnitStateInspection);
 
 impl Serialize for UnitJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let state = self.0;
-        let mut output = serializer.serialize_map(Some(6))?;
+        let progress = &state.progress;
+        let mut output = serializer.serialize_map(Some(9))?;
         output.serialize_entry("default_generation", &state.default_generation)?;
         output.serialize_entry("reset", &state.reset.as_ref().map(ResetJson))?;
         output.serialize_entry("entries", &state.entries)?;
         output.serialize_entry("checkpoints", &CheckpointCountsJson(&state.checkpoints))?;
+        output.serialize_entry("published_revision", &progress.published_revision)?;
+        output.serialize_entry("persisted_revision", &progress.persisted_revision)?;
+        output.serialize_entry("replicas", &ReplicasJson(&progress.replicas))?;
         output.serialize_entry("recoveries", &RecoveryCountsJson(&state.recoveries))?;
         output.serialize_entry("branches", &EntriesJson(&state.branches))?;
         output.end()

@@ -84,6 +84,10 @@ pub(super) struct EntitySwapJournal {
     stopped_processors: BTreeMap<NodeUnitRef, EntitySwapStepIndex<ProcessorUnitStop>>,
     /// The emitter units whose task the swap stopped.
     stopped_emitters: BTreeSet<NodeUnitRef>,
+    /// The partitions that a committed revision moved to their next owner before the swap began. A
+    /// failed swap leaves them there: the owner before it decides nothing any more, and the next one
+    /// may have decided since.
+    moved_partitions: BTreeSet<DomainNodeUnitRef>,
 }
 
 /// The position of a step of kind `S` in an [`EntitySwapJournal`], held by a swap that records
@@ -255,7 +259,13 @@ impl EntitySwapJournal {
             stopped_before_holds: BTreeSet::new(),
             stopped_processors: BTreeMap::new(),
             stopped_emitters: BTreeSet::new(),
+            moved_partitions: BTreeSet::new(),
         }
+    }
+
+    /// Leaves `partitions` with the owners they have, whatever becomes of the swap.
+    pub(super) fn leave_moved_partitions(&mut self, partitions: BTreeSet<DomainNodeUnitRef>) {
+        self.moved_partitions = partitions;
     }
 
     /// Records that the swap stopped the ingestor unit `unit` before it held any relay.
@@ -486,6 +496,8 @@ impl RelayRepartitionSwap {
 struct SwapRestore<'a> {
     domain: &'a DomainName,
     previous: &'a ExecutionRevision,
+    /// The partitions that stay with an owner `previous` does not name.
+    moved_partitions: &'a BTreeSet<DomainNodeUnitRef>,
     /// The routing the domain last published, which a failed swap never replaced.
     published: StdArc<DomainRoutingSnapshot>,
     shutdown: watch::Sender<bool>,
@@ -532,9 +544,11 @@ impl Runtime {
             (published, execution.shutdown.clone())
         };
         let dispatcher = self.inner.remote_dispatcher.load_full();
+        let moved_partitions = std::mem::take(&mut journal.moved_partitions);
         let restore = SwapRestore {
             domain,
             previous: &previous,
+            moved_partitions: &moved_partitions,
             published,
             shutdown,
             local_node_id: dispatcher
@@ -569,16 +583,19 @@ impl Runtime {
         failures: &mut RestoreFailures,
     ) {
         match step {
-            EntitySwapStep::StateIdentities => self.install_state_identities(restore.previous),
+            EntitySwapStep::StateIdentities => {
+                self.install_state_identities_except(restore.previous, restore.moved_partitions);
+            }
             EntitySwapStep::ParametrizerPartitions(previous) => {
                 self.restore_parametrizer_partition_services(restore.domain, previous)
                     .await;
                 if let Some(local_node_id) = restore.local_node_id.as_ref()
                     && let Err(error) = self
-                        .install_parametrizer_partitions(
+                        .install_parametrizer_partitions_except(
                             restore.domain,
                             restore.previous,
                             local_node_id,
+                            restore.moved_partitions,
                         )
                         .await
                 {

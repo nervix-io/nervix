@@ -1768,6 +1768,9 @@ async fn describe_released_checkpoints(
     };
     // The holder's live state is stored first when it is newer than its store, so the claimant
     // reads the released revision from the holder's store.
+    if let Some(state) = &admitted.state {
+        state.offer_newest();
+    }
     let source = runtime
         .answer_state_sync_request(admitted, None)
         .await
@@ -1775,10 +1778,9 @@ async fn describe_released_checkpoints(
     let Some(source) = source else {
         return Ok(Vec::new());
     };
-    let descriptor = runtime.describe_checkpoint_source(&source).await;
     Ok(vec![ReleasedCheckpoint {
         placement: placement.to_remote(),
-        snapshot: descriptor,
+        snapshot: source.describe().await,
     }])
 }
 
@@ -1881,6 +1883,7 @@ impl Runtime {
                 _ => receive().await,
             }
             .change_context_lazy(|| PartitionClaimError::Fetch {
+                unit: subject.holder,
                 branch: BranchScope::from(&branch),
             })?;
             self.install_claimed_checkpoint(&target, received)

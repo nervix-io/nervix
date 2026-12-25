@@ -24,37 +24,6 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::{InterconnectRequest, PoolClass, RemoteOperationFailure, RequestSubquota};
 
-/// Inherited checkpoint diagnostics keep the actual unit; fields alone cannot reconstruct an
-/// external partitioner's decision. The aggregate metrics exchange stays field-only.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DescribeInheritedWasmStateRequest {
-    pub domain: DomainName,
-    pub processor: ModelName,
-}
-
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DescribeInheritedWasmStateResponse {
-    pub result: Result<
-        Vec<(
-            nervix_models::Unit,
-            Vec<nervix_models::WasmCheckpointInspection>,
-        )>,
-        RemoteOperationFailure,
-    >,
-}
-
-/// The recovery attempt one branch of a unit spent, as the branch's partition entry records it.
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct WasmUnitBranchRecovery {
-    pub unit: nervix_models::Unit,
-    pub recovery: nervix_models::WasmBranchRecovery,
-}
-
-impl InterconnectRequest for DescribeInheritedWasmStateRequest {
-    type Response = DescribeInheritedWasmStateResponse;
-    const NAME: &'static str = "describe_inherited_wasm_state";
-}
-
 /// The owner-side stage of one coordinated WASM guest-state reset.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum WasmStateResetRuntimeAction {
@@ -65,7 +34,7 @@ pub enum WasmStateResetRuntimeAction {
         published: bool,
     },
     /// Apply the currently committed schedule while the reset gate remains held. Replicas install
-    /// the new generation before the execution owner writes its initial checkpoint.
+    /// the new generation before the execution owner saves its fresh guests' first state.
     ActivateCommittedSchedule,
     /// Restore the preceding branch tasks after a failure before generation publication.
     Abort,
@@ -161,16 +130,13 @@ impl InterconnectRequest for CoordinateWasmStateResetRequest {
 ))]
 mod tests {
     //! Layer: test harness.
-    //! - **Owns.** Exact unit and checkpoint witnesses through the production wire codec.
+    //! - **Owns.** The exact unit and key of a reset target through the production wire codec.
     //! - **Depends on.** Current WASM messages and bounded wire admission.
     //! - **Must not know.** Guest execution, scheduling or a broker.
 
     use meticulous::ResultExt as _;
     use nervix_execution::Executor;
-    use nervix_models::{
-        BranchKeyFingerprint, Unit, WasmCheckpointInspection, WasmCheckpointStage,
-        WasmCheckpointState, WasmStateGeneration,
-    };
+    use nervix_models::Unit;
 
     use super::*;
     use crate::RkyvMessage;
@@ -190,30 +156,7 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn inherited_checkpoint_diagnostics_keep_the_actual_units_and_lifetimes() {
-        let request = DescribeInheritedWasmStateRequest {
-            domain: "events".try_into().assured("valid domain"),
-            processor: "guest".try_into().assured("valid processor"),
-        };
-        round_trip(request).await;
-        let checkpoint = |byte| WasmCheckpointInspection {
-            branch: Some(BranchKeyFingerprint::new([byte; 32])),
-            state: WasmCheckpointState {
-                generation: WasmStateGeneration::FIRST,
-                committed_revision: Some(std::num::NonZeroU64::MIN),
-                latest_revision: std::num::NonZeroU64::new(2),
-                stage: WasmCheckpointStage::Captured,
-                required_replicas: Some(1),
-                confirmed_replicas: Some(0),
-            },
-        };
-        round_trip(DescribeInheritedWasmStateResponse {
-            result: Ok(vec![
-                (Unit::partition(3), vec![checkpoint(7)]),
-                (Unit::partition(1), vec![checkpoint(13)]),
-            ]),
-        })
-        .await;
+    async fn a_reset_target_keeps_the_unit_and_the_key_it_names() {
         round_trip(WasmStateResetTarget::BranchInUnit {
             unit: Unit::partition(3),
             key: Box::new(nervix_models::RemoteBranchKey::Direct(

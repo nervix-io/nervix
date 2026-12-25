@@ -31,7 +31,7 @@ fn a_branch_runs_its_own_generation_until_every_branch_moves_on() {
     let in_generation = |branch: &Option<BranchKey>, own| {
         let unit = guest_state_placement(&runtime, &domain, branch.clone()).unit;
         runtime
-            .owner_wasm_state_placement_for_branch(
+            .run_wasm_state_placement_for_branch(
                 &domain,
                 named::<ModelName>("counting_guest"),
                 unit,
@@ -85,10 +85,10 @@ fn a_branch_runs_its_own_generation_until_every_branch_moves_on() {
     assert!(runtime.runtime_state_placement_is_current(&third_beta));
 }
 
-/// A branch task that outlives a generation transition must not publish or persist its next
-/// checkpoint: nothing restores the lifetime that checkpoint describes.
+/// A branch task that outlives a generation transition must not save its guest again: nothing
+/// restores the lifetime that save would belong to.
 #[test]
-fn a_checkpoint_of_a_replaced_generation_is_refused_before_it_is_published() {
+fn a_save_of_a_replaced_generation_is_refused_before_the_guest_is_asked() {
     let runtime = Runtime::default();
     let domain = domain("default");
     let mut node = wasm_processor_node();
@@ -101,12 +101,9 @@ fn a_checkpoint_of_a_replaced_generation_is_refused_before_it_is_published() {
     let state = runtime
         .replicated_wasm_processor_state(placement)
         .expect("guest state should initialize");
-    assert_eq!(
-        runtime
-            .wasm_checkpoint_boundary(&state)
-            .expect("a checkpoint in the current generation is authorized"),
-        WasmCheckpointBoundary::LocalStorage
-    );
+    runtime
+        .check_wasm_state_authority(&state)
+        .expect("a save in the current generation is authorized");
 
     node.placement.begin_wasm_state_generation();
     runtime.install_schedule_state_identities(&ScheduledDomain::new(
@@ -116,14 +113,12 @@ fn a_checkpoint_of_a_replaced_generation_is_refused_before_it_is_published() {
     ));
 
     let refused = runtime
-        .wasm_checkpoint_boundary(&state)
-        .expect_err("a checkpoint of a replaced generation must be refused");
+        .check_wasm_state_authority(&state)
+        .expect_err("a save of a replaced generation must be refused");
     assert!(matches!(
         refused.current_context(),
         StateReplicationError::Superseded { .. }
     ));
-    assert!(refused.current_context().is_authority_rejection());
-    assert_eq!(state.committed_revision(), 0);
 }
 
 /// Evicting a window branch of a partitioned window processor withdraws the state the evicting

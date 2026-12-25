@@ -98,6 +98,7 @@ pub(in crate::runtime) async fn run_processor_unit(
         mut commands,
         mut reads,
         mut claim_reports,
+        told_to_end,
     } = channels;
     let ProcessorRuntimeContext {
         runtime_handle,
@@ -171,6 +172,7 @@ pub(in crate::runtime) async fn run_processor_unit(
             domain: domain.clone(),
             parametrizer: parametrizer.clone(),
             stop: shutdown_rx.clone(),
+            told_to_end,
         })),
         None => None,
     };
@@ -213,8 +215,8 @@ pub(in crate::runtime) async fn run_processor_unit(
     // claimed or changed. Only this loop ends such a phase, and each time it does it takes another
     // turn.
     let mut locating = None::<BranchLookup>;
-    // The offers of the unit's lifecycle that its new branches ask for. A WASM branch is offered as
-    // it is installed instead, because it acknowledges nothing before its replicas know it.
+    // The offers of the unit's lifecycle that its new branches ask for. An unparametrized processor
+    // offers its one branch as that is installed instead.
     let mut lifecycle_offers = LifecycleOffers::new();
     // The save of the unit's lifecycle that its installed claims and its forgets wait for, beside
     // this loop.
@@ -499,10 +501,13 @@ pub(in crate::runtime) async fn run_processor_unit(
             next_expiration_scan = Instant::now() + expiration_scan_interval;
             did_scheduled_work = true;
         }
-        // A reset offers and confirms the branch lifecycle it changes itself, from its preparation
-        // until it is complete, so the unit takes no lifecycle snapshot of its own meanwhile.
-        let snapshots_lifecycle =
-            pending_restore.is_none() && prepared_reset.is_none() && steps.reset_scope().is_none();
+        // A reset takes the branches it reaches out of the unit until their fresh guests start. A
+        // lifecycle taken meanwhile would leave them out, so the unit takes none.
+        let resetting = match &prepared_reset {
+            Some(reset) => reset.keeps_branches_out(),
+            None => steps.reset_scope().is_some(),
+        };
+        let snapshots_lifecycle = pending_restore.is_none() && !resetting;
         if snapshots_lifecycle && Instant::now() >= next_lru_snapshot {
             match nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
@@ -735,18 +740,16 @@ pub(in crate::runtime) async fn run_processor_unit(
                             .apply_preparation_end(
                                 &mut parts,
                                 &mut steps,
-                                &mut last_persisted_lru_lsm,
                                 &mut prepared_reset,
                                 &mut reset_fence,
                                 end,
                             )
                             .await;
                     }
-                    StepDone::Confirmed(confirmed) => {
-                        ProcessorWasmStateResetContext::finish_commit(
-                            &mut prepared_reset,
-                            confirmed,
-                        );
+                    StepDone::Recorded(recorded) => {
+                        ProcessorWasmStateResetContext::new(&runtime_handle, &domain, &template)
+                            .finish_record(&mut parts, &mut prepared_reset, recorded)
+                            .await;
                     }
                     StepDone::Released(released) => {
                         nervix_primitives::expect_lint!(
@@ -847,6 +850,8 @@ pub(in crate::runtime) async fn run_processor_unit(
                 match turn {
                     OpeningTurn::GoesOn(next) => opening = Some(next),
                     OpeningTurn::Over(found) => look.pass(&found),
+                    // The look finds the batch again at once.
+                    OpeningTurn::AskAgain => {}
                     OpeningTurn::Superseded(found) => {
                         // The lifetime the unit still holds ends before the one its owner named
                         // begins. A running step that changes single branches or visits all of them
@@ -1175,7 +1180,6 @@ pub(in crate::runtime) async fn run_processor_unit(
                     .start_preparation(
                         &mut parts,
                         &mut steps,
-                        &mut last_persisted_lru_lsm,
                         &mut prepared_reset,
                         &mut reset_fence,
                         asked,
@@ -1237,7 +1241,6 @@ pub(in crate::runtime) async fn run_processor_unit(
                             .begin_commit(
                                 &mut parts,
                                 &mut steps,
-                                &mut last_persisted_lru_lsm,
                                 reset,
                                 &mut prepared_reset,
                                 response,
@@ -1248,7 +1251,6 @@ pub(in crate::runtime) async fn run_processor_unit(
                                 .start_preparation(
                                     &mut parts,
                                     &mut steps,
-                                    &mut last_persisted_lru_lsm,
                                     &mut prepared_reset,
                                     &mut reset_fence,
                                     asked,

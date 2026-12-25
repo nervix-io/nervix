@@ -4,7 +4,8 @@
 //!
 //! - **Owns.** Focused tests of schedule application: placement-derived state, paused and stale
 //!   schedules, applied revisions and the owner routes that name them, standalone processor nodes,
-//!   entity swaps and the announcement of a revision a dynamic update installs.
+//!   entity swaps, moves of a unit that no longer runs here and the announcement of a revision a
+//!   dynamic update installs.
 //! - **Depends on.** The production schedule application path and the runtime's test fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
 
@@ -17,13 +18,15 @@ use std::collections::BTreeMap;
 
 use nervix_models::{
     AckMode, ClusterNodeName, ClusterSchedule, CreateDeduplicator, CreateJunction, CreateRelay,
-    CreateSchema, DeduplicatorName, DomainConfig, DomainPace, DomainState, DomainStatus, ModelKind,
-    ModelName, NodeParametrization, NodeRef, NodeSchedule, ParseAsType, ProcessorInputs,
-    ProcessorOutputs, RelayName, RelayParametrization, ScheduledDomain, SchemaField, SchemaName,
+    CreateSchema, DeduplicatorName, DomainConfig, DomainPace, DomainState, DomainStatus,
+    IngestorName, ModelKind, ModelName, NodeParametrization, NodeRef, NodeSchedule, ParseAsType,
+    ProcessorInputs, ProcessorOutputs, RelayName, RelayParametrization, ScheduledDomain,
+    SchemaField, SchemaName,
 };
 use nonzero_ext::nonzero;
 
 use super::*;
+use crate::runtime::runtime_lifecycle::ExecutionsStop;
 
 #[nervix_primitives::test]
 async fn scheduled_relay_placement_does_not_create_metric_replication_state() {
@@ -728,6 +731,81 @@ async fn scheduled_processor_entity_swap_is_not_junction_specific() {
         Unit::SINGLE
     )));
     drop(execution);
+}
+
+/// The save of a stopping node closes the node's ingestors before its last look, and lets the node
+/// go on installing when that look finds work in motion. What the node installs then can move an
+/// ingestor that has closed already.
+#[nervix_primitives::test]
+async fn an_ingestor_the_nodes_save_closed_moves_to_another_node() {
+    let runtime = Runtime::default();
+    let node = named::<ClusterNodeName>("node-1");
+    attach_loopback_cluster(&runtime, &node).await;
+    let domain = domain("default");
+    runtime.sync_domains(&BTreeMap::from([(
+        domain.clone(),
+        unpaced_domain_state(domain.as_str()),
+    )]));
+    let read_by = |owner: &ClusterNodeName| {
+        let mut nodes = Vec::new();
+        for statement in [
+            "CREATE SCHEMA event (value I64)",
+            "CREATE WIRE JSON SCHEMA event_wire MODE STRICT (value integer)",
+            "CREATE WIRE JSON CODEC event_codec FROM WIRE SCHEMA event_wire TO SCHEMA event",
+            "CREATE RELAY events SCHEMA event UNPARAMETRIZED",
+            "CREATE KAFKA CLIENT broker CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' }",
+        ] {
+            nodes.push(scheduled_statement(statement));
+        }
+        let reader = scheduled_statement(
+            "CREATE KAFKA TOPIC INGESTOR source FROM broker TOPIC 'events' OFFSET BY CONSUMER \
+             GROUP 'group' START AT EARLIEST MODE ACK SEQUENTIAL ACK TIMEOUT 30s RETRY POLICY \
+             BACKOFF 200ms MAX 5s ON QUIESCE SUSPEND DECODE USING event_codec TO events INHERIT \
+             ALL UNPARAMETRIZED FLUSH IMMEDIATE",
+        );
+        nodes.push(reader.placed_on(Some(owner.clone()), vec![owner.clone()]));
+        let mut schedule = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
+        // A suspended reader opens no consumer, so the test needs no broker.
+        schedule
+            .schedule
+            .partition_topology
+            .suspended
+            .insert(named("source"));
+        ClusterSchedule::from_iter([schedule])
+    };
+    runtime
+        .apply_cluster_schedule(&node, &read_by(&node))
+        .await
+        .assured("the node installs a revision that runs the ingestor here");
+    assert_eq!(runtime.inner.ingestors.len(), 1, "the ingestor runs here");
+
+    runtime.close_execution_sources(ExecutionsStop::Save).await;
+    assert!(
+        runtime.inner.ingestors.is_empty(),
+        "the save closed the ingestor"
+    );
+
+    let next_owner = named::<ClusterNodeName>("node-2");
+    runtime
+        .apply_cluster_schedule(&node, &read_by(&next_owner))
+        .await
+        .assured("the node installs the move of an ingestor that has closed already");
+    let execution = runtime
+        .inner
+        .executions
+        .get(&domain)
+        .assured("the domain runs on this node");
+    let source = NodeRef::new(ModelKind::Ingestor, named::<IngestorName>("source"));
+    let installed = Runtime::scheduled_node(&execution.revision, &source)
+        .assured("the revision schedules the ingestor");
+    assert!(
+        installed.executes_on(&next_owner),
+        "the installed revision runs the ingestor on its next node"
+    );
+    assert!(
+        runtime.inner.ingestors.is_empty(),
+        "the ingestor runs here no more"
+    );
 }
 
 #[nervix_primitives::test]

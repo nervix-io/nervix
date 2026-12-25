@@ -149,6 +149,20 @@ so the `loom` job's instrumented server build fits its runner ([CI runners](#ci-
 failure still reports its panic location, Loom's location trace and its replay checkpoint, and its
 backtraces name functions without their files and lines. The `fuzz` profile sets its own.
 
+## Maintaining The OpenRaft Pin
+
+Nervix pins a reviewed commit on the fork’s
+[`nervix-integration` branch](https://github.com/nervix-io/openraft/tree/nervix-integration).
+The branch carries the fixes that keep heartbeat replies valid within the leader lease, finish
+interrupted changes to the voting servers, and resolve OpenRaft’s support crates from the
+registry.
+
+Land patches through pull requests in the Nervix fork. When updating OpenRaft, merge the chosen
+upstream release into the integration branch and review which patches it still needs. Update the
+exact revision in `[patch.crates-io]` and `Cargo.lock` together after review. For a source-only move,
+compare the locked packages and features and rerun the existing membership, heartbeat and leader
+recovery regressions.
+
 ## Build Container Images
 
 ```bash

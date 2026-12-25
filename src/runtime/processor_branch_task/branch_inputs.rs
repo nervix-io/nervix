@@ -46,7 +46,10 @@ use std::{
 use nervix_primitives::sync::blocking;
 use nervix_relay_channel::Ticket;
 
-use super::{branch_question::BranchQuestion, *};
+use super::{
+    branch_question::{BranchQuestion, OwnLifetime},
+    *,
+};
 #[cfg(any(test, feature = "benchmarks"))]
 use crate::runtime::processor_branch_activity::LifecycleRevision;
 use crate::runtime::{
@@ -599,7 +602,7 @@ enum Asked {
     Waiting {
         input: usize,
         accepted_at: Timestamp,
-        answer: Pin<Box<dyn Future<Output = bool> + Send>>,
+        answer: Pin<Box<dyn Future<Output = OwnLifetime> + Send>>,
     },
     /// The branch takes the next batch of `input`.
     Answered {
@@ -691,15 +694,18 @@ impl BranchIntake {
                     accepted_at,
                     answer,
                 } => {
-                    let lives_on = ready!(answer.as_mut().poll(cx));
-                    if !lives_on {
-                        self.let_go();
-                        continue;
+                    let lifetime = ready!(answer.as_mut().poll(cx));
+                    match lifetime {
+                        OwnLifetime::GoesOn => {
+                            self.asked = Asked::Answered {
+                                input: *input,
+                                accepted_at: *accepted_at,
+                            };
+                        }
+                        OwnLifetime::Ended => self.let_go(),
+                        // The batch is still there. The branch asks again, as active with it from now.
+                        OwnLifetime::AskAgain => self.asked = Asked::Nothing,
                     }
-                    self.asked = Asked::Answered {
-                        input: *input,
-                        accepted_at: *accepted_at,
-                    };
                 }
                 Asked::Nothing => {
                     let Some(asked) = ready!(self.poll_question(cx)) else {

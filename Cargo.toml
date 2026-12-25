@@ -272,7 +272,7 @@ rustls = { workspace = true }
 rustls-pki-types = { workspace = true }
 ryu = { workspace = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 shuttle = { workspace = true, optional = true }
 signal-hook = { workspace = true }
 simd-json = { workspace = true }
@@ -979,7 +979,7 @@ nkeys = "0.4.5"
 # Maintained NKey format APIs without a signing or random backend; nkeys remains the independent
 # test-only SDK. Production signing stays with Nervix's cryptography owner.
 cc = "1"
-nkeys-codec = { package = "nkeys", git = "https://github.com/nervix-io/nkeys.git", rev = "248dc49a1a8d4ebc47504358cc011f5c26583dfe", default-features = false }
+nkeys-codec = { package = "nkeys", git = "https://github.com/nervix-io/nkeys.git", rev = "5383bd2c596a4de806c11138a18ff72d34a24995", default-features = false }
 rb-sys = { version = "0.9.124", default-features = false }
 rb-sys-env = "0.2.3"
 tonic = { version = "0.14.10", features = [
@@ -1066,11 +1066,12 @@ hyper-util = { git = "https://github.com/nervix-io/hyper-util.git", rev = "f9360
 rustls = { git = "https://github.com/nervix-io/rustls.git", rev = "3a454c70e431a25b88cd117e8f7458fb74f7e0b3" }
 # curl-sys 0.4.91 defines the obsolete HAVE_POLL_FINE for bundled libcurl 8.22.
 # Its select() fallback rejects sockets at descriptor 1024 and above, so Kafka
-# OIDC token requests can fail before sending. Pin the same release with poll().
-curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "d4680bb841c388f15aeeca44279673f4ccb2b8b6" }
-# The alpha.33 heartbeat worker stopped waiting after one heartbeat interval, discarding follower
-# answers that still arrived inside the leader lease. Keep its response wait aligned with that lease.
-openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "1fa0ac5345475d6f00d219ad55bea39b7f40a87d" }
+# OIDC token requests can fail before sending. Pin the poll() fix from the fork's
+# maintained main branch. Qualify updates with ordinary and FIPS Kafka sign-in.
+curl-sys = { git = "https://github.com/nervix-io/curl-rust.git", rev = "690a4e49cc2f2a4b4aa662455afe945d846e42c9" }
+# The nervix-integration branch keeps the alpha.33 heartbeat deadline aligned with the leader lease,
+# completes interrupted joint memberships, and resolves OpenRaft's runtime and macros from the registry.
+openraft = { git = "https://github.com/nervix-io/openraft.git", rev = "de36a3fbdaa8025efa9c3690e9cf0036aaa1dd37" }
 # A flush must drain async-nats' queued bytes before flushing the transport. The connection
 # generation lets a Core NATS write reject a replacement connection's flush after buffer loss.
 # Header pairs retain their wire order, including interleaved names; JetStream metadata can be

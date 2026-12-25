@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Sourced by run-baseline.sh after the external cluster, the baseline graph and the endpoint graphs
-# are ready. Drives HTTP intake under MODE ACK through every node's listener into two domains that
-# share one host and path, withdraws the peer domain while the primary continues and binds it again,
+# Sourced by run-baseline.sh after the external cluster, the baseline graph and the endpoint graph
+# are ready. Drives HTTP intake under MODE ACK through every node's listener into the endpoint domain,
 # keeps a WebSocket open across the replacement of its source, composes one fault with continuing
 # intake, and judges every route's output against the endpoint client's own ledger of attempts.
 
@@ -13,21 +12,17 @@ source "${script_dir}/recovery-scenario.sh"
 # shellcheck source=node-faults.sh
 source "${script_dir}/node-faults.sh"
 
-# The endpoint domains, the route they share and the entities each places. Both domains install
-# fixtures/endpoints.plexus; the primary also installs fixtures/endpoints-websocket.plexus.
+# The endpoint domain, its host and the entities it places. It installs fixtures/endpoints.plexus and
+# fixtures/endpoints-websocket.plexus.
 endpoints_primary=chaos_edge_primary
-endpoints_peer=chaos_edge_peer
 endpoints_host=chaos-edge.example
 endpoints_http_entities=('RELAY chaos_edge_http' 'EMITTER chaos_edge_http_emitter')
 endpoints_frame_entities=('RELAY chaos_edge_frames' 'EMITTER chaos_edge_frame_emitter')
 
 # The HTTP records and their phases, by record number. The client holds after each boundary until
-# the runner moves it: the peer domain is stopped after `endpoints_withdrawn_after` and started
-# again after `endpoints_reshared_after`; the WebSocket phase runs while the client holds after
+# the runner moves it: the WebSocket phase runs while the client holds after
 # `endpoints_websocket_after`; the fault begins once record `endpoints_fault_after` is accepted.
 endpoints_http_records=400
-endpoints_withdrawn_after=40
-endpoints_reshared_after=80
 endpoints_websocket_after=120
 endpoints_fault_after=160
 # Frames the retained WebSocket sends before its source is replaced and the new connection after it,
@@ -100,31 +95,26 @@ endpoints_placement() {
     rm -f "${placements_file}"
 }
 
-# True when every placed endpoint entity of both domains is owned by OWNER.
+# True when every placed endpoint entity is owned by OWNER.
 endpoints_placed_on() {
     local owner="$1"
     local output_dir="$2"
     endpoints_placement "${endpoints_primary}" "${node_hosts[0]}" "${output_dir}-primary" \
         "${endpoints_http_entities[@]}" "${endpoints_frame_entities[@]}" || return 1
-    endpoints_placement "${endpoints_peer}" "${node_hosts[0]}" "${output_dir}-peer" \
-        "${endpoints_http_entities[@]}" || return 1
-    jq -e -s --arg owner "${owner}" 'map(to_entries[]) | all(.[]; .value.owner == $owner)' \
-        "${output_dir}-primary.json" "${output_dir}-peer.json" >/dev/null
+    jq -e --arg owner "${owner}" 'to_entries | all(.[]; .value.owner == $owner)' \
+        "${output_dir}-primary.json" >/dev/null
 }
 
-# True when, read through HOST, every placed endpoint entity of both domains is owned by a node
-# other than AWAY.
+# True when, read through HOST, every placed endpoint entity is owned by a node other than AWAY.
 endpoints_moved_off() {
     local away="$1"
     local host="$2"
     local output_dir="$3"
     endpoints_placement "${endpoints_primary}" "${host}" "${output_dir}-primary" \
         "${endpoints_http_entities[@]}" "${endpoints_frame_entities[@]}" || return 1
-    endpoints_placement "${endpoints_peer}" "${host}" "${output_dir}-peer" \
-        "${endpoints_http_entities[@]}" || return 1
-    jq -e -s --arg away "${away}" '
-        map(to_entries[]) | all(.[]; (.value.owner | test("^node-[0-9]+$")) and .value.owner != $away)
-    ' "${output_dir}-primary.json" "${output_dir}-peer.json" >/dev/null
+    jq -e --arg away "${away}" '
+        to_entries | all(.[]; (.value.owner | test("^node-[0-9]+$")) and .value.owner != $away)
+    ' "${output_dir}-primary.json" >/dev/null
 }
 
 # The ledgers the endpoint clients write to their logs, as the runner last read them.
@@ -233,7 +223,7 @@ endpoints_outputs_cover() {
 endpoints_output_offsets() {
     local topic offset
     local pairs=()
-    for topic in chaos_edge_primary_http chaos_edge_peer_http chaos_edge_frames; do
+    for topic in chaos_edge_primary_http chaos_edge_frames; do
         offset="$(topic_end_offset "${topic}")" || return 1
         [[ "${offset}" =~ ^[0-9]+$ ]] || return 1
         pairs+=("$(jq -nc --arg topic "${topic}" --argjson offset "${offset}" '{key:$topic,value:$offset}')")
@@ -326,12 +316,11 @@ endpoints_final_boundary() {
     jq -s '
         [.[] | select(.kind == "http_attempt" and .status == 200) | .sequence] | unique | length
     ' "$(endpoints_http_ledger)" >"${case_dir}/accepted-count.txt"
-    local accepted withdrawn
+    local accepted
     accepted="$(<"${case_dir}/accepted-count.txt")"
-    withdrawn=$((endpoints_reshared_after - endpoints_withdrawn_after))
-    jq -n --argjson primary "${accepted}" --argjson peer "$((accepted - withdrawn))" \
+    jq -n --argjson primary "${accepted}" \
         --argjson frames "$((endpoints_retained_frames + endpoints_replacement_frames))" \
-        '{chaos_edge_primary_http:$primary,chaos_edge_peer_http:$peer,chaos_edge_frames:$frames}' \
+        '{chaos_edge_primary_http:$primary,chaos_edge_frames:$frames}' \
         >"${case_dir}/expected-minimum.json"
     wait_for 'endpoint outputs hold every accepted record' "${endpoints_drain_bound}" \
         endpoints_outputs_cover "${case_dir}/expected-minimum.json" \
@@ -339,7 +328,7 @@ endpoints_final_boundary() {
     wait_for 'endpoint outputs stable' 90 endpoints_outputs_stable "${case_dir}/final-outputs.json" \
         || endpoints_fail product 'endpoint outputs did not settle after intake ended'
     local topic count
-    for topic in chaos_edge_primary_http chaos_edge_peer_http chaos_edge_frames; do
+    for topic in chaos_edge_primary_http chaos_edge_frames; do
         count="$(jq -r --arg topic "${topic}" '.[$topic]' "${case_dir}/final-outputs.json")"
         if ((count > 0)); then
             kcat -q -b broker:9092 -C -t "${topic}" -p 0 -o beginning -c "${count}" \
@@ -356,24 +345,18 @@ endpoints_final_boundary() {
 endpoints_verify() {
     local case_dir="$1"
     phase 'endpoints: route verdicts'
-    jq -n --argjson withdrawn "${endpoints_withdrawn_after}" --argjson reshared "${endpoints_reshared_after}" \
-        '{withdrawn_after:$withdrawn,reshared_after:$reshared}' >"${case_dir}/phases.json"
-    local verdict status
-    for verdict in primary peer; do
-        status=0
-        "${script_dir}/verify-endpoint-evidence.sh" http --domain "${verdict}" \
-            --attempts "$(endpoints_http_ledger)" \
-            --input "${artifact_dir}/endpoints/http-input.ndjson" \
-            --output "${artifact_dir}/traffic/chaos_edge_${verdict}_http.ndjson" \
-            --phases "${case_dir}/phases.json" \
-            --result "${case_dir}/verdict-http-${verdict}.json" \
-            >"${case_dir}/verdict-http-${verdict}.txt" 2>&1 || status=$?
-        if ((status == 1)); then
-            recovery_finding "${case_dir}" "$(jq -r '.processor + ": " + (.failures | join("; "))' "${case_dir}/verdict-http-${verdict}.json")"
-        elif ((status != 0)); then
-            endpoints_fail controller "the http ${verdict} verifier could not judge its evidence; see endpoints/verdict-http-${verdict}.txt"
-        fi
-    done
+    local status=0
+    "${script_dir}/verify-endpoint-evidence.sh" http \
+        --attempts "$(endpoints_http_ledger)" \
+        --input "${artifact_dir}/endpoints/http-input.ndjson" \
+        --output "${artifact_dir}/traffic/chaos_edge_primary_http.ndjson" \
+        --result "${case_dir}/verdict-http.json" \
+        >"${case_dir}/verdict-http.txt" 2>&1 || status=$?
+    if ((status == 1)); then
+        recovery_finding "${case_dir}" "$(jq -r '.processor + ": " + (.failures | join("; "))' "${case_dir}/verdict-http.json")"
+    elif ((status != 0)); then
+        endpoints_fail controller 'the http verifier could not judge its evidence; see endpoints/verdict-http.txt'
+    fi
     status=0
     "${script_dir}/verify-endpoint-evidence.sh" websocket \
         --frames "$(endpoints_frames_ledger)" \
@@ -414,9 +397,6 @@ run_endpoints() {
         selection="$(printf '%s, ' "${endpoints_http_entities[@]}" "${endpoints_frame_entities[@]}")"
         endpoints_cli "${endpoints_primary}" "RELOCATE ${selection%, } ONTO NODE ${owner} IGNORE PREFERENCES;" \
             >"${case_dir}/relocate-primary.txt" 2>&1
-        selection="$(printf '%s, ' "${endpoints_http_entities[@]}")"
-        endpoints_cli "${endpoints_peer}" "RELOCATE ${selection%, } ONTO NODE ${owner} IGNORE PREFERENCES;" \
-            >"${case_dir}/relocate-peer.txt" 2>&1
         # The WebSocket connects through another node, so its frames cross the interconnect.
         local host
         for host in "${node_hosts[@]}"; do
@@ -429,20 +409,10 @@ run_endpoints() {
     wait_for "endpoint work on ${owner}" "${endpoints_placement_bound}" \
         endpoints_placed_on "${owner}" "${case_dir}/placement-before"
 
-    phase 'endpoints: shared route'
-    endpoints_hold_after "${endpoints_withdrawn_after}"
-    endpoints_start_clients_http
-    endpoints_reach "${endpoints_withdrawn_after}" 'shared route'
-
-    phase "endpoints: ${endpoints_peer} withdrawn"
-    endpoints_domain_command "${endpoints_peer}" 'STOP;' "${case_dir}/stop-peer.txt"
-    endpoints_hold_after "${endpoints_reshared_after}"
-    endpoints_reach "${endpoints_reshared_after}" 'withdrawn peer route'
-
-    phase "endpoints: ${endpoints_peer} bound again"
-    endpoints_domain_command "${endpoints_peer}" 'START;' "${case_dir}/start-peer.txt"
+    phase 'endpoints: route'
     endpoints_hold_after "${endpoints_websocket_after}"
-    endpoints_reach "${endpoints_websocket_after}" 'route shared again'
+    endpoints_start_clients_http
+    endpoints_reach "${endpoints_websocket_after}" 'route'
 
     phase "endpoints: WebSocket across the replacement of its source on ${websocket_host}"
     endpoints_start_clients_websocket "${websocket_host}:8080"
@@ -518,23 +488,19 @@ run_endpoints() {
         --arg fault_started_at "${endpoints_fault_started_at}" \
         --argjson failover_ms "${endpoints_failover_ms}" \
         --argjson records "${endpoints_http_records}" \
-        --argjson withdrawn_after "${endpoints_withdrawn_after}" \
-        --argjson reshared_after "${endpoints_reshared_after}" \
         --argjson websocket_after "${endpoints_websocket_after}" \
         --argjson fault_after "${endpoints_fault_after}" \
-        --slurpfile primary "${case_dir}/verdict-http-primary.json" \
-        --slurpfile peer "${case_dir}/verdict-http-peer.json" \
+        --slurpfile http "${case_dir}/verdict-http.json" \
         --slurpfile websocket "${case_dir}/verdict-websocket.json" \
         --slurpfile outputs "${case_dir}/final-outputs.json" \
         '{fault: $fault, topology_nodes: $nodes, fault_seconds: (if $fault == "none" then null else $fault_seconds end),
           placement: {owner: $owner, websocket_connection: $websocket_host},
-          domains: {primary: "chaos_edge_primary", peer: "chaos_edge_peer"},
+          domain: "chaos_edge_primary",
           route: {host: "chaos-edge.example", http_path: "/events", websocket_path: "/stream"},
-          phases: {http_records: $records, withdrawn_after: $withdrawn_after, reshared_after: $reshared_after,
-                   websocket_after: $websocket_after, fault_after: $fault_after},
+          phases: {http_records: $records, websocket_after: $websocket_after, fault_after: $fault_after},
           fault_started_at: (if $fault_started_at == "" then null else $fault_started_at end),
           failover_ms: $failover_ms,
           outputs: $outputs[0],
-          verdicts: {http_primary: $primary[0], http_peer: $peer[0], websocket: $websocket[0]}}' \
+          verdicts: {http: $http[0], websocket: $websocket[0]}}' \
         >"${artifact_dir}/results/endpoints-progress.json"
 }

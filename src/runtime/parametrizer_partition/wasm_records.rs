@@ -15,6 +15,8 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+use std::collections::BTreeMap;
+
 use super::*;
 
 impl Runtime {
@@ -45,7 +47,7 @@ impl Runtime {
     }
 
     /// The recovery attempts the branches of `processor`'s units that execute on this node spent,
-    /// in unit and branch order, as this node's views of those units' partitions record them.
+    /// by unit and in branch order, as this node's views of those units' partitions record them.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -54,12 +56,12 @@ impl Runtime {
                       attempts"
         )
     )]
-    pub(crate) fn inspect_wasm_branch_recoveries_for(
+    pub(crate) fn wasm_branch_recoveries_by_unit(
         &self,
         domain: &DomainName,
         processor: &ModelName,
-    ) -> Vec<nervix_interconnect::WasmUnitBranchRecovery> {
-        let mut recoveries = Vec::new();
+    ) -> BTreeMap<Unit, Vec<nervix_models::WasmBranchRecovery>> {
+        let mut recoveries = BTreeMap::new();
         let Some(parametrizer) = self.wasm_processor_parametrizer(domain, processor) else {
             return recoveries;
         };
@@ -89,6 +91,7 @@ impl Runtime {
                 continue;
             };
             let view = service.view.load();
+            let mut branches = Vec::new();
             for (key, entry) in view.decided() {
                 let Some(attempt) = entry
                     .wasm
@@ -97,16 +100,16 @@ impl Runtime {
                 else {
                     continue;
                 };
-                recoveries.push(nervix_interconnect::WasmUnitBranchRecovery {
-                    unit,
-                    recovery: nervix_models::WasmBranchRecovery {
-                        branch: key.fingerprint(),
-                        recovery: attempt.clone(),
-                    },
+                branches.push(nervix_models::WasmBranchRecovery {
+                    branch: key.fingerprint(),
+                    recovery: attempt.clone(),
                 });
             }
+            branches.sort_by_key(|recovery| recovery.branch);
+            if !branches.is_empty() {
+                recoveries.insert(unit, branches);
+            }
         }
-        recoveries.sort_by_key(|recovery| (recovery.unit, recovery.recovery.branch));
         recoveries
     }
 

@@ -128,6 +128,15 @@ impl MovingUnit {
         moving
     }
 
+    /// The unit's parts, over a partition of this node that no owner has published a table for.
+    fn parts(&self) -> ProcessorParts {
+        ProcessorParts::over_test_partition(
+            &self.context.runtime_handle,
+            &self.context.domain,
+            &self.template.owner,
+        )
+    }
+
     /// The unit, as its node's schedule names it.
     fn scheduled(&self) -> DomainNodeUnitRef {
         let owner = &self.template.owner;

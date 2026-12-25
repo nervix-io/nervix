@@ -28,7 +28,9 @@ One live branch can hold the following at each graph node that belongs to the br
 - for WASM processors, an isolated store, the guest's linear memory and one pointer per slot of its
   table, bounded by `MAX MEMORY` and `MAX TABLE ELEMENTS`, charged to the node's `state_read`
   pool and counted in its held memory for as long as the branch's guest lives
-  ([Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node));
+  ([Guest Memory On A Node](wasm-processor-guests.md#guest-memory-on-a-node)), and the guest's
+  newest save, of at most 64 MiB, with the previous one beside it while that one is still being
+  written to disk ([The Save](wasm-state.md#the-save));
 - for inferencers, nothing of the model's own: a node loads one ONNX session of each model, which
   every branch on the node that runs the model runs, and holds it until the last of those branches
   ends. An inferencer declared `WORKING MEMORY RETAINED` keeps its runs' working memory in that
@@ -41,10 +43,10 @@ One live branch can hold the following at each graph node that belongs to the br
 depth depends on arrivals during the system-owned 100 µs window. See the
 [authoritative flush rule and tuning guidance](plexus-overview.md).
 
-For deduplicators, reorderers, correlators, windows, materialized relays and inferencer state
-tensors, the node's `state` holder includes resident state and its in-memory publications.
-Keep the total and the per-step figures in view together. If a window and a correlator both
-retain a row from one 8 MiB input buffer, each shows 8 MiB shared and the total includes 8 MiB
+For deduplicators, reorderers, correlators, windows, materialized relays, inferencer state tensors
+and the saves of WASM guests, the node's `state` holder includes resident state and its in-memory
+publications. Keep the total and the per-step figures in view together. If a window and a correlator
+both retain a row from one 8 MiB input buffer, each shows 8 MiB shared and the total includes 8 MiB
 once. The buffer stays in the total while an older publication still holds it. State stored in
 the embedded database sits outside the held-memory total.
 

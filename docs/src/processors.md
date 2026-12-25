@@ -1312,14 +1312,18 @@ guest's own verdict on the saved bytes reaches this policy, so no module, limit,
 replication failure can erase computation state through it. See
 [Recovering A Rejected Snapshot](wasm-processor-guests.md#recovering-a-rejected-snapshot).
 
-An `ATTACHED` WASM processor, the default, acknowledges an input only after the guest-state
-checkpoint that covers it is on the stable storage of the branch's owner and of every replica the
-schedule assigns the processor; relay fan-out acknowledges the input of a `DETACHED` one upstream.
-A checkpoint that cannot get there negatively acknowledges what it covers and recreates the branch's
-guest from its last completed checkpoint. `DESCRIBE WASM PROCESSOR` summarizes the committed
-binding and, per execution unit, the default state generation, the latest coordinated reset with its
-readiness, the recorded rejected-state recoveries by outcome and the counts of the owner's current
-checkpoint stages.
+An `ATTACHED` WASM processor, the default, acknowledges an input once the guest's state that
+reflects it is saved in the node's memory; relay fan-out acknowledges the input of a `DETACHED` one
+upstream. The replicas and the disk receive the newest state afterwards, as a window's or a
+deduplicator's, so no input waits for a copy and none is refused because one cannot be made. After a
+crash or an owner loss a branch continues from its newest copy, and inputs acknowledged since are
+not sent again; see [Recovery, Replay And
+Duplicates](wasm-processor-guests.md#recovery-replay-and-duplicates). A guest that cannot save
+negatively acknowledges what its callback decided, and the branch's next guest starts from the save
+before it. `DESCRIBE WASM PROCESSOR` summarizes the committed binding and, per execution unit, the
+default state generation, the latest coordinated reset with its readiness, the recorded
+rejected-state recoveries by outcome, the counts of the branches whose copies trail their newest
+save or whose latest save failed, and the published, persisted and replicated revisions.
 
 ### Read guest-state facts from Plexus
 
@@ -1335,20 +1339,22 @@ SHOW WASM PROCESSOR normalize_events STATE LIMIT 100 AFTER '<continuation>' FORM
 ```
 
 Every unit reports its owner and replicas, its default generation, its latest reset with the reset's
-request reference, scope, phase, reason, generation and readiness, and complete counts of its
-selected entries, checkpoint stages and recovery outcomes. Each selected branch with a checkpoint in
-its current lifetime or a recorded recovery has one entry, in branch order, named by a fixed-size
-opaque fingerprint rather than a branch value: its checkpoint's generation, committed and latest
-revision, stage and required and confirmed replica counts, and its recovery's refused generation,
-rejection, request and outcome. Required and confirmed replica counts are shown for checkpoints
-captured on the current owner; a restored checkpoint whose earlier boundary is unknown reports those
-counts as unknown. `LIMIT` bounds the entries of one reply, and a reply that stops early carries a
-continuation that `AFTER` resumes under the same committed schedule. `FORMAT JSONL` writes each
-typed record on its own line, with complete counts in the last record. The command's deadline
-ends the read and leaves any complete records already written available for use.
+request reference, scope, phase, reason, generation and readiness, complete counts of its selected
+entries, of the branches whose copies trail or whose latest save failed, and of recovery outcomes,
+and the newest published, persisted and replicated revisions among the selected branches. Each
+selected branch that runs in its unit or has a recorded recovery has one entry, in branch order,
+named by a fixed-size opaque fingerprint rather than a branch value: its generation, its published
+revision, which is its newest save in the owner's memory, its persisted revision, the
+replicated revision of each assigned replica and whether its latest save failed, and its recovery's
+refused generation, rejection, request and outcome. A revision that does not exist yet, such as that
+of a replica that has not reported to the current owner, is shown as absent. `LIMIT` bounds the
+entries of one reply, and a reply that stops early carries a continuation that `AFTER` resumes under
+the same committed schedule. `FORMAT JSONL` writes each typed record on its own line, with complete
+counts in the last record. The command's deadline ends the read and leaves any complete records
+already written available for use.
 
-Each entry with a checkpoint also carries the guest's own description of that checkpoint: the
-owner restores the committed checkpoint on a scratch instance, asks the guest's
+Each entry of a branch that runs also carries the guest's own description of its state: the owner
+restores the branch's newest save on a scratch instance, asks the guest's
 [`nervix_describe_state`](wasm-processor-guests.md#state-description) export for its sections, and
 discards the instance. The entry reports the generation and revision the render restored and each
 section's name, its fields and their types, and its row count, or the failed render's stage and
@@ -1361,7 +1367,7 @@ guest state branch=40238306d5ebf339fe640ae723e4705c5bb1743e39d0ec207ed8de19fead5
 guest section branch=40238306d5ebf339fe640ae723e4705c5bb1743e39d0ec207ed8de19fead54b1 name=counters rows=1 fields=count U32
 ```
 
-See [Checkpoints And Acknowledgements](wasm-processor-guests.md#checkpoints-and-acknowledgements) and
+See [Saves And Acknowledgements](wasm-processor-guests.md#saves-and-acknowledgements) and
 [WASM State And Recovery](wasm-state.md#observability).
 
 ### Reset guest state from Plexus
@@ -1385,10 +1391,12 @@ schema exactly. A selected branch must already be active; the command does not c
 The selected branch loses its previous guest computation state and starts from the guest's initial
 state. Sibling branches keep their state and continue processing.
 
-The normal client and CLI command path returns success only after the new generation is durable
-and its replacement execution is usable. Repeating the same command execution reference returns
-the retained outcome without creating another generation. A fresh command is a new reset. See
-[Command Completion](command-completion.md) for retry validity and expired references.
+The normal client and CLI command path returns success only after the new generation is committed
+and every fresh guest has started, with its first state saved in its owner's memory. It waits for no
+disk and no replica: a failover before the first copy starts the new lifetime empty too. Repeating
+the same command execution reference returns the retained outcome without creating another
+generation. A fresh command is a new reset. See [Command Completion](command-completion.md) for
+retry validity and expired references.
 
 ## Correlator
 
@@ -1672,9 +1680,10 @@ refused (the value that failed, for a payload read value by value), those of a p
 LIMIT` refused, or the body of an HTTP poll's answer its `ON RESPONSE` arms refuse or cannot read,
 which only an ingestor's own arms receive, and is null otherwise;
 see [Errors Before The Routes](ingestors.md#errors-before-the-routes).
-`error.retry_after` is an optional `DURATION`; a `THROTTLED` rate-limit error fills it with the
-allowance engine's wait for that payload's cost. Its `error.operation_index` names the limiting
-clause from 1. Both fields can be read in an arm's `WHERE` and `SET`.
+`error.retry_after` is an optional `DURATION`. In a `THROTTLED` rate-limit error it gives the
+time the allowance would take to refill enough for the refused payload. Its
+`error.operation_index` names the limiting clause from 1. Both fields can be read in an arm's
+`WHERE` and `SET`.
 `partial_output` is an all-optional view of the failed route output. An arm may also read the
 original `input` (or correlator `left` and `right`; a generator and a window's routes offer none)
 and the exact `relay_state` snapshot. Its `WHERE` and the `SET` of each `SEND TO` read the same

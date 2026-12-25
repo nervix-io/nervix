@@ -489,6 +489,7 @@ fn selecting_unit(branch: ProcessorBranchTask, restore_pending: bool) -> Schedul
         reads,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
         held_rows,
+        told_to_end: CancellationToken::new(),
         task,
     }
 }
