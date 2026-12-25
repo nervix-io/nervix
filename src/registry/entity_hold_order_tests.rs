@@ -1392,7 +1392,9 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
             EntityHoldDrain::RelaysEmptiedEverywhere,
         ),
     };
-    if held.is_empty() {
+    let turn = alteration.moved_ingestor_turn();
+    let drains_before_any_freeze = turn == MovedIngestorTurn::BeforeAnyNodeFreezes;
+    if held.is_empty() && !drains_before_any_freeze {
         assert_eq!(order, EntityHoldOrder::default());
     } else {
         assert_eq!(order.whole(), emptied, "{order:?}");
@@ -1403,8 +1405,6 @@ fn check_move_of_the_same_nodes(alteration: &GeneratedAlteration) {
         &alteration.created,
     ));
     let with_created = with_created.into_iter().collect::<Vec<_>>();
-    let turn = alteration.moved_ingestor_turn();
-    let drains_before_any_freeze = turn == MovedIngestorTurn::BeforeAnyNodeFreezes;
     assert_eq!(
         EntityHoldOrder::plan_move(
             &alteration.schedule,

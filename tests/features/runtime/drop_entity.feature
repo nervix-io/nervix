@@ -1208,13 +1208,15 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
     Given client "operator" is connected to the leader node
     When client "operator" selects domain "{{domain}}"
-    Given relay owner fan-out for domain "{{domain}}" is paused before dispatch
+    # On one node the relay keeps the batch for both emitters. On three, the relay's owner has
+    # handed it on, and the relay keeps one copy for each emitter on that emitter's node.
+    Given emitters of domain "{{domain}}" take nothing from their relays
     When http payload is posted to node "node-1" with host "drop-relay-{{test_id}}.example.com" path "/events"
       """
       [{"id":"one"},{"id":"two"},{"id":"three"}]
       """
-    Then the relay owner fan-out pause for domain "{{domain}}" is reached
-    And the relay holds the drop batch in domain "{{domain}}" at "<held_at>"
+    Then node "<confirming_node>" eventually reports held memory "relays" between 1 and 4095 bytes
+    And node "<observing_node>" eventually reports held memory "relays" between 1 and 4095 bytes
     When within "75s" client "operator" executes these Plexus commands
       """
       BEGIN;
@@ -1237,9 +1239,9 @@ Feature: DROP removes an entity at once, discards what it holds and reports it
       """
 
     Examples:
-      | cluster_size | confirming_node | observing_node | held_at          |
-      | 1            | node-1          | node-1         | the owner        |
-      | 3            | node-2          | node-3         | two remote nodes |
+      | cluster_size | confirming_node | observing_node |
+      | 1            | node-1          | node-1         |
+      | 3            | node-2          | node-3         |
 
   @drop_entity_retained_payloads
   Scenario Outline: An ingestor dropped inside a domain pause discards the payloads it retained for the pause on <cluster_size> nodes

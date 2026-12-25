@@ -215,10 +215,13 @@ Feature: Each branch of a relay holds back only its own senders
       | 1            |
       | 3            |
 
-  # Every producer batch holds four rows of acme and four of globex with 4096-byte ids, so one batch
-  # of each branch is at least 32768 bytes and, with the other fields, at most 36864. The emitter
-  # holds one batch that it took from the relay. What the relay holds beside it is what its reader
-  # has not taken: one batch of each branch, wherever between its owner and its reader it stands.
+  # Every producer batch holds four rows of acme and four of globex with 4096-byte ids, and
+  # MAX BATCH SIZE 1B keeps two of them from joining on their way into the relay. So one batch of
+  # each branch is at least 32768 bytes and, with the other fields, at most 36864. The emitter holds
+  # one batch that it took from the relay. What the relay holds beside it on the reader's node is
+  # what the reader has not taken: one batch of each branch. When that is not the owner's node, the
+  # owner has two of each branch: the one on its way there, which waits for the place the batch
+  # before it still has, and the one that took the place it left.
   Scenario Outline: A relay without CAPACITY holds one batch of each branch, <placement>
     Given HTTP receiver "orders" is running
     And HTTP receiver "orders" answers unscripted requests with "hold response until released"
@@ -236,7 +239,8 @@ Feature: Each branch of a relay holds back only its own senders
       CREATE CLIENT PRODUCER INGESTOR orders_in FROM SCHEMA incoming
         MODE ACK PARALLEL MAX 8 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH EACH 1m MAX BATCH SIZE 1B;
       CREATE HTTP CLIENT orders_api CONFIG { 'endpoint' = '{{http_receiver.orders}}', 'timeout_ms' = 600000 };
       CREATE HTTP REQUEST EMITTER orders_out FROM orders ATTACHED
         TO orders_api METHOD 'POST' PATH '/orders'
@@ -259,8 +263,9 @@ Feature: Each branch of a relay holds back only its own senders
     And producer "orders" submits 8 interleaved rows with 4096-byte ids as batch "fifth"
     And producer "orders" submits 8 interleaved rows with 4096-byte ids as batch "sixth"
     Then HTTP receiver "orders" eventually receives at least 1 request
-    And node "<relay_node>" eventually reports held memory "relays" between 32768 and 36864 bytes
-    And node "<relay_node>" keeps reporting held memory "relays" between 32768 and 36864 bytes for "3s"
+    And node "<relay_node>" eventually reports held memory "relays" between <held_at_least> and <held_at_most> bytes
+    And node "<relay_node>" keeps reporting held memory "relays" between <held_at_least> and <held_at_most> bytes for "3s"
+    And node "<reader_node>" eventually reports held memory "relays" between 32768 and 36864 bytes
     When HTTP receiver "orders" releases its held responses with "respond 200"
     Then batch "first" completes
     And batch "second" completes
@@ -271,16 +276,17 @@ Feature: Each branch of a relay holds back only its own senders
     And node "<relay_node>" eventually reports held memory "relays" between 0 and 0 bytes
 
     Examples:
-      | cluster_size | placement                | relay_node | commands                                                                                                                                                                                     |
-      | 1            | on 1 node                | node-1     | SHOW CLUSTER STATUS;                                                                                                                                                                         |
-      | 3            | read on its owner's node | node-2     | RELOCATE INGESTOR orders_in ONTO NODE node-1 IGNORE PREFERENCES; RELOCATE RELAY orders, EMITTER orders_out ONTO NODE node-2 IGNORE PREFERENCES;                                              |
-      | 3            | read on another node     | node-2     | RELOCATE INGESTOR orders_in ONTO NODE node-1 IGNORE PREFERENCES; RELOCATE RELAY orders ONTO NODE node-2 IGNORE PREFERENCES; RELOCATE EMITTER orders_out ONTO NODE node-3 IGNORE PREFERENCES; |
+      | cluster_size | placement                | relay_node | reader_node | held_at_least | held_at_most | commands                                                                                                                                                                                     |
+      | 1            | on 1 node                | node-1     | node-1      | 32768         | 36864        | SHOW CLUSTER STATUS;                                                                                                                                                                         |
+      | 3            | read on its owner's node | node-2     | node-2      | 32768         | 36864        | RELOCATE INGESTOR orders_in ONTO NODE node-1 IGNORE PREFERENCES; RELOCATE RELAY orders, EMITTER orders_out ONTO NODE node-2 IGNORE PREFERENCES;                                              |
+      | 3            | read on another node     | node-2     | node-3      | 65536         | 73728        | RELOCATE INGESTOR orders_in ONTO NODE node-1 IGNORE PREFERENCES; RELOCATE RELAY orders ONTO NODE node-2 IGNORE PREFERENCES; RELOCATE EMITTER orders_out ONTO NODE node-3 IGNORE PREFERENCES; |
 
   # The first sender takes every place between the relay and its reader, which holds its answer, so
   # the senders after it all wait in line when the reader goes on, and each has more batches behind
-  # the one in line, every one a record of its own. The reader then takes one record in 250 ms, far
-  # longer than a sender needs to bring its next one, so a sender that is passed over was waiting.
-  # globex's sender writes beside them through the same relay to the same reader.
+  # the one in line. MAX BATCH SIZE 1B keeps every record a batch of its own, where FLUSH IMMEDIATE
+  # joins those that wait together. The reader then takes one record in 250 ms, far longer than a
+  # sender needs to bring its next one, so a sender that is passed over was waiting. globex's sender
+  # writes beside them through the same relay to the same reader.
   Scenario Outline: Senders of one key take turns at a busy relay, <placement>
     Given HTTP receiver "orders" is running
     And HTTP receiver "orders" answers unscripted requests with "hold response until released"
@@ -298,23 +304,28 @@ Feature: Each branch of a relay holds back only its own senders
       CREATE CLIENT PRODUCER INGESTOR first_in FROM SCHEMA incoming
         MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH EACH 1m MAX BATCH SIZE 1B;
       CREATE CLIENT PRODUCER INGESTOR small_in FROM SCHEMA incoming
         MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH EACH 1m MAX BATCH SIZE 1B;
       CREATE CLIENT PRODUCER INGESTOR large_in FROM SCHEMA incoming
         MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH EACH 1m MAX BATCH SIZE 1B;
       CREATE CLIENT PRODUCER INGESTOR remote_in FROM SCHEMA incoming
         MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH EACH 1m MAX BATCH SIZE 1B;
       CREATE CLIENT PRODUCER INGESTOR globex_in FROM SCHEMA incoming
         MODE ACK PARALLEL MAX 16 ACK TIMEOUT 5m RETRY POLICY BACKOFF 100ms MAX 1s
         ON QUIESCE SUSPEND TIMESTAMP NOW
-        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant FLUSH IMMEDIATE;
+        TO orders INHERIT ALL PARAMETRIZED BY by_tenant SET tenant = message.tenant
+        FLUSH EACH 1m MAX BATCH SIZE 1B;
       CREATE HTTP CLIENT orders_api CONFIG { 'endpoint' = '{{http_receiver.orders}}', 'timeout_ms' = 600000 };
       CREATE HTTP REQUEST EMITTER orders_out FROM orders ATTACHED
         TO orders_api METHOD 'POST' PATH '/orders'

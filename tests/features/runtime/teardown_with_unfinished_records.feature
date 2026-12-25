@@ -7,9 +7,9 @@ Feature: A processor that still has records to take ends with its server
   sends again whatever did not reach its destination.
 
   # Each reader instance holds one message until it is acknowledged, so every record reaches the
-  # junction as a batch of its own. The branch of acme holds its first record, one more waits in
-  # front of the branch, and the junction holds the third in its hands until that one has moved on.
-  # The fourth and the first record of globex are still in the relay the junction reads.
+  # junction as a batch of its own. The branch of acme holds its first record, and the next three
+  # wait in the branch's three places of the relay the junction reads. The first record of globex
+  # has a branch of its own and goes on beside them.
   #
   # The scenario's nodes stop without a drain, as a server does when its save did not finish. The
   # hold keeps the teardown between removing the domain's plan and ending its processors while acme
@@ -41,7 +41,7 @@ Feature: A processor that still has records to take ends with its server
       CREATE WIRE JSON CODEC reading_codec FROM WIRE SCHEMA reading_wire TO SCHEMA reading;
       CREATE SCHEMA tenant_key ( tenant STRING );
       CREATE PARAMETRIZER by_tenant SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
-      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant;
+      CREATE RELAY readings SCHEMA reading PARAMETRIZED BY by_tenant CAPACITY 3;
       CREATE RELAY passed_readings SCHEMA reading PARAMETRIZED BY by_tenant;
       CREATE RABBITMQ CLIENT broker CONFIG { 'addr' = '{{rabbitmq_addr}}' }
         INGESTOR { 'max_message_size' = 1048576 };

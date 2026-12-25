@@ -1086,9 +1086,10 @@ Feature: Relocating runtime nodes onto a named cluster node
       """
       {"tenant":"acme","transaction_id":"txn-2","amount":11}
       """
-    # The ingestor handed relay inbound five rows by now, and the relay counts a row once it takes it.
-    # While that count stays at the three rows sent before the move, both of these wait at its hold.
-    Then node "node-1" observability metric "nervix_messages_total" with labels eventually equals 5
+    # The ingestor handed relay inbound its fourth row by now, and that row waits at the relay's hold:
+    # the relay counts a row once it takes it, and its count stays at the three rows sent before the
+    # move. While the fourth row waits, the ingestor takes nothing further, so the fifth waits behind it.
+    Then node "node-1" observability metric "nervix_messages_total" with labels eventually equals 4
       """
       domain="{{domain}}"
       target_kind="INGESTOR"
@@ -1097,6 +1098,14 @@ Feature: Relocating runtime nodes onto a named cluster node
       relay="inbound"
       """
     And the ownership handoff commit pause for domain "{{domain}}" is still held after 3 entity gate deadlines
+    And node "node-1" observability metric "nervix_messages_total" with labels eventually equals 4
+      """
+      domain="{{domain}}"
+      target_kind="INGESTOR"
+      target="ingestor_txns"
+      direction="sent"
+      relay="inbound"
+      """
     And node "node-1" observability metric "nervix_messages_total" with labels eventually equals 3
       """
       domain="{{domain}}"

@@ -16,6 +16,8 @@
         reason = "the scenario suite drives every layer from outside the order"
     )
 )]
+// The suite spawns whole nodes, so this crate checks the same nested types as the server's library.
+#![recursion_limit = "512"]
 
 use std::{
     cell::RefCell,
@@ -327,6 +329,7 @@ mod rabbitmq_properties;
 mod redis_tls;
 mod relay_branch_parts;
 mod relay_partitions;
+mod relay_reads;
 mod restarted_voter;
 mod runtime_settings;
 mod schedule_records;
@@ -19765,42 +19768,6 @@ async fn then_owner_relay_fanout_has_finished(world: &mut ScenarioWorld, domain:
     .unwrap_or_else(|error| {
         panic!("relay owner fan-out in domain '{domain}' did not finish: {error}")
     });
-}
-
-#[then(expr = "the relay holds the drop batch in domain {string} at {string}")]
-async fn hold_relay_batch_for_drop(world: &mut ScenarioWorld, domain: String, place: String) {
-    let domain = expand_placeholders(world, &domain);
-    match place.as_str() {
-        // The preceding step observed the owner take the batch and pause before fan-out.
-        "the owner" => {}
-        "two remote nodes" => {
-            let faults = &world.fault_injection;
-            faults.pause_remote_relay_dispatch(domain.clone());
-            faults.pause_relay_before_grant(domain.clone());
-            faults.release_relay_before_grant_pause(&domain);
-            faults.release_owner_relay_fanout_pause(&domain);
-            nervix_primitives::time::timeout(
-                Duration::from_secs(30),
-                faults.wait_for_owner_relay_fanout_completion(&domain),
-            )
-            .await
-            .expect("the owner finished handing the batch to both remote nodes");
-            let admissions = faults
-                .capability_relay_admissions(&domain)
-                .verified("this step armed the pause before the grant above");
-            let mut receipts = Vec::new();
-            for (node, rows, _) in admissions {
-                receipts.push((node.as_str().to_owned(), rows));
-            }
-            receipts.sort_unstable();
-            assert_eq!(
-                receipts,
-                [(String::from("node-2"), 3), (String::from("node-3"), 3)],
-                "both nodes admitted a copy of the three-message batch and still hold it"
-            );
-        }
-        _ => panic!("unknown place to hold the relay batch: {place}"),
-    }
 }
 
 fn emitter_swap_pause_key(

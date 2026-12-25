@@ -50,10 +50,9 @@ Feature: A node counts the batches its graphs hold and shows the total
     Given client "app" is connected to node "<emitter_node>"
     When client "app" opens consumer "output" on emitter "output" expecting fields "id STRING, amount I64, tenant STRING"
     And client "app" opens producer "input" on ingestor "input" expecting fields "id STRING, amount I64, tenant STRING"
-    Given relay owner fan-out for domain "{{domain}}" is paused before dispatch
+    Given relays of domain "{{domain}}" hand nothing on
     When producer "input" submits 8 interleaved rows with 4096-byte ids as batch "held"
-    Then the relay owner fan-out pause for domain "{{domain}}" is reached
-    And node "<relay_node>" eventually reports held memory "relays" between 32768 and 36864 bytes
+    Then node "<relay_node>" eventually reports held memory "relays" between 32768 and 36864 bytes
     And node "<relay_node>" eventually reports held memory "total" between <relay_total_low> and <relay_total_high> bytes
     And node "<emitter_node>" eventually reports held memory "ingest" between 32768 and 36864 bytes
     And node "node-1" eventually reports held memory "ingest" between 32768 and 36864 bytes
@@ -65,7 +64,7 @@ Feature: A node counts the batches its graphs hold and shows the total
     And node "node-1" eventually shows node "<emitter_node>" holding "ingest" between 32768 and 36864 bytes
     And node "node-1" eventually describes every node but "<relay_node>" holding "total" between 32768 and 40959 bytes
     And node "node-1" eventually shows every node but "<relay_node>" holding "total" between 32768 and 40959 bytes
-    When the relay owner fan-out pause for domain "{{domain}}" is released
+    When relays of domain "{{domain}}" hand on what they hold
     Then within "30s" node "<emitter_node>" observability metric "nervix_client_emitter_retained_batches" with labels eventually equals 2
       """
       domain="{{domain}}"
