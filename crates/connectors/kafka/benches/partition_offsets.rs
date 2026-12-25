@@ -5,7 +5,9 @@
 //! mostly repeat a partition; positions spread over as many partitions as there are positions each
 //! name a new one. Both topics repeat throughout.
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::ResultExt as _;
 use nervix_connector::DomainOffsetPosition;
 use nervix_connector_kafka::{earliest_message_offsets, latest_positions};

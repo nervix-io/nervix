@@ -286,9 +286,10 @@ drained-expiry  Branches whose TTL passes several times while they still hold re
                 error event, and every branch expires one TTL after its last record was answered,
                 never earlier (three-node)
 moved-branch  Branches that a partition count change moves to new partitions, and a crash of every
-              node, or of the former partitions' node alone, before the partitions' next regular
-              save, judged by an exact result ledger and by the branches every partition says it
-              holds (one-node, three-node by default)
+              node, after which the last of three starts late, or of the former partitions' node
+              alone, before the partitions' next regular save, judged by an exact result ledger, by
+              the branches every partition says it holds and by the nodes a leader gave up
+              (one-node, three-node by default)
 replaced-owner  A window whose node is paused until another one replaces it, which returns as the
                 replica of its successor and takes over again once that one is lost, judged by an
                 exact result ledger (three-node)

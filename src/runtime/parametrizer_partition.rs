@@ -64,8 +64,9 @@ use nervix_interconnect::{
     BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
     BranchPlaceMode, BranchPublicationRequest, BranchReference, BranchTableEntryWire,
     BranchTablePageRequest, BranchTablePublication, BranchTableStanding, HeldBranchTable,
-    PartitionClaimOutcome, PartitionClaimSubject, PartitionTransitionAnswer, PoolClass,
-    ReleasedBranch, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
+    PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime, PartitionTransitionAnswer,
+    PoolClass, ReleasedBranch, ReleasedKey, RemoteOperationFailure, RemoteOperationSubject,
+    RuntimeStateKind,
 };
 use nervix_models::{
     ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind,
@@ -2649,7 +2650,7 @@ impl Runtime {
         };
         let claim = service.claim_from(holder);
         let outcome = self
-            .request_partition_release(&claim, key)
+            .request_partition_release(&claim, key, PartitionReleaseTime::WorkFinished)
             .await
             .map_err(failed)?;
         match outcome {

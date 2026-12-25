@@ -3,10 +3,10 @@
 //! branch, a reorderer, which holds what it takes for a millisecond and then releases it in order,
 //! and a correlator, whose right batches match every row its left batches left waiting.
 
-use std::{num::NonZeroUsize, time::Duration};
+use std::{hint::black_box, num::NonZeroUsize, time::Duration};
 
 use arch_into::ArchInto as _;
-use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use nervix_primitives::time::Instant;
 use nervix_server::runtime::processor_branch_benchmark::{
     CommandDriverBenchmark, ProcessorBranchBenchmark, ProcessorBranchBenchmarkCase,

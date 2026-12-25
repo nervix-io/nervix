@@ -1,6 +1,8 @@
 //! Criterion throughput of one typed, nullable window argument run.
 
-use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::ResultExt as _;
 use nervix_approx_into::ApproxInto as _;
 use nervix_simd_kernels::{RunValidity, bucket_indices, count_booleans, moments, sum_i64};

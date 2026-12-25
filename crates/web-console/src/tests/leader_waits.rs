@@ -418,7 +418,7 @@ fn the_pages_transfers_learn_of_the_leader_from_the_session() {
         let mut transfer = session.signals.leader.follow();
         transfer.begin_attempt();
         session.told(Leadership::Unknown);
-        let mut waiting = Box::pin(transfer.leader(|| async {
+        let mut waiting = std::pin::pin!(transfer.leader(|| async {
             panic!("an election needs no pause");
         }));
         assert!(waiting.as_mut().now_or_never().is_none());
@@ -436,7 +436,7 @@ fn credentials_that_change_during_the_opening_end_it_at_once() {
         let mut credentials = page.follow();
         let mut silent =
             futures_util::stream::pending::<Result<WebSocketMessage, WebSocketError>>();
-        let mut opening = Box::pin(read_session_opening(
+        let mut opening = std::pin::pin!(read_session_opening(
             &mut silent,
             session.signals,
             &mut credentials,

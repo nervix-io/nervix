@@ -744,14 +744,15 @@ impl Runtime {
         let Some(resource_store) = self.inner.resource_store.load_full() else {
             return Err(Report::new(WasmInstanceError::ResourceStoreDetached));
         };
-        let path = resource_store
-            .resolve_content_path(&id, file)
+        let module = resource_store
+            .resolve_content_file(&id, file)
             .change_context_lazy(|| WasmInstanceError::ResolveFile {
                 processor: processor.clone(),
                 resource: resource.clone(),
                 version: resource_version,
                 file: file.to_string(),
             })?;
+        let path = module.path().to_path_buf();
         let read_failure = || WasmInstanceError::ReadModule {
             processor: processor.clone(),
             resource: resource.clone(),
@@ -761,11 +762,10 @@ impl Runtime {
         // The executor's blocking call, not Tokio's file API, so that a simulated node finishes
         // the read in the step that awaits it.
         let executor = self.executor();
-        let module = path.clone();
         let wasm = executor
             .run_blocking(
                 executor.charge_nothing(nervix_execution::MemoryClass::Bulk),
-                move |_charge, _cancellation| std::fs::read(module),
+                move |_charge, _cancellation| module.read_all(),
             )
             .await
             .change_context_lazy(read_failure)?
