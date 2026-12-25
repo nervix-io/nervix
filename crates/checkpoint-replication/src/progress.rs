@@ -58,6 +58,14 @@ impl ReplicaProgress {
 trait RevisionLedger {
     type Replica;
 
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each look at the replicas reads one replica's revision in the caller-owned \
+                      ledger"
+        )
+    )]
     fn held(&self, replica: &Self::Replica) -> Option<u64>;
 
     #[cfg_attr(
