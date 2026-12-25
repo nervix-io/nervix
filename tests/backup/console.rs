@@ -206,7 +206,7 @@ async fn when_respelled_pending_backup_is_written(
         }}"#
     );
     let written = browser_page(world)
-        .evaluate::<(), bool>(&script, None::<&()>)
+        .evaluate::<bool>(&script, ())
         .await
         .expect("the tab's session storage accepts the record");
     assert!(written, "the tab's session storage did not take the record");
@@ -222,7 +222,7 @@ async fn then_no_pending_backup_is_recorded(world: &mut ScenarioWorld) {
     loop {
         nervix_primitives::task::consume_budget().await;
         let recorded = page
-            .evaluate::<(), Vec<String>>(&script, None::<&()>)
+            .evaluate::<Vec<String>>(&script, ())
             .await
             .expect("the tab's session storage is readable");
         if recorded.is_empty() {

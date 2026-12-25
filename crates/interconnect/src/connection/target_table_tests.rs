@@ -2,8 +2,9 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** Assertions that the peer target table holds every peer registered or published to
-//!   it, however many there are and however their registrations race, and that a replacement, an
-//!   authentication or a restore keeps the targets whose endpoint it leaves unchanged.
+//!   it, however many there are and however their registrations race, that a replacement, an
+//!   authentication or a restore keeps the targets whose endpoint it leaves unchanged, and how long
+//!   an address announced for a peer stands.
 //! - **Depends on.** The production transport state and its target table.
 //! - **Must not know.** Membership, gossip or how the application chooses the peers it publishes.
 
@@ -18,6 +19,8 @@
         reason = "the test harness creates and retires independent production owners"
     )
 )]
+
+use nervix_models::{ClusterNodeIdentity, ClusterNodeIncarnation};
 
 use super::*;
 
@@ -63,6 +66,61 @@ async fn new_and_replaced_targets_start_with_the_last_committed_claim() {
     assert_eq!(replacement.pool.capabilities.record(), Some(claim));
     transport.publish_peer_capabilities(&BTreeMap::new());
     assert!(replacement.pool.capabilities.record().is_none());
+    transport.shutdown(crate::test_teardown_ceiling()).await;
+    fixture
+        .transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+}
+
+#[nervix_primitives::test]
+async fn an_announced_address_stands_as_long_as_the_endpoint_it_was_announced_for() {
+    let fixture = crate::tests::bound_transports_with_options(TransportOptions::default()).await;
+    let transport = &fixture.transport_a;
+    let node = peer(0);
+    let announced = || {
+        let targets = transport.inner.targets.load();
+        let target = targets.get(&node).expect("the peer is registered");
+        *target.pool.announcement.follow().borrow()
+    };
+    let address = |host: u8| SocketAddr::from(([192, 0, 2, host], endpoint(0).port()));
+    let run = |number| ClusterNodeIdentity::new(peer(0), ClusterNodeIncarnation::new(number));
+    transport.note_announced_address(&node, &PeerTarget::new(address(1), "localhost"));
+    transport.register_outbound_target(node.clone(), endpoint(0));
+    assert_eq!(
+        announced(),
+        PeerAddress::Unknown,
+        "an address announced before the peer was registered is not kept"
+    );
+
+    transport.note_reported_address(&run(1), &PeerTarget::new(address(1), "localhost"));
+    transport.note_reported_address(&run(2), &PeerTarget::new(address(3), "elsewhere"));
+    transport.note_announced_address(&node, &PeerTarget::new(address(3), "elsewhere"));
+    assert_eq!(
+        announced(),
+        PeerAddress::Reported {
+            run: run(1).incarnation(),
+            address: address(1)
+        },
+        "an address of another endpoint says nothing about this one"
+    );
+    transport.note_announced_address(&node, &PeerTarget::new(address(2), "localhost"));
+    assert_eq!(announced(), PeerAddress::Announced(address(2)));
+
+    transport.replace_outbound_targets(&BTreeMap::from([(node.clone(), endpoint(0))]));
+    transport.inner.install_outbound_target(
+        node.clone(),
+        endpoint(0),
+        OutboundDial::Authenticated(address(4)),
+    );
+    transport
+        .replace_tls(fixture.reissued_tls_a())
+        .await
+        .expect("credentials of the same identity are accepted");
+    assert_eq!(announced(), PeerAddress::Announced(address(2)));
+
+    transport.register_outbound_target(node.clone(), endpoint(1));
+    assert_eq!(announced(), PeerAddress::Unknown);
     transport.shutdown(crate::test_teardown_ceiling()).await;
     fixture
         .transport_b

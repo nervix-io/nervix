@@ -282,9 +282,7 @@ pub const POSTGRES_STORE_ENCODINGS: StoreEncodings = {
         ),
         ScalarEncoding::new(
             S::Decimal,
-            E::Rejected {
-                reason: "a PostgreSQL emitter writes no DECIMAL",
-            },
+            E::narrowed("numeric", StorePrecision::DestinationDecimal),
         ),
     ];
     StoreEncodings::new(SCALARS, "native PostgreSQL array", SCALARS)

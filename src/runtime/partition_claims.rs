@@ -2124,14 +2124,15 @@ mod tests {
             let mut failure = Some(failure);
             let attempts = AtomicU64::new(0);
             let ended = CancellationToken::new();
-            let mut step = Box::pin(runtime.until_partition_step(&domain, &entity, &ended, || {
-                attempts.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(match failure.take() {
-                    Some(failure) => Err(Report::new(failure)
-                        .attach_printable(nervix_interconnect::RetryEnd::MemberLeft)),
-                    None => Ok(()),
-                })
-            }));
+            let mut step =
+                std::pin::pin!(runtime.until_partition_step(&domain, &entity, &ended, || {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(match failure.take() {
+                        Some(failure) => Err(Report::new(failure)
+                            .attach_printable(nervix_interconnect::RetryEnd::MemberLeft)),
+                        None => Ok(()),
+                    })
+                }));
             assert!(
                 step.as_mut().now_or_never().is_none(),
                 "the step waits while the owner is away: {step_name}"
@@ -2186,18 +2187,19 @@ mod tests {
         let attempts = AtomicU64::new(0);
         let ended = CancellationToken::new();
         place_holder_on("node-2");
-        let mut step = Box::pin(runtime.until_partition_step(&domain, &entity, &ended, || {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            std::future::ready(Err::<(), _>(Report::new(PartitionClaimError::Refused {
-                entity: entity.clone(),
-                unit: HOLDER,
-                failure: RemoteOperationFailure::not_ready(RemoteOperationSubject::entity(
-                    &domain,
-                    ModelKind::Relay,
-                    entity.identifier.clone(),
-                )),
-            })))
-        }));
+        let mut step =
+            std::pin::pin!(runtime.until_partition_step(&domain, &entity, &ended, || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err::<(), _>(Report::new(PartitionClaimError::Refused {
+                    entity: entity.clone(),
+                    unit: HOLDER,
+                    failure: RemoteOperationFailure::not_ready(RemoteOperationSubject::entity(
+                        &domain,
+                        ModelKind::Relay,
+                        entity.identifier.clone(),
+                    )),
+                })))
+            }));
         assert!(
             step.as_mut().now_or_never().is_none(),
             "the refused step waits for the holder's owner"
