@@ -233,6 +233,9 @@ pub struct ClientProducerDescription {
     /// The number of STARTs the domain had committed when the producer attached.
     pub generation: u64,
     pub contract: ClientEndpointContract,
+    /// The archive writes the policy before the link's root so the opening description does not
+    /// set the minimum size of every other producer reply.
+    #[rkyv(with = rkyv::with::AsBox)]
     pub policy: ClientProducerPolicy,
     pub grant: ClientProducerGrant,
     pub admission: ClientProducerAdmission,

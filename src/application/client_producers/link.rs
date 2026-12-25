@@ -244,6 +244,13 @@ pub(super) enum ClientProducerLinkEvent {
 impl ClientProducerLinkEvent {
     /// The root holds a part's first row. Reserve its maximum alignment padding before placing
     /// any further archived rows in the frame.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "a row result frame holds its first row in the aligned archive root"
+        )
+    )]
     const ROWS_ENVELOPE_BYTES: usize = size_of::<ArchivedClientProducerLinkEvent>()
         + align_of::<ArchivedClientProducerLinkEvent>()
         - 1;

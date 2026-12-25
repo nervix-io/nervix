@@ -38,6 +38,13 @@ struct RowState {
 }
 
 impl RowState {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "each row share count reserves its maximum value for terminal rejection"
+        )
+    )]
     const REJECTED: usize = usize::MAX;
 
     fn new() -> Self {

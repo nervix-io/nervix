@@ -23,7 +23,7 @@ const INVALID_ENTRIES: &str = "consecutive results for distinct rows in order wi
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "session.fbs encodes a SubmissionRowsPart envelope within 256 bytes; the +                  maximum-size part test checks this bound"
+        reason = "the maximum-size part test checks the 256-byte FlatBuffers reply envelope"
     )
 )]
 const ENVELOPE_BYTES: usize = 256;
@@ -32,7 +32,7 @@ const ENVELOPE_BYTES: usize = 256;
     nervix_lint,
     nervix::constant(
         fixed,
-        reason = "the FlatBuffers row outcome layout uses at most 64 bytes of overhead per +                  entry beside its diagnostic; the maximum-size part test checks this bound"
+        reason = "the largest row outcome test checks the 64-byte overhead beside its diagnostic"
     )
 )]
 const ENTRY_OVERHEAD_BYTES: usize = 64;

@@ -710,6 +710,13 @@ impl AckCompletion {
 }
 
 impl AckHandle {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::constant(
+            fixed,
+            reason = "the root share count reserves its maximum value for terminal rejection"
+        )
+    )]
     const REJECTED_ROOT: usize = usize::MAX;
 
     fn pending(word: usize) -> bool {
