@@ -6205,6 +6205,11 @@ test-chaos-held-rows:
 test-chaos-relocated-chain:
     exec bash scripts/chaos/tests/relocated-chain-self-test.sh
 
+# Run the moved-timers option checks, its load generator, its expected results, its count of the
+# windows that fell due during a move and its strict verdict without the other external harness checks.
+test-chaos-moved-timers:
+    exec bash scripts/chaos/tests/moved-timers-self-test.sh
+
 # Run the credential-renewal option checks, its in-place file replacement, its certificate probe
 # against local TLS 1.3 servers that ask for a client certificate, and its verdict over passing,
 # symptomatic and unjudgeable evidence, without the other external harness checks or Docker.
@@ -6235,6 +6240,12 @@ test-chaos-moved-partition:
 # it reads and its strict verdict without the other external harness checks.
 test-chaos-moved-rows:
     exec bash scripts/chaos/tests/moved-rows-self-test.sh
+
+# Run the interrupted-copy option checks, its record generator, the parts it gives the nodes, how it
+# reads what a node received, which cuts count and its strict verdict without the other external
+# harness checks.
+test-chaos-interrupted-copy:
+    exec bash scripts/chaos/tests/interrupted-copy-self-test.sh
 
 # Run the traded-keys option checks, its record generator, its expected pairs, the end of a change it
 # reads and its strict verdict without the other external harness checks.

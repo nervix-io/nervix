@@ -3,8 +3,9 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests and Shuttle checks of a unit's two step lanes, of the input of a
-//!   branch a step is changing, of the branches an expiry or an eviction selects or passes over,
-//!   and of a stop that finds the unit asking about the branch of a batch.
+//!   branch a step is changing or that a later lifetime of its key replaces, of the branches an
+//!   expiry or an eviction selects or passes over, of how a removed branch is told to stop, and of a
+//!   stop that finds the unit asking about the branch of a batch.
 //! - **Depends on.** The production step owner, the processor dispatch path and the runtime's test
 //!   fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -35,7 +36,7 @@ use crate::{
             ClaimProgress, HolderKeyRequest, HolderStep, HolderStepStart, ProcessorPartitionMoves,
             ReleasedProcessorBranch, begin_holder_step, finish_forget,
         },
-        test_fixtures::{holder_start, inherited_tenant_key},
+        test_fixtures::{holder_start, inherited_tenant_key, schedule_parametrizer},
     },
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
@@ -66,8 +67,8 @@ struct HeldBranch {
     task: ProcessorBranchTask,
     /// Each batch the branch took, in order.
     took: mpsc::Receiver<RelayRecordBatch>,
-    /// Fires when the branch is told to stop.
-    told_to_stop: oneshot::Receiver<()>,
+    /// Fires when the branch is told to stop, and says how.
+    told_to_stop: oneshot::Receiver<ProcessorBranchStopMode>,
     /// Lets the branch end once it was told to stop.
     may_end: oneshot::Sender<()>,
 }
@@ -88,11 +89,11 @@ fn held_branch() -> HeldBranch {
                     let Some(command) = command else {
                         return;
                     };
-                    let ProcessorBranchCommand::Stop(_) = command else {
+                    let ProcessorBranchCommand::Stop(mode) = command else {
                         panic!("a test branch is only ever told to stop");
                     };
                     stopping
-                        .send(())
+                        .send(mode)
                         .means_peer_left("test observer of a branch's stop");
                     end.await.discarded(
                         "a stopped test branch ends once the test lets it or no longer holds it",
@@ -322,7 +323,7 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
         domain: &domain,
         template: &template,
         domain_clock: &domain_clock,
-        held_rows: &continuing_held_rows(),
+        course: &course_that_runs_on(),
         told_to_end: &CancellationToken::new(),
         stop: &stop,
     };
@@ -346,14 +347,15 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
     assert_eq!(took.key, beta, "beta takes its own batch");
 
     let input = batch_for(&runtime, &domain, &alpha);
-    let DispatchedInput::Changing(held) = dispatch_processor_node_input_beside_builds(
-        &dispatch,
-        &mut instances,
-        input.relay,
-        input.batch,
-        input.work,
-    )
-    .await
+    let DispatchedInput::Held(HeldInput::Changing(held)) =
+        dispatch_processor_node_input_beside_builds(
+            &dispatch,
+            &mut instances,
+            input.relay,
+            input.batch,
+            input.work,
+        )
+        .await
     else {
         panic!("alpha's batch waits for the step stopping alpha");
     };
@@ -381,6 +383,218 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
     assert!(
         alpha_took.recv().await.is_none(),
         "alpha ended without taking the batch held for it"
+    );
+}
+
+/// The owner of a key's partition began a later lifetime of the key while the unit still runs the
+/// key's branch of an earlier one. That branch can have a result left to send, so the unit stops it
+/// as a step beside whatever else it answers. The batch of the later lifetime waits for the step,
+/// and then begins the branch of its own lifetime.
+#[nervix_primitives::test]
+async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_one_stops() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    schedule_parametrizer(&runtime, &domain);
+    let domain_clock = runtime
+        .bind_domain_clock(&domain)
+        .assured("the fixture installs a running unpaced clock");
+    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+    let acme = string_branch_key("tenant", "acme");
+    let _partition = runtime.install_test_branch_partition(
+        &domain,
+        &named("by_tenant"),
+        Unit::SINGLE,
+        named("node-1"),
+        acme.clone().map(|key| (key, 2)),
+    );
+    let template = Arc::new(BranchTemplate {
+        parametrizer: Some(named("by_tenant")),
+        ..junction_branch_template("route_orders", "orders")
+    });
+    let HeldBranch {
+        task,
+        mut took,
+        told_to_stop,
+        may_end,
+    } = held_branch();
+    let mut instances = ProcessorBranches::new();
+    drop(instances.insert_restored(acme.clone(), just_now(), 1, ProcessorBranchSlot::Live(task)));
+    let mut steps = UnitSteps::new();
+    // No owner runs here that could answer the unit, so its node's own table tells it the lifetime
+    // of a batch, as it tells a unit that is stopping.
+    let (_domain, stop) = watch::channel(true);
+    let course = course_that_runs_on();
+    let dispatch = ProcessorNodeDispatchContext {
+        runtime_handle: &runtime,
+        domain: &domain,
+        template: &template,
+        domain_clock: &domain_clock,
+        course: &course,
+        told_to_end: &CancellationToken::new(),
+        stop: &stop,
+    };
+
+    let input = batch_for(&runtime, &domain, &acme);
+    let DispatchedInput::Held(held) = dispatch_processor_node_input_beside_builds(
+        &dispatch,
+        &mut instances,
+        input.relay,
+        input.batch,
+        input.work,
+    )
+    .await
+    else {
+        panic!("the batch waits for the branch of the earlier lifetime to stop");
+    };
+    assert!(
+        matches!(held, HeldInput::Replacing(_)),
+        "no step is changing the branch yet"
+    );
+    let input = held
+        .park(&context, &template, &mut instances, &mut steps)
+        .input;
+    assert!(
+        steps.branch_step_runs(),
+        "the unit stops the branch beside its other work"
+    );
+    timeout(WAIT, told_to_stop)
+        .await
+        .assured("the step tells the branch to stop at once")
+        .assured("the branch reports being told to stop");
+
+    let DispatchedInput::Held(held) = dispatch_processor_node_input_beside_builds(
+        &dispatch,
+        &mut instances,
+        input.relay,
+        input.batch,
+        input.work,
+    )
+    .await
+    else {
+        panic!("the batch waits as long as the branch is stopping");
+    };
+    assert!(
+        matches!(held, HeldInput::Changing(_)),
+        "the step is changing the branch"
+    );
+    let input = held
+        .park(&context, &template, &mut instances, &mut steps)
+        .input;
+
+    may_end.send(()).assured("the branch waits to end");
+    let Some(StepDone::Stopped(stopped)) = timeout(WAIT, steps.next_done())
+        .await
+        .assured("the step ends once the branch has ended")
+    else {
+        panic!("the removal of a branch reports that it stopped");
+    };
+    finish_branch_stops(&context, &template, &mut instances, stopped);
+    assert!(
+        took.recv().await.is_none(),
+        "the earlier lifetime ended without taking the batch"
+    );
+
+    let dispatched = dispatch_processor_node_input_beside_builds(
+        &dispatch,
+        &mut instances,
+        input.relay,
+        input.batch,
+        input.work,
+    )
+    .await;
+    assert!(
+        matches!(dispatched, DispatchedInput::Done),
+        "nothing holds the batch once the branch has ended"
+    );
+    assert_eq!(
+        instances.incarnation_of(&acme),
+        Some(2),
+        "the batch began the branch of its own lifetime"
+    );
+    assert!(
+        instances
+            .get(&acme)
+            .assured("the unit holds the branch the batch began")
+            .live()
+            .is_some(),
+        "the branch of the later lifetime runs"
+    );
+}
+
+/// A restore continued two windows from copies that were published while their branches ran, and the
+/// partition's list names one of the branches. When the partition removes both, that one may send a
+/// result it left. The other had ended before its copy was read, so it is told to send nothing, and
+/// it counts as lost.
+#[nervix_primitives::test]
+async fn a_removed_branch_that_no_list_named_is_told_to_send_nothing() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    schedule_parametrizer(&runtime, &domain);
+    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+    let template = tenant_junction(None);
+    let by_tenant = named("by_tenant");
+    let acme = string_branch_key("tenant", "acme");
+    let globex = string_branch_key("tenant", "globex");
+    let _partition = runtime.install_test_branch_partition(
+        &domain,
+        &by_tenant,
+        Unit::SINGLE,
+        named("node-1"),
+        acme.clone().map(|key| (key, 1)),
+    );
+    let mut listed = held_branch();
+    let mut unlisted = held_branch();
+    let mut instances = ProcessorBranches::new();
+    listed.task.continued_copy = Some(ContinuedCopy::window());
+    unlisted.task.continued_copy = Some(ContinuedCopy::window());
+    for (key, task) in [(&acme, listed.task), (&globex, unlisted.task)] {
+        drop(instances.insert_restored(
+            key.clone(),
+            just_now(),
+            1,
+            ProcessorBranchSlot::Live(task),
+        ));
+    }
+    let confirmation = ListConfirmation::without_restored_branches();
+    let lists = UnitBranchLists::new(&runtime, &domain, &by_tenant, None, &confirmation);
+    assert!(
+        lists.confirm(&instances),
+        "one branch still waits for a list that names it"
+    );
+
+    let mut steps = UnitSteps::new();
+    let lost = begin_owner_removals(
+        &context,
+        &template,
+        [acme, globex],
+        &mut instances,
+        &mut steps,
+    );
+    assert_eq!(lost, 1, "the rows of the copy that no list names are lost");
+    let mut told = Vec::new();
+    for (told_to_stop, may_end) in [
+        (listed.told_to_stop, listed.may_end),
+        (unlisted.told_to_stop, unlisted.may_end),
+    ] {
+        nervix_primitives::task::consume_budget().await;
+        let mode = timeout(WAIT, told_to_stop)
+            .await
+            .assured("the step stops one branch after the other")
+            .assured("the branch reports being told to stop");
+        told.push(mode);
+        may_end.send(()).assured("the branch waits to end");
+    }
+    assert!(
+        matches!(
+            told.as_slice(),
+            [
+                ProcessorBranchStopMode::Evict,
+                ProcessorBranchStopMode::Forget
+            ]
+        ),
+        "the listed branch may send what it owes, the other one nothing: {told:?}"
     );
 }
 
@@ -1121,7 +1335,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
 #[cfg(feature = "shuttle")]
 mod shuttle_checks {
     use super::*;
-    use crate::{runtime::test_fixtures::schedule_parametrizer, runtime_ack::AckOutcome};
+    use crate::runtime_ack::AckOutcome;
 
     /// The loop hands a branch an expiry stops to the expiry's step and goes on dispatching input
     /// while the step stops that branch. Whenever the branch ends relative to that input, it takes
@@ -1189,7 +1403,7 @@ mod shuttle_checks {
                     domain: &domain,
                     template: &template,
                     domain_clock: &domain_clock,
-                    held_rows: &continuing_held_rows(),
+                    course: &course_that_runs_on(),
                     told_to_end: &CancellationToken::new(),
                     stop: &stop,
                 };
@@ -1207,14 +1421,15 @@ mod shuttle_checks {
                     "beta's batch reaches beta while alpha stops"
                 );
                 let input = batch_for(&runtime, &domain, &alpha);
-                let DispatchedInput::Changing(held) = dispatch_processor_node_input_beside_builds(
-                    &dispatch,
-                    &mut instances,
-                    input.relay,
-                    input.batch,
-                    input.work,
-                )
-                .await
+                let DispatchedInput::Held(HeldInput::Changing(held)) =
+                    dispatch_processor_node_input_beside_builds(
+                        &dispatch,
+                        &mut instances,
+                        input.relay,
+                        input.batch,
+                        input.work,
+                    )
+                    .await
                 else {
                     panic!("alpha's batch waits for the step stopping alpha");
                 };
@@ -1324,7 +1539,7 @@ mod shuttle_checks {
                 domain: &domain,
                 template: &template,
                 domain_clock: &domain_clock,
-                held_rows: &continuing_held_rows(),
+                course: &course_that_runs_on(),
                 told_to_end: &CancellationToken::new(),
                 stop: &stop,
             },
