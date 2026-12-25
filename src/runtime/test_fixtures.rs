@@ -930,11 +930,13 @@ pub(super) fn apply_test_domain_status(
 /// unit's state for the next owner.
 pub(super) struct TestUnitFreeze {
     state: Arc<OwnershipHandoffFreezeState>,
+    watch: OwnershipHandoffFreezeWatch,
     holder: nervix_models::CoordinationIdentity,
 }
 
 impl TestUnitFreeze {
     pub(super) fn of(runtime: &super::Runtime, unit: DomainNodeUnitRef) -> Self {
+        let watch = OwnershipHandoffFreezeWatch::for_unit(runtime, unit.clone());
         let state = runtime
             .inner
             .frozen_ownership_handoff_entities
@@ -943,7 +945,26 @@ impl TestUnitFreeze {
             .clone();
         let holder = nervix_models::CoordinationIdentity::new(named("coordinator"), 1, 1);
         state.insert(holder.clone());
-        Self { state, holder }
+        Self {
+            state,
+            watch,
+            holder,
+        }
+    }
+
+    /// What the holder asks the unit for as it captures the unit's state.
+    pub(super) fn checkpoint(&self) -> UnitCheckpointPurpose {
+        UnitCheckpointPurpose::OwnershipHandoff {
+            coordination: self.holder.clone(),
+        }
+    }
+
+    /// Begins to hand the unit's branches over to the holder, as the unit does once the holder
+    /// asked for its checkpoint.
+    pub(super) fn begin_hand_over(&self) -> HandOver {
+        self.watch
+            .begin_hand_over(&self.holder)
+            .assured("the holder freezes the unit until its freeze is lifted")
     }
 
     /// Lifts the freeze, as the end of the move does whether it completed or was called off.
@@ -1943,6 +1964,7 @@ fn install_test_execution(
 pub(super) struct FreezingMove {
     coordination: CoordinationIdentity,
     freeze: Arc<OwnershipHandoffFreezeState>,
+    watch: OwnershipHandoffFreezeWatch,
 }
 
 impl FreezingMove {
@@ -1969,7 +1991,23 @@ impl FreezingMove {
         Some(Self {
             coordination,
             freeze,
+            watch: OwnershipHandoffFreezeWatch::for_unit(runtime, unit.clone()),
         })
+    }
+
+    /// What the move asks the unit for as it captures the unit's state.
+    pub(super) fn checkpoint(&self) -> UnitCheckpointPurpose {
+        UnitCheckpointPurpose::OwnershipHandoff {
+            coordination: self.coordination.clone(),
+        }
+    }
+
+    /// Begins to hand the unit's branches over to the move, as the unit does once the move asked
+    /// for its checkpoint.
+    pub(super) fn begin_hand_over(&self) -> HandOver {
+        self.watch
+            .begin_hand_over(&self.coordination)
+            .assured("the move freezes the unit until it ends")
     }
 
     /// Gives the move up, so the unit goes on where it is.

@@ -1652,6 +1652,7 @@ mod beside_a_waiting_batch {
                 FixtureExecution, FixtureFlush, FixtureProcessor, ProcessorBranchFixture,
             },
             processor_state_inspection::{BranchStateRead, read_branch_state},
+            test_fixtures::TestUnitFreeze,
         },
         runtime_ack::{AckCompletion, AckOutcome},
     };
@@ -1724,6 +1725,14 @@ mod beside_a_waiting_batch {
             },
         );
         (batch, completions)
+    }
+
+    /// Freezes the unit of the fixture's branch, whose processor is of kind `kind`, as a planned move
+    /// does.
+    fn freeze(fixture: &ProcessorBranchFixture, kind: ModelKind) -> TestUnitFreeze {
+        let processor = NodeRef::new(kind, &fixture.processor);
+        let unit = DomainNodeUnitRef::single(processor.in_domain(&fixture.domain));
+        TestUnitFreeze::of(&fixture.runtime, unit)
     }
 
     async fn checkpoint(
@@ -1833,7 +1842,9 @@ mod beside_a_waiting_batch {
             fixture.batch(0, 2, |row| 10 - row, AckSet::empty),
         )
         .await;
-        let mut answer = checkpoint(&fixture, ProcessorCheckpointPurpose::OwnershipHandoff).await;
+        let freeze = freeze(&fixture, ModelKind::Reorderer);
+        let handed_over = ProcessorCheckpointPurpose::OwnershipHandoff(freeze.begin_hand_over());
+        let mut answer = checkpoint(&fixture, handed_over).await;
         timeout(MEANWHILE, &mut answer)
             .await
             .expect_err("a move's checkpoint waits for the batch in hand");
@@ -1869,6 +1880,7 @@ mod beside_a_waiting_batch {
             .load();
         assert_ne!(published.revision, 0, "the checkpoint publishes");
         assert!(published.value.is_none(), "the move carries no row");
+        freeze.lift();
         fixture
             .stop(
                 ProcessorBranchStopMode::Evict,

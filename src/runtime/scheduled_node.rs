@@ -244,7 +244,7 @@ impl ScheduledNodeTask {
 
     pub(super) async fn checkpoint_via(
         commands: &mpsc::Sender<ProcessorNodeCommand>,
-        purpose: ProcessorCheckpointPurpose,
+        purpose: UnitCheckpointPurpose,
     ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
         let (response, receiver) = oneshot::channel();
         commands

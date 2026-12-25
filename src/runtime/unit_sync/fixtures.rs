@@ -41,9 +41,7 @@ use crate::{
     runtime::{
         AckOutcome, AckSet, OwnerEntry, RelayRecordBatch, ReplicatedKafkaOffsetState,
         ReplicatedMaterializedRelayState, Runtime, RuntimeEnvironment, RuntimeSettings,
-        RuntimeStateKind, RuntimeStatePlacement, RuntimeStateStore, named,
-        processor_branch_task::ProcessorCheckpointPurpose,
-        scheduled_model,
+        RuntimeStateKind, RuntimeStatePlacement, RuntimeStateStore, named, scheduled_model,
         scheduled_node::ScheduledNodeTask,
         state_replication::routing::ReplicatedState,
         test_fixtures::{FreezingMove, attach_loopback_cluster_over, end_test_domain_stop},
@@ -335,13 +333,10 @@ impl SyncedServer {
     }
 
     /// Have the branches of the processor unit `unit` leave what they hold ready for its next owner,
-    /// as a planned move does once it has frozen the unit.
-    pub(super) async fn hand_over(&self, unit: &NodeUnitRef) {
+    /// as `planned` does once it has frozen the unit.
+    pub(super) async fn hand_over(&self, unit: &NodeUnitRef, planned: &FreezingMove) {
         let commands = self.with_processor(unit, |processor| processor.commands.clone());
-        let handed_over = ScheduledNodeTask::checkpoint_via(
-            &commands,
-            ProcessorCheckpointPurpose::OwnershipHandoff,
-        );
+        let handed_over = ScheduledNodeTask::checkpoint_via(&commands, planned.checkpoint());
         timeout(WAIT, handed_over)
             .await
             .assured("the unit answers the move in time")

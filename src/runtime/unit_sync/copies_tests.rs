@@ -19,7 +19,8 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::DomainOffsetPosition;
 use nervix_execution::Cancellation;
 use nervix_interconnect::{
-    RemoteOperationFailure, RemoteOperationSubject, Transport, domain_sync::UnitCopyMarks,
+    OfferedCheckpoint, RemoteOperationFailure, RemoteOperationSubject, StateCheckpointAvailable,
+    Transport, domain_sync::UnitCopyMarks,
 };
 use nervix_models::{
     CheckpointLineage, CoordinationIdentity, ModelKind, NodeEndpoint, SchemaFingerprint, Unit,
@@ -107,6 +108,18 @@ impl FollowedReadings {
 impl Drop for FollowedReadings {
     fn drop(&mut self) {
         self.following.abort();
+    }
+}
+
+/// Wait until the replica has finished more rounds of copying than it does unless it repeats one.
+async fn until_rounds_repeat(copies: &UnitCopies) {
+    let mut rounds = copies.rounds.subscribe();
+    for _ in 0..REPEATED_ROUNDS {
+        nervix_primitives::task::consume_budget().await;
+        timeout(WAIT, rounds.changed())
+            .await
+            .assured("the replica repeats the round in time")
+            .assured("the test holds what reports the rounds");
     }
 }
 
@@ -376,15 +389,33 @@ async fn a_round_that_failed_is_repeated_however_rarely_owners_offer_their_state
     let mut readings = server.follow(copied.unit(), server.marks(copied, 5), false);
     assert_eq!(readings.next().await, UnitCopyStatus::Behind);
 
-    let copies = server.unit_copies(&copied.unit());
-    let mut rounds = copies.rounds.subscribe();
-    for _ in 0..REPEATED_ROUNDS {
-        nervix_primitives::task::consume_budget().await;
-        timeout(WAIT, rounds.changed())
-            .await
-            .assured("the replica repeats the round in time")
-            .assured("the test holds what reports the rounds");
-    }
+    until_rounds_repeat(&server.unit_copies(&copied.unit())).await;
+    assert!(readings.stays().await, "no round brought the copy");
+    owner.shutdown(test_teardown_ceiling()).await;
+}
+
+/// A server that was cut off while another one took its unit over can still offer its copy once it
+/// is back. The replica declines that offer, which says nothing about the unit's owner of today: a
+/// sync still has the replica ask that owner, and ask again for as long as a round fails.
+#[nervix_primitives::test]
+async fn a_former_owners_late_offer_keeps_no_copy_from_catching_up() {
+    let server = SyncedServer::start_with_hourly_offers(REPLICA).await;
+    let owner = server.joined_by_refusing_owner().await;
+    server.install(&[REPLICA]).await;
+    let copied = CopiedInMemory::Rows;
+    let marks = server.marks(copied, 5);
+    let placement = server.placement(&copied.unit(), copied.kind());
+    server.runtime.handle_state_checkpoint_available(
+        &named("node-3"),
+        StateCheckpointAvailable {
+            placement: placement.to_remote(),
+            checkpoint: OfferedCheckpoint::Revision(marks.states[0].revision),
+        },
+    );
+
+    let mut readings = server.follow(copied.unit(), marks, false);
+    assert_eq!(readings.next().await, UnitCopyStatus::Behind);
+    until_rounds_repeat(&server.unit_copies(&copied.unit())).await;
     assert!(readings.stays().await, "no round brought the copy");
     owner.shutdown(test_teardown_ceiling()).await;
 }

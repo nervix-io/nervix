@@ -2757,10 +2757,10 @@ test_target = "lib"
 [[target]]
 case_timeout_seconds = 10
 corpus = "src/runtime/__fuzz__/runtime__entity_gate__tests__bolero_freeze_sequences_publish_exact_coordination_owners/corpus"
-domain_version = 2
+domain_version = 3
 features = []
 id = "entity-freeze-transitions"
-invariant = "Every engagement, copy and release publishes exactly the moves that freeze a unit and which of them copied its state, a copy is recorded only for a move that still freezes the unit, and every retained watch sees that publication."
+invariant = "Every engagement, copy and release publishes exactly the moves that freeze a unit and which of them copied its state, a copy is recorded only for a move that still freezes the unit, a hand-over begins only for such a move, keeps the unit frozen until it ends and is wanted for as long as its move freezes the unit, and every retained watch sees that publication."
 manifest = "Cargo.toml"
 max_input_bytes = 64
 package = "nervix-server"

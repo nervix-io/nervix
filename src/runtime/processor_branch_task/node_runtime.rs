@@ -1201,9 +1201,10 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         nervix::lifecycle_call,
                         "the explicit checkpoint command captures the retained branch generations",
                         start_checkpoint(
-                            &ModelName::from(&processor),
+                            &template.owner.node,
                             &instances,
                             &mut steps,
+                            &ownership_freeze,
                             purpose,
                             response
                         )

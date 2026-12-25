@@ -130,16 +130,36 @@ pub(super) enum ProcessorBranchLifetime {
     Appeared,
 }
 
+/// Who asks a processor's unit to checkpoint its branches.
+#[derive(Debug)]
+pub(super) enum UnitCheckpointPurpose {
+    /// A backup capture reads the state of the branches next.
+    BackupCut,
+    /// The planned move `coordination` froze the unit and moves it next. The unit refuses once that
+    /// move is over, also when it was asked before.
+    OwnershipHandoff { coordination: CoordinationIdentity },
+}
+
 /// What a processor's branches publish when they are asked to checkpoint, decided by who asks.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) enum ProcessorCheckpointPurpose {
     /// A backup capture reads the branch's state next. A branch publishes the state its periodic
     /// snapshot may not hold yet. A WASM branch publishes nothing: its guest saved after its last
     /// callback, and the capture reads that save from memory while the disk does not hold it.
     BackupCut,
     /// An ownership handoff moves the processor next, so every branch checkpoints its live state,
-    /// a WASM guest included.
-    OwnershipHandoff,
+    /// a WASM guest included. The unit stays frozen for as long as a branch holds this.
+    OwnershipHandoff(HandOver),
+}
+
+impl ProcessorCheckpointPurpose {
+    /// Whether whoever asked can still use the checkpoint.
+    pub(super) fn is_wanted(&self) -> bool {
+        match self {
+            Self::BackupCut => true,
+            Self::OwnershipHandoff(hand_over) => hand_over.is_wanted(),
+        }
+    }
 }
 
 pub(super) enum ProcessorBranchCommand {
@@ -219,7 +239,7 @@ pub(super) struct ProcessorBranchHandoff {
 
 pub(super) enum ProcessorNodeCommand {
     Checkpoint {
-        purpose: ProcessorCheckpointPurpose,
+        purpose: UnitCheckpointPurpose,
         response: oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>,
     },
     Handoff {
@@ -1632,7 +1652,7 @@ pub(super) async fn stop_processor_snapshot_task(
         reason = "the retained processor branch handles every batch and terminal flush"
     )
 )]
-async fn run_processor_branch_task(
+pub(super) async fn run_processor_branch_task(
     context: ProcessorRuntimeContext,
     identity: ProcessorBranchRunIdentity,
     mut branch: BranchRuntime,
@@ -1860,7 +1880,9 @@ async fn run_processor_branch_task(
             }, if snapshot.requests.is_some() => {
                 match snapshot_request {
                     Some(response) => {
-                        if !ownership_frozen {
+                        // The freeze may have ended since this turn read it, and whoever asks may
+                        // have waited for that.
+                        if !ownership_freeze.observe().is_frozen() {
                             branch.take_back_held_rows(&processor);
                         }
                         let result = branch.snapshot_processor_live_state(&processor);

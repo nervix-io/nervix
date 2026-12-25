@@ -158,8 +158,10 @@ impl Runtime {
         self.state_replica_assignment_is_current(placement, owner)
     }
 
-    /// Whether this node told the owner of `placement` that it cannot take its offers, and has not
-    /// said that it is ready since. The owner offers its newest checkpoint again once it has.
+    /// Whether this node told the owner that the installed schedule names for `placement` that it
+    /// cannot take its offers, and has not said that it is ready since. That owner offers its newest
+    /// checkpoint again once it has. A former owner whose late offer this node declined has no part
+    /// in what the node copies.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -169,10 +171,10 @@ impl Runtime {
     )]
     pub(in crate::runtime) fn declines_offers_of(&self, placement: &RuntimeStatePlacement) -> bool {
         let scope = ReadinessScope::of(placement);
-        self.inner
-            .replica_readiness
-            .declined_owner(&scope)
-            .is_some()
+        let Some(declined) = self.inner.replica_readiness.declined_owner(&scope) else {
+            return false;
+        };
+        self.state_replica_assignment_is_current(&scope.placement(), &declined)
     }
 
     /// Tell `owner` that this node cannot take its offers of `placement`, unless it told it so

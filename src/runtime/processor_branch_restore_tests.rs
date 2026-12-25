@@ -90,6 +90,12 @@ impl OpenWindowFixture {
         })
     }
 
+    /// The unit the processor runs as in `domain`.
+    fn unit(&self, domain: &DomainName) -> DomainNodeUnitRef {
+        let owner = &self.template.owner;
+        DomainNodeUnitRef::new(owner.node.in_domain(domain), owner.unit)
+    }
+
     /// The same window processor on a node that takes over from a lost owner: its branches follow
     /// the parametrizer `by_tenant`, and every window copy it holds was published while its branch
     /// ran.
@@ -535,12 +541,16 @@ impl OpenWindowFixture {
 
 impl RunningProcessor {
     async fn checkpoint(&self) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
+        self.checkpoint_for(UnitCheckpointPurpose::BackupCut).await
+    }
+
+    async fn checkpoint_for(
+        &self,
+        purpose: UnitCheckpointPurpose,
+    ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
         timeout(
             WAIT,
-            ScheduledNodeTask::checkpoint_via(
-                &self.commands,
-                ProcessorCheckpointPurpose::OwnershipHandoff,
-            ),
+            ScheduledNodeTask::checkpoint_via(&self.commands, purpose),
         )
         .await
         .expect("the processor answers its checkpoint")
@@ -552,7 +562,7 @@ impl RunningProcessor {
             loop {
                 match ScheduledNodeTask::checkpoint_via(
                     &self.commands,
-                    ProcessorCheckpointPurpose::OwnershipHandoff,
+                    UnitCheckpointPurpose::BackupCut,
                 )
                 .await
                 {
@@ -1231,7 +1241,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
     processor
         .commands
         .send(ProcessorNodeCommand::Checkpoint {
-            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+            purpose: UnitCheckpointPurpose::BackupCut,
             response,
         })
         .await
@@ -1242,7 +1252,7 @@ async fn a_new_keys_branch_that_waits_for_capacity_lets_its_processor_answer_ins
     timeout(
         WAIT,
         processor.commands.send(ProcessorNodeCommand::Checkpoint {
-            purpose: ProcessorCheckpointPurpose::OwnershipHandoff,
+            purpose: UnitCheckpointPurpose::BackupCut,
             response,
         }),
     )

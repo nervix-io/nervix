@@ -95,10 +95,10 @@ impl CheckpointsWithoutLiveState {
         }
     }
 
-    fn answer(self, purpose: ProcessorCheckpointPurpose) -> bool {
+    fn answer(self, purpose: &ProcessorCheckpointPurpose) -> bool {
         match purpose {
             ProcessorCheckpointPurpose::BackupCut => self.backup_cut,
-            ProcessorCheckpointPurpose::OwnershipHandoff => self.ownership_handoff,
+            ProcessorCheckpointPurpose::OwnershipHandoff(_) => self.ownership_handoff,
         }
     }
 }
@@ -230,7 +230,7 @@ pub(super) async fn run_beside_commands<F: Future>(
                 boundary.held.clone(),
             ),
             Some(ProcessorBranchCommand::Checkpoint { purpose, response }) => {
-                if boundary.checkpoints.answer(purpose) {
+                if boundary.checkpoints.answer(&purpose) {
                     response
                         .send(Ok(()))
                         .means_peer_left("processor branch checkpoint requester");

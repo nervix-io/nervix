@@ -443,7 +443,7 @@ async fn a_sync_that_meets_a_planned_move_saves_the_rows_the_unit_keeps_when_it_
     let waiting = unit(ModelKind::Reorderer, "waiting");
     assert_eq!(server.rows_held_back(), 1);
     let planned = server.begin_move(&waiting).await;
-    server.hand_over(&waiting).await;
+    server.hand_over(&waiting, &planned).await;
     assert_eq!(server.rows_held_back(), 0, "the move takes along no row");
 
     let (waits, mut waited) = mpsc::unbounded_channel();
@@ -478,6 +478,41 @@ async fn a_sync_that_meets_a_planned_move_saves_the_rows_the_unit_keeps_when_it_
         "the sync said that the row is on the disk"
     );
     assert_eq!(first_wait, Some(SyncWait::Owner));
+}
+
+/// A planned move can be given up while branches of its unit still hand over, and what a branch
+/// publishes then holds no row. A sync that finds the move over waits for these branches too.
+/// Otherwise one of them would empty the copy the sync just saved.
+#[nervix_primitives::test]
+async fn a_sync_waits_for_branches_that_still_hand_over_to_a_move_that_was_given_up() {
+    let server = SyncedServer::start(OWNER).await;
+    server.install(&[]).await;
+    server.work().await;
+    let waiting = unit(ModelKind::Reorderer, "waiting");
+    let planned = server.begin_move(&waiting).await;
+    let handing_over = planned.begin_hand_over();
+    planned.give_up();
+
+    let (waits, mut waited) = mpsc::unbounded_channel();
+    let asked = server.asked(&waiting, true);
+    let save = server.runtime.save_unit(asked, move |wait| {
+        waits
+            .send(wait)
+            .assured("the test keeps its end of the channel");
+    });
+    let last_branch_done = async {
+        // The sync says what it waits for, or it is over and says nothing.
+        let first_wait = waited.recv().await;
+        drop(handing_over);
+        first_wait
+    };
+    let (saved, first_wait) =
+        futures_util::future::join(timeout(WAIT, save), last_branch_done).await;
+    saved
+        .assured("the unit saves in time")
+        .assured("the unit saves");
+    assert_eq!(first_wait, Some(SyncWait::Owner));
+    assert_eq!(server.rows_held_back(), 1);
 }
 
 /// What was saved before a planned move no longer says what the server stores, because the move has

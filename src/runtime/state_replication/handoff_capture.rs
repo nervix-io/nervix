@@ -124,7 +124,9 @@ impl Runtime {
                 Some(commands) => Some(
                     ScheduledNodeTask::checkpoint_via(
                         &commands,
-                        ProcessorCheckpointPurpose::OwnershipHandoff,
+                        UnitCheckpointPurpose::OwnershipHandoff {
+                            coordination: coordination.clone(),
+                        },
                     )
                     .await?,
                 ),

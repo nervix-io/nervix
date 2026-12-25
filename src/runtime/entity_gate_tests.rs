@@ -6,7 +6,7 @@
 //! - **Depends on.** The production runtime gate owners and focused test fixtures.
 //! - **Must not know.** Connector implementations or application transaction policy.
 
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 
 use nervix_interconnect::{EntityDrainRequest, EntityDrainStep, EntityGatePurpose};
 use nervix_models::{
@@ -113,14 +113,21 @@ async fn releasing_an_ended_unit_leaves_its_prepared_replacement_and_sibling_ins
 
 #[test]
 fn bolero_freeze_sequences_publish_exact_coordination_owners() {
+    /// A hand-over that has not ended, and the move the unit's branches hand over to.
+    struct BegunHandOver {
+        owner: CoordinationIdentity,
+        hand_over: HandOver,
+    }
+
     bolero::check!().with_type::<[u8; 64]>().for_each(|steps| {
         let state = Arc::new(OwnershipHandoffFreezeState::default());
         let watch = OwnershipHandoffFreezeWatch::over(state.clone());
         let mut expected = BTreeMap::new();
+        let mut handing_over = VecDeque::new();
         let mut begun = 0_u64;
         for step in steps {
-            let owner = coordination("coordinator", 1, u64::from((step / 3) % 8) + 1);
-            match step % 3 {
+            let owner = coordination("coordinator", 1, u64::from((step / 5) % 8) + 1);
+            match step % 5 {
                 0 => {
                     state.insert(owner.clone());
                     // A move that copied the unit already keeps its copy, and begins only once.
@@ -137,15 +144,30 @@ fn bolero_freeze_sequences_publish_exact_coordination_owners() {
                         expected.insert(owner, FrozenUnit::Copied);
                     }
                 }
-                _ => {
+                2 => {
                     state.remove(&owner);
                     expected.remove(&owner);
                 }
+                3 => {
+                    let hand_over = watch.begin_hand_over(&owner);
+                    assert_eq!(hand_over.is_some(), expected.contains_key(&owner));
+                    if let Some(hand_over) = hand_over {
+                        handing_over.push_back(BegunHandOver { owner, hand_over });
+                    }
+                }
+                _ => drop(handing_over.pop_front()),
             }
             assert_eq!(state.published.load().moves, expected);
             let observed = watch.observe();
-            assert_eq!(observed.is_frozen(), !expected.is_empty());
+            // Branches that still hand over keep the unit frozen after the move they do it for.
+            assert_eq!(
+                observed.is_frozen(),
+                !expected.is_empty() || !handing_over.is_empty()
+            );
             assert_eq!(observed.begun(), begun);
+            for BegunHandOver { owner, hand_over } in &handing_over {
+                assert_eq!(hand_over.is_wanted(), expected.contains_key(owner));
+            }
             assert_eq!(
                 state.is_copied(),
                 expected.values().any(|unit| *unit == FrozenUnit::Copied)
@@ -156,6 +178,49 @@ fn bolero_freeze_sequences_publish_exact_coordination_owners() {
             }
         }
     });
+}
+
+/// The branches of a unit hand over one after another, and the move they hand over to can end
+/// meanwhile. The unit then stays frozen until the last of them is done, so nothing it does as a
+/// running unit falls between two hand-overs. Whoever waits for the thaw is woken at that moment.
+#[nervix_primitives::test]
+async fn a_unit_stays_frozen_until_its_branches_have_handed_over_to_a_move_that_ended() {
+    let state = Arc::new(OwnershipHandoffFreezeState::default());
+    let watch = OwnershipHandoffFreezeWatch::over(state.clone());
+    let planned = coordination("coordinator", 1, 1);
+    assert!(
+        watch.begin_hand_over(&planned).is_none(),
+        "no move freezes the unit yet"
+    );
+    state.insert(planned.clone());
+    let begun = watch.observe().begun();
+    let visit = watch
+        .begin_hand_over(&planned)
+        .expect("the move freezes the unit");
+    let branch = visit.clone();
+    assert!(visit.is_wanted());
+    let mut thawed = std::pin::pin!(watch.thawed());
+    assert!(futures_util::poll!(thawed.as_mut()).is_pending());
+
+    state.remove(&planned);
+    assert!(!branch.is_wanted(), "nobody takes what the branch leaves");
+    assert!(
+        watch.begin_hand_over(&planned).is_none(),
+        "the move is over"
+    );
+    assert!(futures_util::poll!(thawed.as_mut()).is_pending());
+    drop(visit);
+    assert!(
+        futures_util::poll!(thawed.as_mut()).is_pending(),
+        "one branch still hands over"
+    );
+    drop(branch);
+    assert!(futures_util::poll!(thawed.as_mut()).is_ready());
+    assert_eq!(
+        watch.observe().begun(),
+        begun,
+        "a hand-over begins no further move"
+    );
 }
 
 #[test]

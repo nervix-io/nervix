@@ -23,8 +23,10 @@ use super::{handoff_releases::HandoffReleases, *};
 use crate::runtime_drain_count::DrainCount;
 
 mod drain;
+mod hand_over;
 mod move_relays;
 
+pub(in crate::runtime) use hand_over::HandOver;
 pub(in crate::runtime) use move_relays::NodeQuiesceInputs;
 use move_relays::{MoveRelays, QuiesceInputs};
 
@@ -1074,7 +1076,8 @@ impl Drop for EntityGateHold {
 /// that lands between a read and a registration wakes nothing: the waiter did not exist yet. A task
 /// that missed one keeps a stale freeze, and a stale freeze disables exactly the arms that would
 /// wake it again, so its force-flush obligation can outlive the handoff that raised it.
-/// Coordination owners mutate only on handoff engagement, copy and release. Tasks retain this slot.
+/// Coordination owners mutate only on handoff engagement, copy and release, and a unit around the
+/// hand-over of its branches. Tasks retain this slot.
 #[derive(Debug)]
 pub(in crate::runtime) struct OwnershipHandoffFreezeState {
     published: ArcSwap<OwnershipHandoffFreezes>,
@@ -1089,6 +1092,15 @@ struct OwnershipHandoffFreezes {
     /// How many moves began to freeze the unit so far. It never falls, so whoever reads it twice also
     /// learns of a move that began and ended in between.
     begun: u64,
+    /// How many hand-overs of the unit's branches run. Each began while its move froze the unit, and
+    /// the unit stays frozen until all of them ended, also when their moves are over before that.
+    handing_over: usize,
+}
+
+impl OwnershipHandoffFreezes {
+    fn is_frozen(&self) -> bool {
+        !self.moves.is_empty() || self.handing_over > 0
+    }
 }
 
 /// How far a move has come with a unit it froze.
@@ -1189,7 +1201,7 @@ impl OwnershipHandoffFreezeState {
     }
 
     pub(in crate::runtime) fn is_frozen(&self) -> bool {
-        !self.published.load().moves.is_empty()
+        self.published.load().is_frozen()
     }
 
     pub(in crate::runtime) fn contains(&self, coordination: &CoordinationIdentity) -> bool {
@@ -1265,7 +1277,7 @@ impl OwnershipHandoffFreezeWatch {
         let changed = self.state.changed.notified();
         let freezes = self.state.published.load();
         OwnershipHandoffFreeze {
-            frozen: !freezes.moves.is_empty(),
+            frozen: freezes.is_frozen(),
             begun: freezes.begun,
             changed,
         }

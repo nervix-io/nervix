@@ -2445,7 +2445,7 @@ impl RelayProcessorNode {
                 // A handoff moves the branch next, so its copy is final. A backup cut's branch
                 // keeps running after it; the quiesced cut itself marks the copy it archives.
                 let publication = match purpose {
-                    ProcessorCheckpointPurpose::OwnershipHandoff => WindowPublication::Final,
+                    ProcessorCheckpointPurpose::OwnershipHandoff(_) => WindowPublication::Final,
                     ProcessorCheckpointPurpose::BackupCut => {
                         WindowPublication::Running { now: execution_now }
                     }
@@ -2473,7 +2473,7 @@ impl RelayProcessorNode {
                 match purpose {
                     // The guest saved its state after its last callback that decided an input.
                     ProcessorCheckpointPurpose::BackupCut => Ok(()),
-                    ProcessorCheckpointPurpose::OwnershipHandoff => {
+                    ProcessorCheckpointPurpose::OwnershipHandoff(_) => {
                         save_wasm_guest_for_handoff(
                             &branch.runtime,
                             &self.processor,
@@ -2493,7 +2493,7 @@ impl RelayProcessorNode {
                 match purpose {
                     // An archive leaves out the rows a reorderer holds.
                     ProcessorCheckpointPurpose::BackupCut => {}
-                    ProcessorCheckpointPurpose::OwnershipHandoff => {
+                    ProcessorCheckpointPurpose::OwnershipHandoff(_) => {
                         held_copy.hand_over(output_buffers);
                     }
                 }

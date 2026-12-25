@@ -324,9 +324,9 @@ impl RunningStep {
 }
 
 /// Asks every live branch among `slots` to checkpoint for `purpose`, one after another, and
-/// reports how the visit ended.
-pub(super) async fn checkpoint_branches(
-    processor: ModelName,
+/// reports how the visit ended. It ends early once nobody can use the checkpoint any more.
+async fn checkpoint_branches(
+    processor: NodeRef,
     slots: Vec<Arc<ProcessorBranchSlot>>,
     purpose: ProcessorCheckpointPurpose,
     response: oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>,
@@ -336,7 +336,7 @@ pub(super) async fn checkpoint_branches(
 }
 
 async fn visit_for_checkpoint(
-    processor: &ModelName,
+    processor: &NodeRef,
     slots: Vec<Arc<ProcessorBranchSlot>>,
     purpose: ProcessorCheckpointPurpose,
 ) -> OwnershipHandoffResult<()> {
@@ -346,20 +346,28 @@ async fn visit_for_checkpoint(
         let Some(task) = slot.live() else {
             continue;
         };
+        if !purpose.is_wanted() {
+            return Err(Report::new(OwnershipHandoffError::MoveEnded {
+                node: processor.clone(),
+            }));
+        }
         let (response, receiver) = oneshot::channel();
         task.commands
-            .send(ProcessorBranchCommand::Checkpoint { purpose, response })
+            .send(ProcessorBranchCommand::Checkpoint {
+                purpose: purpose.clone(),
+                response,
+            })
             .await
             .map_err(|_| {
                 OwnershipHandoffError::checkpoint(format!(
                     "processor '{}' branch task is unavailable for checkpoint",
-                    processor.as_str()
+                    processor.identifier.as_str()
                 ))
             })?;
         receiver.await.map_err(|_| {
             OwnershipHandoffError::checkpoint(format!(
                 "processor '{}' branch task dropped its checkpoint response",
-                processor.as_str()
+                processor.identifier.as_str()
             ))
         })??;
     }
@@ -396,7 +404,9 @@ pub(super) async fn stop_branches(
     StepDone::Stopped(Stopped { cause, branches })
 }
 
-/// Starts a checkpoint's visit of every branch of the unit as a step.
+/// Starts a checkpoint's visit of every branch of the unit as a step. For a planned move, the unit
+/// stays frozen until that visit ended. A move that is over by now is refused: the request may have
+/// waited for other steps of the unit, and a unit that goes on hands nothing over.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -405,12 +415,27 @@ pub(super) async fn stop_branches(
     )
 )]
 pub(super) fn start_checkpoint(
-    processor: &ModelName,
+    processor: &NodeRef,
     instances: &ProcessorBranches,
     steps: &mut UnitSteps,
-    purpose: ProcessorCheckpointPurpose,
+    freeze: &OwnershipHandoffFreezeWatch,
+    purpose: UnitCheckpointPurpose,
     response: oneshot::Sender<OwnershipHandoffResult<PersistedRuntimeStateEntry>>,
 ) {
+    let purpose = match purpose {
+        UnitCheckpointPurpose::BackupCut => ProcessorCheckpointPurpose::BackupCut,
+        UnitCheckpointPurpose::OwnershipHandoff { coordination } => {
+            let Some(hand_over) = freeze.begin_hand_over(&coordination) else {
+                response
+                    .send(Err(Report::new(OwnershipHandoffError::MoveEnded {
+                        node: processor.clone(),
+                    })))
+                    .means_peer_left("processor lifecycle checkpoint requester");
+                return;
+            };
+            ProcessorCheckpointPurpose::OwnershipHandoff(hand_over)
+        }
+    };
     let slots = instances.states();
     steps.start_unit_step(
         StepReach::WholeUnit,
