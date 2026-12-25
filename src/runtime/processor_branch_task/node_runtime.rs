@@ -777,6 +777,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     }
                     () = until_input_asks_again(&mut resting, &restore_context.tenure, &stop),
                         if resting.is_some() => UnitEvent::AskAgain,
+                    () = UnitTenure::until_it_ends(&restore_context.tenure),
+                        if reset_backlog.watches_gate(reset_cover) => UnitEvent::ResetGate,
                     () = reset_backlog.until_gate_opens(),
                         if reset_backlog.watches_gate(reset_cover) => UnitEvent::ResetGate,
                     () = std::future::ready(()), if takes_due_claims => UnitEvent::DueClaim,
@@ -888,17 +890,23 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 let Some(scope) = reset_cover.fenced() else {
                     continue;
                 };
-                let gate = nervix_primitives::expect_lint!(
-                    nervix::lifecycle_call,
-                    "a unit looks for the gate of the reset that reached it once, and once more \
-                     when that gate opens",
-                    runtime_handle.wasm_state_reset_gate(&unit, scope)
-                );
+                // The change that ends a unit waits until the unit holds nothing, and its node goes
+                // on with the reset only after that change. So a unit that ends waits for no reset.
+                let gate = if UnitTenure::ends(&restore_context.tenure) {
+                    None
+                } else {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a unit looks for the gate of the reset that reached it once, and once \
+                         more when that gate opens",
+                        runtime_handle.wasm_state_reset_gate(&unit, scope)
+                    )
+                };
                 if let Some(gate) = gate {
                     reset_backlog.found_gate(gate);
                     continue;
                 }
-                for input in reset_backlog.found_no_gate() {
+                for input in reset_backlog.stop_waiting() {
                     refuse_stopped(input);
                 }
                 if let Some(moves) = moves.as_mut() {

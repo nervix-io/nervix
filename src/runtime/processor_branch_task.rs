@@ -570,7 +570,7 @@ enum UnitEvent {
     /// ended its task as it shut down.
     LifecycleSaved(Option<LifecycleSaveEnd>),
     /// The unit has to look for the gate of the WASM state reset that reached it: it has not yet, or
-    /// the gate it found opened.
+    /// the gate it found opened. Or it learned that it ends, and waits for no reset any more.
     ResetGate,
     /// A claim report that waited for a WASM state reset can go on.
     DueClaim,

@@ -170,7 +170,7 @@ impl CoveredUnit {
                 self.backlog.found_gate(gate);
                 VecDeque::new()
             }
-            None => self.backlog.found_no_gate(),
+            None => self.backlog.stop_waiting(),
         }
     }
 }

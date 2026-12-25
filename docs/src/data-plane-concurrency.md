@@ -1455,7 +1455,10 @@ Reset](./wasm-state.md#input-during-a-reset) says what a user sees of this.
   Reset](#claims-during-a-wasm-reset) describes what becomes of it.
 - **The unit's end.** A stop and a handoff first run the input a reset let go of. Input that still
   waits then is refused, since the guest that would take it starts elsewhere. A drop releases both as
-  done.
+  done. A schedule swap that ends the unit [first waits until it holds
+  nothing](#the-holds-of-a-schedule-swap), and its node applies the reset's next phase only after the
+  swap. So once the unit learns that it ends, the loop treats the reset like one that has stopped, and
+  refuses that input at once.
 
 ## Mutable Execution State
 
@@ -5145,7 +5148,8 @@ and every later change of the domain on this node, the one that repairs the read
 processor empties first, while it still serves (`Runtime::empty_processors`). Its input relays are
 held by then, so only what had already left them still comes in. It hears at once that it ends, so
 it no longer waits for anything that only comes after its end, such as the end of a [move of its
-partition](#moving-a-parametrizer-partition).
+partition](#moving-a-parametrizer-partition) or of a [WASM state
+reset](#what-waits-for-a-wasm-reset).
 
 A processor that still restores its branches takes no input before it knows them, and for that it
 can wait for the word of its partition's owner. A change of the partition count replaces that owner,

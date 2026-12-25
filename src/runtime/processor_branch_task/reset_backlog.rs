@@ -87,9 +87,9 @@ enum ResetGate {
     Unknown,
     /// The reset goes on while this gate is closed.
     Closed(WasmStateResetGate),
-    /// No gate of the reset is closed: it stopped before it was ready, and only the same request
-    /// asked for again goes on with it.
-    Open,
+    /// The unit does not wait for the reset. No gate of it is closed, so it stopped before it was
+    /// ready and only the same request asked for again goes on with it, or the unit ends first.
+    Unawaited,
 }
 
 /// What happens to input that reaches the unit now.
@@ -176,7 +176,7 @@ impl ResetBacklog {
         }
         match self.gate {
             ResetGate::Unknown | ResetGate::Closed(_) => true,
-            ResetGate::Open => false,
+            ResetGate::Unawaited => false,
         }
     }
 
@@ -184,7 +184,7 @@ impl ResetBacklog {
     pub(super) async fn until_gate_opens(&self) {
         match &self.gate {
             ResetGate::Closed(gate) => gate.until_open().await,
-            ResetGate::Unknown | ResetGate::Open => {}
+            ResetGate::Unknown | ResetGate::Unawaited => {}
         }
     }
 
@@ -193,11 +193,12 @@ impl ResetBacklog {
         self.gate = ResetGate::Closed(gate);
     }
 
-    /// Notes that the unit found no closed gate, so nobody goes on with the reset. Returns the input
-    /// that waits for it. Kept here, it would hold up the relays, whose gate the same request has to
-    /// close before it can finish the reset.
-    pub(super) fn found_no_gate(&mut self) -> VecDeque<ProcessorBranchInput> {
-        self.gate = ResetGate::Open;
+    /// Notes that the unit waits for the reset no longer: it found no closed gate, so nobody goes on
+    /// with the reset, or it ends first. Returns the input that waited. Kept here, it would hold up
+    /// the relays, whose gate the same request has to close before it can finish the reset, or the
+    /// change that ends the unit.
+    pub(super) fn stop_waiting(&mut self) -> VecDeque<ProcessorBranchInput> {
+        self.gate = ResetGate::Unawaited;
         std::mem::take(&mut self.input.waiting)
     }
 
@@ -220,7 +221,7 @@ impl ResetBacklog {
         }
         match self.gate {
             ResetGate::Unknown | ResetGate::Closed(_) => InputFate::Waits,
-            ResetGate::Open => InputFate::Refused,
+            ResetGate::Unawaited => InputFate::Refused,
         }
     }
 
@@ -275,7 +276,7 @@ impl ResetBacklog {
     pub(super) fn pauses_input(&self) -> bool {
         let capacity = match &self.gate {
             ResetGate::Closed(gate) => gate.capacity().max(1),
-            ResetGate::Unknown | ResetGate::Open => 1,
+            ResetGate::Unknown | ResetGate::Unawaited => 1,
         };
         !self.input.due.is_empty() || self.input.waiting.len() >= capacity
     }

@@ -750,6 +750,10 @@ reported as failed [is not taken up again](#failure-and-retry). Input kept
 while a reset is stopped would fill the relays, and the request that goes on could not close their
 gate behind it. An ingestor with acknowledgements sends the refused input again.
 
+An owner that ends during a reset refuses the input that waits in the same way, for example when its
+node stops or a forced recovery has given the unit to another node. It does so as soon as it learns
+that it ends, because its node goes on with the reset only after the change that ends it.
+
 What waits is bounded by what the relays keep. Once as many batches wait as the processor's input
 relays may buffer for the unit (their `CAPACITY`), the owner leaves all further input in the relays
 until the reset has ended, the input of sibling branches included. While the owner is still
