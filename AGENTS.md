@@ -833,6 +833,12 @@ own contract.
   Expressions share one declared-type grammar.
 - Nullability is part of the type contract: required uninitialized fields are errors, and optional
   uninitialized fields finalize as typed nulls.
+- Equality (`=`, `!=`, `IS [NOT] DISTINCT FROM`, `IN`/`NOT IN`, simple `CASE`, `nullif`, and
+  constructed processor keys) returns a required `BOOL` where two missing values compare equal
+  (`NULL = NULL` is `TRUE`) and a missing value differs from any present value. Ordering
+  comparisons (`<`, `<=`, `>`, `>=`) and three-valued Boolean operators (`AND`, `OR`, `NOT`) keep
+  their own null contracts. [Comparison And
+  Equality](docs/src/filter-map-functions.md#comparison-and-equality)
 - Sensitivity may be promoted but never downgraded implicitly. External emission of a sensitive
   value requires explicit leakage, including codec payloads, direct `VALUES`, inherited fields and
   written headers.
@@ -881,6 +887,19 @@ own contract.
 - An aggregate argument that becomes a list element must be required. Every list element is
   non-null.
 - Correlators use explicit `left` and `right` scopes and never expose an ambiguous default input.
+- Deduplicators (`DEDUPLICATE ON SCHEMA`), reorderers (`BY SCHEMA`) and correlators (`CORRELATE BY
+  SCHEMA` with independent `LEFT` and `RIGHT` constructions) build typed keys against one existing
+  internal domain schema using shared `INHERIT` and ordered `SET` rules: required fields must be
+  initialized at exact type and sensitivity, and omitted optional fields finalize as typed nulls.
+  Processor key fields follow standard internal schema rules, including nested `ARRAY` and `VEC`
+  combinations: equality compares sequences recursively by length and element order, reorderers
+  compare keys lexicographically in schema declaration order regardless of `SET` order (with typed
+  nulls before present values and proper prefixes first), and a missing optional list is distinct
+  from a present empty list. Renaming a deduplicator key field changes execution identity and clears
+  remembered keyspaces even when it reads the same value; label-only schema edits preserve execution
+  identity. In `SHOW ... STATE`, deduplicator `seen_at` takes the first free `_<n>` suffix on
+  collision, while reorderer and correlator key fields stay separate under the `ordering_key.<field>`
+  and `correlation_key.<field>` scopes.
 - Relay names are graph references, never top-level field qualifiers; materialized state is the
   explicit exception, through the `relay_state.<relay>.<field>` namespace.
 
@@ -1251,9 +1270,13 @@ apply throughout the transition.
 
 - Every inferencer runs through one implementation: the model runs once for each admitted batch,
   before any route, batched or one message at a time, and a route's `FLUSH` governs dispatch only.
-  `STATE` is a variation of one message at a time that carries its tensors from message to message,
-  never a second execution path, and an inferencer behaves differently with and without `STATE`
-  only where [Carried state](docs/src/processors.md#carried-state) declares it.
+  `STATE SCHEMA <schema> INITIALIZE { ... } SAVE { ... }` is a variation of one message at a time
+  that carries named fields of an internal schema from message to message, never a second execution
+  path, and an inferencer behaves differently with and without carried state only where [Carried
+  state](docs/src/processors.md#carried-state) declares it: `INITIALIZE` sets every field once with
+  `ZEROS` or a deterministic constant of its exact non-null type, `INPUTS` reads each field whole
+  via `state.<field>`, `SAVE` binds each field directly to one model output port (never declared in
+  `OUTPUT SCHEMA`), and all state fields advance atomically only for accepted calls.
 - An inferencer form the grammar accepts is honoured by the runtime in the same change; no accepted
   clause, declaration or mode is stored and ignored. [Inferencer State And
   Recovery](docs/src/inferencer-state.md) owns the carried state's contract.
