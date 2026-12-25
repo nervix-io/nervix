@@ -8545,6 +8545,7 @@ dependencies = [
  "meticulous",
  "nervix-approx-into",
  "nervix-arbitrary",
+ "nervix-decimal",
  "nervix-execution",
  "nervix-models",
  "nervix-primitives",
@@ -9041,6 +9042,7 @@ dependencies = [
  "flatc-rust",
  "meticulous",
  "nervix-arbitrary",
+ "nervix-decimal",
  "thiserror 2.0.24",
 ]
 
