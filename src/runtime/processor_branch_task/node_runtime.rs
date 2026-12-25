@@ -15,7 +15,7 @@
 use super::*;
 use crate::runtime::{
     branch_lru_state::BranchLruSnapshotError, branch_runtime::handoff_branch_lru_snapshot,
-    lifecycle_offers::LifecycleOffers,
+    lifecycle_offers::LifecycleOffers, partition_key_offers::PartitionKeyOffers,
 };
 
 /// Where an ending unit stores its lifecycle, and what its placement already holds of it.
@@ -183,7 +183,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         // Branch tasks own processor state and output buffers, so they remain the force-flush
         // participants. The supervisor only drains and dispatches relay input.
         None,
-        Some(quiesce_counters),
+        Some(quiesce_counters.clone()),
         command_rx,
     )
     .verified("the registry validated these processor inputs before the node was started");
@@ -195,6 +195,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         .filter(|reset| reset.phase() == nervix_models::WasmStateResetPhase::Publishing);
     let mut prepared_reset = None::<PreparedWasmStateReset>;
     let mut moves = None::<ProcessorPartitionMoves>;
+    // The offers of the keys the unit holds outside its partition, while it has moves.
+    let mut key_offers = None::<PartitionKeyOffers>;
     // The first batch of a key the unit had not seen, waiting for its branch's build, which goes on
     // beside the unit's reads, its maintenance and its running steps; every other event follows it.
     let mut pending_build = None::<PendingBranchBuild>;
@@ -345,6 +347,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                             Some(relay) => relay.services.owner_capacity(),
                             None => 1,
                         };
+                        let offered = transition.clone();
                         let begun = nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
                             "a unit in a partition transition begins its moves once, after its \
@@ -364,6 +367,20 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         // name, before it takes the key's next input.
                         if begun.may_owe_forgets() {
                             owner_removal_due = true;
+                        }
+                        if begun.holds_misplaced() {
+                            key_offers = Some(nervix_primitives::expect_lint!(
+                                nervix::lifecycle_call,
+                                "a unit in a partition transition begins its offers once, with \
+                                 its moves",
+                                PartitionKeyOffers::begin(
+                                    &runtime_handle,
+                                    &domain,
+                                    template.owner.node.clone(),
+                                    offered,
+                                    template.branch_ttl,
+                                )
+                            ));
                         }
                         moves = Some(begun);
                     }
@@ -526,6 +543,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                 // partition owns its lifetime. That other partition's publication does
                 // not wake this unit, so check it on the maintenance cadence too.
                 owner_removal_due = true;
+                if let Some(offers) = key_offers.as_mut() {
+                    offers.scanned(now);
+                }
             }
             next_expiration_scan = Instant::now() + expiration_scan_interval;
             did_scheduled_work = true;
@@ -1143,16 +1163,60 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     // Without claims the supervisor keeps no sender of its own commands, so they
                     // close with its handle as any supervisor's do.
                     claim_reports = None;
+                    key_offers = None;
                     let Some(mut retired) = moves.take() else {
                         continue;
                     };
                     VecDeque::from(retired.drain_parked())
                 }
                 ProcessorNodeCommand::PartitionClaim(claim) if steps.unit_step_runs() => {
-                    waiting = Some(ParkedEvent {
-                        at: progress,
-                        event: WaitingEvent::Command(ProcessorNodeCommand::PartitionClaim(claim)),
-                    });
+                    // A report that waits holds the unit's input back, so the claim of a key no
+                    // input waits for ends instead.
+                    let claim = match moves.as_mut() {
+                        Some(moves) => nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "an offered claim that reports while a step holds the unit ends once",
+                            moves.give_way(&restore_context, &template, claim)
+                        ),
+                        None => None,
+                    };
+                    if let Some(claim) = claim {
+                        waiting = Some(ParkedEvent {
+                            at: progress,
+                            event: WaitingEvent::Command(ProcessorNodeCommand::PartitionClaim(
+                                claim,
+                            )),
+                        });
+                    }
+                    continue;
+                }
+                // The unit takes an offered key only while nothing else changes its branches, and
+                // as work of its own that every hold of the unit or its domain waits for or keeps
+                // from starting. Dropping the offer says that it takes no key now.
+                ProcessorNodeCommand::PartitionOffer(offered) => {
+                    let undisturbed = pending_build.is_none()
+                        && !steps.unit_step_runs()
+                        && reset_fence.is_none()
+                        && prepared_reset.is_none();
+                    if undisturbed
+                        && let Some(moves) = moves.as_mut()
+                        && let Some(work) = ownership_freeze.begin_own_work(&quiesce_counters)
+                        && !domain_clock.holds_intake()
+                        && !runtime_handle.gates_unit(&domain, &template.owner)
+                    {
+                        nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "a holder offers a key it holds outside its partition at most twice \
+                             per expiry scan",
+                            moves.take_offer(
+                                &restore_context,
+                                &template,
+                                &instances,
+                                offered,
+                                work
+                            )
+                        );
+                    }
                     continue;
                 }
                 // What a frozen unit holds is captured for its next owner, so a claimed branch waits
@@ -1194,18 +1258,24 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     // awaited inline did; one that waits for capacity goes on beside the unit's
                     // commands and reports back once built, while the key's input stays parked.
                     if let Some(install) = install {
+                        let offered = install.is_offered();
                         let mut attempt = nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
                             "an installed claim builds its key's branch once",
                             install.begin(&restore_context, &template)
                         );
-                        let attempted = nervix_primitives::expect_lint!(
-                            nervix::lifecycle_call,
-                            "an installed claim builds its key's branch once, and the unit \
-                             answers nothing while the build makes progress",
-                            attempt.run_until_waiting()
-                        )
-                        .await;
+                        // Input never waits for a build that only an offer asked for.
+                        let attempted = if offered {
+                            AttemptProgress::Waiting
+                        } else {
+                            nervix_primitives::expect_lint!(
+                                nervix::lifecycle_call,
+                                "an installed claim builds its key's branch once, and the unit \
+                                 answers nothing while the build makes progress",
+                                attempt.run_until_waiting()
+                            )
+                            .await
+                        };
                         match attempted {
                             AttemptProgress::Ended => {
                                 let built = attempt.into_outcome().verified(
@@ -1252,6 +1322,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                             event: WaitingEvent::Command(asked.into_command()),
                         });
                         continue;
+                    }
+                    if let Some(moves) = moves.as_mut() {
+                        moves.give_up_offered_claims();
                     }
                     let reset_context =
                         ProcessorWasmStateResetContext::new(&runtime_handle, &domain, &template);
@@ -1320,6 +1393,9 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     match reset.phase() {
                         nervix_models::WasmStateResetPhase::Publishing => {
                             reset_fence = Some(reset.clone());
+                            if let Some(moves) = moves.as_mut() {
+                                moves.give_up_offered_claims();
+                            }
                             let reset_context = ProcessorWasmStateResetContext::new(
                                 &runtime_handle,
                                 &domain,
@@ -1414,6 +1490,8 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         Some(UnitEnding::Discard(response)) => discard_response = Some(response),
         Some(UnitEnding::Stopped) | None => {}
     }
+    // The unit answers no command any more, so it offers no key either.
+    drop(key_offers);
     // Nothing of the unit is stored once it has ended, so its end waits for a save that writes.
     let saved = claimed_lifecycle_save.finish().await;
     if let Some(moves) = moves.as_mut() {

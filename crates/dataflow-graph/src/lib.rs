@@ -18,7 +18,7 @@
 
 use std::collections::BTreeMap;
 
-use ascii_dag::{Graph, LayoutConfig, RenderMode};
+use ascii_dag::{Graph, LayoutConfig, RenderMode, RenderOptions};
 use error_stack::ResultExt as _;
 use serde::{Deserialize, Serialize};
 use strum::AsRefStr;
@@ -343,7 +343,8 @@ fn render_ascii(nodes: &[DataflowNode], edges: &[DataflowEdge]) -> String {
     config.level_spacing = 3;
     config.render_mode = RenderMode::Vertical;
 
-    dag.compute_layout_with_config(&config).render_scanline()
+    dag.compute_layout_with_config(&config)
+        .render_string(&RenderOptions::plain())
 }
 
 impl DataflowNode {

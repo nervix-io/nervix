@@ -2,8 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** Telling a failed connection that repeats what the PEM reader says of a TLS file from
-//!   every other one, and having the node look at the client's files.
+//! - **Owns.** Recognizing the driver's PEM refusals and having the node inspect the client's TLS
+//!   files for a diagnostic that withholds their contents.
 //! - **Depends on.** The driver's error, the connector contract's look at the files a driver reads
 //!   itself and `error-stack`.
 //! - **Must not know.** How a connection is opened or borrowed, which emitter asked for it, or how
@@ -14,26 +14,13 @@
     nervix::layer(engine, reason = "owns reading the driver's refusals of TLS files")
 )]
 
-use std::io;
-
 use error_stack::Report;
-use mysql_async::IoError;
+use mysql_async::{IoError, TlsError};
 use nervix_connector::{ClientConfigError, ClientTlsPaths, DriverTlsFiles, DriverTrust};
 use nervix_execution::Executor;
 
 #[cfg(test)]
 mod tests;
-
-/// How each error of the driver's PEM reader starts. It reaches the connector as an I/O error of
-/// invalid data, as a broken answer of the server does, so the text is all that tells them apart.
-const PEM_READER_ERRORS: [&str; 6] = [
-    "section end ",
-    "illegal section start: ",
-    "InvalidCharacter(",
-    "PrematurePadding",
-    "InvalidTrailingPadding",
-    "SectionTooLarge",
-];
 
 /// The TLS files the driver reads for one pool on its own, again until it could use them once.
 #[derive(Clone)]
@@ -55,22 +42,9 @@ impl MySqlTlsFiles {
         &self,
         failure: &mysql_async::Error,
     ) -> Option<Report<ClientConfigError>> {
-        if !Self::refused_by(failure) {
-            return None;
+        match failure {
+            mysql_async::Error::Io(IoError::Tls(TlsError::Pem(_))) => Some(self.0.refusal().await),
+            _ => None,
         }
-        Some(self.0.refusal().await)
-    }
-
-    fn refused_by(failure: &mysql_async::Error) -> bool {
-        let mysql_async::Error::Io(IoError::Io(failure)) = failure else {
-            return false;
-        };
-        if failure.kind() != io::ErrorKind::InvalidData {
-            return false;
-        }
-        let reason = failure.to_string();
-        PEM_READER_ERRORS
-            .iter()
-            .any(|start| reason.starts_with(start))
     }
 }

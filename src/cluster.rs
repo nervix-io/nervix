@@ -1185,6 +1185,9 @@ impl InterconnectGossipTransport {
         self.inner
             .interconnect
             .register_outbound_target(context.peer_node_id().clone(), target.endpoint());
+        self.inner
+            .interconnect
+            .note_announced_address(context.peer_node_id(), &target);
         self.inner.routes.insert(
             request.from,
             GossipRoute {
@@ -1231,9 +1234,9 @@ impl InterconnectGossipTransport {
         newest
     }
 
-    /// Dials every live node at the endpoint its newest run advertises. Registering an earlier
-    /// run's endpoint too would move the node's target back and forth, retiring its connections
-    /// each time.
+    /// Dials every live node at the endpoint its newest run advertises, and passes on the address
+    /// gossip holds for that run. Registering an earlier run's endpoint too would move the node's
+    /// target back and forth, retiring its connections each time.
     fn refresh_routes(&self, nodes: &BTreeMap<ChitchatId, NodeState>) {
         for (node_id, id) in self.newest_runs(nodes.keys()) {
             let Some(state) = nodes.get(id) else {
@@ -1246,9 +1249,14 @@ impl InterconnectGossipTransport {
                 continue;
             }
             let target = PeerTarget::new(id.gossip_advertise_addr, endpoint.host().to_string());
+            let run = ClusterNodeIdentity::new(
+                node_id.clone(),
+                ClusterNodeIncarnation::new(id.generation_id),
+            );
             self.inner
                 .interconnect
                 .register_outbound_target(node_id.clone(), endpoint);
+            self.inner.interconnect.note_reported_address(&run, &target);
             self.inner.routes.insert(
                 id.gossip_advertise_addr,
                 GossipRoute {
