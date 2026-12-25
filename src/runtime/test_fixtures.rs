@@ -1103,6 +1103,32 @@ pub(super) fn test_key_plan(
     }
 }
 
+/// A correlation key of the schema `test_key`, with `fields`, whose sides write `left` and
+/// `right`.
+pub(super) fn test_correlation_key_plan(
+    left: &str,
+    right: &str,
+    fields: &[OptionalTestField],
+) -> crate::registry::CorrelationKeyPlan {
+    let side = |body: &str| {
+        let construction = construction(body);
+        nervix_models::KeyConstruction {
+            inherit: construction.inherit,
+            assignments: construction.assignments,
+        }
+    };
+    let declaration = nervix_models::CorrelationKey {
+        schema: named("test_key"),
+        left: side(left),
+        right: side(right),
+    };
+    let schema = test_key_plan("INHERIT unused", fields).schema;
+    crate::registry::CorrelationKeyPlan {
+        declaration,
+        schema,
+    }
+}
+
 pub(super) fn test_inherited_key_plan(
     field: &'static str,
     ty: ParseAsType,

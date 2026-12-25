@@ -3,12 +3,12 @@
 //!
 //! Layer: edges.
 //!
-//! - **Owns.** A correlator's `RIGHT FROM` list, its `CORRELATE WHERE` text, its explicit match
-//!   policy, its `MAX TIME` text and each side's timeout action, and their conversion to current
-//!   correlator Models.
-//! - **Depends on.** Typed vocabulary, expression parsing, the shared input list draft and
+//! - **Owns.** A correlator's `RIGHT FROM` list, its `CORRELATE BY` key schema and each side's
+//!   key construction text, its explicit match policy, its `MAX TIME` text and each side's timeout
+//!   action, and their conversion to current correlator Models.
+//! - **Depends on.** Typed vocabulary, route construction parsing, the shared input list draft and
 //!   selected browser references.
-//! - **Must not know.** Correlation buffers, timeout deadlines, or registry validation.
+//! - **Must not know.** Correlation keys at run time, timeout deadlines, or registry validation.
 
 #![cfg_attr(
     nervix_lint,
@@ -17,10 +17,11 @@
 
 use error_stack::{Report, ResultExt as _};
 use nervix_models::{
-    CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, Expression,
-    FieldName, FieldReference, FieldScope, ModelKind, NodeRef, ProcessorInputs, RelayName,
+    CorrelationKey, CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy,
+    FieldName, FieldReference, FieldScope, Inheritance, KeyConstruction, ModelKind, NodeRef,
+    ProcessorInputs, RelayName, RouteConstruction, SchemaName,
 };
-use nervix_plexus::parse_expression;
+use nervix_plexus::parse_route_construction;
 use strum::Display;
 
 use super::{
@@ -116,22 +117,99 @@ impl TimeoutDraft {
     }
 }
 
+/// How one side of a correlator builds the key of its records, kept exactly as typed: the fields
+/// of that side's record it inherits, and its comma-separated `SET` assignments to key fields.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(super) struct SideKeyDraft {
+    pub(super) inherit: String,
+    pub(super) assignments: String,
+}
+
+impl SideKeyDraft {
+    /// The side's construction, or why its text does not form one. A side writes `INHERIT`, `SET`
+    /// or both.
+    fn build(
+        &self,
+        side: CorrelationSide,
+    ) -> error_stack::Result<KeyConstruction, ProcessorDraftError> {
+        let inherit = self.build_inherit(side)?;
+        let assignments = self.assignments.trim();
+        let assignments = if assignments.is_empty() {
+            Vec::new()
+        } else {
+            let refused = ProcessorDraftError::CorrelationKeyAssignments { side };
+            let parsed = parse_route_construction(&format!("SET {assignments}"))
+                .change_context(refused.clone())?;
+            let RouteConstruction {
+                inherit: None,
+                assignments,
+                where_clause: None,
+                invocations,
+            } = parsed
+            else {
+                return Err(Report::new(refused));
+            };
+            if !invocations.is_empty() {
+                return Err(Report::new(refused));
+            }
+            assignments
+        };
+        if inherit.is_none() && assignments.is_empty() {
+            return Err(Report::new(
+                ProcessorDraftError::CorrelationKeyConstruction { side },
+            ));
+        }
+        Ok(KeyConstruction {
+            inherit,
+            assignments,
+        })
+    }
+
+    fn build_inherit(
+        &self,
+        side: CorrelationSide,
+    ) -> error_stack::Result<Option<Inheritance>, ProcessorDraftError> {
+        let inherit = self.inherit.trim();
+        if inherit.is_empty() {
+            return Ok(None);
+        }
+        let refused = ProcessorDraftError::CorrelationKeyInheritance { side };
+        let parsed = parse_route_construction(&format!("INHERIT {inherit}"))
+            .change_context(refused.clone())?;
+        let RouteConstruction {
+            inherit: Some(inherit),
+            assignments,
+            where_clause: None,
+            invocations,
+        } = parsed
+        else {
+            return Err(Report::new(refused));
+        };
+        if !assignments.is_empty() || !invocations.is_empty() {
+            return Err(Report::new(refused));
+        }
+        Ok(Some(inherit))
+    }
+}
+
 /// What only a correlator declares, kept as typed until the draft builds. Its left side is the
 /// processor draft's primary input list.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct CorrelatorDraft {
     pub(super) right: InputListDraft,
-    pub(super) correlate_where: String,
+    pub(super) key_schema: Option<SelectedReference<SchemaName>>,
+    pub(super) left_key: SideKeyDraft,
+    pub(super) right_key: SideKeyDraft,
     pub(super) match_policy: Option<CorrelatorMatchPolicy>,
     pub(super) max_time: String,
     pub(super) left_timeout: TimeoutDraft,
     pub(super) right_timeout: TimeoutDraft,
 }
 
-/// The checked right side, correlation and timeout policies of a correlator.
+/// The checked right side, key, match and timeout policies of a correlator.
 pub(super) struct CorrelationParts {
     pub(super) right: ProcessorInputs,
-    pub(super) correlate_where: Expression,
+    pub(super) correlate_by: CorrelationKey,
     pub(super) match_policy: CorrelatorMatchPolicy,
     pub(super) max_time: String,
     pub(super) timeout_policy: CorrelationTimeoutPolicy,
@@ -152,6 +230,28 @@ impl CorrelatorDraft {
         }
     }
 
+    pub(super) fn key(&self, side: CorrelationSide) -> &SideKeyDraft {
+        match side {
+            CorrelationSide::Left => &self.left_key,
+            CorrelationSide::Right => &self.right_key,
+        }
+    }
+
+    pub(super) fn key_mut(&mut self, side: CorrelationSide) -> &mut SideKeyDraft {
+        match side {
+            CorrelationSide::Left => &mut self.left_key,
+            CorrelationSide::Right => &mut self.right_key,
+        }
+    }
+
+    pub(super) fn select_key_schema(&mut self, node: &NodeRef) {
+        if node.kind == ModelKind::Schema {
+            self.key_schema = Some(SelectedReference::chosen(SchemaName::from(
+                &node.identifier,
+            )));
+        }
+    }
+
     /// Selects `node` for the active right input. A changed first right relay also requires the
     /// right timeout relay again, which is offered by that relay's schema and branch.
     pub(super) fn select_right_input(&mut self, node: &NodeRef) {
@@ -167,21 +267,39 @@ impl CorrelatorDraft {
         self.right_timeout.invalidate();
     }
 
-    /// Appends a reference to `field` of `side`'s record to the `CORRELATE WHERE` text.
-    pub(super) fn insert_correlation_reference(&mut self, side: CorrelationSide, field: FieldName) {
-        side.reference(field).append_to(&mut self.correlate_where);
+    /// Requires the key schema to be selected again.
+    pub(super) fn invalidate_key_schema(&mut self) {
+        if let Some(schema) = &mut self.key_schema {
+            schema.invalidate();
+        }
     }
 
-    /// The right side, correlation and timeouts, or the first missing or unreadable one in form
-    /// order.
+    /// Appends a reference to `field` of `side`'s record to that side's key assignments.
+    pub(super) fn insert_correlation_reference(&mut self, side: CorrelationSide, field: FieldName) {
+        side.reference(field)
+            .append_to(&mut self.key_mut(side).assignments);
+    }
+
+    /// The key: its schema and each side's construction.
+    fn build_key(&self) -> error_stack::Result<CorrelationKey, ProcessorDraftError> {
+        let Some(selected) = &self.key_schema else {
+            return Err(Report::new(ProcessorDraftError::CorrelationKeySchema));
+        };
+        let Some(schema) = selected.current_name() else {
+            return Err(Report::new(ProcessorDraftError::CorrelationKeySchema));
+        };
+        Ok(CorrelationKey {
+            schema: schema.clone(),
+            left: self.left_key.build(CorrelationSide::Left)?,
+            right: self.right_key.build(CorrelationSide::Right)?,
+        })
+    }
+
+    /// The right side, key, match policy and timeouts, or the first missing or unreadable one in
+    /// form order.
     pub(super) fn build(&self) -> error_stack::Result<CorrelationParts, ProcessorDraftError> {
         let right = self.right.build(InputList::Right)?;
-        let correlate_where = self.correlate_where.trim();
-        if correlate_where.is_empty() {
-            return Err(Report::new(ProcessorDraftError::CorrelateWhere));
-        }
-        let correlate_where = parse_expression(correlate_where)
-            .change_context(ProcessorDraftError::CorrelateWhere)?;
+        let correlate_by = self.build_key()?;
         let match_policy = self
             .match_policy
             .ok_or_else(|| Report::new(ProcessorDraftError::MatchPolicy))?;
@@ -193,7 +311,7 @@ impl CorrelatorDraft {
         let right_timeout = self.right_timeout.build(CorrelationSide::Right)?;
         Ok(CorrelationParts {
             right,
-            correlate_where,
+            correlate_by,
             match_policy,
             max_time: max_time.to_string(),
             timeout_policy: CorrelationTimeoutPolicy {
@@ -211,7 +329,7 @@ impl CorrelatorDraft {
 )]
 mod tests {
     use meticulous::{OptionExt as _, ResultExt as _};
-    use nervix_models::{BinaryOperator, ModelName};
+    use nervix_models::{InheritedField, ModelName};
 
     use super::*;
 
@@ -226,7 +344,9 @@ mod tests {
     fn complete() -> CorrelatorDraft {
         let mut draft = CorrelatorDraft::default();
         draft.select_right_input(&node(ModelKind::Relay, "payments"));
-        draft.correlate_where = "left.id = right.id".into();
+        draft.select_key_schema(&node(ModelKind::Schema, "order_key"));
+        draft.left_key.inherit = "id".into();
+        draft.right_key.assignments = "id = lower(right.reference)".into();
         draft.match_policy = Some(CorrelatorMatchPolicy::Earliest);
         draft.max_time = " 5s ".into();
         draft.left_timeout.choose_drop();
@@ -265,17 +385,22 @@ mod tests {
         );
         assert_eq!(parts.right.r#where.len(), 1);
         assert_eq!(
-            parts.correlate_where,
-            Expression::Binary {
-                operator: BinaryOperator::Equal,
-                left: Box::new(Expression::Field(FieldReference::scoped(
-                    FieldScope::Left,
-                    field("id"),
-                ))),
-                right: Box::new(Expression::Field(FieldReference::scoped(
-                    FieldScope::Right,
-                    field("id"),
-                ))),
+            parts.correlate_by,
+            CorrelationKey {
+                schema: SchemaName::parse("order_key").assured("valid schema"),
+                left: KeyConstruction {
+                    inherit: Some(Inheritance::Fields(vec![InheritedField {
+                        field: field("id"),
+                        leak_sensitive: false,
+                    }])),
+                    assignments: Vec::new(),
+                },
+                right: KeyConstruction {
+                    inherit: None,
+                    assignments: parse_route_construction("SET id = lower(right.reference)")
+                        .assured("the assignment parses")
+                        .assignments,
+                },
             }
         );
         assert_eq!(parts.match_policy, CorrelatorMatchPolicy::Earliest);
@@ -302,10 +427,43 @@ mod tests {
             }
         ));
         draft.select_right_input(&node(ModelKind::Relay, "payments"));
-        assert_eq!(refusal(&draft), ProcessorDraftError::CorrelateWhere);
-        draft.correlate_where = "left.id =".into();
-        assert_eq!(refusal(&draft), ProcessorDraftError::CorrelateWhere);
-        draft.correlate_where = "left.id = right.id".into();
+        assert_eq!(refusal(&draft), ProcessorDraftError::CorrelationKeySchema);
+        draft.select_key_schema(&node(ModelKind::Schema, "order_key"));
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::CorrelationKeyConstruction {
+                side: CorrelationSide::Left
+            }
+        );
+        draft.left_key.inherit = "id SET".into();
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::CorrelationKeyInheritance {
+                side: CorrelationSide::Left
+            }
+        );
+        draft.left_key.inherit = "id".into();
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::CorrelationKeyConstruction {
+                side: CorrelationSide::Right
+            }
+        );
+        draft.right_key.assignments = "id = right.id WHERE right.id > 0".into();
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::CorrelationKeyAssignments {
+                side: CorrelationSide::Right
+            }
+        );
+        draft.right_key.assignments = "id =".into();
+        assert_eq!(
+            refusal(&draft),
+            ProcessorDraftError::CorrelationKeyAssignments {
+                side: CorrelationSide::Right
+            }
+        );
+        draft.right_key.assignments = "id = right.id".into();
         assert_eq!(refusal(&draft), ProcessorDraftError::MatchPolicy);
         draft.match_policy = Some(CorrelatorMatchPolicy::Latest);
         assert_eq!(refusal(&draft), ProcessorDraftError::MaxTime);
@@ -377,13 +535,43 @@ mod tests {
     }
 
     #[test]
-    fn correlation_references_enter_their_explicit_side_scopes() {
+    fn correlation_references_enter_their_own_sides_key_in_its_explicit_scope() {
         let mut draft = CorrelatorDraft::default();
+        draft.left_key.assignments = "order_id = ".into();
         draft.insert_correlation_reference(CorrelationSide::Left, field("order_id"));
-        assert_eq!(draft.correlate_where, "left.order_id");
-        draft.correlate_where.push_str(" =");
-        draft.insert_correlation_reference(CorrelationSide::Right, field("order_id"));
-        assert_eq!(draft.correlate_where, "left.order_id = right.order_id");
+        assert_eq!(draft.left_key.assignments, "order_id = left.order_id");
+        draft.right_key.assignments = "order_id =".into();
+        draft.insert_correlation_reference(CorrelationSide::Right, field("reference"));
+        assert_eq!(draft.right_key.assignments, "order_id = right.reference");
+        assert_eq!(draft.left_key.assignments, "order_id = left.order_id");
+    }
+
+    #[test]
+    fn a_changed_context_requires_the_key_schema_again() {
+        let mut draft = complete();
+        draft.invalidate_key_schema();
+        assert_eq!(refusal(&draft), ProcessorDraftError::CorrelationKeySchema);
+        draft.select_key_schema(&node(ModelKind::Schema, "order_key"));
+        assert!(draft.build().is_ok());
+    }
+
+    #[test]
+    fn key_refusals_name_their_side() {
+        assert_eq!(
+            ProcessorDraftError::CorrelationKeyConstruction {
+                side: CorrelationSide::Right
+            }
+            .to_string(),
+            "Choose fields the right side's key inherits or add its SET assignments"
+        );
+        assert_eq!(
+            ProcessorDraftError::CorrelationKeyAssignments {
+                side: CorrelationSide::Left
+            }
+            .to_string(),
+            "Enter the left side's key assignments as key fields and their values, separated by \
+             commas"
+        );
     }
 
     #[test]
