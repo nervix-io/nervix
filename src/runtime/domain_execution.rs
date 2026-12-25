@@ -356,6 +356,14 @@ impl RelayUnitRef {
 }
 
 impl DomainExecution {
+    /// Keeps every record that fails in an emitter from now on from that emitter's error arms, so
+    /// the emitter's answer to the teardown counts it.
+    pub(super) fn keep_emitter_failures(&self) {
+        for emitter_task in self.emitter_tasks.values() {
+            emitter_task.cut_report.keep_failures();
+        }
+    }
+
     /// Removes the owner task of every unit of `relay` this execution runs, in unit order.
     pub(super) fn take_relay_owner_tasks(&mut self, relay: &RelayName) -> Vec<RelayOwnerTask> {
         let units = self
@@ -665,8 +673,8 @@ impl Runtime {
             }
         }
 
-        // Domains that began or stopped stopping, whose client emitters look at their clocks again
-        // once the loop has released every domain entry.
+        // Domains whose clock says something else of where they stop, whose client emitters look at
+        // it again once the loop has released every domain entry.
         let mut stopping_changed = std::collections::BTreeSet::new();
         for (domain, state) in domains {
             let authority = authorities
@@ -675,11 +683,9 @@ impl Runtime {
                 .unwrap_or_else(DomainClockAuthority::initial);
             let mut entry = self.inner.domains.entry(domain.clone()).or_insert_with(|| {
                 let clock = DomainClockLifecycle::new(domain.clone());
-                // A saving node marks every clock it already holds once. A clock it creates
-                // afterwards reads the mark here, while its entry is not yet visible to that pass.
-                if *self.inner.node_save.borrow() == NodeSave::Saving {
-                    clock.mark_node_saving();
-                }
+                // A saving node marks every clock it already holds. A clock it creates afterwards
+                // reads the mark here, while its entry is not yet visible to that pass.
+                clock.mark_node_saving(self.inner.node_save.borrow().stopping_of(domain));
                 clock.synchronize(state, &authority);
                 RuntimeDomainState {
                     config: state.config.clone(),
@@ -701,10 +707,7 @@ impl Runtime {
                 continue;
             }
             let generation_changed = entry.start_version != state.start_version;
-            let was_stopping = entry.status == nervix_models::DomainStatus::Stopping;
-            if was_stopping != (state.status == nervix_models::DomainStatus::Stopping) {
-                stopping_changed.insert(domain.clone());
-            }
+            let stopped_before = entry.clock.stopping();
             entry.config = state.config.clone();
             entry.status = state.status.clone();
             entry.start_version = state.start_version;
@@ -717,6 +720,9 @@ impl Runtime {
             entry.stop_teardown = super::domain_stop::StopTeardown::of(state);
             entry.stop_enforced = super::domain_stop::StopTeardown::was_enforced(state);
             entry.clock.synchronize(state, &authority);
+            if entry.clock.stopping() != stopped_before {
+                stopping_changed.insert(domain.clone());
+            }
             if generation_changed || matches!(state.status, nervix_models::DomainStatus::Stopped) {
                 entry.progress.send_replace(None);
             }

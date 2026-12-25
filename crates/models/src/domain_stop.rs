@@ -438,12 +438,18 @@ impl StopCuts {
     }
 }
 
+impl Extend<StopCut> for StopCuts {
+    fn extend<I: IntoIterator<Item = StopCut>>(&mut self, cuts: I) {
+        for cut in cuts {
+            self.add(cut.entity, cut.kind, cut.items);
+        }
+    }
+}
+
 impl FromIterator<StopCut> for StopCuts {
     fn from_iter<I: IntoIterator<Item = StopCut>>(cuts: I) -> Self {
         let mut collected = Self::default();
-        for cut in cuts {
-            collected.add(cut.entity, cut.kind, cut.items);
-        }
+        collected.extend(cuts);
         collected
     }
 }

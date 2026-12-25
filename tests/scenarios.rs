@@ -21290,6 +21290,23 @@ async fn then_kafka_consumer_group_eventually_has_consumers(
         .expect("kafka consumer group did not reach expected member count");
 }
 
+/// Every consumer that joins a group makes the broker share the partitions out again, and a consumer
+/// that waits for an acknowledgement takes no part in that until it hears one. A scenario whose
+/// consumers will wait behind a destination that is down therefore first lets the group settle.
+#[then(expr = "Kafka consumer group {string} is eventually stable with {int} consumers")]
+async fn then_kafka_consumer_group_is_eventually_stable(
+    world: &mut ScenarioWorld,
+    group: String,
+    expected: usize,
+) {
+    let group = expand_placeholders(world, &group);
+    world
+        .cluster()
+        .kafka_consumer_group_stable_members(&group, expected)
+        .await
+        .expect("kafka consumer group did not settle with the expected member count");
+}
+
 /// A restarted node starts its ingestors only once it has prepared the cluster's runtime revision,
 /// so a group that regains its member shows the restarted runtime installed. The budget covers an
 /// installation that compiles WASM modules again on a loaded host.

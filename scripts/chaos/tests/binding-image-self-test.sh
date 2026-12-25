@@ -34,10 +34,17 @@ for field in revision wheel wheel_sha256; do
     fi
 done
 if "${chaos_dir}/run-baseline.sh" --image fixture --binding-image fixture >"${temp}/rejection.txt" 2>&1; then
-    echo 'binding image self-test: accepted the binding workload outside binding-endpoints' >&2
+    echo 'binding image self-test: accepted a binding image for a scenario without a client' >&2
     exit 1
 fi
-grep -Fq -- '--binding-image applies only to binding-endpoints' "${temp}/rejection.txt"
+grep -Fq -- '--binding-image applies only to binding-endpoints crowded-links' "${temp}/rejection.txt"
+for scenario in "${binding_image_scenarios[@]}"; do
+    if "${chaos_dir}/run-baseline.sh" --scenario "${scenario}" --image fixture >"${temp}/rejection.txt" 2>&1; then
+        echo "binding image self-test: accepted ${scenario} without a binding image" >&2
+        exit 1
+    fi
+    grep -Fq -- "${scenario} requires --binding-image" "${temp}/rejection.txt"
+done
 expect_refusal() {
     local reason="$1"
     shift
@@ -48,7 +55,6 @@ expect_refusal() {
     fi
     grep -Fq -- "${reason}" "${temp}/rejection.txt"
 }
-expect_refusal 'binding-endpoints requires --binding-image'
 expect_refusal 'owner-stop requires --nodes 3' --binding-image fixture --nodes 1 --fault owner-stop
 expect_refusal '--fault for binding-endpoints must be' --binding-image fixture --fault owner-partition
 printf 'binding image self-test passed\n'

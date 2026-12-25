@@ -36,6 +36,8 @@
 source "${script_dir}/recovery-scenario.sh"
 # shellcheck source=burst-load.sh
 source "${script_dir}/burst-load.sh"
+# shellcheck source=planned-graph.sh
+source "${script_dir}/planned-graph.sh"
 
 many_rows_domain=chaos_many_rows
 many_rows_output_topic=chaos_many_rows_output
@@ -72,32 +74,6 @@ many_rows_plan() {
         'INGESTOR many_rows_acked node-2' \
         'RELAY many_rows_to_small node-3' \
         'EMITTER many_rows_to_small_writer node-3'
-}
-
-# True when SHOW CLUSTER STATUS names the planned node as the owner of every entity. Keeps the answer
-# in CASE_DIR/placement.txt.
-many_rows_placed() {
-    local case_dir="$1"
-    cli_command 'SHOW CLUSTER STATUS;' >"${case_dir}/placement.txt" 2>&1 || return 1
-    local kind name node
-    while read -r kind name node; do
-        grep -Eq "domain=${many_rows_domain} kind=${kind,,} name=${name} (unit=[^ ]+ )?owner=${node}( |\$)" \
-            "${case_dir}/placement.txt" || return 1
-    done < <(many_rows_plan)
-}
-
-# Places the graph before START, one statement for each node.
-many_rows_place() {
-    local case_dir="$1"
-    local node selection
-    for node in node-1 node-2 node-3; do
-        selection="$(many_rows_plan | awk -v node="${node}" '$3 == node { printf "%s%s %s", separator, $1, $2; separator = ", " }')"
-        many_rows_cli "RELOCATE ${selection} ONTO NODE ${node} IGNORE PREFERENCES;" \
-            >"${case_dir}/relocate-${node}.txt" 2>&1 \
-            || many_rows_fail product "the graph could not be placed on ${node}; see many-rows/relocate-${node}.txt"
-    done
-    wait_for 'the many-rows graph on its planned nodes' 60 many_rows_placed "${case_dir}" \
-        || many_rows_fail product 'the many-rows graph did not report its planned owners; see many-rows/placement.txt'
 }
 
 # Writes the burst of SOURCE into the run's fixtures. The short event IDs keep the rows small.
@@ -235,7 +211,7 @@ run_many_rows() {
     cp "${script_dir}/fixtures/many-rows.plexus" "${artifact_dir}/fixtures/many-rows.plexus"
     many_rows_cli "$(<"${artifact_dir}/fixtures/many-rows.plexus")" >"${case_dir}/configure-plexus.txt" 2>&1 \
         || many_rows_fail product 'the many-rows graph could not be installed; see many-rows/configure-plexus.txt'
-    many_rows_place "${case_dir}"
+    planned_graph_place "${many_rows_domain}" many_rows_plan "${case_dir}"
 
     phase 'many rows: burst backlog of both sources'
     failure_category=controller

@@ -373,6 +373,11 @@ impl GivenUpStagedRows {
         self.acks.reject(reason);
     }
 
+    /// How many rows the commit held.
+    pub(super) fn rows(&self) -> u64 {
+        self.rows
+    }
+
     /// Releases every row as done, as the drop that destroys the emitter does, and answers how many
     /// they were.
     pub(super) fn release_as_done(&self) -> u64 {
@@ -474,6 +479,33 @@ impl EmitterGiveUp {
         if let Some(acks) = acks {
             self.given_up_staged
                 .push(GivenUpStagedRows::new(acks, rows));
+        }
+    }
+
+    /// How many rows the emitter gave up and has not offered to its error arms.
+    pub(super) fn unresolved_messages(&self) -> u64 {
+        let mut messages = 0_u64;
+        for batch in &self.given_up {
+            messages = messages
+                .checked_add(batch.unresolved_messages())
+                .assured("the rows one emitter gives up are fewer than u64::MAX");
+        }
+        for staged in &self.given_up_staged {
+            messages = messages
+                .checked_add(staged.rows)
+                .assured("the rows one emitter gives up are fewer than u64::MAX");
+        }
+        messages
+    }
+
+    /// Refuses to their sources the rows the emitter gave up and has not offered to its error arms,
+    /// because the emitter's task ends with them.
+    pub(super) fn fail_owed(&self, reason: &str) {
+        for batch in &self.given_up {
+            batch.fail_owed(reason);
+        }
+        for staged in &self.given_up_staged {
+            staged.reject(reason.to_owned());
         }
     }
 

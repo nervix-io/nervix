@@ -66,7 +66,7 @@ pub(super) use planned_move::{PartitionMove, PartitionMoveWait};
 
 use self::{followers::PartitionFollowers, transition::OwnerTransition};
 use super::{
-    BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,
+    BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle,
     OwnershipHandoffFreezeState, PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
     branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
     partition_claims::{ForgetPage, PartitionClaimError, UnitPartitionTransition},

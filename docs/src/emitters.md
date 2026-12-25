@@ -1109,15 +1109,16 @@ Changing only `FLUSH` is `DYNAMIC`, while adding or removing a source relay uses
 Changing the `CLIENT` definition itself follows the domain-pause configuration lifecycle.
 
 `ALTER` retains construction and error clauses when a replacement omits construction, so a body-mode
-change must remain valid with them. A complete `SET TO` body may replace construction along with
-the destination. The complete candidate is
-validated before the transaction commits and has the same effective drain obligation as an
-`ALTER` replacement. A destination that remains unavailable can prevent that drain. The operator
-can repair it, or `STOP` the domain, change the emitter while stopped, and `START` again. A graceful
-`STOP` does not wait for a destination that stays unavailable: records the emitter holds for a retry
-are cut and listed in the stop's answer, while a publish attempt already on the wire runs to its
-outcome, so a destination that accepts a request and never answers needs `STOP ENFORCE AFTER
-<duration>`. Stopping discards prepared requests and retry state; attached work depends on its
+change must remain valid with them. A complete `SET TO` body may replace construction along with the
+destination. The complete candidate is validated before the transaction commits and has the same
+effective drain obligation as an `ALTER` replacement. A destination that remains unavailable can
+prevent that drain. The operator can repair it, or `STOP` the domain, change the emitter while
+stopped, and `START` again. A graceful `STOP` does not wait for a destination that stays
+unavailable: records the emitter holds for a retry and those that waited behind them are cut and
+listed in the stop's answer, while a publish attempt already on the wire runs to its outcome, so a
+destination that accepts a request and never answers needs `STOP ENFORCE AFTER <duration>`. An
+emitter with a `REQUIRED WAIT` dependency is the exception: the stop waits for the records behind
+its retry. Stopping discards prepared requests and retry state; attached work depends on its
 ingestor's redelivery contract, and an endpoint that applied a request before losing its response
 may see a duplicate.
 
@@ -1126,6 +1127,13 @@ relays and keeps upstream ACK leases alive. `FLUSH` still controls when and how 
 flush; `MODE` controls when each record in that flush counts as published. `ATTACHED` and
 `DETACHED` are orthogonal: a detached emitter acknowledges upstream immediately but still performs
 its declared confirmations and retries for error visibility and backpressure.
+
+A stopping domain changes that. Once its domain [stops](domains-and-time.md#stopping-a-domain), such
+an emitter takes the rest of its input too, so nothing waits behind an unavailable destination. It
+does the same when its node shuts down and no other node goes on running the domain. While one does,
+it leaves that input to [its next owner](shutdown.md#saving-what-the-node-holds). An emitter with a
+`REQUIRED WAIT` dependency leaves its input in its relays in every case, because the wait for
+missing state would hold up the retry too.
 
 #### HTTP inspection and metrics
 

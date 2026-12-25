@@ -2,8 +2,8 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** The pipelined submission, sender-progress and lost-connection scenarios for one
-//!   ordered duplex stream.
+//! - **Owns.** The pipelined submission, abandoned-receive, sender-progress and lost-connection
+//!   scenarios for one ordered duplex stream.
 //! - **Depends on.** The interconnect test fixture and typed test messages.
 //! - **Must not know.** Product runtime graphs or consensus behavior.
 
@@ -713,6 +713,313 @@ async fn a_handler_read_abandoned_while_its_frame_decodes_leaves_the_frame_to_th
         (0..ABANDONED_WAIT_FRAMES).collect::<Vec<_>>(),
         "abandoning a handler's read must lose no frame and reorder none"
     );
+
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+}
+
+/// How many frames of a stream arrive while their class has no room for them. The large ones leave
+/// more behind in all than the stream's receive window holds, so a stream that does not give all of
+/// it back stalls before the last one.
+const FRAMES_WITHOUT_MEMORY: u64 = 8;
+
+/// What the class has free when a small frame arrives. It is less than any frame needs.
+const NO_ROOM_BYTES: u64 = 1;
+
+/// What the class has free when a large frame arrives: room for its first chunks, but not for all
+/// of it.
+const ROOM_FOR_A_PART_BYTES: u64 = 20 * 1024;
+
+const _: () = assert!(ROOM_FOR_A_PART_BYTES < LARGE_FRAME_PADDING_BYTES);
+
+/// Hold everything the commands class of `executor` has but `free` bytes, once nothing else is
+/// charged to it.
+async fn hold_all_but(executor: &Executor, free: u64) -> nervix_execution::Reservation {
+    eventually(executor, "an idle commands class", |executor| {
+        executor.memory(MemoryClass::Commands).reserved_bytes == 0
+    })
+    .await;
+    let held = executor
+        .memory(MemoryClass::Commands)
+        .capacity_bytes
+        .checked_sub(free)
+        .assured("the class is larger than the room a test leaves in it");
+    executor
+        .try_reserve(MemoryClass::Commands, held)
+        .assured("an idle class admits less than its capacity")
+}
+
+/// Wait until a charge waits for room in the commands class of `executor`. A waiting charge takes
+/// what little the class still has, so nothing is free from then on.
+async fn waited_for_memory(executor: &Executor) {
+    eventually(executor, "a frame's wait for memory", |executor| {
+        executor.memory(MemoryClass::Commands).available_bytes() == 0
+    })
+    .await;
+}
+
+/// A stream whose answers carry the padding its opening asks for.
+#[derive(Debug, Archive, Serialize, Deserialize)]
+struct PaddedAnswerStream {
+    padding: Vec<u8>,
+}
+
+impl InterconnectDuplexRequest for PaddedAnswerStream {
+    type Item = CountingItem;
+    type Response = LargeAnswer;
+
+    const NAME: &'static str = "test_padded_answer_stream";
+    const CLASS: PoolClass = PoolClass::Replication;
+    const SETUP_DEADLINE: crate::DuplexSetupDeadline = crate::DuplexSetupDeadline::Liveness;
+}
+
+/// A receive that took a part of its frame off the stream may have to wait for the memory to keep
+/// it. A caller that selects the receive against a timer or a command drops it while it waits, and
+/// the next receive must go on with exactly that part.
+#[nervix_primitives::test]
+async fn a_receive_abandoned_while_its_frame_waits_for_memory_leaves_the_frame_to_the_next_receive()
+{
+    receives_abandoned_without_memory_leave_their_frames(Vec::new(), NO_ROOM_BYTES).await;
+}
+
+/// The same with a frame of several chunks, whose first ones the reader has already kept.
+#[nervix_primitives::test]
+async fn a_receive_abandoned_partway_through_its_frame_leaves_all_of_it_to_the_next_receive() {
+    receives_abandoned_without_memory_leave_their_frames(
+        large_frame_padding(),
+        ROOM_FOR_A_PART_BYTES,
+    )
+    .await;
+}
+
+async fn receives_abandoned_without_memory_leave_their_frames(padding: Vec<u8>, free: u64) {
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_b,
+        executor_a,
+        ..
+    } = connected_transports().await;
+    transport_b
+        .register_duplex_handler::<PaddedAnswerStream, _, _>(
+            |_context, opening, items| async move {
+                let answers = futures_util::stream::unfold(
+                    (opening.padding, items),
+                    |(padding, mut items)| async move {
+                        let value = match items.next().await {
+                            Ok(Some(charged)) => charged.item.value,
+                            Ok(None) => return None,
+                            Err(error) => return Some((Err(error), (padding, items))),
+                        };
+                        let answer = LargeAnswer {
+                            value,
+                            padding: padding.clone(),
+                        };
+                        Some((Ok(answer), (padding, items)))
+                    },
+                );
+                Ok(DuplexResponses::new(answers))
+            },
+        )
+        .assured("the fresh test transport has no duplex handler with this name");
+
+    let (mut sender, mut receiver) = transport_a
+        .open_duplex_stream(
+            &node_b,
+            PaddedAnswerStream {
+                padding: padding.clone(),
+            },
+        )
+        .await
+        .expect("the duplex test stream should open");
+    for value in 0..FRAMES_WITHOUT_MEMORY {
+        sender
+            .send(CountingItem { value })
+            .await
+            .expect("every frame should be submitted");
+    }
+    sender
+        .finish()
+        .expect("the initiator should half-close its direction");
+
+    for value in 0..FRAMES_WITHOUT_MEMORY {
+        // The first answer uses up what the stream charged as it opened, so each later one has to
+        // charge for itself.
+        if value > 0 {
+            let held = hold_all_but(&executor_a, free).await;
+            nervix_primitives::select! {
+                received = receiver.next() => {
+                    panic!("the class has no room for answer {value}, yet it arrived: {received:?}")
+                }
+                () = waited_for_memory(&executor_a) => {}
+            }
+            drop(held);
+        }
+        let answer = timeout(Duration::from_secs(10), receiver.next())
+            .await
+            .expect("every answer should arrive before the test deadline")
+            .expect("the duplex stream should stay healthy")
+            .expect("every submitted frame should be answered");
+        assert_eq!(
+            answer.value, value,
+            "the answer an abandoned receive took off the stream is the next receive's"
+        );
+        assert_eq!(answer.padding, padding, "answer {value} arrives unchanged");
+    }
+    assert!(
+        timeout(Duration::from_secs(10), receiver.next())
+            .await
+            .expect("the half-close should arrive before the test deadline")
+            .expect("the duplex stream should stay healthy")
+            .is_none(),
+        "the responder ends its direction once the initiator half-closes"
+    );
+    eventually(
+        &executor_a,
+        "a class that holds nothing for a finished stream",
+        |executor| executor.memory(MemoryClass::Commands).reserved_bytes == 0,
+    )
+    .await;
+
+    transport_a.shutdown(crate::test_teardown_ceiling()).await;
+    transport_b.shutdown(crate::test_teardown_ceiling()).await;
+}
+
+/// How a test makes a handler drop the read it waits in.
+#[derive(Clone)]
+struct ReadInterrupt {
+    /// Ends the handler's wait for its next frame, as a heartbeat or a command does.
+    due: StdArc<Notify>,
+    /// Told once the handler has dropped that read.
+    dropped: StdArc<Notify>,
+}
+
+/// Answer each large frame with its value, dropping the read of the next one whenever the returned
+/// interrupt is due.
+fn register_interrupted_handler(transport: &Transport) -> ReadInterrupt {
+    let interrupt = ReadInterrupt {
+        due: StdArc::new(Notify::new()),
+        dropped: StdArc::new(Notify::new()),
+    };
+    let interrupts = interrupt.clone();
+    transport
+        .register_duplex_handler::<LargeFrameStream, _, _>(move |_context, _opening, items| {
+            let interrupt = interrupts.clone();
+            async move {
+                let answers = futures_util::stream::unfold(
+                    (items, interrupt),
+                    |(mut items, interrupt)| async move {
+                        loop {
+                            nervix_primitives::task::consume_budget().await;
+                            let read = nervix_primitives::select! {
+                                read = items.next() => read,
+                                () = interrupt.due.notified() => {
+                                    interrupt.dropped.notify_one();
+                                    continue;
+                                }
+                            };
+                            let value = match read {
+                                Ok(Some(charged)) => charged.item.value,
+                                Ok(None) => return None,
+                                Err(error) => return Some((Err(error), (items, interrupt))),
+                            };
+                            return Some((Ok(CountingAnswer { value }), (items, interrupt)));
+                        }
+                    },
+                );
+                Ok(DuplexResponses::new(answers))
+            }
+        })
+        .assured("the fresh test transport has no large frame handler");
+    interrupt
+}
+
+/// The responding side reads its frames the same way: a handler that selects its next frame against
+/// a heartbeat drops the read while the frame waits for memory.
+#[nervix_primitives::test]
+async fn a_handler_read_abandoned_while_its_frame_waits_for_memory_leaves_the_frame_to_the_next_read()
+ {
+    handler_reads_abandoned_without_memory_leave_their_frames(Vec::new(), NO_ROOM_BYTES).await;
+}
+
+/// The same with a frame of several chunks, whose first ones the reader has already kept.
+#[nervix_primitives::test]
+async fn a_handler_read_abandoned_partway_through_its_frame_leaves_all_of_it_to_the_next_read() {
+    handler_reads_abandoned_without_memory_leave_their_frames(
+        large_frame_padding(),
+        ROOM_FOR_A_PART_BYTES,
+    )
+    .await;
+}
+
+async fn handler_reads_abandoned_without_memory_leave_their_frames(padding: Vec<u8>, free: u64) {
+    let ConnectedTransports {
+        transport_a,
+        transport_b,
+        node_b,
+        executor_b,
+        ..
+    } = connected_transports().await;
+    let interrupt = register_interrupted_handler(&transport_b);
+    let (mut sender, mut receiver) = transport_a
+        .open_duplex_stream(&node_b, LargeFrameStream)
+        .await
+        .expect("the duplex test stream should open");
+
+    for value in 0..FRAMES_WITHOUT_MEMORY {
+        let frame = LargeItem {
+            value,
+            padding: padding.clone(),
+        };
+        // The first frame uses up what the stream charged as it opened, so each later one has to
+        // charge for itself.
+        let held = if value > 0 {
+            Some(hold_all_but(&executor_b, free).await)
+        } else {
+            None
+        };
+        let abandoned = async {
+            let Some(held) = held else {
+                return;
+            };
+            waited_for_memory(&executor_b).await;
+            interrupt.due.notify_one();
+            interrupt.dropped.notified().await;
+            drop(held);
+        };
+        // A large frame crosses only as far as the handler reads it.
+        let (sent, ()) = futures_util::future::join(sender.send(frame), abandoned).await;
+        sent.expect("every frame should be submitted");
+        let answer = timeout(Duration::from_secs(10), receiver.next())
+            .await
+            .unwrap_or_else(|_| {
+                panic!("frame {value} went with the read that was dropped: nobody answered it")
+            })
+            .expect("the duplex stream should stay healthy")
+            .expect("every submitted frame should be answered");
+        assert_eq!(
+            answer,
+            CountingAnswer { value },
+            "the frame an abandoned read took off the stream is the next read's"
+        );
+    }
+    sender
+        .finish()
+        .expect("the initiator should half-close its direction");
+    assert!(
+        timeout(Duration::from_secs(10), receiver.next())
+            .await
+            .expect("the half-close should arrive before the test deadline")
+            .expect("the duplex stream should stay healthy")
+            .is_none(),
+        "the responder ends its direction once the initiator half-closes"
+    );
+    eventually(
+        &executor_b,
+        "a class that holds nothing for a finished stream",
+        |executor| executor.memory(MemoryClass::Commands).reserved_bytes == 0,
+    )
+    .await;
 
     transport_a.shutdown(crate::test_teardown_ceiling()).await;
     transport_b.shutdown(crate::test_teardown_ceiling()).await;

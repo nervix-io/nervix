@@ -10,9 +10,16 @@
 use crate::scheduling;
 
 /// A value set at most once.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct OnceLock<T> {
     inner: std::sync::OnceLock<T>,
+}
+
+/// An empty cell, whatever its value's type, as the standard library's is.
+impl<T> Default for OnceLock<T> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl<T> OnceLock<T> {
