@@ -837,9 +837,13 @@ impl HoldingUnit {
         let MovingUnit {
             context, template, ..
         } = &self.moving;
-        let outcome = self
-            .moves
-            .progress(context, template, &mut self.instances, progress);
+        let outcome = self.moves.progress(
+            context,
+            template,
+            &mut self.instances,
+            &ListConfirmation::without_restored_branches(),
+            progress,
+        );
         let mut released = outcome.released;
         if let Some(install) = outcome.install {
             let built = install.begin(context, template).outcome().await;
