@@ -213,7 +213,7 @@ impl Runtime {
                       owner of its partition"
         )
     )]
-    async fn installed_partition_owner<'service>(
+    pub(super) async fn installed_partition_owner<'service>(
         &self,
         service: &'service ParametrizerPartitionService,
     ) -> Option<InstalledOwner<'service>> {

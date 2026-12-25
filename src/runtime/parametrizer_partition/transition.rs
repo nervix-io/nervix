@@ -9,9 +9,9 @@
 //!   transition when it begins before this one ended. How the partition services of a node leave a
 //!   retired transition, and whether an owner left the one a claimant still asks it about. Which
 //!   partition of the current count has a key in use, for a unit that holds the key's state
-//!   elsewhere.
-//! - **Depends on.** The installed partition services and the tables they show, the transition a
-//!   unit's plan carries and the holdings a unit publishes.
+//!   elsewhere, and whether every node knows that.
+//! - **Depends on.** The installed partition services and the tables they show, the question to a
+//!   partition's owner, the transition a unit's plan carries and the holdings a unit publishes.
 //! - **Must not know.** How the leader finds a transition settled, how a claimed key's lifetime moves
 //!   between partitions, or Plexus text.
 
@@ -42,6 +42,29 @@ pub(super) struct OwnerTransition {
 pub(in crate::runtime) struct KeyInUse {
     pub(in crate::runtime) unit: Unit,
     pub(in crate::runtime) key: BranchKey,
+    /// The lifetime the table names the key in.
+    incarnation: u64,
+}
+
+/// A partition's table as this node held it when it asked the partition's owner, which has answered
+/// since.
+///
+/// An owner tells its followers of a branch in one round, which can reach this node before another
+/// one, and it answers no question during a round. So every node that round got to knows each branch
+/// this table names. One it did not get to, because the node was out of reach or the round ended
+/// early, gets the complete table before the owner answers that node's next question.
+pub(in crate::runtime) struct AnnouncedTable {
+    table: StdArc<BranchTableView>,
+}
+
+impl AnnouncedTable {
+    /// Whether the table names the lifetime in which `used` is in use.
+    pub(in crate::runtime) fn names(&self, used: &KeyInUse) -> bool {
+        match self.table.entry(&used.key) {
+            Some(entry) => entry.incarnation == used.incarnation,
+            None => false,
+        }
+    }
 }
 
 impl OwnerTransition {
@@ -295,10 +318,47 @@ impl Runtime {
                 return Some(KeyInUse {
                     unit,
                     key: stored.clone(),
+                    incarnation: entry.incarnation,
                 });
             }
         }
         None
+    }
+
+    /// This node's table of the partition `unit` under the current count of `transition`, once every
+    /// node knows what it names. It asks the partition's owner once, and fails when that owner does
+    /// not answer.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit that offers the keys it holds outside their partition asks once per \
+                      partition and expiry scan, and again only for a key that came in since"
+        )
+    )]
+    pub(in crate::runtime) async fn announced_table(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        unit: Unit,
+    ) -> error_stack::Result<AnnouncedTable, BranchOwnershipError> {
+        let service = self.branch_partition_service(&BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: transition.parametrizer.clone(),
+            unit,
+            epoch: transition.epoch,
+        })?;
+        let table = service.view.load_full();
+        if service.decides_here {
+            // A round keeps the owner locked until it ends.
+            let owner = self.installed_partition_owner(&service).await;
+            if owner.is_none() {
+                return Err(Report::new(BranchOwnershipError::Unavailable));
+            }
+        } else {
+            self.request_table_confirmation(&service).await?;
+        }
+        Ok(AnnouncedTable { table })
     }
 
     /// Takes the partitions of `parametrizer` out of its retired transition on this node, where

@@ -8,7 +8,6 @@ use std::{
 
 use ahash::HashMap;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch};
-use nervix_interconnect::BranchDecisionKind;
 use nervix_models::{
     ClusterNodeName, CommandExecutionReference, ModelKind, ModelName, ParametrizerName,
     ParseAsType, RelayName, WasmStateResetReason, WasmStateResetScope,
@@ -33,7 +32,7 @@ use crate::{
             ClaimProgress, ClaimedKey, ProcessorPartitionMoves, ReleasedProcessorBranch,
         },
         processor_template::RetainedStateOpening,
-        test_fixtures::schedule_parametrizer,
+        test_fixtures::{SilentOwner, schedule_parametrizer},
         window_state::{
             WindowSnapshotSchemas, decode_window_processor_snapshot,
             encode_window_processor_snapshot,
@@ -727,15 +726,15 @@ impl HeldBulkMemory {
 }
 
 /// Run one attempt of `restore` to its end and install what it built, as the processor task does
-/// when nothing it opens waits for capacity. Returns whether the partition's list of branches
-/// decides about any copy the installed branches continued from.
+/// when nothing it opens waits for capacity. Returns what the unit still has to compare with its
+/// partition's list of branches.
 async fn attempt_once(
     restore: &mut PendingProcessorBranchRestore,
     context: &ProcessorRuntimeContext,
     template: &BranchTemplate,
     instances: &mut ProcessorBranches,
     last_persisted_lru_lsm: &mut u64,
-) -> error_stack::Result<bool, ProcessorBranchTaskError> {
+) -> error_stack::Result<FinishedRestore, ProcessorBranchTaskError> {
     let mut attempt = restore.begin(context, template);
     while let AttemptProgress::Waiting = attempt.run_until_waiting().await {
         attempt.until_no_longer_waiting().await;
@@ -1150,6 +1149,7 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
             &context,
             &template,
             &mut instances,
+            &ListConfirmation::without_restored_branches(),
             ClaimProgress::Located {
                 key: beta_key.clone(),
                 result: Ok(Some(partition_claims::LocatedKey::only_in(unit))),
@@ -1433,13 +1433,13 @@ async fn a_promoted_window_unit_ends_and_reports_the_branch_its_partitions_list_
         )
         .await;
     schedule_parametrizer(&runtime, &domain);
-    let _partition = runtime.install_test_branch_partition(
+    let partition = runtime.install_test_owned_branch_partition(
         &domain,
         &named("by_tenant"),
         Unit::SINGLE,
         named("node-1"),
-        [(acme.clone().expect("acme is a concrete key"), 3)],
     );
+    partition.replace(1, [(acme.clone().expect("acme is a concrete key"), 3)]);
     let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
     let processor = fixture.start(&runtime, &domain, &input, Vec::new());
 
@@ -1461,73 +1461,6 @@ async fn a_promoted_window_unit_ends_and_reports_the_branch_its_partitions_list_
             .await,
         Some(vec![10]),
         "the branch the list names keeps the window it had open"
-    );
-    processor.stop().await;
-}
-
-/// The partition's list can reach a node after the windows are back. Until it does, no branch ends
-/// and nothing is reported. Then beta, which the list lacks, is reported as lost. Acme, which the
-/// partition removes later by a decision of its own, is not.
-#[nervix_primitives::test]
-async fn a_promoted_window_unit_reports_lost_branches_once_its_partitions_list_arrives() {
-    let fixture = OpenWindowFixture::promoted();
-    let directory = tempfile::tempdir().expect("the state directory opens");
-    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
-    let acme = string_branch_key("tenant", "acme");
-    let beta = string_branch_key("tenant", "beta");
-    let acme_key = acme.clone().expect("acme is a concrete key");
-    fixture
-        .store_checkpoints(
-            &runtime,
-            &domain,
-            5,
-            &[
-                OpenBranch {
-                    key: acme.clone(),
-                    incarnation: 3,
-                    latency: 10,
-                },
-                OpenBranch {
-                    key: beta.clone(),
-                    incarnation: 4,
-                    latency: 100,
-                },
-            ],
-        )
-        .await;
-    schedule_parametrizer(&runtime, &domain);
-    let partition = runtime.install_test_branch_partition_without_table(
-        &domain,
-        &named("by_tenant"),
-        Unit::SINGLE,
-        named("node-1"),
-    );
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
-    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
-
-    processor
-        .until_it_runs(&[(acme.clone(), 3), (beta.clone(), 4)])
-        .await;
-    assert_eq!(
-        window_counter(&runtime, "nervix_window_lost_branches_total"),
-        None,
-        "a list the node does not know yet ends no branch"
-    );
-
-    partition.replace(3, [(acme_key.clone(), 3)]);
-    processor.until_it_runs(&[(acme.clone(), 3)]).await;
-    assert_eq!(
-        window_counter(&runtime, "nervix_window_lost_branches_total"),
-        Some(1),
-        "the branch the arrived list lacks is reported as lost"
-    );
-
-    partition.publish(4, [(acme_key, 3, BranchDecisionKind::Remove)]);
-    processor.until_it_runs(&[]).await;
-    assert_eq!(
-        window_counter(&runtime, "nervix_window_lost_branches_total"),
-        Some(1),
-        "a branch the partition removes by its own decision is not lost"
     );
     processor.stop().await;
 }
@@ -1583,11 +1516,13 @@ async fn a_former_lifetime_that_held_no_window_is_not_reported_as_lost() {
         .persist_latest_snapshot(&lifecycle, 7, &stale)
         .expect("the stale branch lifecycle is stored");
     schedule_parametrizer(&runtime, &domain);
+    let owner = SilentOwner::beside(&runtime).await;
+    owner.confirm_table();
     let _partition = runtime.install_test_branch_partition(
         &domain,
         &named("by_tenant"),
         Unit::SINGLE,
-        named("node-1"),
+        owner.node.clone(),
         [
             (acme.clone().expect("acme is a concrete key"), PRESENT),
             (beta.clone().expect("beta is a concrete key"), 5),
@@ -2718,6 +2653,12 @@ async fn a_processor_restoring_its_branches_refuses_to_name_the_branches_an_insp
 )]
 #[path = "processor_claim_settlement_tests.rs"]
 mod claim_settlement;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_list_confirmation_tests.rs"]
+mod list_confirmation;
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")
