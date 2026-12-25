@@ -470,7 +470,7 @@ impl ViewStep {
                 } => (old.decision.is_some() && entry.decision.is_none(), entry),
                 DiffItem::Remove(..) => continue,
             };
-            match entry.decision {
+            match &entry.decision {
                 Some(decision) => {
                     entry.parts.follow(if decision.draining {
                         BranchStanding::Draining

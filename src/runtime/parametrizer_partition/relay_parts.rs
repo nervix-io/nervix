@@ -89,7 +89,7 @@ impl ParametrizerPartitionService {
     pub(in crate::runtime) fn known_lifetime(&self, key: &BranchKey) -> Option<u64> {
         let view = self.view.load();
         let entry = view.branches.get(&ViewKey(key.clone()))?;
-        match entry.decision {
+        match &entry.decision {
             Some(decision) => Some(decision.incarnation),
             None => Some(entry.parts.incarnation()),
         }
@@ -102,7 +102,7 @@ impl ParametrizerPartitionService {
         let Some(entry) = view.branches.get(&ViewKey(key.clone())) else {
             return false;
         };
-        if let Some(decision) = entry.decision
+        if let Some(decision) = &entry.decision
             && decision.incarnation >= incarnation
         {
             return true;
