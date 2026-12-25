@@ -67,11 +67,10 @@ impl LinkedBranches {
         self.entries.get_mut(key)
     }
 
-    /// The key the table lists the branch of `key` under. Both are equal, and each can name the
-    /// external partition another record came from.
-    pub(super) fn listed_key(&self, key: &BranchKey) -> Option<&BranchKey> {
-        let (listed, _) = self.entries.get_key_value(key)?;
-        Some(listed)
+    /// The key the table lists the branch of `key` under, beside what it keeps for the branch. Both
+    /// keys are equal, and each can name the external partition another record came from.
+    pub(super) fn get_key_value(&self, key: &BranchKey) -> Option<(&BranchKey, &BranchTableEntry)> {
+        self.entries.get_key_value(key)
     }
 
     /// Every branch beside what the table keeps for it, in no order a caller may rely on.
