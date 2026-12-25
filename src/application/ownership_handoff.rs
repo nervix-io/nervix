@@ -60,6 +60,7 @@ use super::{
     entity_gate::{
         ClusterEntityGate, ClusterEntityGateScope, EntityGateParticipants, HoldSettlement,
     },
+    prepared_takeovers::TakeoverRound,
     session_service::SessionServiceImpl,
     transaction::TransactionStepImpactRecorder,
 };
@@ -612,6 +613,9 @@ pub(in crate::application) struct ForcedOwnershipRecoveryCoordinator<'a> {
 pub(super) struct ForcedRecoveryPreparations<'a> {
     service: &'a SessionServiceImpl,
     round: ForcedOwnershipRecoveryRound,
+    /// Lists the units that move for whoever relies on their owners, until this decision is applied
+    /// or given up. A decision that moves none has no list.
+    listed: Option<TakeoverRound<'a>>,
     attempts: Vec<RemotePrepareForcedOwnershipRecoveryRequest>,
     publication_may_be_applied: bool,
 }
@@ -624,9 +628,33 @@ impl<'a> ForcedRecoveryPreparations<'a> {
         Self {
             service,
             round,
+            listed: None,
             attempts: Vec::new(),
             publication_may_be_applied: false,
         }
+    }
+
+    /// Lists the units of `moves` as being taken over. A destination may choose the copy it goes on
+    /// from as soon as it is asked, so this precedes every request.
+    fn list_units(&mut self, domain: &DomainName, moves: &[PlannedOwnershipMove]) {
+        let mut units = BTreeSet::new();
+        for moved in moves {
+            units.insert(NodeUnitRef::new(moved.entity.clone(), moved.unit));
+            match &moved.input {
+                PlannedOwnershipInput::Unit => {}
+                PlannedOwnershipInput::IngestorUnits(layout) => {
+                    for (source, _) in &layout.sources {
+                        units.insert(NodeUnitRef::new(moved.entity.clone(), *source));
+                    }
+                }
+            }
+        }
+        if units.is_empty() {
+            return;
+        }
+        let takeovers = &self.service.inner.prepared_takeovers;
+        let round = self.round.coordination.clone();
+        self.listed = Some(takeovers.begin(round, domain.clone(), units));
     }
 
     pub(super) fn begin_publication(&mut self) {
@@ -703,6 +731,7 @@ impl ForcedOwnershipRecoveryCoordinator<'_> {
         attempts: &mut ForcedRecoveryPreparations<'_>,
     ) -> ForcedRecoveryReadiness {
         let moves = planned_ownership_moves(Some(current), Some(target));
+        attempts.list_units(current.domain(), &moves);
         let fingerprints = match HandoffFingerprints::of(current, target, &moves) {
             Ok(fingerprints) => fingerprints,
             Err(reason) => {

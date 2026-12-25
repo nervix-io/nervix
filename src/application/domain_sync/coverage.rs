@@ -4,7 +4,8 @@
 //! - **Owns.** The graph nodes a `SYNC` covers, the partitions they have at each committed revision,
 //!   the server to ask about each, whether a partition goes on from what the server asked before
 //!   held, and how often the partitions of a node have to be asked while keys move between them.
-//! - **Depends on.** One committed revision of the domain at a time.
+//! - **Depends on.** One committed revision of the domain at a time, and the units another server
+//!   is being prepared to take over.
 //! - **Must not know.** What a server answered, how it is asked, or how the statement waits and
 //!   ends.
 //!
@@ -15,9 +16,11 @@
 //! have started from an older copy. The partition counts as lost then, even where nothing is
 //! missing: the statement may fail without need, but it never reports a safety that was not reached.
 //!
-//! A server can still answer while the cluster records its run as lost. The cluster may then already
-//! have chosen the copy another server goes on from, so nothing the first one saves from there on is
-//! safe. Its units wait until the verdict is withdrawn or another server has them.
+//! A server can still answer while another one is being prepared to take one of its units over. The
+//! copy the other one goes on from may be chosen already, so nothing the first one saves from there
+//! on is safe. The unit waits until the takeover is given up, and is lost once it is applied. The
+//! verdict that a server is lost holds nothing back by itself: as long as no takeover is prepared,
+//! the copy is still to be chosen.
 
 #![cfg_attr(
     nervix_lint,
@@ -36,6 +39,14 @@ use nervix_models::{
     NodeRef, NodeUnitRef, OwnershipStateComponent, OwnershipStateRecoveryOutcome, ParametrizerName,
     PartitionOwnership, PartitionSyncLevel, ScheduledNode, ScheduledUnit,
 };
+
+/// The domain as one look at it found it.
+#[derive(Debug, Clone)]
+pub(super) struct DomainReading {
+    pub(super) committed: CommittedDomain,
+    /// The units another server was being prepared to take over just before `committed` was read.
+    pub(super) takeovers: BTreeSet<NodeUnitRef>,
+}
 
 /// One partition a `SYNC` covers.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -77,9 +88,9 @@ pub(super) enum PartitionNeed {
     Nobody { last: Option<ClusterNodeName> },
     /// The partition is what `server` keeps, and that server has not committed its run yet.
     NotBegun { server: ClusterNodeName },
-    /// `server` runs the partition, and its run is recorded lost. Another server may be about to go on
-    /// from a copy that is older than what `server` saves now.
-    Doubted { server: ClusterNodeName },
+    /// `server` runs the partition, and another one is being prepared to take it over, maybe from a
+    /// copy that is older than what `server` saves now.
+    TakeoverPrepared { server: ClusterNodeName },
     /// The level counts copies only, and no other server ever copies what `server` keeps.
     Nothing { server: ClusterNodeName },
     /// `last` ran the partition, and what replaced it need not hold what `last` held.
@@ -101,14 +112,8 @@ struct AskedServer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PartitionPlace {
     On(AskedServer),
-    /// On a server whose run is recorded lost.
-    Doubted(AskedServer),
-    Nowhere {
-        last: Option<AskedServer>,
-    },
-    Lost {
-        last: ClusterNodeName,
-    },
+    Nowhere { last: Option<AskedServer> },
+    Lost { last: ClusterNodeName },
 }
 
 /// How a parametrizer's partition count stood at the request.
@@ -144,6 +149,8 @@ pub(super) struct SyncCoverage {
     /// The graph nodes the domain had at the request and still has.
     nodes: BTreeMap<NodeRef, CoveredNode>,
     partitions: BTreeMap<CoveredPartition, PartitionPlace>,
+    /// The units another server is being prepared to take over.
+    takeovers: BTreeSet<NodeUnitRef>,
     /// What these nodes keep that no save covers.
     unsaved: BTreeMap<NodeRef, BTreeSet<OwnershipStateComponent>>,
 }
@@ -168,7 +175,7 @@ impl PartitionPlace {
     /// The server asked last, unless the partition is lost.
     fn asked(&self) -> Option<&AskedServer> {
         match self {
-            Self::On(asked) | Self::Doubted(asked) => Some(asked),
+            Self::On(asked) => Some(asked),
             Self::Nowhere { last } => last.as_ref(),
             Self::Lost { .. } => None,
         }
@@ -179,15 +186,14 @@ impl PartitionPlace {
         former: Option<Self>,
         unit: &ScheduledUnit,
         lineage: Option<CheckpointLineage>,
-        committed: &CommittedDomain,
+        runs: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
     ) -> Self {
-        let runs = &committed.runs;
         let server = unit.execution_node();
         let handover = unit.ownership_transition.as_ref();
         let asked = match former {
             None => None,
             Some(Self::Lost { last }) => return Self::Lost { last },
-            Some(Self::On(asked) | Self::Doubted(asked)) => Some(asked),
+            Some(Self::On(asked)) => Some(asked),
             Some(Self::Nowhere { last }) => last,
         };
         if let Some(asked) = &asked {
@@ -218,24 +224,19 @@ impl PartitionPlace {
             && let Some(run) = runs.get(server)
             && let Some(lineage) = lineage
         {
-            let asked = AskedServer {
+            return Self::On(AskedServer {
                 server: server.clone(),
                 run: *run,
                 ownership: PartitionOwnership::OneServer { lineage },
                 handover: handover.map(|handover| handover.id.clone()),
-            };
-            if committed.lost.contains(server) {
-                return Self::Doubted(asked);
-            }
-            return Self::On(asked);
+            });
         }
         Self::Nowhere { last: asked }
     }
 
     /// Where the part is that `server` keeps of a unit every server runs. The one history the cluster
     /// commits for such a unit is that of its first server by name, and starts over with that server,
-    /// so it says nothing about this part. No other server goes on from a copy of it, so a verdict
-    /// about its server takes nothing from what that server saved.
+    /// so it says nothing about this part.
     fn of_server_part(
         former: Option<Self>,
         server: &ClusterNodeName,
@@ -244,7 +245,7 @@ impl PartitionPlace {
         let asked = match former {
             None => None,
             Some(Self::Lost { last }) => return Self::Lost { last },
-            Some(Self::On(asked) | Self::Doubted(asked)) => Some(asked),
+            Some(Self::On(asked)) => Some(asked),
             Some(Self::Nowhere { last }) => last,
         };
         if let Some(asked) = &asked
@@ -270,16 +271,17 @@ impl PartitionPlace {
 
 impl SyncCoverage {
     /// What a `SYNC` to `level` of the domain covers that `requested` holds as the request finds it.
-    pub(super) fn of_request(level: PartitionSyncLevel, requested: &CommittedDomain) -> Self {
+    pub(super) fn of_request(level: PartitionSyncLevel, requested: &DomainReading) -> Self {
         let mut coverage = Self {
             level,
-            start_version: requested.state.start_version,
+            start_version: requested.committed.state.start_version,
             epochs: BTreeMap::new(),
             nodes: BTreeMap::new(),
             partitions: BTreeMap::new(),
+            takeovers: BTreeSet::new(),
             unsaved: BTreeMap::new(),
         };
-        if let Some(scheduled) = &requested.scheduled {
+        if let Some(scheduled) = &requested.committed.scheduled {
             for placed in scheduled.nodes() {
                 if let Some(parametrizer) = placed.node.partition_parametrizer() {
                     let epoch = EpochAtRequest::of(&scheduled.schedule, parametrizer);
@@ -313,8 +315,14 @@ impl SyncCoverage {
         running && committed.state.start_version == self.start_version
     }
 
-    /// Follows the covered graph nodes to `committed`, a newer revision than the last one looked at.
-    pub(super) fn look(&mut self, committed: &CommittedDomain) {
+    /// Follows the covered graph nodes to what `found` holds, which is no older than what the last
+    /// look found.
+    pub(super) fn look(&mut self, found: &DomainReading) {
+        let DomainReading {
+            committed,
+            takeovers,
+        } = found;
+        self.takeovers.clone_from(takeovers);
         let mut formerly = std::mem::take(&mut self.partitions);
         let mut nodes = std::mem::take(&mut self.nodes);
         self.unsaved.clear();
@@ -350,7 +358,7 @@ impl SyncCoverage {
                         let lineage = committed.lineages.get(&unit).copied();
                         let partition = CoveredPartition::Unit(unit);
                         let former = formerly.remove(&partition);
-                        let place = PartitionPlace::of_unit(former, placement, lineage, committed);
+                        let place = PartitionPlace::of_unit(former, placement, lineage, runs);
                         self.partitions.insert(partition, place);
                         continue;
                     }
@@ -471,13 +479,17 @@ impl SyncCoverage {
                     },
                 };
             }
-            PartitionPlace::Doubted(asked) => {
-                return PartitionNeed::Doubted {
-                    server: asked.server.clone(),
-                };
-            }
             PartitionPlace::Lost { last } => return PartitionNeed::Lost { last: last.clone() },
         };
+        // No other server ever goes on from a copy of the part a server keeps, so a takeover of its
+        // unit takes nothing from what that server saves.
+        if let CoveredPartition::Unit(unit) = partition
+            && self.takeovers.contains(unit)
+        {
+            return PartitionNeed::TakeoverPrepared {
+                server: asked.server.clone(),
+            };
+        }
         let level = match (partition, self.level) {
             (CoveredPartition::Unit(_), level) => level,
             (CoveredPartition::ServerPart { .. }, PartitionSyncLevel::Durable { .. }) => {

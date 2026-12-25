@@ -108,7 +108,7 @@ pub enum SyncWaitKind {
     /// A server to run it: none did.
     NoOwner = 1,
     /// The server that runs it, which had not begun to save it: it took the partition over, started
-    /// it, handed it to another server, or could not be reached.
+    /// it, handed it to another server, was being replaced by one, or could not be reached.
     Owner = 2,
     /// The server that runs it, which was saving some of its states.
     Save = 3,

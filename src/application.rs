@@ -208,6 +208,7 @@ mod ownership_hold;
 mod partition_transition;
 mod placement_groups;
 mod preflight;
+mod prepared_takeovers;
 pub use nervix_execution::{
     RuntimeThreadOverrides, RuntimeThreadSettings, RuntimeThreadStackSize, RuntimeWorkerThreads,
 };
@@ -1143,6 +1144,7 @@ impl Application {
                 command_executions: Default::default(),
                 domain_stops: Default::default(),
                 domain_syncs,
+                prepared_takeovers: Default::default(),
                 transaction_executions: DashMap::with_hasher(RandomState::new()),
                 transaction_recovery: transaction::TransactionRecovery::new(
                     settings

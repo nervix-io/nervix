@@ -2395,7 +2395,7 @@ union SyncEnding {
 table SyncWaitNoOwner {}
 
 /// The server that runs the partition has not begun to save it: it takes the partition over, starts
-/// it, hands it to another server, or cannot be reached.
+/// it, hands it to another server, is being replaced by one, or cannot be reached.
 table SyncWaitOwner {}
 
 /// The server that runs the partition saves these states.

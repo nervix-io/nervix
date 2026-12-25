@@ -262,6 +262,8 @@ pub(in crate::application) struct SessionServiceInner {
     pub(in crate::application) domain_stops: super::domain_stop::DomainStops,
     /// Every `SYNC` this node runs as the leader. Nothing of them is stored.
     pub(in crate::application) domain_syncs: super::domain_sync::DomainSyncs,
+    /// The units this leader is preparing another server to take over.
+    pub(in crate::application) prepared_takeovers: super::prepared_takeovers::PreparedTakeovers,
     /// Calls adopting the same replicated transaction share one executor without serializing
     /// commits in independent domains.
     pub(in crate::application) transaction_executions:

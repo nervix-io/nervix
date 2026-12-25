@@ -4,7 +4,8 @@
 //! - **Owns.** Having the server of every covered partition asked, following the committed domain
 //!   while it changes, and deciding how the statement ends.
 //! - **Depends on.** The coverage, which judges each committed revision, the questions between
-//!   servers, the list of running syncs, and consensus for committed state and leadership.
+//!   servers, the list of running syncs, the takeovers this leader prepares, and consensus for
+//!   committed state and leadership.
 //! - **Must not know.** How the statement was sent, or how its answer reads.
 //!
 //! The statement succeeds only for what was true while this server led the cluster. A leader that
@@ -25,7 +26,7 @@ use std::{collections::BTreeMap, convert::Infallible};
 
 use futures_util::{StreamExt as _, future::BoxFuture, stream::FuturesUnordered};
 use meticulous::ResultExt as _;
-use nervix_consensus::{CommittedDomain, LeaderTenure, Observer};
+use nervix_consensus::{LeaderTenure, Observer};
 use nervix_interconnect::domain_sync::{UnitSyncRequest, UnitSyncStatus};
 use nervix_models::{
     DomainName, PartitionSyncLevel, SyncCancellation, SyncEnding, SyncFailure, SyncReport, SyncWait,
@@ -33,26 +34,30 @@ use nervix_models::{
 use nervix_primitives::sync::watch;
 
 use super::{
-    coverage::{CoveredPartition, PartitionNeed, PartitionQuestion, SyncCoverage},
+    coverage::{CoveredPartition, DomainReading, PartitionNeed, PartitionQuestion, SyncCoverage},
     interconnect::AskedUnit,
     registry::{PartitionProgress, PartitionStanding, RunningSync, SyncStanding},
 };
 use crate::application::{
-    session::admission::RequestAdmission, session_service::SessionServiceImpl,
+    prepared_takeovers::TakeoverWatch, session::admission::RequestAdmission,
+    session_service::SessionServiceImpl,
 };
 
-/// A domain's committed state, with a wake for every commit that may change it.
+/// A domain's committed state and the takeovers this leader prepares in it, with a wake for every
+/// change of either.
 pub(super) struct WatchedDomain {
     observer: Observer,
     domain: DomainName,
     domains: watch::Receiver<u64>,
     schedule: watch::Receiver<u64>,
     placement: watch::Receiver<u64>,
+    takeovers: TakeoverWatch,
 }
 
 impl WatchedDomain {
-    pub(super) fn new(observer: Observer, domain: DomainName) -> Self {
+    pub(super) fn new(observer: Observer, takeovers: TakeoverWatch, domain: DomainName) -> Self {
         Self {
+            takeovers,
             domains: observer.subscribe_domains(),
             schedule: observer.subscribe_schedule(),
             placement: observer.subscribe_placement_inputs(),
@@ -62,15 +67,22 @@ impl WatchedDomain {
     }
 
     /// The domain at the newest revision this server applied, or nothing when it was dropped.
-    pub(super) fn read(&mut self) -> Option<CommittedDomain> {
+    pub(super) fn read(&mut self) -> Option<DomainReading> {
         // A commit after these marks wakes the next wait, whether or not the read below sees it.
         self.domains.borrow_and_update();
         self.schedule.borrow_and_update();
         self.placement.borrow_and_update();
-        self.observer.committed_domain(&self.domain)
+        // The takeovers come first. One that ends between the two reads then shows in the committed
+        // state. Read last, it would show in neither.
+        let takeovers = self.takeovers.units_of(&self.domain);
+        let committed = self.observer.committed_domain(&self.domain)?;
+        Some(DomainReading {
+            committed,
+            takeovers,
+        })
     }
 
-    /// Resolves once something was committed since the last read.
+    /// Resolves once a commit followed the last read, or the beginning or the end of a takeover.
     async fn changed(&mut self) {
         async fn next(commits: &mut watch::Receiver<u64>) {
             if commits.changed().await.is_err() {
@@ -82,6 +94,7 @@ impl WatchedDomain {
             () = next(&mut self.domains) => {}
             () = next(&mut self.schedule) => {}
             () = next(&mut self.placement) => {}
+            () = self.takeovers.changed() => {}
         }
     }
 }
@@ -90,7 +103,7 @@ impl WatchedDomain {
 pub(super) struct SyncBasis {
     pub(super) level: PartitionSyncLevel,
     /// The domain as the request found it.
-    pub(super) requested: CommittedDomain,
+    pub(super) requested: DomainReading,
     pub(super) commits: WatchedDomain,
     /// The leadership the statement runs in, whose state holds what every leader before it committed.
     pub(super) tenure: LeaderTenure,
@@ -230,13 +243,13 @@ impl SyncRun<'_> {
     /// Follows the domain to the newest revision this server applied. Answers whether the domain
     /// still runs as it did at the request.
     fn look(&mut self, commits: &mut WatchedDomain) -> bool {
-        let Some(committed) = commits.read() else {
+        let Some(found) = commits.read() else {
             return false;
         };
-        if !self.coverage.runs_on(&committed) {
+        if !self.coverage.runs_on(&found.committed) {
             return false;
         }
-        self.coverage.look(&committed);
+        self.coverage.look(&found);
         self.follow_coverage();
         true
     }
@@ -263,7 +276,7 @@ impl SyncRun<'_> {
                     (Some(question), waiting(owner, SyncWait::Owner))
                 }
                 PartitionNeed::Nobody { last } => (None, waiting(last, SyncWait::NoOwner)),
-                PartitionNeed::NotBegun { server } | PartitionNeed::Doubted { server } => {
+                PartitionNeed::NotBegun { server } | PartitionNeed::TakeoverPrepared { server } => {
                     (None, waiting(Some(server), SyncWait::Owner))
                 }
                 PartitionNeed::Nothing { server } => {

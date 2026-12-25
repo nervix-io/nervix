@@ -2,7 +2,8 @@
 Feature: SYNC waits for a server that is down and never claims a safety it did not reach
   A server that keeps copies can be down for a moment. A SYNC that needs it waits, says so, and goes
   on once the server is back. A server that ran a part of the domain and is gone took along what it
-  had not saved, so a SYNC that asked for that part fails and names it.
+  had not saved, so a SYNC that asked for that part fails and names it. While another server is being
+  prepared to take a part over, a SYNC calls nothing of that part safe.
 
   # The server that is down keeps copies and runs nothing, so the graph goes on without it. All of
   # the graph starts while that server takes no work, and it gets its copies once it does.
@@ -233,6 +234,101 @@ Feature: SYNC waits for a server that is down and never claims a safety it did n
       window_processor payment_window: reached, 0 asked
       """
     And within "60s" client "observer" sees window "payment_window" hold 2 rows
+
+  # The leader counts node-3 as lost and has node-1 choose the copy it will go on from. The schedule
+  # that moves the ledger is held back right there. Then node-3 answers again. What it saves and
+  # copies from there on is not in the chosen copy, so the second SYNC must not call it safe. If
+  # node-3 falls silent once more, the held schedule is applied all the same. If it does not, the
+  # schedule is given up and the ledger stays where it is.
+  @domain_sync_takeover
+  Scenario Outline: A SYNC waits for a partition whose takeover is prepared, and has <ending> once the takeover is <settled>
+    Given runtime replication is configured with replica count 1 and snapshot interval "10h"
+    And the production sticky scheduler is configured
+    And a 3 node nervix cluster is started
+    And node "node-1" eventually reports leader "node-1"
+    And the active domain is "{{domain}}"
+    And the leader node is configured with these Plexus commands
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CORDON NODE node-2;
+      CORDON NODE node-3;
+      CREATE SCHEMA payment (tenant STRING, payment_id STRING);
+      CREATE SCHEMA tenant_key (tenant STRING);
+      CREATE SCHEMA payment_key (payment_id STRING);
+      CREATE WIRE JSON SCHEMA payment_wire MODE STRICT (tenant string, payment_id string);
+      CREATE WIRE JSON CODEC payment_codec FROM WIRE SCHEMA payment_wire TO SCHEMA payment;
+      CREATE PARAMETRIZER tenants SCHEMA tenant_key TTL 1h MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY payments SCHEMA payment PARAMETRIZED BY tenants;
+      CREATE RELAY unique_payments SCHEMA payment PARAMETRIZED BY tenants;
+      CREATE VHOST edge sync-takeover-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT payment_ingress ON edge PATH '/payments';
+      CREATE HTTP ENDPOINT INGESTOR payments_in FROM payment_ingress MODE ACK MAX 8 ACK TIMEOUT 30s
+        ON QUIESCE REJECT RETRY AFTER 1s DECODE USING payment_codec
+        TO payments INHERIT ALL PARAMETRIZED BY tenants SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE DEDUPLICATOR ledger FROM payments
+        DEDUPLICATE ON SCHEMA payment_key INHERIT payment_id
+        MAX TIME 1h PARAMETRIZED BY tenants TO unique_payments INHERIT ALL FLUSH IMMEDIATE;
+      START;
+      UNCORDON NODE node-3;
+      RELOCATE DEDUPLICATOR ledger ONTO NODE node-3 IGNORE PREFERENCES;
+      """
+    And client "operator" is connected to the leader node
+    Then node "node-1" eventually accepts http traffic for host "sync-takeover-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"alpha","payment_id":"paid-1"}
+      """
+    When http payload is posted to node "node-1" with host "sync-takeover-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"beta","payment_id":"paid-1"}
+      """
+    And client "operator" executes these Plexus commands
+      """
+      SYNC IN MEMORY TO 1 REPLICAS;
+      """
+    Then the typed sync report says the sync was "reached"
+    Given the first forced recovery publication is paused
+    When application health probes from node "node-1" to node "node-3" fail
+    Then within "60s" node "node-1" reports node "node-3" lost
+    And the first forced recovery publication reaches its pause
+    When application health probes from node "node-1" to node "node-3" are restored
+    Then within "30s" node "node-1" reports node "node-3" not lost
+    When http payloads are posted in order to node "node-1" with host "sync-takeover-{{test_id}}.example.com" path "/payments"
+      """
+      {"tenant":"alpha","payment_id":"paid-2"}
+      {"tenant":"beta","payment_id":"paid-2"}
+      """
+    And this Plexus command request begins executing in the background on the leader node
+      """
+      SYNC IN MEMORY TO 1 REPLICAS;
+      """
+    Then within "60s" client "operator" eventually reads "SHOW OPERATIONS;" with
+      """
+      waits_for=its owner to begin
+      """
+    And the background command request has not completed within "2s"
+    When application health probes from node "node-1" to node "node-3" <probes>
+    Then within "60s" node "node-1" reports node "node-3" <standing>
+    When the first forced recovery publication is released
+    Then within "60s" the background command request ends
+    And the typed sync report says the sync was "<ending>"
+    And the typed sync report has deduplicator "ledger" once, on node "node-3"
+    # The first SYNC called these safe, so whichever server has the ledger now still knows them.
+    And within "60s" client "operator" sees deduplicator "ledger" hold at least "2" rows
+    When client "operator" executes these Plexus commands
+      """
+      SHOW DEDUPLICATOR ledger STATE keys WHERE state.payment_id = 'paid-1' FORMAT JSON;
+      """
+    Then the last processor state section "keys" rows match
+      """
+      {"branch":{"tenant":"alpha"},"fields":{"payment_id":"paid-1"}}
+      {"branch":{"tenant":"beta"},"fields":{"payment_id":"paid-1"}}
+      """
+
+    Examples:
+      | probes       | standing | settled  | ending  |
+      | fail         | lost     | applied  | failed  |
+      | are restored | not lost | given up | reached |
 
   # Every server runs a part of an endpoint and saves it for itself. The cluster numbers the runs of
   # such an endpoint by its first server alone. When that server starts again, the other servers still

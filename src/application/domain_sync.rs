@@ -126,14 +126,18 @@ impl SessionServiceImpl {
                 return Err(Box::new(answer));
             }
         };
-        let mut commits = WatchedDomain::new(self.inner.consensus.observer(), domain.clone());
+        let mut commits = WatchedDomain::new(
+            self.inner.consensus.observer(),
+            self.inner.prepared_takeovers.watch(),
+            domain.clone(),
+        );
         let Some(requested) = commits.read() else {
             return Err(refuse(format!(
                 "domain '{}' does not exist",
                 domain.as_str()
             )));
         };
-        let standing = match requested.state.status {
+        let standing = match requested.committed.state.status {
             DomainStatus::Running | DomainStatus::Paused => None,
             DomainStatus::Stopping => Some("is stopping"),
             DomainStatus::Stopped => Some("is not running"),

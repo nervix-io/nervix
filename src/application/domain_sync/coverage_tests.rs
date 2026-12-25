@@ -30,8 +30,8 @@ const SERVERS: [&str; 3] = ["node-1", "node-2", "node-3"];
 const ONE_REPLICA: PartitionSyncLevel = PartitionSyncLevel::Durable { replicas: 1 };
 
 /// The domain `payments` with the graph nodes `nodes`, committed by three servers in their first
-/// run. The state of every unit belongs to history one.
-fn revision(nodes: Vec<NodeSchedule>) -> CommittedDomain {
+/// run. The state of every unit belongs to history one, and no takeover is prepared.
+fn revision(nodes: Vec<NodeSchedule>) -> DomainReading {
     let domain = named::<DomainName>("payments");
     let scheduled = ScheduledDomain::new(domain.clone(), nodes, Vec::new());
     let mut lineages = BTreeMap::new();
@@ -42,7 +42,7 @@ fn revision(nodes: Vec<NodeSchedule>) -> CommittedDomain {
     for server in SERVERS {
         runs.insert(node_named(server), ClusterNodeIncarnation::new(1));
     }
-    CommittedDomain {
+    let committed = CommittedDomain {
         state: DomainState {
             id: domain,
             config: DomainConfig {
@@ -59,6 +59,10 @@ fn revision(nodes: Vec<NodeSchedule>) -> CommittedDomain {
         lineages,
         runs,
         lost: BTreeSet::new(),
+    };
+    DomainReading {
+        committed,
+        takeovers: BTreeSet::new(),
     }
 }
 
@@ -78,8 +82,9 @@ fn deduplicator_partition(name: &str, partition: u32) -> NodeUnitRef {
     )
 }
 
-fn unit_of<'a>(committed: &'a mut CommittedDomain, unit: &NodeUnitRef) -> &'a mut ScheduledUnit {
-    committed
+fn unit_of<'a>(found: &'a mut DomainReading, unit: &NodeUnitRef) -> &'a mut ScheduledUnit {
+    found
+        .committed
         .scheduled
         .as_mut()
         .expect("the fixture schedules graph nodes")
@@ -89,29 +94,30 @@ fn unit_of<'a>(committed: &'a mut CommittedDomain, unit: &NodeUnitRef) -> &'a mu
 }
 
 /// Puts `unit` on `server`, which starts another history of its state.
-fn place(committed: &mut CommittedDomain, unit: &NodeUnitRef, server: &str) {
-    let placed = unit_of(committed, unit);
+fn place(found: &mut DomainReading, unit: &NodeUnitRef, server: &str) {
+    let placed = unit_of(found, unit);
     placed.primary_node = Some(node_named(server));
     placed.assigned_nodes = vec![node_named(server)];
-    let history = match committed.lineages.get(unit) {
+    let history = match found.committed.lineages.get(unit) {
         Some(former) => former.0 + 1,
         None => 1,
     };
-    committed
+    found
+        .committed
         .lineages
         .insert(unit.clone(), CheckpointLineage(history));
 }
 
 /// Hands `unit` over from `source` to `destination`, and records how its state went along.
 fn hand_over(
-    committed: &mut CommittedDomain,
+    found: &mut DomainReading,
     unit: &NodeUnitRef,
     source: &str,
     destination: &str,
     state_recovery: OwnershipStateRecoveryOutcome,
 ) {
-    place(committed, unit, destination);
-    unit_of(committed, unit).ownership_transition = Some(OwnershipTransition {
+    place(found, unit, destination);
+    unit_of(found, unit).ownership_transition = Some(OwnershipTransition {
         id: format!("{source}-to-{destination}"),
         source: node_named(source),
         destination: node_named(destination),
@@ -121,16 +127,17 @@ fn hand_over(
 }
 
 /// Takes the server away that runs `unit`, without another one in its place.
-fn unplace(committed: &mut CommittedDomain, unit: &NodeUnitRef) {
-    let placed = unit_of(committed, unit);
+fn unplace(found: &mut DomainReading, unit: &NodeUnitRef) {
+    let placed = unit_of(found, unit);
     placed.primary_node = None;
     placed.assigned_nodes = Vec::new();
-    committed.lineages.remove(unit);
+    found.committed.lineages.remove(unit);
 }
 
 /// Starts `server` again, which ends its former run.
-fn restart(committed: &mut CommittedDomain, server: &str) {
-    committed
+fn restart(found: &mut DomainReading, server: &str) {
+    found
+        .committed
         .runs
         .insert(node_named(server), ClusterNodeIncarnation::new(2));
 }
@@ -171,26 +178,26 @@ fn lost(server: &str) -> Option<PartitionNeed> {
 #[test]
 fn a_planned_move_goes_on_with_the_new_owner_and_no_longer_needs_the_former_one() {
     let ledger = deduplicator("ledger");
-    let mut committed = revision(vec![scheduled_node_on(
+    let mut found = revision(vec![scheduled_node_on(
         "ledger",
         ModelKind::Deduplicator,
         "node-1",
     )]);
-    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
     assert_eq!(need_of(&coverage, &ledger), asks("node-1", 1));
 
     hand_over(
-        &mut committed,
+        &mut found,
         &ledger,
         "node-1",
         "node-2",
         OwnershipStateRecoveryOutcome::Complete,
     );
-    coverage.look(&committed);
+    coverage.look(&found);
     assert_eq!(need_of(&coverage, &ledger), asks("node-2", 2));
 
-    restart(&mut committed, "node-1");
-    coverage.look(&committed);
+    restart(&mut found, "node-1");
+    coverage.look(&found);
     assert_eq!(need_of(&coverage, &ledger), asks("node-2", 2));
     assert_eq!(
         coverage.partitions().count(),
@@ -202,46 +209,46 @@ fn a_planned_move_goes_on_with_the_new_owner_and_no_longer_needs_the_former_one(
 #[test]
 fn a_planned_move_from_a_server_that_started_again_meanwhile_does_not_go_on() {
     let ledger = deduplicator("ledger");
-    let mut committed = revision(vec![scheduled_node_on(
+    let mut found = revision(vec![scheduled_node_on(
         "ledger",
         ModelKind::Deduplicator,
         "node-1",
     )]);
-    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
 
     // The server starts again without the changes it had not saved, and hands over what it has.
-    restart(&mut committed, "node-1");
+    restart(&mut found, "node-1");
     hand_over(
-        &mut committed,
+        &mut found,
         &ledger,
         "node-1",
         "node-2",
         OwnershipStateRecoveryOutcome::Complete,
     );
-    coverage.look(&committed);
+    coverage.look(&found);
     assert_eq!(need_of(&coverage, &ledger), lost("node-1"));
 }
 
 #[test]
 fn a_move_recorded_before_the_request_says_nothing_about_a_later_owner() {
     let ledger = deduplicator("ledger");
-    let mut committed = revision(vec![scheduled_node_on(
+    let mut found = revision(vec![scheduled_node_on(
         "ledger",
         ModelKind::Deduplicator,
         "node-1",
     )]);
     hand_over(
-        &mut committed,
+        &mut found,
         &ledger,
         "node-1",
         "node-2",
         OwnershipStateRecoveryOutcome::Complete,
     );
-    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
     assert_eq!(need_of(&coverage, &ledger), asks("node-2", 2));
 
-    place(&mut committed, &ledger, "node-3");
-    coverage.look(&committed);
+    place(&mut found, &ledger, "node-3");
+    coverage.look(&found);
     assert_eq!(need_of(&coverage, &ledger), lost("node-2"));
 }
 
@@ -252,25 +259,25 @@ fn a_failover_loses_the_partition_for_good() {
         OwnershipStateRecoveryOutcome::Reset,
     ] {
         let ledger = deduplicator("ledger");
-        let mut committed = revision(vec![scheduled_node_on(
+        let mut found = revision(vec![scheduled_node_on(
             "ledger",
             ModelKind::Deduplicator,
             "node-1",
         )]);
-        let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+        let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
 
-        hand_over(&mut committed, &ledger, "node-1", "node-2", state_recovery);
-        coverage.look(&committed);
+        hand_over(&mut found, &ledger, "node-1", "node-2", state_recovery);
+        coverage.look(&found);
         assert_eq!(need_of(&coverage, &ledger), lost("node-1"));
 
         hand_over(
-            &mut committed,
+            &mut found,
             &ledger,
             "node-2",
             "node-3",
             OwnershipStateRecoveryOutcome::Complete,
         );
-        coverage.look(&committed);
+        coverage.look(&found);
         assert_eq!(
             need_of(&coverage, &ledger),
             lost("node-1"),
@@ -279,20 +286,20 @@ fn a_failover_loses_the_partition_for_good() {
     }
 }
 
-/// A server recorded lost may still answer, while another one already gets the unit from a copy that
-/// was chosen before. So nothing about the unit is asked until the verdict is withdrawn, whether the
-/// sync was requested before the verdict or after it.
+/// The present server may still answer, but the copy that the next one goes on from may be chosen
+/// already. So nothing about the unit is asked until the takeover is given up, whether the sync was
+/// requested before its preparation began or after. Other units of that server are asked on.
 #[test]
-fn a_unit_waits_as_long_as_its_server_is_recorded_lost() {
+fn a_unit_waits_as_long_as_another_server_is_prepared_to_take_it_over() {
     let ledger = deduplicator("ledger");
-    let undoubted = revision(vec![scheduled_node_on(
-        "ledger",
-        ModelKind::Deduplicator,
-        "node-1",
-    )]);
-    let mut recorded_lost = undoubted.clone();
-    recorded_lost.lost.insert(node_named("node-1"));
-    let mut taken_over = recorded_lost.clone();
+    let totals = deduplicator("totals");
+    let settled = revision(vec![
+        scheduled_node_on("ledger", ModelKind::Deduplicator, "node-1"),
+        scheduled_node_on("totals", ModelKind::Deduplicator, "node-1"),
+    ]);
+    let mut prepared = settled.clone();
+    prepared.takeovers.insert(ledger.clone());
+    let mut taken_over = settled.clone();
     hand_over(
         &mut taken_over,
         &ledger,
@@ -300,68 +307,92 @@ fn a_unit_waits_as_long_as_its_server_is_recorded_lost() {
         "node-2",
         OwnershipStateRecoveryOutcome::Unverified,
     );
+    let waits = Some(PartitionNeed::TakeoverPrepared {
+        server: node_named("node-1"),
+    });
 
     for (requested, when) in [
-        (&undoubted, "requested before the verdict"),
-        (&recorded_lost, "requested after the verdict"),
+        (&settled, "requested before the preparation"),
+        (&prepared, "requested during the preparation"),
     ] {
         let mut coverage = SyncCoverage::of_request(ONE_REPLICA, requested);
-        coverage.look(&recorded_lost);
-        let doubted = Some(PartitionNeed::Doubted {
-            server: node_named("node-1"),
-        });
-        assert_eq!(need_of(&coverage, &ledger), doubted, "{when}");
+        coverage.look(&prepared);
+        assert_eq!(need_of(&coverage, &ledger), waits, "{when}");
+        assert_eq!(need_of(&coverage, &totals), asks("node-1", 1), "{when}");
 
-        coverage.look(&undoubted);
-        assert_eq!(need_of(&coverage, &ledger), asks("node-1", 1), "{when}");
+        coverage.look(&settled);
+        assert_eq!(
+            need_of(&coverage, &ledger),
+            asks("node-1", 1),
+            "{when}, and given up"
+        );
 
-        coverage.look(&recorded_lost);
+        coverage.look(&prepared);
         coverage.look(&taken_over);
-        assert_eq!(need_of(&coverage, &ledger), lost("node-1"), "{when}");
+        assert_eq!(
+            need_of(&coverage, &ledger),
+            lost("node-1"),
+            "{when}, and applied"
+        );
     }
+}
+
+/// No copy is chosen for another server before its takeover is prepared.
+#[test]
+fn a_server_recorded_lost_is_asked_as_long_as_no_other_one_is_prepared() {
+    let ledger = deduplicator("ledger");
+    let mut found = revision(vec![scheduled_node_on(
+        "ledger",
+        ModelKind::Deduplicator,
+        "node-1",
+    )]);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
+    found.committed.lost.insert(node_named("node-1"));
+    coverage.look(&found);
+    assert_eq!(need_of(&coverage, &ledger), asks("node-1", 1));
 }
 
 #[test]
 fn an_owner_that_starts_again_loses_what_it_held_in_memory() {
     let ledger = deduplicator("ledger");
-    let mut committed = revision(vec![scheduled_node_on(
+    let mut found = revision(vec![scheduled_node_on(
         "ledger",
         ModelKind::Deduplicator,
         "node-1",
     )]);
-    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
 
-    restart(&mut committed, "node-1");
-    coverage.look(&committed);
+    restart(&mut found, "node-1");
+    coverage.look(&found);
     assert_eq!(need_of(&coverage, &ledger), lost("node-1"));
 }
 
 #[test]
 fn an_owner_without_a_recorded_hand_over_may_have_started_from_an_older_copy() {
     let ledger = deduplicator("ledger");
-    let mut committed = revision(vec![scheduled_node_on(
+    let mut found = revision(vec![scheduled_node_on(
         "ledger",
         ModelKind::Deduplicator,
         "node-1",
     )]);
-    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
 
-    place(&mut committed, &ledger, "node-2");
-    coverage.look(&committed);
+    place(&mut found, &ledger, "node-2");
+    coverage.look(&found);
     assert_eq!(need_of(&coverage, &ledger), lost("node-1"));
 }
 
 #[test]
 fn a_partition_without_a_server_waits_for_the_one_that_ran_it_or_for_the_first_one() {
     let ledger = deduplicator("ledger");
-    let mut committed = revision(vec![scheduled_node_on(
+    let mut found = revision(vec![scheduled_node_on(
         "ledger",
         ModelKind::Deduplicator,
         "node-1",
     )]);
-    let mut given_up = SyncCoverage::of_request(ONE_REPLICA, &committed);
-    unplace(&mut committed, &ledger);
-    given_up.look(&committed);
+    let mut given_up = SyncCoverage::of_request(ONE_REPLICA, &found);
+    unplace(&mut found, &ledger);
+    given_up.look(&found);
     assert_eq!(
         need_of(&given_up, &ledger),
         Some(PartitionNeed::Nobody {
@@ -370,19 +401,19 @@ fn a_partition_without_a_server_waits_for_the_one_that_ran_it_or_for_the_first_o
     );
 
     // This one finds the unit without a server when it is requested.
-    let mut never_ran = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let mut never_ran = SyncCoverage::of_request(ONE_REPLICA, &found);
     assert_eq!(
         need_of(&never_ran, &ledger),
         Some(PartitionNeed::Nobody { last: None })
     );
 
-    let mut elsewhere = committed.clone();
+    let mut elsewhere = found.clone();
     place(&mut elsewhere, &ledger, "node-2");
     never_ran.look(&elsewhere);
     assert_eq!(need_of(&never_ran, &ledger), asks("node-2", 1));
 
-    place(&mut committed, &ledger, "node-1");
-    given_up.look(&committed);
+    place(&mut found, &ledger, "node-1");
+    given_up.look(&found);
     assert_eq!(need_of(&given_up, &ledger), asks("node-1", 1));
     given_up.look(&elsewhere);
     assert_eq!(need_of(&given_up, &ledger), lost("node-1"));
@@ -425,13 +456,13 @@ fn listener_part(name: &str, server: &str) -> CoveredPartition {
 
 #[test]
 fn a_node_on_every_server_is_asked_once_for_each_server_of_the_request() {
-    let committed = revision(vec![listener("intake", &["node-1", "node-2"])]);
-    let mut saved = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let found = revision(vec![listener("intake", &["node-1", "node-2"])]);
+    let mut saved = SyncCoverage::of_request(ONE_REPLICA, &found);
     let mut copied = SyncCoverage::of_request(
         PartitionSyncLevel::InMemory {
             replicas: nonzero!(1u32),
         },
-        &committed,
+        &found,
     );
     let joined = revision(vec![listener("intake", &["node-1", "node-2", "node-3"])]);
     saved.look(&joined);
@@ -479,10 +510,10 @@ fn lost_partitions(coverage: &SyncCoverage) -> Vec<CoveredPartition> {
 
 #[test]
 fn a_server_that_starts_again_loses_only_its_own_part_of_a_node_on_every_server() {
-    let mut committed = revision(vec![listener("intake", &["node-1", "node-2"])]);
-    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
-    restart(&mut committed, "node-2");
-    coverage.look(&committed);
+    let mut found = revision(vec![listener("intake", &["node-1", "node-2"])]);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
+    restart(&mut found, "node-2");
+    coverage.look(&found);
     assert_eq!(
         lost_partitions(&coverage),
         vec![listener_part("intake", "node-2")]
@@ -493,24 +524,25 @@ fn a_server_that_starts_again_loses_only_its_own_part_of_a_node_on_every_server(
 /// changes when that server starts again, and says nothing about what the others keep.
 #[test]
 fn a_first_server_that_starts_again_changes_no_question_to_the_others() {
-    let mut committed = revision(vec![listener("intake", &["node-1", "node-2"])]);
-    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let mut found = revision(vec![listener("intake", &["node-1", "node-2"])]);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
     let second = listener_part("intake", "node-2");
     let asked = need_about(&coverage, &second);
     assert!(matches!(asked, Some(PartitionNeed::Ask(_))));
 
-    restart(&mut committed, "node-1");
-    committed
+    restart(&mut found, "node-1");
+    found
+        .committed
         .lineages
         .insert(second.unit().clone(), CheckpointLineage(2));
-    coverage.look(&committed);
+    coverage.look(&found);
     assert_eq!(need_about(&coverage, &second), asked);
     assert_eq!(
         lost_partitions(&coverage),
         vec![listener_part("intake", "node-1")]
     );
 
-    let later = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let later = SyncCoverage::of_request(ONE_REPLICA, &found);
     assert_eq!(
         need_about(&later, &second),
         asked,
@@ -522,11 +554,11 @@ fn a_first_server_that_starts_again_changes_no_question_to_the_others() {
 /// Its own part waits for it, and the others are asked all the same.
 #[test]
 fn a_part_whose_server_has_not_committed_its_run_yet_waits_alone() {
-    let mut committed = revision(vec![listener("intake", &["node-1", "node-2"])]);
-    let all_there = SyncCoverage::of_request(ONE_REPLICA, &committed);
-    committed.lineages.clear();
-    committed.runs.remove(&node_named("node-1"));
-    let coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let mut found = revision(vec![listener("intake", &["node-1", "node-2"])]);
+    let all_there = SyncCoverage::of_request(ONE_REPLICA, &found);
+    found.committed.lineages.clear();
+    found.committed.runs.remove(&node_named("node-1"));
+    let coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
     assert_eq!(
         need_about(&coverage, &listener_part("intake", "node-1")),
         Some(PartitionNeed::NotBegun {
@@ -545,7 +577,7 @@ fn a_server_that_leaves_a_node_on_every_server_takes_its_part_with_it() {
     let both = revision(vec![listener("intake", &["node-1", "node-2"])]);
     let without_verdict = revision(vec![listener("intake", &["node-1"])]);
     let mut recorded_lost = without_verdict.clone();
-    recorded_lost.lost.insert(node_named("node-2"));
+    recorded_lost.committed.lost.insert(node_named("node-2"));
 
     for (left, why) in [
         (recorded_lost, "a server that never answered again"),
@@ -565,19 +597,25 @@ fn a_server_that_leaves_a_node_on_every_server_takes_its_part_with_it() {
     }
 }
 
-/// Nobody else goes on from a copy of the part, so what the server saved of it stays saved.
+/// The schedule gives such a graph node one server that stands for all of them, which changes once
+/// that server is lost. Nobody else goes on from a copy of any part, so what each server saves of
+/// its own stays saved.
 #[test]
-fn a_server_recorded_lost_keeps_its_part_as_long_as_it_is_placed_there() {
-    let mut committed = revision(vec![listener("intake", &["node-1", "node-2"])]);
-    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
-    let second = listener_part("intake", "node-2");
-    let asked = need_about(&coverage, &second);
-    committed.lost.insert(node_named("node-2"));
-    coverage.look(&committed);
+fn a_part_is_asked_about_whatever_becomes_of_the_unit_it_belongs_to() {
+    let mut found = revision(vec![listener("intake", &["node-1", "node-2"])]);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
+    let parts = [
+        listener_part("intake", "node-1"),
+        listener_part("intake", "node-2"),
+    ];
+    let asked = parts.each_ref().map(|part| need_about(&coverage, part));
+
+    found.committed.lost.insert(node_named("node-1"));
+    found.takeovers.insert(parts[0].unit().clone());
+    coverage.look(&found);
     assert_eq!(
-        need_about(&coverage, &second),
-        asked,
-        "the verdict may be withdrawn"
+        parts.each_ref().map(|part| need_about(&coverage, part)),
+        asked
     );
 }
 
@@ -586,14 +624,14 @@ fn only_the_graph_nodes_of_the_request_are_covered_until_they_are_dropped() {
     let ledger = deduplicator("ledger");
     let audit = deduplicator("audit");
     let later = deduplicator("later");
-    let mut committed = revision(vec![
+    let mut found = revision(vec![
         scheduled_node_on("ledger", ModelKind::Deduplicator, "node-1"),
         scheduled_node_on("audit", ModelKind::Deduplicator, "node-2"),
     ]);
-    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
 
-    restart(&mut committed, "node-2");
-    coverage.look(&committed);
+    restart(&mut found, "node-2");
+    coverage.look(&found);
     assert_eq!(need_of(&coverage, &audit), lost("node-2"));
 
     let mut altered = revision(vec![
@@ -618,11 +656,11 @@ fn only_the_graph_nodes_of_the_request_are_covered_until_they_are_dropped() {
 
 #[test]
 fn the_reply_names_what_no_save_covers_as_long_as_the_node_exists() {
-    let mut committed = revision(vec![
+    let mut found = revision(vec![
         scheduled_node_on("ledger", ModelKind::Deduplicator, "node-1"),
         scheduled_node_on("alerts", ModelKind::Emitter, "node-1"),
     ]);
-    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
     assert_eq!(
         coverage.unsaved(),
         &BTreeMap::from([(
@@ -636,13 +674,14 @@ fn the_reply_names_what_no_save_covers_as_long_as_the_node_exists() {
         "the emitter's totals are saved like the deduplicator's state"
     );
 
-    committed.scheduled = revision(vec![scheduled_node_on(
+    found.committed.scheduled = revision(vec![scheduled_node_on(
         "ledger",
         ModelKind::Deduplicator,
         "node-1",
     )])
+    .committed
     .scheduled;
-    coverage.look(&committed);
+    coverage.look(&found);
     assert!(coverage.unsaved().is_empty());
 }
 
@@ -663,12 +702,13 @@ fn divided_ledger(count: ResolvedParametrizerPartitions) -> NodeSchedule {
 
 /// A revision with [`divided_ledger`] in the partition epoch `number` of its parametrizer. Keys may
 /// still lie outside their partition while `keys_move`.
-fn divided_revision(count: u16, number: u64, keys_move: bool) -> CommittedDomain {
+fn divided_revision(count: u16, number: u64, keys_move: bool) -> DomainReading {
     let count = ResolvedParametrizerPartitions::Direct(
         count.try_into().expect("the fixture has a partition"),
     );
-    let mut committed = revision(vec![divided_ledger(count)]);
-    let scheduled = committed
+    let mut found = revision(vec![divided_ledger(count)]);
+    let scheduled = found
+        .committed
         .scheduled
         .take()
         .expect("the fixture schedules graph nodes");
@@ -677,9 +717,9 @@ fn divided_revision(count: u16, number: u64, keys_move: bool) -> CommittedDomain
         partitions: count,
         transition: keys_move.then_some(PartitionTransition { previous: count }),
     };
-    committed.scheduled =
+    found.committed.scheduled =
         Some(scheduled.with_partition_epochs(BTreeMap::from([(named("tenants"), epoch)])));
-    committed
+    found
 }
 
 /// How often a sync asks the partitions before no round is missing.
@@ -741,11 +781,11 @@ fn a_retired_partition_goes_quietly_unless_it_was_lost_with_its_server() {
     assert_eq!(need_of(&coverage, &ledger(2)), None);
 
     let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &divided_revision(3, 1, false));
-    let mut committed = divided_revision(2, 2, false);
-    restart(&mut committed, "node-1");
-    coverage.look(&committed);
+    let mut found = divided_revision(2, 2, false);
+    restart(&mut found, "node-1");
+    coverage.look(&found);
     assert_eq!(need_of(&coverage, &ledger(2)), lost("node-1"));
-    coverage.look(&committed);
+    coverage.look(&found);
     assert_eq!(
         need_of(&coverage, &ledger(2)),
         lost("node-1"),
@@ -755,19 +795,19 @@ fn a_retired_partition_goes_quietly_unless_it_was_lost_with_its_server() {
 
 #[test]
 fn a_domain_that_stops_or_starts_again_is_no_longer_the_one_asked_about() {
-    let mut committed = revision(Vec::new());
-    let coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let mut found = revision(Vec::new());
+    let coverage = SyncCoverage::of_request(ONE_REPLICA, &found);
     for (status, runs) in [
         (DomainStatus::Running, true),
         (DomainStatus::Paused, true),
         (DomainStatus::Stopping, false),
         (DomainStatus::Stopped, false),
     ] {
-        committed.state.status = status;
-        let standing = &committed.state.status;
-        assert_eq!(coverage.runs_on(&committed), runs, "{standing:?}");
+        found.committed.state.status = status;
+        let standing = &found.committed.state.status;
+        assert_eq!(coverage.runs_on(&found.committed), runs, "{standing:?}");
     }
-    committed.state.status = DomainStatus::Running;
-    committed.state.start_version = 5;
-    assert!(!coverage.runs_on(&committed));
+    found.committed.state.status = DomainStatus::Running;
+    found.committed.state.start_version = 5;
+    assert!(!coverage.runs_on(&found.committed));
 }

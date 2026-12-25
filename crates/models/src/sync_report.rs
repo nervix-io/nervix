@@ -108,7 +108,7 @@ pub enum SyncWait {
     /// No server runs the partition.
     NoOwner,
     /// The server that runs the partition has not begun to save it: it takes the partition over,
-    /// starts it, hands it to another server, or cannot be reached.
+    /// starts it, hands it to another server, is being replaced by one, or cannot be reached.
     Owner,
     /// The owner saves these states.
     Save {
