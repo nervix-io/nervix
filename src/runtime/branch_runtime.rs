@@ -169,15 +169,6 @@ pub(super) struct PendingMaterializedBatch {
     pub(super) required_wait: Option<AckParkGuard>,
 }
 
-pub(super) struct MaterializedBatchWaitContext<'a> {
-    pub(super) shutdown_rx: &'a mut watch::Receiver<bool>,
-    /// The waiting task's own stop, apart from its domain's shutdown, when it has one. A wait for
-    /// required state ends on it as it ends on the shutdown.
-    pub(super) stop: Option<&'a CancellationToken>,
-    pub(super) wait_for_required_state: bool,
-    pub(super) quiesce_work: Option<&'a mut NodeQuiesceWorkGuard>,
-}
-
 /// The per-domain handles one batch's materialized-dependency resolution reads.
 ///
 /// Every task that resolves dependencies per batch — emitter, reingestor and branch — binds these

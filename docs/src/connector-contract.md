@@ -4169,12 +4169,13 @@ delivered before it and offers every other still-owned source row to the emitter
 requests retain their separate deadline-bounded final flush and transport finish, and a stopped
 interaction performs its final drain before the loop exits.
 
-While work is deferred the loop takes no further input, except while every node stops the domain:
-then it takes everything its relays hold, so nothing upstream waits for the destination. An emitter
-with a `REQUIRED WAIT` dependency takes no input even then. A teardown that reports what it cuts
-asks the task what it still holds. The task lets the attempt it has on the wire run to its outcome,
-begins no other, and answers before it finishes its client. [A retry while its domain
-stops](./data-plane-concurrency.md#a-retry-while-its-domain-stops) owns both rules and their checks.
+While work is deferred or parked on `REQUIRED WAIT` the loop takes no further input, except while
+every node stops the domain: then it takes everything its relays hold in arrival order, so nothing
+upstream waits for the destination or missing state. A teardown that reports what it cuts asks the
+task what it still holds. The task lets the attempt it has on the wire run to its outcome, begins
+no other, and answers before it finishes its client. [A retry or `REQUIRED WAIT` while its domain
+stops](./data-plane-concurrency.md#a-retry-or-required-wait-while-its-domain-stops) owns both rules
+and their checks.
 
 An ownership handoff closes ingestor admission and boundary dispatch while installed routes and
 emitters finish their admitted work and requested flush. Engagement confirms the closed admission
