@@ -316,7 +316,7 @@ Feature: A STOP ends by itself when records wait behind one its destination refu
     And endpoint request "four" answers HTTP 503
     And endpoint request "five" answers HTTP 503
     And endpoint websocket "frames" acknowledges with "processing_failed" cause "rejected"
-    And batch "seven" fails processing because "rejected"
+    And batch "seven" reports only row 1 rejected
 
     Examples:
       | cluster_size |

@@ -29,8 +29,8 @@
 //!
 //! An ingestor that writes `RATE LIMIT` gives its execution one allowance, which the admission
 //! intake owns and charges for every batch before decoding it, whichever producer sent it. A batch
-//! the allowance has no room for is answered `processing_failed` with cause `rejected` as soon as
-//! intake can judge its cost. Ordinary admission credit still governs the producer's submissions.
+//! the allowance has no room for is answered with a rejection for each row. Ordinary admission
+//! credit still governs the producer's submissions.
 
 #![cfg_attr(
     nervix_lint,
@@ -54,10 +54,10 @@ use nervix_connector::{
     physical_time::actual_utc_now,
 };
 use nervix_models::{
-    ClientAttachmentId, ClientEndpointContract, ClientOutcomeUncertainty, ClientProcessingFailure,
-    ClientProducerAdmission, ClientProducerDescription, ClientProducerEndReason,
-    ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy, ClientProducerRefusal,
-    ClientSubmissionOutcome, ClientSubmissionRefusal, IngestorEntityKind, SchemaField, UserName,
+    ClientAttachmentId, ClientEndpointContract, ClientOutcomeUncertainty, ClientProducerAdmission,
+    ClientProducerDescription, ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits,
+    ClientProducerPolicy, ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
+    IngestorEntityKind, SchemaField, UserName,
 };
 use nervix_primitives::{sync::atomic::AtomicU64, time::uuid_v7};
 
@@ -67,7 +67,10 @@ use super::{
     },
     *,
 };
-use crate::runtime_schema::{ClientBatchLimits, IpcMessages};
+use crate::{
+    runtime_ack::{ClientBatchAcks, UnresolvedClientRow},
+    runtime_schema::{ClientBatchLimits, IpcMessages},
+};
 
 #[cfg_attr(
     nervix_lint,
@@ -433,21 +436,31 @@ enum AdmissionResult {
     Admitted {
         completion: AckCompletion,
         ack_timeout: Duration,
+        rows: Option<ClientBatchAcks>,
+        cut: CancellationToken,
     },
     /// No row of the batch entered the graph.
     Refused {
         refusal: ClientSubmissionRefusal,
         detail: Option<String>,
     },
-    /// An enforced stop ended the dispatch of the admitted batch, so whether any of it entered the
-    /// graph is unknown.
-    Interrupted,
+    Decided(ClientSubmissionOutcome),
 }
 
 /// A batch an attachment queued and the endpoint has not handed its worker yet.
 struct QueuedSubmission {
     submission: ClientSubmissionId,
     body: Bytes,
+}
+
+struct OutstandingSubmission {
+    bytes: u64,
+    intake: SubmissionIntake,
+}
+
+enum SubmissionIntake {
+    Worker,
+    Graph(Option<ClientBatchAcks>),
 }
 
 /// One attached producer, as its endpoint task holds it.
@@ -464,8 +477,8 @@ struct Attachment {
     /// Batches that hold a slot of the window and wait for the worker: a local producer's batch
     /// whose turn came, or a forwarded producer's batch its serving node cleared.
     ready: VecDeque<QueuedSubmission>,
-    /// Batches admitted or handed to the worker, not yet answered, with their payload bytes.
-    outstanding: HashMap<ClientSubmissionId, u64>,
+    /// Batches admitted or handed to the worker, not yet answered.
+    outstanding: HashMap<ClientSubmissionId, OutstandingSubmission>,
     /// Payload bytes of every batch the attachment holds.
     held_bytes: u64,
     events: mpsc::UnboundedSender<ClientProducerEvent>,
@@ -473,6 +486,8 @@ struct Attachment {
     /// Set once the producer asked to close; the attachment is released once nothing is
     /// outstanding.
     closing: bool,
+    /// An end waits for the current admission report if the worker still holds a batch.
+    ending: Option<ClientProducerEndReason>,
     serving: ProducerServing,
 }
 
@@ -511,7 +526,13 @@ impl Attachment {
         batch: QueuedSubmission,
     ) -> AdmissionJob {
         let bytes: u64 = batch.body.len().arch_into();
-        self.outstanding.insert(batch.submission, bytes);
+        self.outstanding.insert(
+            batch.submission,
+            OutstandingSubmission {
+                bytes,
+                intake: SubmissionIntake::Worker,
+            },
+        );
         AdmissionJob {
             user: self.user.clone(),
             attachment,
@@ -567,18 +588,23 @@ impl Attachment {
         }
     }
 
-    /// Ends the attachment: every batch that has not reached the worker is refused, every
-    /// outstanding one's outcome is unknown, and the reason is the last event.
+    /// Ends the attachment, answering outstanding rows before sending the end reason.
     fn end(mut self, series: &ClientIngestorSeries, reason: ClientProducerEndReason) {
         self.refuse_unadmitted(series, ClientSubmissionRefusal::ProducerEnded);
-        let outstanding = std::mem::take(&mut self.outstanding);
-        for submission in outstanding.into_keys() {
-            self.answer(
-                series,
-                submission,
-                ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::Interrupted),
-                None,
-            );
+        let mut outstanding: Vec<_> = std::mem::take(&mut self.outstanding).into_iter().collect();
+        // Sample the remaining batches in submission order while their rows may still settle.
+        outstanding.sort_unstable_by_key(|(submission, _)| *submission);
+        for (submission, batch) in outstanding {
+            let outcome = match batch.intake {
+                SubmissionIntake::Graph(Some(rows)) => {
+                    rows.snapshot(UnresolvedClientRow::Interrupted)
+                }
+                SubmissionIntake::Graph(None) => ClientSubmissionOutcome::Completed,
+                SubmissionIntake::Worker => {
+                    ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::OwnerLost)
+                }
+            };
+            self.answer(series, submission, outcome, None);
         }
         self.events
             .send(ClientProducerEvent::Ended(reason))
@@ -1130,6 +1156,7 @@ impl Endpoint {
                 events,
                 admission,
                 closing: false,
+                ending: None,
                 serving,
             },
         );
@@ -1243,7 +1270,7 @@ impl Endpoint {
     /// closes its outcomes behind the last one.
     fn release_if_closed(&mut self, attachment: ClientAttachmentId) {
         let finished = match self.attachments.get(&attachment) {
-            Some(entry) => entry.closing && entry.outstanding.is_empty(),
+            Some(entry) => entry.closing && entry.ending.is_none() && entry.outstanding.is_empty(),
             None => false,
         };
         if !finished {
@@ -1321,6 +1348,7 @@ impl Endpoint {
             return;
         };
         self.answer_interrupted(attachment, submission);
+        self.finish_ending_attachment(attachment);
     }
 
     /// Answers a batch whose dispatch ended before it finished: whether any of it entered the graph
@@ -1337,7 +1365,7 @@ impl Endpoint {
         self.answer_outstanding(
             attachment,
             submission,
-            ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::Interrupted),
+            ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::OwnerLost),
             None,
         );
     }
@@ -1381,10 +1409,17 @@ impl Endpoint {
             AdmissionResult::Admitted {
                 completion,
                 ack_timeout,
+                rows,
+                cut,
             } => {
-                // An execution that stopped since keeps no hold on the batch: its ACK root still
-                // decides the outcome.
-                self.watch_acknowledgement(attachment, submission, completion, ack_timeout);
+                if let Some(batch) = self
+                    .attachments
+                    .get_mut(&attachment)
+                    .and_then(|entry| entry.outstanding.get_mut(&submission))
+                {
+                    batch.intake = SubmissionIntake::Graph(rows);
+                }
+                self.watch_acknowledgement(attachment, submission, completion, ack_timeout, cut);
             }
             AdmissionResult::Refused { refusal, detail } => {
                 self.window_used = self
@@ -1398,7 +1433,21 @@ impl Endpoint {
                     detail,
                 );
             }
-            AdmissionResult::Interrupted => self.answer_interrupted(attachment, submission),
+            AdmissionResult::Decided(outcome) => {
+                self.release_window_slots(1);
+                self.answer_outstanding(attachment, submission, outcome, None);
+            }
+        }
+        self.finish_ending_attachment(attachment);
+    }
+
+    fn finish_ending_attachment(&mut self, attachment: ClientAttachmentId) {
+        if let Some(reason) = self
+            .attachments
+            .get(&attachment)
+            .and_then(|entry| entry.ending)
+        {
+            self.end_attachment(attachment, reason);
         }
     }
 
@@ -1408,28 +1457,24 @@ impl Endpoint {
             submission,
             acknowledgement,
         } = resolved;
-        #[cfg(feature = "testing")]
-        if let ClientSubmissionOutcome::ProcessingFailed(failure) = &acknowledgement.outcome {
-            debug!(
-                domain = self.domain.as_str(),
-                ingestor = self.ingestor.as_str(),
-                attachment = %attachment,
-                ?submission,
-                ?failure,
-                detail = acknowledgement.detail.as_deref(),
-                "an admitted client batch failed its downstream acknowledgement"
-            );
-        }
         self.window_used = self
             .window_used
             .checked_sub(1)
             .verified("an admitted batch holds one slot of the window until it is resolved");
-        self.answer_outstanding(
-            attachment,
-            submission,
-            acknowledgement.outcome,
-            acknowledgement.detail,
-        );
+        let batch = self
+            .attachments
+            .get(&attachment)
+            .and_then(|entry| entry.outstanding.get(&submission));
+        let Some(batch) = batch else { return };
+        let SubmissionIntake::Graph(rows) = &batch.intake else {
+            unreachable!("only an admitted batch has its acknowledgement watched");
+        };
+        let outcome = match (rows, acknowledgement) {
+            (None, _) => ClientSubmissionOutcome::Completed,
+            (Some(rows), ClientAcknowledgement::Complete) => rows.completed(),
+            (Some(rows), ClientAcknowledgement::Unresolved(cause)) => rows.snapshot(cause),
+        };
+        self.answer_outstanding(attachment, submission, outcome, None);
     }
 
     /// Answers a batch an attachment holds outstanding, if the attachment still holds it.
@@ -1443,12 +1488,12 @@ impl Endpoint {
         let Some(entry) = self.attachments.get_mut(&attachment) else {
             return;
         };
-        let Some(bytes) = entry.outstanding.remove(&submission) else {
+        let Some(batch) = entry.outstanding.remove(&submission) else {
             return;
         };
         entry.held_bytes = entry
             .held_bytes
-            .checked_sub(bytes)
+            .checked_sub(batch.bytes)
             .verified("an outstanding batch's bytes were added when it was queued");
         entry.answer(&self.series, submission, outcome, detail);
         self.release_if_closed(attachment);
@@ -1461,9 +1506,10 @@ impl Endpoint {
         submission: ClientSubmissionId,
         completion: AckCompletion,
         ack_timeout: Duration,
+        cut: CancellationToken,
     ) {
         let resolution = async move {
-            let acknowledgement = await_client_acknowledgement(completion, ack_timeout).await;
+            let acknowledgement = await_client_acknowledgement(completion, ack_timeout, cut).await;
             ResolvedAcknowledgement {
                 attachment,
                 submission,
@@ -1603,6 +1649,18 @@ impl Endpoint {
     }
 
     fn end_attachment(&mut self, attachment: ClientAttachmentId, reason: ClientProducerEndReason) {
+        if self
+            .in_intake
+            .is_some_and(|held| held.attachment == attachment)
+            && let Some(entry) = self.attachments.get_mut(&attachment)
+        {
+            let slots = entry.slotted_batches();
+            entry.closing = true;
+            entry.ending = Some(reason);
+            entry.refuse_unadmitted(&self.series, ClientSubmissionRefusal::ProducerEnded);
+            self.release_window_slots(slots);
+            return;
+        }
         let Some(entry) = self.attachments.shift_remove(&attachment) else {
             return;
         };
@@ -1613,19 +1671,12 @@ impl Endpoint {
             reason = reason.as_ref(),
             "a client ingestor ended a producer"
         );
-        if let Some(held) = self.in_intake
-            && held.attachment == attachment
-        {
-            // The worker still reports the batch; its report finds the attachment gone.
-            debug!("an ended producer had a batch with the admission worker");
-        }
         self.release_window_slots(entry.slotted_batches());
         entry.end(&self.series, reason);
     }
 
     fn end(&mut self, reason: ClientProducerEndReason) {
-        // Every admitted batch is answered below as of unknown outcome, so its acknowledgement
-        // is no longer awaited.
+        // Each attachment answers from its recorded rows, so the endpoint's waits can end.
         self.acknowledgements.clear();
         let attachments = std::mem::take(&mut self.attachments);
         if !attachments.is_empty() {
@@ -1699,9 +1750,9 @@ pub(crate) struct ClientIngestorGauges {
 }
 
 /// How one admitted batch's acknowledgement resolved, and what its producer is told about it.
-struct ClientAcknowledgement {
-    outcome: ClientSubmissionOutcome,
-    detail: Option<String>,
+enum ClientAcknowledgement {
+    Complete,
+    Unresolved(UnresolvedClientRow),
 }
 
 /// The resolved acknowledgement of one admitted batch, and the batch it answers.
@@ -1716,42 +1767,26 @@ struct ResolvedAcknowledgement {
 async fn await_client_acknowledgement(
     mut completion: AckCompletion,
     ack_timeout: Duration,
+    cut: CancellationToken,
 ) -> ClientAcknowledgement {
     loop {
         nervix_primitives::task::consume_budget().await;
-        let progress = nervix_primitives::declare_timer!(
+        let silence = nervix_primitives::declare_timer!(
             silence,
             "Silence bound on a client batch's root",
             nervix_primitives::time::timeout(ack_timeout, completion.wait_for_progress())
-        )
-        .await;
+        );
+        let progress = nervix_primitives::select! {
+            biased;
+            progress = silence => progress,
+            () = cut.cancelled() => return ClientAcknowledgement::Unresolved(UnresolvedClientRow::Interrupted),
+        };
         match progress {
             Ok(AckProgress::Alive) => {}
-            Ok(AckProgress::Complete(AckOutcome::Ack)) => {
-                return ClientAcknowledgement {
-                    outcome: ClientSubmissionOutcome::Completed,
-                    detail: None,
-                };
+            Ok(AckProgress::Complete(AckOutcome::Ack | AckOutcome::NoAck(_))) => {
+                return ClientAcknowledgement::Complete;
             }
-            Ok(AckProgress::Complete(AckOutcome::NoAck(reason))) => {
-                return ClientAcknowledgement {
-                    outcome: ClientSubmissionOutcome::ProcessingFailed(
-                        ClientProcessingFailure::Rejected,
-                    ),
-                    detail: Some(bounded_detail(reason)),
-                };
-            }
-            Err(_) => {
-                return ClientAcknowledgement {
-                    outcome: ClientSubmissionOutcome::ProcessingFailed(
-                        ClientProcessingFailure::AckTimedOut,
-                    ),
-                    detail: Some(format!(
-                        "no acknowledgement progress within {}",
-                        humantime::format_duration(ack_timeout)
-                    )),
-                };
-            }
+            Err(_) => return ClientAcknowledgement::Unresolved(UnresolvedClientRow::TimedOut),
         }
     }
 }
@@ -1803,7 +1838,10 @@ enum BatchAllowance {
     /// The allowance admitted the batch, which the worker validates and dispatches.
     Admitted,
     /// The batch exceeds its allowance or cannot be costed, and is consumed as this rejection.
-    Rejected(RateLimitRejection),
+    Rejected {
+        rejection: RateLimitRejection,
+        rows: u32,
+    },
     /// The worker answers the batch with this refusal without charging it.
     Refused(ClientSubmissionRefusal),
 }
@@ -1822,7 +1860,9 @@ impl ClientIntake {
             let allowance = self.decide_allowance(&job, &mut submissions.shutdown).await;
             let result = match allowance {
                 BatchAllowance::Admitted => self.admit(job, &mut submissions.shutdown).await,
-                BatchAllowance::Rejected(rejection) => self.consume_rejected(&rejection).await,
+                BatchAllowance::Rejected { rejection, rows } => {
+                    self.consume_rejected(&rejection, rows).await
+                }
                 BatchAllowance::Refused(refusal) => AdmissionResult::Refused {
                     refusal,
                     detail: None,
@@ -1897,7 +1937,10 @@ impl ClientIntake {
             Ok(AllowanceDecision::Admitted) => BatchAllowance::Admitted,
             Ok(AllowanceDecision::Rejected { clause, cause }) => {
                 let rejection = RateLimitRejection::new(clause, cause, &metadata, actual_utc_now());
-                BatchAllowance::Rejected(rejection)
+                BatchAllowance::Rejected {
+                    rejection,
+                    rows: u32::try_from(rows).assured("the scanned rows fit the producer's grant"),
+                }
             }
             Err(error) => {
                 debug!(
@@ -1912,13 +1955,16 @@ impl ClientIntake {
     }
 
     /// Consumes a rate-limited batch, offers its error to the ingestor's arms and answers it
-    /// `processing_failed` with cause `rejected` through its ACK root. The normal admission fence
-    /// still governs a batch on the way into a quiesced ingestor.
-    async fn consume_rejected(&self, rejection: &RateLimitRejection) -> AdmissionResult {
+    /// with the rejection of its rows. The normal admission fence governs this batch too.
+    async fn consume_rejected(
+        &self,
+        rejection: &RateLimitRejection,
+        row_count: u32,
+    ) -> AdmissionResult {
         // The batch counts among the ingestor's work until its own arms handled the rejection.
         let AdmittedClientBatch {
             root,
-            completion,
+            completion: _,
             work: _handled,
         } = match self.request.track_client_batch() {
             Ok(admitted) => admitted,
@@ -1955,11 +2001,16 @@ impl ClientIntake {
                 "an enforced stop ended what the ingestor's arms sent of a rejected client batch"
             );
         }
-        root.no_ack(format!("rate limit rejection {rejection}"));
-        AdmissionResult::Admitted {
-            completion,
-            ack_timeout: self.ack_timeout,
+        let rows = NonZeroU32::new(row_count).map(|count| root.attach_client_batch(count));
+        if let Some(rows) = &rows {
+            rows.reject_pending();
         }
+        root.ack_success();
+        let outcome = match rows {
+            Some(rows) => rows.completed(),
+            None => ClientSubmissionOutcome::Completed,
+        };
+        AdmissionResult::Decided(outcome)
     }
 
     /// What the producer of a batch this execution had not admitted when it stopped is told: what
@@ -2078,36 +2129,50 @@ impl ClientIntake {
                 };
             }
         };
+        let row_count = u32::try_from(batch.batch().num_rows())
+            .assured("the decoded batch fits the producer's row grant");
+        let rows = NonZeroU32::new(row_count).map(|count| root.attach_client_batch(count));
+        let acks = match &rows {
+            Some(rows) => rows.row_sets(),
+            None => Vec::new(),
+        };
         let batch = ClientBatchDispatch {
             user: &job.user,
             batch,
             payload_bytes,
-            acks: root.attached(),
+            acks,
             ingested_at: actual_utc_now(),
         };
         let dispatch = self.request.dispatch_client_batch(&self.runtime, batch);
-        let Some(dispatched) = self.cut.run_until_cancelled(std::pin::pin!(dispatch)).await else {
-            // The root goes with the batch, as an interrupted request's does: what is left of its
-            // outcome is that nobody knows it.
-            return AdmissionResult::Interrupted;
+        let dispatched = self.cut.run_until_cancelled(std::pin::pin!(dispatch)).await;
+        // The dispatcher's share is separate from the rows. Release it before taking a
+        // snapshot so a completed single row stays completed even when dispatch was cut.
+        root.ack_success();
+        let Some(dispatched) = dispatched else {
+            let outcome = match rows {
+                Some(rows) => rows.snapshot(UnresolvedClientRow::Interrupted),
+                None => ClientSubmissionOutcome::Completed,
+            };
+            return AdmissionResult::Decided(outcome);
         };
         // The batch's rows are in the graph, which counts them from here on.
         drop(work);
-        match dispatched {
-            Ok(()) => root.ack_success(),
-            Err(error) => {
-                debug!(
-                    domain = self.request.context.domain.as_str(),
-                    ingestor = self.request.context.ingestor.as_str(),
-                    error = %format_args!("{error:#}"),
-                    "a client batch failed after it was admitted"
-                );
-                root.no_ack(error.current_context().to_string());
+        if let Err(error) = dispatched {
+            debug!(
+                domain = self.request.context.domain.as_str(),
+                ingestor = self.request.context.ingestor.as_str(),
+                error = %format_args!("{error:#}"),
+                "a client batch failed after it was admitted"
+            );
+            if let Some(rows) = &rows {
+                rows.reject_pending();
             }
         }
         AdmissionResult::Admitted {
             completion,
             ack_timeout: self.ack_timeout,
+            rows,
+            cut: self.cut.clone(),
         }
     }
 }

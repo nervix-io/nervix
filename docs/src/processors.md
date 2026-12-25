@@ -205,6 +205,17 @@ message in memory, keeps its acknowledgement open, and applies backpressure. Whe
 resolution restarts at the first declaration. Whole-branch eviction drops both state and suspended
 work.
 
+A normal processor runs each branch independently, so a `REQUIRED WAIT` in one branch does not
+hold up another branch. An emitter or a reingestor combines all branches from its relays in one
+arrival order: while its domain runs, a batch parked on `REQUIRED WAIT` stops further relay reads
+so later batches stay behind it in that exact order, while the task keeps answering force-flushes,
+keepalives, drops and retries. Once its domain [stops](domains-and-time.md#stopping-a-domain) on
+every node (or its node saves with no other node running the domain), the emitter or reingestor
+drains queued relay batches into that same ordered `REQUIRED WAIT` queue so the stop can rest and
+list every retained batch as cut. If state arrives before teardown, waiting batches resume strictly
+in arrival order; if the stop is called off, backpressure returns and nothing is lost, repeated or
+reordered.
+
 A retained message is released when the row it waits for arrives, whether the relay's unit runs on
 the processor's node or on another, with no polling interval. Its node learns of a row on another
 node from that node, which it asks once for all the units its retained messages wait on there.

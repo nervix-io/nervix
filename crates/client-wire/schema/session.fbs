@@ -2825,30 +2825,35 @@ table SubmissionNotAdmitted {
   refusal: SubmissionRefusal = null;
 }
 
-/// The batch's source acknowledgement resolved successfully under the graph's policies.
+/// Every row completed under the graph's acknowledgement rules.
 table SubmissionCompleted {}
 
-enum ProcessingFailure : ubyte {
-  /// The acknowledgement made no progress within the ACK TIMEOUT. Admitted work may still
-  /// complete.
+enum SubmissionRowResult : ubyte {
   AckTimedOut,
-  /// A route, a policy or a downstream node negatively acknowledged the batch.
-  Rejected
+  Rejected,
+  Interrupted
 }
 
-/// The batch was admitted and its source acknowledgement failed. Some of its effects may have
-/// happened.
-table SubmissionFailed {
-  /// Required.
-  failure: ProcessingFailure = null;
+table SubmissionRowOutcome {
+  /// Zero-based position in the submitted batch.
+  row: uint;
+  result: SubmissionRowResult = null;
+  /// Bounded and non-sensitive. Empty for Interrupted.
+  message: string (required);
+}
+
+/// Consecutive entries of one admitted batch's noncompleted rows, ordered by row index. All
+/// parts use the submission request's ID. Only the complete sequence establishes an outcome.
+table SubmissionRowsPart {
+  row_count: uint;
+  total_results: uint;
+  offset: uint;
+  incomplete: [SubmissionRowOutcome] (required);
 }
 
 enum OutcomeUncertainty : ubyte {
-  /// The ingestor's execution stopped, or the producer ended, while the acknowledgement was
-  /// unresolved.
-  Interrupted,
   /// The node executing the ingestor, or the connection to it, was lost.
-  OwnerLost
+  OwnerLost = 1
 }
 
 /// The batch may have been admitted and processed, and no terminal result can be established.
@@ -2860,8 +2865,7 @@ table SubmissionOutcomeUnknown {
 union SubmissionDisposition {
   SubmissionNotAdmitted,
   SubmissionCompleted,
-  SubmissionFailed,
-  SubmissionOutcomeUnknown
+  SubmissionOutcomeUnknown = 4
 }
 
 /// The terminal reply to a SubmitBatchRequest.
@@ -3029,7 +3033,8 @@ union ReplyBody {
   RequestProgress,
   WasmStateRecord,
   DescribeRecord,
-  ProducerCreditOutcome
+  ProducerCreditOutcome,
+  SubmissionRowsPart
 }
 
 table Reply {

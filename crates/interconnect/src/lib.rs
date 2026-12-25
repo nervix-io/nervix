@@ -47,6 +47,7 @@ pub use branch_ownership::{
 pub mod backup;
 mod capability_publication;
 mod client_endpoints;
+mod client_producer_rows;
 pub mod domain_stop;
 pub mod entity_drop;
 mod relay_message_span;
@@ -94,6 +95,7 @@ pub use client_endpoints::{
     ClientEndpoint, ClientEndpointEntity, ClientEndpointsAwaitedRequest,
     ClientEndpointsAwaitedResponse,
 };
+pub use client_producer_rows::{ForwardedProducerRows, ForwardedProducerRowsPart};
 #[cfg(feature = "shuttle")]
 pub use connection::IncomingQueue;
 pub use connection::{

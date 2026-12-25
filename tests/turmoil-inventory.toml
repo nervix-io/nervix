@@ -163,6 +163,7 @@ tests = [
   "whole_nodes_read_filtered_state_table_from_remote_owner",
   "whole_nodes_reassign_a_clock_when_a_lease_recovers_or_a_new_leader_wins",
   "whole_nodes_release_a_parked_message_through_its_held_question_across_link_loss_failover_and_moves",
+  "producer_rows::whole_nodes_report_forwarded_producer_rows_through_reply_loss_and_partition",
   "whole_nodes_replay_partition_restart_and_leader_loss_during_relocation",
   "whole_nodes_replicate_a_resource_after_source_loss_leader_change_and_rejoin",
   "whole_nodes_replace_admission_verdicts_when_leadership_moves",

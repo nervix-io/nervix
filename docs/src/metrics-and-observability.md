@@ -396,9 +396,11 @@ ingestor declares, however many producers are attached.
 `nervix_client_ingestor_submissions_total` is a counter with two more labels drawn from fixed sets.
 `outcome` is `not_admitted`, `completed`, `processing_failed`, or `outcome_unknown`. `cause` is the
 refusal of a batch that was not admitted (`invalid_batch`, `suspended`, `busy`, `draining`,
-`producer_ended`, `credit_exceeded`), the failure of one that failed (`ack_timeout`, `rejected`),
-the uncertainty of one whose outcome is unknown (`interrupted`, `owner_lost`), or `none` for a
-completed batch. No label carries a payload value, a producer, or an attachment identity. A batch
+`producer_ended`, `credit_exceeded`), the first definitive row failure in submission order
+(`ack_timeout`, `rejected`), the uncertainty of a batch with interrupted rows or a lost owner
+(`interrupted`, `owner_lost`), or `none` for a completed batch. The counter counts submissions.
+The client receives each noncompleted row through its submission outcome. No label carries a
+payload value, a producer, or an attachment identity. A batch
 the serving session refused before it reached the node that executes the ingestor, such as one
 beyond its producer's credit, is answered by the session and not counted here. So is every batch the
 node that forwards a producer answers itself once it lost the node that executes the ingestor: a

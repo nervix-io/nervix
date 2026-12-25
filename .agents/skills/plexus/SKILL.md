@@ -1276,10 +1276,10 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   <n> ACK TIMEOUT <d> RETRY POLICY BACKOFF <d> MAX <d> ON QUIESCE SUSPEND`, with no client, codec,
   `DECODE USING`, headers, or `NO ACK`. Producers are opened through the client library or session
   protocol, not with a statement. Read `Ingestors` → `Client Ingestors` before explaining
-  outcomes, limits, or what ends a producer, and never promise that a batch whose outcome is
-  unknown or failed had no effect. The Rust client restores a desired producer across a session gap
-  or relocation only while the domain `START` generation and endpoint contract still match; it
-  never resends a batch merely because its outcome is missing.
+  outcomes, limits, or what ends a producer. Use the row outcomes to decide what to retry.
+  A failed or unknown row may already have had effects. The Rust client restores a desired
+  producer across a session gap or relocation only while the domain `START` generation and
+  endpoint contract still match. It never resends a batch merely because its outcome is missing.
 - End every transport ingestor body with an explicit declared `ON QUIESCE` body
   immediately before `DECODE USING`. Write a positive `MAX SIZE` with `BUFFER`. An `HTTP ENDPOINT`
   in `MODE NO ACK` can use `RESPOND IMMEDIATE` or `RESPOND AFTER RESUME`. A

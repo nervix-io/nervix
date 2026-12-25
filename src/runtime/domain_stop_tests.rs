@@ -279,11 +279,13 @@ async fn a_completed_stop_reports_what_it_recorded_and_what_its_emitters_answere
     for unit in [
         EmitterCut {
             undelivered: 3,
+            required_wait: 2,
             in_hand: 0,
             on_the_wire: false,
         },
         EmitterCut {
             undelivered: 4,
+            required_wait: 1,
             in_hand: 1,
             on_the_wire: true,
         },
@@ -297,6 +299,7 @@ async fn a_completed_stop_reports_what_it_recorded_and_what_its_emitters_answere
     };
     let expected = [
         (&emitter, StopCutKind::NodeBatches, 1),
+        (&emitter, StopCutKind::RequiredWaitMessages, 3),
         (&emitter, StopCutKind::EmitterUndelivered, 7),
         (&emitter, StopCutKind::PublishOnTheWire, 1),
         (&junction, StopCutKind::NodeBatches, 1),

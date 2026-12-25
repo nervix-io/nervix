@@ -370,6 +370,20 @@ path = "src/runtime_drain_count.rs"
 weakened = "self.word.fetch_sub(items, Ordering::Relaxed)"
 
 [[invariant]]
+claim = "Observing that the batch root has settled implies that all row results are already published, even when the last two rows complete on different threads and one is rejected."
+id = "runtime.acknowledgement.client-rows-before-completion"
+package = "nervix-server"
+test = "runtime_ack::loom_models::loom_a_completed_batch_has_already_published_its_rejected_row"
+
+[[qualification]]
+failure = "a completed batch lost its published row rejection"
+id = "runtime.acknowledgement.relaxed-client-row-release"
+invariant = "runtime.acknowledgement.client-rows-before-completion"
+original = "                next,\n                Ordering::AcqRel,\n                Ordering::Acquire,\n            ) {\n                Ok(_) if next == 0 => return AckShareResolution::Complete,"
+path = "src/runtime_ack.rs"
+weakened = "                next,\n                Ordering::Relaxed,\n                Ordering::Acquire,\n            ) {\n                Ok(_) if next == 0 => return AckShareResolution::Complete,"
+
+[[invariant]]
 claim = "A client batch whose admission races a quiesce is either counted by the drain that follows the quiesce or refused before anything is dispatched under it: the admission tracks its root by read-modify-write before it reads the quiesce publication, the quiesce publishes before the drain reads the root counts, and the drain reads each count by read-modify-write, so one side observes the other."
 id = "runtime.client-ingestor.admission-fence"
 package = "nervix-server"
