@@ -302,16 +302,12 @@ pub(in crate::runtime) struct TableBranches {
 enum AwaitedStep {
     /// The node has yet to install the unit as the committed state places it.
     Installation,
-    /// A partition the page walks has yet to get the table its owner decides by.
-    BranchTable(AwaitedTable),
-}
-
-/// A branch table that a partition of this node has yet to get from its owner.
-struct AwaitedTable {
-    parametrizer: ParametrizerName,
-    unit: Unit,
-    /// Changes with each table the partition shows.
-    shown: watch::Receiver<u64>,
+    /// The table of a partition the page walks has yet to come from its owner, or to be confirmed
+    /// by it.
+    BranchTable {
+        parametrizer: ParametrizerName,
+        unit: Unit,
+    },
 }
 
 /// The announcements by which a node tells a waiting page that it may find something else now.
@@ -411,20 +407,15 @@ impl Runtime {
             };
             match awaited {
                 AwaitedStep::Installation => announcements.next().await,
-                AwaitedStep::BranchTable(table) => {
-                    let AwaitedTable {
-                        parametrizer,
-                        unit,
-                        mut shown,
-                    } = table;
+                AwaitedStep::BranchTable { parametrizer, unit } => {
+                    let settled = self.until_branch_table_settles(read.domain, &parametrizer, unit);
                     nervix_primitives::select! {
                         biased;
-                        announced = shown.changed() => announced.discarded(
-                            "the announcements end with a partition this node no longer has, and \
-                             the tables are looked up again either way",
-                        ),
                         () = announcements.next() => {}
-                        () = self.ask_for_partition_table(read.domain, &parametrizer, unit) => {}
+                        settled = settled => settled.discarded(
+                            "every table is looked at again, whether this one settled or its \
+                             partition is gone",
+                        ),
                     }
                 }
             }
@@ -456,13 +447,14 @@ impl Runtime {
         };
         let divided = branches.divided?;
         for unit in divided.table_units(read) {
-            let shown = self.awaited_partition_table(read.domain, &divided.parametrizer, unit);
-            if let Some(shown) = shown {
-                return Some(AwaitedStep::BranchTable(AwaitedTable {
+            let table = self.settled_branch_table(read.domain, &divided.parametrizer, unit);
+            if let Err(refused) = table
+                && let BranchOwnershipError::TablePending = refused.current_context()
+            {
+                return Some(AwaitedStep::BranchTable {
                     parametrizer: divided.parametrizer,
                     unit,
-                    shown,
-                }));
+                });
             }
         }
         None
@@ -769,23 +761,23 @@ impl DividedBranches {
         units
     }
 
-    /// The table that this node shows of partition `unit`. The page has waited until the node showed
-    /// it, but a move can have put another partition in place since.
+    /// The table that lists the branches of partition `unit`. The page has waited until it was
+    /// settled, but since then a move can have put another partition in place, or a unit can have
+    /// restored branches that the table may lack.
     fn view(
         &self,
         runtime: &Runtime,
         domain: &DomainName,
         unit: Unit,
     ) -> ReadResult<StdArc<BranchTableView>> {
-        let missing = match runtime.branch_partition_view_for_unit(domain, &self.parametrizer, unit)
-        {
+        let refused = match runtime.settled_branch_table(domain, &self.parametrizer, unit) {
             Ok(view) => return Ok(view),
-            Err(missing) => missing,
+            Err(refused) => refused,
         };
-        let refused = match missing.current_context() {
+        let context = match refused.current_context() {
             BranchOwnershipError::TablePending => ProcessorStatePageError::Unlisted,
             _ => ProcessorStatePageError::Unrestored,
         };
-        Err(missing.change_context(refused))
+        Err(refused.change_context(context))
     }
 }

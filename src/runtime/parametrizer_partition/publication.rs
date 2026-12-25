@@ -356,6 +356,10 @@ impl Runtime {
         request: BranchPublicationRequest,
     ) -> Result<HeldBranchTable, RemoteOperationFailure> {
         let subject = request.subject().clone();
+        if self.inner.fault_injection.branch_news_is_refused() {
+            let refused = subject_failure(&subject);
+            return Err(RemoteOperationFailure::unavailable(refused));
+        }
         let service = self
             .branch_partition_service(&subject)
             .map_err(|_| RemoteOperationFailure::unavailable(subject_failure(&subject)))?;

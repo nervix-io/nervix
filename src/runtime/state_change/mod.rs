@@ -33,7 +33,9 @@ use nervix_models::{
     BranchKeyFingerprint, DeduplicatorName, DomainName, DomainNodeRef, DomainNodeUnitRef,
     ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName, StateChangeOperation, Unit,
 };
-use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, Mutex, MutexGuard, StdArc, mpsc};
+use nervix_primitives::sync::{
+    Arc, CancellationToken, DropGuard, Mutex, MutexGuard, StdArc, mpsc, watch,
+};
 
 pub(crate) use self::{
     counters::StateChangeCounters,
@@ -49,7 +51,7 @@ use self::{
     records::RelayRecordsChange,
 };
 use super::{
-    BranchKey, ProcessorUnitRead, RelayUnitRef, Runtime,
+    BranchKey, ProcessorUnitRead, RelayUnitRef, Runtime, UnitRestore,
     entity_gate::{NodeQuiesceCounters, NodeQuiesceWorkGuard, OwnershipHandoffFreezeWatch},
     materialized_partition_moves::RelayStateCommand,
     parametrizer_partition::BranchTableView,
@@ -183,6 +185,8 @@ enum StateOwner {
     /// The supervisor of a deduplicator's unit, whose branch tasks keep the keys.
     Deduplicator {
         reads: mpsc::Sender<ProcessorUnitRead>,
+        /// Whether the unit has restored its branches.
+        restore: watch::Receiver<UnitRestore>,
         key: Vec<FieldRef>,
     },
     /// The state task of a materialized relay's unit.
@@ -190,6 +194,22 @@ enum StateOwner {
         commands: mpsc::Sender<RelayStateCommand>,
         fields: usize,
     },
+}
+
+impl StateOwner {
+    /// Resolves once the unit has restored its branches. That of a unit that ends before it did
+    /// never does.
+    async fn restored(&self) {
+        let mut restore = match self {
+            Self::Deduplicator { restore, .. } => restore.clone(),
+            // The unit of a relay has its rows before its task runs.
+            Self::Relay { .. } => return,
+        };
+        let restored = restore.wait_for(|restore| *restore == UnitRestore::Finished);
+        if restored.await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
 }
 
 impl Runtime {
@@ -225,6 +245,7 @@ impl Runtime {
                         .get(&NodeUnitRef::new(node.clone(), unit))?;
                     let owner = StateOwner::Deduplicator {
                         reads: task.reads.clone(),
+                        restore: task.restore.clone(),
                         key: key.clone(),
                     };
                     (owner, task.change_turn.clone(), transition)
@@ -385,7 +406,7 @@ impl StateChangeUnit {
         let StateChangeOperation::Delete = change.operation;
         let condition = change.rows.condition();
         match &self.owner {
-            StateOwner::Deduplicator { reads, key } => {
+            StateOwner::Deduplicator { reads, key, .. } => {
                 KeysChange {
                     unit: self,
                     visited,
@@ -418,11 +439,15 @@ impl StateChangeUnit {
     /// count placed it in lists it. A key whose external partition was inherited has its partition
     /// decided by the records that arrive: until one does, only the unit that holds the key can
     /// answer for it, so its own table lists every branch a unit has under such a count.
+    ///
+    /// A unit knows only once it has restored its branches whether a table of this node may lack
+    /// one of them. It answers for no branch before that either, so the page waits for it first.
     async fn tables(
         &self,
         parametrizer: &ParametrizerName,
         stop: &CancellationToken,
     ) -> Result<UnitTables<'_>, PageCut> {
+        self.until(self.owner.restored(), stop).await?;
         let moving = self
             .transition
             .as_ref()
@@ -454,11 +479,8 @@ impl StateChangeUnit {
     }
 
     /// The branch table of the partition `unit` as its scheduled owner published it, once this node
-    /// has it, or nothing when the node has no part of the partition any more.
-    ///
-    /// A node that has just installed the partition has no table until the owner tells it something.
-    /// While the partition is quiet, that can take until the owner next looks after its followers,
-    /// so the page asks for the table.
+    /// has it and it lacks no branch that a unit here restored, or nothing when the node has no
+    /// part of the partition any more.
     async fn partition_table(
         &self,
         parametrizer: &ParametrizerName,
@@ -466,31 +488,13 @@ impl StateChangeUnit {
         stop: &CancellationToken,
     ) -> Result<Option<StdArc<BranchTableView>>, PageCut> {
         let domain = &self.unit.entity.domain;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            // Subscribed before the read, so no table published after it goes unseen.
-            let changes = self
-                .runtime
-                .branch_partition_changes(domain, parametrizer, unit);
-            if let Ok(table) =
-                self.runtime
-                    .branch_partition_view_for_unit(domain, parametrizer, unit)
-            {
-                return Ok(Some(table));
-            }
-            let Some(mut changes) = changes else {
-                return Ok(None);
-            };
-            let arrival = async {
-                nervix_primitives::select! {
-                    biased;
-                    // A closed channel means another service took the partition over, whose table
-                    // the next turn reads.
-                    _changed = changes.changed() => {}
-                    () = self.runtime.ask_for_partition_table(domain, parametrizer, unit) => {}
-                }
-            };
-            self.until(arrival, stop).await?;
+        let settled = self
+            .runtime
+            .until_branch_table_settles(domain, parametrizer, unit);
+        match self.until(settled, stop).await? {
+            Ok(table) => Ok(Some(table)),
+            // The node has not installed the partition, or has dropped it meanwhile.
+            Err(_) => Ok(None),
         }
     }
 

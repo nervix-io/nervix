@@ -244,6 +244,10 @@ impl ConfiguredFaultInjection {
         false
     }
 
+    pub(in crate::runtime) fn branch_news_is_refused(&self) -> bool {
+        false
+    }
+
     pub(in crate::runtime) fn native_metadata_capture_interruption(
         &self,
         _domain: &DomainName,

@@ -3,7 +3,8 @@
 //! Layer: test harness, outside the product layer order.
 //! - **Owns.** That a stored copy is walked as the branch table is, which copies of its keys a unit
 //!   lists while the partitions of a parametrizer move, and that a page waits until its node has
-//!   installed the unit and shows the branch tables it walks, which the page asks their owners for.
+//!   installed the unit and shows the branch tables it walks, which the page asks their owners for
+//!   and which lack no branch that a unit of the node restored.
 //! - **Depends on.** The branches of a page, a test node with the units it has installed and the
 //!   branch tables it follows, and two test nodes of which one follows the other's partition.
 //! - **Must not know.** What state a branch has, or how the pages of several units are merged.
@@ -556,15 +557,38 @@ async fn a_page_waits_until_its_node_shows_the_tables_it_walks() {
     page.assert_comes_to(&page.moving);
 }
 
-/// The owner of a partition tells a node that begins to follow it nothing before its next decision
-/// or its next look at its followers. A unit that moved there has all of its state long before
-/// that. So a page of the unit asks the owner for the table.
+/// A node that was out of reach goes on with the table it had, and does not know what it missed. A
+/// unit that restores branches there can run one that the table lacks. A page that went by the table
+/// would leave the branch's rows out, so it waits until the table is the owner's again, also when
+/// the unit asked only after the page's own wait.
 #[nervix_primitives::test]
-async fn a_page_asks_the_owner_of_a_quiet_partition_for_its_table() {
-    let nodes = OwnerAndFollower::start().await;
-    nodes.place("acme", 1).await;
-    nodes.follower_begins_anew();
+async fn a_page_leaves_out_no_restored_branch_that_its_nodes_table_lacks() {
+    let page = AwaitedPage::taken_over();
+    page.install(AwaitedPage::FORMER).replace(1, []);
+    let current = page.install(AwaitedPage::CURRENT);
+    current.replace(1, [(tenant(&page.moving[0]), 1)]);
+    timeout(PATIENCE, page.follow())
+        .await
+        .assured("the node shows both tables, and no unit restored a branch");
+    page.assert_comes_to(&page.moving[..1]);
 
+    page.node.restore_branches_of(AwaitedPage::CURRENT);
+    assert!(matches!(
+        page.refused().current_context(),
+        ProcessorStatePageError::Unlisted
+    ));
+    let mut followed = pin!(page.follow());
+    assert!(futures_util::poll!(followed.as_mut()).is_pending());
+    let present = page.moving.iter().map(|name| (tenant(name), 1));
+    current.receive_complete_table(2, present).await;
+    timeout(PATIENCE, followed)
+        .await
+        .assured("the table is the owner's again");
+    page.assert_comes_to(&page.moving);
+}
+
+/// Waits on the follower of `nodes` as a page of a relay's unit there does.
+async fn follow_beside_the_owner(nodes: &OwnerAndFollower) {
     let relay = followed_relay();
     let placed = relay
         .placement
@@ -584,8 +608,35 @@ async fn a_page_asks_the_owner_of_a_quiet_partition_for_its_table() {
     let followed = runtime.follow_read_unit(read, placed, AwaitedPage::REVISION);
     timeout(PATIENCE, followed)
         .await
-        .assured("the owner answers the page that asks it for its table");
+        .assured("the owner answers the page that asks it about its table");
+}
+
+/// The owner of a partition tells a node that begins to follow it nothing before its next decision
+/// or its next look at its followers. A unit that moved there has all of its state long before
+/// that. So a page of the unit asks the owner for the table.
+#[nervix_primitives::test]
+async fn a_page_asks_the_owner_of_a_quiet_partition_for_its_table() {
+    let nodes = OwnerAndFollower::start().await;
+    nodes.place("acme", 1).await;
+    nodes.follower_begins_anew();
+    follow_beside_the_owner(&nodes).await;
     nodes.assert_follower_knows_what_was_decided().await;
+}
+
+/// The unit that needs the owner's word about its node's table can end before it asked for it.
+/// Nobody else would ask, so a page that waits for the word does. The owner has nothing to send when
+/// the table is its own, and its word alone lets the page go on.
+#[nervix_primitives::test]
+async fn a_page_asks_the_owner_whether_its_nodes_table_is_still_the_owners() {
+    let nodes = OwnerAndFollower::start().await;
+    nodes.place("acme", 1).await;
+    let runtime = &nodes.follower.runtime;
+    let parametrizer = named("by_tenant");
+    let domain = named("default");
+    let tables = runtime.followed_partition_tables(&domain, &parametrizer, Unit::SINGLE, None);
+    assert!(!tables.own.are_current());
+    follow_beside_the_owner(&nodes).await;
+    assert!(tables.own.are_current(), "the page got the owner's word");
 }
 
 /// A move to another node puts another partition in the place of the one whose table a page waits

@@ -1,11 +1,14 @@
-//! Reads whose reply ended before anything could be looked at, and how they go on later.
+//! Reads whose reply ended before anything could be looked at and how they go on later, and lists of
+//! branches that stay as they are.
 //!
 //! Layer: test harness, outside the product layer order.
-//! - **Owns.** Asking every node for a state read while nothing can answer it, and going on with
-//!   each of those reads afterwards.
+//! - **Owns.** Asking every node for a state read while nothing can answer it, going on with each of
+//!   those reads afterwards, and when the nodes take no news of the lists of branches they go by.
 //! - **Depends on.** The scenario world, native clients and typed state tables.
 //! - **Must not know.** What keeps a page from being read, what a continuation holds or how a node
 //!   counts the time of a read.
+
+use cucumber::when;
 
 use super::*;
 
@@ -15,6 +18,18 @@ pub(super) struct HeldUpRead {
     node: String,
     statement: String,
     continuation: String,
+}
+
+/// Every node goes on with the lists of branches it has, as a node does that was out of reach while
+/// a branch began and has not heard of it yet.
+#[when("no node hears of a change in a list of branches")]
+fn no_node_hears_of_branches(world: &mut ScenarioWorld) {
+    world.fault_injection.refuse_branch_news();
+}
+
+#[when("the nodes hear of the lists of branches again")]
+fn nodes_hear_of_branches_again(world: &mut ScenarioWorld) {
+    world.fault_injection.take_branch_news_again();
 }
 
 /// Asks every node in turn for the read of the docstring. Nothing can be looked at meanwhile, so

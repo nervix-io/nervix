@@ -2531,7 +2531,11 @@ otherwise after the node took the complete table as above. The request makes the
 it was none. It travels on a shared command slot, because its answer can wait for what the owner
 tells its followers. For the same reason the answer shows that no round is still telling them about
 a branch the asking node's table names, so a unit asks as well before it [offers a key to another
-unit](data-plane-concurrency.md#keys-whose-records-never-arrive).
+unit](data-plane-concurrency.md#keys-whose-records-never-arrive). While a unit that restored branches
+needs the answer, a page of a [state
+read](./state-inspection.md#when-the-schedule-changes-during-a-reply) or a [state
+change](./data-plane-concurrency.md#state-changes) that waits to list the partition's branches shares
+the same question.
 
 A live node may hold no part of the partition although the schedule names it, because it [could not
 build the committed graphs](control-plane.md#a-node-that-runs-no-graph) and runs none. It answers the

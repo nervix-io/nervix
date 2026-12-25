@@ -695,6 +695,29 @@ async fn a_unit_still_restoring_its_branches_refuses_without_asking_one() {
     assert_eq!((counts.branches, counts.rows), (1, 3));
 }
 
+/// The branch table of a node that was out of reach can lack a branch. The unit knows that it has
+/// such a branch only once it has restored it. So a page of a unit that still restores is refused
+/// even where the table lists nothing, and does not show an empty state.
+#[nervix_primitives::test]
+async fn a_unit_still_restoring_its_branches_refuses_although_no_branch_is_listed() {
+    let unit = HoldingUnit::of_tenants(ModelKind::Reorderer, []);
+    unit.node.restore.send_replace(UnitRestore::Pending);
+    let refused = unit
+        .node
+        .section_refusal(ProcessorStateSection::Pending, &pending_columns())
+        .await;
+    assert!(
+        matches!(
+            refused.current_context(),
+            ProcessorStatePageError::Unrestored
+        ),
+        "the page is refused as unrestored, found {refused:?}"
+    );
+
+    unit.node.restore.send_replace(UnitRestore::Finished);
+    assert_eq!(unit.pending(usize::MAX).await, []);
+}
+
 /// A branch can end while a read asks it. The read then looks its key up again: the unit runs
 /// another branch for it, or none, and a table shows the rows of the branch that runs.
 #[nervix_primitives::test]

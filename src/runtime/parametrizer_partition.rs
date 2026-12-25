@@ -793,17 +793,6 @@ impl ParametrizerPartitionService {
         (view.owner.as_ref() == Some(&self.scheduled_owner)).then_some(view)
     }
 
-    /// The announcements that tell when the view shows a table of the scheduled owner, or nothing
-    /// when it does. They end with this service.
-    fn awaited_table(&self) -> Option<watch::Receiver<u64>> {
-        // Joined before the view is read, so no table that arrives meanwhile goes unnoticed.
-        let announced = self.changes();
-        match self.followed_view() {
-            Some(_) => None,
-            None => Some(announced),
-        }
-    }
-
     /// Whether this service still stands for `subject` under the same owner.
     fn stands_for(
         &self,
@@ -987,7 +976,7 @@ pub(super) enum FollowedBranch {
 pub(super) enum BranchOwnershipError {
     #[error("the scheduled parametrizer partition is not available")]
     Unavailable,
-    #[error("this node has no table of the partition yet")]
+    #[error("the partition's owner has yet to send this node its table, or to confirm it")]
     TablePending,
     #[error("the key does not belong to the scheduled parametrizer partition")]
     WrongPartition,
@@ -1347,8 +1336,7 @@ impl Runtime {
 
     /// Read the installed unit's one immutable branch view when a follower has only its unit and
     /// a branch fingerprint. A committed operation can recover a key from this view after its own
-    /// local handle was lost; it must never infer a branch from that missing handle. The refusal
-    /// tells a partition whose table is still to come from one this node has not installed.
+    /// local handle was lost; it must never infer a branch from that missing handle.
     pub(super) fn branch_partition_view_for_unit(
         &self,
         domain: &DomainName,
@@ -1357,20 +1345,7 @@ impl Runtime {
     ) -> error_stack::Result<StdArc<BranchTableView>, BranchOwnershipError> {
         self.installed_partition_service(domain, parametrizer, unit)?
             .followed_view()
-            .ok_or_else(|| Report::new(BranchOwnershipError::TablePending))
-    }
-
-    /// The announcements of the table that the owner of one partition has yet to send this node, or
-    /// nothing when the node shows the partition's table or has not installed the partition.
-    pub(super) fn awaited_partition_table(
-        &self,
-        domain: &DomainName,
-        parametrizer: &ParametrizerName,
-        unit: Unit,
-    ) -> Option<watch::Receiver<u64>> {
-        self.installed_partition_service(domain, parametrizer, unit)
-            .ok()?
-            .awaited_table()
+            .ok_or_else(|| Report::new(BranchOwnershipError::Unavailable))
     }
 
     /// The service this node installed for one unit of `parametrizer`, whether or not the domain's

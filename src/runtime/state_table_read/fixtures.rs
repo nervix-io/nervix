@@ -299,6 +299,19 @@ impl TableNode {
         )
     }
 
+    /// Has a unit of this node restore branches of partition `unit`. The table of the node may lack
+    /// one of them, so the unit needs the owner's word about it. It ends before it asked for that.
+    pub(in crate::runtime) fn restore_branches_of(&self, unit: Unit) {
+        let parametrizer = named(PARAMETRIZER);
+        let tables =
+            self.runtime
+                .followed_partition_tables(&self.domain, &parametrizer, unit, None);
+        assert!(
+            !tables.own.is_empty(),
+            "the node follows the partition's owner"
+        );
+    }
+
     /// Installs a node parametrized by `tenant` as a stopped domain has it, without a partition.
     pub(in crate::runtime) fn without_partition(
         runtime: Runtime,

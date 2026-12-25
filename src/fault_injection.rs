@@ -578,6 +578,9 @@ struct FaultInjectionState {
     wasm_state_reset_fresh_initialization_failing: AtomicBool,
     /// While set, every node keeps the lists of branches it replicates of parametrizer partitions.
     replicated_branch_lists_kept: AtomicBool,
+    /// While set, every node refuses what the owners of parametrizer partitions tell it about their
+    /// branches.
+    branch_news_refused: AtomicBool,
     /// While set, every node that starts skips draining its admitted work when it shuts down.
     shutdown_drain_skipped: AtomicBool,
     listener_bind_ips: DashMap<ClusterNodeName, IpAddr, RandomState>,
@@ -824,6 +827,7 @@ impl Default for FaultInjection {
                 branch_state_writes_held: watch::Sender::new(false),
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
                 replicated_branch_lists_kept: AtomicBool::new(false),
+                branch_news_refused: AtomicBool::new(false),
                 shutdown_drain_skipped: AtomicBool::new(false),
                 listener_bind_ips: DashMap::default(),
                 syslog_listener_faults,

@@ -6,7 +6,8 @@
 //!   unit to the node, whenever a move puts another partition in the place of one the page walks,
 //!   and whenever a partition gets its table, the page goes on once its node has all of it, and not
 //!   before. Whenever the application of that revision ends without the unit, the page stops
-//!   waiting.
+//!   waiting. A table that may lack a restored branch lists nothing, whenever the owner's present
+//!   table takes its place.
 //! - **Depends on.** The production wait, the partitions' views, the announcements of installed
 //!   revisions, of ended applications and of changed partition services, and the server Shuttle
 //!   runner.
@@ -96,6 +97,29 @@ fn a_page_beside_an_application_that_fails() {
     });
 }
 
+/// The table of a node that was out of reach lacks a branch, which a unit of the node restored. The
+/// owner's present table arrives before the page looks, beside it, or while it waits.
+fn a_page_beside_a_table_that_lacks_a_restored_branch() {
+    shuttle::future::block_on(async {
+        let page = Arc::new(AwaitedPage::planned_on(node_out_of_reach()));
+        page.take_over();
+        page.install(AwaitedPage::FORMER).replace(1, []);
+        let current = page.install(AwaitedPage::CURRENT);
+        current.replace(1, [(tenant(&page.moving[0]), 1)]);
+        page.node.restore_branches_of(AwaitedPage::CURRENT);
+        let reader = task::spawn({
+            let page = page.clone();
+            async move {
+                page.follow().await;
+                page.assert_comes_to(&page.moving);
+            }
+        });
+        let present = page.moving.iter().map(|name| (tenant(name), 1));
+        current.replace(2, present);
+        reader.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
 #[test]
 fn shuttle_a_page_goes_on_once_its_node_shows_the_tables_it_walks() {
     check_interleavings(a_page_beside_the_tables_it_waits_for);
@@ -104,4 +128,9 @@ fn shuttle_a_page_goes_on_once_its_node_shows_the_tables_it_walks() {
 #[test]
 fn shuttle_a_page_stops_waiting_once_the_application_it_waits_for_has_failed() {
     check_interleavings(a_page_beside_an_application_that_fails);
+}
+
+#[test]
+fn shuttle_a_page_lists_nothing_by_a_table_that_may_lack_a_restored_branch() {
+    check_interleavings(a_page_beside_a_table_that_lacks_a_restored_branch);
 }

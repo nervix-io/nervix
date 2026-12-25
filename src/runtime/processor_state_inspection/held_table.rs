@@ -30,8 +30,9 @@ use super::{memory as page_memory, *};
 use crate::runtime::{
     processor_key_columns::named_key_column,
     state_table_read::{
-        HeldRecordNumber, Opened, PageColumns, PageKey, ReadProgress, RowCharge, RowStep,
-        StateTablePage, StateTableRead, StateTableSource, StepLimits, TableBranches, read_page,
+        HeldRecordNumber, Opened, PageColumns, PageKey, ReadProgress, RestoredUnit, RowCharge,
+        RowStep, StateTablePage, StateTableRead, StateTableSource, StepLimits, TableBranches,
+        read_page,
     },
 };
 
@@ -51,6 +52,9 @@ impl Runtime {
         // A stopped domain runs neither a unit nor a branch table. That no unit runs is what its
         // reader has to learn.
         let unit = NodeUnitRef::new(processor.clone(), read.unit);
+        // A unit knows only once it has restored its branches whether its node's table may lack
+        // one, so the page lists none before that.
+        RestoredUnit::of(self, read.domain, &unit)?;
         let unit = self.held_unit(read.domain, &unit)?;
         let branches = branches.published(self, read, processor)?;
         match (processor.kind, section) {

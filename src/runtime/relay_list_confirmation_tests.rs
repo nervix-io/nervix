@@ -4,7 +4,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of a unit that goes on with rows of branches while its partition is owned by
-//!   another node: what it keeps until that owner confirmed the table, and what it deletes then.
+//!   another node: what it keeps until that owner confirmed the table, what it deletes then, and
+//!   from when on nobody lists its branches by a table that is not confirmed.
 //! - **Depends on.** The relay state task and its fixtures, and a partition's owner on another node
 //!   that answers only when a test has it do so.
 //! - **Must not know.** How an owner finds out what a node missed, or how the rows reached the node.
@@ -17,7 +18,10 @@
 use nervix_interconnect::BranchDecisionKind;
 
 use super::{materialized_state::MaterializedRelayStatePersistence, *};
-use crate::runtime::{parametrizer_partition::TestBranchPartition, test_fixtures::SilentOwner};
+use crate::runtime::{
+    parametrizer_partition::{BranchTableView, TestBranchPartition},
+    test_fixtures::SilentOwner,
+};
 
 /// A node that was out of reach while its partition ended `acme` and began `beta`. It holds a row
 /// of the relay `profiles` for both since, and its table still names only `acme`.
@@ -87,6 +91,31 @@ impl ReturnedNode {
             _persistence: assignment.persistence,
         };
         (node, state)
+    }
+
+    /// Starts the unit with the rows of `state`.
+    fn start(&self, state: MaterializedRelayStateOriginator) -> RelayStateTask {
+        let input = RelayBroadcast::with_capacity(nonzero_capacity(2));
+        self.runtime.spawn_relay_state_task(
+            &self.domain,
+            RelayStateTaskSpec {
+                relay: profiles(),
+                unit: Unit::SINGLE,
+                partitioning: RelayPartitioning::Whole,
+                state,
+                parametrizer: Some(named("by_tenant")),
+                receiver: RelayRuntimeFanIn::new(input.new_receiver()),
+                transition: None,
+                parked_capacity: 2,
+            },
+        )
+    }
+
+    /// The table by which this node lists the partition's branches, once it may.
+    fn listed(&self) -> Option<StdArc<BranchTableView>> {
+        self.runtime
+            .settled_branch_table(&self.domain, &named("by_tenant"), Unit::SINGLE)
+            .ok()
     }
 
     /// The news that `acme` ended reaches this node late. The news that `beta` began does not.
@@ -160,20 +189,7 @@ async fn a_materialized_unit_deletes_no_row_by_a_table_its_owner_has_not_confirm
 async fn a_materialized_unit_deletes_the_row_of_a_branch_that_ended_before_it_started() {
     let (mut node, state) = ReturnedNode::new().await;
     node.receive_the_present_table().await;
-    let input = RelayBroadcast::with_capacity(nonzero_capacity(2));
-    let task = node.runtime.spawn_relay_state_task(
-        &node.domain,
-        RelayStateTaskSpec {
-            relay: profiles(),
-            unit: Unit::SINGLE,
-            partitioning: RelayPartitioning::Whole,
-            state,
-            parametrizer: Some(named("by_tenant")),
-            receiver: RelayRuntimeFanIn::new(input.new_receiver()),
-            transition: None,
-            parked_capacity: 2,
-        },
-    );
+    let task = node.start(state);
     node.owner.until_asked_about_its_table().await;
     assert!(node.holds_acme() && node.holds_beta());
 
@@ -183,6 +199,30 @@ async fn a_materialized_unit_deletes_the_row_of_a_branch_that_ended_before_it_st
         node.holds_beta(),
         "the branch that began meanwhile keeps its row"
     );
+    task.stop(crate::runtime::TaskStopWait::Finish {
+        report_after: Duration::from_secs(1),
+    })
+    .await
+    .assured("the state task stops");
+}
+
+/// The table of this node lacks `beta`, whose row the unit has. A read can find the unit before its
+/// task ran for the first time. It would leave the row out if it went by the table then, so the
+/// table waits for the owner's word from the moment the unit is there.
+#[nervix_primitives::test]
+async fn nobody_lists_branches_by_an_unconfirmed_table_once_the_unit_is_there() {
+    let (node, state) = ReturnedNode::new().await;
+    assert!(node.listed().is_some(), "no unit goes on with rows yet");
+    let task = node.start(state);
+    assert!(
+        node.listed().is_none(),
+        "the unit is there, and its task has not run yet"
+    );
+
+    node.receive_the_present_table().await;
+    let listed = node.listed().assured("the table is the owner's");
+    let beta = node.beta.as_ref().assured("a concrete key");
+    assert!(listed.entry(beta).is_some());
     task.stop(crate::runtime::TaskStopWait::Finish {
         report_after: Duration::from_secs(1),
     })
