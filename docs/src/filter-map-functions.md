@@ -70,8 +70,8 @@ in:
 | Processor `FROM ... WHERE` and `FILTER WHERE`, and the routes of junctions, deduplicators, reorderers, reingestors, inferencers, and WASM processors | No | No | Yes | Yes |
 | Window route `SET` | Yes, and only here | No | No | Yes |
 | Window route `WHERE` | No | No | Yes | Yes |
-| Generator routes, correlator routes, and `CORRELATE WHERE` | No | No | No | Yes |
-| `DEDUPLICATE ON`, reorderer `BY`, and inferencer `INPUTS` | No | No | No | Yes |
+| Generator routes and correlator routes | No | No | No | Yes |
+| `DEDUPLICATE ON`, reorderer `BY`, correlator `CORRELATE BY`, and inferencer `INPUTS` | No | No | No | Yes |
 | Emitter `FROM ... WHERE`, route `SET`, `WHERE`, and `INVOKE`, `KEY` and other computed envelope values, and SQS `FIFO GROUP` | No | No | Yes | Yes |
 | Emitter `VALUES` and OpenTelemetry `ATTRIBUTES` | No | No | No | Yes |
 | `ON ... ERROR` arm's `WHERE` and `SEND TO ... SET` | No | For a failure on a header-capable ingestor | No | Yes |
@@ -214,12 +214,12 @@ the failed operation, and the message then takes its context's error handling:
   `parametrization failed with` and gives the failure kind, reason and operation range. The arm
   reads the route's finalized output as `partial_output`. The other rows continue.
 - A failure in a processor's `FROM ... WHERE` or `FILTER WHERE`, in a deduplicator's `DEDUPLICATE
-  ON` or a reorderer's `BY` key, in a correlator's `CORRELATE WHERE`, or in the argument of a window
+  ON` or a reorderer's `BY` key, in a correlator's `CORRELATE BY` key, or in the argument of a window
   aggregate, comes before any route and is offered to the processor's own error arms, those it
   writes before its first `TO`; one they do not handle is reported, and the message is not
   acknowledged. The null a failed key part yields is never the key's value: the
-  deduplicator remembers no key for that message and compares it with none, and the reorderer
-  never holds it.
+  deduplicator remembers no key for that message and compares it with none, the reorderer
+  never holds it, and the correlator neither pairs it nor keeps it waiting.
 - A failure in a session subscription's `WHERE` skips the record, and the session is told how many
   records the filter skipped.
 - A failure in the `WHERE` of `SHOW ... STATE` leaves the row out of the page. In the `WHERE` of

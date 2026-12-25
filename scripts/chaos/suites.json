@@ -658,7 +658,7 @@
         },
         {
           "id": "interrupted-copy",
-          "shard": 14,
+          "shard": 15,
           "budget_minutes": 15,
           "note": "the chaos reproduction of a replica that never asked again for a copy whose connection broke on the way; budget estimated before the first CI measurement",
           "run": ["interrupted-copy"]
@@ -798,6 +798,13 @@
           "shard": 14,
           "budget_minutes": 23,
           "run": ["repartition", "--partitioning", "inherited-group", "--growth", "sequential", "--fault", "holder-crash"]
+        },
+        {
+          "id": "moved-rows",
+          "shard": 14,
+          "budget_minutes": 12,
+          "note": "rows that move to new partitions while a drain moves those partitions; budget estimated before the first CI measurement",
+          "run": ["moved-rows"]
         },
         {
           "id": "credential-renewal",

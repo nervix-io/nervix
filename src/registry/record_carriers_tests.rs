@@ -13,6 +13,7 @@ use crate::registry::test_fixtures::{example_graph_models, named};
 const GRAPH: &str = "
     CREATE UNPACED DOMAIN carried;
     CREATE SCHEMA rec ( k STRING, v I64 );
+    CREATE SCHEMA rec_key ( k STRING );
     CREATE WIRE JSON SCHEMA rec_wire MODE STRICT ( k string, v integer );
     CREATE WIRE JSON CODEC rec_codec FROM WIRE SCHEMA rec_wire TO SCHEMA rec;
     CREATE VHOST edge carried.example.com;
@@ -170,7 +171,8 @@ fn a_hold_asks_exactly_the_cluster_nodes_that_can_hold_its_ingestors_records() {
         Case {
             case: "a correlation timeout sends the record on with its acknowledgement",
             nodes: "CREATE CORRELATOR pairs LEFT FROM incoming RIGHT FROM elsewhere
-                      CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+                      CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k MATCH EARLIEST \
+                    MAX TIME 30s
                       ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
                       TO between SET k = left.k, v = right.v FLUSH IMMEDIATE;
                     CREATE JUNCTION alone FROM aside UNPARAMETRIZED
@@ -193,7 +195,8 @@ fn a_hold_asks_exactly_the_cluster_nodes_that_can_hold_its_ingestors_records() {
         Case {
             case: "a correlation timeout sends on the records of its own side alone",
             nodes: "CREATE CORRELATOR pairs LEFT FROM elsewhere RIGHT FROM incoming
-                      CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+                      CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k MATCH EARLIEST \
+                    MAX TIME 30s
                       ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
                       TO between SET k = left.k, v = right.v FLUSH IMMEDIATE;
                     CREATE JUNCTION alone FROM aside UNPARAMETRIZED
