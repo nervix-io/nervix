@@ -8,12 +8,12 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** When a unit that has another partition's copy of a key goes on with the key itself;
-//!   the request that the unit the copy belongs to takes it over; and handing that request to the
-//!   unit it names.
+//! - **Owns.** When a unit that has another partition's copy of a key goes on with the key itself,
+//!   and what else ends its wait for that; the request that the unit the copy belongs to takes it
+//!   over; and handing that request to the unit it names.
 //! - **Depends on.** Where a copy of a key's state belongs by the branch tables of the partitions,
-//!   the units' published holdings, the installed revisions, the runs of the other nodes and which
-//!   of the units' owners are lost.
+//!   the units' published holdings, the installed revisions, the runs of the other nodes, which of
+//!   the units' owners are lost and which units a swap here ends because they were taken away.
 //! - **Must not know.** How a unit keeps, releases or claims a copy, what the copy consists of,
 //!   Plexus text, consensus, or when a transition retires.
 
@@ -45,10 +45,12 @@ use tracing::warn;
 
 use super::{
     BranchKey, BranchScope, ProcessorNodeCommand, Runtime,
+    lost_owners::LOST_OWNER_REFUSAL,
     materialized_partition_moves::RelayStateCommand,
     parametrizer_partition::copy_home::{CopyHome, HeldCopy, UsedBranch},
     partition_claims::{PartitionClaimError, UnitPartitionTransition, revision_changed},
     partition_holdings::claimed_key,
+    units_taken_away::TAKEN_AWAY_REFUSAL,
 };
 
 /// A key whose holder waits until the unit the key belongs to has taken its state over.
@@ -95,6 +97,22 @@ pub(super) enum HandoverEnd {
     /// Nobody is sure to take the copy over before this node ends, because the owner of a unit that
     /// has to take part is lost. The copy stays in the unit for its next start.
     Abandoned,
+    /// The unit was taken from this node, which has yet to end it. Whoever takes the key over asks
+    /// the unit's next owner to forget its copy, so nothing tells this one that the key left. The
+    /// copy stays in the unit until that ends.
+    TakenAway,
+}
+
+impl HandoverEnd {
+    /// Why the unit refuses the input that waited for the key, unless it goes on with the key
+    /// itself.
+    pub(super) const fn refusal(self) -> Option<&'static str> {
+        match self {
+            Self::GoesOn => None,
+            Self::Abandoned => Some(LOST_OWNER_REFUSAL),
+            Self::TakenAway => Some(TAKEN_AWAY_REFUSAL),
+        }
+    }
 }
 
 /// A key whose wait ended.
@@ -128,29 +146,56 @@ impl KeyHandover {
         }
     }
 
-    /// Waits until the unit may go on with the key itself, or until nobody is sure to take the copy
-    /// over any more.
+    /// Waits until the unit may go on with the key itself, until nobody is sure to take the copy
+    /// over any more, or until a swap ends the unit because it was taken from this node.
     ///
     /// The wait has no limit of its own: it ends with the unit's part in the transition. Before the
     /// other unit takes the key over, it asks the owner of every unit of the graph node for the key.
     /// So the wait is given up once one of them left the cluster while no other node can take its
     /// units over, or once a unit has no owner any more for that reason. Either happens only when
     /// every node stops.
+    ///
+    /// The swap waits for everything this unit holds, and for the relay in front of it, whose last
+    /// rows may find no room behind the input that waits here. So the wait ends as the swap begins,
+    /// and one that begins later, for such a row, ends at once.
     pub(super) async fn finished(self) -> EndedHandover {
+        let unit = self.held_unit();
+        let end = nervix_primitives::select! {
+            biased;
+            end = self.settled() => end,
+            () = self.runtime.inner.units_taken_away.until_named(&unit) => HandoverEnd::TakenAway,
+        };
+        EndedHandover { key: self.key, end }
+    }
+
+    /// The unit that has the copy.
+    fn held_unit(&self) -> DomainNodeUnitRef {
+        let KeyHandovers {
+            domain,
+            entity,
+            transition,
+            ..
+        } = self.unit.as_ref();
+        DomainNodeUnitRef::new(entity.in_domain(domain), transition.unit)
+    }
+
+    /// Resolves once the unit may go on with the key itself, or nobody is sure to take the copy over
+    /// any more.
+    async fn settled(&self) -> HandoverEnd {
         // Subscribed before anything they announce is read, so that no change is missed.
         let mut holdings = self.runtime.inner.partition_holdings.subscribe();
         let mut revisions = self.runtime.installed_revisions(&self.unit.domain);
-        let end = loop {
+        loop {
             nervix_primitives::task::consume_budget().await;
             holdings.mark_unchanged();
             if let Some(revisions) = revisions.as_mut() {
                 revisions.mark_unchanged();
             }
             if !self.is_held() {
-                break HandoverEnd::GoesOn;
+                return HandoverEnd::GoesOn;
             }
             match self.home() {
-                CopyHome::Here | CopyHome::Unplaced => break HandoverEnd::GoesOn,
+                CopyHome::Here | CopyHome::Unplaced => return HandoverEnd::GoesOn,
                 CopyHome::Unread(unit) => {
                     if self.read_tables().await {
                         continue;
@@ -159,7 +204,7 @@ impl KeyHandover {
                         domain, transition, ..
                     } = self.unit.as_ref();
                     if self.runtime.table_is_lost(domain, transition, unit) {
-                        break HandoverEnd::Abandoned;
+                        return HandoverEnd::Abandoned;
                     }
                     self.runtime.until_table_is_read_again().await;
                 }
@@ -174,26 +219,19 @@ impl KeyHandover {
                         }
                     };
                     if let ControlFlow::Break(end) = flow {
-                        break end;
+                        return end;
                     }
                 }
             }
-        };
-        EndedHandover { key: self.key, end }
+        }
     }
 
     /// Whether the unit still publishes the key as one it holds outside its partition. It does until
     /// its node has stored that the copy is gone.
     fn is_held(&self) -> bool {
-        let KeyHandovers {
-            domain,
-            entity,
-            transition,
-            ..
-        } = self.unit.as_ref();
         self.runtime.inner.partition_holdings.misplaces(
-            &DomainNodeUnitRef::new(entity.clone().in_domain(domain), transition.unit),
-            transition.epoch,
+            &self.held_unit(),
+            self.unit.transition.epoch,
             &self.key.fingerprint(),
         )
     }

@@ -58,7 +58,7 @@ use super::{
         ForgetPages, PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
     partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker, ask_holder},
-    partition_key_handover::{DemandedKey, EndedHandover, HandoverEnd, KeyHandovers},
+    partition_key_handover::{DemandedKey, EndedHandover, KeyHandovers},
     state_change::records::RecordsChange,
     stored_revision::{StoredRevision, StoredRevisions},
 };
@@ -180,7 +180,8 @@ impl RowClaimProgress {
     }
 
     /// Whether what this reports on was given up, because the owner of a unit that has to take part
-    /// is lost. A row that was waited for can still lie with that owner.
+    /// is lost or this unit was taken from its node. A row that was waited for can still lie with
+    /// that owner, or goes to a unit that no longer turns to this one.
     pub(super) fn is_given_up(&self) -> bool {
         match self {
             Self::Located {
@@ -193,7 +194,7 @@ impl RowClaimProgress {
                 result: Err(error), ..
             }
             | Self::CatalogRead(Err(error)) => error.current_context().is_a_lost_owner(),
-            Self::HandedOver(EndedHandover { end, .. }) => *end == HandoverEnd::Abandoned,
+            Self::HandedOver(EndedHandover { end, .. }) => end.refusal().is_some(),
             Self::Located { .. }
             | Self::Claimed { .. }
             | Self::Forgotten { .. }
@@ -210,7 +211,9 @@ pub(super) struct ParkedRowBatch {
 }
 
 impl ParkedRowBatch {
-    /// Refuses every row of the batch for `reason`: a source with acknowledgements sends them again.
+    /// Refuses every row of the batch for `reason`. The relay hands its rows to their state without a
+    /// share of their acknowledgements, so nobody sends them again for it: the relay keeps the row
+    /// it had of the key.
     pub(super) fn refuse(self, reason: &str) {
         for ack in self.batch.acks.iter() {
             ack.no_ack(reason);
@@ -849,18 +852,23 @@ impl MaterializedPartitionMoves {
         self.publish();
     }
 
-    /// Refuses `batches`, which wait here for a unit whose owner is lost: a source with
-    /// acknowledgements sends them again. What this unit has of their keys stays for its next start.
-    fn refuse_waiting(&mut self, runtime: &Runtime, batches: VecDeque<ParkedRowBatch>) {
+    /// Refuses `batches`, which waited here for another unit, for `reason`. What this unit has of
+    /// their keys stays as it is.
+    fn refuse_waiting(
+        &mut self,
+        runtime: &Runtime,
+        batches: VecDeque<ParkedRowBatch>,
+        reason: &str,
+    ) {
         debug!(
             domain = self.domain.as_str(),
             relay = self.entity.identifier.as_str(),
             batches = batches.len(),
-            "a stopping materialized relay unit refuses the batches that wait for a unit whose \
-             owner left"
+            reason,
+            "a materialized relay unit refuses the batches that waited in it for another unit"
         );
         for parked in batches {
-            parked.refuse(LOST_OWNER_REFUSAL);
+            parked.refuse(reason);
         }
         self.claim_queued(runtime);
         self.publish();
@@ -890,14 +898,14 @@ impl MaterializedPartitionMoves {
                     self.settle_located(runtime, key, holder, &mut settled);
                 }
             }
-            RowClaimProgress::HandedOver(EndedHandover { key, end }) => match end {
-                HandoverEnd::GoesOn => {
+            RowClaimProgress::HandedOver(EndedHandover { key, end }) => match end.refusal() {
+                None => {
                     let holder = Some(self.transition.unit);
                     self.settle_located(runtime, key, holder, &mut settled);
                 }
-                HandoverEnd::Abandoned => {
+                Some(reason) => {
                     let batches = self.claimant.claim_abandoned(&key);
-                    self.refuse_waiting(runtime, batches);
+                    self.refuse_waiting(runtime, batches, reason);
                 }
             },
             RowClaimProgress::Located {
@@ -910,7 +918,7 @@ impl MaterializedPartitionMoves {
                 ..
             } if error.current_context().is_a_lost_owner() => {
                 let batches = self.claimant.claim_abandoned(&key);
-                self.refuse_waiting(runtime, batches);
+                self.refuse_waiting(runtime, batches, LOST_OWNER_REFUSAL);
             }
             RowClaimProgress::Located {
                 key,
@@ -945,7 +953,7 @@ impl MaterializedPartitionMoves {
                 if error.current_context().is_a_lost_owner() =>
             {
                 let batches = self.claimant.catalog_abandoned();
-                self.refuse_waiting(runtime, batches);
+                self.refuse_waiting(runtime, batches, LOST_OWNER_REFUSAL);
             }
             RowClaimProgress::CatalogRead(Err(error)) => {
                 error!(

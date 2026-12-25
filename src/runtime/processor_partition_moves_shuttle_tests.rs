@@ -14,10 +14,12 @@
 //!   of a branch that a topic's new partition took over while older input of its key still reaches
 //!   the former unit: at every moment one of the two stored lifecycles names the branch, and the
 //!   older input runs only once the new unit's does, or once the new partition ended the branch. It
-//!   always runs.
+//!   always runs, unless the cluster takes the former unit from its node. Then the input always goes
+//!   back to its source, and the branch stays in the unit.
 //! - **Depends on.** The production partition moves, claim accounting, published holdings and
 //!   lifecycle save, the wait for a key's hand-over, the node's answer to what one unit asks of
-//!   another, the branch tables, and the server Shuttle runner.
+//!   another, the branch tables, the names of the units a swap ends because they were taken away,
+//!   and the server Shuttle runner.
 //! - **Must not know.** How a holder stops a key's running branch or describes its state, or how
 //!   the state store writes.
 
@@ -60,8 +62,9 @@ use crate::{
             scheduled_unit_without_reads, string_branch_key, test_execution_revision,
             test_repartitioning_revision, test_schema,
         },
+        units_taken_away::TAKEN_AWAY_REFUSAL,
     },
-    runtime_ack::AckSet,
+    runtime_ack::{AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
@@ -197,18 +200,20 @@ impl MovingUnit {
             );
     }
 
-    /// The unit's input that brings one row of `key`, which holds `value`.
+    /// The unit's input that brings one row of `key`, which holds `value` and is answered through
+    /// `acks`.
     fn input(
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
         key: &BranchKey,
         value: i64,
+        acks: AckSet,
     ) -> ProcessorBranchInput {
         let batch = RelayRecordBatch::single(
             test_schema(&[("value", ParseAsType::I64)]),
             Some(key.clone()),
             test_runtime_row([("value".to_string(), RuntimeValue::I64(value))]),
-            AckSet::empty(),
+            acks,
         )
         .assured("one model row forms a relay batch");
         let counters = context
@@ -308,7 +313,8 @@ impl ClaimantUnit {
     }
 
     fn admits(&mut self, key: &BranchKey, value: i64) -> bool {
-        let input = MovingUnit::input(&self.context, &self.template, key, value);
+        let acks = AckSet::empty();
+        let input = MovingUnit::input(&self.context, &self.template, key, value, acks);
         let admitted = self.moves.admit(
             &self.context.runtime_handle,
             &self.context.domain,
@@ -816,12 +822,13 @@ impl HoldingUnit {
         }
     }
 
-    /// Hands the unit a record of `key`, and returns whether it runs now rather than waits.
-    fn admits(&mut self, key: &BranchKey) -> bool {
+    /// Hands the unit a record of `key`, which is answered through `acks`. Returns whether it runs
+    /// now rather than waits.
+    fn admits(&mut self, key: &BranchKey, acks: AckSet) -> bool {
         let MovingUnit {
             context, template, ..
         } = &self.moving;
-        let input = MovingUnit::input(context, template, key, 1);
+        let input = MovingUnit::input(context, template, key, 1, acks);
         let admitted = self.moves.admit(
             &context.runtime_handle,
             &context.domain,
@@ -1141,7 +1148,7 @@ impl HoldingUnit {
                 saved = self.save.until_ended(), if self.save.runs() => self.saved(saved).await,
                 Some(()) = records.recv(), if !arrived => {
                     arrived = true;
-                    runs = self.admits(older);
+                    runs = self.admits(older, AckSet::empty());
                 }
                 command = asked.recv() => match command {
                     Some(ProcessorNodeCommand::PartitionClaim(progress)) => {
@@ -1155,6 +1162,42 @@ impl HoldingUnit {
             *spared.lock(),
             "an older record ran while the branch that moved was still needed from its former unit"
         );
+    }
+
+    /// Runs the unit's loop until a record of `older`, which arrives at any moment, is answered. The
+    /// record never runs. Returns what its source learns.
+    async fn until_older_record_goes_back(
+        &mut self,
+        mut asked: mpsc::Receiver<ProcessorNodeCommand>,
+        older: &BranchKey,
+    ) -> AckOutcome {
+        const RAN: &str = "an older record ran although its unit still had the branch that moved";
+        let mut records = arriving_record();
+        let (acks, answer) = AckSet::root();
+        let mut arriving = Some(acks);
+        let mut answer = std::pin::pin!(answer.wait());
+        // A wait that misses what ends it leaves the unit waiting, which Shuttle reports as a
+        // deadlock.
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            self.pass();
+            nervix_primitives::select! {
+                biased;
+                saved = self.save.until_ended(), if self.save.runs() => self.saved(saved).await,
+                Some(()) = records.recv(), if arriving.is_some() => {
+                    if let Some(acks) = arriving.take() {
+                        assert!(!self.admits(older, acks), "{RAN}");
+                    }
+                }
+                outcome = &mut answer => return outcome,
+                command = asked.recv() => match command {
+                    Some(ProcessorNodeCommand::PartitionClaim(progress)) => {
+                        assert!(!self.progress(progress).await, "{RAN}");
+                    }
+                    command => self.command(command),
+                },
+            }
+        }
     }
 }
 
@@ -1220,6 +1263,44 @@ fn an_older_record_racing_the_end_of_the_branch_that_moved() {
     });
 }
 
+/// The cluster takes the former unit from its node at any moment. The swap that ends the unit there
+/// waits until the unit holds nothing any more. The new unit asks the former one's next owner to
+/// forget the key, so in this model it asks nobody. Only the name the swap gives the unit ends the
+/// record's wait.
+fn an_older_record_racing_the_swap_that_ends_its_unit() {
+    shuttle::future::block_on(async {
+        let DividedKey {
+            mut holder,
+            asked,
+            claimant: _idle,
+            reports: _unread,
+            claimants: _,
+            older,
+            newer: _,
+        } = DividedKey::new();
+        let runtime = holder.moving.context.runtime_handle.clone();
+        let unit = holder.moving.scheduled();
+        let emptied = CancellationToken::new();
+        let swap = nervix_primitives::task::spawn({
+            let emptied = emptied.clone();
+            async move {
+                nervix_primitives::task::yield_now().await;
+                let units = BTreeSet::from([unit]);
+                let _named = runtime.inner.units_taken_away.name(units);
+                emptied.cancelled().await;
+            }
+        });
+        let answer = holder.until_older_record_goes_back(asked, &older).await;
+        assert_eq!(answer, AckOutcome::NoAck(TAKEN_AWAY_REFUSAL.to_string()));
+        assert!(
+            holder.instances.contains_key(&Some(older)),
+            "the unit gave up the branch that moved with the record"
+        );
+        emptied.cancel();
+        swap.await.assured(MODEL_TASK_JOINS);
+    });
+}
+
 #[test]
 fn shuttle_an_older_record_waits_until_its_keys_branch_is_stored_where_it_went() {
     check_interleavings(an_older_record_racing_the_hand_over_of_its_keys_branch);
@@ -1228,4 +1309,9 @@ fn shuttle_an_older_record_waits_until_its_keys_branch_is_stored_where_it_went()
 #[test]
 fn shuttle_an_older_record_goes_on_once_the_branch_it_waits_for_ended() {
     check_interleavings(an_older_record_racing_the_end_of_the_branch_that_moved);
+}
+
+#[test]
+fn shuttle_an_older_record_goes_back_once_its_unit_was_taken_from_the_node() {
+    check_interleavings(an_older_record_racing_the_swap_that_ends_its_unit);
 }

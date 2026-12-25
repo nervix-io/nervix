@@ -65,7 +65,7 @@ use super::{
         ForgetPages, PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
     partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker},
-    partition_key_handover::{EndedHandover, HandoverEnd, KeyHandovers},
+    partition_key_handover::{EndedHandover, KeyHandovers},
     processor_branch_task::{
         PreparedProcessorBranch, ProcessorBranchInput, ProcessorBranchStopMode,
         ProcessorBranchTaskError, hand_off_processor_branch, stop_processor_branch_task,
@@ -281,7 +281,8 @@ impl ClaimProgress {
     }
 
     /// Whether what this reports on was given up, because the owner of a unit that has to take part
-    /// is lost. State that was waited for can still lie with that owner.
+    /// is lost or this unit was taken from its node. State that was waited for can still lie with
+    /// that owner, or goes to a unit that no longer turns to this one.
     pub(super) fn is_given_up(&self) -> bool {
         match self {
             Self::Located {
@@ -294,7 +295,7 @@ impl ClaimProgress {
                 result: Err(error), ..
             }
             | Self::CatalogRead(Err(error)) => error.current_context().is_a_lost_owner(),
-            Self::HandedOver(EndedHandover { end, .. }) => *end == HandoverEnd::Abandoned,
+            Self::HandedOver(EndedHandover { end, .. }) => end.refusal().is_some(),
             Self::Located { .. }
             | Self::Claimed { .. }
             | Self::Forgotten { .. }
@@ -999,7 +1000,7 @@ impl ProcessorPartitionMoves {
                 ..
             } if error.current_context().is_a_lost_owner() => {
                 let inputs = self.claimant.claim_abandoned(&key);
-                self.refuse_waiting(domain, inputs);
+                self.refuse_waiting(domain, inputs, LOST_OWNER_REFUSAL);
             }
             ClaimProgress::Located {
                 key,
@@ -1029,7 +1030,7 @@ impl ProcessorPartitionMoves {
             }
             ClaimProgress::CatalogRead(Err(error)) if error.current_context().is_a_lost_owner() => {
                 let inputs = self.claimant.catalog_abandoned();
-                self.refuse_waiting(domain, inputs);
+                self.refuse_waiting(domain, inputs, LOST_OWNER_REFUSAL);
             }
             ClaimProgress::CatalogRead(Err(error)) => {
                 error!(
@@ -1090,14 +1091,14 @@ impl ProcessorPartitionMoves {
             ClaimProgress::Recorded { key, holder } => {
                 released.extend(self.settle_claim(runtime, domain, key, holder));
             }
-            ClaimProgress::HandedOver(EndedHandover { key, end }) => match end {
-                HandoverEnd::GoesOn => {
+            ClaimProgress::HandedOver(EndedHandover { key, end }) => match end.refusal() {
+                None => {
                     let holder = Some(self.transition.unit);
                     return self.settle_located(context, template, instances, key, holder, None);
                 }
-                HandoverEnd::Abandoned => {
+                Some(reason) => {
                     let inputs = self.claimant.claim_abandoned(&key);
-                    self.refuse_waiting(domain, inputs);
+                    self.refuse_waiting(domain, inputs, reason);
                 }
             },
             ClaimProgress::Forgotten { result: Ok(()), .. } => {}
@@ -1124,17 +1125,24 @@ impl ProcessorPartitionMoves {
         }
     }
 
-    /// Refuses `inputs`, which wait here for a unit whose owner is lost: a source with
-    /// acknowledgements sends them again. What this unit has of their keys stays for its next start.
-    fn refuse_waiting(&self, domain: &DomainName, inputs: VecDeque<ProcessorBranchInput>) {
+    /// Refuses `inputs`, which waited here for another unit, for `reason`. A source that still waits
+    /// for the acknowledgement of a record sends it again. What this unit has of their keys stays
+    /// as it is.
+    fn refuse_waiting(
+        &self,
+        domain: &DomainName,
+        inputs: VecDeque<ProcessorBranchInput>,
+        reason: &str,
+    ) {
         debug!(
             domain = domain.as_str(),
             processor = self.entity.identifier.as_str(),
             inputs = inputs.len(),
-            "a stopping processor unit refuses the input that waits for a unit whose owner left"
+            reason,
+            "a processor unit refuses the input that waited in it for another unit"
         );
         for input in inputs {
-            input.refuse(LOST_OWNER_REFUSAL);
+            input.refuse(reason);
         }
         self.publish();
     }

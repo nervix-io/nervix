@@ -424,8 +424,8 @@ impl RelayStateRun {
         let Some(moves) = self.moves.as_mut() else {
             return ControlFlow::Continue(());
         };
-        // The record a statement looks for can still lie with the lost owner. The statement sees its
-        // lookup dropped and waits for the unit's end.
+        // This unit cannot tell any more where the record that a statement looks for is. The
+        // statement sees its lookup dropped and waits for the unit's end.
         if progress.is_given_up() {
             self.sought = None;
         }
@@ -556,10 +556,8 @@ impl RelayStateRun {
         ControlFlow::Continue(())
     }
 
-    /// Refuses every batch still waiting for its key's claim when the unit ends: its key's row stays
-    /// in its holder, and its source sends it again.
-    /// Refuses the batches the unit parked while their keys' claims settled, which no successor
-    /// takes over.
+    /// Refuses every batch that still waits for its key's claim when the unit ends. No successor
+    /// takes it over, and the key's row stays in its holder.
     fn end(&mut self) {
         let Some(moves) = self.moves.as_mut() else {
             return;

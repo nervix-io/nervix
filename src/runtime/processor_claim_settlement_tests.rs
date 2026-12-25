@@ -698,12 +698,11 @@ async fn seek(
     found
 }
 
-/// Asserts that an input goes back to its source because a node that has to help move the input's
-/// key is lost.
-async fn assert_refused_for_a_lost_owner(completion: AckCompletion) {
+/// Asserts that an input goes back to its source for `reason`, although it waited for its key.
+async fn assert_refused(completion: AckCompletion, reason: &str) {
     assert_eq!(
         ack_outcome(completion).await,
-        AckOutcome::NoAck(LOST_OWNER_REFUSAL.to_string())
+        AckOutcome::NoAck(reason.to_string())
     );
 }
 
@@ -1662,7 +1661,7 @@ async fn a_unit_refuses_the_input_of_a_key_once_a_node_that_has_to_help_move_it_
         ClaimProgress::CatalogRead(Err(unit.lost_owner())),
     )
     .await;
-    assert_refused_for_a_lost_owner(unread).await;
+    assert_refused(unread, LOST_OWNER_REFUSAL).await;
     unit.until_counts(UnitPartitionCounts::default()).await;
 
     let unclaimed = unit.send(&input, &beta, 20).await;
@@ -1674,7 +1673,7 @@ async fn a_unit_refuses_the_input_of_a_key_once_a_node_that_has_to_help_move_it_
         offer: None,
     };
     report(&processor, failed).await;
-    assert_refused_for_a_lost_owner(unclaimed).await;
+    assert_refused(unclaimed, LOST_OWNER_REFUSAL).await;
     unit.until_counts(UnitPartitionCounts::default()).await;
 
     let next = unit.send(&input, &beta, 30).await;

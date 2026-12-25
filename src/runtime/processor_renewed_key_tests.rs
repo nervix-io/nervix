@@ -10,8 +10,8 @@
 //!
 //! - **Owns.** Tests of the former partition's unit from the moment its partition names the key
 //!   anew until the claimant has the branch that moved, or that branch ended, and the older record
-//!   has run, or until nobody can take the branch over any more; and of the claimant's unit whose
-//!   own partition began the key anew.
+//!   has run, until nobody can take the branch over any more, or until the unit is taken from its
+//!   node; and of the claimant's unit whose own partition began the key anew.
 //! - **Depends on.** The repartitioned unit of the claim settlement tests and the tables of the
 //!   parametrizer's partitions.
 //! - **Must not know.** How a partition takes a key over, or how state travels between nodes.
@@ -31,6 +31,7 @@ use crate::runtime::{
         attach_loopback_cluster, inherited_tenant_key, scheduled_unit_without_reads,
         test_repartitioning_revision,
     },
+    units_taken_away::{NamedUnits, TAKEN_AWAY_REFUSAL},
 };
 
 /// The lifetime of the branch the claimant's partition took over.
@@ -232,6 +233,18 @@ impl FormerUnit {
         done
     }
 
+    /// Has a swap run that ends the unit because the cluster took it from this node, until the
+    /// answer is dropped.
+    fn take_away(&self) -> NamedUnits {
+        let NodeUnitRef { node, unit } = &self.unit.fixture.template.owner;
+        let unit = DomainNodeUnitRef::new(node.in_domain(&self.unit.domain), *unit);
+        self.unit
+            .runtime
+            .inner
+            .units_taken_away
+            .name(BTreeSet::from([unit]))
+    }
+
     /// Takes the moved branch from the unit, as the claimant does. The unit must still have it.
     async fn claim_moved_branch(&self) {
         let released = self
@@ -351,7 +364,7 @@ async fn an_older_record_is_refused_and_the_moved_branch_stays_once_a_node_it_ne
         offer: None,
     };
     report(&former.processor, unlocated).await;
-    assert_refused_for_a_lost_owner(looked_for).await;
+    assert_refused(looked_for, LOST_OWNER_REFUSAL).await;
     assert_eq!(work.outstanding_work(), 0);
 
     let handed_over = former.hand_older_record(30).await;
@@ -360,7 +373,40 @@ async fn an_older_record_is_refused_and_the_moved_branch_stays_once_a_node_it_ne
         end: HandoverEnd::Abandoned,
     });
     report(&former.processor, abandoned).await;
-    assert_refused_for_a_lost_owner(handed_over).await;
+    assert_refused(handed_over, LOST_OWNER_REFUSAL).await;
+    assert_eq!(work.outstanding_work(), 0);
+
+    former.claim_moved_branch().await;
+    former.processor.stop().await;
+}
+
+/// The cluster took the unit from this node, which has yet to end it. The claimant asks the unit's
+/// next owner to forget the branch, so this unit never hears that it can. An older record goes back
+/// to its source, whether it waited already or arrives only now, and no longer holds up the end of
+/// the unit. The branch that moved stays in the unit until then.
+#[nervix_primitives::test]
+async fn an_older_record_is_refused_while_a_swap_ends_its_unit_that_was_taken_away() {
+    let former = FormerUnit::start().await;
+    former.place_older_record().await;
+    let work = former.unit.runtime.unit_quiesce_counters(
+        &former.unit.domain,
+        former.unit.fixture.template.owner.clone(),
+    );
+
+    let waiting = former.hand_older_record(20).await;
+    // The unit answers this only once it knows where the key lies, so the record waits by then.
+    former
+        .processor
+        .checkpoint()
+        .await
+        .expect("the processor checkpoints its branches");
+    assert_ne!(work.outstanding_work(), 0);
+    let _taken_away = former.take_away();
+    assert_refused(waiting, TAKEN_AWAY_REFUSAL).await;
+    assert_eq!(work.outstanding_work(), 0);
+
+    let arrived_later = former.hand_older_record(30).await;
+    assert_refused(arrived_later, TAKEN_AWAY_REFUSAL).await;
     assert_eq!(work.outstanding_work(), 0);
 
     former.claim_moved_branch().await;

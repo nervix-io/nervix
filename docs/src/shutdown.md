@@ -857,8 +857,10 @@ to](data-plane-concurrency.md#records-of-one-key-in-two-partitions) has taken it
 waits for such a record as long as each of those nodes is there, or another one can still take its
 units over. Once one of them has left and no other node can, as when every node stops at once,
 nobody is sure to answer any more. The node then refuses the record: an ingestor with external
-acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. What
-the node remembers of the key is saved with the rest, so the key can still move after the restart.
+acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. So do a
+relay's materialized state and a `DETACHED` graph node, which take a record without holding its
+acknowledgement back. What the node remembers of the key is saved with the rest, so the key can
+still move after the restart.
 
 Two more kinds of record hold the save today, and each has a task that ends the wait:
 
@@ -1297,9 +1299,11 @@ What the moved runtime still holds leaves along the routes it had before it stop
 matter. The new owner went on from an earlier copy, so nobody keeps what this node still adds. From
 when it starts to apply the schedule, the node therefore refuses each row that would end there, such
 as one a window would count or a WASM guest would save, and the row's source sends it again to the
-new owner. [The holds of a schedule swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap)
-names the rows this covers and who refuses them. Rows the node confirmed before that are lost with
-its state, as after a crash.
+new owner. It also refuses a record that waits there for [its key to move to another
+partition](data-plane-concurrency.md#records-of-one-key-in-two-partitions), because that partition
+deals with the new owner from then on. [The holds of a schedule
+swap](data-plane-concurrency.md#the-holds-of-a-schedule-swap) names the rows this covers and who
+refuses them. Rows the node confirmed before that are lost with its state, as after a crash.
 
 Forced recovery is the path that publishes a schedule when the source cannot participate. It stages
 the destination's checkpoint inventory under the destination's process incarnation and the

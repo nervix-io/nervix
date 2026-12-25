@@ -558,6 +558,7 @@ checks = [
   "runtime::processor_partition_moves::shuttle_tests::shuttle_a_forget_is_confirmed_only_once_the_stored_lifecycle_no_longer_names_its_key",
   "runtime::processor_partition_moves::shuttle_tests::shuttle_an_older_record_waits_until_its_keys_branch_is_stored_where_it_went",
   "runtime::processor_partition_moves::shuttle_tests::shuttle_an_older_record_goes_on_once_the_branch_it_waits_for_ended",
+  "runtime::processor_partition_moves::shuttle_tests::shuttle_an_older_record_goes_back_once_its_unit_was_taken_from_the_node",
   "runtime::processor_state_inspection::shuttle_tests::shuttle_a_branch_answers_an_inspection_and_takes_a_stop_while_its_batch_waits_for_room",
   "runtime::published_generation::shuttle_tests::shuttle_a_branch_change_racing_the_snapshot_task_wait_is_never_missed",
   "runtime::published_generation::shuttle_tests::shuttle_a_generation_published_ahead_of_its_offer_is_always_offered",

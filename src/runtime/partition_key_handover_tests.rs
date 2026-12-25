@@ -38,6 +38,7 @@ use crate::{
             install_test_domain_revision, install_unpaced_test_domain, leave_test_units_unowned,
             named, place_test_units, scheduled_unit_without_reads, test_repartitioning_revision,
         },
+        units_taken_away::NamedUnits,
     },
 };
 
@@ -216,6 +217,16 @@ impl GrownTopic {
         )
     }
 
+    /// Has a swap run that ends `unit` because the cluster took it from this node, until the answer
+    /// is dropped.
+    fn take_away(&self, unit: Unit) -> NamedUnits {
+        let unit = DomainNodeUnitRef::new(self.entity.in_domain(&self.domain), unit);
+        self.runtime
+            .inner
+            .units_taken_away
+            .name(BTreeSet::from([unit]))
+    }
+
     /// The claim that the holder demands from the claimant.
     fn claim(&self) -> PartitionClaimSubject {
         PartitionClaimSubject {
@@ -334,6 +345,14 @@ async fn assert_abandoned(wait: impl Future<Output = EndedHandover>) {
         .await
         .expect("the holder does not wait for a node that no other one replaces");
     assert_eq!(given_up, ended(HandoverEnd::Abandoned));
+}
+
+/// Expects that `wait` ends at once, because its unit was taken from this node.
+async fn assert_taken_away(wait: impl Future<Output = EndedHandover>) {
+    let given_up = timeout(AT_ONCE, wait)
+        .await
+        .expect("nothing else ends a wait in a unit that nobody turns to any more");
+    assert_eq!(given_up, ended(HandoverEnd::TakenAway));
 }
 
 /// The next demand among the claimant's commands.
@@ -669,4 +688,50 @@ async fn a_wait_is_given_up_once_a_table_it_needs_left_with_its_node() {
 
     topic.runtime.mark_node_saving(DomainsElsewhere::NONE);
     assert_abandoned(wait).await;
+}
+
+/// The claimant turns to the next owner of a unit that the cluster took from its node, so this node
+/// would never hear that the key left. The swap that ends the unit waits for the unit's records. A
+/// record can arrive until then, and its wait ends too. When the swap fails, the unit goes on.
+#[nervix_primitives::test]
+async fn a_wait_is_given_up_while_a_swap_ends_its_unit_that_was_taken_away() {
+    let topic = GrownTopic::new().await;
+    let mut wait = std::pin::pin!(topic.handover().finished());
+    assert!(wait.as_mut().now_or_never().is_none());
+    let _another = topic.take_away(CLAIMANT);
+    assert!(
+        wait.as_mut().now_or_never().is_none(),
+        "the unit that the record waits in stays"
+    );
+
+    let taken_away = topic.take_away(HOLDER);
+    assert_taken_away(wait).await;
+    assert_taken_away(topic.handover().finished()).await;
+
+    drop(taken_away);
+    assert!(topic.handover().finished().now_or_never().is_none());
+}
+
+/// A node that lost the others may also be unable to read the table that names the branch.
+#[nervix_primitives::test]
+async fn a_wait_for_a_table_is_given_up_once_its_unit_was_taken_away() {
+    let topic = GrownTopic::before_the_move_is_seen().await;
+    let mut wait = std::pin::pin!(topic.handover().finished());
+    assert!(wait.as_mut().now_or_never().is_none());
+
+    let _taken_away = topic.take_away(HOLDER);
+    assert_taken_away(wait).await;
+}
+
+/// The key may have left before the cluster took the unit away. Then nothing holds up the records
+/// that waited for it.
+#[nervix_primitives::test]
+async fn a_record_goes_on_in_a_unit_that_was_taken_away_once_its_key_has_left() {
+    let mut topic = GrownTopic::new().await;
+    topic.holder_forgets();
+    let _taken_away = topic.take_away(HOLDER);
+    let finished = timeout(AT_ONCE, topic.handover().finished())
+        .await
+        .expect("nothing is left in the holder to wait for");
+    assert_eq!(finished, ended(HandoverEnd::GoesOn));
 }

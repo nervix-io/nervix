@@ -99,7 +99,7 @@ pub(in crate::runtime) fn direct(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Direct(partitions(count))
 }
 
-pub(super) fn inherited(count: u16) -> ResolvedParametrizerPartitions {
+pub(in crate::runtime) fn inherited(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Inherited(partitions(count))
 }
 
@@ -108,7 +108,7 @@ fn partitions(count: u16) -> NonZeroU16 {
 }
 
 /// The epoch before the parametrizer's first change of its partitions.
-pub(super) fn first_epoch(
+pub(in crate::runtime) fn first_epoch(
     partitions: ResolvedParametrizerPartitions,
 ) -> ParametrizerPartitionEpoch {
     ParametrizerPartitionEpoch {

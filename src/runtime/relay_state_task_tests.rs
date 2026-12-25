@@ -270,7 +270,7 @@ async fn a_materialized_unit_refuses_the_batches_of_a_row_once_a_node_that_has_t
     claimant
         .report(RowClaimProgress::CatalogRead(Err(claimant.lost_owner())))
         .await;
-    assert_refused_for_a_lost_owner(unread).await;
+    assert_refused(unread, LOST_OWNER_REFUSAL).await;
 
     let catalog = ReadCatalog::naming([CatalogedKey {
         key: beta.clone(),
@@ -286,7 +286,7 @@ async fn a_materialized_unit_refuses_the_batches_of_a_row_once_a_node_that_has_t
         result: Err(claimant.lost_owner()),
     };
     claimant.report(failed).await;
-    assert_refused_for_a_lost_owner(unclaimed).await;
+    assert_refused(unclaimed, LOST_OWNER_REFUSAL).await;
     assert_eq!(
         value_of(&claimant.read, &beta),
         None,
@@ -379,13 +379,12 @@ async fn assert_unanswered(question: oneshot::Receiver<Vec<StatePlace<PublishedM
     assert!(answer.is_err(), "the unit cannot tell where the row is");
 }
 
-/// Asserts that a batch goes back to its source because a node that has to help move the batch's
-/// row is lost.
-async fn assert_refused_for_a_lost_owner(completion: AckCompletion) {
+/// Asserts that a batch goes back to its source for `reason`, although it waited for its row.
+async fn assert_refused(completion: AckCompletion, reason: &str) {
     let outcome = timeout(Duration::from_secs(30), completion.wait())
         .await
-        .assured("a unit refuses at once what waits for a lost owner");
-    assert_eq!(outcome, AckOutcome::NoAck(LOST_OWNER_REFUSAL.to_string()));
+        .assured("a unit refuses at once what would wait in vain");
+    assert_eq!(outcome, AckOutcome::NoAck(reason.to_string()));
 }
 
 /// Hands `batch` to the state task of `unit`, which reads `input`, and waits until the task has

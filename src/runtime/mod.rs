@@ -902,6 +902,7 @@ use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
 pub(crate) mod report_observer;
 mod unit_course;
 mod unit_tenure;
+mod units_taken_away;
 mod vm_compile;
 mod vm_input;
 mod wasm_checkpoint;

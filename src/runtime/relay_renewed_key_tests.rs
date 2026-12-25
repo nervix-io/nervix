@@ -9,8 +9,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of the former partition's unit from the moment both partitions name the key
-//!   until the older record has written its row, or until nobody can take the row that moved over any
-//!   more.
+//!   until the older record has written its row, until nobody can take the row that moved over any
+//!   more, or until the unit is taken from its node.
 //! - **Depends on.** The holding unit of the relay state task tests and the tables of the
 //!   parametrizer's partitions.
 //! - **Must not know.** How a partition takes a key over, or how a row travels between nodes.
@@ -22,6 +22,7 @@
 
 use super::{
     partition_key_handover::{EndedHandover, HandoverEnd},
+    units_taken_away::{NamedUnits, TAKEN_AWAY_REFUSAL},
     *,
 };
 use crate::runtime_schema::RuntimeRecordMetadata;
@@ -71,16 +72,27 @@ impl FormerUnit {
             .assured("the state task takes the row");
     }
 
+    fn unit(&self) -> DomainNodeUnitRef {
+        let subject = &self.holder.subject;
+        DomainNodeUnitRef::new(subject.entity.in_domain(&subject.domain), subject.holder)
+    }
+
     /// Hands the unit an older record, which the unit parks until it knows where the row of `alpha`
     /// lies. Returns what the record's source learns of it.
     async fn park_older_record(&self) -> AckCompletion {
-        let subject = &self.holder.subject;
-        let entity = subject.entity.in_domain(&subject.domain);
-        let unit = DomainNodeUnitRef::new(entity, subject.holder);
         let (acks, completion) = AckSet::root();
         let record = self.older_record(acks);
-        hand_in(&self.runtime, &unit, &self.holder.input, record).await;
+        hand_in(&self.runtime, &self.unit(), &self.holder.input, record).await;
         completion
+    }
+
+    /// Has a swap run that ends the unit because the cluster took it from this node, until the
+    /// answer is dropped.
+    fn take_away(&self) -> NamedUnits {
+        self.runtime
+            .inner
+            .units_taken_away
+            .name(BTreeSet::from([self.unit()]))
     }
 
     /// Reports `progress` to the unit, as one of its claim tasks does.
@@ -239,7 +251,7 @@ async fn an_older_record_is_refused_and_the_moved_row_stays_once_a_node_it_needs
             result: Err(lost),
         })
         .await;
-    assert_refused_for_a_lost_owner(looked_for).await;
+    assert_refused(looked_for, LOST_OWNER_REFUSAL).await;
 
     let handed_over = former.park_older_record().await;
     former.locate().await;
@@ -249,9 +261,30 @@ async fn an_older_record_is_refused_and_the_moved_row_stays_once_a_node_it_needs
             end: HandoverEnd::Abandoned,
         }))
         .await;
-    assert_refused_for_a_lost_owner(handed_over).await;
+    assert_refused(handed_over, LOST_OWNER_REFUSAL).await;
 
     assert_eq!(former.claim_row().await, Some(RuntimeValue::I64(1)));
+    former.stop().await;
+}
+
+/// The cluster took the unit from this node, which has yet to end it. The claimant asks the unit's
+/// next owner to forget the row, so this unit never hears that it can. An older record goes back to
+/// its source, whether it waited already or arrives only now, and leaves the row that moved as it
+/// was.
+#[nervix_primitives::test]
+async fn an_older_record_is_refused_while_a_swap_ends_its_unit_that_was_taken_away() {
+    let former = FormerUnit::start(FormerBranch::TakenOverAndBegunAnew).await;
+    let waiting = former.park_older_record().await;
+    former.locate().await;
+    // The unit answers this only once it knows where the row lies, so the record waits by then.
+    assert_eq!(former.claim_row().await, Some(RuntimeValue::I64(1)));
+    let _taken_away = former.take_away();
+    assert_refused(waiting, TAKEN_AWAY_REFUSAL).await;
+
+    let arrived_later = former.park_older_record().await;
+    former.locate().await;
+    assert_refused(arrived_later, TAKEN_AWAY_REFUSAL).await;
+    assert_eq!(former.value(), Some(RuntimeValue::I64(1)));
     former.stop().await;
 }
 

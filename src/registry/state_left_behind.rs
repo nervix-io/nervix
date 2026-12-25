@@ -1,15 +1,16 @@
-//! Which units would confirm a row into state that a change leaves behind, and in which of them
-//! nothing may fall due any more.
+//! Which units would confirm a row into state that a change leaves behind, in which of them nothing
+//! may fall due any more, and in which a row may wait for something that no longer comes.
 //!
 //! Layer: decisions.
 //!
 //! - **Owns.** Whether a unit's next owner goes on from the state its installed owner keeps, which
-//!   units answer for the rows that end or wait in state it does not go on from, and which units'
-//!   due results are the next owner's to send, decided from the installed schedule and the desired
-//!   one.
+//!   units answer for the rows that end or wait in state it does not go on from, which units' due
+//!   results are the next owner's to send, and which units nobody turns to at their installed owner
+//!   any more although a row can wait there for another unit, decided from the installed schedule and
+//!   the desired one.
 //! - **Depends on.** The vocabulary's schedules, its one answer to what a Model does with the
-//!   acknowledgement of the rows it reads, to which states a graph node keeps, and to which kinds
-//!   start results as time passes.
+//!   acknowledgement of the rows it reads, to which states a graph node keeps, to which kinds
+//!   start results as time passes, and to whose units keep a row waiting while keys move.
 //! - **Must not know.** How a unit is told, how it refuses a row or leaves a result, or which
 //!   cluster node asks.
 //!
@@ -33,6 +34,12 @@
 //! whose time runs out, and what a guest does at a timeout. So the former owner leaves such results
 //! alone from the moment it hears of the change. Without a copy nobody else has them, and it goes
 //! on sending them for as long as it serves.
+//!
+//! While an external topic moves keys between partitions, a unit can also keep a row waiting until
+//! another unit has taken over what it has of the row's key. That unit asks the next owner to forget
+//! the key, so nothing tells the former one that it left. Where no node owns the unit any more,
+//! nobody is asked at all. A planned move waits for such rows before it begins, so only a unit that
+//! was taken from its node still has one.
 
 #![cfg_attr(
     nervix_lint,
@@ -47,13 +54,17 @@ use nervix_models::{
 };
 
 /// The units that, on the node that runs them now, would confirm rows into state one change leaves
-/// behind there, and those whose results another node sends as they fall due.
+/// behind there, those whose results another node sends as they fall due, and those in which a row
+/// may wait in vain.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct StateLeftBehind {
     confirming: BTreeSet<NodeUnitRef>,
     /// The processor units that start results as time passes, and whose next owner went on from
     /// another copy of the state those results come from.
     continued_elsewhere: BTreeSet<NodeUnitRef>,
+    /// The units that can keep a row waiting until another unit has taken over what they have of its
+    /// key. They were taken from the node that runs them, so nobody asks that node any more.
+    waiting_in_vain: BTreeSet<NodeUnitRef>,
 }
 
 impl StateLeftBehind {
@@ -66,18 +77,26 @@ impl StateLeftBehind {
     ) -> Self {
         let mut confirming = BTreeSet::new();
         let mut continued_elsewhere = BTreeSet::new();
+        let mut waiting_in_vain = BTreeSet::new();
         for unit in reassigned {
             let (Some(former), Some(present)) =
                 (previous.placement.unit(unit), desired.placement.unit(unit))
             else {
                 continue;
             };
-            let Some(former_owner) = Self::owner_left_behind(former, present) else {
+            let Some(former_owner) = Self::owner_it_was_taken_from(former, present) else {
                 continue;
             };
             let Some(node) = previous.schedule.nodes.get(&unit.node) else {
                 continue;
             };
+            if previous.schedule.units_wait_for_moved_keys(node) {
+                waiting_in_vain.insert(unit.clone());
+            }
+            if present.ownership_transition.is_none() {
+                // No node goes on with the unit, so none goes on without what this one keeps.
+                continue;
+            }
             if unit.node.kind.starts_results_in_time() && Self::goes_on_from_a_copy(present) {
                 continued_elsewhere.insert(unit.clone());
             }
@@ -129,6 +148,7 @@ impl StateLeftBehind {
         Self {
             confirming,
             continued_elsewhere,
+            waiting_in_vain,
         }
     }
 
@@ -140,12 +160,16 @@ impl StateLeftBehind {
         self.continued_elsewhere.iter()
     }
 
-    /// The node that ran the unit as `former`, when the owner it has as `present` goes on without
-    /// what that node keeps.
+    pub(crate) fn units_waiting_in_vain(&self) -> impl Iterator<Item = &NodeUnitRef> {
+        self.waiting_in_vain.iter()
+    }
+
+    /// The node that ran the unit as `former`, when the unit it is as `present` was taken from it.
     ///
     /// A planned move carries the state over from the node its transition names. Any other node
-    /// that still runs the unit missed the change that took the unit from it.
-    fn owner_left_behind<'a>(
+    /// that still runs the unit missed the change that took the unit from it. A plan that finds no
+    /// next owner for the unit of a lost node leaves it without one, and names no transition.
+    fn owner_it_was_taken_from<'a>(
         former: &'a ScheduledUnit,
         present: &ScheduledUnit,
     ) -> Option<&'a ClusterNodeName> {
@@ -153,7 +177,9 @@ impl StateLeftBehind {
         if present.execution_node() == Some(owner) {
             return None;
         }
-        let transition = present.ownership_transition.as_ref()?;
+        let Some(transition) = present.ownership_transition.as_ref() else {
+            return Some(owner);
+        };
         match transition.state_recovery {
             OwnershipStateRecoveryOutcome::Complete if &transition.source == owner => None,
             OwnershipStateRecoveryOutcome::Complete
