@@ -5,7 +5,7 @@
 //!   it, whether the command counts as completed, and the one log line of the statement.
 //! - **Depends on.** The report of the statement.
 //! - **Must not know.** How the rows were changed, the session protocol's encoding, or the
-//!   condition the statement had: neither the answer nor the log repeats it.
+//!   condition and the `SET` list the statement had: neither the answer nor the log repeats them.
 
 #![cfg_attr(
     nervix_lint,
@@ -42,7 +42,7 @@ pub(super) fn state_change_result(report: StateChangeReport) -> CommandResult {
     }
 }
 
-/// Records the statement's end once. No value of a row and no literal of the condition is logged.
+/// Records the statement's end once. No value of a row and no literal of the statement is logged.
 pub(super) fn log_state_change(domain: &DomainName, report: &StateChangeReport) {
     let totals = report.totals();
     let endings = PartitionEndings::of(report);
@@ -183,9 +183,11 @@ fn failed_branch_line(failed: &FailedBranchChange) -> Option<String> {
     })
 }
 
-const fn past_tense(operation: StateChangeOperation) -> &'static str {
+/// What a statement that makes `operation` did to the rows it changed.
+pub(super) const fn past_tense(operation: StateChangeOperation) -> &'static str {
     match operation {
         StateChangeOperation::Delete => "deleted",
+        StateChangeOperation::Update => "updated",
     }
 }
 

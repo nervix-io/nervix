@@ -417,6 +417,7 @@ mod snapshot_staging;
 pub(crate) mod state_inspection_exchange;
 mod state_inspection_read;
 mod state_left_behind;
+pub(crate) mod state_row_update;
 pub(crate) mod state_table_filter;
 mod swap_stops;
 #[cfg(feature = "benchmarks")]

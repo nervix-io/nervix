@@ -146,9 +146,14 @@ impl MaterializedBranchRecord {
         if !record.metadata().is_newer_than(self.record.row.metadata()) {
             return false;
         }
+        self.store(record, line);
+        true
+    }
+
+    /// Publishes `record` as the branch's record, whatever the age of the one it had.
+    fn store(&mut self, record: RuntimeRow, line: Option<&nervix_execution::HeldLine>) {
         self.record = ResidentMaterializedRow::new(record, self.record.identity.clone(), line);
         self.published.store(Some(self.record.clone()));
-        true
     }
 }
 
@@ -302,6 +307,14 @@ impl PublishedMaterializedRow {
     pub(super) fn same_record(&self, other: &Self) -> bool {
         StdArc::ptr_eq(&self.row, &other.row)
     }
+}
+
+/// A record a statement corrected.
+pub(super) struct CorrectedRecord {
+    /// The record as the statement read it.
+    pub(super) of: PublishedMaterializedRow,
+    /// The row that takes its place, computed from it, with its metadata.
+    pub(super) row: RuntimeRow,
 }
 
 /// Which branches one materialized relay state holds a row for, as one comparable value: the
@@ -1177,6 +1190,42 @@ impl MaterializedRelayStateOriginator {
         // `REQUIRED WAIT` parked for this unit; a newer row of a branch that holds one does not.
         state.announce_held_branches();
         Ok(Some(first_row))
+    }
+
+    /// Puts each of `corrected` in place of the record it was computed from. A branch that took in
+    /// another record since, or that has none any more, stays as it is.
+    ///
+    /// A corrected record has the timestamps of the one it replaces, so a newer record replaces it
+    /// in turn. The records share one admission and one revision: all of them are in place once
+    /// this returns, or none is.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a statement corrects the records it selected a chunk at a time"
+        )
+    )]
+    pub(super) fn correct(
+        &mut self,
+        corrected: Vec<CorrectedRecord>,
+    ) -> Result<(), Report<super::StateAuthorityError>> {
+        let state = &self.read.state;
+        state
+            .assignment
+            .authorize(self.assignment, StateCapability::Originate, || {
+                let mut stored = false;
+                for CorrectedRecord { of, row } in corrected {
+                    if let Some(branch) = self.branches.get_mut(&of.branch)
+                        && StdArc::ptr_eq(&branch.record, &of.row)
+                    {
+                        branch.store(row, state.held_state.as_ref());
+                        stored = true;
+                    }
+                }
+                if stored {
+                    state.advance_revision();
+                }
+            })
     }
 
     #[cfg_attr(

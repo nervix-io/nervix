@@ -33,6 +33,8 @@ struct StateTableStatement {
     table: Option<FieldName>,
     /// What the statement does to the table's rows; nothing for a read.
     change: Option<StateChangeOperation>,
+    /// Whether the cursor is inside the `SET` list of an update.
+    assigning: bool,
 }
 
 impl StateTableStatement {
@@ -45,13 +47,15 @@ impl StateTableStatement {
                 target,
                 table,
                 change: None,
+                assigning: false,
             });
         }
-        let (target, table) = crate::delete_state::state_table_head(tokens)?;
+        let change = crate::change_state::written_change(tokens)?;
         Some(Self {
-            target,
-            table,
-            change: Some(StateChangeOperation::Delete),
+            target: change.target,
+            table: change.table,
+            change: Some(change.operation),
+            assigning: change.assigning,
         })
     }
 
@@ -63,6 +67,20 @@ impl StateTableStatement {
             .model_kind()
             .state_tables()
             .filter(move |table| change.is_none_or(|operation| table.accepts(operation)))
+    }
+
+    /// The fields a `SET` list can write into a row of the named table, or nothing for a table no
+    /// update accepts.
+    fn assigned_fields(&self) -> Option<SemanticReference> {
+        let named = self.table.as_ref()?;
+        let table = self.tables().find(|table| table.name() == named.as_str())?;
+        match (&self.target, table) {
+            (StateTableTarget::MaterializedRelay(relay), StateTable::Record) => {
+                Some(SemanticReference::RelayField(relay.clone()))
+            }
+            (StateTableTarget::MaterializedRelay(_), StateTable::Section(_))
+            | (StateTableTarget::Processor(_), _) => None,
+        }
     }
 }
 
@@ -187,17 +205,25 @@ impl<'a> ExpressionCompletion<'a> {
                 )),
             ];
         }
-        if self.state_table.is_some() {
-            let mut scopes = vec![
-                CompletionExpectation::Literal("partition".to_string()),
-                CompletionExpectation::Literal("branch.".to_string()),
-                CompletionExpectation::Literal("state.".to_string()),
-            ];
+        if let Some(statement) = &self.state_table {
+            let mut scopes = Vec::new();
+            // A `SET` list writes into a row, so it reads the row and its branch. Which partition
+            // runs the branch only a condition asks.
+            if !statement.assigning {
+                scopes.push(CompletionExpectation::Literal("partition".to_string()));
+            }
+            scopes.push(CompletionExpectation::Literal("branch.".to_string()));
+            scopes.push(CompletionExpectation::Literal("state.".to_string()));
             if let Some((key, _)) = self.keyed_table() {
                 scopes.push(CompletionExpectation::Literal(format!("{}.", key.name())));
             }
+            let functions = if statement.assigning {
+                BuiltinFunctionScope::StateRowValue
+            } else {
+                BuiltinFunctionScope::Ordinary
+            };
             scopes.push(CompletionExpectation::Semantic(
-                SemanticReference::BuiltinFunction(BuiltinFunctionScope::Ordinary),
+                SemanticReference::BuiltinFunction(functions),
             ));
             return scopes;
         }
@@ -379,6 +405,13 @@ impl<'a> ExpressionCompletion<'a> {
     }
 
     fn targets(&self) -> Vec<CompletionExpectation> {
+        if let Some(statement) = &self.state_table {
+            return statement
+                .assigned_fields()
+                .into_iter()
+                .map(CompletionExpectation::Semantic)
+                .collect();
+        }
         if let Some(key) = &self.processor_key {
             return vec![CompletionExpectation::Semantic(
                 SemanticReference::SchemaField(key.schema.clone()),
