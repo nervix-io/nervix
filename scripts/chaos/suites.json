@@ -370,6 +370,13 @@
           "run": ["kept-records"]
         },
         {
+          "id": "kept-records-clean",
+          "shard": 5,
+          "budget_minutes": 12,
+          "note": "An MQTT load with no subscriber backlog while the ingestor changes running copies",
+          "run": ["kept-records", "--kept-records-session", "clean"]
+        },
+        {
           "id": "mixed-seed-136",
           "shard": 3,
           "budget_minutes": 60,

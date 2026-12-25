@@ -4,10 +4,10 @@
 # its next copy starts, judged by a strict delivery ledger.
 #
 # The domain chaos_kept_records installs fixtures/kept-records.plexus. Its one ingestor subscribes to
-# a topic at QoS 1, in a session that persists, and keeps what arrives while it is paused, ON QUIESCE
-# BUFFER. It acknowledges a record as soon as its pause buffer has it, so the broker never sends that
-# record again: a record the buffer loses is gone. The records go through a relay parametrized by
-# branch and an emitter that keeps their order, all to one topic of the Kafka broker.
+# a topic and keeps what arrives while it is paused, ON QUIESCE BUFFER. With a persistent session
+# at QoS 1, the ingestor acknowledges each record it retains. With a clean session at QoS 0, the
+# broker keeps nothing for a disconnected ingestor. Both variants send the records through a relay
+# parametrized by branch and an emitter that keeps their order, all to one Kafka topic.
 #
 # compose.kept-records.yaml starts the MQTT broker, a load that publishes one record after another
 # (mqtt-load.sh), and an observer that writes down when each record reached the broker. The load is
@@ -43,6 +43,7 @@ kept_records_domain=chaos_kept_records
 kept_records_ingestor=chaos_kept_records_source
 kept_records_mqtt_topic=chaos/kept-records
 kept_records_output_topic=chaos_kept_records_output
+kept_records_session="${kept_records_session:-persistent}"
 # The codecs an alteration names in turn, first the one the ingestor does not have yet.
 kept_records_codecs=(chaos_kept_records_json_again chaos_kept_records_json)
 # How late the packets of the slow node reach the others, in milliseconds. A node waits a second for the
@@ -78,6 +79,15 @@ kept_records_cli() {
 kept_records_alteration() {
     local codec="$1"
     printf 'ALTER MQTT TOPIC INGESTOR %s SET DECODE USING %s;\n' "${kept_records_ingestor}" "${codec}"
+}
+
+kept_records_write_graph() {
+    if [[ "${kept_records_session}" == clean ]]; then
+        sed 's/SESSION PERSISTENT QOS 1 MODE ACK SEQUENTIAL ACK TIMEOUT 2m RETRY POLICY BACKOFF 200ms MAX 5s ON QUIESCE/SESSION CLEAN QOS 0 MODE NO ACK ON QUIESCE/' \
+            "${script_dir}/fixtures/kept-records.plexus" >"$1"
+    else
+        cp "${script_dir}/fixtures/kept-records.plexus" "$1"
+    fi
 }
 
 # Chooses the node that will answer late, a follower, and keeps the graph off it. Sets
@@ -154,10 +164,11 @@ kept_records_broker_answers() {
 kept_records_subscribed() {
     local case_dir="$1"
     local filter="$2"
+    local qos="${3:-1}"
     local container_id
     container_id="$(owned_service_container mqtt)" || return 1
     run_bounded 20 docker logs "${container_id}" >"${case_dir}/mqtt.log" 2>&1 || return 1
-    grep -Fq -- " 1 ${filter}" "${case_dir}/mqtt.log"
+    grep -Fq -- " ${qos} ${filter}" "${case_dir}/mqtt.log"
 }
 
 # True once the output holds the first records.
@@ -179,8 +190,13 @@ kept_records_observe() {
 # True once enough pauses had ended without a copy of the ingestor, each with enough records.
 kept_records_outlasted() {
     local case_dir="$1"
+    local observed=kept
+    if [[ "${kept_records_session}" == clean ]]; then
+        observed=between_copies
+    fi
     jq -e --argjson pauses "${kept_records_outlasting_pauses}" --argjson records "${kept_records_outlasting_records}" \
-        '(map(select((.kept | length) >= $records)) | length) >= $pauses' "${case_dir}/pauses.json" >/dev/null
+        --arg observed "${observed}" '(map(select((.[$observed] | length) >= $records)) | length) >= $pauses' \
+        "${case_dir}/pauses.json" >/dev/null
 }
 
 # True once the observer has written down PUBLISHED records.
@@ -196,6 +212,10 @@ kept_records_all_arrived() {
 kept_records_conclude() {
     local case_dir="$1"
     local finding
+    if [[ "${kept_records_session}" == clean ]]; then
+        kept_records_outlasted "${case_dir}" \
+            || kept_records_fail injection 'too few records reached the broker between ingestor copies; see kept-records/pauses.json'
+    fi
     failure_category=product
     while IFS= read -r finding; do
         recovery_finding "${case_dir}" "${finding}; see kept-records/verdict.json"
@@ -269,14 +289,18 @@ run_kept_records() {
     failure_category=product
     cli_command "CREATE UNPACED DOMAIN ${kept_records_domain};" >"${case_dir}/create-domain.txt" 2>&1 \
         || kept_records_fail product "the domain ${kept_records_domain} could not be created; see kept-records/create-domain.txt"
-    cp "${script_dir}/fixtures/kept-records.plexus" "${artifact_dir}/fixtures/kept-records.plexus"
+    kept_records_write_graph "${artifact_dir}/fixtures/kept-records.plexus"
     kept_records_cli "$(<"${artifact_dir}/fixtures/kept-records.plexus")" >"${case_dir}/configure-plexus.txt" 2>&1 \
         || kept_records_fail product 'the kept-records graph could not be installed; see kept-records/configure-plexus.txt'
     kept_records_cli 'START;' >"${case_dir}/start.txt" 2>&1 \
         || kept_records_fail product "START of ${kept_records_domain} was not acknowledged; see kept-records/start.txt"
-    # The broker keeps a record for a session only once that session has subscribed.
+    # The first records exercise the ingestor only once it has subscribed.
+    local qos=1
+    if [[ "${kept_records_session}" == clean ]]; then
+        qos=0
+    fi
     wait_for 'the ingestor subscribed' "${kept_records_warmup_bound}" kept_records_subscribed "${case_dir}" \
-        "\$share/${kept_records_domain}~${kept_records_ingestor}/${kept_records_mqtt_topic}" \
+        "\$share/${kept_records_domain}~${kept_records_ingestor}/${kept_records_mqtt_topic}" "${qos}" \
         || kept_records_fail product 'the ingestor did not subscribe to its topic; see kept-records/mqtt.log'
 
     phase 'kept records: the load and its observer'
@@ -341,11 +365,12 @@ run_kept_records() {
 
     kept_records_verify "${case_dir}"
     recovery_final_boundary
-    jq -n --arg domain "${kept_records_domain}" --argjson settled "${kept_records_settled_within_bound}" \
+    jq -n --arg domain "${kept_records_domain}" --arg session "${kept_records_session}" \
+        --argjson settled "${kept_records_settled_within_bound}" \
         --argjson published "${published}" --slurpfile alterations "${case_dir}/alterations.ndjson" \
         --slurpfile verdict "${case_dir}/verdict.json" --arg slow_node "${kept_records_slow_node}" \
         --argjson delay_ms "${kept_records_delay_ms}" \
-        '{domain: $domain, published: $published, slow_node: {node: $slow_node, delay_ms: $delay_ms},
+        '{domain: $domain, mqtt_session: $session, published: $published, slow_node: {node: $slow_node, delay_ms: $delay_ms},
           alterations: [$alterations[] | {statement, limit_ms, duration_ms, exit_code, expired}],
           outlasted_pauses: $verdict[0].pauses, settled: $settled,
           verdict: $verdict[0].verdict, symptoms: $verdict[0].symptoms,

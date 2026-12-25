@@ -422,7 +422,8 @@ impl Runtime {
             if let ScheduleDeltaApplication::RebuildRequired = delta_application {
                 Box::pin(self.rebuild_domain_in_pass(pass, domain, Some(revision.clone()))).await?;
             }
-            self.retire_unassigned_ingestors(domain, pass.local_node_id);
+            self.retire_unassigned_ingestors(domain, pass.local_node_id)
+                .await;
         }
 
         if !desired.passive_only && !matches!(delta, ExecutionDelta::Unchanged) {

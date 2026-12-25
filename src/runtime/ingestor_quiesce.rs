@@ -590,6 +590,9 @@ pub(in crate::runtime) enum IngestorQuiesceIntake {
 
 #[path = "ingestor_quiesce_arriving.rs"]
 mod arriving;
+
+#[path = "ingestor_quiesce_replacement.rs"]
+mod replacement;
 pub(in crate::runtime) use arriving::ArrivingQuiesceIntake;
 
 #[path = "ingestor_quiesce_endpoint.rs"]
@@ -622,6 +625,7 @@ pub(in crate::runtime) struct IngestorQuiesceControl {
     /// Intake reaches the retained payloads only under a buffering decision, and replay only while
     /// `buffered_records` counts some.
     buffer: nervix_primitives::sync::blocking::Mutex<IngestorQuiesceBuffer>,
+    pub(super) listener_replacement: super::ingestors::connector::BrokerListenerReplacement,
     pub(super) changed: Notify,
     /// Changes only while `buffer` is locked, so whenever that lock is free it counts exactly the
     /// payloads retained.
@@ -696,6 +700,7 @@ impl IngestorQuiesceControl {
             published: ArcSwap::from_pointee(publication),
             reads: DrainCount::default(),
             buffer: nervix_primitives::sync::blocking::Mutex::new(buffer),
+            listener_replacement: Default::default(),
             changed: Notify::new(),
             buffered_records: AtomicUsize::new(0),
             buffered_bytes: AtomicUsize::new(0),
@@ -927,6 +932,9 @@ impl IngestorQuiesceControl {
     ) -> IngestorQuiesceIntake {
         let payload_bytes = payload.byte_len();
         let mut buffer = self.buffer.lock();
+        if buffer.terminated() {
+            return IngestorQuiesceIntake::Dropped;
+        }
         let fits = buffer.charge(payload_bytes) <= buffer.remaining_capacity(max_size);
         match overflow {
             RetentionOverflow::Reject => {
@@ -1123,9 +1131,20 @@ impl IngestorQuiesceControl {
         }
     }
 
-    /// Ends this quiesce for good, as `end` says: drops what it still retains and refuses each
-    /// request that waits there, or arrives later. Returns how many payloads it dropped.
+    #[cfg(test)]
     pub(super) fn terminate(&self, end: IngestorQuiesceEnd) -> usize {
+        let (dropped, close) = self.terminate_and_take_listener(end);
+        drop(close);
+        dropped
+    }
+
+    /// Ends admission and drops retained payloads immediately. Await the returned close before
+    /// teardown finishes so a later start cannot pass the old listener's close.
+    pub(super) fn terminate_and_take_listener(
+        &self,
+        end: IngestorQuiesceEnd,
+    ) -> (usize, impl Future<Output = ()> + use<>) {
+        let close = self.listener_replacement.terminate();
         let dropped = {
             let mut buffer = self.buffer.lock();
             let dropped = buffer.retained_records();
@@ -1136,7 +1155,7 @@ impl IngestorQuiesceControl {
         };
         self.sync_buffered_metrics();
         self.record_dropped(dropped.arch_into());
-        dropped
+        (dropped, close)
     }
 }
 
@@ -1298,12 +1317,13 @@ impl Runtime {
                 );
                 return control;
             }
-            self.remove_ingestor_quiescence(
+            // Start already joined any listener that belonged to the old input.
+            drop(self.remove_ingestor_quiescence(
                 domain,
                 &ingestor.name,
                 ingestor.unit,
                 IngestorQuiesceEnd::InputRetired,
-            );
+            ));
         }
         let key = ingestor.runtime_key();
         let dispatcher = self.inner.remote_dispatcher.load();
@@ -1461,34 +1481,48 @@ impl Runtime {
         ingestor: &IngestorName,
         unit: Unit,
         end: IngestorQuiesceEnd,
-    ) {
+    ) -> impl Future<Output = ()> + use<> {
         let key = DomainNodeUnitRef::new(
             DomainNodeRef::node_in(domain.clone(), ModelKind::Ingestor, ingestor.clone()),
             unit,
         );
-        if let Some((_, control)) = self.inner.ingestor_quiescence.remove(&key) {
-            let discarded = control.terminate(end);
-            if discarded > 0 {
-                warn!(
-                    domain = domain.as_str(),
-                    ingestor = ingestor.as_str(),
-                    unit = ?unit,
-                    payloads = discarded,
-                    "an ended ingestor unit discarded the payloads its pause buffer retained"
-                );
+        let close = self
+            .inner
+            .ingestor_quiescence
+            .remove(&key)
+            .map(|(_, control)| {
+                if control.listener_replacement.retains_listener() {
+                    self.inner.ingestor_statuses.remove(&key);
+                }
+                let (discarded, close) = control.terminate_and_take_listener(end);
+                if discarded > 0 {
+                    warn!(
+                        domain = domain.as_str(),
+                        ingestor = ingestor.as_str(),
+                        unit = ?unit,
+                        payloads = discarded,
+                        "an ended ingestor unit discarded the payloads its pause buffer retained"
+                    );
+                }
+                close
+            });
+        self.inner.endpoint_intake_routes.retire(&key.entity);
+        async move {
+            if let Some(close) = close {
+                close.await;
             }
         }
-        self.inner.endpoint_intake_routes.retire(&key.entity);
     }
 
-    pub(super) fn clear_domain_ingestor_quiescence(&self, domain: &DomainName) {
+    pub(super) async fn clear_domain_ingestor_quiescence(&self, domain: &DomainName) {
         for ingestor in self.quiescent_ingestor_units(domain) {
             self.remove_ingestor_quiescence(
                 domain,
                 &IngestorName::from(ingestor.entity.identifier()),
                 ingestor.unit,
                 IngestorQuiesceEnd::Stopped,
-            );
+            )
+            .await;
         }
     }
 

@@ -6671,6 +6671,12 @@ resolves its exact entries during preparation and retains its handles on record 
 quiesce control owns one bounded scalar retained-payload buffer; no per-instance shared map is
 reached by intake. Route runtimes and branch checkpoints carry their `NodeUnitRef` owner.
 
+For an unchanged source on the same unit, one task at a time owns the connector. The graph's
+retiring copy settles its current read, a temporary reader keeps following the original pause
+mode, and the next copy waits for that reader to settle its final read before replaying the
+buffer. The quiesce ends the temporary reader when the unit is dropped, stopped or given up.
+A changed subscription is installed after closing the old one.
+
 A handoff's `Units` target freezes and drains only the selected units. A whole-model `Entities`
 target expands the installed unit declaration together with retained counters and ACK roots, so
 work remains visible across publication. Release retains the original controls and lease identity;
