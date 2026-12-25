@@ -328,6 +328,13 @@
           "run": ["stopped-confirmations", "--nodes", "3"]
         },
         {
+          "id": "stopped-retry",
+          "shard": 7,
+          "budget_minutes": 12,
+          "note": "domain STOPs while a retrying emitter's destination recovers during teardown after the source closed",
+          "run": ["stopped-retry", "--nodes", "3"]
+        },
+        {
           "id": "iceberg-commit-drop-1",
           "shard": 15,
           "budget_minutes": 8,

@@ -49,7 +49,7 @@ use super::{ObservedDomainTick, Runtime};
 #[path = "domain_lifecycle.rs"]
 mod lifecycle;
 use lifecycle::PausedCapture;
-pub(super) use lifecycle::{DomainStopping, DomainTaskState};
+pub(super) use lifecycle::{DomainStopping, DomainTaskState, StoppingEmitters};
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub(crate) enum DomainClockAccessError {
@@ -308,6 +308,10 @@ struct DomainClockPublication {
     /// Where the domain stops on account of the save of the node this clock runs on: nowhere while
     /// that node serves. A saving node never serves again, so every replacement keeps the mark.
     node_save: DomainStopping,
+    /// Whether retrying emitters of this domain rest while a stop or node save confirms that the
+    /// domain is quiet. Cleared automatically when a stop is called off or a new generation starts
+    /// while the node is not saving.
+    stop_emitters: StoppingEmitters,
     /// Whether this node has begun to capture the domain for the backup that paused it. A
     /// replacement keeps the mark only with the same `task_state`, so the mark ends with the pause.
     capture: PausedCapture,
@@ -324,6 +328,7 @@ impl DomainClockPublication {
         Self {
             task_state: None,
             node_save: DomainStopping::Nowhere,
+            stop_emitters: StoppingEmitters::RunOn,
             capture: PausedCapture::NotBegun,
             installation,
             watermark: Arc::new(DomainClockReadWatermark::new()),
@@ -346,12 +351,36 @@ impl DomainClockPublication {
         } else {
             PausedCapture::NotBegun
         };
+        let keeps_stop_emitters = self.node_save != DomainStopping::Nowhere
+            || matches!(
+                (self.task_state.as_ref(), task_state.as_ref()),
+                (
+                    Some(DomainTaskState {
+                        status: nervix_models::DomainStatus::Stopping
+                            | nervix_models::DomainStatus::Stopped,
+                        generation: prev_gen,
+                        ..
+                    }),
+                    Some(DomainTaskState {
+                        status: nervix_models::DomainStatus::Stopping
+                            | nervix_models::DomainStatus::Stopped,
+                        generation: next_gen,
+                        ..
+                    }),
+                ) if prev_gen == next_gen
+            );
+        let stop_emitters = if keeps_stop_emitters {
+            self.stop_emitters
+        } else {
+            StoppingEmitters::RunOn
+        };
         if let Some(generation) = self.installation.installed_generation()
             && installation.installed_generation() == Some(generation)
         {
             return Some(Self {
                 task_state: task_state.clone(),
                 node_save: self.node_save,
+                stop_emitters,
                 capture,
                 installation: installation.clone(),
                 watermark: self.watermark.clone(),
@@ -360,6 +389,7 @@ impl DomainClockPublication {
         let mut successor = Self::new(installation.clone());
         successor.task_state = task_state.clone();
         successor.node_save = self.node_save;
+        successor.stop_emitters = stop_emitters;
         successor.capture = capture;
         Some(successor)
     }
@@ -374,6 +404,26 @@ impl DomainClockPublication {
         Some(Self {
             task_state: self.task_state.clone(),
             node_save,
+            stop_emitters: self.stop_emitters,
+            capture: self.capture,
+            installation: self.installation.clone(),
+            watermark: self.watermark.clone(),
+        })
+    }
+
+    /// The publication that records whether retrying emitters rest while this domain stops or its
+    /// node saves, or `None` when this publication already says so or the domain is not stopping.
+    fn resting_emitters(&self, stop_emitters: StoppingEmitters) -> Option<Self> {
+        if stop_emitters == StoppingEmitters::Rest && self.stopping() == DomainStopping::Nowhere {
+            return None;
+        }
+        if self.stop_emitters == stop_emitters {
+            return None;
+        }
+        Some(Self {
+            task_state: self.task_state.clone(),
+            node_save: self.node_save,
+            stop_emitters,
             capture: self.capture,
             installation: self.installation.clone(),
             watermark: self.watermark.clone(),
@@ -397,6 +447,7 @@ impl DomainClockPublication {
         Some(Self {
             task_state: self.task_state.clone(),
             node_save: self.node_save,
+            stop_emitters: self.stop_emitters,
             capture: PausedCapture::Begun,
             installation: self.installation.clone(),
             watermark: self.watermark.clone(),
@@ -414,6 +465,8 @@ struct DomainClockInner {
     /// stop, its cancellation and a node's save replace no installation, so `changes` says nothing
     /// of them.
     stopping: watch::Sender<DomainStopping>,
+    /// Whether retrying emitters of this domain rest on this node as the newest publication reads.
+    emitters_rest: watch::Sender<bool>,
     /// Wakes whoever waits for the end of this node's capture of the paused domain, after the
     /// replacement that ended it.
     capture_ends: watch::Sender<()>,
@@ -433,6 +486,7 @@ impl DomainClockLifecycle {
     pub(in crate::runtime) fn new(domain: DomainName) -> Self {
         let (changes, _) = watch::channel(());
         let (stopping, _) = watch::channel(DomainStopping::Nowhere);
+        let (emitters_rest, _) = watch::channel(false);
         let (capture_ends, _) = watch::channel(());
         let published = ArcSwap::from_pointee(DomainClockPublication::new(
             DomainClockInstallation::Missing,
@@ -443,6 +497,7 @@ impl DomainClockLifecycle {
                 published,
                 changes,
                 stopping,
+                emitters_rest,
                 capture_ends,
             }),
         }
@@ -590,6 +645,14 @@ impl DomainClockLifecycle {
                 return false;
             }
             *announced = stopping;
+            true
+        });
+        self.inner.emitters_rest.send_if_modified(|announced| {
+            let resting = self.inner.published.load().emitters_rest();
+            if *announced == resting {
+                return false;
+            }
+            *announced = resting;
             true
         });
     }

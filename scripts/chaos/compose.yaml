@@ -471,6 +471,36 @@ services:
       - --input
       - /opt/chaos/endpoints/handover-connected-input.ndjson
 
+  # The stopped-retry scenario's HTTP destination answers 503 or 204 according to the mode file in
+  # CHAOS_RETRY_DIR and writes its delivered records and event ledger into that directory.
+  retry-destination:
+    image: ${CHAOS_PYTHON_IMAGE:?CHAOS_PYTHON_IMAGE is required}
+    hostname: retry-destination
+    profiles:
+      - stopped-retry
+    entrypoint:
+      - python3
+      - -I
+      - /opt/chaos/retry-destination.py
+      - --port
+      - "8080"
+      - --state-dir
+      - /opt/chaos/retry-state
+    init: true
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/retry-destination.py:/opt/chaos/retry-destination.py:ro
+      - ${CHAOS_RETRY_DIR:?CHAOS_RETRY_DIR is required}:/opt/chaos/retry-state
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 2m
+    networks:
+      - chaos
+
   # The stopped-poll scenario's Prometheus server gives each answer file of CHAOS_ANSWERS_DIR to one
   # query, and every other query a vector without samples. Its ledger goes to its log.
   prometheus:

@@ -554,9 +554,21 @@ fn a_retry_goes_on_while_the_next_batch_would_wait_for_required_state() {
     });
 }
 
-/// A destination comes back after the node recorded what the stop cuts, and takes the record its
-/// emitter still retries. The teardown lets that attempt run to its outcome, so the record is
-/// delivered and acknowledged, and the stop reports nothing cut.
+/// Begins the teardown of the stopped domain after an attempt is already on the wire: records what
+/// the stop cuts and installs the stopped domain without waiting for the in-flight attempt first.
+fn begin_teardown_with_attempt_on_the_wire(
+    runtime: &Runtime,
+    stopped: &DomainState,
+    domain: &DomainName,
+) {
+    let teardown = StopTeardown::of(stopped).assured("the fixed state carries a stop's ending");
+    runtime.begin_stop_ledger(domain, teardown);
+    runtime.record_stop_cuts(domain, teardown);
+    runtime.sync_domains(&BTreeMap::from([(domain.clone(), stopped.clone())]));
+}
+
+/// An attempt that is already on the wire when teardown begins runs to its outcome, so a record it
+/// delivers is acknowledged and the stop reports nothing cut.
 #[test]
 fn a_teardown_lets_the_attempt_on_the_wire_end_and_reports_no_record_it_delivered() {
     on_a_node_worker_stack(async {
@@ -569,11 +581,13 @@ fn a_teardown_lets_the_attempt_on_the_wire_end_and_reports_no_record_it_delivere
                 &[(StopWaitKind::EmitterRetry, 1)],
             )
             .await;
-        let domain = emitter.domain.clone();
-        let completed = stopped(&domain, StopEnding::Completed);
-        begin_teardown(&emitter.runtime, &completed, &domain).await;
+        // The destination comes back while the stop is still releasing and puts the retry attempt
+        // on the wire before the teardown begins.
         let mut consumer = emitter.attach_consumer().await;
         let offered = emitter.wait_until_offered(&mut consumer).await;
+        let domain = emitter.domain.clone();
+        let completed = stopped(&domain, StopEnding::Completed);
+        begin_teardown_with_attempt_on_the_wire(&emitter.runtime, &completed, &domain);
         let runtime = emitter.into_installed();
 
         let finish_by = runtime.emitter_finish_deadline();
@@ -600,9 +614,9 @@ fn a_teardown_lets_the_attempt_on_the_wire_end_and_reports_no_record_it_delivere
     });
 }
 
-/// The destination that came back refuses the record in the last attempt. An error arm would send it
-/// on into a graph whose cuts are listed already, so the emitter keeps it: the stop lists it, and
-/// its source sends it again.
+/// The destination that took an attempt already on the wire refuses the record. An error arm would
+/// send it on into a graph whose cuts are listed already, so the emitter keeps it: the stop lists
+/// it, and its source sends it again.
 #[test]
 fn a_teardown_reports_the_record_its_last_attempt_was_refused() {
     on_a_node_worker_stack(async {
@@ -615,11 +629,11 @@ fn a_teardown_reports_the_record_its_last_attempt_was_refused() {
                 &[(StopWaitKind::EmitterRetry, 1)],
             )
             .await;
-        let domain = emitter.domain.clone();
-        let completed = stopped(&domain, StopEnding::Completed);
-        begin_teardown(&emitter.runtime, &completed, &domain).await;
         let mut consumer = emitter.attach_consumer().await;
         let offered = emitter.wait_until_offered(&mut consumer).await;
+        let domain = emitter.domain.clone();
+        let completed = stopped(&domain, StopEnding::Completed);
+        begin_teardown_with_attempt_on_the_wire(&emitter.runtime, &completed, &domain);
         let runtime = emitter.into_installed();
 
         let finish_by = runtime.emitter_finish_deadline();
@@ -643,8 +657,9 @@ fn a_teardown_reports_the_record_its_last_attempt_was_refused() {
     });
 }
 
-/// The destination that came back leaves again without taking the record. The emitter begins no
-/// further attempt, and answers that it still holds the record, which its source sends again.
+/// The destination that took an attempt already on the wire leaves without answering. The emitter
+/// begins no further attempt, and answers that it still holds the record, which its source sends
+/// again.
 #[test]
 fn a_teardown_reports_the_record_its_last_attempt_did_not_deliver() {
     on_a_node_worker_stack(async {
@@ -664,11 +679,11 @@ fn a_teardown_reports_the_record_its_last_attempt_did_not_deliver() {
                 &[(StopWaitKind::EmitterRetry, 1 + WAITING)],
             )
             .await;
-        let domain = emitter.domain.clone();
-        let completed = stopped(&domain, StopEnding::Completed);
-        begin_teardown(&emitter.runtime, &completed, &domain).await;
         let mut consumer = emitter.attach_consumer().await;
         emitter.wait_until_offered(&mut consumer).await;
+        let domain = emitter.domain.clone();
+        let completed = stopped(&domain, StopEnding::Completed);
+        begin_teardown_with_attempt_on_the_wire(&emitter.runtime, &completed, &domain);
         let runtime = emitter.into_installed();
 
         let finish_by = runtime.emitter_finish_deadline();
@@ -683,6 +698,101 @@ fn a_teardown_reports_the_record_its_last_attempt_did_not_deliver() {
             StopReportAnswer::Reported(undelivered(1 + WAITING))
         );
         assert_sent_again(records).await;
+    });
+}
+
+/// Once a stop enters confirmation, a retrying emitter starts no new attempt even when its
+/// destination comes back before teardown finishes; the teardown lists the record as cut and the
+/// source is told to send it again after START.
+#[test]
+fn a_confirming_stop_rests_a_retrying_emitter_so_a_recovering_destination_starts_no_attempt() {
+    on_a_node_worker_stack(async {
+        let emitter = EmitterSetup::new(CONSUMED).start().await;
+        emitter.commit(DomainStatus::Stopping);
+        let records = emitter.relay_records(1);
+        emitter
+            .wait_until_it_reports(
+                "no consumer takes the record, so a retry holds it",
+                &[(StopWaitKind::EmitterRetry, 1)],
+            )
+            .await;
+        let domain = emitter.domain.clone();
+        let confirming = emitter.runtime.confirm_stopping_domain(&domain);
+        assert!(!confirming.moving());
+        let settled = emitter
+            .runtime
+            .settle_stopping_domain(&domain, |_| {})
+            .await;
+        assert!(!settled.moving());
+
+        // The destination recovers while the stop ends, but the rested emitter starts no retry.
+        let mut consumer = emitter.attach_consumer().await;
+        assert!(
+            timeout(
+                std::time::Duration::from_millis(50),
+                consumer.attempts.next(),
+            )
+            .await
+            .is_err(),
+            "a rested retrying emitter must not begin a new attempt once confirmation started"
+        );
+
+        let completed = stopped(&domain, StopEnding::Completed);
+        begin_teardown(&emitter.runtime, &completed, &domain).await;
+        let runtime = emitter.into_installed();
+        let finish_by = runtime.emitter_finish_deadline();
+        assert_eq!(
+            timeout(OBSERVATION, end_teardown(&runtime, &domain, finish_by))
+                .await
+                .assured("the teardown finishes without starting a retry"),
+            StopReportAnswer::Reported(undelivered(1))
+        );
+        assert_sent_again(records).await;
+    });
+}
+
+/// A retrying emitter that rested for confirmation resumes retrying as soon as the stop is called
+/// off.
+#[test]
+fn a_retrying_emitter_resumes_when_a_stop_is_called_off() {
+    on_a_node_worker_stack(async {
+        let emitter = EmitterSetup::new(CONSUMED).start().await;
+        emitter.commit(DomainStatus::Stopping);
+        let records = emitter.relay_records(1);
+        emitter
+            .wait_until_it_reports(
+                "no consumer takes the record, so a retry holds it",
+                &[(StopWaitKind::EmitterRetry, 1)],
+            )
+            .await;
+        let domain = emitter.domain.clone();
+        let confirming = emitter.runtime.confirm_stopping_domain(&domain);
+        assert!(!confirming.moving());
+        let settled = emitter
+            .runtime
+            .settle_stopping_domain(&domain, |_| {})
+            .await;
+        assert!(!settled.moving());
+
+        let mut consumer = emitter.attach_consumer().await;
+        assert!(
+            timeout(
+                std::time::Duration::from_millis(50),
+                consumer.attempts.next(),
+            )
+            .await
+            .is_err(),
+            "the rested emitter starts no retry while confirmation holds"
+        );
+
+        // Calling off the stop wakes the emitter immediately so it delivers to the consumer.
+        emitter.commit(DomainStatus::Running);
+        let offered = emitter.wait_until_offered(&mut consumer).await;
+        consumer
+            .answer(offered.reference, ClientEmitterAnswer::Ack)
+            .await
+            .assured("the emitter waits for the answer");
+        assert_done(records).await;
     });
 }
 

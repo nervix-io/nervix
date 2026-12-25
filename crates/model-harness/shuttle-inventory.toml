@@ -435,6 +435,7 @@ checks = [
   "runtime::domain_drain::rehearsal::shuttle_tests::shuttle_the_wait_outlasts_every_planned_move_and_what_it_paused",
   "runtime::domain_stop::shuttle_tests::shuttle_a_cancelled_stop_question_leaves_no_registration",
   "runtime::domain_stop::shuttle_tests::shuttle_a_held_stop_report_answers_once_the_teardown_ends",
+  "runtime::domain_stop::shuttle_tests::shuttle_a_retry_coming_due_during_stop_confirmation_is_either_rested_or_heard_by_its_source",
   "runtime::domain_stop::shuttle_tests::shuttle_a_stop_release_question_announces_its_node_quiet_once_its_last_acknowledgement_arrives",
   "runtime::domain_stop::shuttle_tests::shuttle_a_stop_release_question_announces_its_node_quiet_once_its_last_publish_ends",
   "runtime::domain_stop::shuttle_tests::shuttle_a_stop_release_question_reads_again_when_an_emitter_begins_a_retry",

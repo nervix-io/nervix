@@ -56,7 +56,7 @@ use nervix_interconnect::domain_stop::{
 use nervix_models::{StopCut, StopCutKind, StopCuts};
 
 use super::{
-    domain_clock::DomainTaskState,
+    domain_clock::{DomainTaskState, StoppingEmitters},
     domain_drain::{DomainAcknowledgements, DomainQuestion, DrainReach, FlushDemand},
     *,
 };
@@ -281,11 +281,10 @@ impl Runtime {
     /// As a held domain question does, the node starts a generation while it holds work and none
     /// is running, and another only once work moved since it requested the previous one, so a
     /// publish that holds the drain on the wire costs one generation rather than one for each look.
-    /// A node that has not applied the stop yet releases nothing and announces its view alone, in
-    /// which each of its ingestors that still admits holds the drain open: an emitter that still
-    /// sees the domain running would take the flush for an ordinary drain's and retry an
-    /// unavailable destination inline. It releases from the moment it applied the stop, which the
-    /// application of the stopping record's revision announces.
+    /// A node that has not applied the stop yet releases nothing and does not announce a domain
+    /// whose emitters hold retries as quiet: an emitter that still sees the domain running would
+    /// take a flush for an ordinary drain's and retry an unavailable destination inline, and could
+    /// not rest when the stop confirms.
     pub(crate) async fn release_stopping_domain(
         &self,
         domain: &DomainName,
@@ -315,7 +314,7 @@ impl Runtime {
                         reach: DrainReach::Domain,
                         acknowledgements: Some(DomainAcknowledgements::OnTheirWay),
                         flush: FlushDemand::None,
-                        read: |runtime: &Self| runtime.observe_stopping_domain(domain),
+                        read: |runtime: &Self| runtime.observe_unapplied_stopping_domain(domain),
                         settled: |_: &StopDrainStatus| self.applied_stop(domain),
                     },
                     &mut progress,
@@ -325,25 +324,31 @@ impl Runtime {
         }
     }
 
-    /// The confirming step of a stop's drain: reads this node's view, and then starts the
-    /// force-flush generation that confirms nothing is still moving, unless this node has not
-    /// applied the stop yet.
+    /// The confirming step of a stop's drain: rests retrying emitters so they start no further
+    /// attempts after this point, reads this node's view, and then starts the force-flush
+    /// generation that confirms nothing is still moving. A node that runs the domain and has not
+    /// applied the stop yet cannot rest its emitters or flush for the stop, so it reports the
+    /// domain as still in motion until it applies the stop.
     ///
-    /// The view comes first because a participant counts as at work while it handles the
-    /// generation. A view read afterwards takes that for work that moved, and the round for one to
-    /// start again. The settled view is compared with this one, so whatever arrives between this
-    /// view and the generation it precedes still shows as motion.
+    /// Resting emitters comes before the view and the generation so any retry attempt already
+    /// begun either shows in this view or runs to its outcome before the emitter can complete the
+    /// generation, which makes any resulting acknowledgement visible to the settling step.
     pub(crate) fn confirm_stopping_domain(&self, domain: &DomainName) -> StopDrainStatus {
-        let view = self.observe_stopping_domain(domain);
-        if self.applied_stop(domain) {
-            self.force_flush_domain(domain);
+        if !self.applied_stop(domain) {
+            return self.observe_unapplied_stopping_domain(domain);
         }
+        self.note_stopping_emitters(domain, StoppingEmitters::Rest);
+        let view = self.observe_stopping_domain(domain);
+        self.force_flush_domain(domain);
         view
     }
 
     /// The settling step of a stop's drain: answers with this node's view once the confirming
-    /// generation completed on it, or as soon as it holds work in motion again, which the owner
-    /// reads as work that moved, announcing each new view to `progress` meanwhile.
+    /// generation completed on it, announcing each new view to `progress` meanwhile.
+    ///
+    /// A participant counts as at work (`NodeWork`) while it handles the confirming generation, so
+    /// what is in motion says nothing until `flush_obligations == 0`, as [`LocalSave`] waits for
+    /// its confirming generation to finish before judging motion.
     pub(crate) async fn settle_stopping_domain(
         &self,
         domain: &DomainName,
@@ -356,11 +361,58 @@ impl Runtime {
                 acknowledgements: Some(DomainAcknowledgements::OnTheirWay),
                 flush: FlushDemand::None,
                 read: |runtime: &Self| runtime.observe_stopping_domain(domain),
-                settled: |view: &StopDrainStatus| view.moving() || view.flush_obligations == 0,
+                settled: |view: &StopDrainStatus| view.flush_obligations == 0,
             },
             progress,
         )
         .await
+    }
+
+    /// Records whether retrying emitters of `domain` rest on this node. A domain this node does
+    /// not hold has no clock to mark.
+    pub(in crate::runtime) fn note_stopping_emitters(
+        &self,
+        domain: &DomainName,
+        emitters: StoppingEmitters,
+    ) {
+        if let Ok(lifecycle) = self.domain_clock_lifecycle(domain) {
+            lifecycle.note_stopping_emitters(emitters);
+        }
+    }
+
+    /// Whether this node has installed `domain` in a non-stopping status (so it has not yet
+    /// applied the stop revision).
+    fn has_unapplied_domain_state(&self, domain: &DomainName) -> bool {
+        let Ok(lifecycle) = self.domain_clock_lifecycle(domain) else {
+            return false;
+        };
+        matches!(
+            lifecycle.task_state(),
+            Some(DomainTaskState {
+                status: nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Paused,
+                ..
+            })
+        )
+    }
+
+    /// Observes `domain` before this node has applied its stop. A node with no intake and no work
+    /// still reports at rest, whereas one whose emitters hold records for retry while the node
+    /// still runs a non-stopping status cannot be declared at rest until it applies the stop and
+    /// rests those emitters at confirmation.
+    fn observe_unapplied_stopping_domain(&self, domain: &DomainName) -> StopDrainStatus {
+        let mut view = self.observe_stopping_domain(domain);
+        let holds_retry = view
+            .entries
+            .iter()
+            .any(|entry| entry.kind == StopWaitKind::EmitterRetry);
+        if holds_retry && self.has_unapplied_domain_state(domain) && !view.moving() {
+            view.entries.push(StopWaitEntry {
+                entity: None,
+                kind: StopWaitKind::NodeWork,
+                items: 1,
+            });
+        }
+        view
     }
 
     /// Whether this node applied the stop of `domain`: its intake holds, and its emitters take the
@@ -806,6 +858,54 @@ impl Runtime {
 #[cfg(test)]
 #[path = "domain_stop_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test helper remains outside product execution")
+)]
+pub(crate) struct ShuttleStoppingEmitter {
+    clock: DomainClock,
+    participant: force_flush::DomainForceFlushParticipant,
+}
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test helper remains outside product execution")
+)]
+impl ShuttleStoppingEmitter {
+    /// Installs `DomainStatus::Stopping` on `domain` and registers a force-flush participant for
+    /// `emitter` so cross-module Shuttle checks exercise the production emitter-rest and flush
+    /// synchronization.
+    pub(crate) fn install(runtime: &Runtime, domain: &DomainName, emitter: NodeRef) -> Self {
+        crate::runtime::install_test_domain_status(
+            runtime,
+            domain,
+            nervix_models::DomainStatus::Stopping,
+        );
+        let clock = runtime
+            .domain_clock_lifecycle(domain)
+            .assured("the stopping domain owns its clock lifecycle")
+            .bind()
+            .assured("a stopping domain's clock can be bound");
+        let counters = runtime.node_quiesce_counters(domain, emitter);
+        let participant = runtime.force_flush_participant(domain, counters);
+        Self { clock, participant }
+    }
+
+    pub(crate) fn emitters_rest(&self) -> bool {
+        self.clock.emitters_rest()
+    }
+
+    pub(crate) async fn handle_next_flush(&mut self) -> bool {
+        let Ok(flush) = self.participant.changed().await else {
+            return false;
+        };
+        flush.complete();
+        true
+    }
+}
 
 #[cfg(all(test, feature = "shuttle"))]
 #[cfg_attr(
