@@ -13,7 +13,7 @@ use std::{
 
 use futures_util::{FutureExt as _, future::Map};
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use otel_prost::bytes::Bytes;
+use prost::bytes::Bytes;
 use thiserror::Error;
 use tonic::{
     Code as GrpcCode, Status as GrpcStatus,

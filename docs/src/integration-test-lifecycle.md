@@ -1328,7 +1328,7 @@ The CI jobs divide the work at the scenario boundary:
 The justfile reads `rust-toolchain.toml` through Python's standard-library `tomllib`, using the
 Python 3.12 or later runtime already required by repository recipes. CI installs `just` and each
 job's execution tools before running the recipes.
-Rust setup passes the declared `1.100` channel explicitly to the toolchain action, installing
+Rust setup passes the declared `1.101` channel explicitly to the toolchain action, installing
 the name that repository recipes and coverage commands request.
 
 The Check workflow and reusable Bolero workflow fetch Git dependencies through Cargo's Git CLI
@@ -4305,8 +4305,10 @@ for one build at a time, so the recipe builds each helper beside the suite in a 
 below `target/llvm-cov-tools`, and then installs it into the target directory of `cargo llvm-cov`. `scripts/scenario_shards.py`
 names what the archive holds: every executable `cargo llvm-cov report` reads as an object, the
 Playwright driver whose path the scenario executable holds, the ONNX fixtures and runtime, and the
-WASM guests. The archive stores each object without its DWARF debug information, most of a test
-executable's bytes, from a copy `objcopy --strip-debug` makes beside the build, whose own
+WASM guests. The build places the Playwright driver under `target/llvm-cov-target/playwright-driver`
+so the archive can carry it to the shard's checkout. The archive stores each object without its
+DWARF debug information, most of a test executable's bytes, from a copy `objcopy --strip-debug`
+makes beside the build, whose own
 objects keep theirs. The symbol table and the coverage mapping stay, so a shard's report is the one
 the build's objects give, a panic names its location and a backtrace its functions; a backtrace
 from a restored object names no source line, and a debugger finds no variable in it. Each

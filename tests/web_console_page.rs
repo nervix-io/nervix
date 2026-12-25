@@ -123,7 +123,7 @@ impl<'a> LoadingConsole<'a> {
                 let failure = request
                     .failure()
                     .unwrap_or_else(|| "Chrome names no cause".to_string());
-                noted.lock().note(request.url(), &failure);
+                noted.lock().note(&request.url(), &failure);
                 Ok(())
             }
         })
@@ -164,7 +164,7 @@ impl<'a> LoadingConsole<'a> {
             nervix_primitives::task::consume_budget().await;
             let started = self
                 .page
-                .evaluate::<(), bool>(STARTED, None::<&()>)
+                .evaluate::<bool>(STARTED, ())
                 .await
                 .map_err(|error| error.to_string())?;
             if self.failed.lock().network_changed {

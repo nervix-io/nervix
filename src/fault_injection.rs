@@ -19,7 +19,7 @@
 )]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -435,9 +435,9 @@ struct FaultInjectionState {
     failed_health_links: DashMap<HealthResponsePauseKey, (), RandomState>,
     /// A blocked peer answers and sends no gossip request until the scenario restores its links.
     blocked_gossip_nodes: DashMap<ClusterNodeName, Duration, RandomState>,
-    /// Published whenever a gossip link may have become open, which an exchange held by a blocked
-    /// one waits for.
-    gossip_links: watch::Sender<()>,
+    /// The one-way gossip links a scenario blocks. Published whenever any gossip link may have
+    /// become open, which an exchange held by a blocked one waits for.
+    gossip_links: watch::Sender<BTreeSet<GossipLink>>,
     /// The nodes whose gossip state another task holds in turns, as a slow gossip round does.
     gossip_state_turns:
         watch::Sender<BTreeMap<ClusterNodeName, gossip_state_turns::GossipStateTurns>>,
@@ -650,6 +650,13 @@ struct HealthResponsePauseKey {
     responding_node: ClusterNodeName,
 }
 
+/// The direction one node's gossip exchanges travel to another node.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct GossipLink {
+    sending_node: ClusterNodeName,
+    receiving_node: ClusterNodeName,
+}
+
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct EntityGateResponsePauseKey {
     node: ClusterNodeName,
@@ -758,7 +765,7 @@ impl Default for FaultInjection {
                 failed_health_responders: DashMap::default(),
                 failed_health_links: DashMap::default(),
                 blocked_gossip_nodes: DashMap::default(),
-                gossip_links: watch::channel(()).0,
+                gossip_links: watch::channel(BTreeSet::new()).0,
                 gossip_state_turns: watch::channel(BTreeMap::new()).0,
                 relayed_voter_gossip: DashMap::default(),
                 restarted_voter_judgement,

@@ -114,6 +114,7 @@ Bolero obligation, and none of those discharges a suite.
 | `compose.kept-records.yaml` | The overlay that starts the [kept-records](#kept-records) scenario's MQTT broker, its load and its observer |
 | `compose.acknowledgements.yaml`, `compose.small-node.yaml` | The overlays that make one node small: node-2 for [acknowledgements](#acknowledgements), and node-3 for [crowded-relays](#crowded-relays) and [many-rows](#many-rows) |
 | `compose.slow-replica.yaml` | The [slow-replica](#slow-replica) overlay, which gives each node's node database a filesystem of its own and keeps its consensus database and resource store on ordinary volumes |
+| `name-server.sh`, `compose.name-server.yaml`, `fixtures/name-server.corefile` | The [name server of its own](#network-and-addresses) that a [moved-branch](#moved-branch) run deploys when it crashes all three nodes: its overlay and its answers, the nodes it told that a name does not exist, and the [restart whose last node comes late](#process-faults) |
 | `node-launch.sh` | The launcher a node-settings run starts every node through, which applies the settings the controller chose for that node's next process |
 | `compose.fresh-cluster.yaml`, `compose.fresh-cluster.diagnostic.yaml` | The second cluster that a [fresh-cluster restore](#restore-into-a-fresh-cluster) starts, and its diagnostic overlay |
 | `fixtures/` | The Plexus graphs, record generators, the WASM guests, the ONNX model and an explicit mixed plan |
@@ -189,6 +190,7 @@ digest:
 | Alpine | 3.22.6 | Multi-architecture index digest | Listener, readiness and metrics probes, the listener observer, link probes and Docker event markers |
 | Python | 3.13.18 on Alpine 3.24 | Multi-architecture index digest | The clients of the [endpoints](#endpoints), [paused-endpoint](#paused-endpoint), [stopped-requests](#stopped-requests), [iceberg-commit-drop](#iceberg-commit-drop), [hostname-handover](#hostname-handover) and [kept-connections](#kept-connections) scenarios, the [stopped-poll](#stopped-poll) scenario's Prometheus server, the three-node [leader crash](#crash-scenarios)'s TLS probe and the iceberg-commit-drop scenario's catalog client, which use only the standard library |
 | PostgreSQL | 17.11 on Alpine 3.24 | Multi-architecture index digest | The [lifetimes](#lifetimes) scenario's database for its pooled table emitters, with its data on a tmpfs |
+| CoreDNS | 1.14.1 | Multi-architecture index digest | The [name server](#network-and-addresses) of a [moved-branch](#moved-branch) run that crashes all three nodes |
 | Eclipse Mosquitto | 2.0.23 | Multi-architecture index digest | The [kept-records](#kept-records) scenario's MQTT broker, the client that publishes its load and the observer that writes down what the broker took |
 | Pumba | 1.2.1 | Multi-architecture index digest | Every process and network fault |
 | Pumba nettools | The helper published with Pumba 1.2.1 | Multi-architecture index digest | `tc` and `iptables` inside a node's network namespace |
@@ -380,6 +382,16 @@ host route. Nodes take the fixed addresses `.11`, `.12` and `.13`, so a peer-sid
 keeps matching a node across its restart. Every other container draws its address from the upper
 half of the range. The manifest records the subnet, the dynamic range and the node addresses.
 
+Docker answers a container that asks for the name of a running one, and asks the name servers of the
+host for any other name. What a node hears about a stopped peer therefore depends on the host. A
+[moved-branch](#moved-branch) run that crashes all three nodes deploys a name server of its own at
+`.10`, which its nodes reach through Docker in place of the host's. It always knows `nervix-1` and
+`nervix-2`. Every other name does not exist, and its answer carries the record of the public DNS root,
+which allows a resolver to keep it for a day. So `nervix-3` has an address exactly while its container
+runs. The nodes take no search list from the host either. The run goes on only when the server answers
+so. The manifest records its address as `network.name_server_address`, and its log, which holds every
+question, who asked it and the answer, is captured with the logs of the other services.
+
 ### Services
 
 | Service | Image | Role |
@@ -401,6 +413,7 @@ half of the range. The manifest records the subnet, the dynamic range and the no
 | `tls-probe` | Python | The three-node [leader crash](#crash-scenarios)'s disposable TLS probes of the web console's HTTPS listeners |
 | `postgres` | PostgreSQL | The [lifetimes](#lifetimes) scenario's database, with its data on a tmpfs |
 | `observer` | Alpine | The independent listener observer |
+| `name-server` | CoreDNS | The [name server](#network-and-addresses) that the nodes of a [moved-branch](#moved-branch) run ask when it crashes all three |
 | `volume-holder` | Alpine | The [database-failure](#database-failure) scenario's holder of the tmpfs volume it isolates one of `nervix-3`'s databases on: it keeps the volume mounted while the node exits and restarts, and the run fills and empties the volume through it |
 | `clock-observer` | Nervix | One domain-clock observer per node |
 | `events-observer` | Nervix | One [error-event observer](#error-events) per node |
@@ -576,7 +589,8 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-correlator-comparison` | The option rules of [correlator-comparison](#correlator-comparison), its fixture generator and the split of its orders between their two sources, the [expected pairs](#expected-pairs) of its sides, earliest first among twin orders, the strict verdict of pairs with the correlator's reports as expected error events, and its verdict over the reported comparison failures: every failure reported once, none, more than failed, and evidence that cannot be judged |
 | `just test-chaos-window-terminal` | The option rules of [window-terminal](#window-terminal), its burst generator, the results it expects from accepted readings, three at a time per branch with an incomplete window left out, and its verdict on an exact ledger, a result produced twice, a result whose total differs from its readings and negative outcomes before the restart |
 | `just test-chaos-returning-branch` | The option rules of [returning-branch](#returning-branch), its record generator, the results it expects from accepted records, three readings at a time per lifetime of each branch with the touch and the windows of an ended lifetime left out, and its verdict on an exact ledger, a lost returning reading, a result produced twice and a result whose total differs from its readings |
-| `just test-chaos-moved-branch` | The option rules of [moved-branch](#moved-branch), its record generator, the moves it waits for before the crash and at the end, the node it puts the former partitions on and the placement it requires, when a crash still comes before the former partitions save again, the results it expects from accepted readings, three at a time per branch, the readings it names as lost, and its verdict on an exact ledger, readings lost because a window was taken over again or started from nothing, a result produced twice, a result whose total differs from its readings, branches that came back to a former partition, a run whose partitions did not say what they hold and a partition change that never finished |
+| `just test-chaos-moved-branch` | The option rules of [moved-branch](#moved-branch), its record generator, the moves it waits for before the crash and at the end, the node it puts the former partitions on and the placement it requires, when a crash still comes before the former partitions save again, the losses it reads from the nodes' counters, the results it expects from accepted readings, three at a time per branch, the readings it names as lost, and its verdict on an exact ledger, readings lost because a window was taken over again or started from nothing, a result produced twice, a result whose total differs from its readings, branches that came back to a former partition, a run whose partitions did not say what they hold, a partition change that never finished and a node that was recorded lost |
+| `just test-chaos-name-server` | The [name server](#network-and-addresses) of a [moved-branch](#moved-branch) run that crashes all three nodes: the deployment its overlay renders with the Compose plugin and without a daemon, the answers the run waits for, the questions it reads in the server's log, and the [late start](#process-faults) of the last node, its order, its delay and its failure when Docker was too slow |
 | `just test-chaos-replaced-owner` | The option rules of [replaced-owner](#replaced-owner), its deployment, its record generator, the part it gives each node by who owns the parametrizer's partition, when the window lies on its planned nodes, the lead it requires of the former owner, the results it expects from accepted readings, and its verdict on an exact ledger, readings lost because the former owner took over without a branch, a missing result, a result produced twice and a result whose total differs from its readings |
 | `just test-chaos-replaced-state` | The option rules of [replaced-state](#replaced-state), its record generator, the part it gives each node by who owns the parametrizer's partition, when the four graph nodes lie on their planned nodes, the statements that place the graph and replace every state, the results it expects from accepted readings, and its verdict on exact ledgers, states that all started from nothing, a window that lost one branch or one reading, a total that differs from its readings, and for each other graph node a result that is missing, repeated or different |
 | `just test-chaos-wasm-replica-loss` | The option rules of [wasm-replica-loss](#wasm-replica-loss), its record generator, how it sends a burst to both sources, what it reads from a placement answer and from its bursts, and its verdict on an exact ledger, records whose count was taken back, records read again, a record counted twice, records and a whole branch that never arrived, and records that waited for the lost replica |
@@ -832,7 +846,14 @@ every kind of exit, including `--keep` and an interrupted run.
   - Recovery time is measured from the Docker unpause event, separately from the pause.
 - **Restart.** Compose disables automatic restarts. The controller starts the same container ID
   explicitly and verifies its original image, named volume and address. It checks the final process
-  start time against that explicit start, so a second crash cannot pass for recovery.
+  start time against that explicit start, so a second crash cannot pass for recovery. After a kill
+  of every node, one Docker call starts them all. A run with a [name server of its
+  own](#network-and-addresses) starts `nervix-3` late instead: it asks Docker for it four seconds
+  after the other two, and only once the server's log shows that it told both that `nervix-3` does
+  not exist. The cluster gives a node up after ten silent seconds, so this restart may cost nothing.
+  A run in which `nervix-3` started more than eight seconds after the others fails as an injection.
+  The case directory keeps the server's log as `name-server.txt` and the measured delay as
+  `late-start.json`.
 
 ### Network Faults
 
@@ -1189,7 +1210,7 @@ trap ran exits on its own, 15 minutes after the run's bound.
 | `correlator-comparison` | 1 or 3 | None; a correlator holds 60 orders while 72 payments arrive, 12 of which cannot be compared with any order | 1 s, and one burst load per source | 1,000, 1,800 s |
 | `window-terminal` | 3 | `RELOCATE`, `DRAIN NODE`, a graceful restart and a quiesced backup and restore of an attached window, and results that fail downstream | 1 s, and five burst loads per source | 180, 1,800 s |
 | `returning-branch` | 1 or 3 | SIGKILL of every node after a branch returned and its window saved a reading, while each processor's list of branches still names the key's former branch | 1 s, raised to 1 h and lowered again, and five burst steps of one source | 180, 1,200 s |
-| `moved-branch` | 1 or 3 | SIGKILL of every node after new partitions took three window branches and four materialized rows over, while the next regular save of the window's lists of branches is an hour away and a fourth window branch still has to move | 1 s, raised to 1 h and lowered again, and three burst steps of one source | 180, 1,200 s |
+| `moved-branch` | 1 or 3 | SIGKILL of every node after new partitions took three window branches and four materialized rows over, while the next regular save of the window's lists of branches is an hour away and a fourth window branch still has to move; on three nodes the last one starts late, once the others were told that its name does not exist | 1 s, raised to 1 h and lowered again, and three burst steps of one source | 180, 1,200 s |
 | `moved-branch --fault holder-crash` | 3 | The same moves, and SIGKILL of the node that holds every former partition before those save again, while the new ones run on the other two | 1 s, raised to 2 minutes, and three burst steps of one source | 180, 1,200 s |
 | `replaced-owner` | 3 | A pause of a window's owner that lasts until another node has replaced it, and SIGKILL of that node once the former owner is back as its replica | 1 s, and four burst steps of one source | 180, 1,200 s |
 | `replaced-state` | 3 | SIGKILL of the node of a window, a deduplicator, an inferencer and a WASM guest after the state of each was replaced while the domain ran, with one state replica: a schema change taken back, another key, another model version, a guest state reset | 1 s, and six burst steps of one source | 180, 1,200 s |
@@ -4381,6 +4402,8 @@ the wrong operation, a killed process or an exit from a different process incarn
 just chaos run moved-branch --image nervix:al2023
 just chaos run moved-branch --image <image of the base revision> \
   --expect-failure window-results,readings-lost
+just chaos run moved-branch --image <image of the base revision> \
+  --expect-failure node-recorded-lost
 just chaos run moved-branch --fault holder-crash --image nervix:al2023
 just chaos run moved-branch --fault holder-crash --image <image of the base revision> \
   --expect-failure branches-returned,change-unfinished
@@ -4388,17 +4411,24 @@ just chaos run moved-branch --fault holder-crash --image <image of the base revi
 
 When a parametrizer gets more partitions, some branches move: a new partition takes a branch over,
 and the former partition gives its copy up. The run crashes nodes right after such moves, before the
-partitions' next regular save. `--fault` says which nodes, and each form reproduces a defect of its
-own:
+partitions' next regular save. `--fault` says which nodes, and so which defects a run reproduces:
 
-- **`cluster-restart`**, the default, crashes every node. It reproduces the defect [Partition moves:
-  Ask the holder to forget a claimed key only after the claimant has persisted a lifecycle that names
-  it](https://app.clickup.com/t/1k5v1m793x6) repairs. The new partition of a window used to go on with
-  the window, and to have the former one give its copy up, before its saved list of branches named the
-  branch. A node that crashed at that point came back without knowing that the partition had taken the
-  branch over. The partition asked the former one again and got the window as it was before the move.
-  The readings it had added itself were lost, although their source had been told that they were
-  processed.
+- **`cluster-restart`**, the default, crashes every node. It reproduces two defects:
+  - The one [Partition moves: Ask the holder to forget a claimed key only after the claimant has
+    persisted a lifecycle that names it](https://app.clickup.com/t/1k5v1m793x6) repairs. The new
+    partition of a window used to go on with the window, and to have the former one give its copy up,
+    before its saved list of branches named the branch. A node that crashed at that point came back
+    without knowing that the partition had taken the branch over. The partition asked the former one
+    again and got the window as it was before the move. The readings it had added itself were lost,
+    although their source had been told that they were processed.
+  - On three nodes, the one [Partition moves: Keep window readings from moved branches when every
+    server restarts](https://app.clickup.com/t/1k5v1m799fp) repairs. A node that asked for a peer's
+    address a moment before the peer started was told that the name does not exist. It kept that
+    answer for thirty seconds and could not call the peer meanwhile, although the peer was up. After
+    ten seconds the leader recorded the healthy peer lost and gave its partitions to other nodes,
+    which had nothing to start from. This happens in every run, so `node-recorded-lost` is what a red
+    run expects. Whether readings are lost as well depends on when the peer is reached again, which
+    differs from run to run. The verdict then names `window-results` and `readings-lost` too.
 - **`holder-crash`** crashes only the node of the former partitions. It reproduces the defect
   [Partition moves: Let a partition save that it gave a key away before it confirms the
   forget](https://app.clickup.com/t/1k5v1m7946v) repairs. The former partition used to confirm that it
@@ -4424,7 +4454,9 @@ stays in 1. A run sends its readings one burst (`fixtures/generate-moved-branch.
    is still open. The run goes on when the source has confirmed the readings and `DESCRIBE
    PARAMETRIZER` shows that the windows and the rows moved.
 4. The nodes the fault names are killed and started again from their own volumes, and the run waits
-   until every partition says again what it holds.
+   until every partition says again what it holds. When all three nodes were killed, `nervix-3`, which
+   holds partitions 4 and 7, [starts late](#process-faults), once the others were told that its name
+   does not exist.
 5. Every branch sends the readings that complete its window. alpha's window moves with its first one,
    and the run waits up to two minutes for the change to finish.
 
@@ -4468,16 +4500,17 @@ counted them, although one counted a later reading of the same branch. The verdi
 | `readings-lost` | A window passed readings over. The symptom lists their event ids |
 | `branches-returned` | A partition held more branches at any time after the crash than right before it. Its `held` counts only the branches the changed count places elsewhere, which it gives up and never takes back. The symptom lists those partitions with both counts |
 | `change-unfinished` | The partition change did not finish within two minutes of the last readings |
+| `node-recorded-lost` | A leader recorded a node lost, although every killed node is back long before the cluster may give it up. The nodes count those records in `nervix_control_plane_node_loss_proposals_total`, which starts again with every process |
 
 `moved-branch/` holds the accepted records, the expected and observed results, each interval change
 with every node's installed parameters, the descriptions that showed the moves of the windows and the
 rows, `holdings.ndjson` with what every partition held right before the crash and in every description
-after it, the crash evidence, and the window's state and the parametrizer's description after the
-moves, before the crash, after the restart and at the end. A `holder-crash` run adds `placement/` with
-the chosen nodes, the cordons and the installed graph's owners. `just test-chaos-moved-branch` checks
-the option rules, the record generator, the moves the run waits for, the placement, when a crash comes
-in time, the expected results, the lost readings, the branches that came back and the verdict without
-Docker.
+after it, the crash evidence, every node's metrics at the end, and the window's state and the
+parametrizer's description after the moves, before the crash, after the restart and at the end. A
+`holder-crash` run adds `placement/` with the chosen nodes, the cordons and the installed graph's
+owners. `just test-chaos-moved-branch` checks the option rules, the record generator, the moves the run
+waits for, the placement, when a crash comes in time, the losses it counts, the expected results, the
+lost readings, the branches that came back and the verdict without Docker.
 
 ### Replaced Owner
 
@@ -6863,7 +6896,10 @@ A few soak entries need explanation:
 - **`moved-branch`.** The chaos reproduction of [Partition moves: Ask the holder to forget a claimed
   key only after the claimant has persisted a lifecycle that names
   it](https://app.clickup.com/t/1k5v1m793x6), so a partition change that loses readings when a node
-  crashes right after a move cannot return unnoticed. It joins shard 1 with 15 minutes. On a
+  crashes right after a move cannot return unnoticed. It is also the one of [Partition moves: Keep
+  window readings from moved branches when every server
+  restarts](https://app.clickup.com/t/1k5v1m799fp), so a healthy node that its peers cannot call
+  because its name was missing a moment ago cannot either. It joins shard 1 with 15 minutes. On a
   developer worker, runs against the image of the base revision took up to 7 minutes 8 seconds, about
   four of them for the verifier self-check that a suite runs once for every entry. The first runs on
   the CI worker against the image of the fix measure it again.

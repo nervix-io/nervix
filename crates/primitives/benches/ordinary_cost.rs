@@ -6,7 +6,9 @@
 //! - **Depends on.** The ordinary native primitive API and Criterion.
 //! - **Must not know.** Runtime graph policy or any model checker backend.
 
-use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use nervix_primitives::{
     publication::ArcSwap,
     sync::{

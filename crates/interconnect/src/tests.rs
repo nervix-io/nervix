@@ -123,7 +123,17 @@ impl TestCertificateAuthority {
     }
 
     pub(crate) fn issue(&self, cluster: &str, node: &ClusterNodeName) -> TlsConfigBundle {
-        let mut params = CertificateParams::new(vec!["localhost".to_string()])
+        self.issue_for_host(cluster, node, "localhost")
+    }
+
+    /// Credentials of `node` when it advertises `host`.
+    pub(crate) fn issue_for_host(
+        &self,
+        cluster: &str,
+        node: &ClusterNodeName,
+        host: &str,
+    ) -> TlsConfigBundle {
+        let mut params = CertificateParams::new(vec![host.to_string()])
             .expect("test endpoint SAN should be valid");
         params.subject_alt_names.push(SanType::URI(
             format!("nervix://cluster/{cluster}/node/{node}")
