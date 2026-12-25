@@ -18,10 +18,23 @@ use crate::{
 const ENTRIES_FIELD: &str = "SubmissionRowsPart.incomplete";
 const INVALID_ENTRIES: &str = "consecutive results for distinct rows in order within the batch";
 
-// Account for the outer frame, the reply's tables and vector header, and each entry's table,
-// vector offset, string length, terminator and padding. The largest-allowed-part tests pin the
-// bound against the encoded size.
+/// Space for the session frame, reply tables, and vector header before its row entries.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "session.fbs encodes a SubmissionRowsPart envelope within 256 bytes; the +                  maximum-size part test checks this bound"
+    )
+)]
 const ENVELOPE_BYTES: usize = 256;
+/// Space for the row table, vector offset, string length, terminator, and padding.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the FlatBuffers row outcome layout uses at most 64 bytes of overhead per +                  entry beside its diagnostic; the maximum-size part test checks this bound"
+    )
+)]
 const ENTRY_OVERHEAD_BYTES: usize = 64;
 const _: () = assert!(
     ENVELOPE_BYTES + ENTRY_OVERHEAD_BYTES + MAX_CLIENT_ROW_DETAIL_BYTES
