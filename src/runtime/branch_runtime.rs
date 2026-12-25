@@ -154,7 +154,7 @@ pub(super) struct BranchRuntimeMetrics {
 pub(super) struct PendingMaterializedBatch {
     pub(super) input_relay: RelayName,
     pub(super) batch: Option<RelayRecordBatch>,
-    pub(super) required_wait: Option<AckParkGuard>,
+    pub(super) required_wait: Option<AckRequiredWait>,
 }
 
 pub(super) struct MaterializedBatchWaitContext<'a> {
@@ -179,7 +179,7 @@ pub(super) struct MaterializedDomainHandles<'a> {
 
 impl PendingMaterializedBatch {
     pub(super) fn new(input_relay: RelayName, batch: RelayRecordBatch) -> Self {
-        let required_wait = AckParkGuard::new(batch.acks.iter());
+        let required_wait = AckRequiredWait::new(batch.acks.iter());
         Self {
             input_relay,
             batch: Some(batch),
@@ -820,20 +820,24 @@ impl BranchRuntime {
     /// frozen by a planned move, and, while it is, only once it holds no output it has not
     /// published, since it then has nothing to release and answers the flush at once.
     ///
-    /// Under a key that ended, `held`, the flush releases the rows a reorderer holds, so a branch
-    /// that may not pass them on yet takes the flush once it may.
+    /// In a unit whose state ends, as `course` says, the flush releases the rows a reorderer holds,
+    /// so a branch that may not pass them on yet takes the flush once it may.
     pub(super) fn processor_takes_force_flush(
         &self,
         processor_id: &ModelName,
         ownership_frozen: bool,
-        held: HeldRowOrdering,
+        course: UnitCourse,
     ) -> bool {
         if ownership_frozen {
             return !self.processor_holds_unpublished_output(processor_id);
         }
-        match held {
-            HeldRowOrdering::Continues => true,
-            HeldRowOrdering::Ends => self
+        match course {
+            UnitCourse::RunsOn
+            | UnitCourse::Rests
+            | UnitCourse::Replaced
+            | UnitCourse::HandedOver
+            | UnitCourse::Dropped => true,
+            UnitCourse::Ends => self
                 .processors
                 .get(processor_id)
                 .is_none_or(RelayProcessorNode::may_release_held_rows),
@@ -1218,7 +1222,8 @@ impl BranchRuntime {
         self.dispatch_stream(&output.relay, batch, None).await
     }
 
-    pub(super) async fn tick(&mut self, snapshot: &DomainExecutionSnapshot) {
+    /// Runs the due work of every processor this branch holds, in a unit on `course`.
+    pub(super) async fn tick(&mut self, course: UnitCourse, snapshot: &DomainExecutionSnapshot) {
         if let Err(error) = self.refresh_domain_routing() {
             warn!(error = %format_args!("{error:#}"), "failed to refresh routing for processor tick");
             return;
@@ -1228,7 +1233,7 @@ impl BranchRuntime {
             let Some(mut processor) = self.processors.remove(&processor_id) else {
                 continue;
             };
-            processor.tick(self, snapshot).await;
+            processor.tick(self, course, snapshot).await;
             self.processors.insert(processor_id, processor);
         }
     }
@@ -1240,6 +1245,7 @@ impl BranchRuntime {
     pub(super) async fn tick_processor(
         &mut self,
         processor: Option<&mut RelayProcessorNode>,
+        course: UnitCourse,
         snapshot: &DomainExecutionSnapshot,
     ) {
         if let Err(error) = self.refresh_domain_routing() {
@@ -1249,15 +1255,16 @@ impl BranchRuntime {
         let Some(processor) = processor else {
             return;
         };
-        processor.tick(self, snapshot).await;
+        processor.tick(self, course, snapshot).await;
     }
 
-    /// Publishes everything this branch's processors hold back. Under a key that ended with this
-    /// branch's unit, `held`, a reorderer first releases the rows it holds in that key's order,
-    /// since nothing will release them in its order later.
+    /// Publishes everything this branch's processors hold back, except what a unit on `course`
+    /// leaves to whoever goes on from its state. In a unit whose state ends, a reorderer first
+    /// releases the rows it holds in the order of the key that admitted them, since nothing will
+    /// release them in that order later.
     pub(super) async fn force_flush(
         &mut self,
-        held: HeldRowOrdering,
+        course: UnitCourse,
         snapshot: &DomainExecutionSnapshot,
     ) {
         if let Err(error) = self.refresh_domain_routing() {
@@ -1274,11 +1281,11 @@ impl BranchRuntime {
             let Some(mut processor) = self.processors.remove(&processor_id) else {
                 continue;
             };
-            if held == HeldRowOrdering::Ends {
+            if course == UnitCourse::Ends {
                 processor.refresh(&routing);
                 processor.release_held_rows(self, snapshot.now()).await;
             }
-            self.flush_processor(&mut processor, &routing, snapshot)
+            self.flush_processor(&mut processor, course, &routing, snapshot)
                 .await;
             self.processors.insert(processor_id, processor);
         }
@@ -1286,14 +1293,14 @@ impl BranchRuntime {
 
     /// Publishes everything `processor` holds back for a force flush, as [`Self::force_flush`]
     /// does for every processor this branch holds, after retrying the messages it parked on
-    /// materialized state whose dependency may have arrived since, and, under a key that ended,
-    /// after releasing what it holds in that key's order. The caller took `processor`, the
+    /// materialized state whose dependency may have arrived since, and, in a unit whose state ends,
+    /// after releasing what it holds in the order it admitted it under. The caller took `processor`, the
     /// processor this branch holds if it holds one, out of this branch for the event and puts it
     /// back once it ends, so an event the caller drops leaves the processor with the caller.
     pub(super) async fn force_flush_processor(
         &mut self,
         processor: Option<&mut RelayProcessorNode>,
-        held: HeldRowOrdering,
+        course: UnitCourse,
         snapshot: &DomainExecutionSnapshot,
     ) {
         if let Err(error) = self.refresh_domain_routing() {
@@ -1310,11 +1317,12 @@ impl BranchRuntime {
             self.routing_snapshot.as_ref().cloned().verified(
                 "the routing refresh above returned unless it installed a current snapshot",
             );
-        if held == HeldRowOrdering::Ends {
+        if course == UnitCourse::Ends {
             processor.refresh(&routing);
             processor.release_held_rows(self, snapshot.now()).await;
         }
-        self.flush_processor(processor, &routing, snapshot).await;
+        self.flush_processor(processor, course, &routing, snapshot)
+            .await;
     }
 
     /// Releases every row `processor` holds in the order of the key that admitted it, because that
@@ -1344,21 +1352,29 @@ impl BranchRuntime {
     async fn flush_processor(
         &mut self,
         processor: &mut RelayProcessorNode,
+        course: UnitCourse,
         routing: &DomainRoutingSnapshot,
         snapshot: &DomainExecutionSnapshot,
     ) {
         let now = snapshot.now();
         processor.flush_all_collected_inputs(self).await;
-        processor.flush_guest_buffers(self, now).await;
+        // A move asks the guest to flush before it copies the guest's state, and that copy is the
+        // guest's last word: what another callback did would be lost to the guest that goes on from
+        // it. Only a guest that ran since its last flush can still hold rows nobody else has, as when
+        // its unit is taken over without a drain, and it is asked once more.
+        if course != UnitCourse::HandedOver || processor.operation.guest_ran_since_its_flush() {
+            processor.flush_guest_buffers(self, now).await;
+        }
         processor.refresh(routing);
         processor.flush_route_buffers(self, now).await;
-        processor.tick(self, snapshot).await;
+        processor.tick(self, course, snapshot).await;
     }
 
-    pub(super) fn next_deadline(&self) -> Option<Timestamp> {
+    /// The next time a processor of this branch acts on its own, in a unit on `course`.
+    pub(super) fn next_deadline(&self, course: UnitCourse) -> Option<Timestamp> {
         self.processors
             .values()
-            .filter_map(RelayProcessorNode::next_deadline)
+            .filter_map(|processor| processor.next_deadline(course))
             .min()
     }
 
@@ -1534,7 +1550,7 @@ impl BranchExecutionRuntime {
             // The root relay holds the batch now, or the dispatch refused it, so the node no longer
             // holds it as hand-over work.
             drop(work);
-            branch.next_deadline()
+            branch.next_deadline(UnitCourse::RunsOn)
         }));
         lanes.active.insert(key.clone());
         if !enforced {
@@ -2825,15 +2841,17 @@ pub(super) async fn tick_due_entrypoint_branches(
     instances: &EntrypointBranches,
 ) -> Option<Timestamp> {
     let mut next = None;
+    // An entry point's branches belong to no processor unit, so nothing goes on from their state.
+    let course = UnitCourse::RunsOn;
     for instance in instances.states() {
         let mut branch = instance.lock().await;
         if branch
-            .next_deadline()
+            .next_deadline(course)
             .is_some_and(|deadline| deadline <= snapshot.now())
         {
-            branch.tick(snapshot).await;
+            branch.tick(course, snapshot).await;
         }
-        record_next_entrypoint_branch_deadline(&mut next, branch.next_deadline());
+        record_next_entrypoint_branch_deadline(&mut next, branch.next_deadline(course));
     }
     next
 }

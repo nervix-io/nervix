@@ -164,6 +164,15 @@ pub enum BranchOwnershipRequest {
         request: CommandExecutionReference,
         outcome: WasmStateRecoveryOutcome,
     },
+    /// A follower asks whether the table it holds is still the owner's. Its node may have been out
+    /// of reach, or stood still, without noticing, so it cannot tell by itself. The owner answers
+    /// once the follower holds its present table, which it sends first to one that missed a change.
+    ConfirmTable {
+        subject: BranchPartitionSubject,
+        /// What the follower holds of the owner's table. One that lost the table it had confirmed,
+        /// as a restarted node has, names none, and the owner could not know that otherwise.
+        held: HeldBranchTable,
+    },
 }
 
 /// What a partition's owner tells one follower. The placements and activity reports that wait for
@@ -212,8 +221,9 @@ pub enum BranchExchangeRefusal {
     Operation(RemoteOperationFailure),
 }
 
-/// The table a follower holds once it took an owner's news. It names what the follower has rather
-/// than what it was sent, so an owner that reads another revision here knows what is missing.
+/// The table a follower holds, as it answers an owner's news and as it asks whether that table is
+/// still the owner's. It names what the follower has rather than what it was sent, so an owner that
+/// reads another revision here knows what is missing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Serialize, Deserialize)]
 pub struct HeldBranchTable {
     /// The revision of the asking owner's table, absent when the follower holds none of it.
@@ -243,6 +253,8 @@ pub enum BranchOwnershipAnswer {
     },
     Withdrawn,
     Reported,
+    /// The follower that asked holds the table the owner had when it answered.
+    TableConfirmed,
     Table {
         version: u64,
         total: u64,
@@ -495,6 +507,12 @@ mod properties {
                 request: self.reset(),
                 outcome: self.outcome(),
             });
+            for version in [Some(self.revision), None] {
+                requests.push(BranchOwnershipRequest::ConfirmTable {
+                    subject: self.subject(),
+                    held: HeldBranchTable { version },
+                });
+            }
             requests
         }
 
@@ -564,6 +582,9 @@ mod properties {
                 },
                 BranchOwnershipResponse {
                     result: Ok(BranchOwnershipAnswer::Reported),
+                },
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::TableConfirmed),
                 },
                 BranchOwnershipResponse {
                     result: Ok(BranchOwnershipAnswer::Table {

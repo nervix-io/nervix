@@ -105,6 +105,26 @@ async fn send(orders: &ProcessorFeed, key: &Option<BranchKey>, value: i64) -> Ac
     source
 }
 
+/// Waits until the branch of `key` let go of its input, as it does when it finds a batch while the
+/// table does not name the branch's lifetime.
+async fn until_it_lets_go(unit: &SteppedUnit, key: &Option<BranchKey>) {
+    timeout(WAIT, async {
+        loop {
+            let slot = unit
+                .parts
+                .get(key)
+                .assured("nothing removes the branch from the unit");
+            let task = slot.live().assured("no step changes the branch");
+            if task.has_let_go() {
+                return;
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .assured("the branch lets go of a batch that is not of its lifetime");
+}
+
 /// Waits until `tenant`'s branch took a batch, answers the batch as done, and returns its value.
 async fn next_taken(tenant: &mut TestTenant) -> i64 {
     let taken = timeout(WAIT, tenant.took.recv())
@@ -133,21 +153,7 @@ async fn a_branch_that_let_go_reads_on_once_its_lifetime_is_named_again() {
 
     partition.publish(2, [(tenant("acme"), 1, BranchDecisionKind::Drain)]);
     let second = send(&orders, &acme.key, 2).await;
-    timeout(WAIT, async {
-        loop {
-            let slot = unit
-                .parts
-                .get(&acme.key)
-                .assured("nothing removes the branch from the unit");
-            let task = slot.live().assured("no step changes the branch");
-            if task.has_let_go() {
-                return;
-            }
-            sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .assured("the branch lets go once the table no longer names its lifetime");
+    until_it_lets_go(&unit, &acme.key).await;
     assert_eq!(orders.unread(), 1, "the batch waits with the unit");
 
     partition.replace(3, [(tenant("acme"), 1)]);
@@ -209,6 +215,75 @@ async fn a_batch_of_a_released_keys_next_lifetime_waits_until_the_released_one_l
     unit.look_again().await;
     assert_eq!(source_answer(source).await, AckOutcome::Ack);
     assert_eq!(table.holds(&acme), Some(2));
+}
+
+/// The owner of the key's partition began a later lifetime of the key while the unit still runs the
+/// key's branch of an earlier one. That branch can have a result left to send, so the unit stops it as
+/// a step beside whatever else it answers. The batch of the later lifetime keeps its place in the relay
+/// until the step has ended, and then begins the branch of its own lifetime.
+#[nervix_primitives::test]
+async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_one_stops() {
+    let mut table = TableUnit::naming([("acme", 2)]);
+    let mut acme = TestTenant::enter(&mut table.unit, "acme", 1, long_ago());
+    let (found, source) = table.finds(&acme.key).await;
+    assert!(matches!(table.unit.attend(&found), Attention::Settled));
+    until_it_lets_go(&table.unit, &acme.key).await;
+
+    let unit = &mut table.unit;
+    let found = unit
+        .found()
+        .assured("the branch leaves a batch of another lifetime with the unit");
+    assert!(matches!(unit.attend(&found), Attention::Unopened));
+    let mut opening = unit.open(found);
+    let learned = opening.progress().await;
+    let OpeningTurn::Superseded(found) = unit.go_on(opening, learned).await else {
+        panic!("the unit holds another lifetime than the one the table names");
+    };
+
+    begin_owner_removals(
+        &unit.context,
+        &unit.template,
+        [found.key.clone()],
+        &mut unit.parts,
+        &mut unit.steps,
+    );
+    assert!(
+        unit.steps.branch_step_runs(),
+        "the unit stops the branch beside its other work"
+    );
+    let told = timeout(WAIT, &mut acme.told_to_stop)
+        .await
+        .assured("the step tells the branch to stop at once")
+        .assured("the branch reports being told to stop");
+    assert!(
+        matches!(told, ProcessorBranchStopMode::Evict),
+        "the branch may send the results it left: {told:?}"
+    );
+    assert!(matches!(unit.attend(&found), Attention::Settled));
+    assert_eq!(
+        table.orders.unread(),
+        1,
+        "the batch waits as long as the branch is stopping"
+    );
+
+    acme.take_its_end()
+        .send(())
+        .assured("the branch waits to end");
+    let Some(StepDone::Stopped(stopped)) = timeout(WAIT, unit.steps.next_done())
+        .await
+        .assured("the step ends once the branch has ended")
+    else {
+        panic!("the removal of a branch reports that it stopped");
+    };
+    finish_branch_stops(&unit.context, &unit.template, &mut unit.parts, stopped);
+    assert!(
+        acme.took.recv().await.is_none(),
+        "the earlier lifetime ended without taking the batch"
+    );
+
+    unit.look_again().await;
+    assert_eq!(source_answer(source).await, AckOutcome::Ack);
+    assert_eq!(table.holds(&acme.key), Some(2));
 }
 
 /// Gives `unit` the state it released of acme's branch, which ran here in its first lifetime.

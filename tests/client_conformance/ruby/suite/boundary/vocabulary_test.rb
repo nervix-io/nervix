@@ -23,6 +23,7 @@ module RubySuite
           NX::InspectionColumnScope::BRANCH => 2,
           NX::InspectionColumnScope::STATE => 3,
           NX::InspectionColumnScope::ORDERING_KEY => 4,
+          NX::InspectionColumnScope::CORRELATION_KEY => 5,
         },
         NX::InspectionStage => {
           NX::InspectionStage::LIVE => 1,
@@ -69,6 +70,7 @@ module RubySuite
         },
         NX::StateChangeOperation => {
           NX::StateChangeOperation::DELETE => 1,
+          NX::StateChangeOperation::UPDATE => 2,
         },
         NX::PartitionChangeOutcome => {
           NX::PartitionChangeOutcome::APPLIED => 1,
@@ -85,6 +87,7 @@ module RubySuite
           NX::StateChangeFailure::ROWS_TOO_LARGE => 2,
           NX::StateChangeFailure::INTERRUPTED => 3,
           NX::StateChangeFailure::REFUSED => 4,
+          NX::StateChangeFailure::ASSIGNMENT_FAILED => 5,
         },
         NX::FailureKind => {
           NX::FailureKind::INVALID_ARGUMENT => 1,

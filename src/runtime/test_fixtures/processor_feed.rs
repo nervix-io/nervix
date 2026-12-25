@@ -100,6 +100,14 @@ impl ProcessorFeed {
         }
     }
 
+    /// Has the node run the relay, so a hold or a drain on the node finds it by its name.
+    pub(in crate::runtime) fn run_on_node(&self) {
+        self.runtime.inner.relay_boundary_fanouts.insert(
+            DomainNodeRef::node_in(self.domain.clone(), ModelKind::Relay, self.relay.clone()),
+            self.services.fanout.clone(),
+        );
+    }
+
     /// Registers the unit `owner` as an attached reader of the relay whose branches read for
     /// themselves, and returns the input to start the unit with.
     pub(in crate::runtime) fn input(&self, owner: &NodeUnitRef) -> (RelayName, RelayBranchReaders) {

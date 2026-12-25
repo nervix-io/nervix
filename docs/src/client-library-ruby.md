@@ -96,8 +96,8 @@ including the disposition, message, diagnostics and execution reference. A serve
 
 An exception does not roll back an admitted command. Keep its `Execution` and execute that same
 object again to recover the outcome under the same identity. Preparing again would create another
-command. A `DELETE ... STATE` keeps no outcome, and executing it again deletes again: see [Read What
-A State Change Did](#read-what-a-state-change-did).
+command. A `DELETE ... STATE` or `UPDATE ... STATE` keeps no outcome, and executing it again changes
+rows again: see [Read What A State Change Did](#read-what-a-state-change-did).
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/commands_test.rb:recover}}
@@ -180,10 +180,11 @@ Reports](client-session-protocol.md#drop-and-stop-reports)).
 
 ### Read What A State Change Did
 
-`outcome.state_change` holds a `StateChangeReport` after a `DELETE ... STATE <table>` that began,
-also when it was cancelled or failed on part of the table, and is `nil` otherwise. The disposition is
-`COMPLETED` only when every partition was changed as asked; otherwise it is `FAILED`, and what the
-report counts as changed stays changed. Each `PartitionStateChange` has its `partition`, or `nil` for
+`outcome.state_change` holds a `StateChangeReport` after a `DELETE ... STATE <table>` or `UPDATE ...
+STATE <table>` that began, also when it was cancelled or failed on part of the table, and is `nil`
+otherwise. The disposition is `COMPLETED` only when every partition was changed as asked; otherwise it
+is `FAILED`, and what the report counts as changed stays changed. Its `operation` says which of the two
+statements it was. Each `PartitionStateChange` has its `partition`, or `nil` for
 a graph node that runs as one unit, how many branches the statement examined and changed, how many
 rows it changed, how many it left alone because a message that brought them is still in flight, and
 its `outcome` with the `cancellation` or the `failure` behind it. `failed_branches` names at most a
@@ -192,11 +193,16 @@ hundred branches by fingerprint, each with a `StateChangeFailure` constant, and
 The report outlives the outcome.
 
 A token, a deadline or a Ruby interrupt ends only your wait. The statement goes on, and the session's
-next command waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed.
-The cluster keeps no outcome of it: executing the same `Execution` again deletes the rows that match
-then, and a `SHOW` with the same condition lists what is left. A statement that meets a stopped
-domain or a partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where
-that must end.
+next command waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed. A
+statement that meets a stopped domain or a partition whose node is gone waits for it, so write a
+`CANCEL AFTER <duration>` where that must end.
+
+The cluster keeps no outcome of it, so executing the same `Execution` again runs the statement again
+on the rows that match then. After a `DELETE`, a `SHOW` with the same condition lists what is left.
+After an `UPDATE`, a `SHOW` of the table lists the values its rows have. Look there before you execute
+an `UPDATE` again: a second `SET quota = state.quota + 1` raises a quota twice. For the same reason the
+gem never sends one again by itself, and an `UPDATE` whose session was lost raises
+`UncertainOutcomeError`.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/command_reports_test.rb:state_change}}
@@ -249,6 +255,15 @@ keeps its key schema's field name even when the held row has a field of the same
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:ordering_key}}
+```
+
+A correlator's `left` and `right` tables end with the key each waiting record waits under, in
+columns of scope `InspectionColumnScope::CORRELATION_KEY`. Their `display_name` is `correlation_key.<field>`, kept apart
+from the record's own `state.<field>` columns in the same way, and a `WHERE` condition reads them
+the same way. See [Inspect Pending Records](processors.md#inspect-pending-records).
+
+```ruby
+{{#include ../../tests/client_conformance/ruby/suite/cluster/inspection_test.rb:correlation_key}}
 ```
 
 

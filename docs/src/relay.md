@@ -214,7 +214,20 @@ state, its inferencer's declared state and its materialized row. A direct materi
 claims every row the partitions of the previous count hold for it as soon as it starts, since a row
 is read far more often than it is written. A record that a `REQUIRED WAIT` dependency held in the old partition
 when the key moved is refused, and its source sends it again to the key's new partition. A key that
-never reappears expires by the branch's TTL, and everything a partition holds for it leaves with it. A materialized read of a
+never reappears expires by the branch's TTL, and everything a partition holds for it leaves with it.
+
+A key can stay in use although none of its records reaches one of its processors, for example
+because a filter in front of that processor drops them all. Such a key does not expire, so its old
+partition hands it over without waiting for a record. It does so once the keys nobody uses had the
+time to expire: one `TTL` after the change plus up to two branch expiration scans. Say `by_tenant`
+goes from 4 to 8 partitions with `TTL 10s`, and `acme` sends only records the filter drops. About
+ten seconds later `acme`'s deduplicator keys move to its new partition, and the change can end. The
+next `acme` record that passes the filter finds them there. The old partitions on one node hand over
+one key of the domain at a time, and a key whose record already waits does not queue behind them.
+With an inherited count nobody knows a key's new partition before a record shows it, so there the
+key is handed over from the first scan after such a record on, without the wait for the `TTL`.
+
+A materialized read of a
 key that may still lie in its old partition reads the old partition when the new one has no row, so
 `REQUIRED SKIP` and defaults apply only to a row that exists in neither. The rows a reorderer holds
 do not move with their key: the change cuts them, as [Held Rows When A Node Is
@@ -224,13 +237,13 @@ Inherited transitions locate retained keys and materialized rows on demand by th
 origins and epochs. They retain holding units across subsequent topology changes and select the
 newest installed copy before reading or resuming a key.
 
-`DELETE ... STATE` changes a key once, in whichever partition holds its state when the statement
-reaches it. The statement asks the partitions that still hold moving keys first and the partitions
-the keys belong in after them, and waits for a key that is being handed over. Where a producer
-places the keys, two partitions can each keep rows of one key, and the statement changes both. [While
-The Partition Count Changes](state-inspection.md#while-the-partition-count-changes) describes the
-order. A statement that was already running when the partition count changes ends as cancelled
-instead.
+`DELETE ... STATE` and `UPDATE ... STATE` change a key once, in whichever partition holds its state
+when the statement reaches it. The statement asks the partitions that still hold moving keys first
+and the partitions the keys belong in after them, and waits for a key that is being handed over.
+Where a producer places the keys, two partitions can each keep rows of one key, and the statement
+changes both. [While The Partition Count
+Changes](state-inspection.md#while-the-partition-count-changes) describes the order. A statement that
+was already running when the partition count changes ends as cancelled instead.
 
 `SHOW DEDUPLICATOR ... STATE` and `SHOW WINDOW PROCESSOR ... STATE` list a moving key under
 exactly one partition: its holder until the claimant installs the key, and the claimant from then
@@ -497,6 +510,9 @@ Expiration semantics:
   upstream delivery holds a branch's input back for longer than the TTL, the parametrizer partition
   removes the branch at its next scan, every relay and processor that holds a part of the branch
   releases it, and a window processor drops the rows it retained for that branch
+- an alteration that rebuilds the domain lets its window and WASM processors
+  [rest](data-plane-concurrency.md#a-paused-domain-at-rest) for a moment, and no branch is removed
+  during that time. A window whose result fell due meanwhile sends it before its branch goes
 - the parametrizer partition makes one expiry and capacity decision for every part of its branch.
   Entry points, relays, processors and generators follow its table and release their parts when it
   removes the branch. A relay that releases a branch's part ends only its own channels for the key,
@@ -551,6 +567,9 @@ Current semantics:
   branch's materialized entry and replicates that deletion
 - [`DELETE RELAY ... MATERIALIZED STATE record`](#delete-materialized-records) deletes entries while
   their branches live on, and the next record of a branch creates its entry again
+- [`UPDATE RELAY ... MATERIALIZED STATE record`](#correct-a-materialized-record) corrects fields of
+  entries in place, each of which keeps its timestamp and watermarks, so the next newer record
+  replaces it
 
 Because watermark and timestamp metadata travel alongside rows inside relay batches, batching does not change `LAST BY TIMESTAMP` semantics. Materialized state still compares records using the preserved runtime metadata for each row.
 
@@ -663,7 +682,8 @@ metrics as unavailable.
 ### Delete Materialized Records
 
 A wrong record stays the relay's newest record of its branch until the source sends a newer one.
-Delete it to take it away at once:
+Delete it to take it away at once, or [correct it](#correct-a-materialized-record) where only some of
+its values are wrong:
 
 ```plexus
 DELETE RELAY events MATERIALIZED STATE record WHERE branch.tenant = 'alpha';
@@ -691,6 +711,45 @@ state with the next snapshot, so a record can come back when the node that ran t
 before that. [Changing State](state-inspection.md#changing-state) describes this, alterations and
 moves that meet the statement, and the complete reply. The statement cannot be part of a `BEGIN ...
 COMMIT` transaction.
+
+### Correct A Materialized Record
+
+One wrong value does not have to cost the whole record. Say the newest profile of tenant `alpha` has
+`enabled = true` by mistake. Correct the field where it is:
+
+```plexus
+UPDATE RELAY profiles MATERIALIZED STATE record SET enabled = false WHERE branch.tenant = 'alpha';
+```
+
+Every graph node that reads the record sees `enabled = false` from its next batch on, and the other
+fields and the other branches stay as they are. The record keeps its timestamp and its ingestion
+watermarks, so the source stays the authority: its next newer record for `alpha` replaces the
+corrected one, and an older one does not.
+
+Nothing passes through the relay. Its consumers and subscriptions receive no message for the
+correction, and no message that waits for a record of the branch is released, because the branch had
+one already.
+
+A value may read the record's own fields as `state.<field>`, the branch key as `branch.<field>`, and
+constants. The assignments run in their written order, so `note` below names the doubled quota:
+
+```plexus
+UPDATE RELAY profiles MATERIALIZED STATE record
+  SET quota = state.quota * 2, note = concat(branch.tenant, ': ', CAST::<STRING>(state.quota))
+  WHERE state.quota < 100;
+```
+
+Types, `OPTIONAL` and `SENSITIVE` fields follow the rules of a route's `SET`, so a value read from a
+sensitive field needs `leak_sensitive(...)` to reach a field that is not. A field of the branch key
+and the watermarks cannot be set. All of this is checked before any record changes. If an expression
+fails on one record, such as a division by zero, that record stays as it is, the reply names its
+branch by fingerprint, and the other branches are corrected. [What A `SET` List
+Writes](state-inspection.md#what-a-set-list-writes) has the complete rules.
+
+In everything else the statement works as [`DELETE`](#delete-materialized-records) does: the
+condition, the reply with one line for each partition, the waits, the three ways to end it early, and
+no place in a transaction. A correction that was not saved yet goes with the node that ran the
+partition when that node is lost.
 
 ### Describe A Relay's State
 

@@ -484,7 +484,7 @@ impl SessionServiceImpl {
                     parametrized,
                     branch: &branch_fields,
                     state: &state_fields,
-                    ordering_key: &[],
+                    key: None,
                 },
                 udf_signatures,
             )?;
@@ -500,7 +500,7 @@ impl SessionServiceImpl {
         };
         let lookup = plan_direct_lookup(where_clause, parametrization, moving_partitions.is_some());
         let selection = lookup.owner_selection(parametrized);
-        let columns = state_table_columns(parametrized, &branch_fields, &state_fields, &[]);
+        let columns = state_table_columns(parametrized, &branch_fields, &state_fields, None);
         let limits = self.inner.session_limits;
         let settings = self.inner.runtime.state_inspection_settings();
         let rows = match page {
@@ -973,7 +973,7 @@ impl SessionServiceImpl {
                     parametrized,
                     branch: &branch_fields,
                     state: &state_fields,
-                    ordering_key: &[],
+                    key: None,
                 },
                 udfs.as_ref(),
             )

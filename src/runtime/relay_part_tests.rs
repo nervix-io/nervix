@@ -720,9 +720,14 @@ fn relay_part_cost() {
     let allocated = tikv_jemalloc_ctl::thread::allocatedp::read().expect("server uses jemalloc");
     let deallocated =
         tikv_jemalloc_ctl::thread::deallocatedp::read().expect("server uses jemalloc");
+    let read_counter = |counter: tikv_jemalloc_ctl::thread::ThreadLocal<u64>| {
+        // SAFETY: Only the two counters acquired by this synchronous test are read on its own
+        // thread, before that thread starts cleanup.
+        unsafe { counter.get() }
+    };
     for sample in 0..5 {
         let mut timings = Vec::with_capacity(10_000);
-        let before = allocated.get();
+        let before = read_counter(allocated);
         let whole = Instant::now();
         for _ in 0..10_000 {
             let start = Instant::now();
@@ -730,7 +735,7 @@ fn relay_part_cost() {
             timings.push(start.elapsed().as_nanos());
         }
         let elapsed = whole.elapsed();
-        let bytes = allocated.get() - before;
+        let bytes = read_counter(allocated) - before;
         timings.sort_unstable();
         println!(
             "relay-part-way sample={sample} operations=10000 ns_per_operation={} p50_ns={} \
@@ -746,8 +751,8 @@ fn relay_part_cost() {
         );
     }
     drop(retained);
-    let allocated_before = allocated.get();
-    let freed_before = deallocated.get();
+    let allocated_before = read_counter(allocated);
+    let freed_before = read_counter(deallocated);
     let start = Instant::now();
     for incarnation in 0..10_000 {
         let part = part_of(&unit, "acme", incarnation, None);
@@ -758,7 +763,7 @@ fn relay_part_cost() {
     println!(
         "relay-part-churn cycles=10000 ns_per_cycle={} allocated_bytes={} deallocated_bytes={}",
         start.elapsed().as_nanos() / 10_000,
-        allocated.get() - allocated_before,
-        deallocated.get() - freed_before
+        read_counter(allocated) - allocated_before,
+        read_counter(deallocated) - freed_before
     );
 }

@@ -14,9 +14,9 @@
 )]
 
 use nervix_models::{
-    FieldName, FieldScope, IngestorMetadataType, NODE_SCOPE, NodeSelectorField, ORDERING_KEY_SCOPE,
-    ProcessorStateSection, ReordererName, StateChangeOperation, StateInspectedProcessor,
-    StateTable, StateTableTarget,
+    FieldName, FieldScope, IngestorMetadataType, NODE_SCOPE, NodeSelectorField,
+    ProcessorStateSection, StateChangeOperation, StateInspectedProcessor, StateTable,
+    StateTableKeyScope, StateTableTarget,
 };
 use strum::IntoEnumIterator as _;
 
@@ -33,6 +33,8 @@ struct StateTableStatement {
     table: Option<FieldName>,
     /// What the statement does to the table's rows; nothing for a read.
     change: Option<StateChangeOperation>,
+    /// Whether the cursor is inside the `SET` list of an update.
+    assigning: bool,
 }
 
 impl StateTableStatement {
@@ -45,13 +47,15 @@ impl StateTableStatement {
                 target,
                 table,
                 change: None,
+                assigning: false,
             });
         }
-        let (target, table) = crate::delete_state::state_table_head(tokens)?;
+        let change = crate::change_state::written_change(tokens)?;
         Some(Self {
-            target,
-            table,
-            change: Some(StateChangeOperation::Delete),
+            target: change.target,
+            table: change.table,
+            change: Some(change.operation),
+            assigning: change.assigning,
         })
     }
 
@@ -64,13 +68,27 @@ impl StateTableStatement {
             .state_tables()
             .filter(move |table| change.is_none_or(|operation| table.accepts(operation)))
     }
+
+    /// The fields a `SET` list can write into a row of the named table, or nothing for a table no
+    /// update accepts.
+    fn assigned_fields(&self) -> Option<SemanticReference> {
+        let named = self.table.as_ref()?;
+        let table = self.tables().find(|table| table.name() == named.as_str())?;
+        match (&self.target, table) {
+            (StateTableTarget::MaterializedRelay(relay), StateTable::Record) => {
+                Some(SemanticReference::RelayField(relay.clone()))
+            }
+            (StateTableTarget::MaterializedRelay(_), StateTable::Section(_))
+            | (StateTableTarget::Processor(_), _) => None,
+        }
+    }
 }
 
 /// One immutable statement prefix, with the ingestor head its composed grammar recognizes.
 pub(super) struct ExpressionCompletion<'a> {
     tokens: &'a [Token],
     ingestor: Option<IngestorEntityKind>,
-    /// The key construction the cursor is inside, of a deduplicator or a reorderer.
+    /// The key construction the cursor is inside, of a deduplicator, a reorderer or a correlator side.
     processor_key: Option<crate::parser_support::ProcessorKeyCompletion>,
     state_table: Option<StateTableStatement>,
 }
@@ -80,10 +98,21 @@ impl<'a> ExpressionCompletion<'a> {
         Self {
             tokens,
             ingestor: ingestor_source_kind(tokens),
-            processor_key: crate::deduplicator::key_completion(tokens)
-                .or_else(|| crate::reorderer::key_completion(tokens)),
+            processor_key: Self::processor_key(tokens),
             state_table: StateTableStatement::begun_by(tokens),
         }
+    }
+
+    /// The key construction the cursor is inside: a deduplicator's, a reorderer's or a
+    /// correlator side's, whichever statement the tokens write.
+    fn processor_key(tokens: &[Token]) -> Option<crate::parser_support::ProcessorKeyCompletion> {
+        if let Some(key) = crate::deduplicator::key_completion(tokens) {
+            return Some(key);
+        }
+        if let Some(key) = crate::reorderer::key_completion(tokens) {
+            return Some(key);
+        }
+        crate::correlator::key_completion::key_completion(tokens)
     }
 
     /// Whether the expression being written selects cluster nodes: a `SHOW NODES` filter or a
@@ -129,21 +158,32 @@ impl<'a> ExpressionCompletion<'a> {
         Some(expectations)
     }
 
-    /// The reorderer whose `pending` table the statement filters: the one table whose rows carry
-    /// the `ordering_key` scope.
-    fn ordered_rows(&self) -> Option<&ReordererName> {
+    /// The key the rows of the filtered table carry after their `state` columns, and where its
+    /// fields come from: a reorderer's `pending` rows carry their ordering key, and a correlator's
+    /// `left` and `right` records the key they wait under.
+    fn keyed_table(&self) -> Option<(StateTableKeyScope, SemanticReference)> {
         let Some(StateTableStatement {
-            target: StateTableTarget::Processor(StateInspectedProcessor::Reorderer(reorderer)),
+            target: StateTableTarget::Processor(processor),
             table: Some(table),
             ..
         }) = &self.state_table
         else {
             return None;
         };
-        match ProcessorStateSection::from_table_name(ModelKind::Reorderer, table.as_str()) {
-            Some(ProcessorStateSection::Pending) => Some(reorderer),
-            _ => None,
-        }
+        let scope = ProcessorStateSection::from_table_name(processor.model_kind(), table.as_str())?
+            .key_scope()?;
+        let fields = match processor {
+            StateInspectedProcessor::Reorderer(reorderer) => {
+                SemanticReference::StateTableOrderingKeyField(reorderer.clone())
+            }
+            StateInspectedProcessor::Correlator(correlator) => {
+                SemanticReference::StateTableCorrelationKeyField(correlator.clone())
+            }
+            StateInspectedProcessor::Inferencer(_)
+            | StateInspectedProcessor::Deduplicator(_)
+            | StateInspectedProcessor::WindowProcessor(_) => return None,
+        };
+        Some((scope, fields))
     }
 
     fn state_tables(&self) -> Vec<CompletionExpectation> {
@@ -165,19 +205,25 @@ impl<'a> ExpressionCompletion<'a> {
                 )),
             ];
         }
-        if self.state_table.is_some() {
-            let mut scopes = vec![
-                CompletionExpectation::Literal("partition".to_string()),
-                CompletionExpectation::Literal("branch.".to_string()),
-                CompletionExpectation::Literal("state.".to_string()),
-            ];
-            if self.ordered_rows().is_some() {
-                scopes.push(CompletionExpectation::Literal(format!(
-                    "{ORDERING_KEY_SCOPE}."
-                )));
+        if let Some(statement) = &self.state_table {
+            let mut scopes = Vec::new();
+            // A `SET` list writes into a row, so it reads the row and its branch. Which partition
+            // runs the branch only a condition asks.
+            if !statement.assigning {
+                scopes.push(CompletionExpectation::Literal("partition".to_string()));
             }
+            scopes.push(CompletionExpectation::Literal("branch.".to_string()));
+            scopes.push(CompletionExpectation::Literal("state.".to_string()));
+            if let Some((key, _)) = self.keyed_table() {
+                scopes.push(CompletionExpectation::Literal(format!("{}.", key.name())));
+            }
+            let functions = if statement.assigning {
+                BuiltinFunctionScope::StateRowValue
+            } else {
+                BuiltinFunctionScope::Ordinary
+            };
             scopes.push(CompletionExpectation::Semantic(
-                SemanticReference::BuiltinFunction(BuiltinFunctionScope::Ordinary),
+                SemanticReference::BuiltinFunction(functions),
             ));
             return scopes;
         }
@@ -248,12 +294,19 @@ impl<'a> ExpressionCompletion<'a> {
                         Token::Word(Word::KnownWord { raw, .. } | Word::UnknownWord(raw)),
                         Token::Dot,
                     ],
-                ) if crate::semantic_program::named_scope(raw) == Some(FieldScope::OrderingKey) => {
-                    match self.ordered_rows() {
-                        Some(reorderer) => vec![CompletionExpectation::Semantic(
-                            SemanticReference::StateTableOrderingKeyField(reorderer.clone()),
-                        )],
-                        None => Vec::new(),
+                ) if matches!(
+                    crate::semantic_program::named_scope(raw),
+                    Some(FieldScope::OrderingKey | FieldScope::CorrelationKey)
+                ) =>
+                {
+                    match self.keyed_table() {
+                        Some((key, fields))
+                            if crate::semantic_program::named_scope(raw)
+                                == Some(key.field_scope()) =>
+                        {
+                            vec![CompletionExpectation::Semantic(fields)]
+                        }
+                        Some(_) | None => Vec::new(),
                     }
                 }
                 _ => Vec::new(),
@@ -261,15 +314,9 @@ impl<'a> ExpressionCompletion<'a> {
         }
         if let Some(key) = &self.processor_key {
             return match scope {
-                Some(
-                    [
-                        Token::Word(Word::KnownWord {
-                            iden: Keyword::Input,
-                            ..
-                        }),
-                        Token::Dot,
-                    ],
-                ) => {
+                Some([Token::Word(Word::KnownWord { iden, .. }), Token::Dot])
+                    if *iden == key.scope =>
+                {
                     vec![CompletionExpectation::Semantic(key.input.clone())]
                 }
                 Some(
@@ -358,6 +405,13 @@ impl<'a> ExpressionCompletion<'a> {
     }
 
     fn targets(&self) -> Vec<CompletionExpectation> {
+        if let Some(statement) = &self.state_table {
+            return statement
+                .assigned_fields()
+                .into_iter()
+                .map(CompletionExpectation::Semantic)
+                .collect();
+        }
         if let Some(key) = &self.processor_key {
             return vec![CompletionExpectation::Semantic(
                 SemanticReference::SchemaField(key.schema.clone()),

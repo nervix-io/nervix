@@ -31,6 +31,7 @@ use super::{
     },
     ingestor_start::RetiringIngestorInput,
     partition_claims::UnitPartitionTransition,
+    swap_stops::UpstreamStops,
     *,
 };
 
@@ -542,6 +543,7 @@ impl Runtime {
         let step = journal.record(IngestorSwap::new(ingestor.clone()));
         for unit in self.running_ingestor_units(domain, &ingestor) {
             nervix_primitives::task::consume_budget().await;
+            self.keep_ingestor_listener(context.revision, &ingestor, unit, context.local_node_id);
             self.stop_ingestor_unit(domain, &ingestor, unit, RouteStop::Finish)
                 .await
                 .change_context_lazy(build)?;
@@ -875,7 +877,7 @@ impl Runtime {
         entity: &NodeRef,
         revision: &ExecutionRevision,
         units: &[Unit],
-        held_row_ordering: HeldRowOrdering,
+        stops: UpstreamStops<'_>,
         journal: &mut EntitySwapJournal,
     ) -> error_stack::Result<(), RuntimeError> {
         let build = || RuntimeError::build_domain_execution(domain);
@@ -896,21 +898,21 @@ impl Runtime {
             })
             .change_context(build()));
         }
-        {
+        let installed = {
             let Some(execution) = self.inner.executions.get(domain) else {
                 return Err(unavailable());
             };
-            if execution
-                .revision
-                .processors
-                .processor(entity.kind, &entity.identifier)
-                .is_none()
-            {
-                return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
-                    node: entity.clone(),
-                })
-                .change_context(build()));
-            }
+            execution.revision.clone()
+        };
+        if installed
+            .processors
+            .processor(entity.kind, &entity.identifier)
+            .is_none()
+        {
+            return Err(Report::new(ExecutionBuildError::MissingInstalledNode {
+                node: entity.clone(),
+            })
+            .change_context(build()));
         }
         for unit in units {
             nervix_primitives::task::consume_budget().await;
@@ -926,9 +928,7 @@ impl Runtime {
                 journal.record_processor_stop(owner.clone(), plan);
                 task
             };
-            if held_row_ordering == HeldRowOrdering::Ends {
-                task.end_held_row_ordering();
-            }
+            task.put_on_course(stops.course_of(&owner, revision, &installed));
             let handoffs = task
                 .handoff()
                 .await
@@ -1134,6 +1134,7 @@ impl Runtime {
         let Some((plan, fanouts)) = replacement else {
             return Ok(());
         };
+        let course = self.starting_unit_course(domain, owner.node.kind);
         journal.record_step(EntitySwapStep::ProcessorStart(ReaderUnitStart {
             owner: owner.clone(),
             inputs: after,
@@ -1151,7 +1152,7 @@ impl Runtime {
             return Err(unavailable());
         };
         let task = spawn_processor_node_runtime_with_handoffs(
-            ProcessorRuntimeContext::new(self.clone(), domain.clone()),
+            ProcessorRuntimeContext::on_course(self.clone(), domain.clone(), course),
             &execution.shutdown,
             plan.template,
             inputs,

@@ -4491,12 +4491,13 @@ impl RuntimeMetrics {
             .add(delta);
     }
 
-    /// Counts one key of `parametrizer` a unit on this node claimed.
-    pub(crate) fn observe_parametrizer_partition_key_claimed(
+    /// Counts `keys` of `parametrizer` a unit on this node claimed.
+    pub(crate) fn observe_parametrizer_partition_keys_claimed(
         &self,
         domain: &DomainName,
         parametrizer: &ParametrizerName,
         physical_node_id: Option<&ClusterNodeName>,
+        keys: u64,
     ) {
         self.series
             .prometheus
@@ -4506,7 +4507,7 @@ impl RuntimeMetrics {
                 parametrizer.as_str(),
                 physical_node_label(physical_node_id),
             ])
-            .inc();
+            .inc_by(keys);
     }
 
     #[cfg_attr(

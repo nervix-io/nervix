@@ -491,7 +491,7 @@ async fn a_parked_record_holds_the_wait_up_only_when_the_rehearsed_drain_waits_f
     let (reader, roots) = node.ingestor("reader");
     node.ask(&reader);
     let (record, _completion) = roots.tracked_root();
-    let parked = AckParkGuard::new([&record]);
+    let parked = record.park_guard();
 
     node.finish_with(RehearsedParkedRecords::LeftParked).await;
 

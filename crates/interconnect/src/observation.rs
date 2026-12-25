@@ -147,7 +147,8 @@ impl ConnectionFailureReason {
             | TransportError::Http(_)
             | TransportError::DeadlinePassed { .. }
             | TransportError::PeerProcessChanged { .. }
-            | TransportError::Closed(_) => Self::Setup,
+            | TransportError::Closed(_)
+            | TransportError::JointStreamEnded => Self::Setup,
             TransportError::RelayAckTiming
             | TransportError::Settings
             | TransportError::InvalidConnectionSlot { .. }
@@ -225,6 +226,7 @@ impl StreamResetReason {
             | TransportError::Tls(_)
             | TransportError::Http2(_)
             | TransportError::Closed(_)
+            | TransportError::JointStreamEnded
             | TransportError::PeerProcessChanged { .. }
             | TransportError::Resolution { .. }
             | TransportError::RemoteRejected { .. }

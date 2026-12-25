@@ -3,8 +3,9 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Focused tests and Shuttle checks of a unit's two step lanes, of the input of a
-//!   branch a step is changing, of the branches the partition removes, and of a stop that finds
-//!   the unit or its branch asking about a batch.
+//!   branch a step is changing or that a later lifetime of its key replaces, of the branches the
+//!   partition removes, of how a removed branch is told to stop, and of a stop that finds the unit
+//!   or its branch asking about a batch.
 //! - **Depends on.** The production step owner, the unit's decisions about waiting input, the relays
 //!   it reads and the runtime's test fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -17,7 +18,7 @@
 use std::time::Duration;
 
 use futures_util::FutureExt as _;
-use nervix_interconnect::BranchDecisionKind;
+use nervix_interconnect::{BranchDecisionKind, PartitionReleaseTime};
 use nervix_models::{PartitionEpochNumber, ResolvedParametrizerPartitions, WasmStateResetScope};
 use nervix_primitives::{
     sync::{mpsc, oneshot},
@@ -38,6 +39,7 @@ use crate::{
             held_branch::{HeldBranch, TestTenant, held_branch},
             holder_start, inherited_tenant_key,
             processor_feed::ProcessorFeed,
+            schedule_parametrizer,
         },
     },
     runtime_ack::{AckOutcome, AckSet},
@@ -285,6 +287,74 @@ async fn a_removed_branch_leaves_its_input_to_the_next_lifetime_and_its_sibling_
     assert_eq!(tenants.orders.unread(), 0);
 }
 
+/// A restore continued two windows from copies that were published while their branches ran, and the
+/// partition's list names one of the branches. When the partition removes both, that one may send a
+/// result it left. The other had ended before its copy was read, so it is told to send nothing, and
+/// it counts as lost.
+#[nervix_primitives::test]
+async fn a_removed_branch_that_no_list_named_is_told_to_send_nothing() {
+    let runtime = Runtime::default();
+    let domain = domain("default");
+    install_unpaced_test_domain(&runtime, &domain);
+    schedule_parametrizer(&runtime, &domain);
+    let context = ProcessorRuntimeContext::new(runtime.clone(), domain.clone());
+    let by_tenant: ParametrizerName = named("by_tenant");
+    let template = Arc::new(BranchTemplate {
+        parametrizer: Some(by_tenant.clone()),
+        ..junction_branch_template("route_orders", "orders")
+    });
+    let acme = string_branch_key("tenant", "acme");
+    let globex = string_branch_key("tenant", "globex");
+    let _partition = runtime.install_test_branch_partition(
+        &domain,
+        &by_tenant,
+        Unit::SINGLE,
+        named("node-1"),
+        acme.clone().map(|key| (key, 1)),
+    );
+    let mut listed = held_branch(&context, &template.owner, 1);
+    let mut unlisted = held_branch(&context, &template.owner, 1);
+    listed.task.continued_copy = Some(ContinuedCopy::window());
+    unlisted.task.continued_copy = Some(ContinuedCopy::window());
+    let mut parts = ProcessorParts::new(&runtime, &domain, &template);
+    for (key, task) in [(&acme, listed.task), (&globex, unlisted.task)] {
+        parts.restored(key.clone(), just_now(), 1, ProcessorBranchSlot::Live(task));
+    }
+    let confirmation = ListConfirmation::without_restored_branches();
+    let lists = UnitBranchLists::new(&runtime, &domain, &by_tenant, None, &confirmation);
+    assert!(
+        lists.confirm(&parts),
+        "one branch still waits for a list that names it"
+    );
+
+    let mut steps = UnitSteps::new();
+    let lost = begin_owner_removals(&context, &template, [acme, globex], &mut parts, &mut steps);
+    assert_eq!(lost, 1, "the rows of the copy that no list names are lost");
+    let mut told = Vec::new();
+    for (told_to_stop, may_end) in [
+        (listed.told_to_stop, listed.may_end),
+        (unlisted.told_to_stop, unlisted.may_end),
+    ] {
+        nervix_primitives::task::consume_budget().await;
+        let mode = timeout(WAIT, told_to_stop)
+            .await
+            .assured("the step stops one branch after the other")
+            .assured("the branch reports being told to stop");
+        told.push(mode);
+        may_end.send(()).assured("the branch waits to end");
+    }
+    assert!(
+        matches!(
+            told.as_slice(),
+            [
+                ProcessorBranchStopMode::Evict,
+                ProcessorBranchStopMode::Forget
+            ]
+        ),
+        "the listed branch may send what it owes, the other one nothing: {told:?}"
+    );
+}
+
 /// The answer a holding unit gives a claimant's step, a `T` once it took the step.
 type HolderAnswer<T> = Result<T, RemoteOperationFailure>;
 
@@ -377,8 +447,21 @@ impl Holder {
         HolderKeyRequest,
         oneshot::Receiver<HolderAnswer<PartitionClaimOutcome>>,
     ) {
+        self.release_at(key, PartitionReleaseTime::WorkFinished)
+    }
+
+    /// The same for a release at `time`.
+    fn release_at(
+        &self,
+        key: &Option<BranchKey>,
+        time: PartitionReleaseTime,
+    ) -> (
+        HolderKeyRequest,
+        oneshot::Receiver<HolderAnswer<PartitionClaimOutcome>>,
+    ) {
         let (reply, answer) = HolderReply::channel();
-        (self.request(key, HolderStep::Release(reply)), answer)
+        let step = HolderStep::Release { time, reply };
+        (self.request(key, step), answer)
     }
 
     /// A claimant's forget of `key` in the holder's transition epoch, and the answer it waits for.
@@ -454,6 +537,22 @@ impl Holder {
         assert!(
             answer.try_recv().is_err(),
             "a waiting step is not answered yet"
+        );
+    }
+
+    /// Takes a release of `key` at rest, which never waits: the holder is not ready for it.
+    fn assert_refused_at_rest(
+        &self,
+        parts: &mut ProcessorParts,
+        steps: &mut UnitSteps,
+        moves: &mut ProcessorPartitionMoves,
+        key: &Option<BranchKey>,
+    ) {
+        let (request, answer) = self.release_at(key, PartitionReleaseTime::AtRest);
+        let refused = self.answer_at_once(parts, steps, Some(moves), request, answer);
+        assert!(
+            refused.is_err(),
+            "a release at rest does not wait for a running step"
         );
     }
 }
@@ -552,6 +651,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         &changing,
         "a key another step is changing waits for that step",
     );
+    holder.assert_refused_at_rest(&mut parts, &mut steps, &mut moves, &changing);
     steps.start_branch_step(StepReach::Branches, endless_step());
     holder.assert_release_waits(
         &mut parts,
@@ -577,6 +677,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         &running,
         "a running key waits while a reset reaches it",
     );
+    holder.assert_refused_at_rest(&mut parts, &mut steps, &mut moves, &running);
     let mut steps = UnitSteps::new();
     steps.start_unit_step(StepReach::WholeUnit, endless_step());
     holder.assert_release_waits(
@@ -586,6 +687,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         &absent,
         "every key waits while a checkpoint visits every branch",
     );
+    holder.assert_refused_at_rest(&mut parts, &mut steps, &mut moves, &absent);
 }
 
 /// A claimant's forget of a key whose branch runs here again stops that branch as a step. The key
@@ -688,9 +790,11 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             &holder.context,
             &holder.template,
             &mut parts,
+            &ListConfirmation::without_restored_branches(),
             ClaimProgress::Located {
                 key: key(name),
                 result: Ok(Some(unit)),
+                offer: None,
             },
         );
         assert!(
@@ -718,7 +822,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
                 None,
                 "a crash could still bring back the branch that was taken over"
             );
-            moves.observe_stored_lifecycle(parts.version());
+            moves.observe_stored_lifecycle(parts.version(), parts);
             assert_eq!(stored.now_or_never(), Some(true));
         };
 
@@ -766,7 +870,6 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
 #[cfg(feature = "shuttle")]
 mod shuttle_checks {
     use super::*;
-    use crate::runtime::test_fixtures::schedule_parametrizer;
 
     /// The unit hands a branch the partition removed to a step while input comes for that branch and
     /// for its sibling. Whenever the branch is told to stop and ends relative to that input, its

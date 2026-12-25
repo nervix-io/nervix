@@ -221,15 +221,16 @@ Feature: Decimal values
       | 3            |
 
   @client_ingestor
-  Scenario Outline: A correlator pairs the records of a branch whose decimals are one number, whatever their digits
+  Scenario Outline: A correlator pairs the records of a branch whose decimal keys are one number, whatever digits their text wrote
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And the leader node is configured with these Plexus commands
       """
       CREATE UNPACED DOMAIN {{domain}};
       CREATE SCHEMA bid (desk STRING, id STRING, price DECIMAL< 10, 2 >);
-      CREATE SCHEMA ask (desk STRING, id STRING, price DECIMAL< 40, 4 >);
-      CREATE SCHEMA matched (desk STRING, bid_id STRING, ask_id STRING, bid DECIMAL< 10, 2 >, ask DECIMAL< 40, 4 >);
+      CREATE SCHEMA ask (desk STRING, id STRING, price DECIMAL< 10, 2 >);
+      CREATE SCHEMA matched (desk STRING, bid_id STRING, ask_id STRING, bid DECIMAL< 10, 2 >, ask DECIMAL< 10, 2 >);
+      CREATE SCHEMA price_key (price DECIMAL< 10, 2 >);
       CREATE SCHEMA desk_branch (desk STRING);
       CREATE PARAMETRIZER by_desk SCHEMA desk_branch TTL 5m MAX BRANCHES 1024 EVICT LRU;
       CREATE RELAY bids SCHEMA bid PARAMETRIZED BY by_desk;
@@ -250,7 +251,7 @@ Feature: Decimal values
       CREATE CORRELATOR match_prices
         LEFT FROM bids
         RIGHT FROM asks
-        CORRELATE WHERE left.price = right.price
+        CORRELATE BY SCHEMA price_key LEFT INHERIT price RIGHT INHERIT price
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
@@ -263,7 +264,7 @@ Feature: Decimal values
       """
     And client "app" is connected to the leader node
     When client "app" opens producer "bids" on ingestor "bids_in" expecting fields "desk STRING, id STRING, price DECIMAL< 10, 2 >"
-    And client "app" opens producer "asks" on ingestor "asks_in" expecting fields "desk STRING, id STRING, price DECIMAL< 40, 4 >"
+    And client "app" opens producer "asks" on ingestor "asks_in" expecting fields "desk STRING, id STRING, price DECIMAL< 10, 2 >"
     And producer "bids" submits batch "bids" with rows
       | desk  | id | price |
       | rates | b1 | 19.90 |
@@ -278,9 +279,9 @@ Feature: Decimal values
     And batch "asks" completes
     And within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"desk":"rates"} | "bid_id":"b1" | "ask_id":"a2" | "bid":19.90 | "ask":19.9000
-      key={"desk":"fx"} | "bid_id":"b2" | "ask_id":"a3" | "bid":19.90 | "ask":19.9000
-      key={"desk":"rates"} | "bid_id":"b3" | "ask_id":"a1" | "bid":-0.05 | "ask":-0.0500
+      key={"desk":"rates"} | "bid_id":"b1" | "ask_id":"a2" | "bid":19.90 | "ask":19.90
+      key={"desk":"fx"} | "bid_id":"b2" | "ask_id":"a3" | "bid":19.90 | "ask":19.90
+      key={"desk":"rates"} | "bid_id":"b3" | "ask_id":"a1" | "bid":-0.05 | "ask":-0.05
       """
 
     Examples:
@@ -429,8 +430,6 @@ Feature: Decimal values
       CREATE WIRE JSON CODEC identified_codec FROM WIRE SCHEMA identified_json TO SCHEMA identified;
       CREATE RELAY priced_events SCHEMA priced UNPARAMETRIZED;
       CREATE RELAY scored_events SCHEMA scored UNPARAMETRIZED;
-      CREATE POSTGRES CLIENT postgres_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'postgres://test:test@127.0.0.1:5432/test?sslmode=disable' };
-      CREATE MYSQL CLIENT mysql_main POOL SIZE MIN 0 MAX 2 CONFIG { 'addr' = 'mysql://test:test@127.0.0.1:3306/test' };
       CREATE OTEL CLIENT otel_main CONFIG { 'endpoint' = 'http://127.0.0.1:1', 'protocol' = 'grpc', 'timeout_ms' = 5000 };
       CREATE KAFKA CLIENT kafka_main CONFIG { 'bootstrap.servers' = '127.0.0.1:9092' };
       CREATE RABBITMQ CLIENT rabbitmq_main CONFIG { 'addr' = 'amqp://test:test@127.0.0.1:5672/%2f' };
@@ -441,7 +440,6 @@ Feature: Decimal values
       | CREATE UDF total_of WITH ROTO_0_13 ARGS (value I64) RETURNS VEC< DECIMAL< 10, 2 > > CODE $roto$ fn total_of(value: I64Column) -> I64Column { value } $roto$;                                                                                                                   | cannot return a DECIMAL: a UDF does not write one                                                                        |
       | CREATE JUNCTION add_prices FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, total = input.price + input.price FLUSH IMMEDIATE;                                                                                                               | a DECIMAL takes comparisons only                                                                                         |
       | CREATE JUNCTION compare_price FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0 WHERE input.price > input.amount FLUSH IMMEDIATE;                                                                                                              | requires matching operand types                                                                                          |
-      | CREATE POSTGRES TABLE EMITTER outgoing FROM priced_events TO postgres_main TABLE 'Orders' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'id' = input.id, 'price' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                   | VALUES key 'price' is a DECIMAL, which POSTGRES TABLE declares rejected                                                  |
       | CREATE WIRE JSON CODEC priced_codec FROM WIRE SCHEMA price_json TO SCHEMA price_only;                                                                                                                                                                                          | json field 'price' needs wire number for its <price_type>                                                                |
       | CREATE WIRE CBOR CODEC priced_codec FROM WIRE SCHEMA price_cbor TO SCHEMA price_only;                                                                                                                                                                                          | cbor field 'price' type mismatch: wire text                                                                              |
       | CREATE WIRE AVRO CODEC priced_codec FROM WIRE SCHEMA price_avro TO SCHEMA price_only;                                                                                                                                                                                          | avro field 'price' type mismatch: wire string                                                                            |
@@ -449,7 +447,6 @@ Feature: Decimal values
       | CREATE JUNCTION average_prices FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = mean(input.prices) FLUSH IMMEDIATE;                                                                                                                               | function 'mean' requires numeric input, found                                                                            |
       | CREATE JUNCTION add_lists FROM priced_events UNPARAMETRIZED TO scored_events SET id = input.id, score = 1.0, totals = list_add(input.prices, input.prices) FLUSH IMMEDIATE;                                                                                                    | function 'list_add' requires numeric input, found                                                                        |
       | CREATE WINDOW PROCESSOR top_prices FROM priced_events WIDTH 3 MESSAGES STEP 3 MESSAGES UNPARAMETRIZED TO scored_events SET id = FIRST(input.id), score = 1.0, total = MAX(input.price);                                                                                        | function 'MAX' takes no DECIMAL argument                                                                                 |
-      | CREATE MYSQL TABLE EMITTER outgoing FROM priced_events TO mysql_main TABLE 'Orders' MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'id' = input.id, 'price' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                         | VALUES key 'price' is a DECIMAL, which MYSQL TABLE declares rejected: a MySQL emitter writes no DECIMAL                  |
       | CREATE OTEL LOGS EMITTER outgoing FROM priced_events TO otel_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'time' = input.quoted_at, 'body' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                                                   | VALUES key 'body' requires STRING, found Decimal128(10, 2)                                                               |
       | CREATE OTEL LOGS EMITTER outgoing FROM priced_events TO otel_main MODE ACK RETRY POLICY BACKOFF 100ms MAX 1s VALUES { 'time' = input.quoted_at, 'body' = input.id } ATTRIBUTES { 'price' = input.price } BATCH MAX MESSAGES 10 MAX SIZE 64KiB FLUSH IMMEDIATE;                 | ATTRIBUTES key 'price' requires a string, boolean, number, datetime or an ARRAY or VEC of those, found Decimal128(10, 2) |
       | CREATE KAFKA TOPIC EMITTER outgoing FROM priced_events TO kafka_main TOPIC 'orders' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s ENCODE USING identified_codec SET id = input.id INVOKE write_header('price', input.price) FLUSH IMMEDIATE;                                  | write_header value must be STRING, found Decimal128(10, 2)                                                               |

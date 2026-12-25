@@ -560,6 +560,13 @@ impl BranchInputs {
         })
     }
 
+    /// Whether no batch lies unread in any input.
+    fn is_empty(&self) -> bool {
+        self.inputs
+            .iter()
+            .all(|input| input.reader.pending_len() == 0)
+    }
+
     fn end_after_what_waits(&mut self) {
         for input in &mut self.inputs {
             input.left = Some(input.reader.pending_len());
@@ -665,14 +672,31 @@ impl BranchIntake {
         }
     }
 
+    /// Whether no batch waits for the branch now, neither unread nor with its question.
+    pub(super) fn finds_nothing_waiting(&mut self) -> bool {
+        self.take_up_reading();
+        match (&self.asked, &self.source) {
+            (Asked::Waiting { .. } | Asked::Answered { .. }, _) => false,
+            (Asked::Nothing, IntakeSource::Reading(reading)) => reading.inputs.is_empty(),
+            (Asked::Nothing, IntakeSource::Awaited(_) | IntakeSource::Ended) => true,
+        }
+    }
+
+    /// Takes up the reading the unit let the branch begin, if the branch has yet to look for it.
+    fn take_up_reading(&mut self) {
+        if let IntakeSource::Awaited(reading) = &mut self.source
+            && let Ok(reading) = reading.try_recv()
+        {
+            self.source = IntakeSource::Reading(reading);
+        }
+    }
+
     /// Ends the intake behind the batches that wait for the branch now.
     pub(super) fn end_after_what_waits(&mut self) {
         self.ending = true;
-        if let IntakeSource::Awaited(reading) = &mut self.source {
-            self.source = match reading.try_recv() {
-                Ok(reading) => IntakeSource::Reading(reading),
-                Err(_) => IntakeSource::Ended,
-            };
+        self.take_up_reading();
+        if let IntakeSource::Awaited(_) = &self.source {
+            self.source = IntakeSource::Ended;
         }
         if let IntakeSource::Reading(reading) = &mut self.source {
             reading.inputs.end_after_what_waits();

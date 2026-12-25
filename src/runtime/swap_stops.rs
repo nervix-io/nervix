@@ -90,16 +90,36 @@ impl<'a> UpstreamStops<'a> {
         ordered
     }
 
-    /// What becomes of the rows the processor `reader` holds in the order of their key. Where the
-    /// swap replaces that key, each branch of the stopping task releases them in the order they
-    /// were admitted under as it hands over, before the replacement takes any input.
-    fn held_row_ordering(self, reader: &NodeRef) -> HeldRowOrdering {
-        for purge in self.state_purges.get(reader).into_iter().flatten() {
+    /// What becomes of `unit`, a processor unit of `installed` that the swap to `revision` stops.
+    /// Where nothing goes on from its state, each branch of the stopping task sends what it still
+    /// owes as it hands over, before the replacement takes any input. A reorderer whose key the
+    /// swap replaces is such a unit: its rows were admitted under the key that ends.
+    pub(super) fn course_of(
+        self,
+        unit: &NodeUnitRef,
+        revision: &ExecutionRevision,
+        installed: &ExecutionRevision,
+    ) -> UnitCourse {
+        for purge in self.state_purges.get(&unit.node).into_iter().flatten() {
             if let nervix_models::StatePurge::ReordererBuffer = purge {
-                return HeldRowOrdering::Ends;
+                return UnitCourse::Ends;
             }
         }
-        HeldRowOrdering::Continues
+        if !revision.continues_unit_state(installed, unit) {
+            return UnitCourse::Ends;
+        }
+        match revision.nodes.get(&unit.node) {
+            Some(node)
+                if Runtime::scheduled_unit_executes_locally(
+                    node,
+                    unit.unit,
+                    self.local_node_id,
+                ) =>
+            {
+                UnitCourse::Replaced
+            }
+            Some(_) | None => UnitCourse::HandedOver,
+        }
     }
 }
 
@@ -144,6 +164,7 @@ impl Runtime {
             let step = journal.record(IngestorSwap::new(ingestor.name.clone()));
             for unit in ingestor.units {
                 nervix_primitives::task::consume_budget().await;
+                self.keep_ingestor_listener(revision, &ingestor.name, unit, stops.local_node_id);
                 self.stop_ingestor_unit(domain, &ingestor.name, unit, RouteStop::Finish)
                     .await
                     .change_context_lazy(|| RuntimeError::build_domain_execution(domain))?;
@@ -290,8 +311,7 @@ impl Runtime {
             }
             // The reader has everything it will get, and ends once that went on. It can wait for
             // this node's next route, or behind a batch that does.
-            let _waiting =
-                self.wait_for_reader_end(domain, reader, &units, stops.held_row_ordering(reader));
+            let _waiting = self.wait_for_reader_end(domain, revision, stops, reader, &units);
             if let Err(error) = self
                 .stop_swapped_reader(domain, revision, stops, reader, &units, journal)
                 .await
@@ -309,17 +329,22 @@ impl Runtime {
     }
 
     /// Says that this node waits for the end of `units` of `reader` when one of them can wait for
-    /// work in hand. `held_rows` tells whether the rows a reorderer holds back leave with its end.
+    /// work in hand. No count shows what a processor unit still sends as its state ends with it.
     fn wait_for_reader_end(
         &self,
         domain: &DomainName,
+        revision: &ExecutionRevision,
+        stops: UpstreamStops<'_>,
         reader: &NodeRef,
         units: &[Unit],
-        held_rows: HeldRowOrdering,
     ) -> Option<BusyEnd<'_>> {
+        let installed = self.inner.executions.get(domain)?.revision.clone();
         for unit in units {
-            if held_rows == HeldRowOrdering::Ends {
-                return Some(self.wait_for_busy_end(domain));
+            if reader.kind.is_processor() {
+                let owner = NodeUnitRef::new(reader.clone(), *unit);
+                if stops.course_of(&owner, revision, &installed) == UnitCourse::Ends {
+                    return Some(self.wait_for_busy_end(domain));
+                }
             }
             let unit = DomainNodeUnitRef::new(reader.clone().in_domain(domain), *unit);
             let waiting = self.wait_for_unit_end(&unit);
@@ -359,15 +384,8 @@ impl Runtime {
                     .await
             }
             _ => {
-                self.stop_swapped_processor_units(
-                    domain,
-                    reader,
-                    revision,
-                    units,
-                    stops.held_row_ordering(reader),
-                    journal,
-                )
-                .await
+                self.stop_swapped_processor_units(domain, reader, revision, units, stops, journal)
+                    .await
             }
         }
     }

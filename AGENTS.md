@@ -215,8 +215,10 @@ ownership. State the target contract and name any contradiction and the layer it
 - An ingestor unit's quiesce, with what its `ON QUIESCE` mode kept, lasts as long as the node runs
   the unit, never only as long as one copy of it, for every connector. The end of a hold ends the
   pause alone. What was kept is delivered before anything read after it, oldest first, by the next
-  copy too. A drop, a stop, a shutdown or a unit that leaves the node ends the quiesce and reports
-  how many payloads it still kept.
+  copy too. An unchanged push listener the next copy can reuse has one reader at a time and keeps
+  taking input under the original pause mode through the handoff. Close a changed subscription
+  before starting its replacement. A drop, a stop, a shutdown or a unit that leaves the node ends
+  the quiesce and reports how many payloads it still kept.
 - Every server-side runtime entity that binds a configured listening port runs on every live node,
   with a listener independent of leadership and placement that stays present across every cluster
   event: leader changes, node joins, node restarts and recovery.
@@ -1657,6 +1659,39 @@ Only `nervix-scenarios` under `tests/` depends on `httparse`.
   field values. Parse errors report precise expected and found tokens with renderable source spans,
   and messages prefer semantic labels to generic ones.
 
+### Fatal stops
+
+- **Immediate local database and node-owned file failures.** Route every local node and consensus
+  database call (open, read, iterate, write, sync, close and engine background poison) through the
+  storage-failure owners (`src/local_database.rs`, `crates/consensus/src/local_database.rs`) and
+  every node-owned file operation (resource store, snapshot staging, and consumer reads of
+  installed lookup files, WASM modules, protobuf sources/imports and VHOST TLS material) through
+  `NodeFiles` (`src/node_files.rs`). A genuine storage fault ends the process immediately with
+  status `1` before returning to callers and never enters save, drain, handoff or retry. Keep
+  typed non-fatal errors for absent keys/files, validation or decode refusals, quotas,
+  cancellations, operator-supplied files (including SIGHUP reload candidates and storage-key
+  inputs), connector-held files and ONNX model/weights load errors
+  ([Local Database Failures](docs/src/shutdown.md#local-database-failures),
+  [Storage Faults In Node-Owned Files](docs/src/shutdown.md#storage-faults-in-node-owned-files)).
+- **No lower-level panic catches and fatal host invariants.** Every native panic and broken host
+  invariant ends the affected process immediately (or poisons the session in the embeddable client
+  library, using `Poison::run_to_its_end` so callers never wake before poison is recorded, and
+  stopping reconnect loops immediately on `ClientError::Fatal`). See [Panics and
+  recovery](#panics-and-recovery) for `nervix::panic_boundary`, `nervix::caught_panic` and
+  `just validate-panic-boundaries`.
+- **Preload native libraries before serving.** Load mandatory ONNX Runtime and probe optional
+  CUDA/NVML capabilities once during startup preflight under its detection timeout; refuse to start
+  if ONNX Runtime fails to load, and exit immediately if a startup probe stalls. Graph binding,
+  validation, execution, recovery, relocation and placement reuse startup's outcome and never open
+  a native library after readiness ([Native Libraries](docs/src/node-settings.md#native-libraries)).
+- **One bounded fatal shutdown owner.** Route unexpected vital-service endings (gossip, public
+  listeners) and fatal reports through the single shutdown coordinator
+  (`--shutdown-fatal-timeout` / `NERVIX_SHUTDOWN_FATAL_TIMEOUT`, default `30s`, monotonic deadline
+  armed at first detection, OS-thread watchdog with 25 ms diagnostic handoff). The earliest fatal
+  deadline survives later reports; immediate fatal exits interrupt every phase without waiting on
+  blocked loggers, stalled workers or peer coordination
+  ([Fatal Shutdown](docs/src/shutdown.md#fatal-shutdown)).
+
 ### Panics and recovery
 
 - A panic ends the process where it starts. Each executable calls
@@ -2270,6 +2305,11 @@ text calls CRAP a gate; report integrity is mandatory, and the only complexity v
 
 ### Commands and documentation
 
+- Use semver-compatible Rust dependency requirements in `Cargo.toml` and record the exact
+  resolved versions in `Cargo.lock`. An exact `=` requirement is an exception. Document the
+  contract or incompatibility and the condition for removing the pin beside its declaration.
+  For dependency upgrades, review `cargo outdated` for new major and minor releases and update
+  manifest requirements where the new release meets the repository's contracts.
 - Prefer `just` to invoking Cargo or scenario binaries directly. Recipes set dependencies,
   environment and order. Add and use a focused recipe when needed. Run `just validate` for
   formatting and validation after each development cycle, plus changed or added focused tests.

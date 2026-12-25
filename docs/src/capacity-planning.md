@@ -399,16 +399,16 @@ The claim does not itself resize executor pools or memory budgets.
 - A batch of very many small rows goes to another cluster node in parts. Before a node sends a
   batch, it describes every row to the receiver in one message: when the row was ingested and where
   its acknowledgement goes. That takes at least 48 bytes a row, and each of the two nodes limits the
-  message to its own `--execution-relay-encoded-bytes`. With the defaults, a node with 1 GiB of
-  memory describes about 233,000 rows in one message, and a node with 3 GiB or more about 699,000. A
-  row's entry also repeats a sending node's name of more than 8 characters; with names of 30
-  characters the nodes describe about 143,000 and 430,000 rows. A batch with more rows than either
-  node describes at once, such as 8 MiB of 8-byte values, needs no other setting: every row still
-  arrives once and in order, and each part costs one more request and answer. The parts go one after
-  another and share the batch's one `REMOTE_RELAY_TOTAL_TIMEOUT`, five minutes by default. The
-  receiver holds 1 KiB for every row until it has reported the row's outcome, so one with little
-  relay memory takes the parts only as fast as it reports their rows. Leave time for that when you
-  lower the parameter.
+  message to its own `--execution-relay-encoded-bytes`. With the defaults, a node with 1 GiB of memory
+  describes about 233,000 rows in one message, and a node with 3 GiB or more about 699,000. A row's
+  entry also repeats a sending node's name of more than 8 characters; with names of 30 characters
+  the nodes describe about 143,000 and 430,000 rows. A batch with more rows than either node
+  describes at once, such as 8 MiB of 8-byte values, needs no other setting: every row still arrives
+  once and in order, and each part costs one more request and answer. The parts go one after another
+  and share the batch's one `REMOTE_RELAY_TOTAL_TIMEOUT`, five minutes by default. The receiver
+  holds 1 KiB for every row until it has reported the row's outcome, so one with little relay memory
+  takes the parts only as fast as it reports their rows. Leave time for that when you lower the
+  parameter.
 - The node that sends a batch keeps a record of about 100 bytes for each row until the receiver has
   reported the row's outcome. The rows of an ingestor in `MODE NO ACK` need a record too; rows
   handed to a `DETACHED` consumer, and those it passes on, need none. The records share the node's

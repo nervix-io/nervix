@@ -15,8 +15,8 @@
 use super::*;
 use crate::runtime::{
     processor_branch_task::{
-        BranchIntake, ProcessorBranchCommand, ProcessorBranchInput, ProcessorBranchTask,
-        ProcessorRuntimeContext, stepped_unit::SteppedUnit,
+        BranchIntake, ProcessorBranchCommand, ProcessorBranchInput, ProcessorBranchStopMode,
+        ProcessorBranchTask, ProcessorRuntimeContext, stepped_unit::SteppedUnit,
     },
     processor_partition_moves::ProcessorBranchSlot,
 };
@@ -27,8 +27,8 @@ pub(in crate::runtime) struct HeldBranch {
     pub(in crate::runtime) task: ProcessorBranchTask,
     /// Each batch the branch took, in order.
     pub(in crate::runtime) took: mpsc::Receiver<RelayRecordBatch>,
-    /// Fires when the branch is told to stop.
-    pub(in crate::runtime) told_to_stop: oneshot::Receiver<()>,
+    /// Fires when the branch is told to stop, and says how.
+    pub(in crate::runtime) told_to_stop: oneshot::Receiver<ProcessorBranchStopMode>,
     /// Lets the branch end once it was told to stop.
     pub(in crate::runtime) may_end: oneshot::Sender<()>,
 }
@@ -59,11 +59,11 @@ pub(in crate::runtime) fn held_branch(
                     let Some(command) = command else {
                         return;
                     };
-                    let ProcessorBranchCommand::Stop(_) = command else {
+                    let ProcessorBranchCommand::Stop(mode) = command else {
                         panic!("a test branch is only ever told to stop");
                     };
                     stopping
-                        .send(())
+                        .send(mode)
                         .means_peer_left("test observer of a branch's stop");
                     end.await.discarded(
                         "a stopped test branch ends once the test lets it or no longer holds it",
@@ -93,7 +93,8 @@ pub(in crate::runtime) fn held_branch(
 pub(in crate::runtime) struct TestTenant {
     pub(in crate::runtime) key: Option<BranchKey>,
     pub(in crate::runtime) took: mpsc::Receiver<RelayRecordBatch>,
-    pub(in crate::runtime) told_to_stop: oneshot::Receiver<()>,
+    /// Fires when the branch is told to stop, and says how.
+    pub(in crate::runtime) told_to_stop: oneshot::Receiver<ProcessorBranchStopMode>,
     /// Lets the branch end once it was told to stop, for whoever takes it.
     may_end: Option<oneshot::Sender<()>>,
 }

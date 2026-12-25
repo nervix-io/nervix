@@ -17,7 +17,7 @@ use std::future::poll_fn;
 use super::*;
 use crate::runtime::{
     branch_lru_state::BranchLruSnapshotError, branch_runtime::handoff_branch_lru_snapshot,
-    lifecycle_offers::LifecycleOffers,
+    lifecycle_offers::LifecycleOffers, partition_key_offers::PartitionKeyOffers,
 };
 
 /// Where an ending unit stores its lifecycle, and what its placement already holds of it.
@@ -103,7 +103,7 @@ pub(in crate::runtime) async fn run_processor_unit(
     let ProcessorRuntimeContext {
         runtime_handle,
         domain,
-        held_rows,
+        course,
     } = context;
     let ProcessorUnitStart {
         template,
@@ -152,12 +152,12 @@ pub(in crate::runtime) async fn run_processor_unit(
     // the restore would resume. An attempt that makes progress keeps every command waiting behind
     // it; one that waits for a CPU permit, or for room in a memory class, keeps
     // its place in line while the task answers its commands as unrestored.
-    // Every branch this unit starts reads the unit's own publication of whether the key its held
-    // rows were admitted under ends with the unit.
+    // Every branch this unit starts reads the unit's own publication of what becomes of the unit,
+    // whether a restore, a first batch, a claimed key or a reset of its guest's state starts it.
     let restore_context = ProcessorRuntimeContext {
         runtime_handle: runtime_handle.clone(),
         domain: domain.clone(),
-        held_rows,
+        course,
     };
     let mut pending_restore = Some(PendingProcessorBranchRestore::new(restored_handoffs));
     let mut restore_attempt = None::<ProcessorBranchRestoreAttempt>;
@@ -181,7 +181,7 @@ pub(in crate::runtime) async fn run_processor_unit(
     let relays = Arc::new(nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
         "a processor unit binds its relays once, as it starts",
-        UnitRelays::new(inputs, quiesce_counters, question)
+        UnitRelays::new(inputs, quiesce_counters.clone(), question)
     ));
     let mut look = relays.look();
     let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
@@ -189,6 +189,8 @@ pub(in crate::runtime) async fn run_processor_unit(
     let mut reset_fence = WasmStateResetFence::of_published(template.wasm_state_reset.as_ref());
     let mut prepared_reset = None::<PreparedWasmStateReset>;
     let mut moves = None::<ProcessorPartitionMoves>;
+    // The offers of the keys the unit holds outside its partition, while it has moves.
+    let mut key_offers = None::<PartitionKeyOffers>;
     // The opening of the branch a waiting batch needs, which goes on beside the unit's reads, its
     // maintenance and its running steps. The unit opens one branch at a time and takes no command
     // meanwhile.
@@ -210,6 +212,9 @@ pub(in crate::runtime) async fn run_processor_unit(
     // node recovers that list apart from the copies, so the list can lack a branch whose copy came
     // back: the unit ends that branch, and reports the rows its copy held as lost.
     let mut copies_await_list = false;
+    // Whether the lists this node knows may decide about the branches the unit restored. Until
+    // their owners confirmed them the unit ends no branch by them.
+    let mut confirmation = ListConfirmation::without_restored_branches();
     let mut reads_open = true;
     // The branches a statement looks for, kept while one of them is still being restored, built,
     // claimed or changed. Only this loop ends such a phase, and each time it does it takes another
@@ -275,6 +280,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                 restoring: pending_restore.is_some(),
                 creating: steps.creates_branches(),
                 opening: opening.as_ref().map(BranchOpening::key),
+                confirmation: &confirmation,
                 moves: moves.as_mut(),
             });
         }
@@ -322,10 +328,11 @@ pub(in crate::runtime) async fn run_processor_unit(
                 )
             );
             match installed {
-                Ok(continued_copies) => {
+                Ok(restored) => {
                     pending_restore = None;
+                    confirmation = restored.confirmation;
                     lifecycle_offers.resumed(parts.appearances());
-                    if continued_copies && template.parametrizer.is_some() {
+                    if restored.copies_await_list && template.parametrizer.is_some() {
                         copies_await_list = true;
                         owner_removal_due = true;
                     }
@@ -339,6 +346,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                             Some(relay) => relay.services.capacity().get(),
                             None => 1,
                         };
+                        let offered = transition.clone();
                         let begun = nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
                             "a unit in a partition transition begins its moves once, after its \
@@ -353,11 +361,25 @@ pub(in crate::runtime) async fn run_processor_unit(
                                 capacity,
                             )
                         );
-                        // A key the unit brought back may live on in the unit that took it over
-                        // since. The unit ends such a copy, which its partition's table does not
-                        // name, before it takes the key's next input.
+                        // The holder of a key the unit had claimed may not have heard that it can
+                        // forget the key. The unit tells it once its partition's table names the
+                        // branch here, which this comparison finds out.
                         if begun.may_owe_forgets() {
                             owner_removal_due = true;
+                        }
+                        if begun.holds_misplaced() {
+                            key_offers = Some(nervix_primitives::expect_lint!(
+                                nervix::lifecycle_call,
+                                "a unit in a partition transition begins its offers once, with \
+                                 its moves",
+                                PartitionKeyOffers::begin(
+                                    &runtime_handle,
+                                    &domain,
+                                    template.owner.node.clone(),
+                                    offered,
+                                    template.branch_ttl,
+                                )
+                            ));
                         }
                         moves = Some(begun);
                     }
@@ -389,7 +411,10 @@ pub(in crate::runtime) async fn run_processor_unit(
         }
         // Each branch the partition created gets this unit's part at once, as a step beside the
         // loop. A reset owns the branches of its scope until it completes, and a frozen unit changes
-        // nothing, so what the partition decides meanwhile is followed afterwards.
+        // nothing, so what the partition decides meanwhile is followed afterwards. A unit that
+        // restored branches follows its list only once the list's owner confirmed it: this node may
+        // have been out of reach, and its list may still name branches the owner ended. A batch
+        // that reaches a branch meanwhile builds the branch's part as it comes.
         if let Some(now) = now
             && pending_restore.is_none()
             && ending.is_none()
@@ -397,6 +422,7 @@ pub(in crate::runtime) async fn run_processor_unit(
             && !steps.unit_step_runs()
             && prepared_reset.is_none()
             && reset_fence.is_none()
+            && confirmation.own_list_decides()
             && let Some(decisions) = parts.take_decisions()
         {
             let pass = nervix_primitives::expect_lint!(
@@ -420,15 +446,21 @@ pub(in crate::runtime) async fn run_processor_unit(
             && !steps.branch_step_runs()
             && !steps.visits_whole_unit()
         {
-            if let Some(parametrizer) = template.parametrizer.as_ref() {
+            // A list that lacks a branch the unit restored may only be behind: this node was out of
+            // reach as the branch began. Until its owner confirmed it the unit compares nothing, and
+            // its branches keep what they hold. Whatever confirms it makes the comparison due again.
+            if let Some(parametrizer) = template.parametrizer.as_ref()
+                && confirmation.own_list_decides()
+            {
                 let read = parts.read();
                 let node = parts.node().clone();
-                let lists = UnitBranchLists {
-                    runtime: &runtime_handle,
-                    domain: &domain,
+                let lists = UnitBranchLists::new(
+                    &runtime_handle,
+                    &domain,
                     parametrizer,
-                    transition: template.partition_transition.as_ref(),
-                };
+                    template.partition_transition.as_ref(),
+                    &confirmation,
+                );
                 // Whether this node knew, for every branch, the table that decides about it.
                 let mut every_branch_compared = true;
                 let stale = read.held(&node).filter_map(|held| {
@@ -479,7 +511,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                 }
                 if let Some(moves) = moves.as_mut() {
                     moves.retain_held(&parts);
-                    moves.settle_owed_forgets(&runtime_handle, &domain, &mut parts);
+                    moves.settle_owed_forgets(&runtime_handle, &domain, &mut parts, &confirmation);
                 }
             }
             owner_removal_due = false;
@@ -488,7 +520,7 @@ pub(in crate::runtime) async fn run_processor_unit(
         // A holding unit can keep a moved key while the parametrizer's current partition owns its
         // lifetime. That other partition's publication does not wake this unit, so the unit checks
         // what it holds on the maintenance cadence too.
-        if now.is_some()
+        if let Some(now) = now
             && template.parametrizer.is_some()
             && pending_restore.is_none()
             && !steps.branch_step_runs()
@@ -498,6 +530,9 @@ pub(in crate::runtime) async fn run_processor_unit(
             && Instant::now() >= next_expiration_scan
         {
             owner_removal_due = true;
+            if let Some(offers) = key_offers.as_mut() {
+                offers.scanned(now);
+            }
             next_expiration_scan = Instant::now() + expiration_scan_interval;
             did_scheduled_work = true;
         }
@@ -556,7 +591,7 @@ pub(in crate::runtime) async fn run_processor_unit(
         // another, which a reset holds back as it does the snapshots.
         if let Some(moves) = moves.as_mut() {
             moves.observe_freeze(ownership_frozen);
-            moves.observe_stored_lifecycle(last_persisted_lru_lsm);
+            moves.observe_stored_lifecycle(last_persisted_lru_lsm, &parts);
             if snapshots_lifecycle && ending.is_none() {
                 moves.store_owed_lifecycle(
                     &mut claimed_lifecycle_save,
@@ -669,6 +704,9 @@ pub(in crate::runtime) async fn run_processor_unit(
                         => UnitEvent::Progressed,
                     () = freeze.changed(), if ownership_frozen => UnitEvent::Progressed,
                     () = parts.changed() => UnitEvent::BranchTable,
+                    () = confirmation.progressed(), if !confirmation.is_settled() => {
+                        UnitEvent::ListsConfirmed
+                    }
                     () = lifecycle_offers.until_replicated(),
                         if lifecycle_offers.awaits_replica() => UnitEvent::Progressed,
                     saved = claimed_lifecycle_save.until_ended(),
@@ -728,11 +766,8 @@ pub(in crate::runtime) async fn run_processor_unit(
                         finish_checkpoint(&parts, checkpointed);
                     }
                     StepDone::Prepared(prepared) => {
-                        let reset_context = ProcessorWasmStateResetContext::new(
-                            &runtime_handle,
-                            &domain,
-                            &template,
-                        );
+                        let reset_context =
+                            ProcessorWasmStateResetContext::new(&restore_context, &template);
                         let end = reset_context
                             .finish_prepare(&mut parts, &mut prepared_reset, prepared)
                             .await;
@@ -747,7 +782,7 @@ pub(in crate::runtime) async fn run_processor_unit(
                             .await;
                     }
                     StepDone::Recorded(recorded) => {
-                        ProcessorWasmStateResetContext::new(&runtime_handle, &domain, &template)
+                        ProcessorWasmStateResetContext::new(&restore_context, &template)
                             .finish_record(&mut parts, &mut prepared_reset, recorded)
                             .await;
                     }
@@ -823,10 +858,16 @@ pub(in crate::runtime) async fn run_processor_unit(
                     || reset_fence.is_some();
                 continue;
             }
+            // Whatever an owner confirmed makes the comparison of the restored branches due, and
+            // lets the unit follow its partition's decisions.
+            UnitEvent::ListsConfirmed => {
+                owner_removal_due = true;
+                continue;
+            }
             UnitEvent::LifecycleSaved(saved) => {
                 // A save that outlived the unit's moves has no claim or forget left to settle.
                 if let Some(moves) = moves.as_mut()
-                    && moves.lifecycle_saved(&domain, saved)
+                    && moves.lifecycle_saved(&domain, saved, &parts)
                 {
                     next_lru_snapshot = Instant::now();
                 }
@@ -1075,14 +1116,50 @@ pub(in crate::runtime) async fn run_processor_unit(
                 // Without claims the supervisor keeps no sender of its own commands, so they
                 // close with its handle as any supervisor's do.
                 claim_reports = None;
+                key_offers = None;
                 moves = None;
                 look.start_over();
             }
             ProcessorNodeCommand::PartitionClaim(claim) if steps.unit_step_runs() => {
-                waiting = Some(ParkedCommand::behind_steps(
-                    progress,
-                    ProcessorNodeCommand::PartitionClaim(claim),
-                ));
+                // While a report waits the unit takes no command and looks after no batch, so the
+                // claim of a key no input waits for ends instead.
+                let claim = match moves.as_mut() {
+                    Some(moves) => nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "an offered claim that reports while a step holds the unit ends once",
+                        moves.give_way(&restore_context, &template, claim)
+                    ),
+                    None => None,
+                };
+                if let Some(claim) = claim {
+                    waiting = Some(ParkedCommand::behind_steps(
+                        progress,
+                        ProcessorNodeCommand::PartitionClaim(claim),
+                    ));
+                }
+                continue;
+            }
+            // The unit takes an offered key only while nothing else changes its branches, and as
+            // work of its own that every hold of the unit or its domain waits for or keeps from
+            // starting. Dropping the offer says that it takes no key now.
+            ProcessorNodeCommand::PartitionOffer(offered) => {
+                let undisturbed = opening.is_none()
+                    && !steps.unit_step_runs()
+                    && reset_fence.is_none()
+                    && prepared_reset.is_none();
+                if undisturbed
+                    && let Some(moves) = moves.as_mut()
+                    && let Some(work) = ownership_freeze.begin_own_work(&quiesce_counters)
+                    && !domain_clock.holds_intake()
+                    && !runtime_handle.gates_unit(&domain, &template.owner)
+                {
+                    nervix_primitives::expect_lint!(
+                        nervix::lifecycle_call,
+                        "a holder offers a key it holds outside its partition at most twice per \
+                         expiry scan",
+                        moves.take_offer(&restore_context, &template, &parts, offered, work)
+                    );
+                }
                 continue;
             }
             // What a frozen unit holds is captured for its next owner, so a claimed branch waits for
@@ -1109,25 +1186,37 @@ pub(in crate::runtime) async fn run_processor_unit(
                     nervix::lifecycle_call,
                     "a claim task's report settles one catalog read, claim, forget or build, and \
                      an installed claim starts its key's branch once",
-                    moves_in_progress.progress(&restore_context, &template, &mut parts, claim)
+                    moves_in_progress.progress(
+                        &restore_context,
+                        &template,
+                        &mut parts,
+                        &confirmation,
+                        claim,
+                    )
                 );
                 // A claim or a confirmed origin that brings a key's state builds the key's
                 // branch as an attempt. It runs alone while it makes progress, as an install
                 // awaited inline did; one that waits for capacity goes on beside the unit's
                 // commands and reports back once built, while the key's input waits.
                 if let Some(install) = install {
+                    let offered = install.is_offered();
                     let mut attempt = nervix_primitives::expect_lint!(
                         nervix::lifecycle_call,
                         "an installed claim builds its key's branch once",
                         install.begin(&restore_context, &template)
                     );
-                    let attempted = nervix_primitives::expect_lint!(
-                        nervix::lifecycle_call,
-                        "an installed claim builds its key's branch once, and the unit answers \
-                         nothing while the build makes progress",
-                        attempt.run_until_waiting()
-                    )
-                    .await;
+                    // Input never waits for a build that only an offer asked for.
+                    let attempted = if offered {
+                        AttemptProgress::Waiting
+                    } else {
+                        nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "an installed claim builds its key's branch once, and the unit \
+                             answers nothing while the build makes progress",
+                            attempt.run_until_waiting()
+                        )
+                        .await
+                    };
                     match attempted {
                         AttemptProgress::Ended => {
                             let built = attempt
@@ -1174,8 +1263,11 @@ pub(in crate::runtime) async fn run_processor_unit(
                     waiting = Some(ParkedCommand::behind_steps(progress, asked.into_command()));
                     continue;
                 }
+                if let Some(moves) = moves.as_mut() {
+                    moves.give_up_offered_claims();
+                }
                 let reset_context =
-                    ProcessorWasmStateResetContext::new(&runtime_handle, &domain, &template);
+                    ProcessorWasmStateResetContext::new(&restore_context, &template);
                 if let Some(command) = reset_context
                     .start_preparation(
                         &mut parts,
@@ -1201,8 +1293,7 @@ pub(in crate::runtime) async fn run_processor_unit(
             }
             ProcessorNodeCommand::AbortWasmStateReset { request, response } => {
                 let result = abort_processor_wasm_state_reset(
-                    &runtime_handle,
-                    &domain,
+                    &restore_context,
                     &template,
                     &mut parts,
                     &request,
@@ -1232,11 +1323,11 @@ pub(in crate::runtime) async fn run_processor_unit(
                 match reset.phase() {
                     nervix_models::WasmStateResetPhase::Publishing => {
                         reset_fence = WasmStateResetFence::of_published(Some(&reset));
-                        let reset_context = ProcessorWasmStateResetContext::new(
-                            &runtime_handle,
-                            &domain,
-                            &template,
-                        );
+                        if let Some(moves) = moves.as_mut() {
+                            moves.give_up_offered_claims();
+                        }
+                        let reset_context =
+                            ProcessorWasmStateResetContext::new(&restore_context, &template);
                         let started = reset_context
                             .begin_commit(
                                 &mut parts,
@@ -1285,10 +1376,12 @@ pub(in crate::runtime) async fn run_processor_unit(
         Some(UnitEnding::Discard(response)) => discard_response = Some(response),
         Some(UnitEnding::Stopped(_)) | None => {}
     }
+    // The unit answers no command any more, so it offers no key either.
+    drop(key_offers);
     // Nothing of the unit is stored once it has ended, so its end waits for a save that writes.
     let saved = claimed_lifecycle_save.finish().await;
     if let Some(moves) = moves.as_mut() {
-        moves.lifecycle_saved(&domain, saved);
+        moves.lifecycle_saved(&domain, saved, &parts);
     }
 
     // A drop destroys the unit at once: nothing it took in is processed or published, and every
@@ -1383,12 +1476,13 @@ pub(in crate::runtime) async fn run_processor_unit(
                         nervix::lifecycle_call,
                         "a unit compares the copies its restore brought back with its partition's \
                          list once more before it hands its branches over",
-                        UnitBranchLists {
-                            runtime: &runtime_handle,
-                            domain: &domain,
+                        UnitBranchLists::new(
+                            &runtime_handle,
+                            &domain,
                             parametrizer,
-                            transition: template.partition_transition.as_ref(),
-                        }
+                            template.partition_transition.as_ref(),
+                            &confirmation,
+                        )
                         .confirm(&parts)
                     );
                 }

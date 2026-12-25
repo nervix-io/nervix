@@ -91,6 +91,52 @@ pub(super) struct RetiringIngestorInput {
 }
 
 impl Runtime {
+    /// Keeps the original subscription when the next graph copy uses the same input here.
+    /// A changed source is left to the normal stop and start of its two connectors.
+    pub(super) fn keep_ingestor_listener(
+        &self,
+        desired: &ExecutionRevision,
+        ingestor: &IngestorName,
+        unit: Unit,
+        local_node_id: Option<&ClusterNodeName>,
+    ) {
+        let Some(plan) = desired.entrypoints.ingestor(ingestor, unit) else {
+            return;
+        };
+        let key = plan.ingestor.runtime_key();
+        let IngestorInputPlan::Transport(transport) = &plan.input else {
+            return;
+        };
+        if plan.suspended
+            || !transport.source.retains_listener_during_replacement()
+            || desired.released_ingestors.contains(&key.entity)
+            || !desired.nodes.get(&key.entity.node).is_some_and(|node| {
+                Self::scheduled_unit_executes_locally(node, unit, local_node_id)
+            })
+        {
+            return;
+        }
+        let domain = &plan.ingestor.domain;
+        let reusable =
+            self.inner.executions.get(domain).is_some_and(|execution| {
+                execution.revision.entrypoints.ingestor(ingestor, unit).is_some_and(|before| {
+                // The original copy still owns its allowance and the error routes for a rejected
+                // payload. A stand-in that only takes input into the pause buffer cannot apply it.
+                before.ingestor.rate_limit.is_empty()
+                    && matches!(
+                        &before.input,
+                        IngestorInputPlan::Transport(input) if input.source == transport.source
+                    )
+            })
+            });
+        if reusable
+            && let Some(control) = self.ingestor_quiesce_control(domain, ingestor, unit)
+            && let Some(mode) = control.listener_replacement_mode()
+        {
+            control.listener_replacement.request(mode);
+        }
+    }
+
     /// Finish every source of a replaced layout before installing any of its prepared state.
     /// Native checkpoints retain the complete history; current owners republish disjoint series.
     /// Returns the ingestors whose placements need to be installed again.
@@ -270,7 +316,7 @@ impl Runtime {
     /// the ingestor instances without it. What the unit kept would then wait here for nothing: it
     /// is discarded and reported, and the sender of a request an endpoint kept is refused and turns
     /// to a node that runs the ingestor.
-    pub(super) fn retire_unassigned_ingestors(
+    pub(super) async fn retire_unassigned_ingestors(
         &self,
         domain: &DomainName,
         local_node_id: &ClusterNodeName,
@@ -304,7 +350,8 @@ impl Runtime {
             let Some(control) = self.ingestor_quiesce_control(domain, &ingestor, unit.unit) else {
                 continue;
             };
-            self.remove_ingestor_quiescence(domain, &ingestor, unit.unit, end);
+            self.remove_ingestor_quiescence(domain, &ingestor, unit.unit, end)
+                .await;
             self.inner.metrics.remove_ingestor_quiesce(
                 domain,
                 &ingestor,
@@ -580,7 +627,12 @@ impl Runtime {
                 .latest_snapshot(&self.inner.metrics)
                 .change_context_lazy(|| RuntimeError::build_domain_execution(domain))?;
         }
-        self.inner.ingestor_statuses.remove(&key);
+        let retains_listener = self
+            .ingestor_quiesce_control(domain, ingestor, unit)
+            .is_some_and(|control| control.listener_replacement.retains_listener());
+        if !retains_listener {
+            self.inner.ingestor_statuses.remove(&key);
+        }
         self.clear_ingestor_readiness(domain, ingestor, unit);
         // A client ingestor's producers outlive this execution until the endpoint learns whether a
         // restart keeps their contract.

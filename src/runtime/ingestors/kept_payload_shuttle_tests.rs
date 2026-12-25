@@ -287,6 +287,101 @@ fn shuttle_what_a_pause_kept_for_a_unit_reaches_its_next_copy() {
     );
 }
 
+/// Races the final read of the stand-in with the start of the graph copy that takes its listener.
+#[test]
+fn shuttle_a_listener_keeps_reading_between_copies_and_hands_on_in_order() {
+    for terminate in [false, true] {
+        check_random_and_pct(move || {
+            parked_listener_handoff::<FakeNatsSubject>(FakeMode::NoAck, terminate);
+        });
+    }
+    check_random_and_pct(|| {
+        parked_listener_handoff::<FakeMqttTopic>(FakeMode::AckSequential, false);
+    });
+}
+
+fn parked_listener_handoff<E: FakeIngestorEntity>(mode: FakeMode, terminate: bool) {
+    shuttle::future::block_on(async {
+        let node = ComposingNode::buffering(Executor::default())
+            .await
+            .retaining_listener();
+        let (transport, incoming) = mpsc::channel(4);
+        let connector = FakeIngestor::new(incoming);
+        let observations = connector.observations.clone();
+        let plan = FakeStartPlan::<E, BrokerLoop>::opening(connector);
+        let quiesce = node.start_copy(plan.in_mode(mode)).await;
+        let hold = node.hold(UNTIL_RELEASED).await;
+        let mut paused = PausedUnit::<E> {
+            node,
+            quiesce,
+            transport,
+            observations,
+            delivered: Vec::new(),
+            unit: std::marker::PhantomData,
+        };
+        paused.transport.send(message(1)).await.assured(JOIN);
+        paused
+            .until("the first copy retains the first message", |unit| {
+                unit.quiesce.counters().buffered_records == 1
+            })
+            .await;
+        let pause_mode = paused
+            .quiesce
+            .listener_replacement_mode()
+            .assured("the hold buffers input");
+        paused.quiesce.listener_replacement.request(pause_mode);
+        paused.node.stop_copy().await;
+        assert_eq!(paused.observations.lock().closes, 0);
+        hold.end().await;
+        paused.transport.send(message(2)).await.assured(JOIN);
+        paused
+            .until(
+                "the stand-in retains the second message after the pause ended",
+                |unit| unit.quiesce.counters().buffered_records == 2,
+            )
+            .await;
+
+        if terminate {
+            let (discarded, close) = paused
+                .quiesce
+                .terminate_and_take_listener(IngestorQuiesceEnd::Stopped);
+            assert_eq!(discarded, 2);
+            close.await;
+            assert_eq!(paused.observations.lock().closes, 1);
+            assert!(paused.delivered.is_empty());
+            assert_eq!(paused.quiesce.counters().dropped_total, 2);
+            return;
+        }
+
+        let transport = paused.transport.clone();
+        let sending = nervix_primitives::task::spawn(async move {
+            let_the_raced_work_go_on().await;
+            transport.send(message(3)).await.assured(JOIN);
+        });
+        let (_unused_sender, unused_transport) = mpsc::channel(1);
+        let unused = FakeIngestor::new(unused_transport);
+        let next_plan = FakeStartPlan::<E, BrokerLoop>::opening(unused);
+        paused.node.start_copy(next_plan.in_mode(mode)).await;
+        sending.await.assured(JOIN);
+        if let FakeMode::AckSequential = mode {
+            // Receiving a row confirms it in the graph. The live loop still has to observe that
+            // confirmation and acknowledge its transport position before the fixture stops it.
+            paused
+                .until("the listener acknowledges all three messages", |unit| {
+                    unit.observations.lock().acknowledged.len() >= 3
+                })
+                .await;
+        }
+        let observations = paused.observations.clone();
+        paused.delivers(&[1, 2, 3]).await;
+        let observations = observations.lock();
+        assert_eq!(observations.closes, 1);
+        if let FakeMode::AckSequential = mode {
+            assert_eq!(observations.acknowledged, [vec![1], vec![2], vec![3]]);
+        }
+    });
+}
+
 /// Units whose source has their acknowledgement of every payload the pause kept, so it delivers
 /// none of them again. One hands on each payload it replays at once, and the other leaves what it
 /// replays in its open ingest group.

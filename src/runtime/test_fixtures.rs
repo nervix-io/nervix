@@ -12,7 +12,6 @@
 //! test needs before it can exercise anything. A fixture used by one module belongs in
 //! that module's own test module instead.
 
-pub(super) mod counting_guest;
 pub(super) mod delivering_nodes;
 pub(super) mod held_branch;
 pub(super) mod processor_feed;
@@ -23,6 +22,12 @@ use std::{
 };
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
+
+pub(super) use self::owner_questions::SilentOwner;
+
+pub(super) mod counting_guest;
+pub(super) mod node_worker_stack;
+mod owner_questions;
 
 pub(in crate::runtime) const STUPID_CHANNEL_CAPACITY_REMOVE_ME: NonZeroUsize = NonZeroUsize::MIN;
 
@@ -82,15 +87,23 @@ pub(super) fn scheduled_unit_without_reads(
 ) -> ScheduledNodeTask {
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
-    let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
+    let (course, _unit) = watch::channel(UnitCourse::RunsOn);
     ScheduledNodeTask {
         commands,
         reads,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
-        held_rows,
+        claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
+        course,
         told_to_end: CancellationToken::new(),
         task,
     }
+}
+
+/// The course of a unit that runs on for good, for a test that dispatches a unit's input without the
+/// unit's handle: nothing publishes on it, so a branch reads `RunsOn` and stops watching.
+pub(super) fn course_that_runs_on() -> watch::Receiver<UnitCourse> {
+    let (_unit, course) = watch::channel(UnitCourse::RunsOn);
+    course
 }
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
@@ -660,82 +673,6 @@ impl RelayOffers {
     }
 }
 
-/// The owner of a partition on another node, which takes every question about its branches and
-/// answers none, as an owner does that is itself held up while its connection stays alive.
-pub(super) struct SilentOwner {
-    pub(super) node: ClusterNodeName,
-    /// The transport of the node beside the owner, which hears of the owner's departure.
-    local: Transport,
-    /// Kept so that the owner's listener stays up for as long as the test runs.
-    _transport: Transport,
-    asked: watch::Receiver<bool>,
-    /// Whether the owner's node lost its graphs, so that it answers after all: with nothing.
-    without_graphs: watch::Sender<bool>,
-}
-
-impl SilentOwner {
-    /// Attaches `runtime` to a cluster as `node-1`, whose peer `node-2` is a silent owner.
-    pub(super) async fn beside(runtime: &Runtime) -> Self {
-        let authority = crate::application::test_fixtures::TestCertificateAuthority::generate();
-        let local_node = named::<ClusterNodeName>("node-1");
-        let node = named::<ClusterNodeName>("node-2");
-        let transport = authority.interconnect("test", &node).await;
-        let (asking, asked) = watch::channel(false);
-        let (without_graphs, runs_no_graph) = watch::channel(false);
-        transport
-            .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
-                move |_context, _request| {
-                    asking.send_replace(true);
-                    let mut runs_no_graph = runs_no_graph.clone();
-                    async move {
-                        runs_no_graph
-                            .wait_for(|runs_no_graph| *runs_no_graph)
-                            .await
-                            .assured("the owner lives as long as the test asks it");
-                        nervix_interconnect::BranchOwnershipResponse {
-                            result: Err(nervix_interconnect::BranchExchangeRefusal::RunsNoGraph),
-                        }
-                    }
-                },
-            )
-            .expect("the owner registers its handler once");
-        let local = authority.interconnect("test", &local_node).await;
-        local.register_outbound_target(node.clone(), transport.local_addr().into());
-        attach_loopback_cluster_over(runtime, &local_node, local.clone()).await;
-        Self {
-            node,
-            local,
-            _transport: transport,
-            asked,
-            without_graphs,
-        }
-    }
-
-    /// From now on the owner's node runs no graph, as one that restarted and could not build the
-    /// committed ones, and says so to everybody who asks or has asked.
-    pub(super) fn lose_graphs(&self) {
-        self.without_graphs.send_replace(true);
-    }
-
-    /// Waits until this owner was asked about a branch.
-    pub(super) async fn until_asked(&mut self) {
-        timeout(Duration::from_secs(30), self.asked.wait_for(|asked| *asked))
-            .await
-            .expect("the partition's owner is asked about a branch")
-            .expect("the owner keeps its handler");
-    }
-
-    /// Takes the owner's node out of the membership of the node beside it, as a node that died or
-    /// left is taken out, so that no question to the owner is answered any more.
-    pub(super) fn leave(&self) {
-        self.local
-            .replace_live_nodes(&std::collections::BTreeSet::from([self
-                .local
-                .node_id()
-                .clone()]));
-    }
-}
-
 /// A planned move of a partition whose owner is on this node, from the copy of the owner's registry
 /// on. The owner rests until the move ends.
 pub(super) struct RestingOwner {
@@ -1062,6 +999,32 @@ pub(super) fn test_key_plan(
     crate::registry::ProcessorKeyPlan {
         declaration,
         schema: Arc::new(schema),
+    }
+}
+
+/// A correlation key of the schema `test_key`, with `fields`, whose sides write `left` and
+/// `right`.
+pub(super) fn test_correlation_key_plan(
+    left: &str,
+    right: &str,
+    fields: &[OptionalTestField],
+) -> crate::registry::CorrelationKeyPlan {
+    let side = |body: &str| {
+        let construction = construction(body);
+        nervix_models::KeyConstruction {
+            inherit: construction.inherit,
+            assignments: construction.assignments,
+        }
+    };
+    let declaration = nervix_models::CorrelationKey {
+        schema: named("test_key"),
+        left: side(left),
+        right: side(right),
+    };
+    let schema = test_key_plan("INHERIT unused", fields).schema;
+    crate::registry::CorrelationKeyPlan {
+        declaration,
+        schema,
     }
 }
 
@@ -1995,6 +1958,37 @@ pub(super) fn install_test_domain_revision(
     revision: Arc<ExecutionRevision>,
     routing: DomainRoutingSnapshot,
 ) {
+    install_test_execution(
+        runtime,
+        domain,
+        revision,
+        routing,
+        test_domain_clock(domain),
+    );
+}
+
+/// Installs `revision` as [`install_test_domain_revision`] does, on the clock of the domain
+/// `runtime` committed, so what the execution runs hears a later commit of the domain and the save
+/// of its node.
+pub(super) fn install_committed_test_domain_revision(
+    runtime: &Runtime,
+    domain: &DomainName,
+    revision: Arc<ExecutionRevision>,
+    routing: DomainRoutingSnapshot,
+) {
+    let clock = runtime
+        .bind_domain_clock(domain)
+        .assured("the test committed the domain it installs");
+    install_test_execution(runtime, domain, revision, routing, clock);
+}
+
+fn install_test_execution(
+    runtime: &Runtime,
+    domain: &DomainName,
+    revision: Arc<ExecutionRevision>,
+    routing: DomainRoutingSnapshot,
+    domain_clock: super::DomainClock,
+) {
     let (shutdown, _) = watch::channel(false);
     runtime.install_domain_execution(
         domain,
@@ -2002,13 +1996,14 @@ pub(super) fn install_test_domain_revision(
             mqtt_ingestor_clients: HashMap::default(),
             revision,
             start_version: 0,
-            domain_clock: test_domain_clock(domain),
+            domain_clock,
             shutdown,
             routing: runtime.stage_domain_routing(domain, routing),
 
             parametrized_entrypoints: HashMap::default(),
             endpoint_routes: HashMap::default(),
             node_tasks: HashMap::default(),
+            units_run_on_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),
@@ -2031,12 +2026,21 @@ impl FreezingMove {
     /// Freezes `unit` on `runtime`'s node once the unit has no work left. A unit that still has
     /// some stays as it is, and its move would look again once that work ended.
     pub(super) fn begin(runtime: &Runtime, unit: &DomainNodeUnitRef) -> Option<Self> {
+        Self::begin_closing(runtime, unit, &[])
+    }
+
+    /// The same for a move whose hold closed `relays`, which also waits for what they hold.
+    pub(super) fn begin_closing(
+        runtime: &Runtime,
+        unit: &DomainNodeUnitRef,
+        relays: &[RelayName],
+    ) -> Option<Self> {
         let coordination = CoordinationIdentity::new(named("coordinator"), 1, 1);
         let member = NodeUnitRef::new(unit.entity.node.clone(), unit.unit);
         let drained = runtime.freeze_drained_ownership_handoff(
             &coordination,
             &unit.entity.domain,
-            &[],
+            relays,
             &EntityGateTargets::Units(vec![member]),
         );
         if !drained.is_drained() {
@@ -2056,6 +2060,17 @@ impl FreezingMove {
 
     /// Gives the move up, so the unit goes on where it is.
     pub(super) fn give_up(self) {
+        self.end_hold();
+    }
+
+    /// Ends the hold of a move that committed, once its node runs the unit where the committed
+    /// schedule places it.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn complete(self) {
+        self.end_hold();
+    }
+
+    fn end_hold(self) {
         self.freeze.remove(&self.coordination);
     }
 }
@@ -2550,6 +2565,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         task_end: nervix_primitives::sync::CancellationToken::new(),
         client_stop: nervix_connector::ClientReceiveStop::default(),
+        cut_report: Arc::default(),
         lost_in_flight: None,
         runtime,
         clock: test_domain_clock(&domain),

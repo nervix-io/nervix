@@ -128,7 +128,7 @@ pub enum Statement {
     ShowRelayMaterializedState(ShowRelayMaterializedState),
     ShowProcessorState(ShowProcessorState),
     ShowWasmProcessorState(ShowWasmProcessorState),
-    DeleteState(crate::DeleteState),
+    ChangeState(crate::ChangeState),
     ShowClusterStatus(ShowClusterStatus),
     ShowTransactions(ShowTransactions),
     DescribeTransaction(DescribeTransaction),
@@ -241,7 +241,7 @@ impl Statement {
             | Self::ShowRelayMaterializedState(_)
             | Self::ShowProcessorState(_)
             | Self::ShowWasmProcessorState(_)
-            | Self::DeleteState(_)
+            | Self::ChangeState(_)
             | Self::ShowClusterStatus(_)
             | Self::ShowNodes(_)
             | Self::ShowTransactions(_)
@@ -423,6 +423,42 @@ impl ModelKind {
                 | Self::Reorderer
                 | Self::WindowProcessor
         )
+    }
+
+    /// Whether a processor of this kind starts results of its own as time passes, from state for
+    /// which no record waits any more: a window whose time runs out, and a WASM guest whose
+    /// requested timeout comes. A domain whose records are all finished can still have such a result
+    /// begin.
+    ///
+    /// The match names every kind and has no arm for the rest, so a new kind does not compile until
+    /// it declares this.
+    pub fn starts_results_in_time(self) -> bool {
+        match self {
+            Self::WindowProcessor | Self::WasmProcessor => true,
+            Self::Inferencer
+            | Self::Junction
+            | Self::Deduplicator
+            | Self::Correlator
+            | Self::Reorderer => false,
+            Self::Schema
+            | Self::WireJsonSchema
+            | Self::WireCborSchema
+            | Self::WireAvroSchema
+            | Self::Codec
+            | Self::Client
+            | Self::Vhost
+            | Self::Parametrizer
+            | Self::Endpoint
+            | Self::SignalingProtocol
+            | Self::Generator
+            | Self::Ingestor
+            | Self::Reingestor
+            | Self::Relay
+            | Self::Lookup
+            | Self::Emitter
+            | Self::Placement
+            | Self::Udf => false,
+        }
     }
 
     /// Whether the schedule places entities of this kind on nodes, which run them: a relay, a
@@ -2445,8 +2481,8 @@ pub struct CreateEndpoint {
 
 /// The endpoint head and the signaling data that head permits.
 ///
-/// `Protocol` is a name in a Model, a selected reference in an editor, and the
-/// prepared protocol in an execution route. Each stage preserves the same kind.
+/// `Protocol` is a name in a Model and a selected reference in an editor.
+/// An installed WebSockets route resolves the name to a compiled protocol.
 ///
 /// ```
 /// use nervix_models::{EndpointKind, EndpointType, SignalingProtocolName};
@@ -2458,7 +2494,7 @@ pub struct CreateEndpoint {
 /// assert_eq!(websocket.endpoint_type(), EndpointType::Websockets);
 /// ```
 ///
-/// The HTTP kind has no signaling field:
+/// Only the WebSockets kind has a signaling field.
 ///
 /// ```compile_fail
 /// use nervix_models::{EndpointKind, SignalingProtocolName};
@@ -2474,6 +2510,7 @@ pub enum EndpointKind<Protocol = SignalingProtocolName> {
     Websockets {
         signaling_protocol: Option<Protocol>,
     },
+    Prometheus,
 }
 
 impl<Protocol> EndpointKind<Protocol> {
@@ -2482,13 +2519,14 @@ impl<Protocol> EndpointKind<Protocol> {
         match self {
             Self::Http => EndpointType::Http,
             Self::Websockets { .. } => EndpointType::Websockets,
+            Self::Prometheus => EndpointType::Prometheus,
         }
     }
 
     /// The signaling data carried only by a WebSockets endpoint.
     pub fn signaling_protocol(&self) -> Option<&Protocol> {
         match self {
-            Self::Http => None,
+            Self::Http | Self::Prometheus => None,
             Self::Websockets { signaling_protocol } => signaling_protocol.as_ref(),
         }
     }
@@ -2519,6 +2557,7 @@ impl<Protocol> std::fmt::Display for EndpointKind<Protocol> {
 pub enum EndpointType {
     Websockets,
     Http,
+    Prometheus,
 }
 
 impl EndpointType {
@@ -2528,6 +2567,7 @@ impl EndpointType {
         match self {
             Self::Websockets => ConnectorKind::Websockets,
             Self::Http => ConnectorKind::Http,
+            Self::Prometheus => ConnectorKind::Prometheus,
         }
     }
 }

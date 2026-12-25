@@ -215,15 +215,22 @@ impl ParametrizerPartitionService {
         }
     }
 
-    pub(super) fn replace_view(&self, view: BranchTableView) {
+    /// Put the complete table `view` in the place of this node's view, unless that is a later one
+    /// of the same owner. Returns whether it did. The caller announces the view.
+    pub(super) fn replace_view(&self, view: &BranchTableView) -> bool {
+        let taken = std::cell::Cell::new(true);
         self.decide_all(|current| {
-            if current.owner == view.owner && current.version > view.version {
+            // As for a change, the answer must describe the final attempt.
+            taken.set(current.owner != view.owner || current.version <= view.version);
+            if !taken.get() {
                 current.clone()
-            } else {
+            } else if self.decides_here {
                 StdArc::new(view.clone().adopting_parts(current))
+            } else {
+                StdArc::new(view.clone().read_beside(current).adopting_parts(current))
             }
         });
-        self.announce_endings();
+        taken.get()
     }
 
     /// Bring the view of the owner's own node to the owner's table after the view missed a change.
@@ -239,10 +246,11 @@ impl ParametrizerPartitionService {
                 missed.entry(key).map(|held| held.incarnation) != Some(entry.incarnation)
             })
             .count();
-        self.replace_view(BranchTableView::of_table(
+        self.replace_view(&BranchTableView::of_table(
             self.scheduled_owner.clone(),
             &owner.table,
         ));
+        self.announce_endings();
         self.count_created(created);
     }
 

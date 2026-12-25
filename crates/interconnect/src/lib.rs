@@ -26,8 +26,8 @@ use nervix_models::{
     CoordinationIdentity, DomainClockProgress, DomainName, EmitterName, FieldName, IngestorName,
     LookupName, ModelKind, ModelName, NodeEndpoint, NodePrerequisites, NodeRef,
     OwnershipStateRecoveryOutcome, OwnershipStateReset, PrerequisiteMismatch, RelayName,
-    RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeRecordMetadata, ReordererName,
-    ReportedError, ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
+    RemoteAckRegistration, RemoteAckResolution, RemoteRuntimeRecordMetadata, ReportedError,
+    ResourceName, SHORTEST_POSITIVE_DURATION, SubscriptionBinding, Timestamp, Unit,
     WasmStateResetScope,
 };
 use nervix_primitives::sync::watch;
@@ -138,9 +138,11 @@ pub use partition_transition::{
     AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, PartitionCatalogKey,
     PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimSubject,
     PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
-    PartitionHoldingsResponse, PartitionKeyLocation, PartitionTransitionAnswer,
-    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
-    PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
+    PartitionHoldingsResponse, PartitionKeyLocation, PartitionKeyOfferEnd,
+    PartitionKeyOfferRequest, PartitionKeyOfferResponse, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionDrainRequest, PartitionTransitionDrainStatus,
+    PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
+    ProcessorForgetRequest, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
     StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
@@ -157,8 +159,9 @@ pub use request::RkyvMessage;
 pub use request::{
     ApplicationHealthProbe, DomainClockAttachReceipt, DomainClockAttachRequest,
     HandlerRegistrationError, InterconnectDuplexRequest, InterconnectRequest,
-    InterconnectStreamRequest, RemoteRequestFailure, RequestContext, RequestError, RequestFitError,
-    RequestSubquota, StreamHandlerError, StreamingResponse,
+    InterconnectStreamRequest, MemberReturns, RemoteRequestFailure, RequestContext, RequestError,
+    RequestFitError, RequestStream, RequestSubquota, StreamHandlerError, StreamingResponse,
+    UnansweredRequests,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
 pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
@@ -862,6 +865,26 @@ pub struct DomainDrainStatusEnvelope {
     pub outstanding_acks: u64,
     pub buffered_emitter_messages: u64,
     pub emitter_publishing: Vec<EmitterPublishingDrainStatusEnvelope>,
+    /// What the node also reads while the domain's processor units rest, in answer to
+    /// [`PausedDrainStep::Rest`] alone.
+    pub rest: Option<DomainRestEnvelope>,
+}
+
+/// What a node reads of a paused domain only while the domain's processor units rest.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DomainRestEnvelope {
+    /// What the units that start results as time passes, windows and WASM guests, have in hand on
+    /// the node: turns under way, what they collected or buffered, and flushes they owe. A message
+    /// that such a unit parked on `REQUIRED WAIT` is not part of it.
+    pub unit_work: u64,
+    /// Whether a record waits on the node for what only another record brings, while its source waits
+    /// for the answer: on `REQUIRED WAIT` for a state, in a correlator for its partner, or in a WASM
+    /// guest that has not decided it.
+    pub waiting_record: bool,
+    /// Every row that the domain's graph on the node ever started itself, as a window starts its
+    /// results. It only tells whether two readings are the same: if they differ here, such a row
+    /// started between them.
+    pub new_rows: u64,
 }
 
 impl DomainDrainStatusEnvelope {
@@ -871,6 +894,25 @@ impl DomainDrainStatusEnvelope {
             && self.active_generators == 0
             && self.outstanding_acks == 0
             && self.buffered_emitter_messages == 0
+    }
+
+    /// Whether the paused domain's work in flight on the node is gone while the domain's units rest,
+    /// and none of those that start results as time passes has anything in hand to make one from.
+    pub fn is_still(&self) -> bool {
+        let Some(rest) = &self.rest else {
+            return false;
+        };
+        self.is_drained() && rest.unit_work == 0
+    }
+
+    /// Whether the node, whose units rest, holds a record that waits for another one while its
+    /// outcome is open. A wait on `REQUIRED WAIT` can outlast the outcome, so one without any
+    /// outstanding acknowledgement holds nothing up.
+    pub fn holds_waiting_record(&self) -> bool {
+        let Some(rest) = &self.rest else {
+            return false;
+        };
+        rest.waiting_record && self.outstanding_acks != 0
     }
 }
 
@@ -985,6 +1027,19 @@ pub struct EntityDrainRequest {
     pub step: EntityDrainStep,
 }
 
+/// What the processor units of a paused domain do with the results that fall due in them while the
+/// domain drains. A window and a WASM guest start results as time passes, and a paused domain's
+/// clock runs on.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub enum PausedDrainStep {
+    /// They send them, because a record in motion can wait for a state that only such a result
+    /// brings.
+    Release,
+    /// They leave them for the unit that goes on from their state once the domain runs on, so that
+    /// everything in motion comes to an end.
+    Rest,
+}
+
 /// Asks a node to drain its part of a paused domain under a state that includes the pause, and to
 /// announce each new reading of it until the coordinator withdraws the question.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -994,11 +1049,12 @@ pub struct PausedDomainDrainRequest {
     /// The runtime revision whose application paused the domain on the asking node. The node
     /// announces a reading only once it applied this revision itself.
     pub revision: u64,
-    /// The reorderers whose ordering key the change that paused the domain replaces, each named
-    /// once. Every branch of theirs on the node releases the rows it holds, in the order of the key
-    /// that admitted them, before the node's part drains, and every row that reaches it during the
-    /// pause at once.
-    pub ending_orderings: Vec<ReordererName>,
+    pub step: PausedDrainStep,
+    /// The processors whose state no unit goes on from after the change that paused the domain, each
+    /// named once. A reorderer among them releases the rows it holds, in the order of the key that
+    /// admitted them, before the node's part drains, and every row that reaches it during the pause at
+    /// once. A window or a WASM processor among them sends what falls due in it at either step.
+    pub ending_processors: Vec<NodeRef>,
 }
 
 /// Asks a node to deliver the rows the named graph nodes hold on it, and those that reach them
@@ -1420,6 +1476,12 @@ impl Transport {
         node: ClusterNodeName,
         broken: nervix_primitives::sync::CancellationToken,
     ) {
+        const {
+            assert!(
+                matches!(M::STREAM, RequestStream::Own),
+                "a joint stream is leased for many requests, so no one request arms its break"
+            );
+        }
         self.inner
             .break_link_on_next_request_for_test(node, M::NAME, broken);
     }
@@ -1642,6 +1704,25 @@ impl Transport {
         self.inner.register_outbound_target(node_id, endpoint);
     }
 
+    /// Take `target`'s address as the one `node_id` announced for itself in an exchange that
+    /// authenticated it.
+    ///
+    /// While membership holds the node live and dialling its registered endpoint does not lead to
+    /// it, its pool dials this address too, and authenticates the node there against the same
+    /// endpoint. An address announced for an endpoint the node is not registered at changes
+    /// nothing.
+    pub fn note_announced_address(&self, node_id: &ClusterNodeName, target: &PeerTarget) {
+        self.inner.note_announced_address(node_id, target);
+    }
+
+    /// Take `target`'s address as the one gossip lists `run` at. The pool uses it as
+    /// [`Self::note_announced_address`] describes, unless it already knows where the node's present
+    /// run is reached: an earlier run than the one it knows of changes nothing, and neither does any
+    /// run while gossip does not list the address the node announced itself.
+    pub fn note_reported_address(&self, run: &ClusterNodeIdentity, target: &PeerTarget) {
+        self.inner.note_reported_address(run, target);
+    }
+
     /// Add `node_id`'s pool target at `endpoint` only when the node has no target, and return the
     /// endpoint the node is dialled at afterwards: `endpoint`, or the one it already had. Unlike
     /// [`Self::register_outbound_target`], this never moves a node, so restoring the route to an
@@ -1820,6 +1901,9 @@ pub enum TransportError {
     ShuttingDown,
     #[error("connection to {0} is closed")]
     Closed(NodeEndpoint),
+    /// The report beneath names what ended the stream for every request on it.
+    #[error("the stream this request shared with others ended before its answer")]
+    JointStreamEnded,
     #[error("peer handshake is invalid: {0}")]
     InvalidHandshake(String),
     /// A refused stream opening: the status the peer answered and its diagnostic text. The text is
@@ -1956,6 +2040,7 @@ impl TransportError {
             | Self::DeadlinePassed { .. }
             | Self::BulkReceiveWindowRefused { .. }
             | Self::Closed(_)
+            | Self::JointStreamEnded
             | Self::RemoteRejected { .. }
             | Self::RelayGrant(_)
             | Self::RelayGrantRefused(_)
@@ -1997,6 +2082,27 @@ impl TransportError {
                 *status == http::StatusCode::SERVICE_UNAVAILABLE.as_u16()
             }
             Self::Http2(error) => error.reason() == Some(h2::Reason::REFUSED_STREAM),
+            _ => false,
+        }
+    }
+
+    /// Whether the connection under an exchange ended: its socket failed, one of its ends closed
+    /// it, or it had closed before the exchange began. It leaves open how much of the exchange the
+    /// peer took. Every other failure is of the exchange itself, as a reset of its stream is, and
+    /// says nothing about the connection.
+    pub(crate) fn is_connection_loss(&self) -> bool {
+        match self {
+            Self::Io(_) | Self::Closed(_) => true,
+            Self::Http2(error) => error.is_io() || error.is_go_away(),
+            _ => false,
+        }
+    }
+
+    /// Whether the peer reset the stream this failed on. A peer does so to a stream of its own once
+    /// nobody there waits for what the stream still owes it.
+    pub(crate) fn is_peer_reset(&self) -> bool {
+        match self {
+            Self::Http2(error) => error.is_reset() && error.is_remote(),
             _ => false,
         }
     }

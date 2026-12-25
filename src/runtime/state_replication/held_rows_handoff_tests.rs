@@ -146,6 +146,7 @@ impl KeepingNode {
             placement: self.placement.clone(),
             state,
             owner: true,
+            asked_by: None,
         };
         let source = self
             .runtime

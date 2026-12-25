@@ -76,7 +76,7 @@ impl DrivenClaims<'_> {
             persisted,
         )
         .expect("the unit's regular snapshot stores its list");
-        self.moves.observe_stored_lifecycle(*persisted);
+        self.moves.observe_stored_lifecycle(*persisted, &self.parts);
     }
 }
 
@@ -196,7 +196,9 @@ async fn a_list_too_large_for_its_own_save_brings_the_snapshot_forward_only_for_
     holder.store_owed();
     // The save ends before it has begun to write, and the unit learns why.
     holder.save = ClaimedLifecycleSave::default();
-    let snapshot_due = holder.moves.lifecycle_saved(&holding.domain, oversized());
+    let snapshot_due = holder
+        .moves
+        .lifecycle_saved(&holding.domain, oversized(), &holder.parts);
     assert!(
         !snapshot_due,
         "a forget has the replicas hear of it before the regular snapshot is due"
@@ -212,7 +214,9 @@ async fn a_list_too_large_for_its_own_save_brings_the_snapshot_forward_only_for_
     claims.install(&beta, 4).await;
     claims.store_owed();
     claims.save = ClaimedLifecycleSave::default();
-    let snapshot_due = claims.moves.lifecycle_saved(&claiming.domain, oversized());
+    let snapshot_due = claims
+        .moves
+        .lifecycle_saved(&claiming.domain, oversized(), &claims.parts);
     assert!(
         snapshot_due,
         "the input of a claimed key waits for the regular snapshot"

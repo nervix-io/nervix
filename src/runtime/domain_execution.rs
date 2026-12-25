@@ -318,6 +318,10 @@ pub(super) struct DomainExecution {
     pub(super) parametrized_entrypoints: HashMap<ModelName, Vec<Arc<IngestorRouteRuntime>>>,
     pub(super) endpoint_routes: HashMap<EndpointName, EndpointRoute>,
     pub(super) node_tasks: HashMap<NodeUnitRef, ScheduledNodeTask>,
+    /// The newest committed runtime revision under which this node told the units of `node_tasks` to
+    /// run on. A drain question about a pause of that revision or an earlier one is about a pause that
+    /// is over.
+    pub(super) units_run_on_since: Option<u64>,
     pub(super) emitter_tasks: HashMap<NodeUnitRef, ScheduledEmitterTask>,
     pub(super) generator_tasks: HashMap<NodeUnitRef, GeneratorTask>,
     pub(super) reingestor_tasks: HashMap<NodeRef, Vec<ReingestorTask>>,
@@ -356,6 +360,14 @@ impl RelayUnitRef {
 }
 
 impl DomainExecution {
+    /// Keeps every record that fails in an emitter from now on from that emitter's error arms, so
+    /// the emitter's answer to the teardown counts it.
+    pub(super) fn keep_emitter_failures(&self) {
+        for emitter_task in self.emitter_tasks.values() {
+            emitter_task.cut_report.keep_failures();
+        }
+    }
+
     /// Takes this node's ownership of every unit of `relay` out of the execution, in unit order.
     pub(super) fn take_relay_unit_owners(&mut self, relay: &RelayName) -> Vec<RelayUnitOwner> {
         let units = self
@@ -471,6 +483,9 @@ pub(super) struct RuntimeDomainState {
     /// what the installed revision commits for them, such as the partitions of a unit. It holds
     /// one value, how many revisions it announced, so a burst of installations wakes a waiter once.
     pub(super) installed_revisions: watch::Sender<u64>,
+    /// The turn this node's processor units take to offer a key they hold outside its partition, so
+    /// that one offer of the domain is under way here at a time.
+    pub(super) partition_offer_turn: super::partition_key_offers::PartitionOfferTurn,
 }
 
 impl RuntimeDomainState {
@@ -662,8 +677,8 @@ impl Runtime {
             }
         }
 
-        // Domains that began or stopped stopping, whose client emitters look at their clocks again
-        // once the loop has released every domain entry.
+        // Domains whose clock says something else of where they stop, whose client emitters look at
+        // it again once the loop has released every domain entry.
         let mut stopping_changed = std::collections::BTreeSet::new();
         for (domain, state) in domains {
             let authority = authorities
@@ -672,11 +687,9 @@ impl Runtime {
                 .unwrap_or_else(DomainClockAuthority::initial);
             let mut entry = self.inner.domains.entry(domain.clone()).or_insert_with(|| {
                 let clock = DomainClockLifecycle::new(domain.clone());
-                // A saving node marks every clock it already holds once. A clock it creates
-                // afterwards reads the mark here, while its entry is not yet visible to that pass.
-                if *self.inner.node_save.borrow() == NodeSave::Saving {
-                    clock.mark_node_saving();
-                }
+                // A saving node marks every clock it already holds. A clock it creates afterwards
+                // reads the mark here, while its entry is not yet visible to that pass.
+                clock.mark_node_saving(self.inner.node_save.borrow().stopping_of(domain));
                 clock.synchronize(state, &authority);
                 RuntimeDomainState {
                     config: state.config.clone(),
@@ -691,16 +704,14 @@ impl Runtime {
                     stop_teardown: super::domain_stop::StopTeardown::of(state),
                     stop_enforced: super::domain_stop::StopTeardown::was_enforced(state),
                     installed_revisions: watch::channel(0).0,
+                    partition_offer_turn: Default::default(),
                 }
             });
             if entry.lifecycle_revision > revision {
                 continue;
             }
             let generation_changed = entry.start_version != state.start_version;
-            let was_stopping = entry.status == nervix_models::DomainStatus::Stopping;
-            if was_stopping != (state.status == nervix_models::DomainStatus::Stopping) {
-                stopping_changed.insert(domain.clone());
-            }
+            let stopped_before = entry.clock.stopping();
             entry.config = state.config.clone();
             entry.status = state.status.clone();
             entry.start_version = state.start_version;
@@ -713,6 +724,9 @@ impl Runtime {
             entry.stop_teardown = super::domain_stop::StopTeardown::of(state);
             entry.stop_enforced = super::domain_stop::StopTeardown::was_enforced(state);
             entry.clock.synchronize(state, &authority);
+            if entry.clock.stopping() != stopped_before {
+                stopping_changed.insert(domain.clone());
+            }
             if generation_changed || matches!(state.status, nervix_models::DomainStatus::Stopped) {
                 entry.progress.send_replace(None);
             }
@@ -822,8 +836,7 @@ impl Runtime {
         revision: Option<Arc<ExecutionRevision>>,
     ) -> error_stack::Result<(), RuntimeError> {
         let build = || RuntimeError::build_domain_execution(domain);
-        if let Some((_, mut existing)) = self.inner.executions.remove(domain) {
-            existing.routing.deactivate();
+        if let Some(existing) = self.withdraw_domain_execution(domain, revision.as_deref(), None) {
             self.stop_domain_execution(domain, existing, self.emitter_finish_deadline())
                 .await;
         }
@@ -1073,10 +1086,11 @@ impl Runtime {
                 .template
                 .as_ref()
                 .clone();
+            let course = self.starting_unit_course(domain, entity.node.kind);
             node_tasks.insert(
                 entity,
                 spawn_processor_node_runtime(
-                    ProcessorRuntimeContext::new(self.clone(), domain.clone()),
+                    ProcessorRuntimeContext::on_course(self.clone(), domain.clone(), course),
                     &shutdown_tx,
                     template,
                     inputs,
@@ -1214,6 +1228,7 @@ impl Runtime {
                 parametrized_entrypoints,
                 endpoint_routes,
                 node_tasks,
+                units_run_on_since: None,
                 emitter_tasks,
                 generator_tasks,
                 reingestor_tasks,

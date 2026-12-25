@@ -960,6 +960,7 @@ mod tests {
     const GATED_GRAPH: &str = "
         CREATE UNPACED DOMAIN gates;
         CREATE SCHEMA rec ( k STRING, v I64 );
+        CREATE SCHEMA rec_key ( k STRING );
         CREATE RELAY input SCHEMA rec UNPARAMETRIZED;
         CREATE RELAY second_input SCHEMA rec UNPARAMETRIZED;
         CREATE RELAY elsewhere SCHEMA rec UNPARAMETRIZED;
@@ -1026,7 +1027,8 @@ mod tests {
             std::slice::from_ref(&input),
         );
         let correlator = "CREATE CORRELATOR changed LEFT FROM input RIGHT FROM second_input
-                            CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+                            CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
+                            MATCH EARLIEST MAX TIME 30s
                             ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
                             TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;";
         assert_eq!(
@@ -1089,7 +1091,8 @@ mod tests {
             way: "a correlation timeout",
             kind: ModelKind::Correlator,
             node: "CREATE CORRELATOR {name} LEFT FROM {from} RIGHT FROM second_input
-                     CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+                     CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k
+                     MATCH EARLIEST MAX TIME 30s
                      ON CORRELATION TIMEOUT SEND TO aside, DROP UNPARAMETRIZED
                      TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;",
             also_reads: &["second_input"],

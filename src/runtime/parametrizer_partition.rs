@@ -15,6 +15,7 @@
 
 use std::{collections::BTreeSet, num::NonZeroUsize};
 
+mod confirmation;
 mod follow;
 #[cfg(test)]
 pub(super) mod follower_tests;
@@ -28,6 +29,7 @@ mod parts;
 #[cfg(test)]
 mod paused_takeover_tests;
 mod planned_move;
+mod prior_claims;
 mod publication;
 mod relay_parts;
 mod requests;
@@ -40,7 +42,7 @@ mod transition;
 #[cfg(all(test, feature = "shuttle"))]
 mod transition_shuttle_tests;
 #[cfg(test)]
-mod transition_tests;
+pub(super) mod transition_tests;
 mod view_decisions;
 mod wasm_records;
 
@@ -54,8 +56,8 @@ use nervix_interconnect::{
     BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
     BranchPlaceMode, BranchPublicationRequest, BranchTableEntryWire, BranchTablePageRequest,
     BranchTablePublication, HeldBranchTable, PartitionClaimOutcome, PartitionClaimSubject,
-    PartitionTransitionAnswer, PoolClass, ReleasedBranch, ReleasedKey, RemoteOperationFailure,
-    RemoteOperationSubject, RuntimeStateKind,
+    PartitionReleaseTime, PartitionTransitionAnswer, PoolClass, ReleasedBranch, ReleasedKey,
+    RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
     BranchWasmStates, ClusterNodeName, CommandExecutionReference, DomainName, DomainNodeRef,
@@ -81,12 +83,19 @@ pub(super) use relay_parts::Superseded;
 #[cfg(test)]
 pub(super) use test_partition::{TestBranchPartition, test_table_view};
 
-use self::{followers::PartitionFollowers, transition::OwnerTransition};
+use self::{
+    confirmation::TableConfirmation, followers::PartitionFollowers, transition::OwnerTransition,
+};
+pub(super) use self::{
+    confirmation::{FollowedTables, UnitTables},
+    prior_claims::{PriorClaim, TableAtRead, TableBeforeRead},
+    transition::{AnnouncedTable, KeyInUse},
+};
 use super::{
-    BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,
+    BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle,
     OwnershipHandoffFreezeState, PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
     branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
-    partition_claims::{ForgetPage, PartitionClaimError, UnitPartitionTransition},
+    partition_claims::{ForgetAwaitedBy, ForgetPage, PartitionClaimError, UnitPartitionTransition},
     partition_holdings::HoldingsTracker,
 };
 use crate::{
@@ -120,6 +129,22 @@ pub(super) struct BranchTableEntry {
     /// What the lifetime records about the guest state of each WASM processor the partition
     /// divides: its own generation and its recovery budget.
     pub(super) wasm: BranchWasmStates,
+    /// Whether this node was following the table as the branch came into it. One that came with a
+    /// complete table may have been in it for long. Only a follower's view reads this.
+    witnessed: bool,
+}
+
+impl BranchTableEntry {
+    /// A branch that takes input, whose table says nothing else about it: no WASM record yet.
+    fn live(incarnation: u64) -> Self {
+        Self {
+            incarnation,
+            draining: false,
+            pending_forget: None,
+            wasm: BranchWasmStates::none(),
+            witnessed: false,
+        }
+    }
 }
 
 /// The owner's immutable publication. Only the owner constructs its next value.
@@ -233,7 +258,9 @@ impl BranchTableView {
     /// an earlier one that this node still holds.
     fn decide(&mut self, key: BranchKey, decision: BranchTableEntry) {
         let key = ViewKey(key);
-        let parts = match self.branches.get(&key) {
+        // The key decided takes the place of an equal one held, which may name another external
+        // partition.
+        let parts = match self.branches.remove(&key) {
             Some(existing) if existing.parts.incarnation() == decision.incarnation => {
                 existing.parts.clone()
             }
@@ -276,22 +303,24 @@ impl BranchTableView {
                 .flatten()?;
             let view_key = ViewKey(key.clone());
             match change.kind {
-                BranchDecisionKind::Create | BranchDecisionKind::Keep => {
-                    if change.kind == BranchDecisionKind::Keep
-                        && next.branches.get(&view_key)?.decision.as_ref()?.incarnation
-                            != change.incarnation
-                    {
+                BranchDecisionKind::Create => {
+                    let mut entry = BranchTableEntry::live(change.incarnation);
+                    entry.witnessed = true;
+                    entry.wasm = change.wasm.clone();
+                    next.decide(key, entry);
+                }
+                BranchDecisionKind::Keep => {
+                    let held = next.branches.get(&view_key)?.decision.as_ref()?;
+                    if held.incarnation != change.incarnation {
                         return None;
                     }
-                    next.decide(
-                        key,
-                        BranchTableEntry {
-                            incarnation: change.incarnation,
-                            draining: false,
-                            pending_forget: None,
-                            wasm: change.wasm.clone(),
-                        },
-                    );
+                    let witnessed = held.witnessed;
+                    // The owner can keep a branch whose key came from another external partition
+                    // since. The key it names takes the place of the one held here.
+                    let mut entry = BranchTableEntry::live(change.incarnation);
+                    entry.witnessed = witnessed;
+                    entry.wasm = change.wasm.clone();
+                    next.decide(key, entry);
                 }
                 BranchDecisionKind::Drain => {
                     let entry = next.branches.get_mut(&view_key)?.decision.as_mut()?;
@@ -331,15 +360,10 @@ impl BranchTableView {
         let mut next = Self::default();
         for entry in entries {
             let key = BranchKey::from_remote_key(entry.key).ok().flatten()?;
-            next.decide(
-                key,
-                BranchTableEntry {
-                    incarnation: entry.incarnation,
-                    draining: entry.draining,
-                    pending_forget: None,
-                    wasm: entry.wasm.clone(),
-                },
-            );
+            let mut live = BranchTableEntry::live(entry.incarnation);
+            live.draining = entry.draining;
+            live.wasm = entry.wasm.clone();
+            next.decide(key, live);
         }
         next.version = version;
         next.owner = Some(owner);
@@ -350,15 +374,7 @@ impl BranchTableView {
     fn of_table(owner: ClusterNodeName, table: &BranchTable) -> Self {
         let mut next = Self::default();
         for (key, entry) in table.branches.iter() {
-            next.decide(
-                key.clone(),
-                BranchTableEntry {
-                    incarnation: entry.incarnation,
-                    draining: entry.draining,
-                    pending_forget: None,
-                    wasm: entry.wasm.clone(),
-                },
-            );
+            next.decide(key.clone(), entry.clone());
         }
         next.version = table.version;
         next.owner = Some(owner);
@@ -597,15 +613,9 @@ impl ParametrizerPartition {
             ..BranchTable::default()
         };
         for entry in registry.snapshot_entries_with(BranchWasmStates::clone) {
-            table.branches.insert(
-                entry.key,
-                BranchTableEntry {
-                    incarnation: entry.incarnation,
-                    draining: false,
-                    pending_forget: None,
-                    wasm: entry.wasm,
-                },
-            );
+            let mut live = BranchTableEntry::live(entry.incarnation);
+            live.wasm = entry.wasm;
+            table.branches.insert(entry.key, live);
         }
         Self {
             registry,
@@ -658,15 +668,9 @@ impl ParametrizerPartition {
         self.limit_needs_trim = true;
         self.registry
             .insert_restored(key.clone(), last_ingestion, incarnation, wasm.clone());
-        self.table.branches.insert(
-            key,
-            BranchTableEntry {
-                incarnation,
-                draining: false,
-                pending_forget: None,
-                wasm: wasm.clone(),
-            },
-        );
+        let mut live = BranchTableEntry::live(incarnation);
+        live.wasm = wasm.clone();
+        self.table.branches.insert(key, live);
     }
 
     /// Move the published table to the registry's revision, and describe that step to the nodes
@@ -850,15 +854,9 @@ impl ParametrizerPartition {
                     .registry
                     .incarnation_of(&key)
                     .verified("the branch was inserted into this registry");
-                self.table.branches.insert(
-                    key.clone(),
-                    BranchTableEntry {
-                        incarnation,
-                        draining: false,
-                        pending_forget: None,
-                        wasm: BranchWasmStates::none(),
-                    },
-                );
+                self.table
+                    .branches
+                    .insert(key.clone(), BranchTableEntry::live(incarnation));
                 changes.push(BranchDecisionChange {
                     key: BranchKey::to_remote_key(&Some(key)),
                     incarnation,
@@ -904,17 +902,11 @@ impl ParametrizerPartition {
                 .checked_add(1)
                 .verified("a moved branch has room for its next registry revision"),
         );
-        self.table.branches.insert(
-            key.clone(),
-            BranchTableEntry {
-                incarnation,
-                draining: false,
-                pending_forget: Some(holder),
-                // A claimed key keeps its lifetime, and its WASM guest state is placed under this
-                // unit's generations, as a claim has always placed it, so it starts no record.
-                wasm: BranchWasmStates::none(),
-            },
-        );
+        // A claimed key keeps its lifetime, and its WASM guest state is placed under this unit's
+        // generations, as a claim has always placed it, so it starts no record.
+        let mut taken_over = BranchTableEntry::live(incarnation);
+        taken_over.pending_forget = Some(holder);
+        self.table.branches.insert(key.clone(), taken_over);
         if let Some(transition) = self.transition.as_mut() {
             transition.claimed_one();
         }
@@ -1200,6 +1192,10 @@ pub(crate) struct BranchWasmLifetime<'a> {
 pub(super) struct ParametrizerPartitionService {
     pub(super) subject: BranchPartitionSubject,
     scheduled_owner: ClusterNodeName,
+    /// Whether this node decides the partition, rather than follow its scheduled owner.
+    decides_here: bool,
+    /// What a follower's node asked the owner about the table it follows.
+    confirmation: TableConfirmation,
     partitioning: RelayPartitioning,
     generation: u64,
     /// This partition's turn to take keys over from other partitions: one place request, or one
@@ -1275,6 +1271,8 @@ impl ParametrizerPartitionService {
         Arc::new(Self {
             subject,
             scheduled_owner,
+            decides_here: owner.is_some(),
+            confirmation: TableConfirmation::new(),
             partitioning,
             generation,
             claims: Mutex::new(()),
@@ -1663,12 +1661,7 @@ impl Runtime {
         // A shrink keeps the previous count's extra units scheduled until their processor
         // state has moved. Their owner views still name live incarnations before a new
         // partition claims them; omitting those views would authorize an early removal.
-        let units = transition
-            .current
-            .units()
-            .into_iter()
-            .chain(transition.previous.units())
-            .collect::<BTreeSet<_>>();
+        let units = transition.units();
         if units.is_empty() {
             return None;
         }
@@ -2047,10 +2040,11 @@ impl Runtime {
         service: &ParametrizerPartitionService,
     ) -> error_stack::Result<(), BranchOwnershipError> {
         let owner = self.branch_partition_owner(&service.subject)?;
-        let view = self
+        let question = service.confirmation.begin_question();
+        let table = self
             .fetch_branch_partition_view(&service.subject, owner, None)
             .await?;
-        service.replace_view(view);
+        service.take_read_table(&table, question);
         Ok(())
     }
 
@@ -2082,9 +2076,19 @@ impl Runtime {
                 self.answer_branch_table_page(&request)
                     .map_err(BranchOwnershipError::Refused)
             } else {
-                dispatcher
-                    .request(&owner, request)
-                    .await
+                let answered = match expected_version {
+                    // The owner told this node to take exactly this table. The connection that a
+                    // node had before it was out of reach fails its first page, and another one
+                    // carries it.
+                    Some(_) => {
+                        dispatcher
+                            .retry::<BranchTablePageRequest>(&owner)
+                            .until_answered(|| dispatcher.request(&owner, request.clone()))
+                            .await
+                    }
+                    None => dispatcher.request(&owner, request).await,
+                };
+                answered
                     .change_context(BranchOwnershipError::Request)?
                     .result
                     .map_err(BranchOwnershipError::from)
@@ -2419,7 +2423,8 @@ impl Runtime {
             return Ok(FormerPartitionForget::Withheld);
         }
         let claim = service.claim_from(holder);
-        self.request_partition_forget(&claim, &ForgetPage::of(key, holder))
+        let page = ForgetPage::of(key, holder);
+        self.request_partition_forget(&claim, &page, ForgetAwaitedBy::Transition)
             .await?;
         if let Some(owner) = service.owner.lock().await.as_mut()
             && let Some(entry) = owner.table.branches.get_mut(key)
@@ -2531,7 +2536,7 @@ impl Runtime {
         };
         let claim = service.claim_from(holder);
         let outcome = self
-            .request_partition_release(&claim, key)
+            .request_partition_release(&claim, key, PartitionReleaseTime::WorkFinished)
             .await
             .map_err(failed)?;
         match outcome {

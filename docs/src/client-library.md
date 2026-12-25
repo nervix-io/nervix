@@ -83,6 +83,11 @@ the request and the reply's kind. The client adopts no subscription, clock attac
 redirect from such a reply. A late reply, whose call stopped waiting, completes nothing and is
 followed as before.
 
+The client never repeats an `UPDATE ... STATE` that a lost session may have received, since the server
+keeps no outcome of it and a second run could change a row twice. Its call reports `UncertainCommand`
+as soon as the session is lost, and returns an answer that leaves the outcome unknown as it is. [Read
+What A State Change Did](#read-what-a-state-change-did) says what to do then.
+
 `ExecutionHandle::with_wait_observer` takes a callback that hears the `WaitingOperation` of a command
 that waits with no time limit, such as a `STOP`, as soon as the wait begins. Its id names the
 operation for `CANCEL '<id>'` and `ENFORCE '<id>'`, which `execute` sends beside the commands the
@@ -790,10 +795,11 @@ An outcome recovered under its execution reference keeps both.
 
 ## Read What A State Change Did
 
-`CommandOutcome::state_change` says what a `DELETE ... STATE <table>` changed. It is present for every
-such statement that began, also when it was cancelled or failed on part of the table, and `None` for
-every other command and for a statement refused before it changed anything. The `StateChangeReport`
-names the graph node, the `StateTable` and the `StateChangeOperation`. Its `partitions` hold one
+`CommandOutcome::state_change` says what a `DELETE ... STATE <table>` or `UPDATE ... STATE <table>`
+changed. It is present for every such statement that began, also when it was cancelled or failed on
+part of the table, and `None` for every other command and for a statement refused before it changed
+anything. The `StateChangeReport` names the graph node, the `StateTable` and the
+`StateChangeOperation`, `Delete` or `Update`. Its `partitions` hold one
 `PartitionStateChange` for each `Unit` of the graph node, in their order, with its
 `StateChangeCounts` (branches examined and changed, rows changed, and rows left alone because a
 message that brought them is still in flight) and a `PartitionChangeOutcome`: `Applied`, `Cancelled`
@@ -805,11 +811,15 @@ changed as asked, and `totals` adds the counts up.
 The outcome's disposition is `Completed` only when every partition was changed; otherwise it is
 `Failed`, and what the report counts as changed stays changed. Cancelling the call through
 `execute_prepared_with_cancellation` ends the statement on the server, and the call returns the
-outcome with its report rather than `UncertainCommand`. The server records nothing about the
-statement, so its execution reference recovers no outcome: when a session is lost, the client repeats
-the statement on the next one, where it runs again on the rows that match then, and the report counts
-that run alone. [Changing State](state-inspection.md#changing-state) owns what the statement
-guarantees.
+outcome with its report rather than `UncertainCommand`.
+
+The server records nothing about either statement, so its execution reference recovers no outcome.
+When the session of a `DELETE` is lost, the client repeats the statement on the next one, where it runs
+again on the rows that match then, and the report counts that run alone. It does not repeat an
+`UPDATE` that the server may have received: run twice, `SET quota = state.quota + 1` would raise a
+quota twice. The call reports `UncertainCommand` instead. A `SHOW` of the table then lists the values
+its rows have, and the application decides whether to execute the statement again. [Changing
+State](state-inspection.md#changing-state) owns what both statements guarantee.
 
 ## Transaction Handles And Attach
 
@@ -942,10 +952,12 @@ Execute `SHOW RELAY events MATERIALIZED STATE record WHERE state.id = 71 LIMIT 1
 Read `outcome.state`, match `StateInspectionResult::Table`, `StateInspectionResult::Page`, or
 `StateInspectionResult::Rejected`. For the six flat state-table statements (materialized relays,
 deduplicators, reorderers, correlators, window processors and inferencers), `StateTablePage`
-exposes the `table` name, scoped `columns` (`Partition`, `Branch`, `State`, and on a reorderer's
-`pending` table `OrderingKey`, the fields of the key each held row is ordered by), unparametrized
-`frames` matching `table.row_schema()`, returned `rows`, and optional `continuation`. Read a column
-by its scope: an `OrderingKey` column may share its name with a `State` column. Typed cells
+exposes the `table` name, scoped `columns` (`Partition`, `Branch`, `State`, on a reorderer's
+`pending` table `OrderingKey`, the fields of the key each held row is ordered by, and on a
+correlator's `left` and `right` tables `CorrelationKey`, the fields of the key each waiting record
+waits under), unparametrized `frames` matching `table.row_schema()`, returned `rows`, and optional
+`continuation`. Read a column by its scope: a key column may share its name with a `State` column.
+Typed cells
 preserve sensitivity, integer widths, float bits, datetime and duration nanoseconds, every
 digit of a decimal, and bytes.
 `state.to_json()` and `state.display_text()` render the same value. Unfiltered totals and resident

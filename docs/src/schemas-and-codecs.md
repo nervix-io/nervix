@@ -732,7 +732,8 @@ that promise:
 
 - JSON has no number for a NaN or an infinity. `WIRE JSON` writes a non-finite float as `null`,
   which reads back as a null of an optional field and refuses a required field or a list element.
-  `WIRE CBOR` reads and writes native CBOR floats, including non-finite values.
+  `WIRE CBOR` reads and writes native CBOR floats, including non-finite values. Records with a
+  decimal field also carry scalar and list floats as native CBOR numbers.
 - A JSON number read into an `F32` field becomes the nearest `F32`, and the shortest
   decimal a writer prints for an `F32` reads back as that same `F32`, also where the number lies
   exactly halfway between two of them once read as a 64-bit float. A number beyond the type's range

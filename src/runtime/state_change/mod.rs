@@ -6,7 +6,7 @@
 //!   other partitions; and admitting each page's changes as the unit's own work.
 //! - **Depends on.** The unit's task, the partitions' branch tables, the unit's part in a partition
 //!   transition with what it publishes about it, its freeze and work counts, whether its domain
-//!   stops or pauses on this node, and the statement's compiled condition.
+//!   stops or pauses on this node, and the statement's compiled condition and `SET` list.
 //! - **Must not know.** Plexus text, the schedule a statement was planned against, who asked for
 //!   the change, or where its report goes.
 
@@ -22,6 +22,7 @@ mod keys;
 pub(in crate::runtime) mod lookup;
 pub(in crate::runtime) mod moves;
 mod page;
+mod record_update;
 pub(in crate::runtime) mod records;
 #[cfg(all(test, feature = "shuttle"))]
 mod shuttle_tests;
@@ -31,7 +32,7 @@ use std::future::Future;
 use arrow_schema::FieldRef;
 use nervix_models::{
     BranchKeyFingerprint, DeduplicatorName, DomainName, DomainNodeRef, DomainNodeUnitRef,
-    ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName, StateChangeOperation, Unit,
+    ModelKind, NodeRef, NodeUnitRef, ParametrizerName, RelayName, Unit,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, Mutex, MutexGuard, StdArc, mpsc};
 use tracing::debug;
@@ -41,6 +42,7 @@ pub(crate) use self::{
     judge::UnitCondition,
     moves::RangeVisits,
     page::{ChangedPage, KeyRange, NextPage, NextVisit, VisitedPage},
+    record_update::RecordUpdate,
 };
 use self::{
     judge::{Judgement, RowsToJudge},
@@ -105,20 +107,34 @@ impl ChangeTurn {
 
 /// What a statement does to the rows of one unit's state table, compiled for the unit.
 pub(crate) struct UnitStateChange {
-    pub(crate) operation: StateChangeOperation,
+    pub(crate) table: ChangedTable,
     pub(crate) rows: SelectedRows,
 }
 
-/// A state table a statement can change: the graph node that keeps it, and what its rows are read
-/// by.
+/// A state table a statement can change: the graph node that keeps it, what its rows are read by,
+/// and what becomes of the selected ones.
 pub(crate) enum ChangedTable {
-    /// The keys a deduplicator remembers, whose key has these fields, in its order.
+    /// The keys a deduplicator remembers, whose key has these fields, in its order. The
+    /// deduplicator forgets the selected ones.
     DeduplicatorKeys {
         deduplicator: DeduplicatorName,
         key: Vec<FieldRef>,
     },
     /// The record each branch of a materialized relay keeps, which has this many fields.
-    RelayRecord { relay: RelayName, fields: usize },
+    RelayRecord {
+        relay: RelayName,
+        fields: usize,
+        change: RecordChange,
+    },
+}
+
+/// What becomes of the records a statement selects.
+#[derive(Clone)]
+pub(crate) enum RecordChange {
+    /// Their branches lose them.
+    Drop,
+    /// They are corrected in place, by one list every page of the unit computes.
+    Update(Arc<RecordUpdate>),
 }
 
 impl ChangedTable {
@@ -190,6 +206,7 @@ enum StateOwner {
     Relay {
         commands: mpsc::Sender<RelayStateCommand>,
         fields: usize,
+        change: RecordChange,
     },
 }
 
@@ -230,13 +247,18 @@ impl Runtime {
                     };
                     (owner, task.change_turn.clone(), transition)
                 }
-                ChangedTable::RelayRecord { relay, fields } => {
+                ChangedTable::RelayRecord {
+                    relay,
+                    fields,
+                    change,
+                } => {
                     let task = execution
                         .relay_state_tasks
                         .get(&RelayUnitRef::new(relay.clone(), unit))?;
                     let owner = StateOwner::Relay {
                         commands: task.commands.clone(),
                         fields: *fields,
+                        change: change.clone(),
                     };
                     (owner, task.change_turn.clone(), transition)
                 }
@@ -288,7 +310,7 @@ impl Runtime {
 }
 
 impl StateChangeUnit {
-    /// Applies `change` to the next page of the unit's branches: the first ones of `range` that the
+    /// Changes `rows` in the next page of the unit's branches: the first ones of `range` that the
     /// current partition count places in the unit. `visits` says what the units that held keys of
     /// the range outside their partition did with them.
     ///
@@ -296,14 +318,14 @@ impl StateChangeUnit {
     /// began are done.
     pub(crate) async fn change_placed_page(
         &self,
-        change: &UnitStateChange,
+        rows: &SelectedRows,
         range: KeyRange,
         visits: &Arc<RangeVisits>,
         stop: &CancellationToken,
     ) -> ChangedPage {
         let mut page = ChangePage::empty(range.after);
         let cut = self
-            .work_through(change, range, visits, &mut page, stop)
+            .work_through(rows, range, visits, &mut page, stop)
             .await
             .err();
         page.finish(self.unit.unit, visits, cut)
@@ -311,7 +333,7 @@ impl StateChangeUnit {
 
     async fn work_through(
         &self,
-        change: &UnitStateChange,
+        rows: &SelectedRows,
         range: KeyRange,
         visits: &Arc<RangeVisits>,
         page: &mut ChangePage,
@@ -321,20 +343,20 @@ impl StateChangeUnit {
         *page = match &self.parametrizer {
             Some(parametrizer) => {
                 let tables = self.tables(parametrizer, stop).await?;
-                ChangePage::of_tables(&tables, range, change.rows.branch()).await
+                ChangePage::of_tables(&tables, range, rows.branch()).await
             }
             None => ChangePage::of_execution(),
         };
         let visited = VisitedKeys::Placed(visits.clone());
-        self.change_branches(change, visited, page, stop).await
+        self.change_branches(rows, visited, page, stop).await
     }
 
-    /// Applies `change` to the next page of the keys the unit holds outside their partition, the
-    /// ones that follow `after` by fingerprint, and says what became of each. `stop` ends the page
-    /// as it ends [`Self::change_placed_page`].
+    /// Changes `rows` in the next page of the keys the unit holds outside their partition, the ones
+    /// that follow `after` by fingerprint, and says what became of each. `stop` ends the page as it
+    /// ends [`Self::change_placed_page`].
     pub(crate) async fn change_misplaced_page(
         &self,
-        change: &UnitStateChange,
+        rows: &SelectedRows,
         after: Option<BranchKeyFingerprint>,
         stop: &CancellationToken,
     ) -> VisitedPage {
@@ -350,9 +372,9 @@ impl StateChangeUnit {
             Ok(None) => return VisitedPage::unvisited(NextVisit::Finished),
             Err(cut) => return VisitedPage::cut(cut),
         };
-        let mut page = ChangePage::of_holdings(&holdings, after, change.rows.branch());
+        let mut page = ChangePage::of_holdings(&holdings, after, rows.branch());
         let cut = self
-            .change_branches(change, VisitedKeys::Misplaced, &mut page, stop)
+            .change_branches(rows, VisitedKeys::Misplaced, &mut page, stop)
             .await
             .err();
         page.finish_visit(self.unit.unit, holdings.start, cut)
@@ -372,19 +394,16 @@ impl StateChangeUnit {
         self.until(turn, stop).await
     }
 
-    /// Has the unit's task change the branches of `page`, which are the ones `visited` says of the
-    /// unit's keys.
+    /// Has the unit's task change `rows` of the branches of `page`, which are the ones `visited`
+    /// says of the unit's keys.
     async fn change_branches(
         &self,
-        change: &UnitStateChange,
+        rows: &SelectedRows,
         visited: VisitedKeys,
         page: &mut ChangePage,
         stop: &CancellationToken,
     ) -> Result<(), PageCut> {
-        // Every operation of these tables removes the selected rows. One that does something else
-        // with them does not compile until it is handled here.
-        let StateChangeOperation::Delete = change.operation;
-        let condition = change.rows.condition();
+        let condition = rows.condition();
         match &self.owner {
             StateOwner::Deduplicator { reads, key } => {
                 KeysChange {
@@ -398,13 +417,18 @@ impl StateChangeUnit {
                 .change(page)
                 .await
             }
-            StateOwner::Relay { commands, fields } => {
+            StateOwner::Relay {
+                commands,
+                fields,
+                change,
+            } => {
                 RelayRecordsChange {
                     unit: self,
                     visited,
                     commands,
                     fields: *fields,
                     condition,
+                    change,
                     stop,
                 }
                 .change(page)
@@ -457,8 +481,9 @@ impl StateChangeUnit {
     /// The branch table of the partition `unit` as its scheduled owner published it, once this node
     /// has it, or nothing when the node has no part of the partition any more.
     ///
-    /// The owner tells its followers of its next change only. A node that returned, or that was out
-    /// of reach, therefore has no table while the partition is quiet, so the page asks for it.
+    /// A node that has just installed the partition has no table until the owner tells it something.
+    /// While the partition is quiet, that can take until the owner next looks after its followers,
+    /// so the page asks for the table.
     async fn partition_table(
         &self,
         parametrizer: &ParametrizerName,

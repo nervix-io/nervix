@@ -1,7 +1,7 @@
-use std::time::Duration;
+use std::{hint::black_box, time::Duration};
 
 use arch_into::ArchInto as _;
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use nervix_primitives::time::Instant;
 use nervix_server::runtime::relay_interaction_benchmark::{
     DeliveryObservationBenchmark, RelayBranchPathBenchmark, RelayInteractionBenchmark,

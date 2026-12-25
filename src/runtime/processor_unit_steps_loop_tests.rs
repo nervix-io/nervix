@@ -16,7 +16,7 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_interconnect::PartitionClaimOutcome;
+use nervix_interconnect::{PartitionClaimOutcome, PartitionReleaseTime};
 use nervix_models::{DiscardedWorkKind, StateInspectionBranchSelection as Selection};
 
 use super::*;
@@ -234,12 +234,13 @@ impl GrowingUnit {
             .start_in_transition(&self.runtime, &self.domain, input)
     }
 
-    /// Asks `processor` to release `key`, as the unit that claims the key does. Returns once the
-    /// request is in the processor's commands, which hold one at a time.
+    /// Asks `processor` to release `key` at `time`, as the unit that claims the key does. Returns
+    /// once the request is in the processor's commands, which hold one at a time.
     async fn ask_release(
         &self,
         processor: &RunningProcessor,
         key: &Option<BranchKey>,
+        time: PartitionReleaseTime,
     ) -> AskedRelease {
         let (reply, released) = HolderReply::channel();
         timeout(
@@ -249,7 +250,7 @@ impl GrowingUnit {
                 .send(ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
                     epoch: self.transition.epoch,
                     key: key.clone(),
-                    step: HolderStep::Release(reply),
+                    step: HolderStep::Release { time, reply },
                 })),
         )
         .await
@@ -280,6 +281,18 @@ impl AskedRelease {
             .expect("the holder answers the release")
             .expect("the processor keeps the claimant's response")
             .expect("the holder is ready for the claimant's epoch")
+    }
+
+    /// Waits until the holder refused the request.
+    async fn refused(self) {
+        let answer = timeout(WAIT, self.0)
+            .await
+            .expect("a busy branch does not hold back the answer")
+            .expect("the processor keeps the claimant's response");
+        assert!(
+            answer.is_err(),
+            "a branch at work is not released at rest, found {answer:?}"
+        );
     }
 }
 
@@ -327,7 +340,16 @@ async fn a_release_waiting_for_its_busy_branch_leaves_its_unit_answering_reads()
         .publish(fixture.input_batch(&beta, 20, AckSet::empty()))
         .await;
     until_a_batch_waits_for_the_data_class(executor).await;
-    let released = unit.ask_release(&processor, &beta).await;
+    // Nothing waits for a key released at rest, so its busy branch goes on and the claimant is
+    // refused at once.
+    let at_rest = unit
+        .ask_release(&processor, &beta, PartitionReleaseTime::AtRest)
+        .await;
+    at_rest.refused().await;
+    until_inspected(&processor, &[beta.clone(), gamma.clone()]).await;
+    let released = unit
+        .ask_release(&processor, &beta, PartitionReleaseTime::WorkFinished)
+        .await;
     // Beta cannot stop while its batch waits, so a read that no longer names beta is answered while
     // the release waits for it.
     until_inspected(&processor, std::slice::from_ref(&gamma)).await;
@@ -379,10 +401,14 @@ async fn a_release_that_comes_while_its_keys_branch_is_built_waits_for_that_bran
         .publish(unit.fixture.input_batch(&gamma, 20, acks))
         .await;
     filled.until_it_has_a_waiter().await;
-    let mut released = unit.ask_release(&processor, &gamma).await;
+    let mut released = unit
+        .ask_release(&processor, &gamma, PartitionReleaseTime::WorkFinished)
+        .await;
     // A second request is taken into the processor's commands only once the unit took the first.
     let beta = string_branch_key("tenant", "beta");
-    let not_held = unit.ask_release(&processor, &beta).await;
+    let not_held = unit
+        .ask_release(&processor, &beta, PartitionReleaseTime::WorkFinished)
+        .await;
     released.assert_waits();
     assert!(
         filled.has_waiter(),

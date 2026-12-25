@@ -73,6 +73,7 @@ mod pooled_client;
 mod row_requests;
 mod service_url;
 mod session_retirement;
+mod sql_decimal;
 mod tls;
 mod websocket_signaling;
 
@@ -156,6 +157,7 @@ pub use service_url::{ServiceUrl, ServiceUrlError};
 pub use session_retirement::{
     SessionRetirement, SessionRetirementRecordError, SessionRetirementServices,
 };
+pub use sql_decimal::{MappedSqlDecimal, SqlDecimalDigits, SqlDecimalRefusal, SqlDecimalShape};
 pub use tls::{
     DriverTlsFiles, DriverTrust, HostTrustReading, ReplacementCaTls, RustlsClientConfigProvider,
     ServerCertificateTrust, TlsClientConfigError,

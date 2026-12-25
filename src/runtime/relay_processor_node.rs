@@ -69,9 +69,9 @@ enum ProcessorInput {
 }
 
 /// A row of a batch whose key part could not be computed, and the error it raised.
-struct FailedKeyRow {
-    row: usize,
-    error: RaisedMessageError,
+pub(in crate::runtime) struct FailedKeyRow {
+    pub(in crate::runtime) row: usize,
+    pub(in crate::runtime) error: RaisedMessageError,
 }
 
 /// The deduplicator or reorderer whose key failed for some rows of a batch, as it names itself on
@@ -701,6 +701,43 @@ impl RelayProcessorNode {
             | RelayProcessorOperationNode::Correlator { .. }
             | RelayProcessorOperationNode::Inferencer { .. }
             | RelayProcessorOperationNode::WasmProcessor { .. } => true,
+        }
+    }
+
+    /// Whether this processor, in a unit on `course`, leaves the results that fall due in it to
+    /// whoever goes on from the unit's state.
+    ///
+    /// A window keeps its rows and their deadlines in its state. Whoever goes on from the state sends
+    /// what is due, so a window that ends or rests sends nothing itself: sent by both, the result
+    /// would arrive twice, and sent into relays that end too, never.
+    ///
+    /// A guest keeps its totals in its state, but never a timeout it requested: the guest that goes
+    /// on requests it again. After a move copied the state, nothing that another callback did would
+    /// reach that guest. While its domain rests, a guest is still called at its timeouts as long as a
+    /// source waits for an input it has not decided, because the domain's drain waits for it too.
+    ///
+    /// No state of a reorderer or a correlator carries the rows it holds on together with what their
+    /// sources still wait for, so only the unit that holds them can send them. The other kinds start
+    /// nothing as time passes.
+    pub(super) fn leaves_due_results(&self, course: UnitCourse) -> bool {
+        match &self.operation {
+            RelayProcessorOperationNode::WindowProcessor { .. } => match course {
+                UnitCourse::RunsOn | UnitCourse::Ends | UnitCourse::Dropped => false,
+                UnitCourse::Rests | UnitCourse::Replaced | UnitCourse::HandedOver => true,
+            },
+            RelayProcessorOperationNode::WasmProcessor { ack_map, .. } => match course {
+                UnitCourse::RunsOn
+                | UnitCourse::Ends
+                | UnitCourse::Replaced
+                | UnitCourse::Dropped => false,
+                UnitCourse::Rests => !ack_map.owe_an_answer(),
+                UnitCourse::HandedOver => true,
+            },
+            RelayProcessorOperationNode::Reorderer { .. }
+            | RelayProcessorOperationNode::Correlator { .. }
+            | RelayProcessorOperationNode::Deduplicator { .. }
+            | RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::Inferencer { .. } => false,
         }
     }
 
@@ -1583,11 +1620,11 @@ impl RelayProcessorNode {
                     output_routes,
                     left_relays,
                     right_relays,
-                    correlate_where: _,
+                    correlate_by: _,
                     match_policy,
                     max_time: _,
                     timeout_policy: _,
-                    compiled_where_program,
+                    compiled_key_programs,
                     compiled_output_programs,
                     state,
                 } => {
@@ -1607,17 +1644,85 @@ impl RelayProcessorNode {
                         );
                         return;
                     };
-                    let Some(where_program) = compiled_where_program.as_ref() else {
+                    let projection = KeyProjectionKind::Correlator(side);
+                    let Some(key_programs) = compiled_key_programs.as_deref() else {
                         branch.runtime.handle_internal_processor_error_for_acks(
                             &branch.domain,
                             self.kind,
                             &self.processor,
                             batch.acks.iter(),
-                            &Report::new(CorrelatorError::MissingMatchProgram),
+                            &Report::new(RelayProcessorError::MissingKeyProgram { projection }),
                         );
                         return;
                     };
-                    let messages = match batch.clone().try_into_messages() {
+                    // Every record's key is computed once, for the whole batch, before anything
+                    // of the waiting state changes.
+                    let arriving = self
+                        .remote_ack_timing
+                        .keep_alive_while_pending(
+                            &batch,
+                            self.remote_ack_timing.keep_alive_while_pending(
+                                &**state,
+                                correlator_arriving_keys(
+                                    ProgramRun {
+                                        executor: branch.runtime.executor(),
+                                        now: execution_now,
+                                        ack_timing: &self.remote_ack_timing,
+                                    },
+                                    key_programs.side(side),
+                                    side,
+                                    &batch,
+                                    &materialized_values,
+                                ),
+                            ),
+                        )
+                        .await;
+                    let ArrivingKeys { keys, failed } = match arriving {
+                        Ok(arriving) => arriving,
+                        Err(error) => {
+                            branch.runtime.handle_internal_processor_error_for_acks(
+                                &branch.domain,
+                                self.kind,
+                                &self.processor,
+                                batch.acks.iter(),
+                                &error,
+                            );
+                            return;
+                        }
+                    };
+                    if keys.len() != batch.acks.len() {
+                        branch.runtime.handle_internal_processor_error_for_acks(
+                            &branch.domain,
+                            self.kind,
+                            &self.processor,
+                            batch.acks.iter(),
+                            &Report::new(CorrelatorError::ArrivingKeyCount {
+                                keys: keys.len(),
+                                rows: batch.acks.len(),
+                            }),
+                        );
+                        return;
+                    }
+                    // A record without a key fails alone: it pairs with nothing, waits for
+                    // nothing and changes no waiting record.
+                    let mut batch = batch;
+                    let refused = refuse_failed_keys(
+                        branch,
+                        KeyFailureContext {
+                            node_kind: self.kind,
+                            processor: &self.processor,
+                            projection,
+                            materialized_state: &materialized_values,
+                            execution_now,
+                        },
+                        &mut batch,
+                        failed,
+                    )
+                    .await;
+                    if !refused {
+                        return;
+                    }
+                    let messages = match batch.try_into_messages() {
                         Ok(messages) => messages,
                         Err(error_and_batch) => {
                             let failure = *error_and_batch;
@@ -1638,47 +1743,20 @@ impl RelayProcessorNode {
                     let mut correlations =
                         Vec::<(CorrelatorPendingMessage, CorrelatorPendingMessage)>::new();
                     let materialized_state = state.side_inputs(materialized_values);
-                    for message in messages {
+                    for (message, key) in messages.into_iter().zip(keys) {
                         nervix_primitives::task::consume_budget().await;
+                        // A record whose key failed left the batch with its acknowledgement, as
+                        // its error was reported above.
+                        let Some(key) = key else {
+                            continue;
+                        };
                         let incoming = CorrelatorPendingMessage::arriving(
                             execution_now,
                             message,
                             materialized_state.clone(),
                         );
-                        match self
-                            .remote_ack_timing
-                            .keep_alive_while_pending(
-                                &batch,
-                                self.remote_ack_timing.keep_alive_while_pending(
-                                    correlations.as_slice(),
-                                    correlate_incoming_message(
-                                        ProgramRun {
-                                            executor: branch.runtime.executor(),
-                                            now: execution_now,
-                                            ack_timing: &self.remote_ack_timing,
-                                        },
-                                        where_program,
-                                        side,
-                                        *match_policy,
-                                        state,
-                                        incoming,
-                                    ),
-                                ),
-                            )
-                            .await
-                        {
-                            Ok(Some(pair)) => correlations.push(pair),
-                            Ok(None) => {}
-                            Err(failure) => {
-                                failure
-                                    .report(CorrelatorComparisonContext {
-                                        branch: &*branch,
-                                        node_kind: self.kind,
-                                        processor: &self.processor,
-                                        execution_now,
-                                    })
-                                    .await;
-                            }
+                        if let Some(pair) = state.correlate(side, *match_policy, key, incoming) {
+                            correlations.push(pair);
                         }
                     }
                     if correlations.is_empty() {
@@ -1755,7 +1833,7 @@ impl RelayProcessorNode {
                         let outcomes = match self
                             .remote_ack_timing
                             .keep_alive_while_pending(
-                                &*state,
+                                &**state,
                                 evaluate_correlator_output_batch(
                                     ProgramRun {
                                         executor: branch.runtime.executor(),
@@ -1810,7 +1888,7 @@ impl RelayProcessorNode {
                         }
                         self.remote_ack_timing
                             .keep_alive_while_pending(
-                                &*state,
+                                &**state,
                                 enqueue_correlator_output(
                                     CorrelatorOutputContext {
                                         branch,
@@ -1913,9 +1991,12 @@ impl RelayProcessorNode {
         })
     }
 
+    /// Runs what is due: the output its collectors and routes hold, and the results that fall due in
+    /// it, unless a unit on `course` leaves those.
     pub(super) fn tick<'a>(
         &'a mut self,
         branch: &'a mut BranchRuntime,
+        course: UnitCourse,
         snapshot: &'a DomainExecutionSnapshot,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
         Box::pin(async move {
@@ -1943,6 +2024,9 @@ impl RelayProcessorNode {
                     now,
                 )
                 .await;
+            }
+            if self.leaves_due_results(course) {
+                return;
             }
             let domain_clock = branch.domain_clock.clone();
             match &mut self.operation {
@@ -2125,6 +2209,7 @@ impl RelayProcessorNode {
                             // had requested ended with it.
                             break;
                         };
+                        live.runs_a_timeout();
                         let timeout_result = live
                             .guest
                             .on_timeout_in_context(
@@ -2263,9 +2348,12 @@ impl RelayProcessorNode {
             else {
                 return;
             };
-            if instance.is_none() {
+            let Some(live) = instance.as_mut() else {
                 return;
-            }
+            };
+            // Asked from here on, also where the flush ends before it reaches the guest: asking it
+            // again would end the same way, and a planned move would ask for ever.
+            live.is_asked_to_flush();
             if output_routes.routes.is_empty() {
                 return;
             }
@@ -2278,9 +2366,6 @@ impl RelayProcessorNode {
             ) else {
                 return;
             };
-            let live = instance
-                .as_mut()
-                .verified("the is_none check above returned unless this branch holds an instance");
             let flush_result = live
                 .guest
                 .flush_in_context(nervix_wasm::WasmExecutionContext::new(execution_now))
@@ -2629,7 +2714,12 @@ impl RelayProcessorNode {
         SpawnedSnapshotTask { task, requests }
     }
 
-    pub(super) fn next_deadline(&self) -> Option<Timestamp> {
+    /// The next time this processor acts on its own, in a unit on `course`. A result it leaves is
+    /// nothing it waits for.
+    pub(super) fn next_deadline(&self, course: UnitCourse) -> Option<Timestamp> {
+        if self.leaves_due_results(course) {
+            return None;
+        }
         match &self.operation {
             RelayProcessorOperationNode::Deduplicator { .. } => None,
             RelayProcessorOperationNode::WindowProcessor {

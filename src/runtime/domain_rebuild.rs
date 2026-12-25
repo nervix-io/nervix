@@ -18,12 +18,14 @@
 )]
 
 use error_stack::ResultExt as _;
+use nervix_primitives::collections::dash_map::Entry;
 
 use super::{
     emitter_supervision::EmitterInput, partition_claims::UnitPartitionTransition,
     relay_repartition::relay_transitions, runtime_lifecycle::ExecutionRoutes,
     signaling_protocols::DomainSignalingProtocols, state_change::StateChangeCounters, *,
 };
+use crate::registry::PlannedEndpoint;
 
 /// One locally placed emitter unit a rebuild starts, with the relay consumers it reads.
 struct EmitterSpec {
@@ -126,7 +128,8 @@ impl Runtime {
 
         let mut endpoint_routes = HashMap::new();
         for endpoint in plan.endpoints.values() {
-            let route = EndpointRoute::declared(endpoint, &signaling_protocols)
+            let route = self
+                .prepare_endpoint_route(domain, endpoint, &signaling_protocols)
                 .assured("the domain plan resolved each endpoint signaling protocol");
             endpoint_routes.insert(endpoint.name.clone(), route);
         }
@@ -179,7 +182,8 @@ impl Runtime {
                     }
                 }
             }
-            if let Some(route) = EndpointRoute::declared(endpoint, &signaling_protocols) {
+            let route = self.prepare_endpoint_route(domain, endpoint, &signaling_protocols);
+            if let Some(route) = route {
                 routes.insert(endpoint.name.clone(), route);
             }
         }
@@ -187,6 +191,26 @@ impl Runtime {
             routes,
             signaling_protocols,
         }
+    }
+
+    /// Resolves a declaration while keeping its installed registry across revisions of a running
+    /// domain.
+    fn prepare_endpoint_route(
+        &self,
+        domain: &DomainName,
+        endpoint: &PlannedEndpoint,
+        protocols: &DomainSignalingProtocols,
+    ) -> Option<EndpointRoute> {
+        let previous_registry = if let nervix_models::EndpointKind::Prometheus = endpoint.kind
+            && let Some(execution) = self.inner.executions.get(domain)
+            && !execution.passive_only
+            && let Some(route) = execution.endpoint_routes.get(&endpoint.name)
+        {
+            route.kind.prometheus_registry().cloned()
+        } else {
+            None
+        };
+        EndpointRoute::declared(endpoint, protocols, previous_registry)
     }
 
     /// This node's side of `relay`, kept across rebuilds so that whoever holds its gates keeps them
@@ -308,6 +332,59 @@ impl Runtime {
         self.announce_installed_revision(domain);
     }
 
+    /// Takes the execution of `domain` off this node, as [`Self::take_domain_execution`] does, and
+    /// withdraws its routing.
+    pub(in crate::runtime) fn withdraw_domain_execution(
+        &self,
+        domain: &DomainName,
+        desired: Option<&ExecutionRevision>,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> Option<DomainExecution> {
+        let mut execution = self.take_domain_execution(domain, desired, local_node_id)?;
+        execution.routing.deactivate();
+        Some(execution)
+    }
+
+    /// Takes the execution of `domain` off this node, for its tasks to end, and leaves its routing
+    /// to the caller. `desired` is the revision this node builds next, if it builds one, and
+    /// `local_node_id` names this node in it; an unplaced revision needs none.
+    ///
+    /// Every processor unit learns first what becomes of it, because its branches run one last flush
+    /// as they end. The relays end beside them, so what falls due in a unit whose state goes on is
+    /// left to whoever goes on from it, here or on the node the unit moves to. The hold of a planned
+    /// move that took the unit away can end as soon as the execution is off the node, and nothing
+    /// tells the unit anything afterwards.
+    pub(super) fn take_domain_execution(
+        &self,
+        domain: &DomainName,
+        desired: Option<&ExecutionRevision>,
+        local_node_id: Option<&ClusterNodeName>,
+    ) -> Option<DomainExecution> {
+        let Entry::Occupied(installed) = self.inner.executions.entry(domain.clone()) else {
+            return None;
+        };
+        for (unit, task) in &installed.get().node_tasks {
+            let course = match desired {
+                // The domain ends on this node, or the node stops. If anything runs the unit again, it
+                // goes on from the state the unit leaves.
+                None => UnitCourse::Rests,
+                Some(desired) if !desired.continues_unit_state(&installed.get().revision, unit) => {
+                    UnitCourse::Ends
+                }
+                Some(desired)
+                    if desired.nodes.get(&unit.node).is_some_and(|node| {
+                        Self::scheduled_unit_executes_locally(node, unit.unit, local_node_id)
+                    }) =>
+                {
+                    UnitCourse::Rests
+                }
+                Some(_) => UnitCourse::HandedOver,
+            };
+            task.put_on_course(course);
+        }
+        Some(installed.remove())
+    }
+
     pub(in crate::runtime) async fn rebuild_domain_from_revision(
         &self,
         local_node_id: &ClusterNodeName,
@@ -320,6 +397,24 @@ impl Runtime {
         // Their futures stay indirect to bound this coordinator's debug poll frame.
         let retiring =
             self.retiring_ingestor_inputs(domain, revision.as_deref(), Some(local_node_id));
+        if let Some(revision) = revision.as_deref()
+            && self.inner.domains.get(domain).is_some_and(|state| {
+                matches!(
+                    state.status,
+                    nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Paused
+                )
+            })
+        {
+            for plan in revision.entrypoints.ingestors() {
+                nervix_primitives::task::consume_budget().await;
+                self.keep_ingestor_listener(
+                    revision,
+                    &plan.ingestor.name,
+                    plan.ingestor.unit,
+                    Some(local_node_id),
+                );
+            }
+        }
         Box::pin(self.stop_replaced_ingestor_layouts(domain, revision.as_deref())).await?;
         Box::pin(self.stop_domain_ingestors(
             domain,
@@ -339,7 +434,9 @@ impl Runtime {
             None => 0,
         };
         let mut kept_routes = None;
-        if let Some((_, mut existing)) = self.inner.executions.remove(domain) {
+        if let Some(existing) =
+            self.withdraw_domain_execution(domain, revision.as_deref(), Some(local_node_id))
+        {
             let reset_keys = if let Some(desired) = &revision {
                 existing
                     .revision
@@ -350,7 +447,6 @@ impl Runtime {
             } else {
                 Vec::new()
             };
-            existing.routing.deactivate();
             // A test build can hold the teardown here, once the domain's execution is out of the
             // node and before its tasks end, as a teardown slow to end them would.
             #[cfg(feature = "testing")]
@@ -398,7 +494,7 @@ impl Runtime {
 
         let Some(revision) = revision else {
             self.withdraw_undeclared_relay_subscriptions(domain, |_| false);
-            self.clear_domain_ingestor_quiescence(domain);
+            self.clear_domain_ingestor_quiescence(domain).await;
             self.inner.compiled_domain_udfs.remove(domain);
             self.clear_state_identities(domain);
             return Ok(());
@@ -437,7 +533,7 @@ impl Runtime {
             .change_context_lazy(build)?;
         }
         if stopped {
-            self.clear_domain_ingestor_quiescence(domain);
+            self.clear_domain_ingestor_quiescence(domain).await;
             let execution =
                 Box::pin(self.build_passive_execution_from_revision(domain, revision)).await?;
             KeptDomainRoutes::replace(kept_routes);
@@ -838,10 +934,11 @@ impl Runtime {
                 .template
                 .as_ref()
                 .clone();
+            let course = self.starting_unit_course(domain, entity.node.kind);
             node_tasks.insert(
                 entity,
                 spawn_processor_node_runtime(
-                    ProcessorRuntimeContext::new(self.clone(), domain.clone()),
+                    ProcessorRuntimeContext::on_course(self.clone(), domain.clone(), course),
                     &shutdown_tx,
                     template,
                     inputs,
@@ -990,6 +1087,7 @@ impl Runtime {
                 parametrized_entrypoints,
                 endpoint_routes,
                 node_tasks,
+                units_run_on_since: None,
                 emitter_tasks,
                 generator_tasks,
                 reingestor_tasks,
@@ -1184,6 +1282,7 @@ impl Runtime {
             parametrized_entrypoints: HashMap::default(),
             endpoint_routes,
             node_tasks: HashMap::default(),
+            units_run_on_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),

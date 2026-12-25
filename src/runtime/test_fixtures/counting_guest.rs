@@ -1,10 +1,10 @@
-//! A compiled WASM guest whose saves a test decides.
+//! A WASM guest that a test compiles from a few instructions.
 //!
 //! Layer: test harness.
-//!
-//! - **Owns.** The guest's module text, its compilation, and what an instance of it starts from.
-//! - **Depends on.** The WASM engine and the runtime's processor instances.
-//! - **Must not know.** What a test does with the saves of an instance.
+//! - **Owns.** A guest whose every export succeeds, except those whose instructions a test chooses, and
+//!   what an instance of one of its branches starts from.
+//! - **Depends on.** The WASM runtime and the runtime's test names.
+//! - **Must not know.** What a test does with the guest.
 
 #![cfg_attr(
     nervix_lint,
@@ -22,15 +22,39 @@ pub(in crate::runtime) struct CountingGuest {
     pub(in crate::runtime) init: nervix_wasm::WasmBranchInit,
 }
 
+/// The instructions of the exports in which one test guest differs from another.
+pub(in crate::runtime) struct GuestBodies<'a> {
+    /// What `nervix_load_state` runs.
+    pub(in crate::runtime) load: &'a str,
+    /// What `nervix_dump_state` runs.
+    pub(in crate::runtime) dump: &'a str,
+    /// What `nervix_flush` runs.
+    pub(in crate::runtime) flush: &'a str,
+}
+
 impl CountingGuest {
-    /// Compiles a guest whose `nervix_load_state` and `nervix_dump_state` run `load` and `dump`.
-    /// Its every other export succeeds without emitting anything. Its memory starts with one page,
-    /// and its buffer begins at offset 1024.
+    /// Compiles a guest whose `nervix_load_state` and `nervix_dump_state` run `load` and `dump`, and
+    /// whose every other export succeeds without emitting anything.
     pub(in crate::runtime) async fn compile(
         executor: &nervix_execution::Executor,
         load: &str,
         dump: &str,
     ) -> Self {
+        let bodies = GuestBodies {
+            load,
+            dump,
+            flush: "i32.const 0",
+        };
+        Self::compile_bodies(executor, bodies).await
+    }
+
+    /// Compiles a guest that runs `bodies`. Its every other export succeeds without emitting
+    /// anything. Its memory starts with one page, and its buffer begins at offset 1024.
+    pub(in crate::runtime) async fn compile_bodies(
+        executor: &nervix_execution::Executor,
+        bodies: GuestBodies<'_>,
+    ) -> Self {
+        let GuestBodies { load, dump, flush } = bodies;
         let wat = format!(
             r#"
             (module
@@ -41,7 +65,7 @@ impl CountingGuest {
                 (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
                 (func (export "nervix_process_batch") (param i32 i32) (result i32) i32.const 0)
                 (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
-                (func (export "nervix_flush") (result i32) i32.const 0)
+                (func (export "nervix_flush") (result i32) {flush})
                 (func (export "nervix_read_emit") (result i32) i32.const 0)
                 (func (export "nervix_dump_state") (result i32) {dump})
                 (func (export "nervix_load_state") (param i32 i32) (result i32) {load})

@@ -2,7 +2,7 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The table a follower ends with after news that was cut short, after news it was out
-//!   of reach for, and under an owner that restarted from an older checkpoint.
+//!   of reach for, once it is back, and under an owner that restarted from an older checkpoint.
 //! - **Depends on.** Two nodes that apply one schedule over authenticated loopback transports, with
 //!   the production partition services and request handlers on both.
 //! - **Must not know.** How an entry point holds its record, or how a processor follows a branch.
@@ -15,14 +15,13 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_interconnect::{
-    BranchPublicationResponse, InterconnectRequest as _, LinkState, MemberLink, Transport,
-};
+use nervix_execution::Executor;
+use nervix_interconnect::{BranchPublicationResponse, Transport};
 use nervix_models::{
-    ClusterSchedule, CreateParametrizer, CreateRelay, CreateSchema, Model, NodeEndpoint,
-    NodeSchedule, ParametrizerPartitions, ParseAsType, RelayParametrization,
-    ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain, SchemaField,
-    SchemaFingerprint,
+    ClusterSchedule, CreateParametrizer, CreateRelay, CreateSchema, DataPlaneSettingOverrides,
+    DataPlaneSettings, Model, NodeEndpoint, NodeSchedule, ParametrizerPartitions, ParseAsType,
+    RelayParametrization, ResolvedParametrization, ResolvedParametrizerPartitions, ScheduledDomain,
+    SchemaField, SchemaFingerprint,
 };
 use nervix_primitives::{
     sync::{
@@ -39,17 +38,23 @@ use super::{
 };
 use crate::{
     application::test_fixtures::TestCertificateAuthority,
-    runtime::test_fixtures::{
-        attach_loopback_cluster_over, domain, named, test_event_relays, unpaced_domain_state,
+    runtime::{
+        RuntimeEnvironment, RuntimeSettings,
+        test_fixtures::{
+            attach_loopback_cluster_over, domain, named, test_event_relays, unpaced_domain_state,
+        },
     },
 };
 
 /// How often an owner looks at its partition by itself.
 const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(20);
 
+/// So long that an owner never looks at its partition by itself while a test runs.
+pub(super) const NO_MAINTENANCE_TICK: Duration = Duration::from_secs(3600);
+
 /// How long a test waits for something before it reports that it never happens. Far longer than any
 /// of it takes on a loaded host.
-const HANG_GUARD: Duration = Duration::from_secs(30);
+pub(super) const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// Every tenant these tests place.
 const TENANTS: [&str; 5] = ["acme", "beta", "delta", "echo", "gamma"];
@@ -64,7 +69,7 @@ fn following() -> ClusterNodeName {
     named("node-2")
 }
 
-fn by_tenant() -> ParametrizerName {
+pub(super) fn by_tenant() -> ParametrizerName {
     named("by_tenant")
 }
 
@@ -153,11 +158,25 @@ pub(in crate::runtime) struct TestNode {
 
 impl TestNode {
     /// The node `name` with the test schedule applied as the control plane applies it. Its
-    /// partition service does nothing by itself, so that a test decides what a follower hears.
-    async fn start(name: &ClusterNodeName, authority: &TestCertificateAuthority) -> Self {
+    /// partition service does nothing by itself, so that a test decides what a follower hears. An
+    /// owner whose maintenance the test starts looks at its partition every `maintenance_interval`,
+    /// and never for expired branches.
+    async fn start(
+        name: &ClusterNodeName,
+        authority: &TestCertificateAuthority,
+        maintenance_interval: Duration,
+    ) -> Self {
         let transport = authority.interconnect("test", name).await;
-        let runtime = Runtime::with_persistence(None, MAINTENANCE_INTERVAL)
-            .assured("a runtime without persistence takes any positive snapshot interval");
+        let mut settings = RuntimeSettings::resolve(Some(maintenance_interval), None)
+            .assured("any positive interval is a valid snapshot interval");
+        settings.data_plane = DataPlaneSettings::resolve(DataPlaneSettingOverrides {
+            branch_expiration_scan: Some(NO_MAINTENANCE_TICK),
+            ..Default::default()
+        })
+        .assured("any positive interval is a valid scan interval");
+        let runtime =
+            Runtime::with_environment(RuntimeEnvironment::transient(Executor::default()), settings)
+                .assured("a runtime without a state store opens nothing that can fail");
         attach_loopback_cluster_over(&runtime, name, transport.clone()).await;
         runtime.sync_domains(&BTreeMap::from([(
             domain("default"),
@@ -173,7 +192,7 @@ impl TestNode {
     }
 
     /// The service this node installed for the partition.
-    fn service(&self) -> Arc<ParametrizerPartitionService> {
+    pub(super) fn service(&self) -> Arc<ParametrizerPartitionService> {
         self.runtime
             .inner
             .parametrizer_partitions
@@ -208,12 +227,6 @@ struct Checkpoint {
     version: u64,
 }
 
-/// A follower that went out of reach, and its node's link to the owner from before that.
-struct AwayFollower {
-    link: LinkState,
-    before: MemberLink,
-}
-
 /// A partition's owner and its one follower, each on a node of its own.
 pub(in crate::runtime) struct OwnerAndFollower {
     pub(in crate::runtime) owner: TestNode,
@@ -223,9 +236,15 @@ pub(in crate::runtime) struct OwnerAndFollower {
 
 impl OwnerAndFollower {
     pub(in crate::runtime) async fn start() -> Self {
+        Self::start_looking_every(MAINTENANCE_INTERVAL).await
+    }
+
+    /// An owner that looks at its partition by itself every `maintenance_interval`, once a test
+    /// starts its maintenance.
+    pub(super) async fn start_looking_every(maintenance_interval: Duration) -> Self {
         let authority = TestCertificateAuthority::generate();
-        let owner = TestNode::start(&owning(), &authority).await;
-        let follower = TestNode::start(&following(), &authority).await;
+        let owner = TestNode::start(&owning(), &authority, maintenance_interval).await;
+        let follower = TestNode::start(&following(), &authority, maintenance_interval).await;
         let news = Arc::new(News::default());
         follower
             .transport
@@ -261,6 +280,22 @@ impl OwnerAndFollower {
                 }
             })
             .assured("the fixture registers each handler once");
+        owner
+            .transport
+            .register_handler::<BranchOwnershipRequest, _, _>({
+                let runtime = owner.runtime.clone();
+                move |context, request| {
+                    let runtime = runtime.clone();
+                    let peer = context.peer_node_id().clone();
+                    async move {
+                        let answer = runtime.answer_branch_ownership(&peer, request).await;
+                        BranchOwnershipResponse {
+                            result: answer.map_err(BranchExchangeRefusal::Operation),
+                        }
+                    }
+                }
+            })
+            .assured("the fixture registers each handler once");
         follower
             .transport
             .register_outbound_target(owning(), NodeEndpoint::from(owner.transport.local_addr()));
@@ -269,7 +304,7 @@ impl OwnerAndFollower {
             follower,
             news,
         };
-        nodes.follower_is_in_reach();
+        nodes.follower_comes_back();
         nodes
     }
 
@@ -282,43 +317,17 @@ impl OwnerAndFollower {
 
     /// The follower stops counting as alive on the owner's node, which closes the connections
     /// between the two.
-    fn follower_goes_out_of_reach(&self) -> AwayFollower {
-        let mut link = self.follower.transport.link(&owning());
-        let before = link.current();
+    pub(super) fn follower_goes_out_of_reach(&self) {
         self.owner
             .transport
             .replace_live_nodes(&BTreeSet::from([owning()]));
-        AwayFollower { link, before }
-    }
-
-    /// The follower counts as alive on the owner's node again, and its own node has connected to
-    /// the owner again.
-    ///
-    /// The follower's node can notice late that the owner closed their old connection. A request
-    /// for the table that it sends there until then fails, and so does the place that caused it.
-    /// An entry point asks again after that. These tests ask once, so that a place that fails for
-    /// any other reason fails the test.
-    async fn follower_comes_back(&self, away: AwayFollower) {
-        let AwayFollower { mut link, before } = away;
-        self.follower_is_in_reach();
-        timeout(HANG_GUARD, async {
-            while !link
-                .current()
-                .established_since(&before, BranchTablePageRequest::CLASS)
-            {
-                nervix_primitives::task::consume_budget().await;
-                assert!(
-                    link.changed().await,
-                    "the follower's transport runs as long as its node"
-                );
-            }
-        })
-        .await
-        .expect("the follower's node connects to the owner again");
     }
 
     /// The follower counts as alive on the owner's node, which reaches it at its address.
-    fn follower_is_in_reach(&self) {
+    ///
+    /// The follower's node can still hold the connection that the owner closed as the follower went
+    /// out of reach. What it asks there fails, and is asked again over the next one.
+    pub(super) fn follower_comes_back(&self) {
         self.owner
             .transport
             .replace_live_nodes(&BTreeSet::from([owning(), following()]));
@@ -330,7 +339,7 @@ impl OwnerAndFollower {
 
     /// Asks the owner for the branch of a first record of tenant `name`, as an entry point of its
     /// node does.
-    async fn place(&self, name: &str, accepted_at: i64) {
+    pub(super) async fn place(&self, name: &str, accepted_at: i64) {
         self.owner
             .runtime
             .place_entrypoint_branch(
@@ -424,7 +433,7 @@ impl OwnerAndFollower {
     }
 
     /// The branches the follower knows of.
-    fn followed(&self) -> BTreeMap<&'static str, u64> {
+    pub(super) fn followed(&self) -> BTreeMap<&'static str, u64> {
         let service = self.follower.service();
         let view = service.view.load();
         incarnations(
@@ -433,7 +442,7 @@ impl OwnerAndFollower {
         )
     }
 
-    async fn assert_follower_knows_what_was_decided(&self) {
+    pub(super) async fn assert_follower_knows_what_was_decided(&self) {
         assert_eq!(
             self.followed(),
             self.decided().await,
@@ -499,24 +508,46 @@ async fn a_follower_catches_up_when_nothing_follows_the_news_that_was_cut_short(
 async fn a_follower_catches_up_with_news_it_was_out_of_reach_for() {
     let nodes = OwnerAndFollower::start().await;
     nodes.place("acme", 1).await;
-    let away = nodes.follower_goes_out_of_reach();
+    nodes.follower_goes_out_of_reach();
     nodes.place("beta", 2).await;
-    nodes.follower_comes_back(away).await;
+    nodes.follower_comes_back();
 
     nodes.place("gamma", 3).await;
     nodes.assert_follower_knows_what_was_decided().await;
 }
 
-/// A follower that is back learns what it missed even when nothing new happens.
+/// A follower that is back learns what it missed even when nothing new happens. The owner's own
+/// look at its partition sees to it when nobody noticed the follower's return.
 #[nervix_primitives::test]
 async fn a_follower_that_is_back_catches_up_when_nothing_follows() {
     let nodes = OwnerAndFollower::start().await;
     nodes.place("acme", 1).await;
-    let away = nodes.follower_goes_out_of_reach();
+    nodes.follower_goes_out_of_reach();
     nodes.place("beta", 2).await;
-    nodes.follower_comes_back(away).await;
+    nodes.follower_comes_back();
 
     nodes.start_maintenance().await;
+    nodes.follower_learns_what_was_decided().await;
+}
+
+/// The return of a follower is enough for it to learn what it missed: a branch that began, and one
+/// that ended. Nobody asks the owner for a branch then, and the owner looks at its partition by
+/// itself only long after.
+#[nervix_primitives::test]
+async fn the_return_of_a_follower_brings_it_what_it_missed() {
+    let nodes = OwnerAndFollower::start_looking_every(NO_MAINTENANCE_TICK).await;
+    nodes.start_maintenance().await;
+    nodes.place("acme", 1).await;
+    nodes.place("beta", 2).await;
+    nodes.follower_goes_out_of_reach();
+    // The partition keeps two branches, so `gamma` takes the place of `acme`.
+    nodes.place("gamma", 3).await;
+    assert!(
+        nodes.followed().contains_key("acme"),
+        "a follower out of reach hears nothing"
+    );
+
+    nodes.follower_comes_back();
     nodes.follower_learns_what_was_decided().await;
 }
 
@@ -534,9 +565,9 @@ async fn a_follower_takes_the_table_of_an_owner_that_restarted_behind_it() {
     let seen = nodes.follower.service().view.load().version;
 
     nodes.restart_owner_from(checkpoint).await;
-    let away = nodes.follower_goes_out_of_reach();
+    nodes.follower_goes_out_of_reach();
     nodes.place("delta", 6).await;
-    nodes.follower_comes_back(away).await;
+    nodes.follower_comes_back();
     nodes.place("echo", 7).await;
 
     let decided = nodes.with_owner(|owner| owner.table.version).await;

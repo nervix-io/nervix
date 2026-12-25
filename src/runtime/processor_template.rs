@@ -74,6 +74,8 @@ pub(super) enum ProcessorTemplateError {
     CorrelatorInputSides,
     #[error("dynamic correlator update changed its timeout wiring")]
     CorrelatorTimeoutWiring,
+    #[error("dynamic correlator update changed its key")]
+    CorrelatorKey,
     #[error("dynamic inferencer update changed its inference session")]
     InferencerSession,
     #[error("dynamic WASM update changed its guest binding or limits")]
@@ -280,11 +282,11 @@ impl RelayProcessorOperationNode {
                     output_routes,
                     left_relays,
                     right_relays,
-                    correlate_where,
+                    correlate_by,
                     match_policy,
                     max_time,
                     timeout_policy,
-                    compiled_where_program,
+                    compiled_key_programs,
                     compiled_output_programs,
                     ..
                 },
@@ -292,11 +294,11 @@ impl RelayProcessorOperationNode {
                     output_routes: desired_outputs,
                     left_relays: desired_left_relays,
                     right_relays: desired_right_relays,
-                    correlate_where: desired_correlate_where,
+                    correlate_by: desired_correlate_by,
                     match_policy: desired_match_policy,
                     max_time: desired_max_time,
                     timeout_policy: desired_timeout_policy,
-                    compiled_where_program: desired_where_program,
+                    compiled_key_programs: desired_key_programs,
                     compiled_output_programs: desired_output_programs,
                 },
             ) => {
@@ -306,11 +308,15 @@ impl RelayProcessorOperationNode {
                 if timeout_policy != desired_timeout_policy {
                     return Err(Report::new(ProcessorTemplateError::CorrelatorTimeoutWiring));
                 }
+                // The records waiting in the branch wait under keys the current definition
+                // computed, so a changed key never applies to them in place.
+                if correlate_by != desired_correlate_by {
+                    return Err(Report::new(ProcessorTemplateError::CorrelatorKey));
+                }
                 output_routes.apply_template(desired_outputs)?;
-                *correlate_where = desired_correlate_where.clone();
                 *match_policy = *desired_match_policy;
                 *max_time = *desired_max_time;
-                *compiled_where_program = desired_where_program.clone().map(Box::new);
+                *compiled_key_programs = desired_key_programs.clone().map(Box::new);
                 *compiled_output_programs = desired_output_programs
                     .iter()
                     .cloned()
@@ -787,11 +793,11 @@ impl RelayProcessorTemplate {
                     output_routes,
                     left_relays,
                     right_relays,
-                    correlate_where,
+                    correlate_by,
                     match_policy,
                     max_time,
                     timeout_policy,
-                    compiled_where_program,
+                    compiled_key_programs,
                     compiled_output_programs,
                 } => {
                     let output_routes = Self::instantiate_outputs(output_routes, &held_outputs);
@@ -799,18 +805,18 @@ impl RelayProcessorTemplate {
                         output_routes,
                         left_relays: left_relays.clone(),
                         right_relays: right_relays.clone(),
-                        correlate_where: correlate_where.clone(),
+                        correlate_by: correlate_by.clone(),
                         match_policy: *match_policy,
                         max_time: *max_time,
                         timeout_policy: timeout_policy.clone(),
-                        compiled_where_program: compiled_where_program.clone().map(Box::new),
+                        compiled_key_programs: compiled_key_programs.clone().map(Box::new),
                         compiled_output_programs: compiled_output_programs
                             .iter()
                             .cloned()
                             .map(|program| program.map(Box::new))
                             .collect(),
-                        state: CorrelatorBranchState::counted(&super::state_memory::line(
-                            runtime.executor(),
+                        state: Box::new(CorrelatorBranchState::counted(
+                            &super::state_memory::line(runtime.executor()),
                         )),
                     }
                 }
@@ -1497,6 +1503,42 @@ mod tests {
             ended
         );
         other_holder.ack_success();
+    }
+
+    /// A guest can keep an input until another one arrives, and a resting unit can have left that other
+    /// one. So a paused domain's drain learns of an input that its source waits for, on the two
+    /// courses the unit can be on meanwhile. On every other course nobody asks, and the answer costs a
+    /// look at each input the guest holds.
+    #[nervix_primitives::test]
+    async fn a_wasm_branch_shows_the_undecided_input_of_a_source_only_while_its_domain_drains() {
+        let runtime = Runtime::default();
+        let domain = domain("default");
+        let template = wasm_test_template(&runtime, &domain);
+        let mut node = instantiate_wasm_test_node(&runtime, &domain, &template).await;
+        let draining = [UnitCourse::Rests, UnitCourse::Ends];
+        let otherwise = [
+            UnitCourse::RunsOn,
+            UnitCourse::Replaced,
+            UnitCourse::HandedOver,
+            UnitCourse::Dropped,
+        ];
+
+        hold_wasm_inputs(&mut node, [AckSet::empty(), AckSet::empty()]).await;
+        for course in draining {
+            assert!(
+                !node.operation.holds_waiting_record(course),
+                "nobody waits for the inputs of a DETACHED consumer: {course:?}"
+            );
+        }
+
+        let (acks, _source) = AckSet::root();
+        hold_wasm_inputs(&mut node, [AckSet::empty(), acks]).await;
+        for course in draining {
+            assert!(node.operation.holds_waiting_record(course), "{course:?}");
+        }
+        for course in otherwise {
+            assert!(!node.operation.holds_waiting_record(course), "{course:?}");
+        }
     }
 
     /// A branch that keeps running keeps the inputs its guest holds undecided, here across a

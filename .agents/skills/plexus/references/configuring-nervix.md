@@ -39,7 +39,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Parametrization, branch keys and boundaries | Follow `Relay` → `Parametrization` in the selected documentation version |
 | Relay capacity, TTL and materialized state | `Relay` |
 | Resources, uploads, mounts, and TLS files | `Resources` |
-| Nervix node shutdown after a vital service fails, the server's fatal timeout and Kubernetes overrides | `Shutdown And Recovery` → `Fatal Shutdown`, then `Kubernetes Operator` → `Shutdown And Grace Periods` |
+| Fatal node stops (vital service loss, local database failures, node-owned file storage faults, native panics, startup-only ONNX Runtime), the server's fatal timeout (`--shutdown-fatal-timeout`) and Kubernetes overrides | `Shutdown And Recovery` → `Fatal Shutdown`, then `Kubernetes Operator` → `Shutdown And Grace Periods` |
 | Syslog wire schema, codec fields, UDP/TCP/TLS framing and frame limits, buffer bounds, per-direction client keys, listener quiesce and collector delivery | `Common` → `Syslog`, then `Ingestors` → `Syslog`, `Emitters` → `Syslog` and `Connector Capabilities` |
 | Ingestor transports, delivery modes, headers, and routes | `Ingestors` |
 | HTTP polling requests and client secrets, responses, failed polls, the response bound, and the `HTTP CLIENT` keys, redirects and proxy both directions share | `Ingestors` → `HTTP REQUEST`, then `Emitters` → `HTTP client transport` |
@@ -69,6 +69,7 @@ Keep detailed grammar in those chapters when reviewing a configuration.
 | Metrics and runtime inspection | `Metrics And Observability` |
 | Reading the state a running graph holds with `SHOW ... STATE`: selectors, paging, typed rows, sensitivity and refusals | `Relay` → `Inspect Materialized State`, then the inspected kind's `Runtime Nodes` section |
 | Making a deduplicator forget keys or a relay drop records while the graph runs, with `DELETE ... STATE` | `Runtime Nodes` → `Delete Remembered Keys`, `Relay` → `Delete Materialized Records` |
+| Correcting fields of a relay's materialized records while the graph runs, with `UPDATE ... STATE` | `Relay` → `Correct A Materialized Record` |
 | Transport attempts, endpoint outcomes, acknowledgements and retries in `/metrics` and `DESCRIBE` | [Connector Interaction Metrics](../../../../docs/src/metrics-and-observability.md#connector-interaction-metrics) |
 | Labels on Models, domains, logical resources and users: bounded metadata, staged inspection and execution continuity | `Entity Labels` |
 | Emitter record outcomes, retries, acquisition, pool waits, finish outcomes and current failure | `Metrics And Observability` → `Emitter outcomes and lifecycle` |
@@ -89,9 +90,9 @@ inspection, read [Transaction Quiescence And Impact Inspection](https://docs.ner
 directly. It is an architecture chapter and is outside the curated Plexus index.
 
 For how a `SHOW ... STATE` read is answered (owner routing, read origins, complete counts,
-continuation fences, refusals, bounds and sensitivity) and how a `DELETE ... STATE` runs, read
-[State Inspection](https://docs.nervix.io/state-inspection.html) directly. It is an architecture
-chapter and is outside the curated Plexus index.
+continuation fences, refusals, bounds and sensitivity) and how a `DELETE ... STATE` or
+`UPDATE ... STATE` runs, read [State Inspection](https://docs.nervix.io/state-inspection.html)
+directly. It is an architecture chapter and is outside the curated Plexus index.
 
 For native application graphs, endpoint ownership, Arrow/credit limits, ACK boundaries, ALTER,
 restoration and replay, read [Client Ingestors And Emitters](https://docs.nervix.io/client-io-architecture.html)
@@ -231,7 +232,9 @@ the branch key that places the record. Use `SHOW DEDUPLICATOR ... STATE` to read
 and first-seen time, and `DELETE DEDUPLICATOR ... STATE` to let a record through again.
 
 Use materialized relay dependencies when a node needs the latest record from another compatible
-relay. Do not use them to scan across branches.
+relay. Do not use them to scan across branches. To correct a wrong value of such a record without
+waiting for the source, use `UPDATE RELAY ... MATERIALIZED STATE record SET ...`: the record keeps its
+timestamp, so the source's next newer record replaces it.
 
 ## Correctness checks
 
@@ -420,6 +423,10 @@ connection, retry and deadline limits.
   type, such as `bytea[]` for `VEC<BYTES>`. Check the array shape and precision rules in
   [Emitters → Postgres](../../../../docs/src/emitters.md#postgres) before choosing column types
   or writing an explicit conversion in `VALUES`.
+- For decimal mappings, check the [destination column rules](../../../../docs/src/emitters.md#decimal-columns).
+  Use `numeric[]` for a PostgreSQL decimal list and text storage for a MySQL or MariaDB decimal
+  list. Send the emitter's validation errors to a relay so a row the column would round names
+  the column that refused it.
 - Every MongoDB emitter maps integers that fit the BSON signed 64-bit range. A `U64` value above
   that range is rejected through the emitter's error arms instead of being written or used as an
   `ON CONFLICT` target, so map such a column to `STRING` when the full unsigned range must reach
@@ -853,6 +860,12 @@ Choose checks relevant to the configured graph:
   `DELETE RELAY <name> MATERIALIZED STATE record [WHERE <condition>] [CANCEL AFTER <duration>];`
   remove the rows the same condition lists in a `SHOW`. Check the reply per partition, and run the
   `SHOW` again to see what a cancelled or failed statement left.
+- `UPDATE RELAY <name> MATERIALIZED STATE record SET <field> = <expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`
+  corrects fields of the records the condition selects. An expression reads `state.<field>`,
+  `branch.<field>` and constants. The rules for types, `OPTIONAL` and `SENSITIVE` fields are those of a
+  route's `SET`, and functions must be deterministic. A branch key field and the watermarks cannot be
+  set. Look at the values with a `SHOW` before you repeat an `UPDATE` whose answer was lost: no client
+  sends it again by itself, because a second `SET quota = state.quota + 1` raises a quota twice.
 - `SHOW WASM PROCESSOR <processor> STATE;` reads guest-state lifetimes, resets, recoveries and, at
   each unit's owner, how far every selected branch's newest save has been copied to the owner's disk
   and to each replica, with the same selection and paging clauses, and the guest's own description
@@ -1010,9 +1023,10 @@ Choose checks relevant to the configured graph:
   [Node Settings](https://docs.nervix.io/node-settings.html) directly for the rules, which is
   outside the curated Plexus index.
 - `SHOW OPERATIONS;` lists every operation that waits with no time limit, such as a `STOP`, with the
-  id `CANCEL '<id>';` and `ENFORCE '<id>';` end it by. A `DELETE ... STATE` that waits is not listed:
-  Ctrl-C in the CLI, the end of its session or its `CANCEL AFTER <duration>` ends it. Write one when
-  a host library or the web console sends the statement, which cannot end it otherwise.
+  id `CANCEL '<id>';` and `ENFORCE '<id>';` end it by. A `DELETE ... STATE` or `UPDATE ... STATE` that
+  waits is not listed: Ctrl-C in the CLI, the end of its session or its `CANCEL AFTER <duration>` ends
+  it. Write one when a host library or the web console sends the statement, which cannot end it
+  otherwise.
 - `SHOW TRANSACTIONS;` checks open/committing progress and retained commit, revert, failure, or
   expiry outcomes.
 - Recover an interrupted command under its original execution reference. A transaction's state

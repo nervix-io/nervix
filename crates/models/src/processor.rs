@@ -878,6 +878,97 @@ impl ProcessorKey {
     }
 }
 
+/// What one side of a correlator writes into its key: fields it inherits from its own record,
+/// ordered assignments, or both.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct KeyConstruction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherit: Option<Inheritance>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<Assignment>,
+}
+
+impl KeyConstruction {
+    pub fn construction(&self) -> RouteConstruction {
+        RouteConstruction {
+            inherit: self.inherit.clone(),
+            assignments: self.assignments.clone(),
+            ..RouteConstruction::default()
+        }
+    }
+}
+
+/// How a correlator recognises the two records of a pair: one schema of its domain, which each side
+/// constructs from its own record alone. Two records pair when the keys their sides constructed are
+/// equal.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct CorrelationKey {
+    pub schema: SchemaName,
+    pub left: KeyConstruction,
+    pub right: KeyConstruction,
+}
+
+impl CorrelationKey {
+    /// What `side` writes into the key.
+    pub fn construction(&self, side: CorrelatorSide) -> &KeyConstruction {
+        match side {
+            CorrelatorSide::Left => &self.left,
+            CorrelatorSide::Right => &self.right,
+        }
+    }
+
+    /// The key `side` constructs, as a processor key of the shared schema.
+    pub fn side_key(&self, side: CorrelatorSide) -> ProcessorKey {
+        let construction = self.construction(side);
+        ProcessorKey {
+            schema: self.schema.clone(),
+            inherit: construction.inherit.clone(),
+            assignments: construction.assignments.clone(),
+        }
+    }
+}
+
+/// One side of a correlator: the records of its `LEFT FROM` relays or of its `RIGHT FROM` relays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::Display, AsRefStr)]
+pub enum CorrelatorSide {
+    #[strum(serialize = "LEFT")]
+    Left,
+    #[strum(serialize = "RIGHT")]
+    Right,
+}
+
+impl CorrelatorSide {
+    pub const BOTH: [Self; 2] = [Self::Left, Self::Right];
+
+    /// The side whose records a record arriving on this one pairs with.
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Left => Self::Right,
+            Self::Right => Self::Left,
+        }
+    }
+
+    /// The scope an expression of this side reads its own record through.
+    pub const fn scope(self) -> crate::FieldScope {
+        match self {
+            Self::Left => crate::FieldScope::Left,
+            Self::Right => crate::FieldScope::Right,
+        }
+    }
+
+    /// The name of [`Self::scope`] as an expression writes it.
+    pub const fn scope_name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -983,7 +1074,7 @@ pub struct CreateCorrelator {
     pub right: ProcessorInputs,
     pub output_routes: ProcessorOutputs,
     pub parametrized_by: NodeParametrization,
-    pub correlate_where: crate::Expression,
+    pub correlate_by: CorrelationKey,
     pub match_policy: CorrelatorMatchPolicy,
     pub max_time: String,
     pub timeout_policy: CorrelationTimeoutPolicy,
@@ -1733,6 +1824,21 @@ pub struct CreateWindowProcessor {
     /// What the node does with the errors that happen before a record reaches a route, tried in
     /// the order it writes them.
     pub error_arms: ErrorArms,
+}
+
+impl CreateWindowProcessor {
+    /// The part of this definition that gives the rows a window retains their meaning: everything
+    /// but its labels and its error arms. An arm decides what becomes of an error, so two
+    /// definitions that differ only there go on from each other's state.
+    pub fn state_definition(&self) -> Self {
+        let mut definition = self.clone();
+        definition.labels = crate::EntityLabels::default();
+        definition.error_arms = ErrorArms::NONE;
+        for route in &mut definition.output_routes.routes {
+            route.error_arms = ErrorArms::NONE;
+        }
+        definition
+    }
 }
 
 /// The state allowance of one concrete window branch. Sketch windows require a byte limit.

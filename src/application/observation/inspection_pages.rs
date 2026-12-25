@@ -393,7 +393,7 @@ pub(in crate::application) fn validate_state_table_where(
                     scopes.parametrized,
                     scopes.branch,
                     scopes.state,
-                    scopes.ordering_key,
+                    scopes.key,
                 );
                 StateInspectionRefusal::with_detail(
                     StateInspectionRejection::UnknownColumn,

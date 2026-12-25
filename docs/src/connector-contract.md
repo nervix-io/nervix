@@ -208,11 +208,12 @@ emitter that stages its writes also answers `staged_commit`, `commit` and `aband
 [Staged commits](#staged-commits) describes. [Ingestor boundary](#ingestor-boundary) and
 [Emitter boundary](#emitter-boundary) define each family's operations.
 
-A stop ends an ingestor with `close`, and an emitter with `finish` and then `close`. Only an emitter
-finishes, because only an emitter's transport client can still hold records that a publish already
-reported delivered. The host lets the instance go only afterwards, and then cancels the token its
-handle's `cancellation` service hands out, so a connector never cuts work a planned stop still
-waits for.
+A terminal stop ends an ingestor with `close`, and an emitter with `finish` and then `close`.
+Only an emitter finishes, because only an emitter's transport client can still hold records that a
+publish already reported delivered. The host lets the instance go only afterwards, and then
+cancels the token its handle's `cancellation` service hands out. When a graph copy gives an
+unchanged live listener to its successor, the connector, its handle and its mounted files keep
+their transport lifetime.
 
 `open(plan, host)` is the one constructor of every entity a connector crate implements. The host
 calls no other function of the crate to build an instance, and an instance takes every service
@@ -1443,6 +1444,10 @@ keeps serving its other peers and the disconnected client owns any new connectio
 admission, TLS, parser storage, keepalive and post-refusal teardown belong to the shared
 [listener transport](node-settings.md#listener-bounds).
 
+Prometheus endpoints use the same host and path routing and listener transport. They serve their
+route's measurement collection to `GET` requests. The endpoint is a read surface for Prometheus,
+with no connector intake or request acknowledgement.
+
 A buffer is bounded by a capacity Nervix fixes, a statement clause or client key sets, a node setting
 an operator chooses when the node starts, or a driver default declares. When it is full, a protocol
 with flow control is held back: the connector stops
@@ -2363,9 +2368,16 @@ The generated per-entity tables show the declaration.
 The registry refuses a mapping whose type exceeds the declaration at `CREATE` or `ALTER`. Decimal
 type limits apply to the declared precision, including the innermost element of a list. The host
 checks fixed value domains in its row projection, such as the whole milliseconds a BSON Date
-holds. ClickHouse checks decimal values in its encoder because the destination column declares the
-precision and scale. A value outside its destination's representation rejects its row before the
-write with a `validation` error naming the field. Other rows keep their own outcomes.
+holds. ClickHouse, PostgreSQL and MySQL check decimal values at the connector because the
+destination column declares the precision and scale. A value outside its destination's
+representation rejects its row before the write with a `validation` error naming the field.
+Other rows keep their own outcomes.
+
+PostgreSQL binds scalar and array elements through the driver's native numeric representation.
+Its insert guard compares the catalog's numeric precision and scale with the definitions used
+to check the rows. MySQL and MariaDB keep the destination definitions stable during a decimal
+insert and bind canonical text to a decimal column. Decimal lists bind as JSON numbers to text
+storage, including MariaDB's text-backed JSON alias.
 
 MongoDB encodes the declared decimal scale in BSON `Decimal128`. Iceberg checks the exact precision
 and scale against its catalog table when the emitter opens. The staged Arrow schema, table
@@ -2639,6 +2651,12 @@ ingestors do. Units
 whose configuration their node renders once for all of them, as
 [MQTT's](#shared-instance-configuration) are, each take a plan of their own that shares the rendered
 entries.
+
+When an unchanged push listener passes from one graph copy to another, the retiring graph copy
+settles its last read, then hands the connector to a reader that only fills the unit's existing
+pause buffer or counts drops. That reader stops and settles its last read before the new graph
+copy takes the connector. A changed subscription follows the normal lifecycle and the old
+transport closes before the next one subscribes.
 
 The broker, paced and request-scoped loops each drain what their unit's quiesce buffer retained once
 the ingestor resumes, oldest first and before they read on. The buffer lasts as long as the node
@@ -3945,9 +3963,10 @@ emitter more time to send.
 
 Terminal teardown of a domain execution, when the domain stops, its execution is
 rebuilt or the node shuts down, ends the emitter task wherever it is, including in the middle of a
-publish, and then finishes the emitter. A domain's graceful `STOP` never reaches a publish this
-way: its drain rests only with no publish on the wire, and its teardown first lets an attempt a
-retry began since run to its outcome. A force-flush generation that a stopping domain's drain
+publish, and then finishes the emitter. A graceful `STOP` and a node's save never reach a publish
+this way: their drain rests only with no publish on the wire, and their teardown lets an attempt a
+retry began since run to its outcome, by the emitter's deadline. Only then does the emitter answer
+what it still holds, which they report. A force-flush generation that a stopping domain's drain
 requests gets one publish attempt from an emitter: a retryable failure hands the records to the
 emitter's own retry schedule, and an emitter already waiting for a retry completes the generation
 at once, so a destination that stays down never holds the stop open. Every other drain's
@@ -4170,6 +4189,13 @@ defers the owned work and decides whether to reconnect, and a terminal failure r
 delivered before it and offers every other still-owned source row to the emitter's error arms. Stop
 requests retain their separate deadline-bounded final flush and transport finish, and a stopped
 interaction performs its final drain before the loop exits.
+
+While work is deferred the loop takes no further input, except while every node stops the domain:
+then it takes everything its relays hold, so nothing upstream waits for the destination. An emitter
+with a `REQUIRED WAIT` dependency takes no input even then. A teardown that reports what it cuts
+asks the task what it still holds. The task lets the attempt it has on the wire run to its outcome,
+begins no other, and answers before it finishes its client. [A retry while its domain
+stops](./data-plane-concurrency.md#a-retry-while-its-domain-stops) owns both rules and their checks.
 
 An ownership handoff closes ingestor admission and boundary dispatch while installed routes and
 emitters finish their admitted work and requested flush. Engagement confirms the closed admission
@@ -4847,6 +4873,16 @@ scheduled, so a capped hint reads shorter there.
   moves to another `aws-lc-sys` moves the fork in the same change, because `just ratchet` refuses a
   product that links two; [Cryptography](cryptography.md) owns that rule and lists what librdkafka
   and the libcurl of its OAUTHBEARER token requests implement themselves.
+
+  Nervix pins a commit of the fork's
+  [`nervix-integration` branch](https://github.com/nervix-io/rust-rdkafka/tree/nervix-integration),
+  which carries these changes and bundles librdkafka from the
+  [branch of the same name](https://github.com/nervix-io/librdkafka/tree/nervix-integration) in
+  Nervix's fork of librdkafka. A further change gets a branch and a pull request of its own in the
+  fork it belongs to. Merge the branch into `nervix-integration` and leave the pull request open. To
+  take an upstream release, merge it into librdkafka's `nervix-integration` first and then into
+  `rust-rdkafka`'s, and drop each change the release already has. Move the commit in `Cargo.toml` and
+  `Cargo.lock` together, and run the Kafka crate's tests and the Kafka scenarios on it.
 
 - **Pulsar client.** The Pulsar ingestor and emitter build on Nervix's fork of `pulsar-rs`,
   `nervix-io/pulsar-rs`, because the released crate discards delivered redelivery counts and

@@ -94,17 +94,16 @@ impl TestBranchPartition {
 
 impl TestBranchPartition {
     /// Replaces this node's view with the owner's complete table holding `branches` at
-    /// `version`, the way a follower installs the owner's table after it joins.
+    /// `version`, the way a node takes the table that it reads for a branch it lacks.
     pub(in crate::runtime) fn replace(
         &self,
         version: u64,
         branches: impl IntoIterator<Item = (BranchKey, u64)>,
     ) {
-        self.service.replace_view(test_table_view(
-            self.service.scheduled_owner.clone(),
-            version,
-            branches,
-        ));
+        let question = self.service.confirmation.begin_question();
+        let owner = self.service.scheduled_owner.clone();
+        self.service
+            .take_read_table(&test_table_view(owner, version, branches), question);
     }
 }
 
@@ -166,7 +165,8 @@ impl Runtime {
     }
 
     /// The same for the partition `unit` of the count that `epoch` began, as a node holds it once
-    /// the parametrizer's partition count changed.
+    /// the parametrizer's partition count changed. A service already installed for the unit hands
+    /// over the parts its view holds, as a new epoch's service takes them in production.
     pub(in crate::runtime) fn install_test_branch_partition_of_epoch(
         &self,
         domain: &DomainName,
@@ -181,11 +181,24 @@ impl Runtime {
             unit,
             epoch,
         };
-        let replaced = self.installed_branch_partition(domain, parametrizer, unit);
+        self.install_test_partition_service(subject, None, owner)
+    }
+
+    /// Installs the service of the partition `subject`, which `owner` decides, with the `registry`
+    /// it decides by when that is this node. A service already installed for the unit hands over
+    /// the parts its view holds, as a new epoch's service takes them in production.
+    pub(super) fn install_test_partition_service(
+        &self,
+        subject: BranchPartitionSubject,
+        registry: Option<ParametrizerPartition>,
+        owner: ClusterNodeName,
+    ) -> TestBranchPartition {
+        let replaced =
+            self.installed_branch_partition(&subject.domain, &subject.parametrizer, subject.unit);
         let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
         let service = ParametrizerPartitionService::new(
             subject,
-            None,
+            registry,
             owner,
             RelayPartitioning::Whole,
             1,
@@ -209,31 +222,12 @@ impl Runtime {
         unit: Unit,
         owner: ClusterNodeName,
     ) -> TestBranchPartition {
-        let subject = BranchPartitionSubject {
-            domain: domain.clone(),
-            parametrizer: parametrizer.clone(),
+        self.install_test_owned_branch_partition_of_epoch(
+            domain,
+            parametrizer,
             unit,
-            epoch: PartitionEpochNumber::FIRST,
-        };
-        let registry = ParametrizerPartition::new(
-            subject.clone(),
-            NonZeroUsize::new(64).expect("64 is positive"),
-            std::time::Duration::from_secs(3600),
-            Vec::new(),
-            BranchRegistry::new(),
-            nervix_models::CheckpointLineage::new(1).into(),
-        );
-        let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
-        let service = ParametrizerPartitionService::new(
-            subject,
-            Some(registry),
+            PartitionEpochNumber::FIRST,
             owner,
-            RelayPartitioning::Whole,
-            1,
-            freeze,
-            None,
-        );
-        self.install_partition_service(&service, None);
-        TestBranchPartition { service }
+        )
     }
 }

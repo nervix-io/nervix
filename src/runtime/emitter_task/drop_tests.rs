@@ -18,9 +18,9 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{future::Future, num::NonZeroU32, time::Duration};
+use std::{num::NonZeroU32, time::Duration};
 
-use nervix_models::{Model, NodeRef, ScheduledDomain};
+use nervix_models::{DomainNodeRef, Model, NodeRef, ScheduledDomain};
 use nervix_primitives::time::{Instant, timeout};
 
 use super::*;
@@ -31,8 +31,9 @@ use crate::{
         shared_clients::LeasedPooledClient,
         test_fixtures::{
             FilledCpuPlace, assert_no_runtime_events, domain, emitter_context, input_batch_with,
-            install_test_domain_revision, named, nonzero_capacity, offloaded_vm_settings,
-            publish_state_identity, scheduled_model, single_worker_executor,
+            install_committed_test_domain_revision, install_unpaced_test_domain, named,
+            node_worker_stack::on_a_node_worker_stack, nonzero_capacity, offloaded_vm_settings,
+            publish_state_identity, scheduled_model, single_worker_executor, test_services_of,
         },
     },
     runtime_ack::{AckCompletion, AckOutcome},
@@ -40,15 +41,19 @@ use crate::{
 };
 
 /// How long a test waits for something that happens as soon as the task runs.
-const OBSERVATION: Duration = Duration::from_secs(10);
+pub(super) const OBSERVATION: Duration = Duration::from_secs(10);
+
+/// How many batches the relay `orders` holds that its emitter has not taken.
+pub(super) const PLACES: usize = 4;
 
 /// The deadline of the stop a test asks for, which no drain a test ends reaches.
 const STOP_DEADLINE: Duration = Duration::from_secs(600);
 
 /// What every fixture domain declares beside the emitter a test writes. The relay `settings`
-/// materializes state and never holds any, and no client reaches a destination: every host a client
-/// names ends in `.invalid`, and the node has no resolver unless a test gives it the host's, so a
-/// connector that dials by name either never opens or finds no such host.
+/// materializes state and holds none until a test publishes it, and no client reaches a
+/// destination: every host a client names ends in `.invalid`, and the node has no resolver unless a
+/// test gives it the host's, so a connector that dials by name either never opens or finds no such
+/// host.
 const DOMAIN: [&str; 10] = [
     "CREATE SCHEMA order (tenant STRING, amount I64, divisor I64);",
     "CREATE SCHEMA setting (label STRING);",
@@ -76,31 +81,33 @@ const A_CLIENT_THAT_HOLDS_ITS_BATCHES: &str =
      FLUSH EACH 10m MAX BATCH SIZE 1MiB;";
 
 /// One emitter named `published` that reads the relay `orders`, and what its programs run on.
-struct EmitterSetup<'a> {
+pub(super) struct EmitterSetup<'a> {
     statement: &'a str,
-    executor: Executor,
+    pub(super) executor: Executor,
     /// The settings the emitter's own programs run with.
     vm: nervix_vm::VmSettings,
     /// The settings the programs of its error arms run with.
-    arms_vm: nervix_vm::VmSettings,
+    pub(super) arms_vm: nervix_vm::VmSettings,
     /// The node's resolver, absent for a node that has none.
     dns: Option<nervix_dns::DnsResolver>,
 }
 
 /// The running task of a planned emitter, and the relay that feeds it.
-struct RunningEmitter {
-    runtime: Runtime,
+pub(super) struct RunningEmitter {
+    pub(super) runtime: Runtime,
+    pub(super) domain: DomainName,
     executor: Executor,
-    domain: DomainName,
-    schema: Arc<CompiledSchema>,
-    orders: ReadersOnlyRelay,
+    pub(super) schema: Arc<CompiledSchema>,
+    /// The relay `orders`, which the node counts as it counts every relay it runs.
+    orders: Arc<RelayBoundaryServices>,
     counters: Arc<NodeQuiesceCounters>,
     /// What the emitter holds and has not finished, as its task publishes it for the node.
     held: Arc<EmitterHeldMessages>,
     /// Where the node keeps what the emitter's task publishes.
     key: DomainNodeUnitRef,
-    task: ScheduledEmitterTask,
-    _shutdown: watch::Sender<bool>,
+    pub(super) task: ScheduledEmitterTask,
+    /// The end of the domain's execution, which every task of it hears.
+    pub(super) shutdown: watch::Sender<bool>,
 }
 
 /// Where the task tells the stop a test asked for how its drain ended.
@@ -123,20 +130,20 @@ enum PublishStart {
 
 /// One row the fixture delivered: what its source hears, and the share another consumer of the
 /// relay still owes, which keeps the source waiting however often the emitter answers its own.
-struct DeliveredRow {
-    completion: AckCompletion,
-    other_consumer: AckSet,
+pub(super) struct DeliveredRow {
+    pub(super) completion: AckCompletion,
+    pub(super) other_consumer: AckSet,
 }
 
 /// One row of the relay `orders`.
 #[derive(Clone, Copy)]
-struct Order {
+pub(super) struct Order {
     amount: i64,
     divisor: i64,
 }
 
 /// A row every program of the fixtures evaluates.
-const PLAIN: Order = Order {
+pub(super) const PLAIN: Order = Order {
     amount: 6,
     divisor: 2,
 };
@@ -146,28 +153,6 @@ const INDIVISIBLE: Order = Order {
     amount: 6,
     divisor: 0,
 };
-
-/// Runs `test`, and the emitter task it starts, on a thread with the stack a node gives each of its
-/// own runtime workers, which run an emitter's task there. An unoptimized build keeps a copy of every
-/// future the task's loop awaits in the frame of that loop, which leaves too little of a test
-/// thread's stack for the programs and arms a batch runs.
-fn on_a_node_worker_stack(test: impl Future<Output = ()> + Send + 'static) {
-    let stack = usize::try_from(nervix_execution::RuntimeThreadStackSize::default_bytes().as_u64())
-        .assured("the declared worker stack fits the address space");
-    let worker = nervix_primitives::thread::Builder::new()
-        .stack_size(stack)
-        .spawn(move || {
-            nervix_primitives::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .assured("the test runtime starts")
-                .block_on(test);
-        })
-        .assured("the thread of the test starts");
-    if let Err(failure) = worker.join() {
-        std::panic::resume_unwind(failure);
-    }
-}
 
 fn parsed(source: &str) -> Model {
     let statement = nervix_plexus::server_statement::parse_server_statement(source)
@@ -183,7 +168,7 @@ fn parsed(source: &str) -> Model {
 
 impl<'a> EmitterSetup<'a> {
     /// The emitter `statement` creates, whose programs all run inline.
-    fn new(statement: &'a str) -> Self {
+    pub(super) fn new(statement: &'a str) -> Self {
         Self {
             statement,
             executor: single_worker_executor(),
@@ -207,7 +192,7 @@ impl<'a> EmitterSetup<'a> {
     }
 
     /// Plans the emitter with its domain and starts its task, as an installation does.
-    async fn start(self) -> RunningEmitter {
+    pub(super) async fn start(self) -> RunningEmitter {
         let Self {
             statement,
             executor,
@@ -292,7 +277,13 @@ impl<'a> EmitterSetup<'a> {
         // The relay's state has its place on this node, so a read finds it absent rather than
         // unplaced.
         publish_state_identity(&runtime, &domain, ModelKind::Relay, &settings);
-        install_test_domain_revision(&runtime, &domain, revision.clone(), routing);
+        routing.materialized_stream_reads = runtime.materialized_relay_publications(
+            &domain,
+            &routing.materialized_stream_specs,
+            &HashMap::default(),
+        );
+        install_unpaced_test_domain(&runtime, &domain);
+        install_committed_test_domain_revision(&runtime, &domain, revision.clone(), routing);
 
         let plan = revision
             .emitters
@@ -311,8 +302,15 @@ impl<'a> EmitterSetup<'a> {
             )
             .assured("the fixture's relay gives the emitter its input");
         let (shutdown, _) = watch::channel(false);
-        let broadcast = ReadersOnlyRelay::with_capacity(nonzero_capacity(4));
-        let fan_in = broadcast.new_reader();
+        let fanout = RelayBoundaryFanout::unparametrized_with_capacity(nonzero_capacity(PLACES));
+        runtime.inner.relay_boundary_fanouts.insert(
+            DomainNodeRef::node_in(domain.clone(), ModelKind::Relay, orders.clone()),
+            fanout.clone(),
+        );
+        let fan_in = fanout.register_reader(
+            &NodeRef::new(ModelKind::Emitter, &emitter),
+            AckMode::Attached,
+        );
         let task = runtime
             .spawn_emitter_task(
                 EmitterTaskBuildDeps {
@@ -346,22 +344,39 @@ impl<'a> EmitterSetup<'a> {
             .assured("a started emitter publishes what it holds for its node");
         RunningEmitter {
             runtime,
-            executor,
             domain,
+            executor,
             schema,
-            orders: broadcast,
+            orders: test_services_of(fanout),
             counters,
             held,
             key,
             task,
-            _shutdown: shutdown,
+            shutdown,
         }
     }
 }
 
 impl RunningEmitter {
     /// Delivers `orders` as one batch, each row with a source of its own.
-    async fn deliver(&self, orders: &[Order]) -> Vec<DeliveredRow> {
+    pub(super) async fn deliver(&self, orders: &[Order]) -> Vec<DeliveredRow> {
+        let (batch, rows) = self.batch_of(orders);
+        self.publish(batch).await;
+        rows
+    }
+
+    /// Puts `batch` into the relay, waiting while no place is free there. Its producer is done with
+    /// it then, so a source hears from whoever reads the relay.
+    pub(super) async fn publish(&self, batch: RelayRecordBatch) {
+        self.runtime
+            .ingest_stream_boundary_message(&self.domain, &named("orders"), &self.orders, &batch)
+            .await
+            .assured("the emitter reads the relay");
+        batch.ack_success();
+    }
+
+    /// One batch of `orders`, each row with a source of its own.
+    pub(super) fn batch_of(&self, orders: &[Order]) -> (RelayRecordBatch, Vec<DeliveredRow>) {
         let mut rows = Vec::with_capacity(orders.len());
         let mut messages = Vec::with_capacity(orders.len());
         for order in orders {
@@ -385,12 +400,11 @@ impl RunningEmitter {
         }
         let batch = RelayRecordBatch::from_messages(self.schema.clone(), messages)
             .assured("the fixture's rows match its schema");
-        self.orders.publish(batch).await;
-        rows
+        (batch, rows)
     }
 
     /// Waits until `reached` holds, which the task brings about without anything else happening.
-    async fn wait_until(&self, what: &str, reached: impl Fn(&Self) -> bool) {
+    pub(super) async fn wait_until(&self, what: &str, reached: impl Fn(&Self) -> bool) {
         let reaching = async {
             while !reached(self) {
                 nervix_primitives::task::consume_budget().await;
@@ -405,7 +419,7 @@ impl RunningEmitter {
 
     /// Waits until a program of the emitter waits for the data-path permit the test holds, behind
     /// the job the fill queued itself.
-    async fn wait_until_a_program_waits(&self) {
+    pub(super) async fn wait_until_a_program_waits(&self) {
         self.wait_until("a program waits for the held permit", |emitter| {
             emitter.executor.snapshot().data_path.waiting >= 2
         })
@@ -442,7 +456,7 @@ impl RunningEmitter {
                 None
             }
             PublishStart::EndedRelay => {
-                self.orders.end_readers();
+                self.orders.fanout.end_execution(RelayEnd::Stopped);
                 None
             }
         }
@@ -1139,7 +1153,7 @@ mod shuttle_checks {
                 runtime,
                 orders: _orders,
                 task,
-                _shutdown,
+                shutdown: _shutdown,
                 ..
             } = emitter;
             let wait = runtime.graceful_task_stop();

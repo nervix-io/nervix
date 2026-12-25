@@ -557,9 +557,19 @@ no longer running that instance end a buffer and discard what it still holds. Th
 and `DROP INGESTOR` name the number of payloads, a shutdown reports it among what it cut, and a node
 that gives the instance up logs it.
 
-Between two runs nothing reads the source, so what a source without a backlog, such as a NATS
-subject, sends in that moment never reaches the ingestor. An endpoint goes on taking requests and
-frames meanwhile.
+When the next copy uses the same source and transport settings on the same node, a push listener
+with `BUFFER` or `DROP` can keep reading while the graph copy is replaced if the original copy has
+no `RATE LIMIT` clauses. This applies to `NATS SUBJECT`,
+`REDIS PUBSUB`, `WEBSOCKETS CONNECTION`, `SYSLOG LISTENER`, `ZEROMQ PULL`, and `MQTT TOPIC`
+with `SESSION CLEAN` or `QOS 0`. The original pause mode handles these reads, even if the pause
+ends before the next copy starts. The next copy takes over the same transport and delivers the
+retained input before it reads from the transport again.
+
+A change that needs a new subscription or socket closes the original before starting the next
+one. A listener with a rate limit follows the same stop and start order to preserve the original
+copy's admission rules. A source without a backlog, such as a NATS subject, can lose what it
+produces between those subscriptions. An endpoint goes on taking requests and frames under its
+own intake rules.
 
 A read already in progress when an ingestor quiesces ends without losing what it took from
 the transport: under `SUSPEND` those payloads still dispatch before the ingestor suspends, and under
@@ -4368,25 +4378,29 @@ Angle brackets and alternatives form a synopsis; option values shown are declare
 See the [WEBSOCKETS ENDPOINT capability and mirror reference](connector-capabilities.md#websockets-endpoint-ingest).
 <!-- connector-matrix:ingest-websockets-endpoint:end -->
 
-This is how Nervix receives inbound HTTP requests and WebSocket connections on its own server-side
-endpoints. Declare the endpoint kind in its head:
+Nervix receives inbound HTTP requests and WebSocket connections on its server endpoints. A
+Prometheus endpoint serves measurements from its domain. The declaration names its kind in the head.
 
 ```text
 CREATE [IF NOT EXISTS] HTTP ENDPOINT <name> ON <vhost> PATH '<path>';
 CREATE [IF NOT EXISTS] WEBSOCKETS ENDPOINT <name> ON <vhost> PATH '<path>'
   [WITH SIGNALING PROTOCOL <protocol>];
+CREATE [IF NOT EXISTS] PROMETHEUS ENDPOINT <name> ON <vhost> PATH '<path>';
 ```
 
 The path starts with `/`. Only the WebSockets endpoint body accepts a signaling protocol.
 `SHOW CREATE ENDPOINT <name>` renders the same kinded declaration, and `DESCRIBE ENDPOINT <name>`
-reports `kind: HTTP ENDPOINT` or `kind: WEBSOCKETS ENDPOINT`. Inspection and deletion address an
-endpoint by name with `SHOW CREATE ENDPOINT`, `DESCRIBE ENDPOINT`, or `DROP ENDPOINT`.
+reports the declared kind. Inspection and deletion address an endpoint by name with
+`SHOW CREATE ENDPOINT`, `DESCRIBE ENDPOINT`, or `DROP ENDPOINT`.
 
 An `HTTP ENDPOINT` ingestor reads an `HTTP ENDPOINT`, and a `WEBSOCKETS ENDPOINT` ingestor reads a
 `WEBSOCKETS ENDPOINT`; completion after `FROM` offers only endpoints of that kind. An endpoint of
 the other kind is refused when the statement is applied, with a message such as
 `requires a HTTP ENDPOINT, but endpoint 'stream' is WEBSOCKETS ENDPOINT`. Both ingestor heads take
 the same body.
+
+Prometheus takes no ingestor binding. To configure the address and scrape it, see
+[Domain Prometheus endpoints](metrics-and-observability.md#domain-prometheus-endpoints).
 
 Both endpoint entities accept `MODE NO ACK` or `MODE ACK MAX <n> ACK TIMEOUT <duration>`.
 The ACK window is explicit: `MAX` is 1–65,535 outstanding requests per ingestor on each node,

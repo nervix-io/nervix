@@ -366,6 +366,21 @@ fn codec_corpus_reaches_every_family_head() {
 }
 
 #[test]
+fn the_prometheus_endpoint_corpus_reaches_its_kinded_head() {
+    let input = include_bytes!(
+        "__fuzz__/canonical_round_trip_tests__bolero_model_roundtrip_canonical_plexus/corpus/\
+         prometheus-endpoint"
+    );
+    let model = Arbitrary::new(input, Domain::Plexus).model();
+    let Model::Endpoint(endpoint) = &model else {
+        panic!("the seed must generate an endpoint");
+    };
+    assert_eq!(endpoint.kind, nervix_models::EndpointKind::Prometheus);
+    let statement = Statement::Create(CreateStatement::new(Box::new(model), false));
+    assert_statement_round_trips(&ClientStatement::Server(statement));
+}
+
+#[test]
 fn bolero_model_roundtrip_canonical_plexus() {
     bolero::check!()
         .with_iterations(256)
@@ -565,8 +580,9 @@ fn calls_and_scopes_named_like_clause_keywords_round_trip_in_every_region() {
         "ALTER REORDERER peaks_in_order SET BY SCHEMA peak_order INHERIT id SET name = \
          replace(input.name, 'a', 'b'), SET MAX TIME 20m;",
         "CREATE CORRELATOR suffix_matches LEFT FROM sensors WHERE (right(left.name, 2) = \
-         right.suffix) RIGHT FROM labels WHERE max(right.readings) > output.id CORRELATE WHERE \
-         left.id = right.id MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
+         right.suffix) RIGHT FROM labels WHERE max(right.readings) > output.id CORRELATE BY \
+         SCHEMA id_key LEFT INHERIT id SET suffix = right(left.name, 2) RIGHT INHERIT id SET \
+         suffix = right.suffix MATCH EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT DROP, DROP \
          UNPARAMETRIZED TO matched SET id = left.id FLUSH IMMEDIATE;",
         "ALTER JUNCTION peaks SET FILTER WHERE concat(input.name, replace(input.name, 'a', 'b')) \
          != '', ADD FROM labels WHERE max(input.readings) > output.total, SET DETACHED;",

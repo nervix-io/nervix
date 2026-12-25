@@ -653,10 +653,16 @@ impl CompletionSnapshot<'_> {
             SemanticReference::StateTableOrderingKeyField(reorderer) => {
                 self.state_table_ordering_key_candidates(&reorderer, &prefix)
             }
+            SemanticReference::StateTableCorrelationKeyField(correlator) => {
+                self.state_table_correlation_key_candidates(&correlator, &prefix)
+            }
             SemanticReference::BuiltinFunction(scope) => {
                 let mut names = FunctionName::ordinary_completion_names();
                 match scope {
                     BuiltinFunctionScope::Ordinary => {}
+                    BuiltinFunctionScope::StateRowValue => {
+                        names = FunctionName::deterministic_completion_names();
+                    }
                     BuiltinFunctionScope::NodeSelector => {
                         names = FunctionName::node_selector_completion_names();
                     }
@@ -1756,7 +1762,7 @@ impl SessionServiceImpl {
             client_statements.as_slice(),
             [parsed] if matches!(
                 parsed.statement,
-                ClientStatement::Server(Statement::DeleteState(_))
+                ClientStatement::Server(Statement::ChangeState(_))
             )
         );
         // A request that only inspects a transaction reads it rather than changing it, so it

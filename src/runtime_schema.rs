@@ -27,8 +27,10 @@ use std::{
 
 use ahash::HashMap;
 use apache_avro::{
-    Schema as AvroSchema, from_avro_datum, to_avro_datum,
+    Schema as AvroSchema,
+    reader::datum::GenericDatumReader,
     types::{Value as AvroValue, ValueKind as AvroValueKind},
+    writer::datum::GenericDatumWriter,
 };
 use arch_into::ArchInto as _;
 use arrow_array::{
@@ -423,6 +425,14 @@ pub struct RuntimeRow {
     batch: Arc<RuntimeRecordBatch>,
     row: usize,
     metadata: RuntimeRecordMetadata,
+}
+
+/// Values that take the place of a column: the column's position in its batch, and the new value of
+/// each row.
+#[derive(Debug, Clone)]
+pub(crate) struct ReplacedColumn {
+    pub(crate) column: usize,
+    pub(crate) values: ArrayRef,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1297,12 +1307,16 @@ impl CompiledCodecBatchEncoder<'_> {
             }
             CompiledWireSchema::Avro(wire_schema) => {
                 let value = row.to_avro_record(wire_schema)?;
-                let datum = to_avro_datum(&wire_schema.schema, value).map_err(|source| {
+                let encode_error = |source| {
                     Report::new(CodecError::AvroEncode {
                         codec: codec.to_string(),
                         source,
                     })
-                })?;
+                };
+                let writer = GenericDatumWriter::builder(&wire_schema.schema)
+                    .build()
+                    .map_err(encode_error)?;
+                let datum = writer.write_value_to_vec(value).map_err(encode_error)?;
                 write_payload(codec, output, &datum)?;
             }
             CompiledWireSchema::JaqNative(native) => {
@@ -2242,6 +2256,33 @@ impl RuntimeRow {
     pub(crate) fn one_row_batch(&self) -> RuntimeRecordBatch {
         RuntimeRecordBatch::of(self.batch.batch.slice(self.row, 1))
     }
+
+    /// This row with the one value of each of `replaced` in its column. The other columns are the
+    /// ones this row is read from, and its metadata stays as it is.
+    pub(crate) fn with_columns(
+        &self,
+        replaced: Vec<ReplacedColumn>,
+    ) -> error_stack::Result<Self, RuntimeSchemaError> {
+        let mut columns = self.batch.batch.slice(self.row, 1).columns().to_vec();
+        for ReplacedColumn { column, values } in replaced {
+            let fields = columns.len();
+            let Some(kept) = columns.get_mut(column) else {
+                return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
+                    column,
+                    columns: fields,
+                }));
+            };
+            *kept = values;
+        }
+        let batch = RecordBatch::try_new(self.batch.schema(), columns).map_err(|source| {
+            RuntimeSchemaError::arrow(RuntimeSchemaOperation::ReplaceColumns, source)
+        })?;
+        Ok(Self {
+            batch: Arc::new(RuntimeRecordBatch::of(batch)),
+            row: 0,
+            metadata: self.metadata.clone(),
+        })
+    }
 }
 
 impl RuntimeRecordBatchBuilder {
@@ -2506,6 +2547,8 @@ pub enum RuntimeSchemaOperation {
     BuildSelectedBatch,
     #[strum(serialize = "take Arrow rows")]
     TakeRows,
+    #[strum(serialize = "replace the Arrow columns of a row")]
+    ReplaceColumns,
     #[strum(serialize = "project Arrow columns")]
     ProjectColumns,
     #[strum(serialize = "filter Arrow rows")]
@@ -4616,12 +4659,16 @@ fn decode_avro(
     builder: &mut RuntimeRecordBatchBuilder,
 ) -> error_stack::Result<(), CodecError> {
     let mut cursor = Cursor::new(payload);
-    let value = from_avro_datum(&wire_schema.schema, &mut cursor, None).map_err(|source| {
+    let decode_error = |source| {
         Report::new(CodecError::AvroDecode {
             codec: codec.name.as_str().to_string(),
             source,
         })
-    })?;
+    };
+    let reader = GenericDatumReader::builder(&wire_schema.schema)
+        .build()
+        .map_err(decode_error)?;
+    let value = reader.read_value(&mut cursor).map_err(decode_error)?;
     let AvroValue::Record(values) = value else {
         return Err(Report::new(CodecError::ExpectedObject {
             codec: codec.name.as_str().to_string(),
@@ -7340,6 +7387,83 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_new_columns_keeps_its_others_and_the_row_it_was_made_of() {
+        let batch = concat_test_rows(&[record(), record_with(42, "beta")])
+            .expect("rows should concatenate as Arrow");
+        let stored = RuntimeRow::new(Arc::new(batch), 1, RuntimeRecordMetadata::test())
+            .expect("the batch contains two rows")
+            .with_ingested_at_watermarks(Timestamp::from_unix_nanos(9));
+
+        let corrected = stored
+            .with_columns(vec![
+                ReplacedColumn {
+                    column: 4,
+                    values: StdArc::new(BooleanArray::from(vec![false])),
+                },
+                ReplacedColumn {
+                    column: 0,
+                    values: StdArc::new(Int64Array::from(vec![43])),
+                },
+            ])
+            .expect("both values have the types of their fields");
+
+        let value = |row: &RuntimeRow, field| row.value(field).expect("readable value");
+        assert_eq!(value(&corrected, "user_id"), Some(RuntimeValue::I64(43)));
+        assert_eq!(value(&corrected, "active"), Some(RuntimeValue::Bool(false)));
+        for kept in ["tenant", "created_at", "latency"] {
+            assert_eq!(value(&corrected, kept), value(&stored, kept), "{kept}");
+        }
+        assert_eq!(
+            value(&corrected, "tenant"),
+            Some(RuntimeValue::String("beta".to_string()))
+        );
+        assert_eq!(
+            corrected.metadata().ingested_at_high_watermark(),
+            Timestamp::from_unix_nanos(9)
+        );
+        assert_eq!(value(&stored, "user_id"), Some(RuntimeValue::I64(42)));
+        assert_eq!(value(&stored, "active"), Some(RuntimeValue::Bool(true)));
+    }
+
+    #[test]
+    fn a_row_takes_no_value_its_schema_does_not_allow() {
+        let refused = |column, values: ArrayRef| {
+            record()
+                .with_columns(vec![ReplacedColumn { column, values }])
+                .expect_err("the row's schema does not allow the values")
+                .current_context()
+                .to_string()
+        };
+        let replacing = "replace the Arrow columns of a row";
+        let text: ArrayRef = StdArc::new(StringArray::from(vec!["43"]));
+
+        for (reason, column, values) in [
+            ("another type", 0, text),
+            (
+                "no value in a required field",
+                0,
+                StdArc::new(Int64Array::from(vec![None])),
+            ),
+            (
+                "values of two rows",
+                0,
+                StdArc::new(Int64Array::from(vec![43, 44])),
+            ),
+        ] {
+            let refusal = refused(column, values);
+            assert!(refusal.contains(replacing), "{reason}: {refusal}");
+        }
+        assert_eq!(
+            refused(5, StdArc::new(Int64Array::from(vec![43]))),
+            RuntimeSchemaError::ColumnOutOfBounds {
+                column: 5,
+                columns: 5
+            }
+            .to_string()
+        );
+    }
+
+    #[test]
     fn optional_fields_roundtrip_through_arrow_batch_as_nulls() {
         let compiled = compile_schema(&optional_schema());
         assert!(compiled.arrow_schema().field(1).is_nullable());
@@ -8892,7 +9016,10 @@ mod tests {
                 "payload".to_string(),
                 AvroValue::String(encoded.to_string()),
             )]);
-            let avro_payload = to_avro_datum(&avro_schema, avro_value)
+            let avro_payload = GenericDatumWriter::builder(&avro_schema)
+                .build()
+                .assured("the independent Avro schema resolves")
+                .write_value_to_vec(avro_value)
                 .assured("the invalid base64 is a valid Avro string datum");
             for (codec, payload) in [(&codec, json_payload), (&avro_codec, avro_payload)] {
                 let error = decode_one(codec, &payload)

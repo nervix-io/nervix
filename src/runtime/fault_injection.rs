@@ -17,6 +17,8 @@
 use std::{net::SocketAddr, time::Duration};
 
 #[cfg(not(feature = "testing"))]
+use nervix_interconnect::IncomingByteStream;
+#[cfg(not(feature = "testing"))]
 use nervix_models::{
     ClusterNodeIncarnation, ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef,
     EmitterName, IngestorName, ModelKind, ModelName, NodeRef, RelayName, RemoteAckRegistration,
@@ -313,6 +315,16 @@ impl ConfiguredFaultInjection {
         &self,
         _replica: &ClusterNodeName,
         _owner: &ClusterNodeName,
+    ) {
+    }
+
+    pub(in crate::runtime) async fn interrupt_started_state_transfer_if_armed(
+        &self,
+        _receiver: &ClusterNodeName,
+        _holder: &ClusterNodeName,
+        _from: Unit,
+        _into: Unit,
+        _body: &IncomingByteStream,
     ) {
     }
 

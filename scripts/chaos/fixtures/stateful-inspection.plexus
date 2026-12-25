@@ -36,11 +36,17 @@ CREATE SCHEMA chaos_settlement (
 
 CREATE RELAY chaos_settled SCHEMA chaos_settlement PARAMETRIZED BY chaos_state_branch CAPACITY 1;
 
+CREATE SCHEMA chaos_settlement_key (
+  sequence I64
+);
+
 CREATE CORRELATOR chaos_correlator
   LEFT FROM chaos_inspect_records
   RIGHT FROM chaos_settlements
   ATTACHED
-  CORRELATE WHERE left.sequence = right.sequence
+  CORRELATE BY SCHEMA chaos_settlement_key
+    LEFT INHERIT sequence
+    RIGHT INHERIT sequence
   MATCH EARLIEST
   MAX TIME 1h
   ON CORRELATION TIMEOUT DROP, DROP

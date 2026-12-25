@@ -5,10 +5,13 @@
 #
 # A paused ingestor reads on, puts each record aside and acknowledges it at once. So a pause kept the
 # records that arrived between its beginning and the moment its copy stopped taking them, which is up to
-# $stop_margin_ms before the node logs the stop. What the ingestor had not read when the pause began
-# went into the same buffer, so a pause may have kept more than is counted here.
+# $stop_margin_ms before the node logs the stop. The clean-session variant also counts records that
+# came between the copies, with that same margin at each end.
 [inputs | {at_ms: (.arrived_s * 1000), sequence: .record.sequence}] as $arrivals
 | [$holds[] | select(.outlasted) | . as $hold
    | {statement, host, limit_ms, entered_ms, stopped_ms, left_ms, started_ms,
       kept: [$arrivals[] | select(.at_ms > $hold.entered_ms and .at_ms < $hold.stopped_ms - $stop_margin_ms)
-                         | .sequence]}]
+                         | .sequence],
+      between_copies: [$arrivals[] | select(.at_ms > $hold.stopped_ms + $stop_margin_ms
+                                            and .at_ms < $hold.started_ms - $stop_margin_ms)
+                                   | .sequence]}]
