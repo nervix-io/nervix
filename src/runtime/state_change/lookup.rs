@@ -380,15 +380,19 @@ impl StateKeeper for UnitRecords<'_> {
         let Some(record) = self.state.read().published_record(key) else {
             return KeyHold::NotHeld;
         };
-        if let Some(RecordMove::Claimed {
-            origin: claimed,
-            forgotten,
-        }) = self.state.record_move(key)
-        {
-            origin = StateOrigin::Claimed(claimed);
-            if forgotten {
-                copy = HolderCopy::Unread;
+        match self.state.record_move(key) {
+            Some(RecordMove::Claimed {
+                origin: claimed,
+                forgotten,
+            }) => {
+                origin = StateOrigin::Claimed(claimed);
+                if forgotten {
+                    copy = HolderCopy::Unread;
+                }
             }
+            // A change that removes the record here would bring an older one back to its readers.
+            Some(RecordMove::Newest { .. }) => return KeyHold::Moving,
+            Some(RecordMove::Released) | None => {}
         }
         KeyHold::Held {
             state: record,

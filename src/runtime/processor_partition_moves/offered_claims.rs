@@ -6,8 +6,9 @@
 //!   giving such a claim up without delaying any input, and settling the claims that no input
 //!   waited for.
 //! - **Depends on.** The unit's moves and their claim steps, the stored lifecycle they wait for,
-//!   the end of a backup's copy of this node, the branch table the unit's partition publishes and
-//!   the unit's quiesce accounting.
+//!   what the unit's replicas have and the forgets that wait for them, the end of a backup's copy
+//!   of this node, the branch table the unit's partition publishes and the unit's quiesce
+//!   accounting.
 //! - **Must not know.** Why a holder offers a key, how it paces its offers, or how an offer travels.
 
 #![cfg_attr(
@@ -34,9 +35,10 @@ use super::{
     super::{
         BranchKey, BranchTemplate, ProcessorRuntimeContext, Runtime,
         entity_gate::NodeQuiesceWorkGuard, partition_claims::PartitionClaimError,
+        state_replication::TakenOver,
     },
-    ClaimProgress, ClaimedKey, InstallSettlement, ProcessorBranchSlot, ProcessorBranches,
-    ProcessorPartitionMoves,
+    ClaimProgress, ClaimedKey, InstallSettlement, KeyClaim, OwnCopy, ProcessorBranchSlot,
+    ProcessorBranches, ProcessorPartitionMoves,
 };
 
 /// A key that its holder offers the unit it belongs to now, because the key is in use and no record
@@ -184,13 +186,13 @@ impl ProcessorPartitionMoves {
         let claimed = self.claimant.claim_holder(&key).is_some();
         let installed = self.has_installed(instances, &key);
         if claimed && installed && holder != self.transition.unit {
-            // The holder may forget its copy once a stored lifecycle names the key. The unit saves
-            // one for the first such offer, which covers every key it installed until then.
+            // The holder may forget its copy only once a stored lifecycle names the key. The unit
+            // saves one for the first such offer, which covers every key it installed until then.
             let stored = self.lifecycle.await_claim(instances.version());
-            let forget = self.have_forgotten(context, end);
+            let answer = self.answer_about_copy(context, key, end);
             nervix_primitives::task::spawn(async move {
                 if stored.reached().await {
-                    forget.await;
+                    answer.await;
                 }
             });
             return;
@@ -204,7 +206,7 @@ impl ProcessorPartitionMoves {
                 && !self.may_owe_forgets
                 && self.runs_here(runtime, domain, instances, &key);
             if outdated {
-                nervix_primitives::task::spawn(self.have_forgotten(context, end));
+                nervix_primitives::task::spawn(self.answer_about_copy(context, key, end));
             } else {
                 answer(end, PartitionKeyOfferEnd::Keep);
             }
@@ -216,28 +218,45 @@ impl ProcessorPartitionMoves {
         if self.transition.needs_key_lookup() {
             self.spawn_locate(runtime, domain, key, Some(offer));
         } else {
-            self.spawn_claim(runtime, domain, template, key, holder, Some(offer));
+            let claim = KeyClaim::from_only_holder(key, holder, Some(offer));
+            self.spawn_claim(runtime, domain, template, claim);
         }
     }
 
-    /// Tells the holder of the offer `end` answers to forget its copy, once no capture of this node
-    /// holds the domain: a key this node's part of a backup may miss has to be in its holder's part.
-    /// When these moves end during that wait, the holder is told nothing and keeps the key.
-    fn have_forgotten(
+    /// Answers the offer of `key`, whose branch runs here and which a stored lifecycle of this unit
+    /// names, once no capture of this node holds the domain: a key this node's part of a backup may
+    /// miss has to be in its holder's part. When these moves end during that wait, the holder is
+    /// told nothing and keeps the key.
+    ///
+    /// The holder forgets its copy when every replica of this unit has the key. The offer does not
+    /// wait for them, since the holder's node offers no other key of the domain meanwhile. The
+    /// holder keeps its copy then. The unit has it forgotten once they have the key, as
+    /// [`Self::settle_unawaited`] says, or answers a later offer of it.
+    fn answer_about_copy(
         &self,
         context: &ProcessorRuntimeContext,
+        key: BranchKey,
         end: oneshot::Sender<PartitionKeyOfferEnd>,
     ) -> impl Future<Output = ()> + Send + 'static {
         let runtime = context.runtime_handle.clone();
         let domain = context.domain.clone();
         let ended = self.builds.child_token();
+        let taken = self
+            .lifecycle_placement(&runtime, &domain)
+            .map(|lifecycle| TakenOver::branch(lifecycle, self.named_since, key));
         async move {
-            if runtime
-                .until_holders_may_forget(&domain, &ended)
-                .await
-                .is_some()
-            {
+            let Some(()) = runtime.until_holders_may_forget(&domain, &ended).await else {
+                return;
+            };
+            let Some(taken) = taken else {
+                answer(end, PartitionKeyOfferEnd::Keep);
+                return;
+            };
+            if runtime.replicas_holding(&taken).is_some() {
                 answer(end, PartitionKeyOfferEnd::Forget);
+            } else {
+                runtime.ask_replicas_about(&taken);
+                answer(end, PartitionKeyOfferEnd::Keep);
             }
         }
     }
@@ -281,11 +300,12 @@ impl ProcessorPartitionMoves {
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
+        instances: &ProcessorBranches,
         claim: ClaimProgress,
     ) -> Option<ClaimProgress> {
         match claim.offered() {
             Some((_, key)) if !self.claimant.is_parked(key) => {
-                self.give_up_offer(context, template, claim)
+                self.give_up_offer(context, template, instances, claim)
             }
             Some(_) | None => Some(claim),
         }
@@ -297,6 +317,7 @@ impl ProcessorPartitionMoves {
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
+        instances: &ProcessorBranches,
         claim: ClaimProgress,
     ) -> Option<ClaimProgress> {
         let Some((offer, key)) = claim.offered() else {
@@ -340,7 +361,7 @@ impl ProcessorPartitionMoves {
         if usable {
             Some(claim)
         } else {
-            self.give_up_offer(context, template, claim)
+            self.give_up_offer(context, template, instances, claim)
         }
     }
 
@@ -350,22 +371,22 @@ impl ProcessorPartitionMoves {
         &mut self,
         context: &ProcessorRuntimeContext,
         template: &BranchTemplate,
+        instances: &ProcessorBranches,
         claim: ClaimProgress,
     ) -> Option<ClaimProgress> {
         let runtime = &context.runtime_handle;
         let domain = &context.domain;
-        let (key, holder, offer) = match claim {
+        let (key, copies, offer) = match claim {
             ClaimProgress::Located { key, offer, .. } => (key, None, offer),
-            ClaimProgress::Claimed { key, offer, .. } => {
-                let holder = self.claimant.claim_holder(&key);
-                (key, holder, offer)
-            }
+            ClaimProgress::Claimed {
+                key, copies, offer, ..
+            } => (key, Some(copies), offer),
             ClaimProgress::Built { install, .. } => {
-                let holder = match install.settlement {
+                let copies = match install.settlement {
                     InstallSettlement::Located { .. } => None,
-                    InstallSettlement::Claimed { origin } => Some(origin.holder),
+                    InstallSettlement::Claimed { copies, .. } => Some(copies),
                 };
-                (install.key, holder, install.offer)
+                (install.key, copies, install.offer)
             }
             ClaimProgress::CatalogRead(_)
             | ClaimProgress::Recorded { .. }
@@ -374,8 +395,15 @@ impl ProcessorPartitionMoves {
         if !self.claimant.is_parked(&key) {
             self.claimant.abandon_offered(&key);
             self.publish();
-        } else if let Some(holder) = holder {
-            self.spawn_claim(runtime, domain, template, key, holder, None);
+        } else if let Some(copies) = copies {
+            let own = OwnCopy::of(&key, instances);
+            let claim = KeyClaim {
+                key,
+                copies,
+                own,
+                offer: None,
+            };
+            self.spawn_claim(runtime, domain, template, claim);
         } else {
             self.spawn_locate(runtime, domain, key, None);
         }
@@ -384,16 +412,37 @@ impl ProcessorPartitionMoves {
     }
 
     /// Settles every installed claim that no input waits for, now that a stored lifecycle names
-    /// their keys. Their holders offer the keys once more, and are told to forget them then.
-    pub(super) fn settle_unawaited(&mut self, instances: &ProcessorBranches) {
+    /// their keys. A unit without replicas has nobody to wait for: the holders offer the keys once
+    /// more, and are told to forget them then. A unit with replicas has the holders forget the keys
+    /// itself, all of them together, as soon as its replicas have them. Another unit that has an
+    /// older copy of such a key offers that copy itself.
+    pub(super) fn settle_unawaited(
+        &mut self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        instances: &ProcessorBranches,
+    ) {
         let holdings = &self.holdings;
         let settled = self.claimant.settle_unawaited(|key| {
             let key = Some(key.clone());
             instances.contains_key(&key) && !holdings.needs_confirmation(&key)
         });
-        if settled > 0 {
-            self.holdings.claimed(settled);
-            self.publish();
+        if settled.is_empty() {
+            return;
         }
+        self.holdings.claimed(settled.len());
+        self.publish();
+        let Some(forgets) = self.forgets_of_claimed_keys(runtime, domain) else {
+            return;
+        };
+        let since = self.named_since;
+        nervix_primitives::task::spawn(async move {
+            nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "a unit has the holders of the keys it took over by their offers forget them once",
+                forgets.forget_offered(settled, since)
+            )
+            .await;
+        });
     }
 }

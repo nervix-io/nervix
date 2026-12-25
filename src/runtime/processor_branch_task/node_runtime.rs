@@ -357,7 +357,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                                 &domain,
                                 &template,
                                 transition,
-                                &instances,
+                                &mut instances,
                                 reports,
                                 capacity,
                             )
@@ -605,7 +605,12 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
         // another, which a reset holds back as it does the snapshots.
         if let Some(moves) = moves.as_mut() {
             moves.observe_freeze(ownership_frozen);
-            moves.observe_stored_lifecycle(last_persisted_lru_lsm, &instances);
+            moves.observe_stored_lifecycle(
+                &runtime_handle,
+                &domain,
+                last_persisted_lru_lsm,
+                &instances,
+            );
             if snapshots_lifecycle && ending.is_none() {
                 moves.store_owed_lifecycle(
                     &mut claimed_lifecycle_save,
@@ -843,7 +848,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
             UnitEvent::LifecycleSaved(saved) => {
                 // A save that outlived the unit's moves has no claim or forget left to settle.
                 if let Some(moves) = moves.as_mut()
-                    && moves.lifecycle_saved(&domain, saved, &instances)
+                    && moves.lifecycle_saved(&runtime_handle, &domain, saved, &instances)
                 {
                     next_lru_snapshot = Instant::now();
                 }
@@ -1176,7 +1181,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                         Some(moves) => nervix_primitives::expect_lint!(
                             nervix::lifecycle_call,
                             "an offered claim that reports while a step holds the unit ends once",
-                            moves.give_way(&restore_context, &template, claim)
+                            moves.give_way(&restore_context, &template, &instances, claim)
                         ),
                         None => None,
                     };
@@ -1495,7 +1500,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
     // Nothing of the unit is stored once it has ended, so its end waits for a save that writes.
     let saved = claimed_lifecycle_save.finish().await;
     if let Some(moves) = moves.as_mut() {
-        moves.lifecycle_saved(&domain, saved, &instances);
+        moves.lifecycle_saved(&runtime_handle, &domain, saved, &instances);
     }
 
     // A drop destroys the unit at once: nothing it took in is processed or published, and every

@@ -56,7 +56,7 @@ fn partitions(count: u16) -> ResolvedParametrizerPartitions {
 }
 
 /// Takes `owner` into the change of its parametrizer's partitions from `from` to `to`.
-fn begin_transition(
+pub(super) fn begin_transition(
     runtime: &Runtime,
     owner: &mut ParametrizerPartition,
     from: ResolvedParametrizerPartitions,
@@ -261,7 +261,7 @@ fn shuttle_a_claim_never_takes_the_branch_an_older_record_got() {
                         let owner = guard.as_mut().assured(OWNED);
                         match step {
                             PartitionClaimStep::Release => {
-                                owner.release(&claimed);
+                                owner.release(&claimed, Unit::partition(5));
                             }
                             PartitionClaimStep::Forget => {
                                 owner.forget(&claimed);
@@ -394,13 +394,13 @@ fn keys_moving_around_a_pause_are_in_a_copy(takeover: Takeover) {
                     Takeover::Maintenance => runtime.claim_moved_keys(&current, &clock).await,
                     Takeover::Demand => {
                         let turn = current.claims.lock().await;
-                        let former = runtime
+                        let owed = runtime
                             .claim_partition_key(&current, &turn, &gamma, Some(at(2)))
                             .await
                             .assured(RELEASED)
                             .assured(RELEASED);
                         runtime
-                            .forget_claimed_partition_key(&current, &turn, &gamma, former)
+                            .forget_claimed_partition_key(&current, &turn, &gamma, &owed)
                             .await
                             .assured("the former partition answers");
                     }

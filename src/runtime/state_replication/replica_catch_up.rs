@@ -16,7 +16,8 @@
     nervix::context(
         recurring,
         reason = "a replica task's catch-up round runs when the task starts, on every offer of \
-                  the owner that wakes it, and on a schedule one of its branches waits for"
+                  the owner that wakes it, on a schedule one of its branches waits for, and while \
+                  the owner's catalog has more for it to read"
     )
 )]
 
@@ -234,6 +235,18 @@ pub(in crate::runtime) enum CatchUpRound {
     Offered,
     /// The schedule this node installed while a branch waited for the one that names its state.
     Scheduled,
+    /// What the round before left unread of the owner's catalog.
+    Unread,
+}
+
+/// How far a round read the owner's catalog of the entity's branch checkpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::runtime) enum CatalogRead {
+    /// As far as it gets without another offer of the owner: to its newest change, or up to a page
+    /// that could not be read.
+    Finished,
+    /// As many pages as one round reads. The owner has more.
+    Interrupted,
 }
 
 /// One planned step of a round, and what happened to it.
@@ -252,6 +265,9 @@ impl Runtime {
     /// failed, or that wait for this node's next schedule are looked at, so a round in which no
     /// branch changed sends two requests however many branches the entity has, and reaches no
     /// shared map for any branch.
+    ///
+    /// Returns whether the owner's catalog has more to read. The owner offers nothing for that
+    /// again, so the task goes on with another round.
     pub(super) async fn catch_up_replica_branches(
         &self,
         owner: &impl StateOwner,
@@ -260,13 +276,13 @@ impl Runtime {
         checkpoints: &mut ReplicaBranchCheckpoints,
         branch_states: Option<RuntimeStateKind>,
         round: CatchUpRound,
-    ) {
+    ) -> CatalogRead {
         let announced = lifecycle.take_announcements();
         // An owner's offer of what changed among the entity's branches names the lifecycle its
         // replicas are to hold and how far its catalog reached, so a round it alone starts asks only
         // for what this replica lacks of either. Every other round asks for both.
         let offered = match round {
-            CatchUpRound::First | CatchUpRound::Scheduled => None,
+            CatchUpRound::First | CatchUpRound::Scheduled | CatchUpRound::Unread => None,
             CatchUpRound::Offered if announced.lifecycle.is_some() => None,
             CatchUpRound::Offered => announced.changed,
         };
@@ -274,24 +290,35 @@ impl Runtime {
         let lifecycle_is_current =
             offered.is_some_and(|offered| held_lifecycle >= offered.lifecycle);
         if !lifecycle_is_current {
+            // The first round tells the owner which lifecycle this node holds even when the owner
+            // announced none: the acknowledgement of an earlier replica task can have ended with
+            // that task, and the owner may still wait for it.
+            let acknowledged_from = match round {
+                CatchUpRound::First => held_lifecycle,
+                CatchUpRound::Offered | CatchUpRound::Scheduled | CatchUpRound::Unread => {
+                    announced.lifecycle
+                }
+            };
             self.catch_up_replica_lifecycle(
                 owner,
                 branch_lru,
                 lifecycle,
                 checkpoints,
-                announced.lifecycle,
+                acknowledged_from,
             )
             .await;
         }
         if branch_states.is_none() {
-            return;
+            return CatalogRead::Finished;
         }
         let catalog_is_read =
             offered.is_some_and(|offered| checkpoints.cursor() == Some(offered.catalog));
-        if !catalog_is_read {
+        let catalog = if catalog_is_read {
+            CatalogRead::Finished
+        } else {
             self.read_owner_checkpoint_catalog(owner, branch_lru, checkpoints)
-                .await;
-        }
+                .await
+        };
         checkpoints.take_announced(announced.branches);
         // Before this node holds a lifecycle, it names no branch: only unparametrized work is caught
         // up then.
@@ -305,7 +332,7 @@ impl Runtime {
                         error = %format_args!("{error:#}"),
                         "failed to decode replicated branch lifecycle checkpoint"
                     );
-                    return;
+                    return catalog;
                 }
             },
             None => &unnamed,
@@ -326,22 +353,22 @@ impl Runtime {
                 });
             }
             let Some(settled) = running.next().await else {
-                return;
+                return catalog;
             };
             checkpoints.settle(settled.step, settled.outcome);
         }
     }
 
-    /// Synchronize the entity's branch lifecycle this replica keeps in `lifecycle` from `owner`,
-    /// and acknowledge `announced`, the newest lifecycle revision the owner announced, when this
-    /// replica already holds it.
+    /// Synchronize the entity's branch lifecycle this replica keeps in `lifecycle` from `owner`.
+    /// When the owner has none newer than the one held here, acknowledge that one if it reaches
+    /// `acknowledged_from`.
     async fn catch_up_replica_lifecycle(
         &self,
         owner: &impl StateOwner,
         branch_lru: &RuntimeStatePlacement,
         lifecycle: &ReplicatedBranchLifecycle,
         checkpoints: &mut ReplicaBranchCheckpoints,
-        announced: Option<CheckpointRevision>,
+        acknowledged_from: Option<CheckpointRevision>,
     ) {
         let previous = lifecycle.latest();
         let after = previous.as_ref().map(|previous| previous.revision());
@@ -353,17 +380,17 @@ impl Runtime {
             }
         };
         let Some((snapshot, _charge)) = fetched else {
-            let Some(announced) = announced else {
+            let Some(acknowledged_from) = acknowledged_from else {
                 return;
             };
             let Some(held) = previous else {
                 return;
             };
-            if held.revision() < announced {
+            if held.revision() < acknowledged_from {
                 return;
             }
-            // The owner does not know yet that this node holds the revision it announced: an
-            // earlier acknowledgement can have ended with the replica task that was to repeat it.
+            // The owner may not know yet that this node holds the revision: an earlier
+            // acknowledgement can have ended with the replica task that was to repeat it.
             if let Err(error) = self
                 .acknowledge_durable_state_replica(owner, branch_lru, held.revision())
                 .await
@@ -412,7 +439,7 @@ impl Runtime {
         owner: &impl StateOwner,
         branch_lru: &RuntimeStatePlacement,
         checkpoints: &mut ReplicaBranchCheckpoints,
-    ) {
+    ) -> CatalogRead {
         for _ in 0..self.inner.data_plane.catch_up_pages() {
             nervix_primitives::task::consume_budget().await;
             let listing = match owner
@@ -422,17 +449,18 @@ impl Runtime {
                 Ok(listing) => listing,
                 Err(error) => {
                     warn!(error = %format_args!("{error:#}"), "failed to read the owner's branch checkpoint catalog");
-                    return;
+                    return CatalogRead::Finished;
                 }
             };
             let OwnerCheckpointListing::Listed(listing) = listing else {
                 checkpoints.forget_owner();
-                return;
+                return CatalogRead::Finished;
             };
             if !checkpoints.apply(listing) {
-                return;
+                return CatalogRead::Finished;
             }
         }
+        CatalogRead::Interrupted
     }
 
     /// Carry out `step` for one branch: read what this node holds when the step does not know it

@@ -127,7 +127,7 @@ pub use observation::{
 };
 pub use operation::{RemoteOperationFailure, RemoteOperationFailureKind, RemoteOperationSubject};
 pub use partition_transition::{
-    AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, PartitionCatalogKey,
+    AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, KeyTakeover, PartitionCatalogKey,
     PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimSubject,
     PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
     PartitionHoldingsResponse, PartitionKeyLocation, PartitionKeyOfferEnd,

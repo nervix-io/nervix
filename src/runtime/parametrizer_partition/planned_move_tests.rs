@@ -1057,7 +1057,8 @@ impl NextOwner {
                             PartitionTransitionAnswer::Forgotten
                         }
                         PartitionTransitionRequest::Locate { .. }
-                        | PartitionTransitionRequest::CatalogShard { .. } => {
+                        | PartitionTransitionRequest::CatalogShard { .. }
+                        | PartitionTransitionRequest::Takeover { .. } => {
                             panic!("a declared count says which partition holds a key")
                         }
                     };

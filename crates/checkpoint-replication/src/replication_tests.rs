@@ -316,6 +316,63 @@ async fn a_wait_completes_on_the_report_that_satisfies_it() {
         .assured("the waiting task does not panic");
 }
 
+/// A task beside the replicated state waits for the replicas through a handle of its own. Every
+/// report wakes it, and so does a later owner history, in which nothing the replicas reported
+/// before counts.
+#[nervix_primitives::test]
+async fn a_task_beside_the_state_hears_every_report_and_a_later_owner_history() {
+    let replication = CheckpointReplication::new();
+    let history = CheckpointLineage::new(3);
+    replication.set_lineage(history);
+    let replicas = nodes(&["node-2", "node-3"]);
+    let confirmations = replication.confirmations();
+    assert!(
+        confirmations.cover(&BTreeSet::new(), 4),
+        "nobody has to report for a state without replicas"
+    );
+
+    for (replica, revision) in [("node-2", 4), ("node-3", 5)] {
+        let mut changed = std::pin::pin!(confirmations.changed().notified());
+        changed.as_mut().enable();
+        assert!(
+            !confirmations.cover(&replicas, 4),
+            "every replica has to report"
+        );
+        replication.record_in_line(&node(replica), CheckpointRevision::new(history, revision));
+        nervix_primitives::time::timeout(WAKE_BOUND, changed)
+            .await
+            .assured("a report wakes the task");
+    }
+    assert!(confirmations.cover(&replicas, 4));
+    assert!(!confirmations.cover(&replicas, 5));
+
+    let mut changed = std::pin::pin!(confirmations.changed().notified());
+    changed.as_mut().enable();
+    replication.set_lineage(CheckpointLineage::new(4));
+    nervix_primitives::time::timeout(WAKE_BOUND, changed)
+        .await
+        .assured("a later owner history wakes the task");
+    assert!(!confirmations.cover(&replicas, 4));
+}
+
+/// The owner of a state lets go of it while a task still waits for the replicas, and what the state
+/// does as it ends must not wait for that task.
+#[test]
+fn a_task_that_waits_beside_a_state_does_not_keep_the_state() {
+    let replication = CheckpointReplication::new();
+    let mut announcer = replication
+        .offer(1)
+        .assured("an idle replication starts an announcer");
+    let confirmations = replication.confirmations();
+    drop(replication);
+    assert_eq!(
+        announcer.next(&nodes(&["node-2"])),
+        AnnouncerStep::Finished,
+        "the state is gone although a task still waits beside it"
+    );
+    assert!(!confirmations.cover(&nodes(&["node-2"]), 1));
+}
+
 #[nervix_primitives::test]
 async fn an_announcement_while_nothing_waits_wakes_the_next_wait() {
     let replication = CheckpointReplication::new();

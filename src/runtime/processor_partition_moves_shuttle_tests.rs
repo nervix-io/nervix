@@ -141,7 +141,7 @@ impl MovingUnit {
     /// Begins the unit's moves with the branches `instances`, whose tasks report over `commands`.
     fn begin_moves(
         &self,
-        instances: &ProcessorBranches,
+        instances: &mut ProcessorBranches,
         commands: mpsc::Sender<ProcessorNodeCommand>,
     ) -> ProcessorPartitionMoves {
         ProcessorPartitionMoves::begin(
@@ -175,8 +175,8 @@ impl ClaimantUnit {
     /// The unit the current count places both keys in, whose claim tasks report over `commands`.
     fn new(commands: mpsc::Sender<ProcessorNodeCommand>) -> Self {
         let moving = MovingUnit::new(CLAIMANT);
-        let instances = ProcessorBranches::new();
-        let moves = moving.begin_moves(&instances, commands);
+        let mut instances = ProcessorBranches::new();
+        let moves = moving.begin_moves(&mut instances, commands);
         let MovingUnit {
             context, template, ..
         } = moving;
@@ -268,8 +268,12 @@ impl ClaimantUnit {
     fn saved(&mut self, saved: Option<LifecycleSaveEnd>) {
         assert!(matches!(saved, Some(LifecycleSaveEnd::Stored { .. })));
         self.stored = std::mem::take(&mut self.saving);
-        self.moves
-            .lifecycle_saved(&self.context.domain, saved, &self.instances);
+        self.moves.lifecycle_saved(
+            &self.context.runtime_handle,
+            &self.context.domain,
+            saved,
+            &self.instances,
+        );
     }
 
     async fn progress(&mut self, progress: ClaimProgress) {
@@ -344,6 +348,7 @@ fn claims_racing_the_saves_of_their_lifecycle() {
                     .send(ProcessorNodeCommand::PartitionClaim(
                         ClaimProgress::Claimed {
                             key,
+                            copies: LocatedKey::only_in(HOLDER),
                             result: Ok(ClaimedKey::Installed {
                                 origin: ClaimOrigin {
                                     holder: HOLDER,
@@ -511,11 +516,13 @@ fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
                 // The model answers the claim the unit's task sent to a holder it does not run.
                 Some(ProcessorNodeCommand::PartitionClaim(ClaimProgress::Claimed {
                     key,
+                    copies,
                     result: Err(_),
                     offer,
                 })) => {
                     unit.install(ClaimProgress::Claimed {
                         key,
+                        copies,
                         result: Ok(ClaimedKey::Installed {
                             origin: ClaimOrigin {
                                 holder: HOLDER,
@@ -624,7 +631,7 @@ impl HoldingUnit {
             );
         }
         instances.set_version(2);
-        let moves = moving.begin_moves(&instances, commands);
+        let moves = moving.begin_moves(&mut instances, commands);
         let restored = lifecycle_of(&instances);
         let snapshotted = restored.revision;
         let stored = Arc::new(Mutex::new(restored));
@@ -709,8 +716,12 @@ impl HoldingUnit {
     /// What each pass of the unit's loop does before it waits.
     fn pass(&mut self) {
         self.moves.retain_held(&self.instances);
-        self.moves
-            .observe_stored_lifecycle(self.snapshotted, &self.instances);
+        self.moves.observe_stored_lifecycle(
+            &self.moving.context.runtime_handle,
+            &self.moving.context.domain,
+            self.snapshotted,
+            &self.instances,
+        );
         if self.save.runs() {
             return;
         }
@@ -733,8 +744,12 @@ impl HoldingUnit {
             .take()
             .assured("the pass that started the save noted its lifecycle");
         self.store(lifecycle).await;
-        self.moves
-            .lifecycle_saved(&self.moving.context.domain, saved, &self.instances);
+        self.moves.lifecycle_saved(
+            &self.moving.context.runtime_handle,
+            &self.moving.context.domain,
+            saved,
+            &self.instances,
+        );
     }
 
     /// Stores the unit's lifecycle as its own snapshot does.

@@ -326,6 +326,7 @@ then starts:
 | No snapshot | `INITIALIZE` | `state_recovery=reset` with `resets=inferencer:missing_checkpoint` |
 | Only snapshots that fail validation | `INITIALIZE` | `state_recovery=reset` with `resets=inferencer:invalid_checkpoint` |
 | Two different snapshots at the newest revision | `INITIALIZE` | `state_recovery=reset` with `resets=inferencer:conflicting_checkpoint` |
+| No snapshot, and the branch is [moving between partitions](./shutdown.md#when-the-former-owner-is-gone) | The unit that still holds it, or `INITIALIZE` if none does | No inferencer reset for this branch |
 | No branch lifecycle either, as after losing an owner without a replica | `INITIALIZE` for every branch | `state_recovery=reset`, with `resets` naming `branch_lifecycle:missing_checkpoint` and `inferencer:expired_branch_metadata` |
 
 A promoted replica holds at least the generation it last fetched. A former owner that returns is

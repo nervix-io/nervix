@@ -1,0 +1,12 @@
+# Added to the deployment of a moved-branch run whose fault is claimant-loss. A partition tells its
+# replicas of new branches at most once in this interval, one second by default. Ten minutes outlast
+# the steps between two branches that the same partition takes over and the loss of its node, on a slow
+# host too, so the second branch reaches the replica in time only when its partition makes sure of it.
+x-rare-offers: &rare-offers
+  environment:
+    NERVIX_RUNTIME_STATE_PUBLICATION_INTERVAL: 10m
+
+services:
+  nervix-1: *rare-offers
+  nervix-2: *rare-offers
+  nervix-3: *rare-offers

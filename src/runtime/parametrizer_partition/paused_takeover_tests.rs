@@ -38,7 +38,7 @@ use crate::runtime::{
 };
 
 /// How often a partition of a node with default settings scans its branches and takes keys over.
-const SCAN_INTERVAL: Duration = Duration::from_secs(30);
+pub(super) const SCAN_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The branches named by the copy a backup makes now of partition `unit`, which `runtime` owns.
 pub(super) async fn copied_branches(runtime: &Runtime, unit: Unit) -> HashSet<BranchKey> {
@@ -88,7 +88,7 @@ impl TestNode {
 impl KeyToMove {
     /// Starts a node where the key's former partition holds its branch and every partition keeps its
     /// own scans and claims.
-    async fn start_with_maintenance() -> (TestNode, Self) {
+    pub(super) async fn start_with_maintenance() -> (TestNode, Self) {
         let (from, to) = (direct(4), direct(8));
         let (holder, claimant) = (Unit::partition(1), Unit::partition(5));
         let key = moved_tenants(from, holder, to, claimant)
@@ -123,7 +123,7 @@ impl KeyToMove {
     }
 
     /// Has the key's new partition take the key over, but not yet ask the former one to forget it.
-    async fn is_taken_over_but_not_forgotten(&self, node: &TestNode) {
+    pub(super) async fn is_taken_over_but_not_forgotten(&self, node: &TestNode) {
         let current = node.service(self.claimant);
         let turn = current.claims.lock().await;
         node.runtime
@@ -134,7 +134,7 @@ impl KeyToMove {
     }
 
     /// Asserts that the key's new partition alone holds its branch and nothing is left to move.
-    async fn has_moved(&self, node: &TestNode) {
+    pub(super) async fn has_moved(&self, node: &TestNode) {
         assert!(
             !node.holds(self.holder, &self.key).await,
             "the former partition forgot the branch"
@@ -210,6 +210,39 @@ async fn a_key_that_a_record_demands_during_a_pause_stays_for_the_copy_of_its_fo
         );
         moving.moves_once_the_domain_runs_again(&node).await;
     }
+}
+
+/// An older record can still ask the former partition for a key that the new one took over during
+/// the pause. At any other time the former partition gives its branch up for the record. Here the
+/// copy of the new partition may have been made before it had the key, so the record waits for the
+/// end of the pause.
+#[nervix_primitives::test]
+async fn an_older_record_takes_no_key_from_the_copy_of_its_former_partition() {
+    let (node, moving) = KeyToMove::start_inherited().await;
+    let older = moving.named_by_an_older_record();
+    node.pause_and_begin_copy();
+
+    let first = node.copied_branches(moving.claimant).await;
+    node.place(&moving.key, at(2))
+        .await
+        .assured("a pause refuses no record that is already in the domain");
+    let waits = node.place(&older, at(3)).await;
+    let second = node.copied_branches(moving.holder).await;
+
+    assert!(
+        waits.is_err(),
+        "the former partition gave its branch up: {waits:?}"
+    );
+    assert_eq!(first, HashSet::default());
+    assert_eq!(
+        second,
+        HashSet::from_iter([moving.key.clone()]),
+        "neither copy of the paused domain holds the key"
+    );
+    node.install_status(DomainStatus::Running);
+    node.place(&older, at(4))
+        .await
+        .assured("the record goes on once the domain runs again");
 }
 
 /// The records a domain admitted before a pause go on to their end in it, and one of them may need

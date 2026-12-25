@@ -2311,6 +2311,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
             state: state_kind,
             lineage: nervix_models::CheckpointLineage::new(0),
             lsm: 0,
+            awaited: false,
         }]
     );
 
@@ -2356,6 +2357,7 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
             state: state_kind,
             lineage: nervix_models::CheckpointLineage::new(0),
             lsm: revision,
+            awaited: false,
         }]
     );
 }

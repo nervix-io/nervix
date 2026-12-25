@@ -71,7 +71,7 @@ impl Table {
         let mut branches = BTreeMap::new();
         for name in TENANTS {
             if let Some(entry) = entries.get(&tenant(name)) {
-                branches.insert(name, *entry);
+                branches.insert(name, entry.clone());
             }
         }
         assert_eq!(

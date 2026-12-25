@@ -7,9 +7,10 @@
 //! - **Owns.** The subject of a claim between two units of one entity, the claim exchange (the
 //!   release of one key, followed by a forget that can name several) with its typed outcomes, the
 //!   offer through which a holding unit has a key claimed that no record waits for, the catalog
-//!   shard a claimant reads from each unit of its entity, the request kinds a step of a claim
-//!   travels as and which stream carries each, the holdings a node reports for a parametrizer's
-//!   transition, and the drain question through which the leader waits for a node's units to settle.
+//!   shard a claimant reads from each unit of its entity, the holder's question whether a claimant
+//!   has a key by now, the request kinds a step of a claim travels as and which stream carries each,
+//!   the holdings a node reports for a parametrizer's transition, and the drain question through
+//!   which the leader waits for a node's units to settle.
 //! - **Depends on.** The vocabulary a unit, a key and an epoch name, the runtime state envelopes,
 //!   the coordination identity a drain question carries, and the typed request contract.
 //! - **Must not know.** How a runtime parks input, stops a branch, stores the state it moves,
@@ -58,13 +59,25 @@ impl PartitionClaimSubject {
     /// The partition that may hold the key, when the key's branch moves between the partitions of a
     /// parametrizer.
     pub fn held_partition(&self) -> Option<BranchPartitionSubject> {
+        self.partition(self.holder)
+    }
+
+    /// The partition that takes the key over, when the key's branch moves between the partitions of
+    /// a parametrizer.
+    pub fn claiming_partition(&self) -> Option<BranchPartitionSubject> {
+        self.partition(self.claimant)
+    }
+
+    /// The partition that `unit`, one of the two, is, when the key's branch moves between the
+    /// partitions of a parametrizer.
+    pub fn partition(&self, unit: Unit) -> Option<BranchPartitionSubject> {
         if self.entity.kind != ModelKind::Parametrizer {
             return None;
         }
         Some(BranchPartitionSubject {
             domain: self.domain.clone(),
             parametrizer: ParametrizerName::from(&self.entity.identifier),
-            unit: self.holder,
+            unit,
             epoch: self.epoch,
         })
     }
@@ -127,6 +140,10 @@ pub enum ReleasedKey {
 pub enum PartitionClaimOutcome {
     /// The holding unit holds no state for the key: it expired there or never reached it.
     NotHeld,
+    /// The holding partition of a parametrizer gave the key's branch to this other one before, and
+    /// has a copy only until that one has it forgotten. A branch goes on in one partition, so
+    /// whoever else asks for it learns there what became of it.
+    GivenTo(Unit),
     Released {
         key: ReleasedKey,
         /// The start under which the holding unit released the key. A unit that starts anew before
@@ -160,10 +177,11 @@ pub struct UnitPartitionHoldings {
     pub counts: UnitPartitionCounts,
 }
 
-/// What one unit's owner is asked about the keys it holds for another unit during a parametrizer's
-/// partition transition. What the units hold, and what waits for the answer, decide the request it
-/// travels as: a [`BranchClaimRequest`], a [`StateClaimRequest`], a [`ProcessorClaimRequest`] or a
-/// [`ProcessorForgetRequest`].
+/// What the owner of one of two units is asked about the keys that move between them during a
+/// parametrizer's partition transition. The claimant asks the holder, except for
+/// [`Self::Takeover`], which the claimant is asked. What the units hold, and what waits for the
+/// answer, decide the request it travels as: a [`BranchClaimRequest`], a [`StateClaimRequest`], a
+/// [`ProcessorClaimRequest`] or a [`ProcessorForgetRequest`].
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub enum PartitionTransitionRequest {
     /// Locate one demanded key when the external publisher's partitioner is unknown. This never
@@ -193,19 +211,41 @@ pub enum PartitionTransitionRequest {
         subject: PartitionClaimSubject,
         after: Option<BranchKeyFingerprint>,
     },
+    /// Whether the claimant has a key that the holder released to it.
+    ///
+    /// Another partition of the parametrizer asks this while a record of such a key waits there: the
+    /// holder, since the external partition the key left can still hand out an older one, or a third
+    /// partition, which the holder told of the claimant. The claimant has the holder forget the key
+    /// only once its own replicas have it, and the record is not to wait for them.
+    Takeover {
+        subject: PartitionClaimSubject,
+        key: nervix_models::RemoteBranchKey,
+    },
 }
 
 impl PartitionTransitionRequest {
     /// The class its answer travels in, whose payload limit bounds a catalog page.
     pub const CLASS: PoolClass = PoolClass::Commands;
 
-    /// The two units the request concerns, whatever it asks the holding one.
+    /// The two units the request concerns, whatever it asks one of them.
     pub fn subject(&self) -> &PartitionClaimSubject {
         match self {
             Self::Locate { subject, .. }
             | Self::Release { subject, .. }
             | Self::Forget { subject, .. }
-            | Self::CatalogShard { subject, .. } => subject,
+            | Self::CatalogShard { subject, .. }
+            | Self::Takeover { subject, .. } => subject,
+        }
+    }
+
+    /// The unit whose owner answers the request.
+    pub fn asked_unit(&self) -> Unit {
+        match self {
+            Self::Locate { subject, .. }
+            | Self::Release { subject, .. }
+            | Self::Forget { subject, .. }
+            | Self::CatalogShard { subject, .. } => subject.holder,
+            Self::Takeover { subject, .. } => subject.claimant,
         }
     }
 }
@@ -223,8 +263,8 @@ pub struct BranchClaimRequest(pub PartitionTransitionRequest);
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq)]
 pub struct StateClaimRequest(pub PartitionTransitionRequest);
 
-/// Asks one unit of a processor to release a key to another unit, or to forget the outdated copy of
-/// a key that the other unit claims next.
+/// Asks one unit of a processor to release a key to another unit, or to end an outdated copy of a
+/// key that a claim of the key waits to be gone.
 ///
 /// The unit answers a release once the key's branch has passed on everything it holds. That waits
 /// for room in the next relay, and whatever the unit is asked behind that release waits with it.
@@ -266,6 +306,17 @@ pub enum PartitionTransitionAnswer {
     /// The holding unit gave up every key the forget named, and its node has stored that.
     Forgotten,
     CatalogShard(PartitionCatalogShard),
+    Takeover(KeyTakeover),
+}
+
+/// How far a claimant is with a key that its holder released to it.
+#[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub enum KeyTakeover {
+    /// The claimant's node has stored the key, and every running node that follows the claimant
+    /// knows it there. So the branch goes on there, and the holder may give its copy up.
+    Settled,
+    /// The holder still has to keep its copy. The claimant goes on with its claim by itself.
+    Pending,
 }
 
 /// The admitted origin of a retained copy, used to select the newest installed claimant when
@@ -405,12 +456,12 @@ pub struct PartitionKeyOfferRequest {
 /// What a holder does with its copy of a key it offered.
 #[derive(Debug, Clone, Copy, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum PartitionKeyOfferEnd {
-    /// Keep it, and offer the key again: no stored lifecycle of the claimant names the key yet. The
-    /// claimant only just installed the key's state, claims the key for a record of it, or could
-    /// not claim it.
+    /// Keep it, and offer the key again unless the claimant asks to forget it first. The claimant
+    /// only just installed the key's state, claims the key for a record of it, or could not claim
+    /// it, or a replica of the claimant lacks the key.
     Keep,
-    /// Forget it: a stored lifecycle of the claimant names the key, or the copy is an outdated one
-    /// that came back with the holder after a crash.
+    /// Forget it: a stored lifecycle of the claimant names the key, and each of its replicas has
+    /// the key. The copy can be an outdated one that came back with the holder after a crash.
     Forget,
 }
 
@@ -596,6 +647,10 @@ mod properties {
                     subject: self.subject(),
                     after: Some(fingerprint),
                 },
+                PartitionTransitionRequest::Takeover {
+                    subject: self.subject(),
+                    key: self.key(),
+                },
             ]
         }
 
@@ -679,6 +734,9 @@ mod properties {
                 Ok(PartitionTransitionAnswer::Claim(
                     PartitionClaimOutcome::NotHeld,
                 )),
+                Ok(PartitionTransitionAnswer::Claim(
+                    PartitionClaimOutcome::GivenTo(Unit::partition(self.claimant)),
+                )),
                 Ok(PartitionTransitionAnswer::Forgotten),
                 Ok(PartitionTransitionAnswer::Claim(
                     PartitionClaimOutcome::Released {
@@ -705,6 +763,8 @@ mod properties {
                         next,
                     },
                 )),
+                Ok(PartitionTransitionAnswer::Takeover(KeyTakeover::Settled)),
+                Ok(PartitionTransitionAnswer::Takeover(KeyTakeover::Pending)),
                 Err(self.refusal()),
                 Err(RemoteOperationFailure::not_ready(
                     RemoteOperationSubject::moving_unit(
@@ -798,11 +858,11 @@ mod properties {
     }
 
     /// Every request and answer of the claim exchange keeps its complete value through the
-    /// production wire codec of its class: every lookup, release at either time, forget and catalog
-    /// cursor under every kind of claim, every location, claim outcome with the start that released
-    /// a key, confirmed forget and catalog page, including a refusal, the offer of a key with each of
-    /// its ends, the holdings question with its answer, and the held question about holding units'
-    /// holdings with its answer.
+    /// production wire codec of its class: every lookup, release at either time, forget, catalog
+    /// cursor and takeover question under every kind of claim, every location, claim outcome with
+    /// the start that released a key, confirmed forget, catalog page and takeover answer, including
+    /// a refusal, the offer of a key with each of its ends, the holdings question with its answer,
+    /// and the held question about holding units' holdings with its answer.
     #[test]
     fn bolero_partition_transition_messages_round_trip() {
         let runtime = nervix_primitives::runtime::Builder::new_current_thread()

@@ -639,7 +639,9 @@ keeps the generation. When an owner is lost and its state is recovered without i
 recovery starts a new generation for every branch of the processor in the same schedule
 publication that names the new owner. The checkpoint the recovery selects for a branch continues in
 that generation; a branch with no surviving checkpoint of the generation being replaced starts
-fresh, and `SHOW CLUSTER STATUS` reports it as a `wasm_processor` reset. A recovery whose
+fresh, and `SHOW CLUSTER STATUS` reports it as a `wasm_processor` reset. A branch that is moving
+between partitions at that moment is the exception: it goes on with the state of the partition that
+[still holds it](./shutdown.md#when-the-former-owner-is-gone). A recovery whose
 preparation fails, including one whose new owner cannot restore a staged checkpoint, starts every
 branch fresh the same way, whatever `ON REJECTED STATE` declares. One that runs past its budget,
 `OWNERSHIP_FORCED_RECOVERY_BUDGET`, resets nothing: the recovery is not published, every checkpoint stays

@@ -504,10 +504,19 @@ impl BranchKey {
     }
 
     pub(crate) fn to_remote_key(key: &Option<Self>) -> RemoteBranchKey {
-        let Some(key) = key else {
-            return RemoteBranchKey::Unparametrized;
-        };
-        let fields = key
+        match key {
+            Some(key) => key.to_remote_key_of(key.inherited_origin()),
+            None => RemoteBranchKey::Unparametrized,
+        }
+    }
+
+    /// The remote form of this key as a record from `origin` has it, whatever origin this handle of
+    /// the key names.
+    pub(super) fn to_remote_key_of(
+        &self,
+        origin: Option<InheritedPartitionOrigin>,
+    ) -> RemoteBranchKey {
+        let fields = self
             .inner()
             .fields
             .iter()
@@ -516,12 +525,7 @@ impl BranchKey {
                 value: value.to_remote(),
             })
             .collect::<Box<[_]>>();
-        match key.inherited_origin() {
-            None => RemoteBranchKey::Direct(fields),
-            Some(origin) => {
-                RemoteBranchKey::Inherited(Box::new(InheritedRemoteBranchKey { fields, origin }))
-            }
-        }
+        RemoteBranchKey::parametrized(fields, origin)
     }
 
     /// What a branch key converted from its remote form keeps at most for each part of that form,

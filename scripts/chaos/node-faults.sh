@@ -353,6 +353,33 @@ node_fault_kill() {
         --expect kill:9 --expect die:137 --expect start)
 }
 
+# Removes everything the killed HOST kept in its data volume, as if the server were lost together
+# with its disk. The volume itself stays, so the container that node_fault_kill_restart starts again is
+# a new server that knows nothing. The evidence counts what was there before and after.
+node_fault_empty_volume() {
+    local case_dir="$1"
+    local host="$2"
+    failure_category=injection
+    local volume
+    volume="$(jq -er --arg volume "${project_name}_node-${host##*-}-data" '
+        .[0] | select(.State.Running == false) | .Mounts[]
+        | select(.Type == "volume" and .Name == $volume) | .Name' "${case_dir}/killed-${host}.json")" \
+        || node_fault_fail injection "no data volume of the killed ${host} is known"
+    # The dollars belong to the shell inside the helper.
+    # shellcheck disable=SC2016
+    run_bounded 60 docker run --rm --network none \
+        --label "io.nervix.chaos.run=${run_id}" --label io.nervix.chaos.role=fault \
+        --mount "type=volume,src=${volume},dst=/volume" --entrypoint /bin/sh "${tool_image_ids[probe]}" -euc '
+            before="$(find /volume -mindepth 1 | wc -l)"
+            find /volume -mindepth 1 -delete
+            after="$(find /volume -mindepth 1 | wc -l)"
+            printf "{\"entries_before\": %d, \"entries_after\": %d}\n" "${before}" "${after}"' \
+        >"${case_dir}/emptied-${host}.json" 2>"${case_dir}/emptied-${host}.stderr"
+    jq -e '.entries_before > 0 and .entries_after == 0' "${case_dir}/emptied-${host}.json" >/dev/null \
+        || node_fault_fail injection "the data volume of ${host} was not emptied; see emptied-${host}.json"
+    failure_category=product
+}
+
 # Stops HOST gracefully with a 720-second grace, requires a completed shutdown, runs DURING while it
 # is stopped, holds the outage for SECONDS and starts the same container again. Every other node is
 # a settled live voter when the stop begins, so on more than one node the stop must move every unit.

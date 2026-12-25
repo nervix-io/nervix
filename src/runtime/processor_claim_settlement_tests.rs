@@ -38,7 +38,9 @@ use crate::runtime::{
     branch_runtime::persist_branch_lru_snapshot,
     claimed_lifecycle::{ClaimedLifecycleSave, LifecycleSaveEnd},
     entity_drop::DiscardedWorkCounts,
-    partition_claims::{CatalogedKey, ForgetPage, ReadCatalog, UnitPartitionTransition},
+    partition_claims::{
+        CatalogedKey, ForgetPage, LocatedKey, ReadCatalog, UnitPartitionTransition,
+    },
     partition_holdings::HolderReply,
     processor_branch_task::ProcessorBranchInput,
     processor_partition_moves::{
@@ -60,6 +62,12 @@ use crate::runtime::{
 )]
 #[path = "processor_forget_confirmation_tests.rs"]
 mod forget_confirmation;
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_replica_confirmation_tests.rs"]
+mod replica_confirmation;
 
 /// The unit whose claims the tests follow.
 const CLAIMANT: Unit = Unit::partition(5);
@@ -93,16 +101,22 @@ fn catalog_of(keys: &[&BranchKey]) -> ReadCatalog {
 /// The report of a claim that brought the state of `key`, whose branch goes on as the lifetime
 /// `incarnation`.
 fn installed_claim(key: &BranchKey, incarnation: u64) -> ClaimProgress {
+    installed_claim_from(key, incarnation, LocatedKey::only_in(HOLDER))
+}
+
+/// The same report for a key whose state came from the newest of its `copies`.
+fn installed_claim_from(key: &BranchKey, incarnation: u64, copies: LocatedKey) -> ClaimProgress {
     ClaimProgress::Claimed {
         key: key.clone(),
         result: Ok(ClaimedKey::Installed {
             origin: ClaimOrigin {
-                holder: HOLDER,
+                holder: copies.holder,
                 start: holder_start(1),
             },
             incarnation,
             last_activity: Timestamp::from_unix_nanos(1_000),
         }),
+        copies,
         offer: None,
     }
 }
@@ -114,6 +128,38 @@ const ONE_CLAIM: UnitPartitionCounts = UnitPartitionCounts {
     waiting: 1,
     claimed: 0,
 };
+
+/// What a schedule says about the state of one unit of the fixture's processor: that it belongs to
+/// `owners` since the owner history `history`.
+fn unit_state_assignment(
+    owners: Option<CheckpointOwners>,
+    history: nervix_models::CheckpointLineage,
+) -> ScheduledStateAssignment {
+    ScheduledStateAssignment {
+        identity: ScheduledStateIdentity {
+            schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
+            inferencer_model: None,
+            wasm_state_generations: None,
+        },
+        checkpoint_owners: owners,
+        checkpoint_lineage: history,
+    }
+}
+
+impl OpenWindowFixture {
+    /// Makes the fixture's processor the unit of `transition`.
+    fn enter(&mut self, transition: &UnitPartitionTransition) {
+        self.template.owner = NodeUnitRef::new(self.template.owner.node.clone(), transition.unit);
+        self.template.partition_transition = Some(transition.clone());
+    }
+
+    /// Divides the relays the fixture's processor feeds by `partitioning`.
+    fn divide_relays_by(&mut self, partitioning: RelayPartitioning) {
+        for relay in self.template.relays.values_mut() {
+            relay.services = Arc::new(relay.services.repartitioned(partitioning));
+        }
+    }
+}
 
 /// The names the store's lifecycle gives `keys`.
 fn named_branches(keys: &[&BranchKey]) -> Option<BTreeSet<String>> {
@@ -148,7 +194,7 @@ impl RepartitionedUnit {
     /// plan, the relays its processor feeds are divided by the count the unit runs with.
     fn holder(snapshot_interval: Duration) -> Self {
         let mut unit = Self::placed(HOLDER, single_worker_executor(), snapshot_interval);
-        unit.divide_relays_by(unit.transition.current);
+        unit.fixture.divide_relays_by(unit.transition.current);
         unit
     }
 
@@ -165,8 +211,7 @@ impl RepartitionedUnit {
             )),
             unit,
         };
-        fixture.template.owner = NodeUnitRef::new(fixture.template.owner.node.clone(), unit);
-        fixture.template.partition_transition = Some(transition.clone());
+        fixture.enter(&transition);
 
         let directory = tempfile::tempdir().expect("the state directory opens");
         let database = fjall::Database::builder(directory.path())
@@ -198,23 +243,8 @@ impl RepartitionedUnit {
             DomainRoutingSnapshot::default(),
         );
         runtime.publish_unit_state_assignment(
-            DomainNodeUnitRef::new(
-                DomainNodeRef::node_in(
-                    domain.clone(),
-                    ModelKind::WindowProcessor,
-                    fixture.processor.clone(),
-                ),
-                unit,
-            ),
-            ScheduledStateAssignment {
-                identity: ScheduledStateIdentity {
-                    schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
-                    inferencer_model: None,
-                    wasm_state_generations: None,
-                },
-                checkpoint_owners: None,
-                checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
-            },
+            DomainNodeUnitRef::new(fixture.template.owner.node.in_domain(&domain), unit),
+            unit_state_assignment(None, nervix_models::CheckpointLineage::new(0)),
         );
         Self {
             fixture,
@@ -242,11 +272,20 @@ impl RepartitionedUnit {
         self.fixture.template.partition_transition = Some(self.transition.clone());
     }
 
-    /// Divides the relays the unit's processor feeds by `partitioning`.
-    fn divide_relays_by(&mut self, partitioning: RelayPartitioning) {
-        for relay in self.fixture.template.relays.values_mut() {
-            relay.services = Arc::new(relay.services.repartitioned(partitioning));
-        }
+    /// Has `unit` of the same processor run on this unit's node, where it takes what it is told
+    /// through `commands`.
+    fn run_beside(&self, unit: Unit, commands: mpsc::Sender<ProcessorNodeCommand>) {
+        let node = self.fixture.template.owner.node.clone();
+        self.runtime
+            .inner
+            .executions
+            .get_mut(&self.domain)
+            .expect("the unit's node runs its domain")
+            .node_tasks
+            .insert(
+                NodeUnitRef::new(node, unit),
+                scheduled_unit_without_reads(commands, nervix_primitives::task::spawn(async {})),
+            );
     }
 
     /// Begins the copy of the unit's node for the backup that paused the domain.
@@ -679,7 +718,7 @@ struct DrivenClaims<'unit> {
 
 impl<'unit> DrivenClaims<'unit> {
     /// Begins the moves of `unit` once its restore installed `instances`.
-    fn begin(unit: &'unit RepartitionedUnit, instances: ProcessorBranches) -> Self {
+    fn begin(unit: &'unit RepartitionedUnit, mut instances: ProcessorBranches) -> Self {
         let template = Arc::new(unit.fixture.template.clone());
         let (commands, reports) = mpsc::channel(8);
         let moves = ProcessorPartitionMoves::begin(
@@ -687,7 +726,7 @@ impl<'unit> DrivenClaims<'unit> {
             &unit.domain,
             &template,
             unit.transition.clone(),
-            &instances,
+            &mut instances,
             commands,
             4,
         );
@@ -751,7 +790,13 @@ impl<'unit> DrivenClaims<'unit> {
     /// Parks a row of `key`, whose catalog names it, and installs the branch its claim brings.
     /// Nothing of the key runs with the install.
     async fn install(&mut self, key: &BranchKey, incarnation: u64) {
-        let outcome = self.progress(installed_claim(key, incarnation));
+        self.install_from(key, incarnation, LocatedKey::only_in(HOLDER))
+            .await;
+    }
+
+    /// The same for a claim that brings the newest of the `copies` of `key`.
+    async fn install_from(&mut self, key: &BranchKey, incarnation: u64, copies: LocatedKey) {
+        let outcome = self.progress(installed_claim_from(key, incarnation, copies));
         assert!(outcome.released.is_empty());
         let Some(install) = outcome.install else {
             panic!("a claim that brought its key's state asks for the key's branch");
@@ -797,11 +842,23 @@ impl<'unit> DrivenClaims<'unit> {
             matches!(saved, Some(LifecycleSaveEnd::Stored { .. })),
             "the save stores the lifecycle, found {saved:?}"
         );
-        assert!(
-            !self
-                .moves
-                .lifecycle_saved(&self.unit.domain, saved, &self.instances),
-            "a stored lifecycle asks for no snapshot"
+        let snapshot_due = self.moves.lifecycle_saved(
+            &self.unit.runtime,
+            &self.unit.domain,
+            saved,
+            &self.instances,
+        );
+        assert!(!snapshot_due, "a stored lifecycle asks for no snapshot");
+    }
+
+    /// Tells the unit that its node stored its lifecycle at `revision`, as each pass of the unit's
+    /// loop does.
+    fn observe_stored(&mut self, revision: u64) {
+        self.moves.observe_stored_lifecycle(
+            &self.unit.runtime,
+            &self.unit.domain,
+            revision,
+            &self.instances,
         );
     }
 
@@ -862,7 +919,8 @@ impl<'unit> DrivenClaims<'unit> {
         assert!(
             matches!(
                 &recorded,
-                ClaimProgress::Recorded { key, holder } if key == expected && *holder == HOLDER
+                ClaimProgress::Recorded { key, copies, .. }
+                    if key == expected && *copies == LocatedKey::only_in(HOLDER)
             ),
             "the holder of a key is asked to forget it only once a stored lifecycle names the key"
         );
@@ -1006,6 +1064,7 @@ async fn a_claim_whose_save_failed_waits_for_the_units_own_snapshot() {
     // The save ends before it has begun to write, and the unit learns that it failed.
     claims.save = ClaimedLifecycleSave::default();
     let snapshot_due = claims.moves.lifecycle_saved(
+        &unit.runtime,
         &unit.domain,
         Some(LifecycleSaveEnd::Failed(Report::new(
             BranchLruSnapshotError::Persist { lsm: 1 },
@@ -1027,9 +1086,7 @@ async fn a_claim_whose_save_failed_waits_for_the_units_own_snapshot() {
         &mut persisted,
     )
     .expect("the unit's own snapshot stores the lifecycle");
-    claims
-        .moves
-        .observe_stored_lifecycle(persisted, &claims.instances);
+    claims.observe_stored(persisted);
     assert_eq!(unit.stored(), named_branches(&[&beta]));
     assert_eq!(claims.settle(&beta).await, vec![20]);
 }
@@ -1138,8 +1195,9 @@ async fn a_restored_unit_leaves_a_claim_in_flight_to_settle_with_its_holder_itse
     let mut asked = false;
     for _ in 0..2 {
         match claims.next_settlement().await {
-            ClaimProgress::Recorded { key, holder } if key == in_flight => {
-                settled = Some(ClaimProgress::Recorded { key, holder });
+            recorded @ ClaimProgress::Recorded { .. } if matches!(&recorded, ClaimProgress::Recorded { key, .. } if *key == in_flight) =>
+            {
+                settled = Some(recorded);
             }
             ClaimProgress::Forgotten { page, .. } if page == ForgetPage::of(&restored, HOLDER) => {
                 asked = true;
@@ -1477,12 +1535,13 @@ async fn only_a_direct_count_tells_a_unit_which_keys_left_it() {
         "the new count leaves the key where it was"
     );
 
-    unit.divide_relays_by(RelayPartitioning::of_partitions(
-        ResolvedParametrizerPartitions::Inherited(PARTITIONS),
-    ));
+    unit.fixture
+        .divide_relays_by(RelayPartitioning::of_partitions(
+            ResolvedParametrizerPartitions::Inherited(PARTITIONS),
+        ));
     assert!(!unit.fixture.template.has_moved_away(&beta));
 
-    unit.divide_relays_by(RelayPartitioning::Whole);
+    unit.fixture.divide_relays_by(RelayPartitioning::Whole);
     unit.fixture.template.owner =
         NodeUnitRef::new(unit.fixture.template.owner.node.clone(), Unit::SINGLE);
     assert!(!unit.fixture.template.has_moved_away(&None));

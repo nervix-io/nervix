@@ -1330,6 +1330,18 @@ without a surviving lifecycle the resets name `reorderer_rows:expired_branch_met
 When A Node Is Lost](processors.md#held-rows-when-a-node-is-lost) describes what a restored branch
 does.
 
+While a parametrizer's [partition count changes](partitioned-branches.md#repartitioning), the lost
+owner may have been taking a branch over from another unit. Its list then can name the branch
+although no surviving node has a copy of the branch's state. The recovery begins no empty branch in
+that place and reports no reset for it. It leaves the branch out of the list, because the other unit
+[keeps the branch until every replica of this one has
+it](data-plane-concurrency.md#a-forget-waits-for-the-claimants-replicas). The new owner takes it
+over from there with the next record of its key, as if nobody had begun to. If no unit holds the
+branch any more, it begins anew with that record. The new owner's node logs at `warn` how many
+branches the list named and how many of them it recovered. A copy that exists and cannot be used,
+because it is damaged or because two copies contradict each other, is reported as a reset also for
+such a branch.
+
 Some state a graph node keeps lives only in its owner's memory: nothing saves it and no replica
 copies it. It is the records a correlator holds, the messages a `REQUIRED WAIT` retains, the records
 an emitter has not completed, the rows an Iceberg emitter staged for its next commit, and what an

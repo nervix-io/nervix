@@ -5,13 +5,16 @@
 //!
 //! - **Owns.** A claimant unit's catalog of the keys other units hold for it, the input it parks
 //!   for a key while that key is unresolved or claimed, the bound on that parked input, which
-//!   claims are in flight and what a failed step waits for before it is taken again; the requests
-//!   a claimant sends to the owner of a holding unit (a release, a forget, a catalog page), which
-//!   interconnect request carries each, which keys one forget names, and how each request fails;
-//!   and naming where a claimed key's state came from.
+//!   claims are in flight and what a failed step waits for before it is taken again; which of
+//!   several copies of a key is the newest; the requests a claimant sends to the owner of a holding
+//!   unit (a release, a forget, a catalog page), which interconnect request carries each, which keys
+//!   one forget names, that a forget is asked for only while the claimant's replicas have those
+//!   keys, a holder's question whether its claimant has a key, and how each request fails; and
+//!   naming where a claimed key's state came from.
 //! - **Depends on.** Branch keys, execution-unit identity, the partition epoch an execution plan
 //!   carries, the installed revision's unit owners, the owners the installed partition services
-//!   name, and the interconnect claim exchange.
+//!   name, which replicas of the claimant's unit confirmed what it took over, and the interconnect
+//!   claim exchange.
 //! - **Must not know.** Plexus text, consensus, transaction planning, how a key's state is stored
 //!   or transferred, or when a transition retires.
 
@@ -25,7 +28,7 @@
         lifecycle,
         reason = "a claimant reads its catalog once per transition and asks a holder to release \
                   and to forget a key once each, again only once what ended a failed attempt \
-                  arrived"
+                  arrived; a holder asks about a key only for a record that needs it"
     )
 )]
 
@@ -36,22 +39,24 @@ use indexmap::IndexMap;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    BranchClaimRequest, InterconnectRequest, PartitionCatalogKey, PartitionClaimOutcome,
-    PartitionClaimSubject, PartitionReleaseTime, PartitionTransitionAnswer,
+    BranchClaimRequest, InterconnectRequest, KeyTakeover, PartitionCatalogKey,
+    PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime, PartitionTransitionAnswer,
     PartitionTransitionRequest, PartitionTransitionResponse, ProcessorClaimRequest,
     ProcessorForgetRequest, RemoteOperationFailure, RequestError, RetryEnd, StateClaimRequest,
 };
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeName, DomainName, DomainNodeUnitRef, ModelKind, NodeRef,
-    ParametrizerName, PartitionEpochNumber, Unit,
+    BranchKeyFingerprint, ClusterNodeName, DomainName, DomainNodeUnitRef, InheritedPartitionOrigin,
+    ModelKind, NodeRef, ParametrizerName, PartitionEpochNumber, Unit,
 };
 use nervix_primitives::sync::{CancellationToken, watch};
 use tracing::debug;
 
 use super::{
     BranchKey, BranchScope, RelayPartitioning, RemoteDispatcher, Runtime, StateIdentityError,
-    branch_key::BranchKeyPageBudget, partition_holdings::PartitionHoldingsQuestion,
+    branch_key::BranchKeyPageBudget,
+    partition_holdings::PartitionHoldingsQuestion,
     remote_unit_watch::RemoteUnitWait,
+    state_replication::{HeldBy, TakenOver, WhileMissing},
 };
 use crate::registry::ExecutionNode;
 
@@ -129,12 +134,6 @@ impl UnitPartitionTransition {
         self.current.units().contains(&self.unit)
     }
 
-    /// Whether the previous count placed keys in this unit, so other units may claim some of them
-    /// and ask it to forget them.
-    pub(super) fn is_previous_unit(&self) -> bool {
-        self.previous.units().contains(&self.unit)
-    }
-
     /// Whether the previous count placed `key` in another unit, so it may still lie there.
     pub(super) fn may_lie_elsewhere(&self, key: &Option<BranchKey>) -> bool {
         if self.needs_key_lookup() {
@@ -142,12 +141,51 @@ impl UnitPartitionTransition {
         }
         self.previous.places_outside(self.unit, key)
     }
+
+    /// Whether the handle `key` by itself shows that the key belongs to this unit in the epoch. A
+    /// count that computes a key's place does so from any handle of the key. Where the external
+    /// producer decides it, only the handle of a record from this epoch tells.
+    pub(super) fn shows_place_here(&self, key: &BranchKey) -> bool {
+        if self.current.is_inherited() {
+            match key.inherited_origin() {
+                Some(origin) if origin.epoch == self.epoch => {}
+                Some(_) | None => return false,
+            }
+        }
+        self.current.unit_of(&Some(key.clone())).ok() == Some(self.unit)
+    }
 }
 
+/// Where a key goes that a unit holds outside its partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KeyPartitionTarget {
+    /// The unit the current count places the key in.
     Known(Unit),
+    /// Only the external producer knows, so the key's next record shows it.
     Unknown,
+    /// A parametrizer's partition gave the key to the one that had a record of it.
+    Given(GivenKey),
+}
+
+impl KeyPartitionTarget {
+    /// The unit that takes the key over, where that is known.
+    pub(super) fn claimant(self) -> Option<Unit> {
+        match self {
+            Self::Known(unit) => Some(unit),
+            Self::Given(given) => Some(given.claimant),
+            Self::Unknown => None,
+        }
+    }
+}
+
+/// Whom a parametrizer's partition gave a key to, and for which record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct GivenKey {
+    pub(super) claimant: Unit,
+    /// Where the record came from that the claimant asked for the key with. A claimant whose claim
+    /// ended early learns from it that the key belongs there. Absent where the count computes the
+    /// key's place, which needs no record.
+    pub(super) asked_for: Option<InheritedPartitionOrigin>,
 }
 
 /// What a claimant knows about where the keys it owns now lie, as far as its catalog was read.
@@ -204,6 +242,52 @@ pub(super) enum CatalogResolution<I> {
     Claim { key: BranchKey, holder: Unit },
 }
 
+/// Where the copies of a key lie that a lookup found.
+///
+/// A key whose external partition changed can lie in several units: in the one that claimed it last,
+/// and in those it was claimed from before, as long as nobody had them forget it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct LocatedKey {
+    /// The unit that holds the newest copy.
+    pub(super) holder: Unit,
+    /// The units that hold older copies, the newest of those first. The unit that asked can be one
+    /// of them. The newest copy may have reached none of its holder's replicas yet, so the older
+    /// ones stay until the claimant and its replicas have it.
+    pub(super) outdated: Vec<Unit>,
+}
+
+impl LocatedKey {
+    /// A key that only `holder` can hold outside its partition.
+    pub(super) fn only_in(holder: Unit) -> Self {
+        Self {
+            holder,
+            outdated: Vec::new(),
+        }
+    }
+
+    /// The copies that are left once the newest one turned out to be gone, or nothing when it was
+    /// the only one.
+    pub(super) fn without_newest(self) -> Option<Self> {
+        let mut older = self.outdated.into_iter();
+        let holder = older.next()?;
+        Some(Self {
+            holder,
+            outdated: older.collect(),
+        })
+    }
+
+    /// The units that `claimant` has forget the key once it has the newest copy itself, in the
+    /// order it asks them. The oldest copy goes first, so whoever looks for the key in between
+    /// never finds an outdated copy alone.
+    pub(super) fn to_forget(self, claimant: Unit) -> Vec<Unit> {
+        let mut holders = self.outdated;
+        holders.reverse();
+        holders.push(self.holder);
+        holders.retain(|holder| *holder != claimant);
+        holders
+    }
+}
+
 /// One key another unit holds that the current count places in a claimant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CatalogedKey {
@@ -211,7 +295,8 @@ pub(super) struct CatalogedKey {
     pub(super) holder: Unit,
 }
 
-/// What one claimant's catalog read found: every key another unit holds for it, by fingerprint.
+/// The keys that other units hold for one claimant, by fingerprint: every such key its catalog read
+/// found, or some that it took over and that their holders still have.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct ReadCatalog {
     #[cfg_attr(
@@ -250,7 +335,17 @@ impl ReadCatalog {
         self.keys.is_empty()
     }
 
+    /// How many keys it names.
+    pub(super) fn len(&self) -> usize {
+        self.keys.len()
+    }
+
     /// Every key the catalog names, in fingerprint order.
+    pub(super) fn keys(&self) -> impl Iterator<Item = &BranchKey> {
+        self.keys.values().map(|cataloged| &cataloged.key)
+    }
+
+    /// Every key the catalog names with the unit that holds it, in fingerprint order.
     pub(super) fn into_keys(self) -> Vec<CatalogedKey> {
         self.keys.into_values().collect()
     }
@@ -351,30 +446,38 @@ impl<I> PartitionClaimant<I> {
     }
 
     /// Settles every claim whose key `installed` says has its state here while no input of the key
-    /// waits, and returns how many there were.
+    /// waits, and returns the keys with the units they came from.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the owner's predicate reads only its own branch registry, \
                                    which it holds exclusively")
     )]
-    pub(super) fn settle_unawaited(&mut self, installed: impl Fn(&BranchKey) -> bool) -> usize {
+    pub(super) fn settle_unawaited(
+        &mut self,
+        installed: impl Fn(&BranchKey) -> bool,
+    ) -> ReadCatalog {
         let Self {
             catalog,
             parked,
             claiming,
             ..
         } = self;
-        let mut settled: usize = 0;
-        claiming.retain(|key, _| {
+        let mut settled = ReadCatalog::default();
+        claiming.retain(|key, holder| {
             if parked.contains_key(key) || !installed(key) {
                 return true;
             }
+            let fingerprint = key.fingerprint();
             if let ClaimCatalog::Read(holders) = catalog {
-                holders.remove(&key.fingerprint());
+                holders.remove(&fingerprint);
             }
-            settled = settled
-                .checked_add(1)
-                .assured("a unit claims fewer keys at once than it can address");
+            settled.insert(
+                fingerprint,
+                CatalogedKey {
+                    key: key.clone(),
+                    holder: *holder,
+                },
+            );
             false
         });
         settled
@@ -568,6 +671,13 @@ impl<I> PartitionClaimant<I> {
         self.release(key)
     }
 
+    /// The claim of `key` found that its holder has the key no more. Its input stays parked until
+    /// [`Self::located`] has settled where the key lies instead.
+    pub(super) fn claim_lost(&mut self, key: &BranchKey) {
+        self.claiming.shift_remove(key);
+        self.drop_holder(key);
+    }
+
     /// The claim of `key` installed the key's state here. The input it parked now waits only until
     /// the unit has recorded that, and no longer takes the place of input whose key is still being
     /// resolved or claimed. [`Self::installed_claim_settled`] releases it.
@@ -752,6 +862,16 @@ impl ForgetPages {
     }
 }
 
+/// What came of asking a holder to forget keys that the replicas of the claimant's unit had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ForgetOutcome {
+    /// The holder stored that it gave the keys away.
+    Forgotten,
+    /// The holder was not asked. The claimant's unit has a replica now that did not confirm the
+    /// keys, or no longer belongs to this node.
+    NotAsked,
+}
+
 /// What a claim step that failed waits for before it is taken again.
 enum ClaimStepWait {
     /// Nothing: it is taken again at once, as the next run of a holder's owner is asked.
@@ -863,7 +983,7 @@ enum ClaimRequestKind {
     /// To a unit that answers from what it holds: a materialized relay's, or a processor's that is
     /// asked which keys it holds.
     State,
-    /// To a processor's unit that releases a key, or forgets a copy that a claim waits to be gone.
+    /// To a processor's unit that releases a key, or ends a copy that a claim waits to be gone.
     Processor,
     /// To a processor's unit that forgets keys whose claims have ended.
     ProcessorForget,
@@ -899,7 +1019,8 @@ impl ClaimRequestKind {
 /// What goes on once a holder has confirmed that it forgot a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ForgetAwaitedBy {
-    /// A claim, which takes the key from its latest holder once the outdated copies are gone.
+    /// A claim that has received the newest copy, and installs it once the claimant's own outdated
+    /// one is gone.
     Claim,
     /// Only the end of the transition: the claimant has the key already.
     Transition,
@@ -942,42 +1063,39 @@ impl Runtime {
         placement.primary_node.clone().ok_or_else(unowned)
     }
 
-    /// The node whose unit answers a claim about `subject`: the owner of the unit that may hold the
-    /// key.
+    /// The node that answers `request`: the owner of the unit it asks.
     ///
     /// A partition of a parametrizer is owned by whom this node's service of it names, as for every
     /// other question about the partition. A planned move installs the service before this node
-    /// turns to any domain's execution, so the claim goes to the partition's next owner while the
+    /// turns to any domain's execution, so the request goes to the partition's next owner while the
     /// execution still names the one that rests. A node that builds a domain has the services before
     /// it has an execution.
-    fn claim_holder_owner(
+    fn asked_unit_owner(
         &self,
-        subject: &PartitionClaimSubject,
+        request: &PartitionTransitionRequest,
     ) -> error_stack::Result<ClusterNodeName, PartitionClaimError> {
-        let Some(held) = subject.held_partition() else {
-            return self.partition_unit_owner(&subject.domain, &subject.entity, subject.holder);
+        let subject = request.subject();
+        let unit = request.asked_unit();
+        let Some(partition) = subject.partition(unit) else {
+            return self.partition_unit_owner(&subject.domain, &subject.entity, unit);
         };
-        self.branch_partition_owner(&held).change_context_lazy(|| {
-            PartitionClaimError::UnitUnowned {
+        self.branch_partition_owner(&partition)
+            .change_context_lazy(|| PartitionClaimError::UnitUnowned {
                 entity: subject.entity.clone(),
-                unit: subject.holder,
-            }
-        })
+                unit,
+            })
     }
 
-    /// Sends `request` to the owner of the holding unit its subject names as the request `kind`
-    /// names, answering it here when this node owns the unit.
+    /// Sends `request` to the owner of the unit it asks, as the request `kind` names, answering it
+    /// here when this node owns the unit.
     async fn send_partition_request(
         &self,
         request: PartitionTransitionRequest,
         kind: ClaimRequestKind,
     ) -> error_stack::Result<PartitionTransitionAnswer, PartitionClaimError> {
-        let owner = self.claim_holder_owner(request.subject())?;
-        let PartitionClaimSubject {
-            entity,
-            holder: unit,
-            ..
-        } = request.subject().clone();
+        let owner = self.asked_unit_owner(&request)?;
+        let entity = request.subject().entity.clone();
+        let unit = request.asked_unit();
         let unsent = || PartitionClaimError::Request {
             entity: entity.clone(),
             unit,
@@ -1047,7 +1165,8 @@ impl Runtime {
             PartitionTransitionAnswer::Claim(outcome) => Ok(outcome),
             PartitionTransitionAnswer::Located(_)
             | PartitionTransitionAnswer::Forgotten
-            | PartitionTransitionAnswer::CatalogShard(_) => {
+            | PartitionTransitionAnswer::CatalogShard(_)
+            | PartitionTransitionAnswer::Takeover(_) => {
                 Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                     entity: subject.entity.clone(),
                     unit: subject.holder,
@@ -1111,7 +1230,8 @@ impl Runtime {
             PartitionTransitionAnswer::Forgotten => Ok(()),
             PartitionTransitionAnswer::Located(_)
             | PartitionTransitionAnswer::Claim(_)
-            | PartitionTransitionAnswer::CatalogShard(_) => {
+            | PartitionTransitionAnswer::CatalogShard(_)
+            | PartitionTransitionAnswer::Takeover(_) => {
                 Err(Report::new(PartitionClaimError::UnexpectedAnswer {
                     entity: subject.entity.clone(),
                     unit: page.holder,
@@ -1120,31 +1240,100 @@ impl Runtime {
         }
     }
 
-    /// Has the processor unit `subject` names as holder forget the keys of `page`, once the
-    /// claimant's node has stored them: the last step of each key's claim. It is taken like every
-    /// claim step, so [`Self::until_partition_step`] says when a failed one is taken again.
+    /// Asks the claimant `subject` names whether it has `key`, which this node's unit released to
+    /// it, so that the unit may give up the copy it kept.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a holder asks about a key it gave away only for a record that needs the key \
+                      there"
+        )
+    )]
+    pub(super) async fn request_key_takeover(
+        &self,
+        subject: &PartitionClaimSubject,
+        key: &BranchKey,
+    ) -> error_stack::Result<KeyTakeover, PartitionClaimError> {
+        let request = PartitionTransitionRequest::Takeover {
+            subject: subject.clone(),
+            key: BranchKey::to_remote_key(&Some(key.clone())),
+        };
+        let kind = ClaimRequestKind::reading(&subject.entity);
+        match self.send_partition_request(request, kind).await? {
+            PartitionTransitionAnswer::Takeover(takeover) => Ok(takeover),
+            PartitionTransitionAnswer::Located(_)
+            | PartitionTransitionAnswer::Claim(_)
+            | PartitionTransitionAnswer::Forgotten
+            | PartitionTransitionAnswer::CatalogShard(_) => {
+                Err(Report::new(PartitionClaimError::UnexpectedAnswer {
+                    entity: subject.entity.clone(),
+                    unit: subject.claimant,
+                }))
+            }
+        }
+    }
+
+    /// Has the unit `subject` names as holder forget the keys of `page`, once the claimant's node
+    /// has stored them and the replicas of its unit have confirmed them as `taken` says: the last
+    /// step of each key's claim.
     ///
-    /// While this node's capture holds the domain, the holder keeps the keys for its own capture, so
-    /// this step first waits for the end of the hold. `ended` ends with the claimant's moves. When
-    /// that comes during the wait, the holder is never asked and nothing is returned: it may hold
-    /// the only state of a key by the time the domain runs again, and whoever claims for the unit
-    /// next finds out. A step that has nothing to wait for goes ahead even then, since a unit settles
-    /// its claims as it ends. A hold that begins later holds back no step under way, whose keys this
-    /// node stored before its capture.
+    /// Until then the holder's copy can be the only one on another server, so losing the
+    /// claimant's server would lose the key's state. A replica that joins the claimant's unit in
+    /// the meantime has to confirm the keys as well. `ended` ends with the claimant's moves. When it
+    /// comes during the wait, the holder is not asked and nothing is returned: it may hold the only
+    /// other copy, and whoever claims for the unit next finds out. A step that has nothing to wait
+    /// for goes ahead even then, since a unit settles its claims as it ends.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
             lifecycle,
             reason = "a claimant has a key's former holder forget it once per claim, again only \
-                      once what ended a failed attempt arrived"
+                      once its unit got another replica"
         )
     )]
     pub(super) async fn forget_claimed_keys(
         &self,
         subject: &PartitionClaimSubject,
         page: &ForgetPage,
+        taken: &TakenOver,
         ended: &CancellationToken,
     ) -> Option<error_stack::Result<(), PartitionClaimError>> {
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let held = self
+                .until_replicas_hold(taken, WhileMissing::Wait, ended)
+                .await?;
+            match self.forget_held_keys(subject, page, &held, ended).await? {
+                Ok(ForgetOutcome::Forgotten) => return Some(Ok(())),
+                Ok(ForgetOutcome::NotAsked) => {}
+                Err(error) => return Some(Err(error)),
+            }
+        }
+    }
+
+    /// Has the unit `subject` names as holder forget the keys of `page`, which this node has stored
+    /// and `held` confirmed, unless the claimant's unit has another replica by the time the holder
+    /// is asked. It is taken like every claim step, so [`Self::until_partition_step`] says when a
+    /// failed one is taken again.
+    ///
+    /// Nothing is returned, and no holder asked, when `ended` comes during the wait
+    /// [`Self::until_holders_may_forget`] describes.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a claimant asks a holder to forget a key once its replicas have it, again \
+                      only once what ended a failed attempt arrived"
+        )
+    )]
+    pub(super) async fn forget_held_keys(
+        &self,
+        subject: &PartitionClaimSubject,
+        page: &ForgetPage,
+        held: &HeldBy,
+        ended: &CancellationToken,
+    ) -> Option<error_stack::Result<ForgetOutcome, PartitionClaimError>> {
         self.until_holders_may_forget(&subject.domain, ended)
             .await?;
         // A copy can settle every claim since the last snapshot at once, and all their forgets then
@@ -1153,11 +1342,21 @@ impl Runtime {
             &subject.domain,
             &subject.entity,
             ended,
-            || self.request_partition_forget(subject, page, ForgetAwaitedBy::Transition),
+            || async {
+                if !self.is_still_held(held) {
+                    return Ok(ForgetOutcome::NotAsked);
+                }
+                self.request_partition_forget(subject, page, ForgetAwaitedBy::Transition)
+                    .await?;
+                Ok(ForgetOutcome::Forgotten)
+            },
         ));
         step.await
     }
 
+    /// Finds the units that hold copies of `key`, ordered by which copy is the newest, or nothing
+    /// when no unit holds one.
+    ///
     /// A demanded inherited key may have moved to any external shard on growth. Ask holders
     /// about this fingerprint only, retaining no cross-product of partition and key catalogs.
     #[cfg_attr(
@@ -1174,36 +1373,19 @@ impl Runtime {
         entity: &NodeRef,
         transition: &UnitPartitionTransition,
         key: &BranchKey,
-    ) -> error_stack::Result<Option<Unit>, PartitionClaimError> {
+    ) -> error_stack::Result<Option<LocatedKey>, PartitionClaimError> {
+        /// How new a unit's copy is. The unit where the key belongs has the newest one.
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        struct CopyAge {
+            current: bool,
+            epoch: Option<PartitionEpochNumber>,
+        }
         #[derive(Clone, Copy)]
         struct Candidate {
             unit: Unit,
-            epoch: Option<PartitionEpochNumber>,
-            current: bool,
+            age: CopyAge,
         }
-        let peers = {
-            let installed = self.inner.executions.get(domain).ok_or_else(|| {
-                Report::new(PartitionClaimError::TopologyChanged {
-                    entity: entity.clone(),
-                })
-            })?;
-            if installed
-                .revision
-                .partition_epochs
-                .get(&transition.parametrizer)
-                .is_none_or(|epoch| epoch.number != transition.epoch)
-            {
-                return Err(Report::new(PartitionClaimError::TopologyChanged {
-                    entity: entity.clone(),
-                }));
-            }
-            let node = installed.revision.nodes.get(entity).ok_or_else(|| {
-                Report::new(PartitionClaimError::TopologyChanged {
-                    entity: entity.clone(),
-                })
-            })?;
-            node.units.keys().copied().collect::<Vec<_>>()
-        };
+        let peers = self.scheduled_partition_units(domain, entity, transition)?;
         let admission = || PartitionClaimError::LookupAdmission {
             entity: entity.clone(),
         };
@@ -1212,15 +1394,13 @@ impl Runtime {
             .checked_mul(std::mem::size_of::<Candidate>())
             .ok_or_else(|| Report::new(admission()))?;
         let bytes = u64::try_from(bytes).change_context_lazy(admission)?;
-        let memory = self
+        let _memory = self
             .inner
             .executor
             .reserve(nervix_execution::MemoryClass::Bulk, bytes.max(1))
             .await
             .change_context_lazy(admission)?;
-        let mut copies = Vec::new();
-        let mut located = None::<Candidate>;
-        let mut ambiguous = false;
+        let mut candidates = Vec::new();
         for peer in peers {
             nervix_primitives::task::consume_budget().await;
             let request = PartitionTransitionRequest::Locate {
@@ -1236,23 +1416,13 @@ impl Runtime {
             let kind = ClaimRequestKind::reading(entity);
             match self.send_partition_request(request, kind).await? {
                 PartitionTransitionAnswer::Located(Some(location)) => {
-                    let candidate = Candidate {
+                    candidates.push(Candidate {
                         unit: peer,
-                        epoch: location.origin.map(|origin| origin.epoch),
-                        current: !transition.current.is_inherited() && peer == transition.unit,
-                    };
-                    copies.push(candidate);
-                    let rank = (candidate.current, candidate.epoch);
-                    match located {
-                        Some(previous) if (previous.current, previous.epoch) > rank => {}
-                        Some(previous) if (previous.current, previous.epoch) == rank => {
-                            ambiguous = true;
-                        }
-                        _ => {
-                            located = Some(candidate);
-                            ambiguous = false;
-                        }
-                    }
+                        age: CopyAge {
+                            current: !transition.current.is_inherited() && peer == transition.unit,
+                            epoch: location.origin.map(|origin| origin.epoch),
+                        },
+                    });
                 }
                 PartitionTransitionAnswer::Located(None) => {}
                 _ => {
@@ -1263,44 +1433,55 @@ impl Runtime {
                 }
             }
         }
-        if ambiguous {
+        candidates.sort_by_key(|candidate| std::cmp::Reverse(candidate.age));
+        let mut candidates = candidates.into_iter().peekable();
+        let Some(newest) = candidates.next() else {
+            return Ok(None);
+        };
+        if let Some(next) = candidates.peek()
+            && next.age == newest.age
+        {
             return Err(Report::new(PartitionClaimError::AmbiguousHolders {
                 entity: entity.clone(),
                 fingerprint: key.fingerprint(),
             }));
         }
-        let Some(winner) = located else {
-            return Ok(None);
-        };
-        // A holder confirms a forget only after a save, which takes its room from this memory class.
-        // A lookup that kept its own meanwhile could hold up the very save it waits for.
-        drop(memory);
-        // The newer admitted origin has already installed this state. Lower-epoch retained copies
-        // cannot be authoritative again; dropping them leaves that complete winner in place.
-        for copy in copies {
-            nervix_primitives::task::consume_budget().await;
-            if copy.unit == winner.unit {
-                continue;
-            }
-            let subject = PartitionClaimSubject {
-                domain: domain.clone(),
-                entity: entity.clone(),
-                epoch: transition.epoch,
-                holder: copy.unit,
-                claimant: transition.unit,
-            };
-            self.request_partition_forget(
-                &subject,
-                &ForgetPage::of(key, copy.unit),
-                ForgetAwaitedBy::Claim,
-            )
-            .await?;
-        }
-        Ok(Some(winner.unit))
+        Ok(Some(LocatedKey {
+            holder: newest.unit,
+            outdated: candidates.map(|older| older.unit).collect(),
+        }))
     }
 
-    /// Reads the catalog of `transition`'s unit: every key each other unit of the previous count
-    /// holds that the current count places in this unit, with the unit that holds it.
+    /// Every unit of `entity` that the installed schedule holds in the epoch of `transition`, those
+    /// it keeps for keys of earlier counts included.
+    fn scheduled_partition_units(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        transition: &UnitPartitionTransition,
+    ) -> error_stack::Result<Vec<Unit>, PartitionClaimError> {
+        let changed = || {
+            Report::new(PartitionClaimError::TopologyChanged {
+                entity: entity.clone(),
+            })
+        };
+        let installed = self.inner.executions.get(domain).ok_or_else(changed)?;
+        if installed
+            .revision
+            .partition_epochs
+            .get(&transition.parametrizer)
+            .is_none_or(|epoch| epoch.number != transition.epoch)
+        {
+            return Err(changed());
+        }
+        let node = installed.revision.nodes.get(entity).ok_or_else(changed)?;
+        Ok(node.units.keys().copied().collect())
+    }
+
+    /// Reads the catalog of `transition`'s unit: every key another unit holds for this one, with the
+    /// unit that holds it. Where the count decides a key's place, those are the keys the previous
+    /// count placed elsewhere. The place of an inherited key shows only with its records, so there a
+    /// unit names the keys it already gave to this one and still has.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -1316,7 +1497,17 @@ impl Runtime {
         transition: &UnitPartitionTransition,
     ) -> error_stack::Result<ReadCatalog, PartitionClaimError> {
         let mut catalog = ReadCatalog::default();
-        for peer in transition.catalog_peers() {
+        let peers = if transition.needs_key_lookup() {
+            // The next change of an inherited count can begin before the last one ended, so a key
+            // can also have been given to this unit by one that neither count has.
+            let mut units = self.scheduled_partition_units(domain, entity, transition)?;
+            units.retain(|unit| *unit != transition.unit);
+            units
+        } else {
+            transition.catalog_peers()
+        };
+        for peer in peers {
+            nervix_primitives::task::consume_budget().await;
             let mut after = None;
             loop {
                 nervix_primitives::task::consume_budget().await;
@@ -1607,17 +1798,23 @@ async fn revision_changed(revisions: &mut Option<watch::Receiver<u64>>) {
 
 #[cfg(test)]
 mod tests {
-    use nervix_interconnect::Transport;
-    use nervix_models::{DeduplicatorName, FieldName, ModelName};
-    use nervix_primitives::sync::mpsc;
+    use nervix_interconnect::{RuntimeState, Transport};
+    use nervix_models::{
+        CheckpointLineage, DeduplicatorName, FieldName, ModelName, ParametrizerPartitionEpoch,
+        ResolvedParametrizerPartitions, SchemaFingerprint,
+    };
+    use nervix_primitives::sync::{Arc, mpsc};
+    use nonzero_ext::nonzero;
 
     use super::*;
     use crate::{
         runtime::{
+            RuntimeStatePlacement,
             parametrizer_partition::follower_tests::OwnerAndFollower,
+            partition_holdings::HoldingsTracker,
             test_fixtures::{
-                attach_loopback_cluster, domain, install_test_domain_revision, named,
-                place_test_units, test_execution_revision,
+                attach_loopback_cluster, domain, inherited_tenant_key,
+                install_test_domain_revision, named, place_test_units, test_execution_revision,
             },
         },
         runtime_schema::RuntimeValue,
@@ -1684,6 +1881,159 @@ mod tests {
                 .expect("the node that owns the unit answers this kind of claim");
             assert_eq!(outcome, PartitionClaimOutcome::NotHeld);
         }
+    }
+
+    /// Whoever looks for a key while its copies are forgotten one by one finds the newest one as
+    /// long as an outdated one is left. The claimant keeps its own, whichever it was.
+    #[test]
+    fn a_keys_copies_are_forgotten_from_the_oldest_to_the_newest() {
+        let [newest, older, oldest, claimant] = [1, 2, 3, 5].map(Unit::partition);
+        let copies = LocatedKey {
+            holder: newest,
+            outdated: vec![older, oldest],
+        };
+        assert_eq!(
+            copies.clone().to_forget(claimant),
+            vec![oldest, older, newest]
+        );
+        assert_eq!(copies.clone().to_forget(older), vec![oldest, newest]);
+        assert_eq!(copies.clone().to_forget(newest), vec![oldest, older]);
+
+        let left = copies
+            .without_newest()
+            .assured("two older copies are left once the newest is gone");
+        assert_eq!(left.holder, older);
+        assert_eq!(left.outdated, vec![oldest]);
+        assert_eq!(LocatedKey::only_in(newest).without_newest(), None);
+    }
+
+    /// A processor on one node whose topic grew three times, so its parametrizer is in its fourth
+    /// epoch, with eight partitions.
+    struct GrownTopic {
+        runtime: Runtime,
+        domain: DomainName,
+        processor: NodeRef,
+        /// The transition of the unit that looks for keys.
+        transition: UnitPartitionTransition,
+        /// What each unit has, for as long as it takes part in the transition.
+        _holdings: Vec<HoldingsTracker>,
+    }
+
+    impl GrownTopic {
+        /// Each of `copies` says which partition has a copy of `acme`, and in which epoch a record
+        /// placed the key there.
+        fn with_copies_of_acme(copies: &[(u32, PartitionEpochNumber)]) -> Self {
+            let runtime = Runtime::default();
+            let domain = domain("default");
+            crate::runtime::install_unpaced_test_domain(&runtime, &domain);
+            let [first, second, third, fourth] = [
+                nonzero!(2u16),
+                nonzero!(4u16),
+                nonzero!(6u16),
+                nonzero!(8u16),
+            ]
+            .map(ResolvedParametrizerPartitions::Inherited);
+            let mut epoch = ParametrizerPartitionEpoch::changed(None, first, second);
+            for (from, to) in [(second, third), (third, fourth)] {
+                epoch = ParametrizerPartitionEpoch::changed(Some(&epoch), from, to);
+            }
+            let processor = NodeRef::new(ModelKind::Deduplicator, named::<ModelName>("unique"));
+            let mut revision = test_execution_revision(&domain, Vec::new());
+            place_test_units(&mut revision, &processor, fourth.units(), &named("node-1"));
+            let parametrizer = named::<ParametrizerName>("by_tenant");
+            Arc::get_mut(&mut revision)
+                .assured("the revision was built here and is not shared yet")
+                .partition_epochs
+                .insert(parametrizer.clone(), epoch.clone());
+            install_test_domain_revision(&runtime, &domain, revision, Default::default());
+
+            let transition = |unit| UnitPartitionTransition {
+                parametrizer: parametrizer.clone(),
+                epoch: epoch.number,
+                current: RelayPartitioning::of_partitions(fourth),
+                previous: RelayPartitioning::of_partitions(third),
+                unit,
+            };
+            let mut holdings = Vec::new();
+            for unit in fourth.units() {
+                let mut held = Vec::new();
+                for (partition, placed_in) in copies {
+                    if unit == Unit::partition(*partition) {
+                        held.push(Some(inherited_tenant_key("acme", *partition, *placed_in)));
+                    }
+                }
+                let unit_ref = DomainNodeUnitRef::new(processor.clone().in_domain(&domain), unit);
+                holdings.push(HoldingsTracker::begin(
+                    &runtime,
+                    unit_ref,
+                    &transition(unit),
+                    held,
+                ));
+            }
+            Self {
+                transition: transition(Unit::partition(7)),
+                runtime,
+                domain,
+                processor,
+                _holdings: holdings,
+            }
+        }
+
+        /// Where partition 7 finds the copies of the tenant `name`.
+        async fn locate(
+            &self,
+            name: &str,
+        ) -> error_stack::Result<Option<LocatedKey>, PartitionClaimError> {
+            let key = inherited_tenant_key(name, 7, self.transition.epoch);
+            self.runtime
+                .locate_partition_key(&self.domain, &self.processor, &self.transition, &key)
+                .await
+        }
+    }
+
+    /// A key that moved each time its topic grew can have a copy in every unit it was in. The epoch
+    /// in which a record placed the key in a unit tells how new that unit's copy is, whatever order
+    /// the units answer in.
+    #[nervix_primitives::test]
+    async fn a_lookup_names_a_keys_copies_from_the_newest_to_the_oldest() {
+        let first = PartitionEpochNumber::FIRST;
+        let second = first.next();
+        let third = second.next();
+        let topic = GrownTopic::with_copies_of_acme(&[(0, first), (1, third), (2, second)]);
+        assert_eq!(
+            topic
+                .locate("acme")
+                .await
+                .expect("every unit says what it has"),
+            Some(LocatedKey {
+                holder: Unit::partition(1),
+                outdated: vec![Unit::partition(2), Unit::partition(0)],
+            })
+        );
+        assert_eq!(
+            topic
+                .locate("nobody")
+                .await
+                .expect("every unit says what it has"),
+            None
+        );
+    }
+
+    /// Two units that both got a key's records in one epoch cannot tell whose copy is the newer, so
+    /// a lookup names neither.
+    #[nervix_primitives::test]
+    async fn a_lookup_refuses_to_choose_between_two_newest_copies() {
+        let first = PartitionEpochNumber::FIRST;
+        let second = first.next();
+        let topic = GrownTopic::with_copies_of_acme(&[(0, first), (1, second), (2, second)]);
+        let refused = topic
+            .locate("acme")
+            .await
+            .expect_err("two copies are equally new");
+        assert!(matches!(
+            refused.current_context(),
+            PartitionClaimError::AmbiguousHolders { .. }
+        ));
     }
 
     /// A step of a claim on a processor waits for what other processors do, so it must not keep a
@@ -1851,10 +2201,11 @@ mod tests {
         );
     }
 
-    /// A backup's copy can settle every claim of a unit at once, and all their forgets then wait for
-    /// the end of the pause. So a forget that waits holds no request yet.
+    /// Every claim of a unit can wait for the same replica, and a backup's copy can settle all of
+    /// them at once, whose forgets then wait for the end of the pause. So a forget that waits holds
+    /// no request yet.
     #[test]
-    fn a_forget_that_waits_for_the_end_of_a_copy_holds_no_request() {
+    fn a_forget_that_waits_for_the_replicas_or_the_end_of_a_copy_holds_no_request() {
         let runtime = Runtime::default();
         let subject = PartitionClaimSubject {
             domain: domain("payments"),
@@ -1864,9 +2215,21 @@ mod tests {
             claimant: Unit::partition(5),
         };
         let beta = ForgetPage::of(&tenant("beta"), subject.holder);
+        let lifecycle = RuntimeStatePlacement {
+            checkpoint_lineage: CheckpointLineage::new(0).into(),
+            domain: subject.domain.clone(),
+            state: RuntimeState::BranchLru {
+                schema: SchemaFingerprint::from_digest([0; 32]),
+            },
+            kind: subject.entity.kind,
+            identifier: subject.entity.identifier.clone(),
+            unit: subject.claimant,
+            branch_key: None,
+        };
+        let taken = TakenOver::branch(lifecycle, 1, tenant("beta"));
         let ended = CancellationToken::new();
 
-        let waiting = size_of_val(&runtime.forget_claimed_keys(&subject, &beta, &ended));
+        let waiting = size_of_val(&runtime.forget_claimed_keys(&subject, &beta, &taken, &ended));
         let request = size_of_val(&runtime.request_partition_forget(
             &subject,
             &beta,
@@ -2517,7 +2880,7 @@ mod tests {
     }
 
     #[test]
-    fn a_unit_belongs_to_the_counts_that_schedule_it() {
+    fn a_unit_belongs_to_the_count_that_schedules_it() {
         let partitions = |count: u16| {
             nervix_models::ResolvedParametrizerPartitions::Direct(
                 std::num::NonZeroU16::new(count).assured("the test counts are positive"),
@@ -2532,11 +2895,8 @@ mod tests {
             unit: Unit::partition(unit),
         };
         assert!(changing(8, 4, 3).is_current_unit());
-        assert!(changing(8, 4, 3).is_previous_unit());
         assert!(!changing(8, 4, 5).is_current_unit());
-        assert!(changing(8, 4, 5).is_previous_unit());
         assert!(changing(4, 8, 5).is_current_unit());
-        assert!(!changing(4, 8, 5).is_previous_unit());
     }
 
     #[test]

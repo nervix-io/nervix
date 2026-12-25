@@ -237,6 +237,8 @@ impl Runtime {
             .announce(HandoffRelease::ServicesChanged);
     }
 
+    /// Builds the owner of partition `subject`, which goes on from `former`, the partition's owner in
+    /// the epoch before on this node, or else from the stored registry.
     fn build_partition_owner(
         &self,
         node: &ExecutionNode,
@@ -244,7 +246,7 @@ impl Runtime {
         limit: NonZeroUsize,
         ttl: Duration,
         peers: &[ClusterNodeName],
-        retained: Option<(Vec<BranchSnapshotEntry<BranchKey>>, u64)>,
+        former: Option<&ParametrizerPartition>,
     ) -> error_stack::Result<ParametrizerPartition, BranchOwnershipError> {
         let placement = self
             .run_state_placement_for_unit(
@@ -267,15 +269,16 @@ impl Runtime {
         let restored = self
             .restorable_branch_lru_snapshot(&placement)
             .change_context(BranchOwnershipError::Restore)?;
-        if let Some((entries, version)) = retained {
+        if let Some(former) = former {
             for BranchSnapshotEntry {
                 key,
                 last_ingestion,
                 incarnation,
-            } in entries
+            } in former.registry.snapshot_entries()
             {
                 owner.restore_entry(key, last_ingestion, incarnation);
             }
+            let version = former.registry.version();
             owner.registry.set_version(version);
             owner.table.version = version;
             if let Some(restored) = restored {
@@ -301,6 +304,9 @@ impl Runtime {
         }
         if let Some(unit) = UnitPartitionTransition::of(node, subject.unit) {
             owner.transition = Some(OwnerTransition::begin(self, subject, unit, &owner.registry));
+        }
+        if let Some(former) = former {
+            owner.continue_claims(former);
         }
         self.enforce_installed_partition_limit(&mut owner, None)?;
         self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));
@@ -333,7 +339,10 @@ impl Runtime {
             .parametrizer_partitions
             .get(&service_key)
             .map(|service| service.value().clone());
-        let mut retained = None;
+        // A new epoch can be prepared before the old owner's next checkpoint. So the new owner on
+        // this node goes on from the old one, with its current lifetime and origin metadata, the
+        // LRU order and what it has under way with other partitions.
+        let mut former = None;
         // Held until the next service is installed, so that no claim ends in an owner that no
         // longer decides.
         let mut _claiming = None;
@@ -362,16 +371,8 @@ impl Runtime {
             _claiming = Some(existing.claims.lock().await);
             let current = existing.owner.lock().await;
             if existing.subject != partition.subject {
-                if let Some(current) = current.as_ref()
-                    && existing.scheduled_owner == partition.owner
-                {
-                    // A new epoch can be prepared before the old owner's next checkpoint. Carry
-                    // its current lifetime and origin metadata into the new owner on this node,
-                    // including the LRU order.
-                    retained = Some((
-                        current.registry.snapshot_entries(),
-                        current.registry.version(),
-                    ));
+                if existing.scheduled_owner == partition.owner {
+                    former = Some(current);
                 }
             } else {
                 if let Some(current) = current.as_ref() {
@@ -401,11 +402,12 @@ impl Runtime {
                 partition.limit,
                 partition.ttl,
                 peers,
-                retained,
+                former.as_deref().and_then(Option::as_ref),
             )?)
         } else {
             None
         };
+        drop(former);
         if let Some(existing) = &existing
             && existing.subject != partition.subject
         {

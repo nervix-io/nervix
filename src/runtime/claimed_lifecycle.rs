@@ -69,9 +69,9 @@ mod tests;
 /// of them.
 ///
 /// Its replicas go on from a save that a claim waits for: they take the claimed key's state only
-/// once a lifecycle names the key. They do not go on from one that only forgets wait for. It would
-/// have them drop the forgotten keys' state now, and not with the unit's periodic snapshot, while
-/// the units that took the keys over may still be the only ones that hold it.
+/// once a lifecycle names the key. They do not go on from one that only forgets wait for. The units
+/// that took the keys over have them on every replica of their own before they ask, so nothing
+/// waits for this unit's replicas to drop them, and they do so with its periodic snapshot.
 pub(super) struct ClaimedLifecycle {
     stored: StoredRevisions,
     /// Whether a claim or a forget began to wait since the last save for them started, so the unit

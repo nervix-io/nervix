@@ -36,6 +36,15 @@ fn cataloged(branch: &Option<BranchKey>, lsm: u64) -> CatalogedCheckpoint {
         state: state(),
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm,
+        awaited: false,
+    }
+}
+
+/// `cataloged` while its owner waits for its replicas to confirm it.
+fn awaited(cataloged: CatalogedCheckpoint) -> CatalogedCheckpoint {
+    CatalogedCheckpoint {
+        awaited: true,
+        ..cataloged
     }
 }
 
@@ -176,6 +185,131 @@ fn a_revision_that_is_not_newer_changes_nothing() {
     let (_, listed) = page(catalog.changes_after(Some(first.cursor), page_of(16)));
     assert_eq!(listed.cursor, first.cursor);
     assert!(listed.revised.is_empty());
+}
+
+/// A replica that has read a checkpoint long ago has to read it once more to learn that its owner
+/// waits for it, however long the wait lasts.
+#[test]
+fn a_checkpoint_its_owner_begins_to_wait_for_is_listed_once_more() {
+    let catalog = BranchCheckpointCatalog::with_epoch(EPOCH);
+    let acme = tenant("acme");
+    let acme_entry = catalog.register(acme.clone(), state(), 1);
+    let _beta_entry = catalog.register(tenant("beta"), state(), 1);
+    let (_, read) = page(catalog.changes_after(None, page_of(16)));
+
+    catalog.begin_wait(&acme);
+    let (restarted, asked) = page(catalog.changes_after(Some(read.cursor), page_of(16)));
+    assert!(!restarted);
+    assert_eq!(asked.revised, vec![awaited(cataloged(&acme, 1))]);
+
+    catalog.begin_wait(&acme);
+    assert_eq!(
+        catalog.cursor(),
+        asked.cursor,
+        "a wait that goes on is listed no second time"
+    );
+
+    acme_entry.record(2);
+    let (_, newer) = page(catalog.changes_after(Some(asked.cursor), page_of(16)));
+    assert_eq!(
+        newer.revised,
+        vec![awaited(cataloged(&acme, 2))],
+        "the owner still waits when the branch publishes a newer checkpoint"
+    );
+}
+
+/// The end of a wait asks nothing of the replicas, so it costs them no read.
+#[test]
+fn the_end_of_a_wait_lists_nothing() {
+    let catalog = BranchCheckpointCatalog::with_epoch(EPOCH);
+    let acme = tenant("acme");
+    let _entry = catalog.register(acme.clone(), state(), 1);
+    catalog.begin_wait(&acme);
+    let (_, read) = page(catalog.changes_after(None, page_of(16)));
+
+    catalog.end_wait(&acme);
+
+    assert_eq!(catalog.cursor(), read.cursor);
+    let (_, from_scratch) = page(catalog.changes_after(None, page_of(16)));
+    assert_eq!(from_scratch.revised, vec![cataloged(&acme, 1)]);
+}
+
+/// The wait belongs to the state the branch had. Whoever still waits asks again for the state that
+/// took its place.
+#[test]
+fn a_branch_that_gets_another_state_is_no_longer_waited_for() {
+    let catalog = BranchCheckpointCatalog::with_epoch(EPOCH);
+    let acme = tenant("acme");
+    let _replaced = catalog.register(acme.clone(), state(), 3);
+    catalog.begin_wait(&acme);
+
+    let _successor = catalog.register(acme.clone(), state(), 1);
+
+    let (_, listed) = page(catalog.changes_after(None, page_of(16)));
+    assert_eq!(listed.revised, vec![cataloged(&acme, 1)]);
+}
+
+#[test]
+fn a_branch_without_a_state_here_has_no_newest_checkpoint_and_nothing_to_wait_for() {
+    let catalog = BranchCheckpointCatalog::with_epoch(EPOCH);
+    let acme = tenant("acme");
+    let entry = catalog.register(acme.clone(), state(), 1);
+    entry.record(4);
+    assert_eq!(catalog.newest(&acme), Some(cataloged(&acme, 4)));
+
+    drop(entry);
+    let ended = catalog.cursor();
+    catalog.begin_wait(&acme);
+    catalog.end_wait(&acme);
+
+    assert_eq!(catalog.newest(&acme), None);
+    assert_eq!(catalog.cursor(), ended);
+}
+
+/// Whoever asks which copy a branch began with here gets the same answer however busy the branch is.
+/// A state that takes the place of the branch's former one began with another copy.
+#[test]
+fn a_branch_state_keeps_the_copy_it_started_from_until_another_state_takes_its_place() {
+    let catalog = BranchCheckpointCatalog::with_epoch(EPOCH);
+    let acme = tenant("acme");
+    let claimed = catalog.register(acme.clone(), state(), 3);
+    for lsm in 4..=6 {
+        claimed.record(lsm);
+    }
+    let started_from = |revision| {
+        Some(StartingCopy {
+            state: state(),
+            revision,
+        })
+    };
+    assert_eq!(catalog.starting_copy(&acme), started_from(3));
+
+    let _successor = catalog.register(acme.clone(), state(), 1);
+    assert_eq!(catalog.starting_copy(&acme), started_from(1));
+}
+
+/// The task that offers changed branches sleeps until the catalog changes, so the wait for an idle
+/// branch has to wake it. The end of the wait, and a wait that goes on, must not.
+#[nervix_primitives::test]
+async fn only_the_start_of_a_wait_wakes_the_offers_of_changed_branches() {
+    use futures_util::FutureExt as _;
+
+    let catalog = BranchCheckpointCatalog::with_epoch(EPOCH);
+    let acme = tenant("acme");
+    let _entry = catalog.register(acme.clone(), state(), 1);
+    catalog.changed().notified().await;
+
+    catalog.begin_wait(&acme);
+    assert!(
+        catalog.changed().notified().now_or_never().is_some(),
+        "the replicas are told that their owner waits"
+    );
+    catalog.begin_wait(&acme);
+    catalog.end_wait(&acme);
+    assert!(
+        catalog.changed().notified().now_or_never().is_none(),
+        "neither has anything to tell a replica"
+    );
 }
 
 #[test]

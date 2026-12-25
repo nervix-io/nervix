@@ -82,6 +82,7 @@ impl CheckpointPage {
                 branch_key: BranchKey::to_remote_key(&checkpoint.branch),
                 state: checkpoint.state,
                 lsm: checkpoint.lsm,
+                awaited: checkpoint.awaited,
             });
         }
         BranchCheckpointPage {
@@ -110,6 +111,7 @@ impl CheckpointPage {
                 state: checkpoint.state,
                 lineage: checkpoint.lineage,
                 lsm: checkpoint.lsm,
+                awaited: checkpoint.awaited,
             });
         }
         Ok(Self {

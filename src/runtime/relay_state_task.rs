@@ -31,7 +31,7 @@ use nervix_interconnect::{RemoteOperationFailure, RemoteOperationSubject};
 
 use super::{
     materialized_partition_moves::{
-        MaterializedPartitionMoves, MovingRelayUnit, ParkedRowBatch, RelayStateCommand,
+        MaterializedPartitionMoves, MovingRelayUnit, NewestRow, ParkedRowBatch, RelayStateCommand,
         RowAdmission, RowClaimProgress, SettledRows,
     },
     materialized_state::RecordMove,
@@ -303,22 +303,7 @@ impl RelayStateRun {
     /// writes no row, since its value went with the branch. A table nobody could read keeps the
     /// batch, so an unreachable owner never loses a value.
     async fn admit_key(&mut self, key: &Option<BranchKey>) -> ControlFlow<(), bool> {
-        let stored = self
-            .state
-            .read()
-            .published_record(key)
-            .map(|published| published.branch().clone());
-        if let Some(stored) = stored {
-            if (key
-                .as_ref()
-                .is_some_and(|key| key.external_partition().is_some())
-                || self.moves.is_some())
-                && !BranchKey::same_origin(&stored, key)
-                && let Err(error) = self.state.rebind_key(key)
-            {
-                self.runtime.events().report_error(format!("{error:#}"));
-                return ControlFlow::Break(());
-            }
+        if self.take_origin(key)? {
             return ControlFlow::Continue(true);
         }
         let (Some(parametrizer), Some(concrete)) = (self.parametrizer.as_ref(), key.as_ref())
@@ -337,6 +322,30 @@ impl RelayStateRun {
             .follow_branch(&self.domain, parametrizer, concrete)
             .await;
         ControlFlow::Continue(followed != FollowedBranch::Removed)
+    }
+
+    /// Gives the row this unit holds for `key` the origin that `key` carries, and answers whether
+    /// the unit holds one.
+    fn take_origin(&mut self, key: &Option<BranchKey>) -> ControlFlow<(), bool> {
+        let stored = self
+            .state
+            .read()
+            .published_record(key)
+            .map(|published| published.branch().clone());
+        let Some(stored) = stored else {
+            return ControlFlow::Continue(false);
+        };
+        if (key
+            .as_ref()
+            .is_some_and(|key| key.external_partition().is_some())
+            || self.moves.is_some())
+            && !BranchKey::same_origin(&stored, key)
+            && let Err(error) = self.state.rebind_key(key)
+        {
+            self.runtime.events().report_error(format!("{error:#}"));
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(true)
     }
 
     /// Applies one batch to the unit's rows, keeping each branch's latest record by timestamp.
@@ -486,12 +495,13 @@ impl RelayStateRun {
     }
 
     /// Installs a claimed row before anything else of its key, then applies the batches its claim
-    /// released, in arrival order.
+    /// released, in arrival order. Older rows of the key that other units have go only after that.
     async fn settle(&mut self, settled: SettledRows) -> ControlFlow<()> {
         let SettledRows {
             claimed,
             forgotten,
             batches,
+            newest,
         } = settled;
         if let Some(page) = forgotten {
             for key in page.keys() {
@@ -501,6 +511,8 @@ impl RelayStateRun {
         }
         if let Some(claimed) = claimed {
             let branch = Some(claimed.key.clone());
+            // The unit can hold a row of the key from before another unit took the key over.
+            self.take_origin(&branch)?;
             if let Err(error) = self
                 .runtime
                 .apply_materialized_stream_records(&mut self.state, &branch, [claimed.row.clone()])
@@ -520,7 +532,7 @@ impl RelayStateRun {
             self.state.note_move(
                 &branch,
                 RecordMove::Claimed {
-                    origin: claimed.origin,
+                    origin: claimed.origin(),
                     forgotten: false,
                 },
             );
@@ -535,7 +547,32 @@ impl RelayStateRun {
             nervix_primitives::task::consume_budget().await;
             self.apply(parked.batch).await?;
         }
+        if let Some(newest) = newest {
+            self.supersede(newest).await;
+        }
         ControlFlow::Continue(())
+    }
+
+    /// Has the other units forget their older rows of the key in `newest`, whose newest row this
+    /// unit holds.
+    ///
+    /// Where the unit has lost that row since, nothing tells the others so. Their rows go with the
+    /// key's branch, and until then the next batch of the key finds them.
+    async fn supersede(&mut self, newest: NewestRow) {
+        let branch = Some(newest.key.clone());
+        if !self.state.read().holds_row(&branch) {
+            return;
+        }
+        let Some(last) = newest.copies.clone().to_forget(self.unit).pop() else {
+            return;
+        };
+        self.state.note_move(&branch, RecordMove::Newest { last });
+        let revision = self.state.read().current_lsm();
+        if let Some(moves) = self.moves.as_mut() {
+            moves
+                .supersede(&self.runtime, self.state.read(), newest, revision)
+                .await;
+        }
     }
 
     /// Refuses every batch still waiting for its key's claim when the unit ends: its key's row stays

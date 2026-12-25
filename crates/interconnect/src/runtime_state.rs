@@ -449,6 +449,9 @@ pub struct BranchCheckpointRevision {
     pub state: RuntimeState,
     pub lineage: nervix_models::CheckpointLineage,
     pub lsm: u64,
+    /// Whether the owner waits until its replicas have told it that they hold this checkpoint. A
+    /// replica says so then even when it held the checkpoint already.
+    pub awaited: bool,
 }
 
 impl InterconnectRequest for BranchCheckpointListingRequest {

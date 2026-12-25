@@ -222,6 +222,7 @@ mod branch_listing;
 mod branch_lru_state;
 mod branch_runtime;
 mod capacity_attempt;
+mod claimed_key_forgets;
 mod claimed_lifecycle;
 mod client_emitter;
 mod client_ingestor;

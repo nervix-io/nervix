@@ -293,6 +293,14 @@ fn metadata_of(descriptor: &StateSnapshotEnvelope) -> CheckpointMetadata {
     }
 }
 
+/// How this node's store files a copy it receives.
+struct ReceivedAs<'a> {
+    /// The placement the copy belongs to on this node.
+    placement: &'a RuntimeStatePlacement,
+    /// What the copy holds, and as which revision of the placement.
+    metadata: CheckpointMetadata,
+}
+
 impl Runtime {
     /// The source of a copy this node holds for `placement`.
     pub(super) fn held_copy_source(
@@ -572,6 +580,10 @@ impl Runtime {
         } else {
             None
         };
+        let into = ReceivedAs {
+            placement: into,
+            metadata: metadata_of(descriptor),
+        };
         self.receive_checkpoint_from(target, placement, into, descriptor, read, local)
             .await
     }
@@ -579,6 +591,11 @@ impl Runtime {
     /// Receive the released revision `descriptor` names of a partition key's `placement` from
     /// `holder` into this node's store, as a copy of `into`. A holder on this node that still holds
     /// the revision copies it from itself; any other holder serves it over the interconnect.
+    ///
+    /// The copy keeps its number and changes to the history in which this node forms the state of
+    /// `into`. The holder's history can be the later one. Filed under it, the copy would count as
+    /// newer than whatever this node saves next, so the store would refuse those saves and no
+    /// replica would take the copy as this node's.
     pub(super) async fn receive_released_checkpoint_into(
         &self,
         holder: &ClusterNodeName,
@@ -601,6 +618,13 @@ impl Runtime {
                 )
                 .await?;
         }
+        let into = ReceivedAs {
+            placement: into,
+            metadata: CheckpointMetadata {
+                lineage: into.checkpoint_lineage.current(),
+                ..metadata_of(descriptor)
+            },
+        };
         self.receive_checkpoint_from(
             holder,
             placement,
@@ -612,13 +636,13 @@ impl Runtime {
         .await
     }
 
-    /// Receive the revision `descriptor` names into this node's store as a copy of `into`, from
-    /// `local` when this node holds it, and otherwise from `target` over the interconnect.
+    /// Receive the revision `descriptor` names into this node's store as `into` says, from `local`
+    /// when this node holds it, and otherwise from `target` over the interconnect.
     async fn receive_checkpoint_from(
         &self,
         target: &ClusterNodeName,
         placement: &RuntimeStatePlacement,
-        into: &RuntimeStatePlacement,
+        into: ReceivedAs<'_>,
         descriptor: &StateSnapshotEnvelope,
         read: StateCheckpointRead,
         local: Option<CheckpointSource>,
@@ -634,12 +658,12 @@ impl Runtime {
             .change_context(failure())
         })?;
         let receiver = if let Some(source) = local {
-            self.copy_held_source(store, source, into, metadata_of(descriptor))
+            self.copy_held_source(store, source, into.placement, into.metadata)
                 .await
                 .change_context_lazy(failure)?
         } else {
             let mut receiver =
-                super::RuntimeStateStore::receive_copy(store, into, metadata_of(descriptor))
+                super::RuntimeStateStore::receive_copy(store, into.placement, into.metadata)
                     .await
                     .change_context_lazy(failure)?;
             let dispatcher = self.inner.remote_dispatcher.load_full().ok_or_else(|| {

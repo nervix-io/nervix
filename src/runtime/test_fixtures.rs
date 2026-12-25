@@ -792,9 +792,19 @@ impl RestingOwner {
         domain: &DomainName,
         parametrizer: &ParametrizerName,
     ) -> Self {
+        Self::of_partition(runtime, domain, parametrizer, Unit::SINGLE).await
+    }
+
+    /// Holds the partition `unit` of `parametrizer` and copies its owner's registry, as the leader
+    /// of the move asks this node to.
+    pub(super) async fn of_partition(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+    ) -> Self {
         let partition = NodeRef::new(ModelKind::Parametrizer, ModelName::from(parametrizer));
-        let targets =
-            EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), Unit::SINGLE)]);
+        let targets = EntityGateTargets::Units(vec![NodeUnitRef::new(partition.clone(), unit)]);
         let coordination = CoordinationIdentity::new(named("node-1"), 1, 1);
         let held = runtime.freeze_drained_ownership_handoff(&coordination, domain, &[], &targets);
         assert!(
@@ -802,7 +812,7 @@ impl RestingOwner {
             "no relay feeds a parametrizer, so its hold has nothing to wait for"
         );
         runtime
-            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, Unit::SINGLE)
+            .copy_parametrizer_partition_for_move(&coordination, domain, &partition, unit)
             .await
             .expect("the move holds the partition it copies");
         Self {
@@ -2219,7 +2229,8 @@ pub(super) fn test_execution_revision(
 
 /// The revision of `domain` in which the partition count of its parametrizer `by_tenant` changes as
 /// `epoch` says. Every partition of the parametrizer runs on node-1, and so does every unit of
-/// `followers`, whose branches `by_tenant` divides.
+/// `followers`, whose branches `by_tenant` divides. As in every schedule, only a node that keeps
+/// state for each key goes on with the units the new count lacks.
 pub(super) fn test_repartitioning_revision(
     domain: &DomainName,
     epoch: &nervix_models::ParametrizerPartitionEpoch,
@@ -2244,9 +2255,11 @@ pub(super) fn test_repartitioning_revision(
             nervix_models::ParametrizerPartitions::Inherited
         }
     };
-    let mut units = epoch.partitions.units();
-    units.extend(epoch.holding_units());
     let divided = |model: nervix_models::Model| {
+        let mut units = epoch.partitions.units();
+        if model.keeps_state_per_key() {
+            units.extend(epoch.holding_units());
+        }
         NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
             .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
                 parametrizer.clone(),

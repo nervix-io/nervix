@@ -44,7 +44,7 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     BranchKeyFingerprint, DomainName, DomainNodeUnitRef, HolderStart, ModelKind, NodeUnitRef,
-    ParametrizerName, PartitionEpochNumber, RelayName, Unit, UnitPartitionCounts,
+    ParametrizerName, PartitionEpochNumber, RelayName, RemoteBranchKey, Unit, UnitPartitionCounts,
 };
 use nervix_primitives::{
     collections::DashMap,
@@ -64,7 +64,7 @@ use super::{
     local_save::NodeSave,
     materialized_partition_moves::{RelayStateCommand, RowHolderRequest, RowHolderStep},
     parametrizer_partition::PartitionClaimStep,
-    partition_claims::{KeyPartitionTarget, UnitPartitionTransition},
+    partition_claims::{GivenKey, KeyPartitionTarget, UnitPartitionTransition},
     processor_partition_moves::{HolderKeyRequest, HolderStep},
     remote_unit_watch::{RemoteUnitQuestion, RemoteUnitWatches},
 };
@@ -80,9 +80,23 @@ pub(super) type MisplacedKeys = GenericOrdMap<BranchKeyFingerprint, MisplacedKey
 /// One key a unit holds outside its partition.
 #[derive(Debug, Clone)]
 pub(super) struct MisplacedKey {
+    /// The key as the unit has it, with the origin of the last record the unit had of it.
     pub(super) key: BranchKey,
-    /// The unit the current count places the key in.
     pub(super) target: KeyPartitionTarget,
+}
+
+impl MisplacedKey {
+    /// The key as the claimant's catalog names it. A key that was given for a record names where
+    /// that record came from, which can be newer than what this unit had.
+    fn for_claimant(&self) -> RemoteBranchKey {
+        let origin = match self.target {
+            KeyPartitionTarget::Given(given) => given.asked_for,
+            KeyPartitionTarget::Known(_) | KeyPartitionTarget::Unknown => {
+                self.key.inherited_origin()
+            }
+        };
+        self.key.to_remote_key_of(origin)
+    }
 }
 
 /// What one unit of a branch-keyed entity holds in its parametrizer's current epoch.
@@ -671,6 +685,41 @@ impl HoldingsTracker {
         }
     }
 
+    /// Notes that the unit gave `key`, which it holds outside its partition, as `given` says, so
+    /// that the claimant's catalog names the key from the next publication on. Returns whether that
+    /// is news: where the count decides a key's place, the claimant was known before it asked.
+    pub(super) fn gave(&mut self, key: &BranchKey, given: GivenKey) -> bool {
+        let Some(misplaced) = self.misplaced.get_mut(&key.fingerprint()) else {
+            return false;
+        };
+        let target = KeyPartitionTarget::Given(given);
+        match misplaced.target {
+            KeyPartitionTarget::Known(_) => false,
+            KeyPartitionTarget::Unknown | KeyPartitionTarget::Given(_) => {
+                std::mem::replace(&mut misplaced.target, target) != target
+            }
+        }
+    }
+
+    /// Notes that the unit holds `key` for whichever unit gets the next input of it. That can be
+    /// this one, whose input then confirms the key here.
+    pub(super) fn hold_unplaced(&mut self, key: &BranchKey) {
+        self.misplaced.insert(
+            key.fingerprint(),
+            MisplacedKey {
+                key: key.clone(),
+                target: KeyPartitionTarget::Unknown,
+            },
+        );
+    }
+
+    /// Where `key`, which the unit holds outside its partition, goes to.
+    pub(super) fn target_of(&self, key: &BranchKey) -> Option<KeyPartitionTarget> {
+        self.misplaced
+            .get(&key.fingerprint())
+            .map(|misplaced| misplaced.target)
+    }
+
     /// Whether the state the unit has for `key` under `transition` is its own, whatever other units
     /// have for the key. That takes a record: until one of a key that inherits its partition
     /// arrives, a unit holds what it brought along from before its task began for a unit yet to be
@@ -872,8 +921,8 @@ impl Runtime {
             .holdings_in(domain, parametrizer, epoch)
     }
 
-    /// One page of the keys `published` holds that the current count places in `claimant`, after
-    /// `after`, with at most `limit` keys.
+    /// One page of the keys `published` holds that the current count places in `claimant`, or that
+    /// their holder gave to it, after `after`, with at most `limit` keys.
     fn partition_catalog_page(
         &self,
         published: &UnitHoldings,
@@ -889,18 +938,16 @@ impl Runtime {
         );
         let mut next = None;
         for (fingerprint, misplaced) in published.misplaced_after(after) {
-            if misplaced.target != KeyPartitionTarget::Known(claimant) {
+            if misplaced.target.claimant() != Some(claimant) {
                 continue;
             }
             if keys.len() == limit || !budget.include(Some(&misplaced.key), keys.len()) {
                 next = keys.last().map(|key: &PartitionCatalogKey| key.fingerprint);
                 break;
             }
-            // A held key outside its partition is always concrete, so it always has fields.
-            let fields = BranchKey::to_remote_key(&Some(misplaced.key.clone()));
             keys.push(PartitionCatalogKey {
                 fingerprint: *fingerprint,
-                key: fields,
+                key: misplaced.for_claimant(),
             });
         }
         PartitionCatalogShard { keys, next }
@@ -979,6 +1026,17 @@ impl Runtime {
             }
             PartitionTransitionRequest::Forget { subject, keys } => {
                 self.answer_partition_forget(&subject, keys).await
+            }
+            PartitionTransitionRequest::Takeover { subject, key } => {
+                let key = claimed_key(&subject, key)?;
+                match (subject.entity.kind, key) {
+                    (ModelKind::Parametrizer, Some(key)) => {
+                        self.answer_key_takeover(&subject, &key).await
+                    }
+                    // Nobody asks it about another entity. The holding unit of a processor or a
+                    // relay goes on with its own copy when a record needs it.
+                    (_, _) => Err(RemoteOperationFailure::rejected(subject.operation())),
+                }
             }
         }
     }

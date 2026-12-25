@@ -13,8 +13,7 @@ use std::{collections::BTreeMap, time::Duration};
 
 use fjall::Database;
 use nervix_models::{
-    ClusterNodeName, CoordinationIdentity, ModelKind, NodeRef, ScheduledDomain, SchemaFingerprint,
-    Unit,
+    ClusterNodeName, ModelKind, NodeRef, ScheduledDomain, SchemaFingerprint, Unit,
 };
 use tempfile::{TempDir, tempdir};
 
@@ -186,22 +185,7 @@ impl SuspendedReader {
     /// on this node: stored as the unit's checkpoint, and recorded as the copy that start reads.
     fn transfer(&self, snapshot: &PersistedRuntimeStateEntry) {
         self.store(snapshot);
-        self.runtime.inner.prepared_runtime_state_snapshots.insert(
-            self.placement.clone(),
-            PreparedRuntimeStateSnapshot {
-                preparation: RuntimeStatePreparationIdentity::OwnershipHandoff {
-                    coordination: CoordinationIdentity::new(named("node-2"), 1, 1),
-                    operation_id: "move-here".to_string(),
-                },
-                copy: CheckpointMetadata {
-                    lineage: nervix_models::CheckpointLineage::new(0),
-                    lsm: snapshot.lsm,
-                    length: u64::try_from(snapshot.payload.len())
-                        .assured("a test lifecycle's length fits u64"),
-                    digest: *blake3::hash(&snapshot.payload).as_bytes(),
-                },
-            },
-        );
+        self.runtime.leave_moved_copy(&self.placement, snapshot);
     }
 }
 

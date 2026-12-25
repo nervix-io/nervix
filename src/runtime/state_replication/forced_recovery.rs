@@ -2,10 +2,11 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Choosing the newest surviving copy of each of the unit's states among this node and
-//!   the unit's other replicas, holding it in this node's store, and staging the preparation that
-//!   activation switches the unit to.
-//! - **Depends on.** The schedule the recovery was planned under, the checkpoint transfer and the
-//!   state store's held copies.
+//!   the unit's other replicas, holding it in this node's store, which of the unit's branches it
+//!   leaves to the partitions they were moving from, and staging the preparation that activation
+//!   switches the unit to.
+//! - **Depends on.** The schedule the recovery was planned under, the parametrizer's partition
+//!   change it carries, the checkpoint transfer and the state store's held copies.
 //! - **Must not know.** Plexus parsing, schedule planning or external connector configuration.
 
 #![cfg_attr(
@@ -21,6 +22,7 @@
 )]
 
 use super::*;
+use crate::runtime::partition_claims::UnitPartitionTransition;
 
 /// The unit a forced ownership recovery prepares on this node: its scheduled node, and the replicas
 /// the recovery reads the unit's state from.
@@ -37,14 +39,15 @@ impl Runtime {
     ) -> OwnershipHandoffResult<nervix_interconnect::ForcedOwnershipRecoveryPreparation> {
         let domain = &request.domain;
         let unit = request.unit;
+        let target = self.forced_recovery_target(&request, deadline).await?;
         let ForcedRecoveryTarget {
             scheduled,
             recovery_sources,
-        } = self.forced_recovery_target(&request, deadline).await?;
+        } = &target;
         let mut checkpoints = Vec::new();
         let mut resets = BTreeMap::new();
 
-        let branch_entries = if scheduled.keeps(OwnershipStateComponent::BranchLifecycle) {
+        let lifecycle = if scheduled.keeps(OwnershipStateComponent::BranchLifecycle) {
             let placement = self
                 .owner_state_placement_for_unit(
                     domain,
@@ -59,26 +62,16 @@ impl Runtime {
                     identifier: scheduled.identifier.clone(),
                 })?;
             let recovered = self
-                .forced_recovery_checkpoint(&placement, &recovery_sources, deadline)
+                .forced_recovery_checkpoint(&placement, recovery_sources, deadline)
                 .await?;
             match recovered.copy {
-                Some(copy) => {
-                    // The lifecycle names the branches to recover, so it is read back whole.
-                    let (snapshot, _charge) = self
-                        .read_prepared_copy(&placement, &copy)
-                        .await
-                        .change_context(OwnershipHandoffError::Persistence)?;
-                    let entries = decode_branch_lru_snapshot(&snapshot.payload)
-                        .map_err(|error| OwnershipHandoffError::state(error.to_string()))?;
-                    checkpoints.push((placement, copy));
-                    Some(entries)
-                }
+                Some(copy) => Some((placement, copy)),
                 None => {
                     resets.insert(
                         OwnershipStateComponent::BranchLifecycle,
                         recovered.reset_cause,
                     );
-                    if let Some(component) = Self::branch_state_component(&scheduled) {
+                    if let Some(component) = Self::branch_state_component(scheduled) {
                         resets.insert(component, OwnershipStateResetCause::ExpiredBranchMetadata);
                     }
                     let empty = self.empty_ownership_handoff_snapshot(&placement)?;
@@ -93,7 +86,7 @@ impl Runtime {
             None
         };
 
-        for (component, state) in Self::global_recovery_state_components(&scheduled) {
+        for (component, state) in Self::global_recovery_state_components(scheduled) {
             nervix_primitives::task::consume_budget().await;
             let placement = self
                 .owner_state_placement_for_unit(
@@ -109,7 +102,7 @@ impl Runtime {
                     identifier: scheduled.identifier.clone(),
                 })?;
             let recovered = self
-                .forced_recovery_checkpoint(&placement, &recovery_sources, deadline)
+                .forced_recovery_checkpoint(&placement, recovery_sources, deadline)
                 .await?;
             match recovered.copy {
                 Some(copy) => checkpoints.push((placement, copy)),
@@ -124,39 +117,11 @@ impl Runtime {
             }
         }
 
-        if let Some(entries) = branch_entries
-            && let Some((component, state)) = Self::replicated_branch_state(&scheduled)
-        {
-            for entry in entries {
-                nervix_primitives::task::consume_budget().await;
-                let placement = self
-                    .owner_state_placement_for_unit(
-                        domain,
-                        state,
-                        scheduled.kind(),
-                        scheduled.identifier.clone(),
-                        unit,
-                        entry.key,
-                    )
-                    .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
-                        kind: scheduled.kind(),
-                        identifier: scheduled.identifier.clone(),
-                    })?;
-                let recovered = self
-                    .forced_recovery_checkpoint(&placement, &recovery_sources, deadline)
-                    .await?;
-                match recovered.copy {
-                    Some(copy) => checkpoints.push((placement, copy)),
-                    None => {
-                        resets.entry(component).or_insert(recovered.reset_cause);
-                        let empty = self.empty_forced_branch_state_snapshot(&placement).await?;
-                        checkpoints.push((
-                            placement.clone(),
-                            self.held_prepared_snapshot(&placement, empty).await?,
-                        ));
-                    }
-                }
-            }
+        if let Some(lifecycle) = lifecycle {
+            let branches = self
+                .recovered_branches(&request, &target, lifecycle, deadline, &mut resets)
+                .await?;
+            checkpoints.extend(branches);
         }
 
         // No replica keeps these states, so only the lost owner held them and the recovery cannot
@@ -165,8 +130,150 @@ impl Runtime {
             resets.insert(component, OwnershipStateResetCause::NoReplica);
         }
 
-        self.stage_forced_recovery_copies(&request, &scheduled, checkpoints, resets)
+        self.stage_forced_recovery_copies(&request, scheduled, checkpoints, resets)
             .await
+    }
+
+    /// The copies to prepare of the unit's branches: `lifecycle`, which is the recovered list of
+    /// them, and one copy of each branch it names. A state that a branch has to begin anew without
+    /// is added to `resets`.
+    ///
+    /// While the parametrizer's partition count changes, the lost owner may have been taking a
+    /// branch over from another unit. That one keeps the branch until every replica of this unit
+    /// has it too. So a list that names such a branch without any of them having a copy goes on
+    /// without it, and the new owner takes the branch over as if nobody had begun to. An empty copy
+    /// in its place would pass for the branch's state, and the other unit would be asked to forget
+    /// the good one.
+    async fn recovered_branches(
+        &self,
+        request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
+        target: &ForcedRecoveryTarget,
+        lifecycle: (RuntimeStatePlacement, HeldCopy),
+        deadline: Instant,
+        resets: &mut BTreeMap<OwnershipStateComponent, OwnershipStateResetCause>,
+    ) -> OwnershipHandoffResult<Vec<(RuntimeStatePlacement, HeldCopy)>> {
+        let ForcedRecoveryTarget {
+            scheduled,
+            recovery_sources,
+        } = target;
+        let (list, copy) = lifecycle;
+        // The list names the branches to recover, so it is read back whole.
+        let (snapshot, charge) = self
+            .read_prepared_copy(&list, &copy)
+            .await
+            .change_context(OwnershipHandoffError::Persistence)?;
+        let mut branches = decode_branch_lru_snapshot(&snapshot.payload)
+            .map_err(|error| OwnershipHandoffError::state(error.to_string()))?;
+        drop(snapshot);
+        drop(charge);
+        let Some((component, state)) = Self::replicated_branch_state(scheduled) else {
+            return Ok(vec![(list, copy)]);
+        };
+        let transition = UnitPartitionTransition::of(scheduled, request.unit);
+
+        let mut checkpoints = Vec::with_capacity(branches.len());
+        for branch in &branches {
+            nervix_primitives::task::consume_budget().await;
+            let placement = self
+                .owner_state_placement_for_unit(
+                    &request.domain,
+                    state,
+                    scheduled.kind(),
+                    scheduled.identifier.clone(),
+                    request.unit,
+                    branch.key.clone(),
+                )
+                .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
+                    kind: scheduled.kind(),
+                    identifier: scheduled.identifier.clone(),
+                })?;
+            let recovered = self
+                .forced_recovery_checkpoint(&placement, recovery_sources, deadline)
+                .await?;
+            if let Some(copy) = recovered.copy {
+                checkpoints.push((placement, copy));
+                continue;
+            }
+            let may_lie_elsewhere = transition
+                .as_ref()
+                .is_some_and(|transition| transition.may_lie_elsewhere(&branch.key));
+            // A copy that exists and cannot be used may be one that the other unit was already
+            // asked to forget its own for, so that loss is reported either way.
+            if !may_lie_elsewhere
+                || recovered.reset_cause != OwnershipStateResetCause::MissingCheckpoint
+            {
+                resets.entry(component).or_insert(recovered.reset_cause);
+            }
+            if !may_lie_elsewhere {
+                let empty = self.empty_forced_branch_state_snapshot(&placement).await?;
+                let held = self.held_prepared_snapshot(&placement, empty).await?;
+                checkpoints.push((placement, held));
+            }
+        }
+
+        let named = branches.len();
+        // The copies stand in the order of the list, one for each branch that stays on it.
+        let mut recovered = checkpoints.iter().peekable();
+        branches.retain(|branch| {
+            recovered
+                .next_if(|(placement, _)| placement.branch_key == branch.key)
+                .is_some()
+        });
+        let copy = if branches.len() == named {
+            copy
+        } else {
+            warn!(
+                domain = request.domain.as_str(),
+                kind = scheduled.kind().as_str(),
+                name = scheduled.identifier.as_str(),
+                unit = ?request.unit,
+                named,
+                recovered = branches.len(),
+                "no surviving node has a copy of some branches this unit lists while its \
+                 parametrizer's partition count changes, so the unit takes them over again from \
+                 the units that still hold them, and a branch that no unit holds begins anew"
+            );
+            self.shortened_lifecycle(&list, &copy, &branches).await?
+        };
+        checkpoints.push((list, copy));
+        Ok(checkpoints)
+    }
+
+    /// The list of a unit's branches that follows `copy` and names `branches` alone, which are some
+    /// of those `copy` names.
+    ///
+    /// It takes the next revision, because other nodes hold `copy` under its own. Two different
+    /// lists of one revision would pass for a conflict in a later recovery, which trusts neither.
+    async fn shortened_lifecycle(
+        &self,
+        list: &RuntimeStatePlacement,
+        copy: &HeldCopy,
+        branches: &[BranchSnapshotEntry<Option<BranchKey>>],
+    ) -> OwnershipHandoffResult<HeldCopy> {
+        let store = self.inner.state_store.as_ref().ok_or_else(|| {
+            OwnershipHandoffError::participant("this node has no state store to prepare into")
+        })?;
+        // The shorter list needs no more room than the whole one.
+        let charge = self
+            .inner
+            .executor
+            .reserve(MemoryClass::RestoreMetadata, copy.length().max(1))
+            .await
+            .change_context(OwnershipHandoffError::Persistence)?;
+        let revision = copy.metadata().revision();
+        let shortened = PersistedRuntimeStateEntry {
+            lineage: revision.lineage,
+            lsm: revision
+                .lsm
+                .checked_add(1)
+                .assured("a unit saves the list of its branches fewer than 2^64 times"),
+            payload: encode_branch_lru_snapshot(branches)
+                .map_err(|error| OwnershipHandoffError::state(error.to_string()))?,
+        };
+        store
+            .write_held_copy(list, shortened, charge)
+            .await
+            .change_context(OwnershipHandoffError::Persistence)
     }
 
     /// Stage `checkpoints`, the copies a forced recovery of `request` holds, as its preparation once

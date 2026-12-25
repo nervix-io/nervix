@@ -399,11 +399,11 @@ pub(super) enum LifecycleReach {
 ///
 /// Both are the same one, unless the node's own run of a unit has just saved a lifecycle only
 /// because another unit asked it to forget keys. The store needs that lifecycle at once, since a
-/// crash brings the forgotten keys back until it has it. The replicas do not. A replica drops its
-/// copy of every branch its lifecycle no longer names, and the unit that took a key over may not
-/// have a copy of the key's state on any other node yet. So the replicas are told of the lifecycle
-/// with the unit's next regular save, as they are of every other branch that ended, and this node
-/// keeps the one before for them until then.
+/// crash brings the forgotten keys back until it has it. The replicas do not: the unit that took
+/// the keys over asks only once every replica it has holds them too, so what this unit's replicas
+/// keep a little longer costs nothing but its room. They are told of the lifecycle with the unit's
+/// next regular save, as they are of every other branch that ended, and this node keeps the one
+/// before for them until then.
 #[derive(Debug)]
 pub(super) struct HeldLifecycles {
     /// The newest one, which a unit started again in this process goes on from.

@@ -76,7 +76,7 @@ fn lifetimes_after(instant: Timestamp, lifetimes: u32) -> Timestamp {
 pub(super) const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// The node under test.
-fn local() -> ClusterNodeName {
+pub(super) fn local() -> ClusterNodeName {
     named("node-1")
 }
 
@@ -537,7 +537,7 @@ impl TestNode {
         pending
     }
 
-    async fn ask(
+    pub(super) async fn ask(
         &self,
         request: PartitionTransitionRequest,
     ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
@@ -649,7 +649,7 @@ impl KeyToMove {
 
     /// The key as an older record names it, which still arrives from the former partition of a
     /// grown topic.
-    fn named_by_an_older_record(&self) -> BranchKey {
+    pub(super) fn named_by_an_older_record(&self) -> BranchKey {
         inherited_tenant("acme", 1, &self.epoch)
     }
 
@@ -664,7 +664,7 @@ impl KeyToMove {
     }
 
     /// The claimant's request to release the key.
-    fn release(&self) -> PartitionTransitionRequest {
+    pub(super) fn release(&self) -> PartitionTransitionRequest {
         PartitionTransitionRequest::Release {
             subject: self.claim_subject(),
             key: BranchKey::to_remote_key(&Some(self.key.clone())),
@@ -1205,7 +1205,7 @@ async fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
             .as_ref()
             .expect("the partition is in the transition")
             .start();
-        let (released, draining) = owner.release(&moving.key);
+        let (released, draining) = owner.release(&moving.key, moving.claimant);
         let PartitionClaimOutcome::Released {
             key: ReleasedKey::Branch(_),
             start: released_in,
@@ -1229,7 +1229,7 @@ async fn a_released_key_survives_expiry_until_the_claimant_forgets_it() {
         }
         assert_eq!(owner.registry.incarnation_of(&moving.key), held);
         assert_eq!(
-            owner.release(&moving.key),
+            owner.release(&moving.key, moving.claimant),
             (released, None),
             "a repeated release gives the same branch"
         );

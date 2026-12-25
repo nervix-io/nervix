@@ -1029,6 +1029,13 @@
           "run": ["moved-branch", "--nodes", "3", "--fault", "holder-crash"]
         },
         {
+          "id": "moved-branch-claimant-loss",
+          "shard": 14,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of the partitions that asked for a forget before their replicas held the branch; budget estimated before the first CI measurement",
+          "run": ["moved-branch", "--nodes", "3", "--fault", "claimant-loss"]
+        },
+        {
           "id": "replaced-state",
           "shard": 13,
           "budget_minutes": 12,

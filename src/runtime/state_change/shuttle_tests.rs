@@ -1293,6 +1293,9 @@ impl RelayNode {
         match released {
             PartitionClaimOutcome::NotHeld => return false,
             PartitionClaimOutcome::Released { .. } => {}
+            PartitionClaimOutcome::GivenTo(unit) => {
+                panic!("a relay's unit names no other claimant, and this one named {unit:?}")
+            }
         }
         let key = key.assured("the relay is parametrized by tenant");
         let forgotten = ask_holder(&self.task.commands, &subject, |reply| {

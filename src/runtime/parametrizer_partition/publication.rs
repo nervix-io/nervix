@@ -55,7 +55,7 @@ impl ParametrizerPartitionService {
         owner: &ParametrizerPartition,
         news: &impl FollowerNews,
     ) -> bool {
-        owner.last_save == RegistrySave::Stored && self.table_is_current(owner, news)
+        owner.last_save != Some(RegistrySave::Superseded) && self.table_is_current(owner, news)
     }
 
     /// Bring this node's view, and every follower `news` reaches, to the table of `owner`. `change`

@@ -34,6 +34,7 @@ use nervix_primitives::{
 use super::{
     materialized_partition_moves::{RowClaimProgress, RowHolderRequest, RowHolderStep, TakenRow},
     materialized_state::MaterializedRelayStateRead,
+    partition_claims::LocatedKey,
     partition_holdings::ask_holder,
     stored_revision::StoredRevision,
     *,
@@ -179,7 +180,7 @@ async fn a_frozen_materialized_unit_takes_in_a_claimed_row_only_once_its_freeze_
 
     let report = RowClaimProgress::Claimed {
         key: beta.clone().assured("a tenant forms a branch key"),
-        holder: Unit::partition(1),
+        copies: LocatedKey::only_in(Unit::partition(1)),
         result: Ok(Some(TakenRow {
             row: relay_row(41, 1),
             start: holder_start(1),
@@ -380,7 +381,7 @@ async fn bring_back(
         .assured("the state task takes the row");
     let located = RowClaimProgress::Located {
         key: key.clone(),
-        result: Ok(Some(Unit::partition(1))),
+        result: Ok(Some(LocatedKey::only_in(Unit::partition(1)))),
     };
     commands
         .send(RelayStateCommand::PartitionClaim(located))

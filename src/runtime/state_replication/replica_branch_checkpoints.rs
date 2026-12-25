@@ -42,7 +42,7 @@ pub(super) struct ReplicaBranchCheckpoints {
             reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
         )
     )]
-    owner: HashMap<Option<BranchKey>, OwnerCheckpoint>,
+    owner: HashMap<Option<BranchKey>, ListedCheckpoint>,
     /// What this node holds of the state each branch had when the task last looked at it. A branch
     /// the task has not looked at since it started is absent: its step reads what this node holds
     /// first.
@@ -68,11 +68,20 @@ pub(super) struct ReplicaBranchCheckpoints {
     awaits_schedule: bool,
 }
 
-/// The newest checkpoint the owner catalogued for one branch.
+/// One checkpoint the owner holds of a branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct OwnerCheckpoint {
     state: RuntimeState,
     revision: CheckpointRevision,
+}
+
+/// What the owner's catalog lists for one branch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ListedCheckpoint {
+    newest: OwnerCheckpoint,
+    /// Whether the owner waits for this node to say that it holds the checkpoint, which this node
+    /// does even when it held it before the catalog was read.
+    awaited: bool,
 }
 
 /// What this node holds of one state of a branch.
@@ -114,8 +123,8 @@ pub(super) struct BranchStep {
     pub(super) held: Option<Held>,
     /// The newest revision the owner catalogued or announced for the branch.
     pub(super) target: CheckpointRevision,
-    /// Whether the owner announced `target` and waits for this node to acknowledge it, which this
-    /// node does even when it already holds it.
+    /// Whether the owner announced `target`, or lists it as one it waits for. This node then
+    /// acknowledges it even when it already holds it.
     pub(super) acknowledge: bool,
 }
 
@@ -204,15 +213,15 @@ impl ReplicaBranchCheckpoints {
             state,
             lineage,
             lsm,
+            awaited,
         } in revised
         {
-            self.owner.insert(
-                branch.clone(),
-                OwnerCheckpoint {
-                    state,
-                    revision: CheckpointRevision::new(lineage, lsm),
-                },
-            );
+            let newest = OwnerCheckpoint {
+                state,
+                revision: CheckpointRevision::new(lineage, lsm),
+            };
+            self.owner
+                .insert(branch.clone(), ListedCheckpoint { newest, awaited });
             self.waiting(branch);
         }
         self.cursor = Some(cursor);
@@ -275,10 +284,11 @@ impl ReplicaBranchCheckpoints {
 
     /// The steps of the next round: one for every waiting branch this node may install a
     /// checkpoint of while `named` is the lifecycle it holds, and that it may not hold at its newest
-    /// known revision yet, or whose announcement it has to acknowledge. A waiting branch
-    /// the lifecycle does not name is dropped: a checkpoint of it would be refused, and the
-    /// lifecycle that names it brings it back. A step for a state this node has recorded nothing of
-    /// reads its own copy first, whatever it holds of the branch's state before that one.
+    /// known revision yet, or that it has to acknowledge because the owner announced it or waits
+    /// for it. A waiting branch the lifecycle does not name is dropped: a checkpoint of it would be
+    /// refused, and the lifecycle that names it brings it back. A step for a state this node has
+    /// recorded nothing of reads its own copy first, whatever it holds of the branch's state before
+    /// that one.
     ///
     /// The steps are in the order of the branches' keys, unparametrized work first. The round asks
     /// the owner for their checkpoints in that order, so its requests never follow the order of
@@ -292,19 +302,19 @@ impl ReplicaBranchCheckpoints {
             if !Self::may_install(named, branch.as_ref()) {
                 continue;
             }
-            let catalogued = self.owner.get(&branch).copied();
+            let listed = self.owner.get(&branch).copied();
             // Revisions order the checkpoints of one state only. An announcement of another state,
             // such as guest state of a generation the catalog has since replaced, never hides the
             // catalogued checkpoint: the catalog lists a checkpoint once, while the owner repeats
             // an announcement until it is acknowledged.
-            let newest = match (catalogued, pending.announced) {
-                (Some(catalogued), Some(announced))
-                    if announced.state == catalogued.state
-                        && announced.revision > catalogued.revision =>
+            let newest = match (listed, pending.announced) {
+                (Some(listed), Some(announced))
+                    if announced.state == listed.newest.state
+                        && announced.revision > listed.newest.revision =>
                 {
                     announced
                 }
-                (Some(catalogued), _) => catalogued,
+                (Some(listed), _) => listed.newest,
                 (None, Some(announced)) => announced,
                 (None, None) => continue,
             };
@@ -312,7 +322,8 @@ impl ReplicaBranchCheckpoints {
                 Some(known) if known.state == newest.state => Some(known.held),
                 Some(_) | None => None,
             };
-            let acknowledge = pending.announced.is_some();
+            let acknowledge =
+                pending.announced.is_some() || listed.is_some_and(|listed| listed.awaited);
             if let Some(held) = held
                 && held.covers(newest.revision)
                 && !acknowledge
