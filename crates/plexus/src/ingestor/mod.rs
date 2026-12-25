@@ -37,9 +37,9 @@ use meticulous::OptionExt as _;
 use nervix_models::{
     AlterIngestor, AlterIngestorError, AlterIngestorOperation, AlterTransportIngestorOperation,
     ClientProducerIngestor, CodecDirection, CreateIngestor, CreateStatement, IngestTimestampSource,
-    IngestorAlteration, IngestorEntity, IngestorEntityKind, IngestorEntityModel, IngestorInput,
-    IngestorName, IngestorReferenceKind, RateLimitDeclaration, RateLimitRefusal, ShowIngestors,
-    TransportIngestorInput,
+    IngestorAlteration, IngestorEntity, IngestorEntityCapabilities, IngestorEntityKind,
+    IngestorEntityModel, IngestorInput, IngestorName, IngestorReferenceKind, RateLimitDeclaration,
+    RateLimitRefusal, ShowIngestors, TransportIngestorInput,
 };
 
 use crate::{
@@ -214,7 +214,7 @@ fn shared_operation<'src, S>()
 where
     S: IngestorEntityModel + Clone + 'src,
 {
-    let capabilities = S::KIND.capabilities();
+    let capabilities = IngestorEntityCapabilities::of(S::KIND);
     let set_quiesce = kw(Identifier::Set)
         .ignore_then(kw(Identifier::Quiesce))
         .ignore_then(delivery::declared_quiesce_body(capabilities.quiesce))
@@ -294,7 +294,7 @@ fn rate_limit_operations<'src, S>()
 where
     S: IngestorEntityModel + Clone + 'src,
 {
-    let refusal = match S::KIND.capabilities().rate_limit {
+    let refusal = match IngestorEntityCapabilities::of(S::KIND).rate_limit {
         RateLimitDeclaration::Held
         | RateLimitDeclaration::HeldIn(_)
         | RateLimitDeclaration::Throttled => {

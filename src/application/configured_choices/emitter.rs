@@ -121,7 +121,9 @@ impl ConfiguredChoices {
         let candidate = match (question, model) {
             (ConfiguredQuestion::EmitterEntity(kind), model)
                 if model.connector_kind().is_some_and(|connector| {
-                    kind.capabilities().reference.admits_client(connector)
+                    nervix_models::EmitterEntityCapabilities::of(*kind)
+                        .reference
+                        .admits_client(connector)
                 }) =>
             {
                 ModelCandidate::new(
@@ -132,8 +134,7 @@ impl ConfiguredChoices {
                 )?
             }
             (ConfiguredQuestion::EmitterEntity(kind), Model::Endpoint(endpoint))
-                if kind
-                    .capabilities()
+                if nervix_models::EmitterEntityCapabilities::of(*kind)
                     .reference
                     .admits_endpoint(endpoint.kind.endpoint_type()) =>
             {
@@ -162,7 +163,9 @@ impl ConfiguredChoices {
     }
 
     fn emitter_catalog_connector() -> Option<nervix_models::ConnectorKind> {
-        let capabilities = EmitterEntityKind::Iceberg(IcebergEmitterEntity::Table).capabilities();
+        let capabilities = nervix_models::EmitterEntityCapabilities::of(
+            EmitterEntityKind::Iceberg(IcebergEmitterEntity::Table),
+        );
         let option = capabilities.option("CATALOG")?;
         match option.form {
             OptionForm::Value {

@@ -161,7 +161,7 @@ fn every_transport_requires_the_clause_where_the_entity_declares_any() {
 
 #[test]
 fn a_core_nats_write_requires_an_action_while_a_stream_refuses_one() {
-    let subject = NATS_SUBJECT.capabilities().lost_in_flight;
+    let subject = crate::EmitterEntityCapabilities::of(NATS_SUBJECT).lost_in_flight;
     assert_eq!(
         subject.check(
             NATS_SUBJECT,
@@ -186,8 +186,7 @@ fn a_core_nats_write_requires_an_action_while_a_stream_refuses_one() {
         );
     }
     assert_eq!(
-        NATS_STREAM
-            .capabilities()
+        crate::EmitterEntityCapabilities::of(NATS_STREAM)
             .lost_in_flight
             .refusal(NATS_STREAM, EmitterPublishingModeKind::BrokerAck,),
         Some(LostInFlightRefusal::Undeclared {
@@ -305,7 +304,7 @@ fn a_streamed_transfer_describes_its_unit() {
 fn every_action_is_a_runtime_capability_only_where_a_transfer_can_break_partway() {
     let lost = |kind: EmitterEntityKind| {
         let mut names = Vec::new();
-        for capability in kind.capabilities().runtime_capabilities() {
+        for capability in crate::EmitterEntityCapabilities::of(kind).runtime_capabilities(kind) {
             if let crate::RuntimeCapability::LostInFlight(_) = capability {
                 names.push(capability.to_string());
             }

@@ -39,6 +39,11 @@ mod client_options;
 mod connection;
 mod ingestor;
 mod publication;
+impl nervix_connector::ConnectorDeclarations for MqttTopicEmitter {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_mqtt_declarations::MqttDeclarations::DEFINED_NAMES;
+}
+
 impl nervix_connector::EmitterConnector for MqttTopicEmitter {
     const KIND: nervix_models::EmitterEntityKind = Self::KIND;
     type Plan = MqttTopicEmitterConfig;

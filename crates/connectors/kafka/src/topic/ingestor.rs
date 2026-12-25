@@ -67,6 +67,10 @@ use nervix_connector::{
     IngestorMessage, IngestorReadCancellation, IngestorReadHold, IngestorResult, IngestorResume,
     PartitionInspectorHost,
 };
+use nervix_connector_kafka_declarations::{
+    KafkaDeclarations, RESERVED_AUTO_OFFSET_RESET, RESERVED_ENABLE_AUTO_COMMIT,
+    RESERVED_ENABLE_PARTITION_EOF, RESERVED_GROUP_ID,
+};
 use nervix_models::{
     ClientConfigEntry, ConnectorKind, ConnectorOutcome, ExternalPartition,
     ExternalPartitionAssignment, ExternalPartitionSet, IngestStartPosition, IngestorMetadataType,
@@ -138,7 +142,7 @@ impl KafkaTopicIngestorOffsetMode {
             Self::ConsumerGroup { group_id, .. } | Self::Domain { group_id, .. } => group_id,
         };
         let mut config = consumer_config(entries, group_id, self.driver_commits());
-        config.set("auto.offset.reset", self.offset_reset());
+        config.set(RESERVED_AUTO_OFFSET_RESET, self.offset_reset());
         if matches!(
             self,
             Self::ConsumerGroup {
@@ -700,6 +704,10 @@ pub struct KafkaTopicIngestor {
     allowance_hold: Option<KafkaAllowanceHold>,
     /// A failure after a gathered prefix, reported by the next admitted read.
     pending_read_error: Option<Report<KafkaTopicIngestorError>>,
+}
+
+impl nervix_connector::ConnectorDeclarations for KafkaTopicIngestor {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames = KafkaDeclarations::DEFINED_NAMES;
 }
 
 #[async_trait]
@@ -1907,9 +1915,9 @@ fn consumer_config(
 ) -> ClientConfig {
     let mut config = super::driver_config(entries, nervix_models::ClientConfigBlock::Ingestor);
     let auto_commit = if enable_auto_commit { "true" } else { "false" };
-    config.set("group.id", group_id);
-    config.set("enable.partition.eof", "false");
-    config.set("enable.auto.commit", auto_commit);
+    config.set(RESERVED_GROUP_ID, group_id);
+    config.set(RESERVED_ENABLE_PARTITION_EOF, "false");
+    config.set(RESERVED_ENABLE_AUTO_COMMIT, auto_commit);
     config
 }
 
@@ -2093,6 +2101,14 @@ fn assign_offsets_for_instance(
 pub struct TopicPartitionInspector {
     control: KafkaControl,
     consumer: KafkaConsumerHandle,
+}
+
+impl nervix_connector::ConnectorDeclarations for TopicPartitionInspector {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames = KafkaDeclarations::DEFINED_NAMES;
+}
+
+impl nervix_connector::PartitionInspector for TopicPartitionInspector {
+    const CONNECTOR: ConnectorKind = ConnectorKind::Kafka;
 }
 
 #[cfg_attr(
@@ -2347,9 +2363,10 @@ mod tests {
                 Value::Bool(false),
             ]
         );
-        let declared = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic)
-            .capabilities()
-            .metadata;
+        let declared = nervix_models::IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(
+            KafkaIngestorEntity::Topic,
+        ))
+        .metadata;
         let declared_types = declared
             .fields()
             .iter()

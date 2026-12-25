@@ -23,6 +23,9 @@
 use std::{collections::BTreeMap, fs, io, path::PathBuf, time::Duration};
 
 use error_stack::{Report, ResultExt as _};
+use nervix_connector_declarations::{
+    ClientConfigKey, ClientConfigReader, InvalidDeclaredBool, MissingDeclaredKey, MissingSecretKey,
+};
 use nervix_primitives::sync::Arc;
 use nervix_tls::{PemDamage, PemText};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
@@ -101,6 +104,60 @@ pub enum ClientConfigError {
     /// A deadline key's value breaks the vocabulary's deadline rule, which the cause beneath names.
     #[error("invalid client config key '{key}'")]
     InvalidDeadline { key: &'static str },
+}
+
+impl From<MissingDeclaredKey> for ClientConfigError {
+    fn from(error: MissingDeclaredKey) -> Self {
+        Self::MissingRequired {
+            connector: error.connector,
+            key: error.key.to_string(),
+        }
+    }
+}
+
+impl From<MissingSecretKey> for ClientConfigError {
+    fn from(error: MissingSecretKey) -> Self {
+        Self::MissingRequired {
+            connector: error.connector,
+            key: error.key,
+        }
+    }
+}
+
+impl From<InvalidDeclaredBool> for ClientConfigError {
+    fn from(error: InvalidDeclaredBool) -> Self {
+        Self::InvalidBoolean {
+            key: error.key.to_string(),
+            value: error.value,
+        }
+    }
+}
+
+/// Extension methods adapting [`ClientConfigReader`] results into [`ClientConfigResult`].
+pub trait ClientConfigReaderExt<'a> {
+    fn required_config(self, key: &ClientConfigKey) -> ClientConfigResult<&'a str>;
+    fn optional_bool_config(self, key: &ClientConfigKey) -> ClientConfigResult<Option<bool>>;
+    fn secret_key_config(self, key: &str) -> ClientConfigResult<&'a str>;
+}
+
+impl<'a> ClientConfigReaderExt<'a> for ClientConfigReader<'a> {
+    fn required_config(self, key: &ClientConfigKey) -> ClientConfigResult<&'a str> {
+        self.required(key).map_err(|report| {
+            Report::new(ClientConfigError::from(report.current_context().clone()))
+        })
+    }
+
+    fn optional_bool_config(self, key: &ClientConfigKey) -> ClientConfigResult<Option<bool>> {
+        self.optional_bool(key).map_err(|report| {
+            Report::new(ClientConfigError::from(report.current_context().clone()))
+        })
+    }
+
+    fn secret_key_config(self, key: &str) -> ClientConfigResult<&'a str> {
+        self.secret_key(key).map_err(|report| {
+            Report::new(ClientConfigError::from(report.current_context().clone()))
+        })
+    }
 }
 
 /// Why a part of the host's trust store could not be read.
@@ -195,11 +252,17 @@ pub fn render_client_config_template<T: serde::Serialize>(
         })
 }
 
-pub fn client_tls_paths(config: &[nervix_models::ClientConfigEntry]) -> ClientTlsPaths {
+pub fn client_tls_paths(reader: ClientConfigReader<'_>) -> ClientTlsPaths {
     ClientTlsPaths {
-        ca_file: optional_client_config_value(config, "tls_ca_file").map(PathBuf::from),
-        cert_file: optional_client_config_value(config, "tls_cert_file").map(PathBuf::from),
-        key_file: optional_client_config_value(config, "tls_key_file").map(PathBuf::from),
+        ca_file: reader
+            .optional_shared(&ClientConfigKey::TLS_CA)
+            .map(PathBuf::from),
+        cert_file: reader
+            .optional_shared(&ClientConfigKey::TLS_CERT)
+            .map(PathBuf::from),
+        key_file: reader
+            .optional_shared(&ClientConfigKey::TLS_KEY)
+            .map(PathBuf::from),
     }
 }
 
@@ -339,54 +402,6 @@ impl ClientResourceMounts {
             _root: root,
             _aliases: aliases,
         }
-    }
-}
-
-/// The value `config` names for `key`, which a client of `connector` requires.
-pub fn client_config_value(
-    config: &[nervix_models::ClientConfigEntry],
-    key: &str,
-    connector: nervix_models::ConnectorKind,
-) -> ClientConfigResult<String> {
-    let entry = config
-        .iter()
-        .find(|entry| entry.key.eq_ignore_ascii_case(key));
-    match entry {
-        Some(entry) => Ok(entry.value.clone()),
-        None => Err(Report::new(ClientConfigError::MissingRequired {
-            connector,
-            key: key.to_string(),
-        })),
-    }
-}
-
-pub fn optional_client_config_value<'a>(
-    config: &'a [nervix_models::ClientConfigEntry],
-    key: &str,
-) -> Option<&'a str> {
-    config
-        .iter()
-        .find(|entry| entry.key.eq_ignore_ascii_case(key))
-        .map(|entry| entry.value.as_str())
-}
-
-pub fn optional_bool_client_config_value(
-    config: &[nervix_models::ClientConfigEntry],
-    key: &str,
-) -> ClientConfigResult<Option<bool>> {
-    let Some(value) = optional_client_config_value(config, key) else {
-        return Ok(None);
-    };
-
-    if value.eq_ignore_ascii_case("true") {
-        Ok(Some(true))
-    } else if value.eq_ignore_ascii_case("false") {
-        Ok(Some(false))
-    } else {
-        Err(Report::new(ClientConfigError::InvalidBoolean {
-            key: key.to_string(),
-            value: value.to_string(),
-        }))
     }
 }
 
@@ -744,26 +759,35 @@ pub(crate) mod tests {
     /// one spelling every diagnostic uses, whichever connector reads it.
     #[test]
     fn a_missing_required_key_names_its_connector_by_the_kinds_display() {
+        use nervix_connector_declarations::{ClientConfigSchema, ClientConfigValue};
         use strum::IntoEnumIterator as _;
+
+        const ADDR: ClientConfigKey = ClientConfigKey::required("addr", ClientConfigValue::String);
+        const SCHEMA: ClientConfigSchema = ClientConfigSchema::new(&[ADDR], &[], &[]);
 
         let present = [nervix_models::ClientConfigEntry {
             key: "ADDR".to_string(),
             value: "broker:9092".to_string(),
         }];
         for connector in nervix_models::ConnectorKind::iter() {
-            let found = client_config_value(&present, "addr", connector)
+            let reader = ClientConfigReader::new(connector, SCHEMA, &present);
+            let found = reader
+                .required(&ADDR)
                 .assured("a key is found whatever its letter case");
             assert_eq!(found, "broker:9092");
-            let Err(missing) = client_config_value(&[], "addr", connector) else {
+            let empty = ClientConfigReader::new(connector, SCHEMA, &[]);
+            let Err(missing) = empty.required(&ADDR) else {
                 panic!("a client without the key cannot supply it");
             };
+            let converted: Report<ClientConfigError> =
+                Report::new(ClientConfigError::from(missing.current_context().clone()));
             assert!(matches!(
-                missing.current_context(),
+                converted.current_context(),
                 ClientConfigError::MissingRequired { connector: named, key }
                     if *named == connector && key == "addr"
             ));
             assert_eq!(
-                format!("{missing:#}"),
+                format!("{converted:#}"),
                 format!("missing {} client config key 'addr'", connector.keyword())
             );
         }

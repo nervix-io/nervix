@@ -1,14 +1,17 @@
-//! The one rule every client deadline key's value follows.
+//! The one rule every client deadline key's value follows, and the default connection deadline.
 //!
-//! Layer: vocabulary.
-//!
-//! - **Owns.** The physical bound a client's deadline key sets, and why a value cannot be one.
-//! - **Depends on.** Durations and the semantic error vocabulary.
-//! - **Must not know.** Which key or connector a deadline bounds, or how a wait applies it.
+//! Layer: connector declarations.
+//! - **Owns.** The physical bound a client's deadline key sets, why a value cannot be one, and
+//!   the default connection deadline where a client leaves `connect_timeout_ms` out.
+//! - **Depends on.** Durations and `error-stack`.
+//! - **Must not know.** Which connector reads a key, or how a wait applies it.
 
 #![cfg_attr(
     nervix_lint,
-    nervix::layer(vocabulary, reason = "owns the vocabulary boundary declared above")
+    nervix::layer(
+        connector_declarations,
+        reason = "owns the shared client deadline rule in the declaration contract"
+    )
 )]
 
 use std::time::Duration;
@@ -75,6 +78,26 @@ impl ClientDeadline {
         self.0
     }
 }
+
+/// How long establishing a connection may take when its client leaves `connect_timeout_ms` out: for
+/// a connection a connector dials for itself, name resolution, the address attempts, TLS and the
+/// protocol handshake; for one the Syslog listener accepted, its TLS handshake, the one listener
+/// that still bounds it by this key rather than by `handshake_timeout_ms`.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the connector contract allows 30 seconds where a client leaves \
+                  connect_timeout_ms out, and the key is how a client changes it"
+    )
+)]
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+const _: () = assert!(
+    !DEFAULT_CONNECT_TIMEOUT.is_zero()
+        && DEFAULT_CONNECT_TIMEOUT.as_nanos() <= ClientDeadline::LONGEST.as_nanos(),
+    "the default connection deadline follows the rule every configured deadline follows"
+);
 
 #[cfg(test)]
 #[cfg_attr(

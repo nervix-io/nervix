@@ -93,8 +93,7 @@ impl IngestorInput {
 
     /// Whether this input executes on every live cluster node rather than on one scheduled owner.
     pub fn executes_on_every_cluster_node(&self) -> bool {
-        self.entity_kind()
-            .capabilities()
+        crate::IngestorEntityCapabilities::of(self.entity_kind())
             .host
             .execution
             .is_every_node()
@@ -103,7 +102,9 @@ impl IngestorInput {
     /// Whether the messages this input delivers carry transport headers that `read_header` and
     /// `read_headers` can read.
     pub fn reads_headers(&self) -> bool {
-        self.entity_kind().reads_headers()
+        crate::IngestorEntityCapabilities::of(self.entity_kind())
+            .headers
+            .is_some()
     }
 
     /// The model this input references: the client or endpoint a transport reads through, or the
@@ -117,7 +118,9 @@ impl IngestorInput {
 
     /// The kind of the model [`Self::source_ref`] names.
     pub fn source_model_kind(&self) -> ModelKind {
-        self.entity_kind().capabilities().reference.model_kind()
+        crate::IngestorEntityCapabilities::of(self.entity_kind())
+            .reference
+            .model_kind()
     }
 
     /// The external transport this input reads. A client ingestor reads none.
@@ -235,8 +238,7 @@ impl IngestorInput {
         if self.rate_limits().is_empty() {
             return None;
         }
-        self.entity_kind()
-            .capabilities()
+        crate::IngestorEntityCapabilities::of(self.entity_kind())
             .rate_limit
             .refusal(self.entity_kind(), self.delivery_kind())
     }
