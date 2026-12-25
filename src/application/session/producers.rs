@@ -900,7 +900,11 @@ impl SessionShared {
         let parts = match SubmissionRowsParts::new(rows, *self.limits()) {
             Ok(parts) => parts,
             Err(error) => {
-                warn!(%request_id, %error, "invalid producer row outcomes");
+                warn!(
+                    %request_id,
+                    error = %format_args!("{error:#}"),
+                    "invalid producer row outcomes"
+                );
                 self.delivery.outbound.end(None);
                 return;
             }
