@@ -46,7 +46,7 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::{
-    tests::{at, tenant},
+    tests::{at, ordered, tenant},
     *,
 };
 use crate::{
@@ -123,6 +123,28 @@ pub(in crate::runtime) fn changed_epoch(
     to: ResolvedParametrizerPartitions,
 ) -> ParametrizerPartitionEpoch {
     ParametrizerPartitionEpoch::changed(Some(&first_epoch(from)), from, to)
+}
+
+/// Takes `owner` into the change of its parametrizer's partitions from `from` to `to`.
+pub(super) fn begin_transition(
+    runtime: &Runtime,
+    owner: &mut ParametrizerPartition,
+    from: ResolvedParametrizerPartitions,
+    to: ResolvedParametrizerPartitions,
+) {
+    let subject = owner.subject.clone();
+    owner.transition = Some(OwnerTransition::begin(
+        runtime,
+        &subject,
+        UnitPartitionTransition {
+            parametrizer: subject.parametrizer.clone(),
+            epoch: subject.epoch,
+            current: RelayPartitioning::of_partitions(to),
+            previous: RelayPartitioning::of_partitions(from),
+            unit: subject.unit,
+        },
+        &owner.registry,
+    ));
 }
 
 /// `default` in `epoch` of `by_tenant`, with every unit on the node under test: the parametrizer
@@ -300,7 +322,7 @@ impl Runtime {
             nonzero!(64usize),
             Duration::from_secs(3600),
             Vec::new(),
-            BranchRegistry::new(),
+            tenant_order(),
             CheckpointLineage::new(1).into(),
         );
         self.install_test_partition_service(subject, Some(registry), owner)
@@ -324,6 +346,7 @@ impl Runtime {
             None,
             former.scheduled_owner.clone(),
             former.partitioning,
+            tenant_order(),
             generation,
             Default::default(),
         );
@@ -331,6 +354,30 @@ impl Runtime {
         next.replace(1, branches);
         self.install_partition_service(&next.service);
         next
+    }
+}
+
+impl TestBranchPartition {
+    /// Has the owner on this node go on with `branches`, each in the lifetime it is given with, as
+    /// an owner does with what it stored, and gives this node's view the whole table.
+    pub(in crate::runtime) async fn restore(
+        &self,
+        branches: impl IntoIterator<Item = (BranchKey, u64)>,
+    ) {
+        let mut guard = self.service.owner.lock().await;
+        let owner = guard
+            .as_mut()
+            .expect("the test partition is owned by this node");
+        let mut version = owner.registry.version();
+        for (key, incarnation) in branches {
+            owner.restore_entry(ordered(&key), at(0), incarnation);
+            // The decision that began a lifetime gave it its number, so the owner decided at least
+            // that much.
+            version = version.max(incarnation);
+        }
+        owner.registry.set_version(version);
+        owner.table.version = version;
+        self.service.replace_from_owner(owner);
     }
 }
 
@@ -1023,8 +1070,7 @@ async fn an_owner_that_ended_its_transition_holds_nothing_for_a_late_claimant() 
             assert!(
                 owner
                     .table
-                    .branches
-                    .get(&kept)
+                    .entry(&kept)
                     .is_some_and(|entry| !entry.draining),
                 "a late claim drains nothing the owner placed"
             );
@@ -1676,8 +1722,8 @@ async fn a_smaller_share_removes_a_branch_once_its_former_partition_forgot_it() 
 
     let (settled, recent) = (tenant("settled"), tenant("recent"));
     node.owner(moving.claimant, |owner| {
-        owner.place(settled.clone(), at(3));
-        owner.place(recent.clone(), at(4));
+        owner.place(ordered(&settled), at(3));
+        owner.place(ordered(&recent), at(4));
         owner.limit = NonZeroUsize::MIN;
         let removal = owner
             .trim_to_limit(None)

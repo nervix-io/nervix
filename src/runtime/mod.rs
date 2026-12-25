@@ -217,10 +217,14 @@ mod branch_aggregated_state;
 mod branch_buffering;
 mod branch_checkpoint_catalog;
 mod branch_key;
+mod branch_key_order;
 mod branch_lifecycle_state;
 mod branch_listing;
 mod branch_lru_state;
 mod branch_runtime;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub mod branch_table_benchmark;
 mod capacity_attempt;
 mod claimed_lifecycle;
 mod client_emitter;
@@ -419,6 +423,7 @@ pub(crate) mod state_inspection_exchange;
 mod state_inspection_read;
 pub(crate) mod state_row_update;
 pub(crate) mod state_table_filter;
+pub(crate) mod state_table_read;
 mod swap_stops;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
@@ -432,6 +437,7 @@ mod signaling_protocols;
 mod state_assignment;
 pub(crate) mod state_change;
 mod state_checkpoint_transfer;
+mod state_count;
 pub(crate) mod state_memory;
 mod state_replication;
 mod state_snapshot_exchange;
@@ -471,6 +477,7 @@ use branch_buffering::{
     RuntimeWake, wait_for_branch_buffer_deadlines,
 };
 pub(crate) use branch_key::BranchScope;
+pub(crate) use branch_key_order::BranchKeyOrder;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_listing::{ContinuedCopy, ListConfirmation, ListedLifetime, UnitBranchLists};
 use branch_lru_state::{
@@ -639,8 +646,7 @@ pub(crate) use materialized_snapshot::{
     materialized_container_header, materialized_identity_section,
 };
 use materialized_snapshot::{
-    RelayContainerSource, RestoredMaterializedSnapshot, SealedContainerLayout, SealedGroupLayout,
-    SealedSource, empty_sealed_container, inspect_sealed_container,
+    RestoredMaterializedSnapshot, SealedSource, empty_sealed_container, inspect_sealed_container,
 };
 use materialized_state::{
     MaterializedRelaySnapshotInstaller, MaterializedRelayStateAssignment,
@@ -671,7 +677,7 @@ use planning::{
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,
 };
 use processor_branch_restore::{
-    PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, report_lost_copies,
+    PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, UnitRestore, report_lost_copies,
 };
 use processor_branch_task::{
     PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchHandoff,
@@ -691,13 +697,11 @@ use processor_output::{
 };
 use processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches};
 pub(crate) use processor_state_inspection::{
-    BranchStateReadError, PageReply, ProcessorStatePageBounds, ProcessorStatePageError,
-    ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateSectionColumns,
-    ProcessorStateSelection, ProcessorStateTableFilter, ReplyMemory,
+    BranchStateReadError, ProcessorStatePageError, ProcessorStateTableFilter,
 };
 use processor_state_inspection::{
-    BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
-    RouteFlush, SelectedStateBranches, answer_branch_state,
+    HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView, RouteFlush, SelectedStateBranch,
+    answer_branch_state,
 };
 use processor_template::{
     MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
@@ -1178,11 +1182,7 @@ pub(crate) use remote_dispatch::trace_relay_admission_step;
 pub(crate) use runtime_settings::RuntimeEnvironment;
 pub use runtime_settings::{RestoreStagingMaxBytes, RuntimeSettings, StateSnapshotInterval};
 use state_assignment::{CheckpointOwners, ScheduledStateAssignment, SharedStateAssignment};
-pub(crate) use state_inspection_read::{
-    MaterializedInspectionPage, MaterializedPageBounds, MaterializedPageQuery,
-    MaterializedPageReply, MaterializedStateCapture, MaterializedStateTableFilter,
-    StatePageReadError,
-};
+pub(crate) use state_inspection_read::StateCountError;
 pub(crate) use state_replication::StateSyncAck;
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};
 pub(crate) use state_store::{

@@ -102,7 +102,7 @@ pub(super) fn processor_reset_targets(
     let Some(view) = published_view else {
         return Ok(targets);
     };
-    for branch in view.branches.keys() {
+    for (branch, _) in view.branches.iter() {
         if !scope.contains(Some(&branch.fingerprint())) {
             continue;
         }

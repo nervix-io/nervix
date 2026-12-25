@@ -19,7 +19,6 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use nervix_branches::BranchRegistry;
 use nervix_interconnect::{ReleasedBranch, ReleasedCheckpoint, ReleasedKey};
 use nervix_models::{
     CheckpointLineage, CoordinationIdentity, EntityGateTargets, ResourceName, WasmProcessorLimits,
@@ -30,7 +29,6 @@ use super::*;
 use crate::runtime::{
     RelayBoundaryFanout, RuntimeStateStore,
     installed_revision_fixtures::{replace_test_domain_revision, set_test_guest_generations},
-    parametrizer_partition::ParametrizerPartition,
     state_checkpoint_transfer::envelope_of,
     test_fixtures::{
         counting_guest::compiled_wasm_guest, node_worker_stack::on_a_node_worker_stack,
@@ -592,7 +590,10 @@ async fn counting(
     };
     fixture.template.processors = [(fixture.processor.clone(), counter)].into_iter().collect();
     let partition = unit.decide_partition();
-    own(&partition, branches).await;
+    let restored = branches
+        .iter()
+        .map(|&(name, incarnation)| (tenant(name), incarnation));
+    partition.restore(restored).await;
     unit.fixture
         .publish_relay_schemas(&unit.runtime, &unit.domain);
     unit.runtime.inner.relay_boundary_fanouts.insert(
@@ -606,29 +607,6 @@ async fn counting(
     publish_generations(&unit, generations);
     install_generations(&unit, generations);
     (unit, partition)
-}
-
-/// Has the unit's node own `partition` with `branches`, each in the lifetime it is given with, and
-/// publishes the partition's table.
-async fn own(partition: &TestBranchPartition, branches: &[(&str, u64)]) {
-    let mut registry = BranchRegistry::new();
-    let mut table = Vec::with_capacity(branches.len());
-    for &(name, incarnation) in branches {
-        let key = tenant(name);
-        let appeared = Timestamp::from_unix_nanos(1_000);
-        registry.insert_external_changed(key.clone(), appeared, incarnation, ());
-        table.push((key, incarnation));
-    }
-    partition.replace(registry.version(), table);
-    let owner = ParametrizerPartition::new(
-        partition.service.subject.clone(),
-        nonzero_ext::nonzero!(64usize),
-        Duration::from_secs(3_600),
-        Vec::new(),
-        registry,
-        CheckpointLineage::new(1).into(),
-    );
-    *partition.service.owner.lock().await = Some(owner);
 }
 
 /// Publishes the state identity of `unit`, whose guest state is in `generations`, on its node, as

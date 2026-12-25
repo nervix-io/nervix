@@ -33,7 +33,8 @@ use nervix_primitives::{
 use nonzero_ext::nonzero;
 
 use super::{
-    tests::{at, tenant},
+    linked_branches::LinkedBranches,
+    tests::{at, ordered, tenant},
     *,
 };
 use crate::{
@@ -83,10 +84,9 @@ fn partition() -> BranchPartitionSubject {
     }
 }
 
-/// `default` with `by_tenant` on the owning node, which keeps two branches in one partition, and
-/// with a relay of its branches on the following node.
-fn scheduled() -> ScheduledDomain {
-    let key = CreateSchema {
+/// The key of the partition's branches.
+fn tenant_key() -> CreateSchema {
+    CreateSchema {
         labels: Default::default(),
         name: named("tenant_key"),
         fields: vec![SchemaField {
@@ -95,13 +95,42 @@ fn scheduled() -> ScheduledDomain {
             optional: false,
             sensitive: false,
         }],
-    };
-    let fingerprint = SchemaFingerprint::from_digest([1; 32]);
-    let parametrization = Some(ResolvedParametrization::parametrized(
+    }
+}
+
+fn parametrized_by_tenant() -> Option<ResolvedParametrization> {
+    Some(ResolvedParametrization::parametrized(
         by_tenant(),
-        key.clone(),
+        tenant_key(),
         ResolvedParametrizerPartitions::ONE,
-    ));
+    ))
+}
+
+fn fingerprint() -> SchemaFingerprint {
+    SchemaFingerprint::from_digest([1; 32])
+}
+
+/// A relay of the partition's branches, on the following node.
+pub(in crate::runtime) fn followed_relay() -> NodeSchedule {
+    NodeSchedule::new(
+        Model::Relay(CreateRelay {
+            labels: Default::default(),
+            name: named("tenant_events"),
+            schema: named("event"),
+            buffer: nonzero!(2usize),
+            parametrization: RelayParametrization::parametrized_by(by_tenant()),
+            materialized_state: None,
+        }),
+        fingerprint(),
+    )
+    .with_resolved_parametrization(parametrized_by_tenant())
+    .placed_on(Some(following()), vec![following()])
+}
+
+/// `default` with `by_tenant` on the owning node, which keeps two branches in one partition, and
+/// with a relay of its branches on the following node.
+fn scheduled() -> ScheduledDomain {
+    let key = tenant_key();
     let parametrizer = NodeSchedule::new(
         Model::Parametrizer(CreateParametrizer {
             labels: Default::default(),
@@ -111,32 +140,19 @@ fn scheduled() -> ScheduledDomain {
             partitions: ParametrizerPartitions::Direct(nonzero!(1u16)),
             max_branches: nonzero!(2u64),
         }),
-        fingerprint,
+        fingerprint(),
     )
-    .with_resolved_parametrization(parametrization.clone())
+    .with_resolved_parametrization(parametrized_by_tenant())
     .placed_on(Some(owning()), vec![owning()]);
-    let events = NodeSchedule::new(
-        Model::Relay(CreateRelay {
-            labels: Default::default(),
-            name: named("tenant_events"),
-            schema: named("event"),
-            buffer: nonzero!(2usize),
-            parametrization: RelayParametrization::parametrized_by(by_tenant()),
-            materialized_state: None,
-        }),
-        fingerprint,
-    )
-    .with_resolved_parametrization(parametrization)
-    .placed_on(Some(following()), vec![following()]);
     let mut nodes = test_event_relays(&[]);
-    nodes.push(NodeSchedule::new(Model::Schema(key), fingerprint));
+    nodes.push(NodeSchedule::new(Model::Schema(key), fingerprint()));
     nodes.push(parametrizer);
-    nodes.push(events);
+    nodes.push(followed_relay());
     ScheduledDomain::new(domain("default"), nodes, Vec::new())
 }
 
 /// The incarnation of each tenant's branch in `branches`.
-fn incarnations(branches: &BranchMap) -> BTreeMap<&'static str, u64> {
+fn incarnations(branches: &LinkedBranches) -> BTreeMap<&'static str, u64> {
     let mut held = BTreeMap::new();
     for name in TENANTS {
         if let Some(entry) = branches.get(&tenant(name)) {
@@ -338,9 +354,25 @@ impl OwnerAndFollower {
         );
     }
 
+    /// The follower's node begins to follow the partition anew, as one does that a unit has just
+    /// moved to. It knows none of the partition's branches then, and nobody tells the owner.
+    pub(in crate::runtime) fn follower_begins_anew(&self) {
+        let runtime = &self.follower.runtime;
+        runtime.install_partition_service(&ParametrizerPartitionService::new(
+            partition(),
+            None,
+            owning(),
+            RelayPartitioning::Whole,
+            tenant_order(),
+            self.follower.service().generation,
+            OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&partition())),
+        ));
+        assert!(self.followed().is_empty());
+    }
+
     /// Asks the owner for the branch of a first record of tenant `name`, as an entry point of its
     /// node does.
-    pub(super) async fn place(&self, name: &str, accepted_at: i64) {
+    pub(in crate::runtime) async fn place(&self, name: &str, accepted_at: i64) {
         self.owner
             .runtime
             .place_entrypoint_branch(
@@ -395,7 +427,7 @@ impl OwnerAndFollower {
             limit,
             ttl,
             vec![following()],
-            BranchRegistry::new(),
+            tenant_order(),
             nervix_models::CheckpointLineage::new(1).into(),
         );
         for BranchSnapshotEntry {
@@ -404,7 +436,7 @@ impl OwnerAndFollower {
             incarnation,
         } in checkpoint.entries
         {
-            owner.restore_entry(key, last_ingestion, incarnation);
+            owner.restore_entry(ordered(&key), last_ingestion, incarnation);
         }
         owner.registry.set_version(checkpoint.version);
         owner.table.version = checkpoint.version;
@@ -414,6 +446,7 @@ impl OwnerAndFollower {
             Some(owner),
             owning(),
             RelayPartitioning::Whole,
+            tenant_order(),
             self.owner.service().generation,
             OwnershipHandoffFreezeState::of_unit(runtime, partition_key(&partition())),
         ));
@@ -430,7 +463,7 @@ impl OwnerAndFollower {
         incarnations(&self.follower.service().view.load().branches)
     }
 
-    pub(super) async fn assert_follower_knows_what_was_decided(&self) {
+    pub(in crate::runtime) async fn assert_follower_knows_what_was_decided(&self) {
         assert_eq!(
             self.followed(),
             self.decided().await,

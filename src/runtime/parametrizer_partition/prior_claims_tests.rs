@@ -356,6 +356,7 @@ async fn nobody_waits_for_the_word_of_an_owner_the_node_no_longer_follows() {
         None,
         named("node-3"),
         RelayPartitioning::Whole,
+        tenant_order(),
         2,
         Default::default(),
     );
