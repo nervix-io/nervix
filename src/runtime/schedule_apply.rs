@@ -449,7 +449,8 @@ impl Runtime {
             if let ScheduleDeltaApplication::RebuildRequired = delta_application {
                 Box::pin(self.rebuild_domain_in_pass(pass, domain, Some(revision.clone()))).await?;
             }
-            self.retire_unassigned_ingestors(domain, pass.local_node_id);
+            self.retire_unassigned_ingestors(domain, pass.local_node_id)
+                .await;
         }
         if let nervix_models::DomainStatus::Running | nervix_models::DomainStatus::Stopping =
             domain_status
