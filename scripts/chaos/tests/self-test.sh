@@ -637,8 +637,8 @@ done
 # Every tool image a run starts is pinned in tool-images.sh by a registry-qualified digest.
 qualified_digest_reference='^[a-z0-9-]+(\.[a-z0-9-]+)+(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[a-f0-9]{64}$'
 mapfile -t pinned_image_variables < <(compgen -v chaos_ | grep -E '^chaos_[a-z_]+_image$' | LC_ALL=C sort)
-[[ "${pinned_image_variables[*]}" == 'chaos_aws_cli_image chaos_iceberg_catalog_image chaos_kafka_image chaos_kcat_image chaos_mosquitto_image chaos_nettools_image chaos_object_store_image chaos_postgres_image chaos_probe_image chaos_pumba_image chaos_python_image chaos_storage_image' ]] \
-    || fail "tool-images.sh does not pin exactly the AWS CLI, Iceberg catalog, Kafka, kcat, Mosquitto, nettools, object store, PostgreSQL, probe, Pumba, Python and storage images: ${pinned_image_variables[*]}"
+[[ "${pinned_image_variables[*]}" == 'chaos_aws_cli_image chaos_iceberg_catalog_image chaos_kafka_image chaos_kcat_image chaos_mosquitto_image chaos_name_server_image chaos_nettools_image chaos_object_store_image chaos_postgres_image chaos_probe_image chaos_pumba_image chaos_python_image chaos_storage_image' ]] \
+    || fail "tool-images.sh does not pin exactly the AWS CLI, Iceberg catalog, Kafka, kcat, Mosquitto, name server, nettools, object store, PostgreSQL, probe, Pumba, Python and storage images: ${pinned_image_variables[*]}"
 for pinned_image_variable in "${pinned_image_variables[@]}"; do
     [[ "${!pinned_image_variable}" =~ ${qualified_digest_reference} ]] \
         || fail "${pinned_image_variable} is not a registry-qualified digest reference: ${!pinned_image_variable}"
@@ -1083,6 +1083,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/docker-events-self-test.sh"
 "${script_dir}/recovery-self-test.sh"
 "${script_dir}/node-settings-self-test.sh"
+"${script_dir}/name-server-self-test.sh"
 "${script_dir}/credential-renewal-self-test.sh"
 "${script_dir}/stateful-self-test.sh"
 "${script_dir}/database-failure-self-test.sh"
@@ -1105,11 +1106,14 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/wasm-replica-loss-self-test.sh"
 "${script_dir}/wasm-reset-owner-loss-self-test.sh"
 "${script_dir}/replaced-owner-self-test.sh"
+"${script_dir}/returned-replica-self-test.sh"
 "${script_dir}/replaced-state-self-test.sh"
 "${script_dir}/held-rows-self-test.sh"
 "${script_dir}/relocated-chain-self-test.sh"
 "${script_dir}/observed-handoff-self-test.sh"
 "${script_dir}/moved-partition-self-test.sh"
+"${script_dir}/moved-rows-self-test.sh"
+"${script_dir}/interrupted-copy-self-test.sh"
 "${script_dir}/traded-keys-self-test.sh"
 "${script_dir}/new-keys-self-test.sh"
 "${script_dir}/backup-moving-keys-self-test.sh"
@@ -1124,6 +1128,7 @@ printf 'chaos harness self-test passed\n'
 "${script_dir}/kept-records-self-test.sh"
 "${script_dir}/crowded-relays-self-test.sh"
 "${script_dir}/many-rows-self-test.sh"
+"${script_dir}/crowded-links-self-test.sh"
 "${script_dir}/hostname-handover-self-test.sh"
 "${script_dir}/backup-fault-self-test.sh"
 "${script_dir}/restore-self-test.sh"

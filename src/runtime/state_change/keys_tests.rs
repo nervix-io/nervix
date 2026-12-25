@@ -46,6 +46,7 @@ use crate::{
         BranchTemplate, DeduplicatorKey, DomainRoutingSnapshot, EntityGateLease,
         EntityGateOperationError, ProcessorParts, RelayBoundaryFanout, ReorderKeyPart,
         ReplicatedDeduplicatorState, Runtime, RuntimeStateKind,
+        branch_listing::ListConfirmation,
         entity_gate::OwnershipHandoffFreezeWatch,
         parametrizer_partition::{TestBranchPartition, test_table_view},
         processor_branch_task::ProcessorBranchTask,
@@ -80,6 +81,7 @@ struct PlayedSupervisor {
     parts: ProcessorParts,
     /// The partition that decides about the unit's branches.
     partition: TestBranchPartition,
+    confirmation: ListConfirmation,
     reads: mpsc::Receiver<ProcessorUnitRead>,
     /// Tells the page that the supervisor's task ended, once the test drops the supervisor.
     _running: DropGuard,
@@ -146,6 +148,7 @@ impl PlayedSupervisor {
             parts: &self.parts,
             restoring: false,
             building: None,
+            confirmation: &self.confirmation,
             moves: None,
         }
     }
@@ -219,6 +222,7 @@ impl PlayedUnit {
                 domain,
                 template,
                 partition,
+                confirmation: ListConfirmation::without_restored_branches(),
                 reads: supervised,
                 _running: running,
             },

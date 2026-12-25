@@ -13,10 +13,9 @@ use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-    CorrelatorMatchPolicy, FieldName, FieldPath, InferencerExecutionMode,
-    InferencerTensorDeclaration, MessageErrorClass, MessageErrorOperation, ModelKind, ModelName,
-    NodeUnitRef, ParametrizerName, RaisedMessageError, RelayName, ResourceName, RouteConstruction,
-    Timestamp, UnitKind, i256,
+    CorrelatorMatchPolicy, FieldName, InferencerExecutionMode, InferencerTensorDeclaration,
+    MessageErrorClass, MessageErrorOperation, ModelKind, ModelName, NodeUnitRef, ParametrizerName,
+    RaisedMessageError, RelayName, ResourceName, RouteConstruction, Timestamp, UnitKind, i256,
 };
 use nervix_primitives::sync::{Arc, StdArc};
 use nervix_roto::UdfExecutor;
@@ -30,7 +29,6 @@ use nervix_vm::{
 };
 use nervix_wasm::CompiledWasmProcessor;
 use ordered_float::OrderedFloat;
-use sorted_vec::SortedSet;
 
 use super::{
     BranchBufferDeadline, BranchBufferTimer, BranchBufferTimingResult, BranchKey, BranchRuntime,
@@ -340,11 +338,11 @@ pub(super) enum RelayProcessorOperationTemplate {
         output_routes: RelayProcessorOutputsTemplate,
         left_relays: Vec<RelayName>,
         right_relays: Vec<RelayName>,
-        correlate_where: nervix_models::Expression,
+        correlate_by: crate::registry::CorrelationKeyPlan,
         match_policy: CorrelatorMatchPolicy,
         max_time: Duration,
         timeout_policy: CorrelationTimeoutPolicy,
-        compiled_where_program: Option<CompiledCorrelatorWhereProgram>,
+        compiled_key_programs: Option<CompiledCorrelatorKeyPrograms>,
         compiled_output_programs: Vec<Option<CompiledCorrelatorOutputProgram>>,
     },
     Junction {
@@ -459,13 +457,15 @@ pub(super) enum RelayProcessorOperationNode {
         output_routes: RelayProcessorOutputsNode,
         left_relays: Vec<RelayName>,
         right_relays: Vec<RelayName>,
-        correlate_where: nervix_models::Expression,
+        correlate_by: crate::registry::CorrelationKeyPlan,
         match_policy: CorrelatorMatchPolicy,
         max_time: Duration,
         timeout_policy: CorrelationTimeoutPolicy,
-        compiled_where_program: Option<Box<CompiledCorrelatorWhereProgram>>,
+        compiled_key_programs: Option<Box<CompiledCorrelatorKeyPrograms>>,
         compiled_output_programs: Vec<Option<Box<CompiledCorrelatorOutputProgram>>>,
-        state: CorrelatorBranchState,
+        /// Behind its own allocation, as the index of waiting records by key is much larger than
+        /// what any other kind keeps inline.
+        state: Box<CorrelatorBranchState>,
     },
     Junction {
         output_routes: RelayProcessorOutputsNode,
@@ -534,12 +534,11 @@ pub(super) enum ProcessorCompileError {
     DeduplicatorWithoutKeys { processor: ModelName },
     #[error("deduplicator '{}' DEDUPLICATE ON program is invalid", .processor.as_str())]
     DeduplicatorKeyProgram { processor: ModelName },
-    #[error("correlator '{}' CORRELATE WHERE is invalid", .processor.as_str())]
-    CorrelateWhereInvalid { processor: ModelName },
-    #[error("correlator '{}' requires both LEFT and RIGHT inputs", .processor.as_str())]
-    CorrelatorSides { processor: ModelName },
-    #[error("correlator '{}' CORRELATE WHERE compile failed", .processor.as_str())]
-    CorrelateWhereCompile { processor: ModelName },
+    #[error("correlator '{}' CORRELATE BY {side} program is invalid", .processor.as_str())]
+    CorrelatorKeyProgram {
+        processor: ModelName,
+        side: nervix_models::CorrelatorSide,
+    },
     #[error(
         "correlator '{}' TO output '{}' is invalid",
         .processor.as_str(),
@@ -978,14 +977,33 @@ pub(super) struct CompiledReordererProgram {
     pub(super) part_errors: KeyPartErrors,
 }
 
-/// A correlator's compiled `CORRELATE WHERE`, with what a comparison it cannot compute reports.
+/// The key one side of a correlator constructs for the records that arrive on it: the program that
+/// computes the key's fields in schema order, and what each written assignment reports when it
+/// cannot be computed for a record.
 #[derive(Debug, Clone)]
-pub(super) struct CompiledCorrelatorWhereProgram {
-    /// The correlator that compares, which a failed comparison names.
-    pub(super) processor: ModelName,
+pub(super) struct CompiledCorrelatorKeyProgram {
     pub(super) program: Arc<VmCompiledProgram>,
-    /// The `left` and `right` fields `CORRELATE WHERE` reads, which a failed comparison names.
-    pub(super) fields: SortedSet<FieldPath>,
+    pub(super) key_count: usize,
+    pub(super) part_errors: KeyPartErrors,
+}
+
+/// A correlator's compiled `CORRELATE BY`: the key program of each side.
+#[derive(Debug, Clone)]
+pub(super) struct CompiledCorrelatorKeyPrograms {
+    pub(super) left: CompiledCorrelatorKeyProgram,
+    pub(super) right: CompiledCorrelatorKeyProgram,
+}
+
+impl CompiledCorrelatorKeyPrograms {
+    pub(super) fn side(
+        &self,
+        side: nervix_models::CorrelatorSide,
+    ) -> &CompiledCorrelatorKeyProgram {
+        match side {
+            nervix_models::CorrelatorSide::Left => &self.left,
+            nervix_models::CorrelatorSide::Right => &self.right,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

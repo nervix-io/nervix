@@ -5,10 +5,11 @@
 //! - **Owns.** The crash invariants of a claim, one for each of its units. The claimant's: whenever
 //!   the claims bring their keys' state and whenever the saves of the unit's lifecycle start and
 //!   end, a claimed key's input runs, and its holder is asked to forget it, only once a stored
-//!   lifecycle names the key. Every claim settles, and its input runs once and in arrival order.
-//!   The holder's: whenever it is asked to forget keys and whenever its lifecycle is stored, a
-//!   forget is confirmed, and its key leaves the published holdings, only once the stored lifecycle
-//!   no longer names the key. Every forget is confirmed.
+//!   lifecycle names the key. Every claim settles, and its input runs once and in arrival order. The
+//!   same holds for a key its holder offers: the holder is told to forget it only once a stored
+//!   lifecycle names it. The holder's: whenever it is asked to forget keys and whenever its
+//!   lifecycle is stored, a forget is confirmed, and its key leaves the published holdings, only
+//!   once the stored lifecycle no longer names the key. Every forget is confirmed.
 //! - **Depends on.** The production partition moves, claim accounting, published holdings and
 //!   lifecycle save, the node's answer to a claimant's requests, and the server Shuttle runner.
 //! - **Must not know.** How a holder stops a key's running branch or describes its state, or how
@@ -26,7 +27,8 @@ use std::{
 
 use meticulous::ResultExt as _;
 use nervix_interconnect::{
-    PartitionCatalogKey, PartitionTransitionAnswer, PartitionTransitionRequest,
+    PartitionCatalogKey, PartitionKeyOfferEnd, PartitionTransitionAnswer,
+    PartitionTransitionRequest,
 };
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
@@ -43,6 +45,7 @@ use crate::{
     runtime::{
         DomainRoutingSnapshot, NodeQuiesceWorkGuard, RelayPartitioning, RelayRecordBatch,
         ScheduledStateAssignment, ScheduledStateIdentity,
+        processor_branch_task::shutdown_all_processor_branches,
         test_fixtures::{
             domain, holder_start, install_test_domain_revision, install_unpaced_test_domain,
             junction_branch_template, named, place_test_units, scheduled_unit_without_reads,
@@ -200,6 +203,33 @@ impl ClaimantUnit {
 
     /// Hands the unit a row of `key` that holds `value`, which has to wait for the key's claim.
     fn park(&mut self, key: &BranchKey, value: i64) {
+        assert!(
+            !self.admits(key, value),
+            "an input ran before a stored lifecycle named its key"
+        );
+    }
+
+    /// Hands the unit the only row of `key`, and returns whether it runs now rather than waits.
+    fn admits_at_once(&mut self, key: &BranchKey) -> bool {
+        self.admits(key, 1)
+    }
+
+    /// Hands the unit an offer of a key, as its loop does while nothing else changes its branches.
+    fn take_offer(&mut self, offered: OfferedKey) {
+        let counters = self
+            .context
+            .runtime_handle
+            .unit_quiesce_counters(&self.context.domain, self.template.owner.clone());
+        self.moves.take_offer(
+            &self.context,
+            &self.template,
+            &self.instances,
+            offered,
+            NodeQuiesceWorkGuard::begin(counters),
+        );
+    }
+
+    fn admits(&mut self, key: &BranchKey, value: i64) -> bool {
         let runtime = &self.context.runtime_handle;
         let batch = RelayRecordBatch::single(
             test_schema(&[("value", ParseAsType::I64)]),
@@ -222,10 +252,7 @@ impl ClaimantUnit {
             &self.instances,
             input,
         );
-        assert!(
-            admitted.is_none(),
-            "an input ran before a stored lifecycle named its key"
-        );
+        admitted.is_some()
     }
 
     /// Starts the save the installed claims wait for, as each pass of the unit's loop does.
@@ -256,9 +283,21 @@ impl ClaimantUnit {
     }
 
     async fn progress(&mut self, progress: ClaimProgress) {
-        let outcome =
-            self.moves
-                .progress(&self.context, &self.template, &mut self.instances, progress);
+        if let Some(key) = self.install(progress).await {
+            // The key's next row finds its branch running, and waits all the same.
+            self.park(&key, 2);
+        }
+    }
+
+    /// Takes `progress`, and returns the key whose branch it installed.
+    async fn install(&mut self, progress: ClaimProgress) -> Option<BranchKey> {
+        let outcome = self.moves.progress(
+            &self.context,
+            &self.template,
+            &mut self.instances,
+            &ListConfirmation::without_restored_branches(),
+            progress,
+        );
         for input in outcome.released {
             let key = input.batch.key.clone().assured("every model row has a key");
             assert!(
@@ -275,19 +314,21 @@ impl ClaimantUnit {
             };
             self.ran.entry(key.fingerprint()).or_default().push(value);
         }
-        if let Some(install) = outcome.install {
-            let key = install.key.clone();
-            let built = install.begin(&self.context, &self.template).outcome().await;
-            let released = self.moves.finish_install(
-                &self.context,
-                &self.template,
-                &mut self.instances,
-                install,
-                built,
-            );
-            assert!(released.is_empty());
-            // The key's next row finds its branch running, and waits all the same.
-            self.park(&key, 2);
+        match outcome.install {
+            None => None,
+            Some(install) => {
+                let key = install.key.clone();
+                let built = install.begin(&self.context, &self.template).outcome().await;
+                let released = self.moves.finish_install(
+                    &self.context,
+                    &self.template,
+                    &mut self.instances,
+                    install,
+                    built,
+                );
+                assert!(released.is_empty());
+                Some(key)
+            }
         }
     }
 }
@@ -325,6 +366,7 @@ fn claims_racing_the_saves_of_their_lifecycle() {
                                 incarnation,
                                 last_activity: Timestamp::from_unix_nanos(1_000),
                             }),
+                            offer: None,
                         },
                     ))
                     .await
@@ -375,7 +417,158 @@ fn claims_racing_the_saves_of_their_lifecycle() {
                 "a claimed key's input did not run once and in arrival order"
             );
         }
+
+        if unit.save.runs() {
+            let saved = unit.save.until_ended().await;
+            unit.saved(saved);
+        }
+        // Join the branches while Shuttle can still schedule the tasks that share their locks.
+        shutdown_all_processor_branches(
+            &unit.context.runtime_handle,
+            &unit.context.domain,
+            &unit.template.owner.node.identifier,
+            unit.template.parametrizer.as_ref(),
+            &mut unit.instances,
+        )
+        .await;
     });
+}
+
+/// A holder offers a key twice, as one round of offers and the next do, while a record of the key
+/// arrives at any moment and the unit's lifecycle is saved at any moment. The unit's loop is the
+/// only place that installs a claim, starts a save or takes its end.
+fn an_offered_key_racing_its_record_and_the_save_of_its_lifecycle() {
+    shuttle::future::block_on(async {
+        let (commands, mut reports) = mpsc::channel(4);
+        let mut unit = ClaimantUnit::new(commands.clone());
+        let key = tenant("beta");
+        let transition = unit
+            .template
+            .partition_transition
+            .clone()
+            .assured("the model unit is in a transition");
+        let partition = unit
+            .context
+            .runtime_handle
+            .install_test_branch_partition_of_epoch(
+                &unit.context.domain,
+                &transition.parametrizer,
+                CLAIMANT,
+                transition.epoch,
+                named("node-1"),
+            );
+        partition.replace(1, [(key.clone(), 1)]);
+
+        let (told, mut ended) = mpsc::channel(1);
+        let offers = commands.clone();
+        let offered = key.clone();
+        nervix_primitives::task::spawn(async move {
+            // Each answer other than a forget has the holder offer the key again.
+            loop {
+                let (end, answer) = nervix_primitives::sync::oneshot::channel();
+                offers
+                    .send(ProcessorNodeCommand::PartitionOffer(OfferedKey {
+                        epoch: transition.epoch,
+                        key: offered.clone(),
+                        holder: HOLDER,
+                        end,
+                    }))
+                    .await
+                    .assured("the unit receives until its holder was told to forget the key");
+                let answer = answer
+                    .await
+                    .assured("the unit answers every offer it takes");
+                if answer == PartitionKeyOfferEnd::Forget {
+                    break;
+                }
+            }
+            told.send(()).await.assured("the unit waits for the forget");
+        });
+        let (record, mut records) = mpsc::channel(1);
+        nervix_primitives::task::spawn(async move {
+            nervix_primitives::task::yield_now().await;
+            record.send(()).await.assured("the unit takes the record");
+        });
+
+        let mut arrived = false;
+        let mut told_to_forget = false;
+        let mut runs_at_once = false;
+        while !told_to_forget || !arrived || !(runs_at_once || !unit.ran.is_empty()) {
+            unit.store_owed();
+            let report = nervix_primitives::select! {
+                biased;
+                saved = unit.save.until_ended(), if unit.save.runs() => {
+                    unit.saved(saved);
+                    continue;
+                }
+                Some(()) = ended.recv(), if !told_to_forget => {
+                    assert!(
+                        unit.stored.contains(&key.fingerprint()),
+                        "a holder was told to forget a key that no stored lifecycle named"
+                    );
+                    told_to_forget = true;
+                    continue;
+                }
+                Some(()) = records.recv(), if !arrived => {
+                    arrived = true;
+                    runs_at_once = unit.admits_at_once(&key);
+                    assert!(
+                        !runs_at_once || unit.stored.contains(&key.fingerprint()),
+                        "a moved key's record ran before a stored lifecycle named the key"
+                    );
+                    continue;
+                }
+                report = reports.recv() => report,
+            };
+            match report {
+                Some(ProcessorNodeCommand::PartitionOffer(offered)) => unit.take_offer(offered),
+                // The model answers the claim the unit's task sent to a holder it does not run.
+                Some(ProcessorNodeCommand::PartitionClaim(ClaimProgress::Claimed {
+                    key,
+                    result: Err(_),
+                    offer,
+                })) => {
+                    unit.install(ClaimProgress::Claimed {
+                        key,
+                        result: Ok(ClaimedKey::Installed {
+                            origin: ClaimOrigin {
+                                holder: HOLDER,
+                                start: holder_start(1),
+                            },
+                            incarnation: 1,
+                            last_activity: Timestamp::from_unix_nanos(1_000),
+                        }),
+                        offer,
+                    })
+                    .await;
+                }
+                // The stored lifecycle named the key before its holder was asked, and an offer
+                // that comes later is told the same.
+                Some(ProcessorNodeCommand::PartitionClaim(ClaimProgress::Forgotten { .. })) => {
+                    assert!(unit.stored.contains(&key.fingerprint()));
+                }
+                // The record finds the catalog unread, or a failed read of it.
+                Some(ProcessorNodeCommand::PartitionClaim(ClaimProgress::CatalogRead(_))) => {
+                    unit.progress(ClaimProgress::CatalogRead(Ok(ReadCatalog::naming([
+                        CatalogedKey {
+                            key: key.clone(),
+                            holder: HOLDER,
+                        },
+                    ]))))
+                    .await;
+                }
+                Some(ProcessorNodeCommand::PartitionClaim(progress)) => {
+                    unit.progress(progress).await;
+                }
+                _ => panic!("the model sends the unit only offers and reports"),
+            }
+        }
+    });
+}
+
+#[test]
+fn shuttle_an_offered_keys_holder_forgets_it_only_after_a_stored_lifecycle_names_it() {
+    check_interleavings(an_offered_key_racing_its_record_and_the_save_of_its_lifecycle);
 }
 
 #[test]

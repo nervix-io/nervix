@@ -40,7 +40,9 @@ use super::{
     RuntimeAdmission,
     tests::{admitted_state, revision_its_models_name},
 };
-use crate::runtime::{RecordInMotion, Runtime, RuntimeStopStep, let_the_raced_work_go_on};
+use crate::runtime::{
+    DomainsElsewhere, RecordInMotion, Runtime, RuntimeStopStep, let_the_raced_work_go_on,
+};
 
 const MODEL_TASKS_JOIN: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
@@ -208,7 +210,7 @@ fn installations_racing_the_save_of_a_stopping_node() {
             let runtime = runtime.clone();
             let drain_support = drain_support.clone();
             async move {
-                let save = runtime.begin_local_save();
+                let save = runtime.begin_local_save(DomainsElsewhere::Every);
                 admission
                     .save_ending_installations(save, &drain_support)
                     .await;

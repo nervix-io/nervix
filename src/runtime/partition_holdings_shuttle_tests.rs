@@ -1,4 +1,5 @@
-//! The registry of each unit's published partition holdings, explored under Shuttle.
+//! The registry of each unit's published partition holdings, and the turn claimants take to ask a
+//! processor unit for a step, explored under Shuttle.
 //!
 //! Layer: test harness.
 //! - **Owns.** The succession invariant of one unit's holdings: an owner that ends withdraws only its
@@ -7,9 +8,10 @@
 //!   question about a node's units: it ends once every asked unit settles, whatever the order of the
 //!   units' publications, and a withdrawn question leaves nothing registered. The fence a state
 //!   read takes from those holdings: a read racing one key's claim answers the key once or is
-//!   refused.
-//! - **Depends on.** The production holdings registry, its moves fence and the server Shuttle
-//!   runner.
+//!   refused. The turn's bound: however many claimants ask a unit for a step, at most two steps the
+//!   unit has yet to take go before another command that waits, and every claimant is answered.
+//! - **Depends on.** The production holdings registry, its moves fence, the production way to a
+//!   holding processor unit and the server Shuttle runner.
 //! - **Must not know.** How a unit parks input, moves state or answers a claimant.
 
 #![cfg_attr(
@@ -18,6 +20,7 @@
 )]
 
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_interconnect::{PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime};
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{
     CheckpointLineage, DomainName, DomainNodeRef, DomainNodeUnitRef, ModelKind, ModelName,
@@ -25,14 +28,19 @@ use nervix_models::{
 };
 use nervix_primitives::sync::{
     CancellationToken, StdArc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc,
 };
+use nervix_recovery::NoReceiver as _;
 
 use super::{
-    HolderStart, KeyPartitionTarget, MisplacedKey, MisplacedKeys, PartitionHoldingsRegistry,
-    UnitHoldings, UnitMovesFence,
+    ClaimStepTurn, HolderStart, HolderStep, KeyPartitionTarget, MisplacedKey, MisplacedKeys,
+    PartitionHoldingsRegistry, ProcessorHolder, ProcessorNodeCommand, UnitHoldings, UnitMovesFence,
 };
-use crate::{runtime::BranchKey, runtime_schema::RuntimeValue};
+use crate::{
+    runtime::{BranchKey, relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY},
+    runtime_schema::RuntimeValue,
+};
 
 const MODEL_TASK_JOINS: &str =
     "Shuttle fails the whole execution when a model task panics, so no join observes one";
@@ -373,6 +381,94 @@ fn a_read_racing_a_claim(claimant_first: bool) {
     });
 }
 
+/// Claimants ask one processor unit for a step while another command comes. Whatever the order, at
+/// most two steps the unit has yet to take go before the command once it waits for its place, and
+/// the unit answers every claimant.
+fn a_command_waiting_behind_two_claimants_at_most() {
+    const CLAIMANTS: usize = 5;
+    /// The step the unit took before the command had its place in line and counts only after it,
+    /// the one its channel holds, and the one of the claimant whose turn it is.
+    const STEPS_COUNTED_BEFORE_COMMAND: usize = 3;
+    shuttle::future::block_on(async {
+        let (commands, mut unit) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
+        let claim_turn = ClaimStepTurn::default();
+        let steps_taken = StdArc::new(AtomicUsize::new(0));
+
+        let mut claimants = Vec::with_capacity(CLAIMANTS);
+        for _ in 0..CLAIMANTS {
+            let holder = ProcessorHolder {
+                commands: commands.clone(),
+                claim_turn: claim_turn.clone(),
+            };
+            claimants.push(nervix_primitives::task::spawn(async move {
+                let unit = unit_of(1);
+                let subject = PartitionClaimSubject {
+                    domain: unit.entity.domain,
+                    entity: unit.entity.node,
+                    epoch: epoch(),
+                    holder: unit.unit,
+                    claimant: Unit::partition(2),
+                };
+                holder
+                    .ask(&subject, None, |reply| HolderStep::Release {
+                        time: PartitionReleaseTime::WorkFinished,
+                        reply,
+                    })
+                    .await
+            }));
+        }
+        // Reports how many steps the unit had taken by the time the command had its place in line.
+        let retiring = nervix_primitives::task::spawn({
+            let steps_taken = steps_taken.clone();
+            async move {
+                let mut sending =
+                    Box::pin(commands.send(ProcessorNodeCommand::PartitionTransitionRetired));
+                let sent = futures_util::poll!(sending.as_mut());
+                let steps_before_place = steps_taken.load(Ordering::SeqCst);
+                if sent.is_pending() {
+                    sending.await.means_shutdown("the unit of the model");
+                }
+                steps_before_place
+            }
+        });
+
+        let mut steps_before_command = None;
+        while let Some(command) = unit.recv().await {
+            nervix_primitives::task::consume_budget().await;
+            match command {
+                ProcessorNodeCommand::PartitionKey(request) => {
+                    let HolderStep::Release { reply, .. } = request.step else {
+                        panic!("the claimants only ask for a release");
+                    };
+                    steps_taken.fetch_add(1, Ordering::SeqCst);
+                    reply.answer(Ok(PartitionClaimOutcome::NotHeld));
+                }
+                ProcessorNodeCommand::PartitionTransitionRetired => {
+                    steps_before_command = Some(steps_taken.load(Ordering::SeqCst));
+                }
+                _ => panic!("the model sends the unit no other command"),
+            }
+        }
+        let steps_before_place = retiring.await.assured(MODEL_TASK_JOINS);
+        for claimant in claimants {
+            let outcome = claimant
+                .await
+                .assured(MODEL_TASK_JOINS)
+                .expect("the unit answers every claimant");
+            assert_eq!(outcome, PartitionClaimOutcome::NotHeld);
+        }
+        let steps_before_command =
+            steps_before_command.assured("the loop above took the command before it ended");
+        // The unit can take steps between the command's place in line and the count read after it,
+        // so the difference saturates: such a count only understates how many steps went before.
+        let steps_counted = steps_before_command.saturating_sub(steps_before_place);
+        assert!(
+            steps_counted <= STEPS_COUNTED_BEFORE_COMMAND,
+            "{steps_counted} claimants' steps went before a command that waited"
+        );
+    });
+}
+
 #[test]
 fn shuttle_a_read_of_the_claimant_then_the_holder_answers_a_moving_key_once_or_is_refused() {
     check_interleavings(|| a_read_racing_a_claim(true));
@@ -381,4 +477,9 @@ fn shuttle_a_read_of_the_claimant_then_the_holder_answers_a_moving_key_once_or_i
 #[test]
 fn shuttle_a_read_of_the_holder_then_the_claimant_answers_a_moving_key_once_or_is_refused() {
     check_interleavings(|| a_read_racing_a_claim(false));
+}
+
+#[test]
+fn shuttle_a_units_command_waits_behind_two_claimants_at_most() {
+    check_interleavings(a_command_waiting_behind_two_claimants_at_most);
 }

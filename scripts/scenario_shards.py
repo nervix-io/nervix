@@ -15,7 +15,7 @@ The archive holds these files, under their paths below the checkout:
   reads as an object: a file with an execute bit, outside the incremental and fingerprint
   directories, the output of a build script's run and the build scripts themselves, whose name
   without its extensions names a workspace package or target, found and matched as cargo-llvm-cov
-  0.9 finds and matches it in the layout Cargo 1.100 builds. Those are the scenario executable,
+  0.9 finds and matches it in Cargo's build layout. Those are the scenario executable,
   wherever its build unit lies, the CLI, the paced simulation driver, the native Python extension,
   the C ABI for conformance clients, the deadlock report tool and the formatter, so a shard's
   report reads the objects the build's own report would read. Each is stored without its DWARF
@@ -26,8 +26,8 @@ The archive holds these files, under their paths below the checkout:
   their debug information;
 - the fingerprint of each build unit that holds one of those objects: cargo-llvm-cov searches a
   unit's output only beside its fingerprint, so a restored object is read as the build's is;
-- the Playwright driver that the build script of playwright-rs downloaded into its output
-  directory, whose path the scenario executable holds. A scenario executable that names a driver
+- the Playwright driver that the scenario build places in `target/llvm-cov-target/playwright-driver`,
+  whose path the scenario executable holds. A scenario executable that names a driver
   the build did not leave fails the pack, rather than leaving a shard to whatever driver it finds;
 - the ONNX fixtures and the ONNX Runtime package the ONNX scenarios load, and the WASM guests the
   WASM processor scenarios upload;
@@ -90,10 +90,9 @@ BUILD_SCRIPT_STEMS = frozenset({"build-script-build", "build_script_build"})
 BUILD_SCRIPT_PREFIX = "build_script_build-"
 # Files with these extensions are never objects, whatever their mode.
 NON_OBJECT_EXTENSIONS = frozenset({".d", ".rlib", ".rmeta"})
-# The build script of playwright-rs downloads its driver into its output directory, and the crate
-# holds that directory's path from compile time. A build whose download failed names none.
-PLAYWRIGHT_DRIVERS = "build/playwright-rs/*/out/playwright-driver/playwright-*"
-PLAYWRIGHT_DRIVER_PATH = b"/out/playwright-driver/"
+# The coverage recipe directs playwright-rs to assemble its driver below the coverage target
+# directory. The scenario executable holds the driver directory's path from compile time.
+PLAYWRIGHT_DRIVER_ROOT = COVERAGE_DEBUG.parent / "playwright-driver"
 PYTHON_WHEELS = Path("target/paced-simulation/wheels")
 ONNX_FIXTURES = Path("tests/fixtures/onnx")
 WASM_GUESTS = (
@@ -339,16 +338,17 @@ def files_below(root: Path, directory: Path) -> list[Path]:
 
 def playwright_drivers(root: Path, executable: Path) -> list[Path]:
     """The Playwright driver directories the scenario executable names, relative to `root`."""
-    candidates = sorted((root / COVERAGE_DEBUG).glob(PLAYWRIGHT_DRIVERS))
+    driver_root = root / PLAYWRIGHT_DRIVER_ROOT
+    candidates = sorted(path for path in driver_root.glob("playwright-*") if path.is_dir())
     named = []
     with (root / executable).open("rb") as file, mmap.mmap(file.fileno(), 0, access=mmap.ACCESS_READ) as image:
         for candidate in candidates:
-            if image.find(str(candidate).encode()) != -1:
+            if image.find(os.fsencode(candidate)) != -1:
                 named.append(candidate.relative_to(root))
-        names_a_driver = image.find(PLAYWRIGHT_DRIVER_PATH) != -1
+        names_a_driver = image.find(os.fsencode(driver_root / "playwright-")) != -1
     if names_a_driver and not named:
         raise ShardError(
-            f"{executable} names a Playwright driver below {COVERAGE_DEBUG / 'build'}, "
+            f"{executable} names a Playwright driver below {PLAYWRIGHT_DRIVER_ROOT}, "
             f"and the build left none of {[str(path) for path in candidates]}"
         )
     return named

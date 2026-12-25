@@ -18,8 +18,8 @@
 )]
 
 use nervix_interconnect::{
-    PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, PartitionTransitionAnswer,
-    PartitionTransitionRequest, RemoteOperationFailure,
+    PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionRequest, RemoteOperationFailure,
 };
 
 use super::*;
@@ -30,7 +30,7 @@ use crate::runtime::{
     },
     processor_unit_steps::{StepDone, UnitSteps},
     stored_revision::StoredRevision,
-    test_fixtures::{FreezingMove, inherited_tenant_key},
+    test_fixtures::inherited_tenant_key,
 };
 
 #[cfg_attr(
@@ -230,6 +230,7 @@ impl Holder {
         let request = PartitionTransitionRequest::Release {
             subject: self.unit.subject(),
             key: BranchKey::to_remote_key(&Some(key.clone())),
+            time: PartitionReleaseTime::WorkFinished,
         };
         answer_of(self.ask(request)).await
     }
@@ -445,6 +446,7 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
     let located = holder.progress(ClaimProgress::Located {
         key: kept.clone(),
         result: Ok(Some(HOLDER)),
+        offer: None,
     });
     assert_eq!(
         located.released.len(),
@@ -590,9 +592,9 @@ async fn a_holder_frozen_by_a_planned_move_forgets_no_key_until_the_move_is_give
     let holder = Holder::start(SNAPSHOTS_LATER).await;
     let [beta, zeta, gamma] = ["beta", "zeta", "gamma"].map(tenant);
     assert!(holder.release(&beta).await.is_ok());
-    let owner = &holder.unit.fixture.template.owner;
-    let moved = DomainNodeUnitRef::new(owner.node.in_domain(&holder.unit.domain), owner.unit);
-    let planned_move = FreezingMove::begin(&holder.unit.runtime, &moved)
+    let planned_move = holder
+        .unit
+        .begin_planned_move()
         .expect("an idle unit has no work its move waits for");
     let stored = holder.unit.stored_revision();
 

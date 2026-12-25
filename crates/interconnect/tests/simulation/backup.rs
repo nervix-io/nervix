@@ -869,7 +869,7 @@ fn exercise_backup_section(run: ScenarioRun, sections: SectionSet) -> Result<(),
                                 if index == 0
                                     && matches!(
                                         error.current_context(),
-                                        RequestError::Stream { .. }
+                                        RequestError::StreamConnectionLost { .. }
                                     ) =>
                             {
                                 wait_for_closed_bulk_connection(

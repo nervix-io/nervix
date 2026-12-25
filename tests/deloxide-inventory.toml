@@ -8607,3 +8607,15 @@ workloads = [
   "scenario.inferencer-relocation",
   "stress.inferencer-relocation",
 ]
+
+[[owner]]
+gap = "The current campaign pause leaves runtime acquisition evidence pending. The listed workloads run an inferencer with one replica, whose questions and fetches reach the lock beside its owner's periodic writes and handoff captures. None runs two replicas, so none has the owner keep a replaced copy for one replica while the other asks; the Shuttle checks in src/runtime/inferencer_state_shuttle_tests.rs cover that. The guard covers one read or change of what the replicas of one branch were told of, takes no other lock and never crosses an await, and a kept copy is released after it."
+path = "src/runtime/described_copies.rs"
+workloads = [
+  "scenario.inferencer-replica",
+  "stress.inferencer-replica",
+  "scenario.inferencer-fenced-owner",
+  "stress.inferencer-fenced-owner",
+  "scenario.inferencer-promoted-acknowledgement",
+  "stress.inferencer-promoted-acknowledgement",
+]

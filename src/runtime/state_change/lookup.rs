@@ -26,7 +26,7 @@ use super::moves::VisitedKeys;
 use crate::runtime::{
     BranchKey, BranchTemplate, MaterializedRelayStateOriginator, ProcessorParts, Runtime,
     RuntimeStateKind,
-    branch_listing::{ListedLifetime, UnitBranchLists},
+    branch_listing::{ListConfirmation, ListedLifetime, UnitBranchLists},
     materialized_partition_moves::MaterializedPartitionMoves,
     materialized_state::{PublishedMaterializedRow, RecordMove},
     processor_partition_moves::{ProcessorBranchSlot, ProcessorPartitionMoves},
@@ -205,6 +205,8 @@ pub(in crate::runtime) struct UnitBranches<'a> {
     pub(in crate::runtime) restoring: bool,
     /// The key whose first branch the unit is building.
     pub(in crate::runtime) building: Option<&'a Option<BranchKey>>,
+    /// Whether the lists this node knows may decide about the branches the unit restored.
+    pub(in crate::runtime) confirmation: &'a ListConfirmation,
     /// The unit's part in a partition transition, while it has one.
     pub(in crate::runtime) moves: Option<&'a mut ProcessorPartitionMoves>,
 }
@@ -256,12 +258,13 @@ impl UnitBranches<'_> {
         let Some(incarnation) = latest.value.incarnation else {
             return false;
         };
-        let lists = UnitBranchLists {
-            runtime: self.runtime,
-            domain: self.domain,
+        let lists = UnitBranchLists::new(
+            self.runtime,
+            self.domain,
             parametrizer,
-            transition: self.template.partition_transition.as_ref(),
-        };
+            self.template.partition_transition.as_ref(),
+            self.confirmation,
+        );
         match lists.find(key, incarnation) {
             // While this node does not know the list yet, the keys may be a branch's.
             ListedLifetime::Named | ListedLifetime::Unknown => true,

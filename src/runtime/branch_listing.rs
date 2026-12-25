@@ -4,21 +4,30 @@
 //! says whether the partition still has the branch, and a node recovers the two apart. A branch the
 //! partition removed since its copy was taken must end without passing on a row of that copy.
 //!
+//! The list this node knows can be older than the copy as well, because a node that was out of
+//! reach misses what the partition decided meanwhile. So a list says nothing about the branches a
+//! unit restored until the partition's owner confirmed it.
+//!
 //! Layer: data plane.
 //! - **Owns.** Whether a branch may pass on what it holds back, the signal by which its unit tells
-//!   it that the list names it, finding the branches of a unit that wait for that signal, and what
-//!   the lists this node knows say about one lifetime of a key.
-//! - **Depends on.** The parts the unit holds of its branches and this node's views of a
-//!   parametrizer's partitions.
-//! - **Must not know.** What a copy holds, when a processor releases it, or how a partition decides
-//!   which branches it has.
+//!   it that the list names it, finding the branches of a unit that wait for that signal, whether
+//!   the lists this node knows may decide about the branches a unit restored, and what they say
+//!   about one lifetime of a key.
+//! - **Depends on.** The parts the unit holds of its branches, this node's views of a
+//!   parametrizer's partitions and their owners' confirmation of them.
+//! - **Must not know.** What a copy holds, when a processor releases it, how a partition decides
+//!   which branches it has, or how its owner is asked.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use super::{partition_claims::UnitPartitionTransition, *};
+use super::{
+    parametrizer_partition::{FollowedTables, UnitTables},
+    partition_claims::UnitPartitionTransition,
+    *,
+};
 
 /// Tells one branch, once, that its partition's list of branches names it. Its clones share the one
 /// answer.
@@ -110,6 +119,156 @@ impl ContinuedCopy {
     }
 }
 
+/// Whether the lists this node knows may decide about the branches that a unit restored.
+///
+/// A list this node held before the restore can lack a branch that began while the node was out of
+/// reach, and nothing on the node tells. So the unit has the owners of the lists confirm them once
+/// it read which branches it restores. Whatever a list says later comes from its owner by then, and
+/// so does the word that another branch began.
+///
+/// The list of the unit's own partition decides about the unit's own keys whether or not another
+/// partition's owner answers.
+#[derive(Debug)]
+pub(super) struct ListConfirmation {
+    /// The list of the unit's own partition.
+    own: ListQuestion,
+    /// The lists of the other partitions, while the partition count changes.
+    others: ListQuestion,
+}
+
+/// A unit's question to the owners of some of its lists. The asking ends with the unit.
+#[derive(Debug)]
+enum ListQuestion {
+    /// The lists decide: their owners confirmed them, this node decides them itself, or the unit
+    /// restored no branch.
+    Settled,
+    /// The owners are asked.
+    Asked {
+        lists: Arc<FollowedTables>,
+        confirmed: CancellationToken,
+        _asking: AbortOnDropHandle<()>,
+    },
+}
+
+impl ListConfirmation {
+    /// The confirmation of a unit that restored no branch, whose lists all decide.
+    pub(super) fn without_restored_branches() -> Self {
+        Self {
+            own: ListQuestion::Settled,
+            others: ListQuestion::Settled,
+        }
+    }
+
+    /// Asks the owners of the lists that decide about the branches of `unit`, now that the unit
+    /// read which branches it restores, whether the lists this node knows still are theirs. Nobody
+    /// is asked about a list that this node decides itself.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit asks once, after it read which branches it restores"
+        )
+    )]
+    pub(super) fn ask(
+        runtime: &Runtime,
+        domain: &DomainName,
+        parametrizer: &ParametrizerName,
+        unit: Unit,
+        transition: Option<&UnitPartitionTransition>,
+    ) -> Self {
+        let UnitTables { own, others } =
+            runtime.followed_partition_tables(domain, parametrizer, unit, transition);
+        Self {
+            own: ListQuestion::ask(runtime, own),
+            others: ListQuestion::ask(runtime, others),
+        }
+    }
+
+    /// Whether the unit's question about every list is settled.
+    pub(super) fn is_settled(&self) -> bool {
+        self.own.is_settled() && self.others.is_settled()
+    }
+
+    /// Resolves each time the owners of the unit's own list, or of the others, confirmed theirs,
+    /// and never once the question is settled.
+    pub(super) async fn progressed(&mut self) {
+        nervix_primitives::select! {
+            biased;
+            () = self.own.settled() => {}
+            () = self.others.settled() => {}
+        }
+    }
+
+    /// Whether the list of the unit's own partition may decide now.
+    pub(super) fn own_list_decides(&self) -> bool {
+        self.own.lists_decide()
+    }
+
+    /// Whether every list may decide now.
+    pub(super) fn every_list_decides(&self) -> bool {
+        self.own.lists_decide() && self.others.lists_decide()
+    }
+}
+
+impl ListQuestion {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit asks once, after it read which branches it restores"
+        )
+    )]
+    fn ask(runtime: &Runtime, lists: FollowedTables) -> Self {
+        if lists.is_empty() {
+            return Self::Settled;
+        }
+        let lists = Arc::new(lists);
+        let confirmed = CancellationToken::new();
+        let asking = nervix_primitives::task::spawn({
+            let runtime = runtime.clone();
+            let lists = lists.clone();
+            let confirmed = confirmed.clone();
+            async move {
+                lists.confirm(&runtime).await;
+                confirmed.cancel();
+            }
+        });
+        Self::Asked {
+            lists,
+            confirmed,
+            _asking: AbortOnDropHandle::new(asking),
+        }
+    }
+
+    fn is_settled(&self) -> bool {
+        match self {
+            Self::Settled => true,
+            Self::Asked { .. } => false,
+        }
+    }
+
+    /// Resolves once the owners confirmed the lists, and never when the question was settled
+    /// before.
+    async fn settled(&mut self) {
+        match self {
+            Self::Settled => std::future::pending::<()>().await,
+            Self::Asked { confirmed, .. } => confirmed.cancelled().await,
+        }
+        *self = Self::Settled;
+    }
+
+    /// Whether the lists on this node are the ones their owners had after the unit asked. A
+    /// complete list that arrived since decides at once, before its owner has answered.
+    fn lists_decide(&self) -> bool {
+        match self {
+            Self::Settled => true,
+            Self::Asked {
+                lists, confirmed, ..
+            } => confirmed.is_cancelled() || lists.are_current(),
+        }
+    }
+}
+
 /// What the lists this node knows say about one lifetime of a branch key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ListedLifetime {
@@ -117,20 +276,43 @@ pub(super) enum ListedLifetime {
     Named,
     /// The list that decides about the key names another lifetime of it, or none.
     Unnamed,
-    /// This node does not know that list yet.
+    /// This node does not know that list yet, or its owner has yet to confirm it.
     Unknown,
 }
 
 /// The parametrizer whose partitions list the branches of one unit, as this node knows them.
 pub(super) struct UnitBranchLists<'a> {
-    pub(super) runtime: &'a Runtime,
-    pub(super) domain: &'a DomainName,
-    pub(super) parametrizer: &'a ParametrizerName,
+    runtime: &'a Runtime,
+    domain: &'a DomainName,
+    parametrizer: &'a ParametrizerName,
     /// The change of partition count the unit takes part in, while one runs.
-    pub(super) transition: Option<&'a UnitPartitionTransition>,
+    transition: Option<&'a UnitPartitionTransition>,
+    /// Whether the list of the unit's own partition may decide.
+    own_list_decides: bool,
+    /// Whether the lists of all partitions may decide.
+    every_list_decides: bool,
 }
 
-impl UnitBranchLists<'_> {
+impl<'a> UnitBranchLists<'a> {
+    /// The lists as `confirmation` lets them decide now. Whatever they say afterwards is at least
+    /// as new.
+    pub(super) fn new(
+        runtime: &'a Runtime,
+        domain: &'a DomainName,
+        parametrizer: &'a ParametrizerName,
+        transition: Option<&'a UnitPartitionTransition>,
+        confirmation: &ListConfirmation,
+    ) -> Self {
+        Self {
+            runtime,
+            domain,
+            parametrizer,
+            transition,
+            own_list_decides: confirmation.own_list_decides(),
+            every_list_decides: confirmation.every_list_decides(),
+        }
+    }
+
     /// Tell each branch of `parts` that waits for its partition's list whether the list names it,
     /// and return whether one still waits: the list that decides about it is not known here yet, or
     /// no longer names it, in which case the unit ends the branch.
@@ -169,13 +351,26 @@ impl UnitBranchLists<'_> {
         let Some(branch) = key else {
             return ListedLifetime::Named;
         };
+        let own_key = match self.transition {
+            Some(transition) => !transition.misplaces(key),
+            None => true,
+        };
+        let decided = if own_key {
+            self.own_list_decides
+        } else {
+            self.every_list_decides
+        };
+        if !decided {
+            return ListedLifetime::Unknown;
+        }
         // While an activation starts this unit, the node still routes by the previous revision. A
         // key of the unit's own partition is compared with the table of the epoch the unit runs in
         // all the same.
         let listed = match self.transition {
-            Some(transition) if !transition.misplaces(key) => self
-                .runtime
-                .transition_branch_incarnation(self.domain, transition, branch),
+            Some(transition) if own_key => {
+                self.runtime
+                    .transition_branch_incarnation(self.domain, transition, branch)
+            }
             Some(_) | None => {
                 self.runtime
                     .entrypoint_branch_incarnation(self.domain, self.parametrizer, branch)
@@ -197,7 +392,7 @@ impl UnitBranchLists<'_> {
         let Some(transition) = self.transition else {
             return ListedLifetime::Unnamed;
         };
-        if !transition.misplaces(key) {
+        if own_key {
             return ListedLifetime::Unnamed;
         }
         let held = self.runtime.branch_partition_views_hold_incarnation(
@@ -214,3 +409,7 @@ impl UnitBranchLists<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "branch_listing_tests.rs"]
+mod tests;

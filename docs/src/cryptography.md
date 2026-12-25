@@ -571,8 +571,9 @@ preserves their digest bytes, ordering, prefixes and stored representations.
 | `src/resource.rs`: archive staging, bundle construction, extraction and manifest checksums | Identify immutable content and detect mismatched copies. The authenticated user and committed catalog own the upload; the interconnect authenticates replicas. Archives and manifests are not signed. |
 | `src/runtime/snapshot_staging.rs` and `snapshot_staging/encoding.rs` | Identify and measure an immutable staged artifact for its selected checkpoint or archive section. Staging ownership and the selected descriptor determine where it belongs. |
 | `src/runtime/reorderer_state/fixture.rs`: `ReordererCopy::into_bytes` | Check in tests that a staged copy of held rows reads back as the bytes its artifact recorded. The fixture owns both sides. |
+| `src/runtime/checkpoint_server_fixtures.rs`: `CheckpointServer::description` | Describe in tests the checkpoint one node serves, so the node that reads it can check what arrived. The fixture owns both sides. |
 | `src/runtime/state_checkpoint_transfer.rs` | Compare fetched bytes with the exact descriptor selected over the authenticated interconnect. Peer and placement admission are independent. |
-| `src/runtime/state_store.rs` and `src/runtime/state_store/{generation,checkpoint_reader,checkpoint_stream,copies,backup}.rs` | Check segmented checkpoint consistency against node-owned metadata during reading, publication, receipt and restore, and name each chunk set by its digest so two copies of one revision never share chunks. The database and installation authority select the generation, and the authenticated interconnect delivers a received copy's description; the digest does not authenticate an adversarially rewritten store. |
+| `src/runtime/state_store/{generation,checkpoint_reader,checkpoint_stream,copies,shared_snapshot,backup}.rs` | Check segmented checkpoint consistency against node-owned metadata during reading, publication, receipt and restore, and name each chunk set by its digest so two copies of one revision never share chunks. The database and installation authority select the generation, and the authenticated interconnect delivers a received copy's description; the digest does not authenticate an adversarially rewritten store. |
 | `crates/models/src/schema_fingerprint.rs` and `src/registry/graph.rs` | Identify schema-dependent state and domain-start generations. Configuration admission and schema validation happen independently. |
 | `crates/models/src/window_model_digest.rs` | Identify a canonical window definition for state matching, not authorize it. |
 | `crates/models/src/quiesce/impact.rs`: `BranchKeyFingerprint` | Identify a typed branch and derive its partition seed. The fingerprint neither encrypts nor authenticates branch values. |
@@ -1221,3 +1222,7 @@ Its evidence:
 
 These are algorithm, representation and behavior checks. None of them qualifies a FIPS build; the
 migration's qualification runs them on the FIPS module.
+
+The FIPS forms of the Kafka, password and interconnect scenario recipes require the packaged ONNX
+Runtime in the test environment. [FIPS Authentication Scenarios](developing-nervix.md#fips-authentication-scenarios)
+describes the required library and how to run the tests.

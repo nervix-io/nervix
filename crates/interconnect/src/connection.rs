@@ -57,10 +57,11 @@ use nervix_primitives::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 use strum::EnumCount as _;
-use tracing::{Instrument as _, debug, warn};
+use tracing::{debug, warn};
 
 pub(crate) use self::control::PeerProcessFence;
 use self::{
+    announced::{PeerAddress, PeerAnnouncement},
     inbound_slots::{InboundConnectionRegistration, InboundSlot, InboundSlotKey},
     join::InboundBindingAnswer,
     published_tls::{ActiveTls, PublishedTls},
@@ -89,6 +90,7 @@ use crate::{
     },
 };
 
+mod announced;
 mod body;
 mod client_requests;
 mod control;
@@ -98,8 +100,11 @@ mod inbound_control;
 mod inbound_slots;
 mod incoming;
 mod join;
+mod joint;
 mod links;
+mod outbound_end;
 mod published_tls;
+mod reach;
 mod receive_window;
 mod relay;
 mod relay_admission_choice;
@@ -117,18 +122,20 @@ use body::{
     read_body_to_decode, read_error_response, send_body, send_decode_refusal, send_response,
     send_static_error, until_reset,
 };
-use dial::{DialedStream, OutboundDial};
+use dial::{DialAttempt, DialedStream, OutboundDial};
 pub(crate) use duplex::FrameReader;
 pub use duplex::{
     ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
     DuplexSender, EncodedMessage,
 };
 pub use incoming::{IncomingEnvelopes, IncomingQueue};
+use joint::JointStreams;
 #[cfg(feature = "testing")]
 pub(crate) use links::ACKNOWLEDGEMENT_LINK_BREAK;
 pub use links::MemberLink;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 pub(crate) use links::MemberLinks;
+use outbound_end::wait_for_outbound_connection_end;
 pub use relay::RelaySendProgress;
 use relay_owner::{
     PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
@@ -178,6 +185,14 @@ const WAITING_STREAM_PATH: &str = "/v1/stream/wait";
     )
 )]
 const DUPLEX_PATH: &str = "/v1/duplex";
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "this path selects a message of the current interconnect wire contract"
+    )
+)]
+const JOINT_PATH: &str = "/v1/joint";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -303,9 +318,13 @@ struct SlotControl {
     /// The slot worker publishes each authenticated connection here. A stream lease retains that
     /// exact connection, including its cancellation and peer incarnation, after the load ends.
     connection: ArcSwapOption<ClientConnection>,
-    /// Ends the slot worker's present wait for its next dial, or its next one, at the first delay
-    /// after that wait began.
+    /// Ends the slot worker's present wait for its next dial of the endpoint, or its next one, at
+    /// the first delay after that wait began.
     redial: Notify,
+    /// The same for the dials to the announced address, which pause on their own back-off.
+    redial_announced: Notify,
+    /// The address announced for the peer, as its registration publishes it.
+    announced: watch::Receiver<PeerAddress>,
 }
 
 impl SlotControl {
@@ -314,6 +333,7 @@ impl SlotControl {
     fn redial(&self) {
         if self.connection.load().is_none() {
             self.redial.notify_one();
+            self.redial_announced.notify_one();
         }
     }
 
@@ -402,24 +422,60 @@ impl OutboundTargets {
         endpoint: NodeEndpoint,
         dial: OutboundDial,
     ) -> Arc<OutboundTarget> {
-        let target = OutboundTarget::new(node, endpoint, dial);
+        self.with_claims(node, OutboundTarget::new(node, endpoint, dial))
+    }
+
+    /// What replaces `target` when every connection to its peer has to be set up again.
+    fn renewed_target(
+        &self,
+        node: &ClusterNodeName,
+        target: &OutboundTarget,
+    ) -> Arc<OutboundTarget> {
+        self.with_claims(node, target.renewed(node))
+    }
+
+    fn with_claims(&self, node: &ClusterNodeName, target: OutboundTarget) -> Arc<OutboundTarget> {
         target.pool.capabilities.publish(self.claims.get(node));
         Arc::new(target)
     }
 }
 
 impl OutboundTarget {
+    /// A peer registered at `endpoint`, for which no address is announced yet.
     fn new(node_id: &ClusterNodeName, endpoint: NodeEndpoint, dial: OutboundDial) -> Self {
-        let slots = PoolClass::ALL.map(|class| Self::class_slots(node_id, &endpoint, class));
+        Self::following(node_id, endpoint, dial, PeerAnnouncement::unknown())
+    }
+
+    /// A peer registered at `endpoint`, whose slots follow `announcement`.
+    fn following(
+        node_id: &ClusterNodeName,
+        endpoint: NodeEndpoint,
+        dial: OutboundDial,
+        announcement: PeerAnnouncement,
+    ) -> Self {
+        let slots =
+            PoolClass::ALL.map(|class| Self::class_slots(node_id, &endpoint, class, &announcement));
         Self {
             endpoint,
             dial,
             pool: Arc::new(OutboundPool {
                 capabilities: crate::capability_publication::CapabilityPublication::default(),
+                announcement,
                 slots,
                 releases: StreamReleases::new(),
             }),
         }
+    }
+
+    /// The same peer at the same endpoint, with new slots. They share the announcement with the
+    /// slots they replace, so one that arrives in between reaches them too.
+    fn renewed(&self, node_id: &ClusterNodeName) -> Self {
+        Self::following(
+            node_id,
+            self.endpoint.clone(),
+            self.dial,
+            self.pool.announcement.clone(),
+        )
     }
 
     /// The same endpoint and slots, dialled through `dial`.
@@ -435,6 +491,7 @@ impl OutboundTarget {
         node_id: &ClusterNodeName,
         endpoint: &NodeEndpoint,
         class: PoolClass,
+        announcement: &PeerAnnouncement,
     ) -> Box<[Arc<SlotControl>]> {
         let mut keys = Vec::with_capacity(class.connections_per_peer());
         for slot in 0..class.connections_per_peer() {
@@ -449,6 +506,8 @@ impl OutboundTarget {
                 started: AtomicBool::new(false),
                 connection: ArcSwapOption::empty(),
                 redial: Notify::new(),
+                redial_announced: Notify::new(),
+                announced: announcement.follow(),
             }));
         }
         keys.into_boxed_slice()
@@ -470,11 +529,13 @@ impl OutboundTarget {
     }
 }
 
-/// What every dial of one registered endpoint shares: its connection slots, and the wakeups of the
-/// operations waiting for one of their streams. The same endpoint dialled another way keeps both,
-/// so a waiter of the earlier target still hears a later release.
+/// What every dial of one registered endpoint shares: its connection slots, the address announced
+/// for the peer, and the wakeups of the operations waiting for one of their streams. The same
+/// endpoint dialled another way keeps them all, so a waiter of the earlier target still hears a
+/// later release.
 struct OutboundPool {
     capabilities: crate::capability_publication::CapabilityPublication,
+    announcement: PeerAnnouncement,
     slots: [Box<[Arc<SlotControl>]>; PoolClass::COUNT],
     releases: StreamReleases,
 }
@@ -492,31 +553,12 @@ struct ClientConnection {
     relay_owner: Option<StdArc<RelayPeerOwner>>,
     /// A relay lease signals this when the retained binding can no longer take a delivery.
     relay_rebind: CancellationToken,
+    /// The first request the peer took no stream for signals this. The peer still finishes the
+    /// streams the connection carries.
+    refused: CancellationToken,
     retiring: CancellationToken,
     cancel: CancellationToken,
     closed: CancellationToken,
-}
-
-/// A kept connection still carries health probes. Refresh its relay binding once a delivery
-/// needs it and membership lists the peer again.
-async fn wait_for_outbound_connection_end(
-    relay_rebind: &CancellationToken,
-    peer_returned: impl Future<Output = ()>,
-    slot_retired: &CancellationToken,
-    admission_closed: &CancellationToken,
-    connection_closed: &CancellationToken,
-) {
-    let relay_binding_ended = async {
-        relay_rebind.cancelled().await;
-        peer_returned.await;
-    };
-    nervix_primitives::select! {
-        biased;
-        () = relay_binding_ended => {}
-        _ = slot_retired.cancelled() => {}
-        _ = admission_closed.cancelled() => {}
-        _ = connection_closed.cancelled() => {}
-    }
 }
 
 /// Add one bounded count to a running total of connections, streams or slots. Every operand is
@@ -1160,6 +1202,7 @@ pub(crate) struct TransportStateInner {
     handshake_permits: StdArc<Semaphore>,
     incoming: IncomingQueue,
     requests: super::RequestState,
+    joint_streams: JointStreams,
     /// Immutable routing only. Connections and attempts retain their peer owner before recurring
     /// protocol work, and only peer installation and withdrawal replace this publication.
     relay_owners: ArcSwap<RelayOwnersPublication>,
@@ -1238,12 +1281,19 @@ impl TransportState {
             IncomingQueue::with_capacity(options.incoming_queue_capacity);
         let process_epoch = options.entropy.next_u64();
         let observations = Arc::new(TransportObservations::default());
+        let admission_closed = CancellationToken::new();
+        let tasks = TaskTracker::new();
         let state = Self {
             inner: Arc::new(TransportStateInner {
                 peer_receive,
                 held_deliveries: executor
                     .held_memory()
                     .line(nervix_models::HeldMemoryHolder::Deliveries),
+                joint_streams: JointStreams::new(
+                    executor.clone(),
+                    tasks.clone(),
+                    admission_closed.clone(),
+                ),
                 executor,
                 cluster_id,
                 node_id,
@@ -1276,9 +1326,9 @@ impl TransportState {
                 relay_retention_changed: Notify::new(),
                 relay_items: StdArc::new(Semaphore::new(options.incoming_queue_capacity)),
                 terminal_outcomes: StdArc::new(Semaphore::new(options.incoming_queue_capacity)),
-                admission_closed: CancellationToken::new(),
+                admission_closed,
                 force_close: CancellationToken::new(),
-                tasks: TaskTracker::new(),
+                tasks,
                 observations: Arc::clone(&observations),
                 liveness: watch::channel(crate::InterconnectLiveness::default()).0,
                 options,
@@ -1575,77 +1625,62 @@ impl TransportState {
         let mut backoff = crate::retry::RetryBackoff::new(&self.options);
         loop {
             nervix_primitives::task::consume_budget().await;
-            if slot_cancel.is_cancelled() || self.admission_closed.is_cancelled() {
+            // On the heap, so that a connected slot keeps none of the memory its dials took.
+            let Some(connection) = Box::pin(self.reach_peer(&slot, &mut backoff)).await else {
                 break;
-            }
-            let connected = nervix_primitives::select! {
-                _ = slot_cancel.cancelled() => break,
-                _ = self.admission_closed.cancelled() => break,
-                connected = self.connect(&key, &slot_cancel) => connected,
             };
-            match connected {
-                Ok(connection) => {
-                    backoff.reset();
-                    match self.register_connection(&slot, connection.clone()) {
-                        Ok(()) => {
-                            self.observations.connection_established(key.class);
-                            self.note_joined(&key.node_id);
-                            wait_for_outbound_connection_end(
-                                &connection.relay_rebind,
-                                self.requests().target_returned(&key.node_id),
-                                &slot_cancel,
-                                &self.admission_closed,
-                                &connection.closed,
-                            )
-                            .await;
-                            self.observations
-                                .connection_failed(key.class, ConnectionFailureReason::Closed);
-                            slot.connection.store(None);
-                            self.unregister_connection(&key, &connection);
-                            self.drain_outbound_connection(&connection).await;
-                            connection.cancel.cancel();
-                        }
-                        Err(error) => {
-                            self.observations
-                                .connection_failed(key.class, ConnectionFailureReason::Capacity);
-                            debug!(
-                                ?error,
-                                node = %key.node_id,
-                                class = ?key.class,
-                                "interconnect peer capacity refused an outbound connection"
-                            );
-                            connection.cancel.cancel();
-                        }
-                    }
+            backoff.reset();
+            match self.register_connection(&slot, connection.clone()) {
+                Ok(()) => {
+                    self.observations.connection_established(key.class);
+                    self.note_joined(&key.node_id);
+                    let end = wait_for_outbound_connection_end(
+                        &connection.relay_rebind,
+                        self.requests().target_returned(&key.node_id),
+                        &slot_cancel,
+                        &self.admission_closed,
+                        &connection.closed,
+                        &connection.refused,
+                    )
+                    .await;
+                    self.observations
+                        .connection_failed(key.class, ConnectionFailureReason::Closed);
+                    slot.connection.store(None);
+                    self.unregister_connection(&key, &connection);
+                    self.finish_outbound_connection(connection, end).await;
                 }
                 Err(error) => {
-                    self.observations.connection_failed(
-                        key.class,
-                        ConnectionFailureReason::of(error.current_context()),
-                    );
-                    self.note_join_failure(error.current_context());
+                    self.observations
+                        .connection_failed(key.class, ConnectionFailureReason::Capacity);
                     debug!(
                         ?error,
                         node = %key.node_id,
-                        endpoint = %key.endpoint,
                         class = ?key.class,
-                        slot = key.slot,
-                        "interconnect pool connection failed"
+                        "interconnect peer capacity refused an outbound connection"
                     );
+                    connection.cancel.cancel();
                 }
             }
-            if !self.pause_before_redial(&slot, &mut backoff).await {
+            if !self
+                .pause_before_redial(&slot, &slot.redial, &mut backoff)
+                .await
+            {
                 break;
             }
         }
         slot.connection.store(None);
     }
 
-    /// Waits before the slot dials again: the next pause of `backoff`, which a member reported
-    /// live again ends at the first delay after the pause began, so the first delay stays the
-    /// least spacing between two dials of the slot. Returns `false` once the slot is retired or
-    /// the transport stops admitting.
-    async fn pause_before_redial(&self, slot: &SlotControl, backoff: &mut RetryBackoff) -> bool {
+    /// Waits before the slot dials again: the next pause of `backoff`, which `redial` ends at the
+    /// first delay after the pause began, once a member is reported live again. So the first delay
+    /// stays the least spacing between two dials that share a back-off. Returns `false` once the
+    /// slot is retired or the transport stops admitting.
+    async fn pause_before_redial(
+        &self,
+        slot: &SlotControl,
+        redial: &Notify,
+        backoff: &mut RetryBackoff,
+    ) -> bool {
         let paused_at = Instant::now();
         let earliest = paused_at
             .checked_add(backoff.first())
@@ -1666,7 +1701,7 @@ impl TransportState {
                                interconnect-max-reconnect-backoff, \
                                interconnect-reconnect-jitter-permille" => sleep_until(redial_at)
                 ) => return true,
-                () = slot.redial.notified() => {
+                () = redial.notified() => {
                     redial_at = redial_at.min(earliest);
                 }
             }
@@ -1766,27 +1801,6 @@ impl TransportState {
         self.connection_changed.notify_waiters();
     }
 
-    /// Wait until every stream a retired connection still carries has ended: its retirement, a
-    /// rotation or a departure, costs those streams nothing. Only a forced close, at the end of
-    /// the shutdown budget, cuts them.
-    async fn drain_outbound_connection(&self, connection: &ClientConnection) {
-        if connection.closed.is_cancelled() {
-            return;
-        }
-        let drain_span = tracing::debug_span!(
-            "interconnect_connection_drain",
-            node = %connection.key.node_id,
-            class = ?connection.key.class,
-            slot = connection.key.slot,
-        );
-        let drained = connection.stream_slots.drain().instrument(drain_span);
-        nervix_primitives::select! {
-            _ = self.force_close.cancelled() => {}
-            _ = connection.closed.cancelled() => {}
-            _ = drained => {}
-        }
-    }
-
     fn allocate_binding_sequence(&self) -> u64 {
         loop {
             let current = self.next_binding_sequence.load(Ordering::Relaxed);
@@ -1806,6 +1820,7 @@ impl TransportState {
     async fn connect(
         &self,
         key: &ConnectionSlotKey,
+        attempt: &mut DialAttempt,
         slot_cancel: &CancellationToken,
     ) -> Result<StdArc<ClientConnection>, Report<TransportError>> {
         let binding_sequence = self.allocate_binding_sequence();
@@ -1815,7 +1830,7 @@ impl TransportState {
             let DialedStream {
                 stream: tcp,
                 addr: peer_addr,
-            } = self.dial(key, &budget).await?;
+            } = self.dial(key, attempt, &budget).await?;
             tcp.set_nodelay(true).map_err(TransportError::from)?;
             let ActiveTls {
                 generation,
@@ -1871,6 +1886,7 @@ impl TransportState {
                 peer_epoch: 0,
                 relay_owner: None,
                 relay_rebind: CancellationToken::new(),
+                refused: CancellationToken::new(),
                 retiring: slot_cancel.clone(),
                 cancel,
                 closed,
@@ -1943,6 +1959,7 @@ impl TransportState {
                     binding_sequence,
                 )?),
                 relay_rebind: connection.relay_rebind.clone(),
+                refused: connection.refused.clone(),
                 retiring: connection.retiring.clone(),
                 cancel: connection.cancel.clone(),
                 closed: connection.closed.clone(),
@@ -2093,7 +2110,10 @@ impl TransportState {
             let Some(permit) = connection.stream_slots.try_lease(subquota) else {
                 continue;
             };
-            if connection.closed.is_cancelled() || connection.retiring.is_cancelled() {
+            if connection.closed.is_cancelled()
+                || connection.retiring.is_cancelled()
+                || connection.refused.is_cancelled()
+            {
                 continue;
             }
             if requires_relay_owner
@@ -2683,6 +2703,11 @@ impl TransportState {
             .await?;
             return Ok(());
         }
+        if path == JOINT_PATH {
+            return self
+                .handle_joint_requests(peer, request.into_body(), respond)
+                .await;
+        }
         if path == CONTROL_PATH {
             self.handle_control(peer, request, respond).await?;
             return Ok(());
@@ -2869,10 +2894,8 @@ impl TransportState {
                 current.iter().collect();
             for (node, target) in ordered {
                 self.retire_target(target);
-                next.peers.insert(
-                    node.clone(),
-                    current.new_target(node, target.endpoint.clone(), target.dial),
-                );
+                next.peers
+                    .insert(node.clone(), current.renewed_target(node, target));
             }
             next
         });

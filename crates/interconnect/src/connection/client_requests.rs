@@ -13,9 +13,39 @@
     )
 )]
 
+use std::task::Poll;
+
+use futures_util::FutureExt as _;
+
 use super::*;
 
 impl ClientConnection {
+    /// The handle a new stream opens through. A peer that takes no new stream on this connection
+    /// refuses it here, before anything is sent, and the refusal tells the connection's slot to
+    /// dial the next connection beside this one.
+    pub(super) async fn stream_opener(
+        &self,
+    ) -> Result<client::SendRequest<Bytes>, Report<TransportError>> {
+        match self.sender.clone().ready().await {
+            Ok(sender) => Ok(sender),
+            Err(error) => {
+                self.refused.cancel();
+                Err(Report::new(TransportError::from(error)))
+            }
+        }
+    }
+
+    /// Whether a new stream may open on this connection. HTTP/2 tells that the peer takes no more
+    /// of them only to whoever is about to open one, so this asks as an opening does, and a refusal
+    /// likewise makes the slot dial the next connection.
+    pub(super) fn takes_new_streams(&self) -> bool {
+        if self.retiring.is_cancelled() || self.closed.is_cancelled() {
+            return false;
+        }
+        // A connection that would make an opening wait takes it once another stream ended.
+        !matches!(self.stream_opener().now_or_never(), Some(Err(_)))
+    }
+
     pub(super) async fn request_stream_raw(
         &self,
         state: &TransportState,
@@ -35,12 +65,7 @@ impl ClientConnection {
             headers,
         } = request;
         let operation = async {
-            let sender = self
-                .sender
-                .clone()
-                .ready()
-                .await
-                .map_err(TransportError::from)?;
+            let sender = self.stream_opener().await?;
             let mut request_url = url::Url::parse("https://localhost/")
                 .assured("the fixed HTTPS request base is a valid URL");
             request_url
@@ -68,18 +93,27 @@ impl ClientConnection {
                 TransportError::with_cause(Report::new(error), TransportError::Http)
             })?;
             let end_stream = body.as_ref().is_none_or(ChargedBytes::is_empty);
-            let (response, mut send_stream) = {
+            let (mut answer, mut send_stream) = {
                 let mut sender = sender;
                 sender
                     .send_request(request, end_stream)
                     .map_err(TransportError::from)?
             };
-            if let Some(body) = body
-                && !body.is_empty()
-            {
-                send_body(&mut send_stream, body).await?;
-            }
-            let response = response.await.map_err(TransportError::from)?;
+            let sent = match body {
+                Some(body) if !body.is_empty() => send_body(&mut send_stream, body).await,
+                Some(_) | None => Ok(()),
+            };
+            let answered = match sent {
+                Ok(()) => answer.await,
+                // A peer can answer, or end the stream, before it took the whole request, and a
+                // lost connection takes no more of it. What ended the stream is the outcome, not
+                // that the rest of the request went nowhere.
+                Err(unsent) => match futures_util::poll!(&mut answer) {
+                    Poll::Ready(answered) => answered,
+                    Poll::Pending => return Err(unsent),
+                },
+            };
+            let response = answered.map_err(TransportError::from)?;
             let status = response.status();
             if !status.is_success() {
                 return Err(read_error_response(
@@ -156,12 +190,7 @@ impl ClientConnection {
             headers,
         } = request;
         let operation = async {
-            let sender = self
-                .sender
-                .clone()
-                .ready()
-                .await
-                .map_err(TransportError::from)?;
+            let sender = self.stream_opener().await?;
             let mut request_url = url::Url::parse("https://localhost/")
                 .assured("the fixed HTTPS request base is a valid URL");
             request_url

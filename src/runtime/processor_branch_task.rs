@@ -24,6 +24,7 @@
 use error_stack::ResultExt as _;
 use nervix_branches::ClaimOrigin;
 use nervix_execution::CapacityWaits;
+use nervix_interconnect::PartitionReleaseTime;
 use nervix_models::{DiscardedWorkKind, WasmStateGeneration};
 
 use super::{
@@ -32,9 +33,10 @@ use super::{
     entity_drop,
     materialized_wait::MaterializedStateWait,
     parametrizer_partition::PartitionMoveWait,
+    partition_holdings::ClaimStepTurn,
     processor_branch_events::{BranchCommands, beside_commands},
     processor_partition_moves::{
-        ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart,
+        ClaimProgress, ClaimProgressOutcome, HolderKeyRequest, HolderStepStart, OfferedKey,
         ProcessorBranchSlot, ProcessorPartitionMoves, begin_holder_step, finish_forget,
         finish_release,
     },
@@ -99,6 +101,11 @@ pub(super) enum ProcessorBranchTaskError {
         incarnation: u64,
         lsm: u64,
     },
+    #[error(
+        "the owner of the unit's partition has yet to tell whether the unit can have claimed the \
+         key ({branch})"
+    )]
+    ClaimUnanswered { branch: BranchScope },
 }
 
 #[derive(Debug)]
@@ -145,6 +152,12 @@ pub(super) enum ProcessorBranchCommand {
     Inspect {
         response: oneshot::Sender<BranchStateView>,
     },
+    /// Hand the branch off, as [`ProcessorBranchStopMode::Handoff`] does, only if it is at rest: it
+    /// runs no event, holds no input, no message and no row that a stop would cut or hurry, and its
+    /// unit is not frozen. A branch that is not at rest declines by dropping the answer, and goes
+    /// on running as if nobody had asked. Only the branch can tell, because its own timers give it
+    /// work too.
+    HandOffAtRest(oneshot::Sender<ProcessorBranchHandoff>),
     /// A statement's change of the branch's state, which the branch applies between two of its
     /// events.
     ChangeState(Box<BranchStateChange>),
@@ -239,6 +252,9 @@ pub(super) enum ProcessorNodeCommand {
     PartitionKey(HolderKeyRequest),
     /// A claim task this unit started reports its progress.
     PartitionClaim(ClaimProgress),
+    /// The holder of a key that belongs to this unit now offers it, because the key is in use and
+    /// no record of it reaches this unit.
+    PartitionOffer(OfferedKey),
     /// The partition transition of the unit's parametrizer retired: every key lies in its
     /// partition, so the unit stops claiming keys and runs the input it parked.
     PartitionTransitionRetired,
@@ -455,6 +471,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
         commands,
         reads,
         change_turn,
+        claim_turn: ClaimStepTurn::default(),
         held_rows,
         told_to_end,
         task,
@@ -486,11 +503,17 @@ enum WaitingEvent {
 
 impl WaitingEvent {
     /// Whether the event goes on beside a key's first branch that waits to be built: a due
-    /// maintenance wake, or a force-flush the supervisor never takes part in.
+    /// maintenance wake, a force-flush the supervisor never takes part in, or an offered key.
     fn goes_beside_a_build(&self) -> bool {
         match self {
             Self::Relay {
                 event: RelayInteractionEvent::Wake | RelayInteractionEvent::ForceFlush(_),
+                ..
+            }
+            // An offer that comes during a build is declined, which changes nothing.
+            | Self::Relay {
+                event:
+                    RelayInteractionEvent::Command(ProcessorNodeCommand::PartitionOffer(_)),
                 ..
             } => true,
             Self::Relay { .. } | Self::Input(_) | Self::Inputs(_) | Self::Command(_) => false,
@@ -522,6 +545,9 @@ enum UnitEvent {
     Progressed,
     /// The parametrizer partition published a new branch lifetime table.
     BranchTable,
+    /// The owners of the lists that decide about the branches the unit restored answered, so the
+    /// unit may compare those branches with the lists again.
+    ListsConfirmed,
     /// The waiting input asks its partition's owner again: the move that kept the owner from
     /// recording it may have ended, or the unit was told to end or to stop.
     AskAgain,
@@ -1746,6 +1772,19 @@ async fn run_processor_branch_task(
                         let held = commands.held(&mut branch, now);
                         answer_branch_state(response, incarnation, events, held);
                     }
+                    Some(ProcessorBranchCommand::HandOffAtRest(response)) => {
+                        let at_rest = input.is_empty()
+                            && quiesce_gauges.holds_nothing()
+                            && !ownership_freeze.observe().is_frozen();
+                        // Dropping the answer declines, and the branch goes on.
+                        if at_rest {
+                            let handoff = ProcessorBranchStopMode::Handoff(response);
+                            let stop = commands.stop(&branch, handoff);
+                            handoff_execution_snapshot = stop.handoff_snapshot;
+                            stop_mode = Some(stop.mode);
+                            break;
+                        }
+                    }
                     Some(ProcessorBranchCommand::Stop(mode)) => {
                         let stop = commands.stop(&branch, mode);
                         handoff_execution_snapshot = stop.handoff_snapshot;
@@ -2145,6 +2184,63 @@ pub(super) async fn stop_processor_branch_task(
     }
 }
 
+/// Has the branch of `key` hand itself off at the time `when` names, and joins its task. Returns
+/// nothing when the branch ended without a handoff, and when it was to hand itself off only at rest
+/// and is at work: it declined then, and goes on running.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        lifecycle,
+        reason = "a branch that leaves its unit alone hands its lifetime off once"
+    )
+)]
+pub(super) async fn hand_off_processor_branch(
+    domain: &DomainName,
+    processor: ModelName,
+    key: &Option<BranchKey>,
+    entry: &ProcessorBranchTask,
+    when: PartitionReleaseTime,
+    wait: TaskStopWait,
+) -> Option<ProcessorBranchHandoff> {
+    let (response, receiver) = oneshot::channel();
+    match when {
+        PartitionReleaseTime::WorkFinished => {
+            let handoff = ProcessorBranchStopMode::Handoff(response);
+            stop_processor_branch_task(domain, processor, key, entry, handoff, wait).await;
+            receiver.await.ok()
+        }
+        PartitionReleaseTime::AtRest => {
+            let answered = async {
+                entry
+                    .commands
+                    .send(ProcessorBranchCommand::HandOffAtRest(response))
+                    .await
+                    .means_shutdown("processor branch task");
+                receiver.await.ok()
+            };
+            let answered = wait
+                .wait(answered, |waited| {
+                    warn!(
+                        domain = domain.as_str(),
+                        processor = processor.as_str(),
+                        scope = %BranchScope::from(key),
+                        waited = %humantime::format_duration(waited),
+                        "processor branch task is still handing itself off at rest; waiting for it"
+                    );
+                })
+                .await;
+            // The limit of the wait, or its end at once, leaves the branch to whatever ends it.
+            let TaskStopOutcome::Finished(Some(handoff)) = answered else {
+                return None;
+            };
+            // The branch answers a handoff as the last thing it does, so this only joins its task.
+            let ended = ProcessorBranchStopMode::Detach;
+            stop_processor_branch_task(domain, processor, key, entry, ended, wait).await;
+            Some(handoff)
+        }
+    }
+}
+
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -2185,17 +2281,16 @@ pub(super) async fn handoff_all_processor_branches(
             // when the runtime ended its step's task as it shut down, and the branch with it.
             ProcessorBranchSlot::Changing => continue,
         };
-        let (response, receiver) = oneshot::channel();
-        stop_processor_branch_task(
+        let handoff = hand_off_processor_branch(
             domain,
             processor.clone(),
             &key,
             task,
-            ProcessorBranchStopMode::Handoff(response),
+            PartitionReleaseTime::WorkFinished,
             runtime.graceful_task_stop(),
         )
         .await;
-        if let Ok(handoff) = receiver.await {
+        if let Some(handoff) = handoff {
             handoffs.push(handoff);
         }
     }

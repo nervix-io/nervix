@@ -274,8 +274,8 @@ mod tests {
     const EMITTER_DELIVERY: &str =
         "TO broker TOPIC 'events' MODE NO ACK RETRY POLICY BACKOFF 250ms MAX 30s";
     const CORRELATOR: &str = "CREATE CORRELATOR pairs LEFT FROM readings RIGHT FROM labels \
-                              CORRELATE WHERE left.id = right.id MATCH EARLIEST MAX TIME 5s ON \
-                              CORRELATION TIMEOUT";
+                              CORRELATE BY SCHEMA id_key LEFT INHERIT id RIGHT INHERIT id MATCH \
+                              EARLIEST MAX TIME 5s ON CORRELATION TIMEOUT";
 
     fn relay(name: &str) -> RelayName {
         RelayName::parse(name).assured("the test names a valid relay")

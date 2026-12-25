@@ -938,7 +938,7 @@ async fn evaluate_materialized_chunk(
             ChunkColumns {
                 branch: branch_columns,
                 state: state_columns,
-                ordering_key: Vec::new(),
+                key: Vec::new(),
             },
             chunk.len(),
             where_filter.now,

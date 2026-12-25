@@ -123,7 +123,17 @@ impl TestCertificateAuthority {
     }
 
     pub(crate) fn issue(&self, cluster: &str, node: &ClusterNodeName) -> TlsConfigBundle {
-        let mut params = CertificateParams::new(vec!["localhost".to_string()])
+        self.issue_for_host(cluster, node, "localhost")
+    }
+
+    /// Credentials of `node` when it advertises `host`.
+    pub(crate) fn issue_for_host(
+        &self,
+        cluster: &str,
+        node: &ClusterNodeName,
+        host: &str,
+    ) -> TlsConfigBundle {
+        let mut params = CertificateParams::new(vec![host.to_string()])
             .expect("test endpoint SAN should be valid");
         params.subject_alt_names.push(SanType::URI(
             format!("nervix://cluster/{cluster}/node/{node}")
@@ -345,6 +355,11 @@ impl ConnectedTransports {
     /// New credentials for the first transport's own identity, from the fixture's authority.
     pub(crate) fn reissued_tls_a(&self) -> TlsConfigBundle {
         self._authority.issue("test-cluster", &self.node_a)
+    }
+
+    /// New credentials for the second transport's own identity, from the fixture's authority.
+    fn reissued_tls_b(&self) -> TlsConfigBundle {
+        self._authority.issue("test-cluster", &self.node_b)
     }
 }
 
@@ -709,9 +724,13 @@ async fn rejected_tls_replacement_keeps_the_previous_identity_usable() {
 }
 
 mod bootstrap;
+mod broken_stream;
+mod cable;
 mod coordination;
+mod joint_requests;
 mod one_way_control;
 mod peer_retry;
+mod peer_rotation;
 mod relay_body_queue;
 mod relay_grant_capacity;
 mod relay_owners;

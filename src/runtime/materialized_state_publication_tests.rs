@@ -1041,7 +1041,7 @@ async fn the_owner_answers_a_held_unit_question_once_its_branches_change() {
     };
     use nervix_primitives::time::timeout;
 
-    use crate::runtime::{local_save::NodeSave, *};
+    use crate::runtime::*;
 
     let runtime = Runtime::default();
     let placed = placement();
@@ -1113,7 +1113,7 @@ async fn the_owner_answers_a_held_unit_question_once_its_branches_change() {
         (&mut held).now_or_never().is_none(),
         "a newer row of a branch that holds one changes nothing the question names"
     );
-    runtime.inner.node_save.send_replace(NodeSave::Saving);
+    runtime.mark_node_saving(DomainsElsewhere::Every);
     let stopping = timeout(Duration::from_secs(30), held)
         .await
         .assured("the owner's stop answers the held question");
