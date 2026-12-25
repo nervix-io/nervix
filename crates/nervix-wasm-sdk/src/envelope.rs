@@ -6,7 +6,8 @@ use arrow_schema::{DataType, Field, Schema, TimeUnit};
 use error_stack::{Report, Result, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_wasm_protocol::{
-    AckSidecar, Envelope, EnvelopeRef, OutputColumnRef, ProcessorType, ProtocolError, RoutedOutput,
+    AckSidecar, DecimalWidth, Envelope, EnvelopeRef, OutputColumnRef, ProcessorType, ProtocolError,
+    RoutedOutput,
 };
 
 use crate::error::GuestError;
@@ -187,6 +188,14 @@ impl ProcessorTypeArrow for ProcessorType {
             Self::Bytes => DataType::Binary,
             Self::Datetime => DataType::Timestamp(TimeUnit::Nanosecond, Some("+00:00".into())),
             Self::Duration => DataType::Duration(TimeUnit::Nanosecond),
+            Self::Decimal(digits) => {
+                let precision = digits.precision();
+                let scale = i8::try_from(digits.scale()).assured("decimal scale is at most 76");
+                match digits.width() {
+                    DecimalWidth::Bits128 => DataType::Decimal128(precision, scale),
+                    DecimalWidth::Bits256 => DataType::Decimal256(precision, scale),
+                }
+            }
             Self::F32 => DataType::Float32,
             Self::F64 => DataType::Float64,
             Self::Array { element, len } => DataType::FixedSizeList(

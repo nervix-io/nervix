@@ -33,7 +33,11 @@
 
 use super::*;
 use crate::runtime::{
-    relay_channel::RelayDispatchPermit, relay_slicing::OutboundRelayBody,
+    relay_channel::RelayDispatchPermit,
+    relay_delivery_charge::{
+        DeliveryCourse, DeliveryPreparation, PreparationStep, PreparedDelivery,
+    },
+    relay_slicing::{EncodedRelayBody, OutboundRelayBody},
     remote_dispatch::RemoteDispatchError,
 };
 
@@ -228,18 +232,17 @@ impl RelayBoundaryServices {
         unit: Unit,
     ) -> OwnerDelivery {
         let branch = self.channels.bind_relay(&batch.key, unit);
+        // The wait borrows the delivery where this call keeps it, as `Self::deliver_to_owner` says.
+        let delivery = std::pin::pin!(self.deliver_to_owner(
+            domain,
+            relay,
+            unit,
+            batch,
+            &branch,
+            OwnerDeliverySource::Accepted,
+        ));
         self.remote_ack_timing
-            .keep_alive_while_pending(
-                batch,
-                self.deliver_to_owner(
-                    domain,
-                    relay,
-                    unit,
-                    batch,
-                    &branch,
-                    OwnerDeliverySource::Accepted,
-                ),
-            )
+            .keep_alive_while_pending(batch, delivery)
             .await
     }
 
@@ -255,23 +258,31 @@ impl RelayBoundaryServices {
         branch: &RelayBranchChannels,
         producer_lifetime: Option<&CancellationToken>,
     ) -> OwnerDelivery {
+        // The wait borrows the delivery where this call keeps it, as `Self::deliver_to_owner` says.
+        let delivery = std::pin::pin!(self.deliver_to_owner(
+            domain,
+            relay,
+            unit,
+            batch,
+            branch,
+            OwnerDeliverySource::Producer {
+                lifetime: producer_lifetime,
+            },
+        ));
         self.remote_ack_timing
-            .keep_alive_while_pending(
-                batch,
-                self.deliver_to_owner(
-                    domain,
-                    relay,
-                    unit,
-                    batch,
-                    branch,
-                    OwnerDeliverySource::Producer {
-                        lifetime: producer_lifetime,
-                    },
-                ),
-            )
+            .keep_alive_while_pending(batch, delivery)
             .await
     }
 
+    /// Delivers `batch` to the owner of `unit` on another node, through the channels of `branch`.
+    ///
+    /// Its callers pin the delivery where they keep it and lend it to the wait that keeps its
+    /// acknowledgements alive. That wait takes its work by value, and an `async fn` keeps a future
+    /// handed to it twice, as its argument and inside the future it awaits. Through its gates, its
+    /// one charge, its question and its parts the delivery keeps more than any other step of a
+    /// producer that hands a batch to a relay, so handed over by value it would be kept twice in the
+    /// future of every producer that can reach a relay on another node, an emitter's or a
+    /// processor's error arms included.
     async fn deliver_to_owner(
         &self,
         domain: &DomainName,
@@ -321,8 +332,10 @@ impl RelayBoundaryServices {
         else {
             return self.end_unsent_owner_delivery(unit, branch, batch, channel);
         };
-        // The delivery's records are stored before its body is encoded, so a delivery that waits
-        // for room to store them holds no encoded body meanwhile.
+        // The delivery takes everything it holds of this node's relay memory as one charge, while
+        // it holds none of it: its body, the records of its rows and its question to the owner. No
+        // step after that waits for relay memory, so an owner that holds the delivery back is asked
+        // again without the delivery waiting behind others that wait for memory.
         let timing = dispatcher.registry.timing();
         let deadline = dispatcher.delivery_deadline(timing);
         let forwarded = batch
@@ -330,18 +343,39 @@ impl RelayBoundaryServices {
             .iter()
             .map(RemoteDispatcher::forwarded_ack)
             .collect();
-        let storage = dispatcher
-            .store_pending_acks(
-                &owner_node,
-                forwarded,
-                deadline,
-                timing,
-                channel.cancelled(),
-            )
+        let course = DeliveryCourse {
+            node: &owner_node,
+            channel,
+            deadline,
+            timing,
+        };
+        let payload_of = |encoded: EncodedRelayBody, acks, delivery| RelayPayload {
+            ack_timing: timing,
+            decoded_bytes: encoded.decoded_bytes,
+            delivery,
+            // The owner can still be installing the change this route came from. The revision tells
+            // it to hold the rows until it has, rather than to refuse them.
+            route: RelayPayloadRoute::Ingress { installed_by },
+            domain: domain.clone(),
+            relay: relay.clone(),
+            unit,
+            key: BranchKey::to_remote_key(&batch.key),
+            batch_ipc: encoded.batch_ipc,
+            metadata: batch.metadata.to_remote(),
+            acks,
+            admission: None,
+        };
+        let mut outbound = OutboundRelayBody::new(&batch.batch);
+        let prepared = dispatcher
+            .prepare_delivery(course, &mut outbound, Some(forwarded), &payload_of)
             .await;
-        let mut remote_acks = match storage {
-            Ok(RemoteAckStorage::Stored(registrations)) => registrations,
-            Ok(RemoteAckStorage::Cancelled { unstored }) => {
+        let PreparedDelivery {
+            payload,
+            records,
+            mut question,
+        } = match prepared {
+            DeliveryPreparation::Prepared(prepared) => *prepared,
+            DeliveryPreparation::Cancelled { unstored } => {
                 // Nothing was stored for the owner, so the shares this delivery forwarded end
                 // here, and each record keeps only the shares its batch holds, which the batch's
                 // next delivery or its failure decides.
@@ -350,68 +384,49 @@ impl RelayBoundaryServices {
                 }
                 return self.end_unsent_owner_delivery(unit, branch, batch, channel);
             }
-            Err(error) => {
+            DeliveryPreparation::Failed {
+                unstored,
+                failure,
+                step,
+            } => {
                 warn!(
                     domain = domain.as_str(),
                     relay = relay.as_str(),
                     scope = %BranchScope::from(&batch.key),
                     target_node = %owner_node,
-                    error = %format_args!("{error:#}"),
-                    "failed to store the acknowledgements of a relay batch for its owner"
+                    error = %format_args!("{failure:#}"),
+                    "failed to prepare a relay batch for its owner"
                 );
-                let reason = format!("{error:#}");
+                let reason = format!("{failure:#}");
+                for forwarded in unstored {
+                    forwarded.ack_success();
+                }
                 for ack in &batch.acks {
                     ack.no_ack(reason.clone());
                 }
-                let cause = error.change_context(RelayRefusal::RemoteAcknowledgements);
+                let refusal = match step {
+                    PreparationStep::Charge => RelayRefusal::RemoteAcknowledgements,
+                    PreparationStep::Encoding => RelayRefusal::RemoteEncoding,
+                };
+                let cause = failure.change_context(refusal);
                 return OwnerDelivery::Failed(RelayRejection::new(batch.clone(), cause));
             }
         };
-        let mut outbound = OutboundRelayBody::new(&batch.batch);
-        let encoding = outbound.encoded(dispatcher);
-        let encoded = match channel.while_producer_lives(encoding).await {
-            Some(Ok(encoded)) => encoded,
-            Some(Err(error)) => {
-                for registration in remote_acks.registrations().iter().flatten() {
-                    dispatcher.clear_pending_ack(registration);
-                }
-                for ack in batch.acks.iter() {
-                    ack.no_ack(format!("{error:#}"));
-                }
-                let cause = error.change_context(RelayRefusal::RemoteEncoding);
-                return OwnerDelivery::Failed(RelayRejection::new(batch.clone(), cause));
-            }
-            None => return reject_owner_delivery(batch, channel.cancellation_refusal()),
-        };
-        let delivery = channel.slot.next_delivery_with_policy(remote_acks.timing());
+        let mut remote_acks =
+            records.verified("a delivery to its owner keeps the records of the rows it forwards");
         let admission_result = dispatcher
             .dispatch_sliced_relay_payload(
-                &owner_node,
-                RelayPayload {
-                    ack_timing: remote_acks.timing(),
-                    decoded_bytes: encoded.decoded_bytes,
-                    delivery,
-                    // The owner can still be installing the change this route came from. The
-                    // revision tells it to hold the rows until it has, rather than to refuse them.
-                    route: RelayPayloadRoute::Ingress { installed_by },
-                    domain: domain.clone(),
-                    relay: relay.clone(),
-                    unit,
-                    key: BranchKey::to_remote_key(&batch.key),
-                    batch_ipc: encoded.batch_ipc,
-                    metadata: batch.metadata.to_remote(),
-                    acks: remote_acks.registrations().to_vec(),
-                    admission: None,
-                },
+                course,
+                payload,
                 &mut outbound,
-                channel,
-                deadline,
+                &mut question,
                 Some(&mut remote_acks),
             )
             .await;
         // The owner took the body or the delivery ended, and a wait for the route that replaces a
-        // departed owner needs none.
+        // departed owner needs neither the body nor the room of its question.
         drop(outbound);
+        drop(question);
         let Err(mut error) = admission_result else {
             return OwnerDelivery::Admitted;
         };
