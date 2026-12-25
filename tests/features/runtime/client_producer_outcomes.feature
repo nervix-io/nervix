@@ -144,6 +144,7 @@ Feature: Client producer row outcomes
 
   Scenario Outline: A client receives every rejected row when they exceed one reply's limits
     Given node-3 starts with session-collection-entries = <collection_limit>
+    And node-3 starts with session-subscription-rows-per-frame = 64
     And node-3 starts with session-frame-bytes = <frame_limit>
     And runtime replication is configured with replica count 0 and snapshot interval "100ms"
     And the production sticky scheduler is configured
@@ -166,40 +167,15 @@ Feature: Client producer row outcomes
       """
     And client "app" is connected to node "node-3"
     When within "30s" client "app" opens producer "measurements" on ingestor "measurements" expecting fields "divisor I64"
-    And producer "measurements" submits batch "dense result" with rows
-      | divisor |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-      | 0       |
-    Then batch "dense result" reports only rows "1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24" rejected
+    And producer "measurements" submits batch "dense result" with 2048 zero-divisor rows
+    Then batch "dense result" reports all 2048 rows rejected
 
     Examples:
       | owner  | collection_limit | frame_limit |
-      | node-1 | 1                | 4MiB        |
-      | node-3 | 1                | 4MiB        |
-      | node-1 | 262144           | 1KiB        |
-      | node-3 | 262144           | 1KiB        |
+      | node-1 | 64               | 4MiB        |
+      | node-3 | 64               | 4MiB        |
+      | node-1 | 262144           | 64KiB       |
+      | node-3 | 262144           | 64KiB       |
 
   Scenario Outline: Stopping execution keeps the results of rows that already finished
     Given runtime replication is configured with replica count 0 and snapshot interval "100ms"

@@ -129,7 +129,10 @@ pub struct SubmissionRowsAssembly {
 }
 
 impl SubmissionRowsAssembly {
-    pub fn start(part: SubmissionRowsPart, max_rows: NonZeroU32) -> Result<Self, WireDecodeError> {
+    pub fn start(
+        part: SubmissionRowsPart,
+        max_rows: NonZeroU32,
+    ) -> Result<Self, Report<WireDecodeError>> {
         if part.offset != 0 || part.row_count > max_rows || !part.is_canonical() {
             return Err(Self::invalid_sequence());
         }
@@ -140,7 +143,7 @@ impl SubmissionRowsAssembly {
         })
     }
 
-    pub fn append(&mut self, mut part: SubmissionRowsPart) -> Result<(), WireDecodeError> {
+    pub fn append(&mut self, mut part: SubmissionRowsPart) -> Result<(), Report<WireDecodeError>> {
         if part.row_count != self.row_count
             || part.total_results != self.total_results
             || u32::try_from(self.incomplete.len()) != Ok(part.offset)
@@ -168,11 +171,11 @@ impl SubmissionRowsAssembly {
         })
     }
 
-    fn invalid_sequence() -> WireDecodeError {
-        WireDecodeError::InvalidValue {
+    fn invalid_sequence() -> Report<WireDecodeError> {
+        Report::new(WireDecodeError::InvalidValue {
             field: ENTRIES_FIELD,
             kind: "contiguous, ordered parts for a single submitted batch",
-        }
+        })
     }
 }
 

@@ -1665,7 +1665,7 @@ impl ExchangeReader {
         &mut self,
         request_id: RequestId,
         part: SubmissionRowsPart,
-    ) -> Result<Option<ClientSubmissionRows>, wire::WireDecodeError> {
+    ) -> Result<Option<ClientSubmissionRows>, Report<wire::WireDecodeError>> {
         let pending = self.pending.lock();
         let PendingReplies::Open { waiters, .. } = &*pending else {
             return Ok(None);
@@ -1680,10 +1680,10 @@ impl ExchangeReader {
             return Ok(None);
         };
         let Some(max_rows) = waiter.expected.submission_rows else {
-            return Err(wire::WireDecodeError::InvalidValue {
+            return Err(Report::new(wire::WireDecodeError::InvalidValue {
                 field: "SubmissionRowsPart",
                 kind: "reply to a submitted producer batch",
-            });
+            }));
         };
         waiter.progress.send_replace(());
         drop(pending);

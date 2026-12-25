@@ -1159,6 +1159,31 @@ async fn when_producer_submits_rows(
     submit_rows(world, producer, batch, step, CreditUse::Exact).await;
 }
 
+#[when(expr = "producer {string} submits batch {string} with {int} zero-divisor rows")]
+async fn when_producer_submits_zero_divisors(
+    world: &mut ScenarioWorld,
+    producer: String,
+    batch: String,
+    count: usize,
+) {
+    let fields = &world.scenario_producer(&producer).description().fields;
+    assert_eq!(fields.len(), 1);
+    assert_eq!(fields[0].name.as_str(), "divisor");
+    let rows = RecordBatch::try_new(
+        StdArc::new(SchemaField::arrow_schema(fields)),
+        vec![StdArc::new(Int64Array::from(vec![0; count]))],
+    )
+    .expect("the producer accepts a divisor column");
+    submit(
+        world,
+        producer,
+        batch,
+        SubmittedBody::Rows(rows),
+        CreditUse::Exact,
+    )
+    .await;
+}
+
 /// Submits the rows of the step's table `count` times, each time once the batch before it
 /// completed, so whatever takes the rows takes every batch on its own.
 #[when(expr = "producer {string} completes {int} batches one after another, each with rows")]
@@ -1465,21 +1490,36 @@ async fn then_batch_completes(world: &mut ScenarioWorld, batch: String) {
 }
 
 #[then(expr = "batch {string} reports only row {int} rejected")]
-async fn then_batch_reports_rejected_row(world: &mut ScenarioWorld, batch: String, row: usize) {
-    assert_row_outcomes(world, batch, &row.to_string(), "rejected").await;
+async fn then_batch_reports_rejected_row(world: &mut ScenarioWorld, batch: String, row: u64) {
+    assert_row_outcomes(world, batch, [row], "rejected").await;
 }
 
 #[then(expr = "batch {string} reports only rows {string} rejected")]
 async fn then_batch_reports_rejected_rows(world: &mut ScenarioWorld, batch: String, rows: String) {
-    assert_row_outcomes(world, batch, &rows, "rejected").await;
+    let rows = rows.split(',').map(|row| row.trim().parse().unwrap());
+    assert_row_outcomes(world, batch, rows, "rejected").await;
+}
+
+#[then(expr = "batch {string} reports all {int} rows rejected")]
+async fn then_batch_reports_every_row_rejected(
+    world: &mut ScenarioWorld,
+    batch: String,
+    count: u64,
+) {
+    assert_row_outcomes(world, batch, 1..=count, "rejected").await;
 }
 
 #[then(expr = "batch {string} reports only row {int} interrupted")]
-async fn then_batch_reports_interrupted_row(world: &mut ScenarioWorld, batch: String, row: usize) {
-    assert_row_outcomes(world, batch, &row.to_string(), "interrupted").await;
+async fn then_batch_reports_interrupted_row(world: &mut ScenarioWorld, batch: String, row: u64) {
+    assert_row_outcomes(world, batch, [row], "interrupted").await;
 }
 
-async fn assert_row_outcomes(world: &mut ScenarioWorld, batch: String, rows: &str, cause: &str) {
+async fn assert_row_outcomes(
+    world: &mut ScenarioWorld,
+    batch: String,
+    rows: impl IntoIterator<Item = u64>,
+    cause: &str,
+) {
     let batch = expand_placeholders(world, &batch);
     let answered = answered(world, &batch).await;
     let outcomes = answered.outcome.rows.as_ref().unwrap_or_else(|| {
@@ -1506,10 +1546,7 @@ async fn assert_row_outcomes(world: &mut ScenarioWorld, batch: String, rows: &st
             (u64::from(row.row) + 1, cause)
         })
         .collect::<Vec<_>>();
-    let expected = rows
-        .split(',')
-        .map(|row| (row.trim().parse::<u64>().unwrap(), cause))
-        .collect::<Vec<_>>();
+    let expected = rows.into_iter().map(|row| (row, cause)).collect::<Vec<_>>();
     assert_eq!(actual, expected, "batch '{batch}' noncompleted rows");
 }
 
