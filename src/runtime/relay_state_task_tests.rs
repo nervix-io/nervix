@@ -49,6 +49,13 @@ use crate::{
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
 
+#[cfg(feature = "shuttle")]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_claim_shuttle_tests.rs"]
+mod claim_shuttle_tests;
 #[cfg(feature = "testing")]
 #[cfg_attr(
     nervix_lint,
@@ -70,6 +77,13 @@ mod forget_shuttle_tests;
 )]
 #[path = "relay_claim_offer_tests.rs"]
 mod claim_offers;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_list_confirmation_tests.rs"]
+mod list_confirmation;
 
 fn direct(count: u16) -> ResolvedParametrizerPartitions {
     ResolvedParametrizerPartitions::Direct(
@@ -1416,7 +1430,10 @@ fn shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed()
                     .changed()
                     .await
                     .assured("the partition publishes the removal");
-                assert!(run.follow_partition().is_continue());
+                assert!(
+                    run.follow_partition(&ListConfirmation::without_restored_branches())
+                        .is_continue()
+                );
                 assert!(
                     read.record(&acme).is_none(),
                     "the unit holds no row of a branch its partition removed"
@@ -1469,7 +1486,10 @@ async fn a_materialized_relay_keeps_its_rows_while_its_partition_table_cannot_be
         read.record(&acme).is_some(),
         "a write the partition's table cannot confirm or deny is kept"
     );
-    assert!(run.follow_partition().is_continue());
+    assert!(
+        run.follow_partition(&ListConfirmation::without_restored_branches())
+            .is_continue()
+    );
     assert!(
         read.record(&acme).is_some(),
         "an unreadable table authorizes no deletion"

@@ -559,7 +559,9 @@ node; route-local `FLUSH` controls output delivery from the node. The two polici
 Transforming routes use one [working message](working-message.md) from input through finalization.
 Transforming routes—ingestors after decoding, reingestors, junctions, deduplicators, reorderers,
 and codec emitters—may use `INHERIT`. Generators, windows, inferencers, WASM processors,
-correlators, and direct emitters are set-only and reject `INHERIT`. Generated inferencer and WASM
+correlators, and direct emitters are set-only and reject `INHERIT` on their routes. A correlator's
+`CORRELATE BY SCHEMA` key is no route: each side builds it from its own record with `INHERIT`,
+`SET` or both, as a deduplicator's `DEDUPLICATE ON SCHEMA` key does. Generated inferencer and WASM
 state is an immutable read source shared independently by every route; it is not an automatically
 initialized output and it is not exposed as `input` or `message`.
 
@@ -1121,8 +1123,9 @@ RELOCATE <selection> ONTO NODE <node_id>
 ```
 
 `<state table clauses>` are, in this order, an optional `WHERE <condition>` over `partition`,
-`branch.<field>`, `state.<column>` and, on a reorderer's `pending` table, `ordering_key.<field>`, an
-optional `LIMIT <n> [AFTER '<continuation>']` and an
+`branch.<field>`, `state.<column>` and the key a table's rows carry (`ordering_key.<field>` on a
+reorderer's `pending` table, `correlation_key.<field>` on a correlator's `left` and `right` tables),
+an optional `LIMIT <n> [AFTER '<continuation>']` and an
 optional `FORMAT TEXT | JSON`. `<wasm state clauses>` keep the optional `FOR ALL BRANCHES`,
 `FOR UNPARAMETRIZED` or `FOR BRANCH KEY { <field> = <literal>, ... }` selector, `LIMIT` and
 `FORMAT TEXT | JSONL`. Every state read returns one typed envelope; see

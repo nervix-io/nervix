@@ -143,7 +143,7 @@ fn condition(expression: &Expression) -> UnitCondition {
                 field("divisor", ParseAsType::I64),
                 field("note", ParseAsType::String),
             ],
-            ordering_key: &[],
+            key: None,
         },
         None,
     )

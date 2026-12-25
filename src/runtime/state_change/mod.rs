@@ -481,8 +481,9 @@ impl StateChangeUnit {
     /// The branch table of the partition `unit` as its scheduled owner published it, once this node
     /// has it, or nothing when the node has no part of the partition any more.
     ///
-    /// The owner tells its followers of its next change only. A node that returned, or that was out
-    /// of reach, therefore has no table while the partition is quiet, so the page asks for it.
+    /// A node that has just installed the partition has no table until the owner tells it something.
+    /// While the partition is quiet, that can take until the owner next looks after its followers,
+    /// so the page asks for the table.
     async fn partition_table(
         &self,
         parametrizer: &ParametrizerName,

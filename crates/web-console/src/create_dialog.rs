@@ -272,9 +272,9 @@ pub(crate) enum ChoiceControl {
     ProcessorRightTimeoutRelay,
     /// Inserts a window input field as the argument of the window's aggregate.
     ProcessorAggregateField,
-    /// Inserts a field of the left side's record into `CORRELATE WHERE`.
+    /// Inserts a field of the left side's record into the left side's key assignments.
     ProcessorCorrelateLeftField,
-    /// Inserts a field of the right side's record into `CORRELATE WHERE`.
+    /// Inserts a field of the right side's record into the right side's key assignments.
     ProcessorCorrelateRightField,
     /// Inserts a field of the left side's record into the last output assignment.
     ProcessorRouteLeftField,
