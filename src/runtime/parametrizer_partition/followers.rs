@@ -4,8 +4,8 @@
 //! Layer: data plane.
 //!
 //! - **Owns.** The table revision each follower last confirmed, which followers run no graph and
-//!   need no table, what a follower is told next, and the round that tells every follower within
-//!   reach.
+//!   need no table, what a follower is told next, the round that tells every follower within reach,
+//!   and the answer to a follower that asks whether its table is still the owner's.
 //! - **Depends on.** The owner's table revisions, and a carrier that knows whom it reaches, stores
 //!   the registry and takes one message to a follower.
 //! - **Must not know.** Branch keys, eviction, the transport or how a follower applies a change.
@@ -81,9 +81,9 @@ impl PartitionFollowers {
         }
     }
 
-    /// Add the entry point on `node`, which asks for a branch, to the followers. A node that asks
-    /// runs graphs, whatever it answered before. Returns whether it was not a follower that runs
-    /// graphs until now.
+    /// Add `node`, whose entry point asks for a branch or which asks for the table itself, to the
+    /// followers. A node that asks runs graphs, whatever it answered before. Returns whether it was
+    /// not a follower that runs graphs until now.
     pub(super) fn enroll(&mut self, node: &ClusterNodeName) -> bool {
         match self.tables.get(node) {
             Some(FollowerTable::Unconfirmed | FollowerTable::Confirmed(_)) => false,
@@ -102,6 +102,14 @@ impl PartitionFollowers {
             .filter(|(_, table)| **table != FollowerTable::Confirmed(version))
             .map(|(follower, _)| follower.clone())
             .collect()
+    }
+
+    /// What the owner knows of the table on `follower`.
+    fn table_of(&self, follower: &ClusterNodeName) -> FollowerTable {
+        match self.tables.get(follower) {
+            Some(table) => *table,
+            None => FollowerTable::Unconfirmed,
+        }
     }
 
     /// Takes what the owner knew of the table on `follower` before it tells it something. Nothing
@@ -240,44 +248,100 @@ impl ParametrizerPartition {
                     }
                 }
             }
-            // The complete table can show a removal that could not be stored when it was decided.
-            // A follower drops that branch's state for good, so the registry is stored first. A
-            // registry that cannot be stored holds the complete table back from every follower.
+            // A registry that cannot be stored holds the complete table back from every follower.
             news.store(self)?;
-            let told = news
-                .tell(
-                    &follower,
-                    BranchPublicationRequest::ReplaceTable {
-                        subject: self.subject.clone(),
-                        version,
-                    },
-                )
-                .await;
-            match told {
-                Ok(held) if held.version == Some(version) => {
-                    self.followers
-                        .answered(follower, FollowerTable::Confirmed(version));
-                }
-                Ok(_) => {
-                    failure.get_or_insert_with(|| {
-                        RemoteOperationFailure::failed(
-                            subject_failure(&self.subject),
-                            "a follower holds another table revision than the one it was sent",
-                        )
-                    });
-                }
-                Err(BranchExchangeRefusal::RunsNoGraph) => {
-                    self.followers
-                        .answered(follower, FollowerTable::WithoutGraphs);
-                }
-                Err(BranchExchangeRefusal::Operation(error)) => {
-                    failure.get_or_insert(error);
-                }
+            if let Err(error) = self.send_table(&follower, news).await {
+                failure.get_or_insert(error);
             }
         }
         match failure {
             Some(failure) => Err(failure),
             None => Ok(()),
+        }
+    }
+
+    /// Bring `follower`, which holds `held` and asks whether that is still the owner's table, to
+    /// this owner's table, and return once it holds it.
+    ///
+    /// The follower's node may have been out of reach, or stood still, without noticing. The owner
+    /// knows what it missed: a follower that confirmed this table was told of every change since,
+    /// and any other gets the complete table. A follower that names no table lost the one it
+    /// confirmed, as a restarted node has, so it gets the table again too.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a follower asks once for each time its node restored branches that this \
+                      table decides about"
+        )
+    )]
+    pub(super) async fn confirm_follower(
+        &mut self,
+        follower: &ClusterNodeName,
+        held: HeldBranchTable,
+        news: &impl FollowerNews,
+    ) -> Result<(), RemoteOperationFailure> {
+        self.followers.enroll(follower);
+        let current = FollowerTable::Confirmed(self.table.version);
+        if held.version.is_some() && self.followers.table_of(follower) == current {
+            return Ok(());
+        }
+        news.store(self)?;
+        self.followers.question(follower);
+        self.send_table(follower, news).await?;
+        if self.followers.table_of(follower) == current {
+            Ok(())
+        } else {
+            // The follower's graphs ended after it asked. It asks again if it needs the answer.
+            Err(RemoteOperationFailure::not_ready(subject_failure(
+                &self.subject,
+            )))
+        }
+    }
+
+    /// Send `follower` the complete table, and record what it holds afterwards.
+    ///
+    /// The complete table can show a removal that could not be stored when it was decided. A
+    /// follower drops that branch's state for good, so the caller stores the registry first.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a follower gets the complete table once for each time it missed a \
+                      branch-table revision"
+        )
+    )]
+    async fn send_table(
+        &mut self,
+        follower: &ClusterNodeName,
+        news: &impl FollowerNews,
+    ) -> Result<(), RemoteOperationFailure> {
+        let version = self.table.version;
+        let told = news
+            .tell(
+                follower,
+                BranchPublicationRequest::ReplaceTable {
+                    subject: self.subject.clone(),
+                    version,
+                },
+            )
+            .await;
+        match told {
+            Ok(held) if held.version == Some(version) => {
+                self.followers
+                    .answered(follower.clone(), FollowerTable::Confirmed(version));
+                Ok(())
+            }
+            Ok(_) => Err(RemoteOperationFailure::failed(
+                subject_failure(&self.subject),
+                "a follower holds another table revision than the one it was sent",
+            )),
+            Err(BranchExchangeRefusal::RunsNoGraph) => {
+                self.followers
+                    .answered(follower.clone(), FollowerTable::WithoutGraphs);
+                Ok(())
+            }
+            Err(BranchExchangeRefusal::Operation(error)) => Err(error),
         }
     }
 }

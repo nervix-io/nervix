@@ -24,6 +24,9 @@
 #   branch_saves_output_topic  the topic its window's results go to
 #   branch_saves_window        its window processor
 #   branch_saves_parametrizer  its parametrizer
+#
+# A scenario that runs on the graph and the records of another one also assigns branch_saves_graph,
+# the name of that one.
 
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
@@ -70,9 +73,9 @@ branch_saves_install() {
     if [[ -n "${prepare}" ]]; then
         "${prepare}"
     fi
-    cp "${script_dir}/fixtures/${branch_saves_scenario}.plexus" \
-        "${artifact_dir}/fixtures/${branch_saves_scenario}.plexus"
-    branch_saves_cli "$(<"${artifact_dir}/fixtures/${branch_saves_scenario}.plexus")" \
+    local graph="${branch_saves_graph:-${branch_saves_scenario}}.plexus"
+    cp "${script_dir}/fixtures/${graph}" "${artifact_dir}/fixtures/${graph}"
+    branch_saves_cli "$(<"${artifact_dir}/fixtures/${graph}")" \
         >"${case_dir}/configure-plexus.txt" 2>&1
     branch_saves_cli 'START;' >"${case_dir}/start.txt" 2>&1
     branch_saves_cli "DESCRIBE WINDOW PROCESSOR ${branch_saves_window};" >"${case_dir}/window.txt" 2>&1 \
@@ -82,7 +85,7 @@ branch_saves_install() {
 # Writes the records of STEP to FILE, from the scenario's record generator.
 branch_saves_fixture() {
     jq -nc --arg run_id "${run_id}" --arg step "$1" \
-        -f "${script_dir}/fixtures/generate-${branch_saves_scenario}.jq" >"$2"
+        -f "${script_dir}/fixtures/generate-${branch_saves_graph:-${branch_saves_scenario}}.jq" >"$2"
 }
 
 # Produces the records of STEP.

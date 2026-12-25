@@ -286,6 +286,13 @@
           "run": ["observed-handoff", "--nodes", "3"]
         },
         {
+          "id": "returned-replica",
+          "shard": 18,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a node that takes a window over again and drops the rows of a branch that began while it was away",
+          "run": ["returned-replica"]
+        },
+        {
           "id": "moved-partition",
           "shard": 8,
           "budget_minutes": 12,
@@ -1058,7 +1065,7 @@
         },
         {
           "id": "equal-copies",
-          "shard": 18,
+          "shard": 5,
           "budget_minutes": 10,
           "note": "the chaos reproduction of equal copies Sync 01 lets a recovery use although one replica joined later",
           "run": ["equal-copies", "--nodes", "3"]
