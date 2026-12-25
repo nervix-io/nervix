@@ -50,10 +50,7 @@ use super::{
     },
     *,
 };
-use crate::{
-    application::test_fixtures::TestCertificateAuthority,
-    runtime::test_fixtures::{domain, named},
-};
+use crate::{application::test_fixtures::TestCertificateAuthority, runtime::test_fixtures::named};
 
 /// Another node of the cluster, which follows the partitions of the node under test.
 struct OtherNode {

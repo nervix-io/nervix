@@ -26,7 +26,7 @@ use super::{
         tests::{at, subject, tenant},
         transition_tests::{
             HANG_GUARD, KeyToMove, TestNode, changed_epoch, direct, inherited, inherited_tenant,
-            let_others_wait, lifetimes_after, local, moved_tenants, scheduled, with_partition_on,
+            let_others_wait, lifetimes_after, moved_tenants, scheduled, with_partition_on,
         },
     },
     *,
