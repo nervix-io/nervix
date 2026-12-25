@@ -24,7 +24,6 @@
 use std::ops::Range;
 
 use error_stack::ResultExt as _;
-use futures_util::future::Either;
 use nervix_interconnect::{
     RelayGrantRefusal, RelayQuestion, RelaySendProgress, RemoteAckWatchCharge, RetryEnd,
     TransportError,
@@ -39,6 +38,7 @@ use super::{
     relay_slicing::{EncodedRelayBody, OutboundRelayBody},
     remote_ack_owner::RecordsReturn,
     remote_ack_registrar::{RegistrarLook, RegistrarPresence},
+    remote_ack_watcher::RemoteAckWatcher,
     *,
 };
 use crate::runtime_schema::batch_payload_bytes;
@@ -356,14 +356,14 @@ struct RemoteRelayAdmissionContext<'a> {
 
 /// One row's receiver-side acknowledgement, owned by the batch that admitted it. The batch
 /// multiplexes progress and keepalive polls so a wide relay frame does not create a task per row.
-struct RemoteAckWatch {
-    completion: AckCompletion,
-    registration: RemoteAckRegistration,
-    registrar: RegistrarPresence,
+pub(super) struct RemoteAckWatch {
+    pub(super) completion: AckCompletion,
+    pub(super) registration: RemoteAckRegistration,
+    pub(super) registrar: RegistrarPresence,
 }
 
 /// What one look at a receiver's acknowledgement watch sends to its registrar.
-enum RemoteAckWatchReport {
+pub(super) enum RemoteAckWatchReport {
     /// Send this report. A terminal outcome is the watch's last one.
     Send(RemoteAckOutcome),
     /// End the watch without sending anything more.
@@ -373,7 +373,7 @@ enum RemoteAckWatchReport {
 impl RemoteAckWatch {
     /// A watch that starts now, before the registrar's run has appeared in the live view, for an
     /// acknowledgement a delivery captured `timing` for.
-    fn new(
+    pub(super) fn new(
         completion: AckCompletion,
         registration: RemoteAckRegistration,
         timing: nervix_models::RemoteAckTiming,
@@ -391,7 +391,7 @@ impl RemoteAckWatch {
     /// What the watch sends after its root reported `progress` since the last look, when the
     /// live view shows `live` for the registrar's node and membership `keeps_node` or no longer
     /// lists it, at `now`.
-    fn next_report(
+    pub(super) fn next_report(
         &mut self,
         progress: Option<AckProgress>,
         live: Option<ClusterNodeIncarnation>,
@@ -414,83 +414,6 @@ impl RemoteAckWatch {
         };
         RemoteAckWatchReport::Send(outcome)
     }
-}
-
-async fn wait_remote_ack_progress(
-    mut watch: RemoteAckWatch,
-    timing: &nervix_models::RemoteAckTiming,
-) -> RemoteAckWatchStep {
-    let progress = nervix_primitives::select! {
-        _ = nervix_primitives::declare_timer!(silence, "Receiver's per-row acknowledgement progress report", sleep(timing.remote_ack_alive_interval)) => None,
-        progress = watch.completion.wait_for_progress() => Some(progress),
-    };
-    RemoteAckWatchStep::Looked { watch, progress }
-}
-
-/// What one future of a receiver's acknowledgement watcher came to: a look at a watch's root, or
-/// the delivery of a report it sent.
-enum RemoteAckWatchStep {
-    Looked {
-        watch: RemoteAckWatch,
-        progress: Option<AckProgress>,
-    },
-    Sent {
-        watch: RemoteAckWatch,
-        terminal: bool,
-    },
-}
-
-/// Sends `outcome`, the report of `watch`, to the watch's registrar until it takes it or the
-/// registrar's node leaves, and reports whether it was the watch's last.
-async fn send_remote_ack_report(
-    domain: &DomainName,
-    dispatcher: &RemoteDispatcher,
-    fault_injection: &ConfiguredFaultInjection,
-    watch: RemoteAckWatch,
-    outcome: RemoteAckOutcome,
-) -> RemoteAckWatchStep {
-    let ack = &watch.registration;
-    let terminal = !outcome.is_progress();
-    trace!(domain = domain.as_str(), ack_id = ack.ack_id, target_node = %ack.registrar,
-        terminal, "sending remote ack progress");
-    if terminal {
-        fault_injection
-            .hold_unsent_remote_acknowledgement_if_armed(dispatcher.local_node_id(), ack)
-            .await;
-    }
-    let fail_first = terminal
-        && fault_injection
-            .fails_remote_acknowledgement_send(dispatcher.local_node_id(), ack.registrar.node_id());
-    #[cfg(feature = "testing")]
-    if terminal
-        && let Some(broken) = fault_injection.take_link_break(
-            ack.registrar.node_id(),
-            crate::fault_injection::LinkBreakRequest::RecordAcknowledgement,
-        )
-    {
-        dispatcher
-            .interconnect
-            .break_link_on_next_acknowledgement_for_test(ack.registrar.node_id().clone(), broken);
-    }
-    if let Err(error) = dispatcher
-        .dispatch_until_delivered(
-            ack.registrar.node_id(),
-            Envelope::Ack(ack.resolution(outcome)),
-            fail_first,
-        )
-        .await
-    {
-        if let RemoteDispatchError::TargetLeft { .. } = error.current_context() {
-            debug!(domain = domain.as_str(), ack_id = ack.ack_id,
-                target_node = %ack.registrar,
-                "stopped returning remote ack progress to a node that left the cluster");
-        } else {
-            warn!(domain = domain.as_str(), ack_id = ack.ack_id,
-                target_node = %ack.registrar, error = %format_args!("{error:#}"),
-                "failed to return remote ack progress");
-        }
-    }
-    RemoteAckWatchStep::Sent { watch, terminal }
 }
 
 fn remote_ack_progress(completion: &AckCompletion) -> RemoteAckOutcome {
@@ -1604,41 +1527,31 @@ impl RemoteDispatcher {
         node_id: &ClusterNodeName,
         envelope: Envelope,
     ) -> error_stack::Result<(), RemoteDispatchError> {
-        self.dispatch_until_delivered(node_id, envelope, false)
-            .await
-    }
-
-    /// [`Self::dispatch`], whose first send fails in transport when `fail_first` is set, as a
-    /// scenario's fault injection makes a connection break under it.
-    async fn dispatch_until_delivered(
-        &self,
-        node_id: &ClusterNodeName,
-        envelope: Envelope,
-        fail_first: bool,
-    ) -> error_stack::Result<(), RemoteDispatchError> {
-        let mut injected_failure = fail_first;
         let delivered = self
             .interconnect
             .retry_envelope(node_id, &envelope)
             .ended_by(self.registry.stop_token())
-            .until_delivered(|| {
-                let injected = std::mem::take(&mut injected_failure);
-                let envelope = envelope.clone();
-                async move {
-                    if injected {
-                        return Err(Report::new(TransportError::Io(std::io::Error::from(
-                            std::io::ErrorKind::ConnectionReset,
-                        ))));
-                    }
-                    self.interconnect.send(node_id, envelope).await
-                }
-            })
+            .until_delivered(|| self.interconnect.send(node_id, envelope.clone()))
             .await;
-        let Err(undelivered) = delivered else {
-            return Ok(());
-        };
+        match delivered {
+            Ok(()) => Ok(()),
+            Err(undelivered) => Err(Self::undelivered(
+                node_id,
+                undelivered.end,
+                undelivered.failure,
+            )),
+        }
+    }
+
+    /// The failure of an envelope to `node_id` whose delivery ended with `end`, after `failure`,
+    /// the last failure of a send, when one failed.
+    pub(super) fn undelivered(
+        node_id: &ClusterNodeName,
+        end: RetryEnd,
+        failure: Option<Report<TransportError>>,
+    ) -> Report<RemoteDispatchError> {
         let target = node_id.clone();
-        let context = match undelivered.end {
+        let context = match end {
             RetryEnd::MemberLeft => RemoteDispatchError::TargetLeft { target },
             RetryEnd::CallerStopped => RemoteDispatchError::RuntimeStopped { target },
             RetryEnd::RunEnded
@@ -1646,9 +1559,9 @@ impl RemoteDispatcher {
             | RetryEnd::DeadlinePassed
             | RetryEnd::Unavoidable => RemoteDispatchError::Send { target },
         };
-        match undelivered.failure {
-            Some(failure) => Err(failure.change_context(context)),
-            None => Err(Report::new(context)),
+        match failure {
+            Some(failure) => failure.change_context(context),
+            None => Report::new(context),
         }
     }
 }
@@ -1783,7 +1696,7 @@ impl Runtime {
             .remote_dispatcher
             .store(Some(StdArc::new(dispatcher)));
         let registry = self.inner.remote_dispatch.clone();
-        self.spawn_remote_ack_watcher_task(async move {
+        self.spawn_remote_ack_watcher_task(move || async move {
             registry.sweep_pending_acks(&membership).await;
         });
     }
@@ -2529,12 +2442,9 @@ impl Runtime {
         }
     }
 
-    #[cfg_attr(
-        nervix_lint,
-        nervix::dispatch(reason = "the receiver batch owns the bounded set of row progress \
-                                   futures that this stream polls")
-    )]
-    fn spawn_remote_ack_watchers(
+    /// Starts the task that returns what becomes of the rows of `watches`, one admitted delivery's,
+    /// to the node that registered them.
+    pub(super) fn spawn_remote_ack_watchers(
         &self,
         domain: DomainName,
         dispatcher: StdArc<RemoteDispatcher>,
@@ -2542,67 +2452,26 @@ impl Runtime {
         charge: RemoteAckWatchCharge,
         timing: nervix_models::RemoteAckTiming,
     ) {
-        let fault_injection = self.inner.fault_injection.clone();
-        let watcher = async move {
-            // Each watch returns its share of the charge as it ends, so a held delivery finds room
-            // as soon as rows are reported rather than when the whole batch is.
-            let mut charge = charge;
-            // A report goes out while the watcher keeps taking the next one: the rows a window
-            // takes in together report together, and each waits only for its own delivery.
-            let mut steps = FuturesUnordered::new();
-            for watch in watches {
-                steps.push(Either::Left(wait_remote_ack_progress(watch, &timing)));
-            }
-            while let Some(step) = steps.next().await {
-                nervix_primitives::task::consume_budget().await;
-                let (mut watch, progress) = match step {
-                    RemoteAckWatchStep::Looked { watch, progress } => (watch, progress),
-                    RemoteAckWatchStep::Sent { watch, terminal } => {
-                        if terminal {
-                            // The registrar's node took the outcome or left the cluster, so the
-                            // row's root stops counting here.
-                            drop(watch);
-                            charge = charge.release_watch();
-                        } else {
-                            steps.push(Either::Left(wait_remote_ack_progress(watch, &timing)));
-                        }
-                        continue;
-                    }
-                };
-                let registrar = watch.registration.registrar.node_id();
-                let live = fault_injection
-                    .registrar_live_view_override(dispatcher.local_node_id(), registrar)
-                    .unwrap_or_else(|| dispatcher.cluster.live_node_incarnation(registrar));
-                let keeps_node = dispatcher.interconnect.target_is_live(registrar);
-                let report = watch.next_report(progress, live, keeps_node, Instant::now());
-                let outcome = match report {
-                    RemoteAckWatchReport::Send(outcome) => outcome,
-                    RemoteAckWatchReport::Release => {
-                        debug!(domain = domain.as_str(), ack_id = watch.registration.ack_id,
-                            target_node = %watch.registration.registrar,
-                            registrar = ?watch.registrar,
-                            "stopped reporting a remote ack whose registrar run was replaced or \
-                             whose node left the cluster");
-                        charge = charge.release_watch();
-                        continue;
-                    }
-                };
-                steps.push(Either::Right(send_remote_ack_report(
-                    &domain,
-                    &dispatcher,
-                    &fault_injection,
-                    watch,
-                    outcome,
-                )));
-            }
+        let watcher = RemoteAckWatcher {
+            domain,
+            dispatcher,
+            timing,
         };
-        self.spawn_remote_ack_watcher_task(watcher);
+        self.spawn_remote_ack_watcher_task(move || watcher.run(watches, charge));
     }
 
-    fn spawn_remote_ack_watcher_task(
-        &self,
-        task: impl std::future::Future<Output = ()> + Send + 'static,
-    ) {
+    /// Runs the work that `start` begins, in a task of its own, until it ends or this runtime ends
+    /// its acknowledgement watchers. The work begins inside the task, which so keeps it once: a
+    /// future handed over here would be kept as this call's argument and in the wait it is part of.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "only this runtime's watcher of one delivery and its \
+                                   acknowledgement sweeps begin their work here")
+    )]
+    fn spawn_remote_ack_watcher_task<W>(&self, start: impl FnOnce() -> W + Send + 'static)
+    where
+        W: Future<Output = ()> + Send + 'static,
+    {
         let shutdown = self.inner.remote_ack_watcher_shutdown.clone();
         if shutdown.is_cancelled() {
             return;
@@ -2611,7 +2480,7 @@ impl Runtime {
             nervix_primitives::select! {
                 biased;
                 _ = shutdown.cancelled() => {}
-                _ = task => {}
+                _ = start() => {}
             }
         });
     }

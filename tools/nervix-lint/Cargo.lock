@@ -693,6 +693,7 @@ dependencies = [
  "meticulous",
  "nervix-primitives-macros",
  "parking_lot",
+ "pin-project-lite",
  "socket2",
  "tokio",
  "tokio-stream",

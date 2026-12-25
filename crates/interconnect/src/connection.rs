@@ -113,6 +113,7 @@ mod stream_releases;
 pub(crate) mod stream_slots;
 mod targets;
 
+pub use acknowledgements::AcknowledgementUnderWay;
 use acknowledgements::{ACKNOWLEDGEMENTS_PATH, AcknowledgementLane};
 use body::{
     ReceivedBody, declared_bytes, declared_length, exchange_reset, read_body, read_body_into,

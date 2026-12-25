@@ -1492,11 +1492,13 @@ taken resets the opening with `REFUSED_STREAM` before it reads any of it, so tha
 as well. When a stream ends while its opener or a sender of frames still writes, the failure names
 what ended it, the peer's answer, its reset or the lost connection, because that decides what follows.
 
-An envelope another node needs and that has no answer, a record acknowledgement, a progress report,
-a relay admission outcome or a replica's acknowledgement of a checkpoint, is sent again the same way
-by `Transport::retry_envelope` until the member takes it. Such an envelope is sent for every
-acknowledgement and report, so it follows the member's link only once a send of it has failed, and
-a send that succeeds reads no link. The member leaving, the caller's stop and this node's transport
+An envelope another node needs and that has no answer, a relay admission outcome or a replica's
+acknowledgement of a checkpoint, is sent again the same way by `Transport::retry_envelope` until the
+member takes it. Such an envelope is sent for every delivery, so it follows the member's link only
+once a send of it has failed, and a send that succeeds reads no link. A record acknowledgement and a
+progress report are handed to [the acknowledgement stream](#the-acknowledgement-stream), which
+carries what the member has not confirmed again itself; one that could not be handed over goes by
+`Transport::retry_envelope`. The member leaving, the caller's stop and this node's transport
 stopping end a send under way as well as a wait between two sends, because a send waits for its
 connection for as long as that connection lives. An envelope its peer refuses with an HTTP status
 over a connection that stays goes again after the retry back-off, since nothing announces when the
@@ -1803,15 +1805,24 @@ resolution, charged to the management class until the other node confirms it.
 The node that receives the stream applies its frames in order. It hands each to its application's
 incoming queue, and for a terminal admission outcome retires the delivery's outbound admission, as
 [Acknowledgement Registrations](#acknowledgement-registrations) describes. After each frame it
-confirms how many frames of the stream it has applied so far. The sender of an acknowledgement waits
-for that confirmation, so a caller learns, as before, that its acknowledgement was taken. A frame
-waiting for confirmation holds nothing back: a node writes every acknowledgement it owes as soon as
-it is owed, so the rows of a batch that a window takes in together are reported together.
+confirms how many frames of the stream it has applied so far, so confirmations come in the order the
+frames were written. A frame waiting for confirmation holds nothing back: a node takes the next
+acknowledgement it owes as soon as it has written the one before it, so the rows of a batch that a
+window takes in together are reported together.
+
+Whoever owes an acknowledgement learns that it was taken in one of two ways. The sender of an
+admission outcome waits for the confirmation. The task that reports the rows of a delivery hands
+their reports over with `Transport::hand_over_acknowledgement`, one after the other, and waits for
+the oldest confirmation alone, since every later one follows it.
 
 No count of requests holds an acknowledgement back, and acknowledgements never travel behind a relay
 body. While the receiving node's queue has no place for the next one, it stops reading the stream,
 and the stream's flow control holds the other node back. That is the only backpressure the stream
-applies.
+applies. What it has no room for stays with the deliveries that owe it, and so it does while no
+connection leads to the other node. A peer that takes nothing therefore holds no more of the
+management class than the stream's window has room for, and the next acknowledgement of each delivery
+that owes it one. Those deliveries take turns, so one of hundreds of thousands of rows delays the
+outcome of another by one frame and not by all of its own.
 
 A stream that breaks is opened again as every send towards another node is sent again, as [Sending
 A Request Again](#sending-a-request-again) describes: at once when a connection came since, and
@@ -1835,7 +1846,8 @@ reaches its next keepalive without a rebuild, as
 
 A receiver reports every record acknowledgement it holds to the node that registered it. While the
 downstream work the acknowledgement stands for continues, it sends a report 100 milliseconds after
-its previous one was delivered, and when the work completes it sends the terminal outcome. Each
+its previous one was delivered, and when the work completes it sends the terminal outcome. One task
+reports for all rows of a delivery, and a row has at most one report under way. Each
 report and the outcome is sent until it is delivered, as [Sending A Request
 Again](#sending-a-request-again) describes, for as long as membership keeps the registering node: a
 send whose connection broke goes again as soon as a connection to that node can carry it, and a send

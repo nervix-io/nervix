@@ -252,9 +252,16 @@ process-wide detector on each tracked acquisition and release, and the nodes of 
 one process share that detector, which is why a recurring pass takes guards in proportion to its
 live work and never to a fixed capacity.
 Record allocation reserves relay memory before creating its retained rows, and a receiver batch
-watcher task takes the part of its delivery's grant that was charged for its rows. A batch task multiplexes row progress and keepalive polls on its captured alive interval (100 milliseconds by default);
-each row and the single task have fixed charges. The cadence remains shorter than a one-second
-ingestor ACK timeout while task cardinality stays bounded by admitted batches. Before admission, the
+watcher task takes the part of its delivery's grant that was charged for its rows. A batch task
+multiplexes row progress and keepalive polls on its captured alive interval (100 milliseconds by
+default); each row and the single task have fixed charges, and hold no more than those. The cadence
+remains shorter than a one-second ingestor ACK timeout while task cardinality stays bounded by
+admitted batches. The task hands the rows' reports to the registering node's [acknowledgement
+stream](interconnect.md#the-acknowledgement-stream) one after the other. The stream takes them no
+faster than it writes them, so a row never prepares a send of its own: it either waits for its next
+report, or keeps the report's place in line until the stream confirms it. The task polls its rows
+only [within its cooperative budget](execution-primitives.md#executor-and-clock-permissions), so a
+turn costs what the rows due in it cost, however many rows the batch carries. Before admission, the
 delivering side reports the batch's records alive from inside the delivery itself: the task that
 runs the delivery races it against a timer of the committed alive interval and, each time the timer
 wins, publishes progress on each record's own acknowledgement root. That adds no task, no

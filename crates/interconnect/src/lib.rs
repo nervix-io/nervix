@@ -97,9 +97,10 @@ pub use client_endpoints::{
 #[cfg(feature = "shuttle")]
 pub use connection::IncomingQueue;
 pub use connection::{
-    ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver, DuplexResponses, DuplexSendProgress,
-    DuplexSender, EncodedMessage, IncomingByteStream, IncomingEnvelopes, MemberLink,
-    RelayAdmission, RelayCancellationGuard, RelayQuestion, RelayQuestionWrite, RelaySendProgress,
+    AcknowledgementUnderWay, ChargedItem, DuplexCodec, DuplexItems, DuplexReceiver,
+    DuplexResponses, DuplexSendProgress, DuplexSender, EncodedMessage, IncomingByteStream,
+    IncomingEnvelopes, MemberLink, RelayAdmission, RelayCancellationGuard, RelayQuestion,
+    RelayQuestionWrite, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
 pub use handoff_releases::{
@@ -1562,6 +1563,21 @@ impl Transport {
         envelope: Envelope,
     ) -> Result<(), Report<TransportError>> {
         self.inner.send(peer_node_id, envelope).await
+    }
+
+    /// Hands `acknowledgement` to the stream that returns this node's acknowledgements to
+    /// `peer_node_id`, without waiting until that node has applied it: what is returned tells when
+    /// it has. The stream takes one acknowledgement after the other, so this waits while it has no
+    /// room for the next one, while the peer cannot be reached included. It arms no timer and
+    /// follows no membership, so its caller ends a wait for a peer that left.
+    pub async fn hand_over_acknowledgement(
+        &self,
+        peer_node_id: &ClusterNodeName,
+        acknowledgement: RemoteAckResolution,
+    ) -> Result<AcknowledgementUnderWay, Report<TransportError>> {
+        self.inner
+            .hand_over_acknowledgement(peer_node_id, acknowledgement)
+            .await
     }
 
     /// The question `payload` asks its receiver, written into `room`, relay memory its delivery

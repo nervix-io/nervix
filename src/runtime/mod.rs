@@ -392,6 +392,7 @@ mod relay_subscription;
 mod relay_transit;
 mod remote_ack_owner;
 mod remote_ack_registrar;
+mod remote_ack_watcher;
 mod remote_dispatch;
 mod remote_unit_watch;
 mod reorderer;

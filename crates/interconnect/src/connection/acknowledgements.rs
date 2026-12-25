@@ -3,10 +3,11 @@
 //! Layer: engines and infrastructure.
 //!
 //! - **Owns.** One ordered acknowledgement stream for each peer this node owes acknowledgements:
-//!   opening it once there is something to send, writing each acknowledgement as one frame,
-//!   keeping every frame the peer has not confirmed, completing each sender once its frame is
-//!   confirmed, and sending the unconfirmed frames again, in order, on the next stream after one
-//!   breaks. It also owns the receiving side: applying the frames in order and confirming each.
+//!   opening it once there is something to send, taking each acknowledgement once it has written
+//!   the one before it, writing each as one frame, keeping every frame the peer has not confirmed,
+//!   completing each sender once its frame is confirmed, and sending the unconfirmed frames again,
+//!   in order, on the next stream after one breaks. It also owns the receiving side: applying the
+//!   frames in order and confirming each.
 //! - **Depends on.** The authenticated management connection and its acknowledgement stream
 //!   slots, the duplex framing, the incoming queue, the peer's relay owner, and the member link
 //!   and retry pause every send towards another node follows.
@@ -15,9 +16,11 @@
 //!
 //! An acknowledgement carries no data. It never waits behind a relay body, and no count of
 //! requests holds it back: the stream's flow control does, while the peer's incoming queue has
-//! no room for the next one. Its sender waits until the peer confirms it, as it waited for the
-//! answer to a request of its own before. A frame sent again after a break can reach the peer
-//! twice; the peer applies each acknowledgement idempotently.
+//! no room for the next one. What the stream has no room for waits with whoever owes it, so a peer
+//! that takes nothing, or cannot be reached, leaves the management class to the messages every
+//! other peer waits for. A sender either waits until the peer confirms its acknowledgement, or
+//! hands it over and waits for the confirmation later. A frame sent again after a break can reach
+//! the peer twice; the peer applies each acknowledgement idempotently.
 
 #![cfg_attr(
     nervix_lint,
@@ -86,9 +89,52 @@ impl AdmissionOutcome {
     }
 }
 
+/// How many acknowledgements wait in front of a peer's stream while it writes one: the next. The
+/// others stay with whoever owes them, and take their turn in the order they asked for it.
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "the stream writes one frame at a time, so the next one alone keeps it writing"
+    )
+)]
+const NEXT_IN_LINE: usize = 1;
+
 /// The acknowledgements this node owes one peer, handed to the task that carries them.
 pub(super) struct AcknowledgementLane {
-    owed: mpsc::UnboundedSender<OwedAcknowledgement>,
+    owed: mpsc::Sender<OwedAcknowledgement>,
+}
+
+/// An acknowledgement its peer's stream carries, whose confirmation nobody has seen yet.
+///
+/// The stream carries it until the peer confirms it, also when this is dropped. It confirms
+/// acknowledgements in the order it took them, so whoever handed over several learns that one was
+/// confirmed no later than any handed over after it.
+#[derive(Debug)]
+#[must_use = "only the confirmation tells that the peer took the acknowledgement"]
+pub struct AcknowledgementUnderWay {
+    confirmed: oneshot::Receiver<Result<(), Report<TransportError>>>,
+}
+
+impl AcknowledgementUnderWay {
+    /// Waits until the peer has applied the acknowledgement, or its delivery ended without that. A
+    /// wait dropped before it ends loses nothing, and another one goes on from there. The one that
+    /// ends takes the confirmation, so nothing is left to wait for after it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "every record acknowledgement, progress report and admission outcome a relay \
+                      delivery owes its sender awaits its confirmation here"
+        )
+    )]
+    pub async fn confirmation(&mut self) -> Result<(), Report<TransportError>> {
+        match (&mut self.confirmed).await {
+            Ok(confirmed) => confirmed,
+            // The lane's task ends only when this node's transport stops.
+            Err(_) => Err(Report::new(TransportError::ShuttingDown)),
+        }
+    }
 }
 
 /// One acknowledgement this node owes a peer.
@@ -100,11 +146,9 @@ struct OwedAcknowledgement {
 }
 
 impl AcknowledgementLane {
-    /// Starts the task that carries `peer`'s acknowledgements. The queue between the senders and
-    /// that task holds only acknowledgements whose senders wait for them, each charged to the
-    /// management class for its encoded bytes, so that class, not a count, bounds it.
+    /// Starts the task that carries `peer`'s acknowledgements.
     pub(super) fn start(state: &TransportState, peer: ClusterNodeName) -> Self {
-        let (owed, receiver) = mpsc::unbounded_channel();
+        let (owed, receiver) = mpsc::channel(NEXT_IN_LINE);
         let lane = LaneTask {
             state: state.clone(),
             peer,
@@ -135,25 +179,24 @@ impl AcknowledgementLane {
         Self { owed }
     }
 
-    /// Hands `frame`, one encoded acknowledgement, to the stream and waits until the peer has
-    /// applied it. The lane delivers it even when this caller stops waiting.
-    pub(super) async fn carry(
+    /// Hands `frame`, one encoded acknowledgement, to the stream, once the stream has taken what was
+    /// handed over before. From then on the lane delivers it even when this caller stops waiting.
+    async fn hand_over(
         &self,
         frame: ChargedBytes,
         admission: Option<AdmissionOutcome>,
-    ) -> Result<(), Report<TransportError>> {
-        let (confirmed, confirmation) = oneshot::channel();
+    ) -> Result<AcknowledgementUnderWay, Report<TransportError>> {
+        let (completion, confirmed) = oneshot::channel();
         // The lane's task ends only when this node's transport stops.
         self.owed
             .send(OwedAcknowledgement {
                 frame,
                 admission,
-                confirmed,
+                confirmed: completion,
             })
-            .map_err(|_| Report::new(TransportError::ShuttingDown))?;
-        confirmation
             .await
-            .map_err(|_| Report::new(TransportError::ShuttingDown))?
+            .map_err(|_| Report::new(TransportError::ShuttingDown))?;
+        Ok(AcknowledgementUnderWay { confirmed })
     }
 }
 
@@ -187,7 +230,7 @@ impl UnconfirmedAcknowledgement {
 struct LaneTask {
     state: TransportState,
     peer: ClusterNodeName,
-    owed: mpsc::UnboundedReceiver<OwedAcknowledgement>,
+    owed: mpsc::Receiver<OwedAcknowledgement>,
     /// Oldest first. The first `written` of them are on the current stream.
     unconfirmed: VecDeque<UnconfirmedAcknowledgement>,
 }
@@ -457,8 +500,11 @@ impl LaneTask {
                     None => std::future::pending().await,
                 }
             };
+            let all_written = written == self.unconfirmed.len();
             let owed = async {
-                if owed_open {
+                // The next acknowledgement is taken once every one before it is on the stream, so
+                // the stream's flow control holds back whoever owes more.
+                if owed_open && all_written {
                     self.owed.recv().await
                 } else {
                     std::future::pending().await
@@ -614,8 +660,7 @@ impl TransportState {
         nervix_lint,
         nervix::context(
             recurring,
-            reason = "every record acknowledgement, progress report and admission outcome a relay \
-                      delivery owes its sender passes here"
+            reason = "every admission outcome a relay delivery owes its sender passes here"
         )
     )]
     pub(super) async fn send_acknowledgement(
@@ -623,6 +668,25 @@ impl TransportState {
         peer: &ClusterNodeName,
         ack: RemoteAckResolution,
     ) -> Result<(), Report<TransportError>> {
+        let mut under_way = self.hand_over_acknowledgement(peer, ack).await?;
+        under_way.confirmation().await
+    }
+
+    /// Hands `ack` to `peer`'s acknowledgement stream, once the stream has taken what was handed
+    /// over before, without waiting until the peer has applied it.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "every record acknowledgement, progress report and admission outcome a relay \
+                      delivery owes its sender passes here"
+        )
+    )]
+    pub(crate) async fn hand_over_acknowledgement(
+        &self,
+        peer: &ClusterNodeName,
+        ack: RemoteAckResolution,
+    ) -> Result<AcknowledgementUnderWay, Report<TransportError>> {
         let class = PoolClass::Management;
         let admission = AdmissionOutcome::of(peer, &ack);
         // An acknowledgement carries the outcome of a delivery this node already resolved, which
@@ -635,7 +699,7 @@ impl TransportState {
         )
         .await?;
         let lane = self.acknowledgement_lane(peer).await?;
-        lane.carry(frame, admission).await
+        lane.hand_over(frame, admission).await
     }
 
     /// The acknowledgement lane of `peer`'s target, started the first time it is needed. A peer
