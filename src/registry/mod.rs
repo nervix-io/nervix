@@ -100,11 +100,12 @@ pub(crate) use entrypoint_plan::{
 /// `pub(in crate::registry)` or narrower, so the control plane reaches the registry only through
 /// the names below.
 pub(crate) use error::RegistryError;
+#[cfg(test)]
+pub(crate) use execution_revision::NodePartitionTransition;
 pub(crate) use execution_revision::{
     CommittedRevision, DynamicExecutionUpdate, EntitySwapExecution, ExecutionDelta, ExecutionNode,
     ExecutionRevision, ExecutionRevisionError, ExecutionUnit, InstalledSchedule,
-    NodePartitionTransition, PlannedClusterRevision, PlannedDomainChange,
-    inferencer_model_fingerprint,
+    PlannedClusterRevision, PlannedDomainChange, inferencer_model_fingerprint,
 };
 pub(crate) use graph::{ActiveGraph, EdgeKind};
 pub(crate) use hostname_transfer::{

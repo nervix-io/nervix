@@ -348,9 +348,7 @@ impl ParametrizerPartition {
     /// owner still owes a forget for leaves with a later trim, once its former partition forgot it.
     fn trim_to_limit(&mut self, protected: Option<&BranchKey>) -> Option<BranchTablePublication> {
         self.limit_needs_trim = false;
-        let Some(limit) = self.limit else {
-            return None;
-        };
+        let limit = self.limit?;
         let excess = self.active_count().checked_sub(limit.get())?;
         if excess == 0 {
             return None;
