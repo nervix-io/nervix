@@ -2,9 +2,11 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** Encoding and validating branch keys, last activity, and incarnations in the
-//!   lifecycle snapshot, beside the partition transition its unit stored it in, measuring what
-//!   encoding one takes, and walking a validated stored snapshot one branch at a time.
-//! - **Depends on.** Typed branch identities, partition epochs, timestamps, and the state codec.
+//!   lifecycle snapshot, beside the partition transition its unit stored it in and the copies that
+//!   the unit's claims took branches over with, measuring what encoding one takes, and walking a
+//!   validated stored snapshot one branch at a time.
+//! - **Depends on.** Typed branch identities, the registry a unit keeps its branches in, the
+//!   identities and revisions of their states, partition epochs, timestamps, and the state codec.
 //! - **Must not know.** Plexus parsing, graph scheduling, connector protocols, or record payloads.
 
 #![cfg_attr(
@@ -20,16 +22,18 @@ use std::{
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
+use nervix_branches::BranchRegistry;
 use nervix_execution::Cancellation;
 use nervix_models::{
-    PartitionEpochNumber, RemoteRuntimeElementValue, RemoteRuntimeField, RemoteRuntimeValue,
-    Timestamp,
+    CheckpointRevision, PartitionEpochNumber, RemoteRuntimeElementValue, RemoteRuntimeField,
+    RemoteRuntimeValue, Timestamp,
 };
+use nervix_primitives::sync::Arc;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use thiserror::Error;
 
 use super::{
-    BackupBranchLifecycleEntry, BranchKey, BranchSnapshotEntry,
+    BackupBranchLifecycleEntry, BranchKey, BranchSnapshotEntry, RuntimeState,
     native_checkpoint_encoding::{
         CancellableEntry, CancellableIterator, IteratorAsVec, scratch_bytes,
     },
@@ -56,15 +60,158 @@ impl From<&BranchSnapshotEntry<Option<BranchKey>>> for BranchLruSnapshotEntry {
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct BranchLruSnapshot {
     entries: Vec<BranchLruSnapshotEntry>,
-    /// See [`StoredLifecycle::transition`].
-    transition: Option<PartitionEpochNumber>,
+    transition: Option<StoredTransition>,
+}
+
+/// The copy of a branch's state that a claim stored, as its unit took the branch over from another
+/// one.
+///
+/// A node keeps the copy it stored of a branch that has left its unit. When the branch comes back,
+/// that copy lies where the claimed one belongs until the node has fetched the claimed one. The
+/// claim files what it received after whatever its node had kept, and every later copy follows it,
+/// so exactly the copies of `state` before `revision` are left from an earlier time.
+///
+/// A branch whose state begins anew in its unit has none any more, because the revisions of such a
+/// state start over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ClaimedCopy {
+    /// The state the copy is one of. A guest that is reset and a model that is replaced begin
+    /// another state, whose revisions say nothing about this one.
+    pub(super) state: RuntimeState,
+    pub(super) revision: CheckpointRevision,
+}
+
+/// A branch as its unit's registry holds it, for the lifecycles that the unit stores.
+pub(super) trait ListedBranch {
+    /// The copy that a claim of the unit took the branch over with. None for a branch that the unit
+    /// began itself, or whose claim found no state.
+    fn claimed_copy(&self) -> Option<&ClaimedCopy>;
+}
+
+/// What a lifecycle says about the partition transition that its unit stored it in.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+pub(super) struct StoredTransition {
+    epoch: PartitionEpochNumber,
+    /// The copies that the unit's claims took branches over with, in the order the lifecycle names
+    /// the branches in. Those of one state that follow each other share a run, because the identity
+    /// of a state takes several times the room of a revision.
+    claimed: Vec<ClaimedRun>,
+}
+
+/// Claimed copies of one state.
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+struct ClaimedRun {
+    state: RuntimeState,
+    copies: Vec<ClaimedRevision>,
+}
+
+/// One claimed copy of the state that its run names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvSerialize, RkyvDeserialize)]
+struct ClaimedRevision {
+    /// The place in the lifecycle of the branch the copy belongs to.
+    branch: u64,
+    revision: CheckpointRevision,
+}
+
+/// A claimed copy with the place in the lifecycle of the branch it belongs to.
+struct PlacedCopy {
+    branch: u64,
+    copy: ClaimedCopy,
+}
+
+impl ClaimedRun {
+    fn into_copies(self) -> impl Iterator<Item = PlacedCopy> {
+        let Self { state, copies } = self;
+        copies
+            .into_iter()
+            .map(move |ClaimedRevision { branch, revision }| PlacedCopy {
+                branch,
+                copy: ClaimedCopy { state, revision },
+            })
+    }
+}
+
+impl StoredTransition {
+    /// The transition `epoch` in a lifecycle whose unit keeps no state per branch, so that none of
+    /// its claims stored a copy.
+    pub(super) fn during(epoch: PartitionEpochNumber) -> Self {
+        Self {
+            epoch,
+            claimed: Vec::new(),
+        }
+    }
+
+    /// The transition `epoch` in a lifecycle that names the branches of `instances`, in their
+    /// order.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(
+            reason = "the branch registry's iterator walks the unit's own branches once per \
+                      stored lifecycle, each of which gives a field of its own; it waits for \
+                      nothing and acquires nothing"
+        )
+    )]
+    pub(super) fn naming<V: ListedBranch>(
+        epoch: PartitionEpochNumber,
+        instances: &BranchRegistry<Option<BranchKey>, V>,
+    ) -> Self {
+        let branches = instances.branches();
+        Self::with_claimed(epoch, branches.map(|(_, branch)| branch.claimed_copy()))
+    }
+
+    /// The transition `epoch` in a lifecycle with one branch for each of `copies`, in their order.
+    /// Each of them is the copy that a claim took the branch over with, if one did.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "each caller's iterator reads the branches of one unit it \
+                                   already holds; it waits for nothing and acquires nothing")
+    )]
+    fn with_claimed<'a>(
+        epoch: PartitionEpochNumber,
+        copies: impl Iterator<Item = Option<&'a ClaimedCopy>>,
+    ) -> Self {
+        let mut claimed: Vec<ClaimedRun> = Vec::new();
+        for (branch, copy) in copies.enumerate() {
+            let Some(copy) = copy else {
+                continue;
+            };
+            let revision = ClaimedRevision {
+                branch: branch.arch_into(),
+                revision: copy.revision,
+            };
+            match claimed.last_mut() {
+                Some(run) if run.state == copy.state => run.copies.push(revision),
+                Some(_) | None => claimed.push(ClaimedRun {
+                    state: copy.state,
+                    copies: vec![revision],
+                }),
+            }
+        }
+        Self { epoch, claimed }
+    }
+
+    /// The heap this takes. Nothing when that does not fit the address space.
+    pub(super) fn held_bytes(&self) -> Option<usize> {
+        let mut held = self
+            .claimed
+            .capacity()
+            .checked_mul(size_of::<ClaimedRun>())?;
+        for run in &self.claimed {
+            let copies = run
+                .copies
+                .capacity()
+                .checked_mul(size_of::<ClaimedRevision>())?;
+            held = held.checked_add(copies)?;
+        }
+        Some(held)
+    }
 }
 
 /// What a unit stored about its branches.
 #[derive(Debug)]
 pub(super) struct StoredLifecycle {
     /// The branches the unit had, least recently active first.
-    pub(super) branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+    pub(super) branches: Vec<StoredBranch>,
     /// The partition transition the unit took part in as it stored them, or nothing when it took
     /// part in none.
     ///
@@ -75,22 +222,79 @@ pub(super) struct StoredLifecycle {
     pub(super) transition: Option<PartitionEpochNumber>,
 }
 
+/// A branch that a stored lifecycle names.
+#[derive(Debug, Clone)]
+pub(super) struct StoredBranch {
+    pub(super) lifetime: BranchSnapshotEntry<Option<BranchKey>>,
+    /// The copy that a claim of the unit took the branch over with. None as well in a lifecycle that
+    /// was stored outside a transition: no other unit can have the branch then, so nothing depends
+    /// on it.
+    pub(super) claimed_copy: Option<Arc<ClaimedCopy>>,
+}
+
 impl StoredLifecycle {
     /// Reads the lifecycle `payload` holds.
     pub(super) fn decode(payload: &[u8]) -> error_stack::Result<Self, BranchLruSnapshotError> {
         let snapshot = access_snapshot(payload)?;
-        let mut branches = Vec::with_capacity(snapshot.entries.len());
-        for (index, entry) in snapshot.entries.iter().enumerate() {
-            branches.push(entry.instance(index)?);
-        }
-        let transition = rkyv::deserialize::<Option<PartitionEpochNumber>, rkyv::rancor::Error>(
+        let transition = rkyv::deserialize::<Option<StoredTransition>, rkyv::rancor::Error>(
             &snapshot.transition,
         )
         .map_err(|error| Report::new(BranchLruSnapshotError::Decode).attach_printable(error))?;
+        let (transition, claimed) = match transition {
+            Some(StoredTransition { epoch, claimed }) => (Some(epoch), claimed),
+            None => (None, Vec::new()),
+        };
+        let copies = claimed.into_iter().flat_map(ClaimedRun::into_copies);
+        let mut copies = copies.peekable();
+        let mut branches = Vec::with_capacity(snapshot.entries.len());
+        for (index, lifetime) in snapshot.lifetimes().enumerate() {
+            let place: u64 = index.arch_into();
+            let claimed_copy = copies
+                .next_if(|placed| placed.branch == place)
+                .map(|placed| Arc::new(placed.copy));
+            branches.push(StoredBranch {
+                lifetime: lifetime?,
+                claimed_copy,
+            });
+        }
+        // The copies come in the order of the branches, so one that is left belongs to none.
+        if let Some(PlacedCopy { branch, .. }) = copies.next() {
+            return Err(Report::new(BranchLruSnapshotError::ClaimedCopy { branch }));
+        }
         Ok(Self {
             branches,
             transition,
         })
+    }
+
+    /// Encodes the lifecycle as its unit stores it.
+    pub(super) fn encode(&self) -> error_stack::Result<Vec<u8>, BranchLruSnapshotError> {
+        let entries = self.branches.iter();
+        let entries = entries.map(|branch| BranchLruSnapshotEntry::from(&branch.lifetime));
+        BranchLruSnapshot {
+            entries: entries.collect(),
+            transition: self.stored_transition(),
+        }
+        .encode()
+    }
+
+    fn stored_transition(&self) -> Option<StoredTransition> {
+        let epoch = self.transition?;
+        let copies = self.branches.iter();
+        let copies = copies.map(|branch| branch.claimed_copy.as_deref());
+        Some(StoredTransition::with_claimed(epoch, copies))
+    }
+}
+
+impl BranchLruSnapshot {
+    fn encode(&self) -> error_stack::Result<Vec<u8>, BranchLruSnapshotError> {
+        match rkyv::to_bytes::<rkyv::rancor::Error>(self) {
+            Ok(payload) => Ok(payload.to_vec()),
+            Err(error) => Err(Report::new(BranchLruSnapshotError::Encode {
+                entries: self.entries.len(),
+            })
+            .attach_printable(error)),
+        }
     }
 }
 
@@ -101,7 +305,8 @@ impl StoredLifecycle {
 struct StreamingBranchLruSnapshot<'a, I: ExactSizeIterator<Item = BranchLruSnapshotEntry> + Clone> {
     #[rkyv(with = IteratorAsVec<CancellableEntry<'a, BranchLruSnapshotEntry>>, omit_bounds)]
     entries: CancellableIterator<'a, I>,
-    transition: Option<PartitionEpochNumber>,
+    #[rkyv(with = rkyv::with::Map<rkyv::with::Inline>, omit_bounds)]
+    transition: Option<&'a StoredTransition>,
 }
 
 /// Writes the current native shape without retaining converted entries or encoded output.
@@ -150,7 +355,8 @@ pub(super) fn write_branch_lru_snapshot(
 /// Streams `entries` into `writer` in the current native shape, byte for byte what
 /// [`encode_branch_lru_snapshot`] writes for the same lifecycle. Each entry is converted when it is
 /// serialized and again when it is resolved, so one converted entry exists at a time. `nested` is
-/// the most serializer scratch the key of any one entry takes.
+/// the most serializer scratch that the key of any one entry takes, or `transition`, which is
+/// serialized once the entries are.
 #[cfg_attr(
     nervix_lint,
     nervix::dispatch(
@@ -160,7 +366,7 @@ pub(super) fn write_branch_lru_snapshot(
 )]
 fn stream_branch_lru_snapshot(
     entries: impl ExactSizeIterator<Item = BranchLruSnapshotEntry> + Clone,
-    transition: Option<PartitionEpochNumber>,
+    transition: Option<&StoredTransition>,
     nested: usize,
     writer: &mut dyn Write,
     cancellation: &Cancellation,
@@ -186,13 +392,16 @@ fn stream_branch_lru_snapshot(
     Ok(())
 }
 
-/// What encoding one lifecycle takes, counted from its branches one at a time.
+/// What encoding one lifecycle takes, counted from its branches one at a time and from what it says
+/// about its transition.
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct LifecycleFootprint {
     branches: usize,
-    /// What the branches' keys archive to beyond their archived entries.
+    /// What the branches' keys archive to beyond their archived entries, and the copies that claims
+    /// took branches over with beyond the archived root.
     archived: u64,
-    /// The most serializer resolvers archiving one branch's key holds at once.
+    /// The most serializer resolvers that archiving one branch's key holds at once, or archiving
+    /// the claimed copies.
     nested: u64,
     /// The most heap one branch's remote key takes while it is built. One is built at a time.
     converted: u64,
@@ -210,9 +419,30 @@ impl LifecycleFootprint {
         Some(())
     }
 
+    /// Counts what the lifecycle says about `transition`. Nothing when what it takes does not fit a
+    /// `u64`.
+    pub(super) fn add_transition(&mut self, transition: &StoredTransition) -> Option<()> {
+        let runs = transition.claimed.len();
+        let mut archived = runs
+            .checked_mul(size_of::<rkyv::Archived<ClaimedRun>>())?
+            .checked_add(alignment_padding::<rkyv::Archived<ClaimedRun>>())?;
+        for run in &transition.claimed {
+            let copies = run
+                .copies
+                .len()
+                .checked_mul(size_of::<rkyv::Archived<ClaimedRevision>>())?
+                .checked_add(alignment_padding::<rkyv::Archived<ClaimedRevision>>())?;
+            archived = archived.checked_add(copies)?;
+        }
+        let resolvers = runs.checked_mul(size_of::<<ClaimedRun as Archive>::Resolver>())?;
+        self.archived = self.archived.checked_add(archived.arch_into())?;
+        self.nested = self.nested.max(resolvers.arch_into());
+        Some(())
+    }
+
     /// The encoded lifecycle, at most: the archived root and the archived branches, each behind the
-    /// padding that aligns it, and what the branches' keys write beyond them. Nothing when that
-    /// does not fit the address space.
+    /// padding that aligns it, and what the branches' keys and the claimed copies write beyond them.
+    /// Nothing when that does not fit the address space.
     pub(super) fn payload_bytes(&self) -> Option<usize> {
         let root = size_of::<rkyv::Archived<BranchLruSnapshot>>()
             .checked_add(alignment_padding::<rkyv::Archived<BranchLruSnapshot>>())?;
@@ -236,13 +466,13 @@ impl LifecycleFootprint {
         usize::try_from(self.nested).ok()
     }
 
-    /// Encodes the lifecycle of `branches`, the branches this footprint counted, that a unit
-    /// stores during `transition` into one buffer of the measured size, checking `cancellation`
-    /// before each branch.
+    /// Encodes the lifecycle of `branches` that a unit stores during `transition`, both of which
+    /// this footprint counted, into one buffer of the measured size, checking `cancellation` before
+    /// each branch.
     pub(super) fn encode(
         &self,
         branches: &[BranchSnapshotEntry<Option<BranchKey>>],
-        transition: Option<PartitionEpochNumber>,
+        transition: Option<&StoredTransition>,
         cancellation: &Cancellation,
     ) -> error_stack::Result<Vec<u8>, BranchLruSnapshotError> {
         debug_assert_eq!(self.branches, branches.len(), "every branch was counted");
@@ -311,6 +541,11 @@ pub(super) enum BranchLruSnapshotError {
     Incarnation { entry: usize },
     #[error("branch-LRU entry {entry} stores its branch key outside the key's canonical form")]
     NonCanonicalKey { entry: usize },
+    #[error(
+        "the branch-LRU snapshot gives a claimed copy for branch {branch}, which it does not name \
+         in that order"
+    )]
+    ClaimedCopy { branch: u64 },
     #[error("the branch lifecycle has no placement under the committed schedule")]
     Unplaced,
     #[error("failed to read the restorable branch-LRU snapshot")]
@@ -329,33 +564,24 @@ pub(super) enum BranchLruSnapshotError {
 /// none.
 pub(super) fn encode_branch_lru_snapshot(
     entries: &[BranchSnapshotEntry<Option<BranchKey>>],
-    transition: Option<PartitionEpochNumber>,
+    transition: Option<StoredTransition>,
 ) -> error_stack::Result<Vec<u8>, BranchLruSnapshotError> {
-    let snapshot = BranchLruSnapshot {
+    BranchLruSnapshot {
         entries: entries.iter().map(BranchLruSnapshotEntry::from).collect(),
         transition,
-    };
-    {
-        let mapping_input =
-            rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).map(|bytes| bytes.to_vec());
-        match mapping_input {
-            Ok(mapped_value) => Ok(mapped_value),
-            Err(error) => Err(Report::new(BranchLruSnapshotError::Encode {
-                entries: entries.len(),
-            })
-            .attach_printable(error)),
-        }
     }
+    .encode()
 }
 
 /// The branches of the lifecycle `payload` holds.
 pub(super) fn decode_branch_lru_snapshot(
     payload: &[u8],
 ) -> error_stack::Result<Vec<BranchSnapshotEntry<Option<BranchKey>>>, BranchLruSnapshotError> {
-    let StoredLifecycle {
-        branches,
-        transition: _,
-    } = StoredLifecycle::decode(payload)?;
+    let snapshot = access_snapshot(payload)?;
+    let mut branches = Vec::with_capacity(snapshot.entries.len());
+    for lifetime in snapshot.lifetimes() {
+        branches.push(lifetime?);
+    }
     Ok(branches)
 }
 
@@ -364,6 +590,18 @@ fn access_snapshot(
 ) -> error_stack::Result<&ArchivedBranchLruSnapshot, BranchLruSnapshotError> {
     rkyv::access::<ArchivedBranchLruSnapshot, rkyv::rancor::Error>(payload)
         .map_err(|error| Report::new(BranchLruSnapshotError::Decode).attach_printable(error))
+}
+
+impl ArchivedBranchLruSnapshot {
+    /// The typed branches the archived snapshot records, in its order.
+    fn lifetimes(
+        &self,
+    ) -> impl Iterator<
+        Item = error_stack::Result<BranchSnapshotEntry<Option<BranchKey>>, BranchLruSnapshotError>,
+    > {
+        let entries = self.entries.iter().enumerate();
+        entries.map(|(index, entry)| entry.instance(index))
+    }
 }
 
 impl ArchivedBranchLruSnapshotEntry {
@@ -519,41 +757,91 @@ fn assert_same_entries(
     }
 }
 
+/// The branches of a stored lifecycle without the copies that claims took them over with.
+#[cfg(test)]
+fn lifetimes(lifecycle: &StoredLifecycle) -> Vec<BranchSnapshotEntry<Option<BranchKey>>> {
+    let branches = lifecycle.branches.iter();
+    branches.map(|branch| branch.lifetime.clone()).collect()
+}
+
+/// Asserts that `restored` says exactly what `expected` does.
+#[cfg(test)]
+fn assert_same_lifecycle(restored: &StoredLifecycle, expected: &StoredLifecycle) {
+    assert_same_entries(&lifetimes(restored), &lifetimes(expected));
+    for (restored, expected) in restored.branches.iter().zip(&expected.branches) {
+        assert_eq!(restored.claimed_copy, expected.claimed_copy);
+    }
+    assert_eq!(restored.transition, expected.transition);
+}
+
 /// A generated lifecycle snapshot stores through `stored`, the checkpoint envelope a node keeps it
 /// in, and restores every branch's typed key, last activity and incarnation in order, beside the
-/// partition transition its unit stored it in.
+/// partition transition its unit stored it in and the copies the unit's claims took branches over
+/// with, which are copies of the states that `state` draws.
 #[cfg(test)]
 pub(in crate::runtime) fn assert_generated_lifecycle_survives(
     arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
+    state: impl Fn(&mut nervix_arbitrary::Arbitrary<'_>) -> RuntimeState,
     stored: impl FnOnce(Vec<u8>) -> Vec<u8>,
 ) {
     use meticulous::ResultExt as _;
+    use nervix_models::CheckpointLineage;
 
-    let entries = arbitrary.records(|arbitrary| BranchSnapshotEntry {
-        key: BranchKey::generated_scope(arbitrary),
-        last_ingestion: arbitrary.timestamp(),
-        incarnation: arbitrary.positive_u64().get(),
-    });
     let transition = if arbitrary.entropy().flag() {
         Some(PartitionEpochNumber::new(arbitrary.positive_u64()))
     } else {
         None
     };
-    let payload = encode_branch_lru_snapshot(&entries, transition)
+    // Most branches of a unit have a copy of the same state.
+    let common = state(arbitrary);
+    let branches = arbitrary.records(|arbitrary| {
+        let lifetime = BranchSnapshotEntry {
+            key: BranchKey::generated_scope(arbitrary),
+            last_ingestion: arbitrary.timestamp(),
+            incarnation: arbitrary.positive_u64().get(),
+        };
+        let claimed_copy = if transition.is_some() && arbitrary.entropy().flag() {
+            let state = if arbitrary.entropy().flag() {
+                common
+            } else {
+                state(arbitrary)
+            };
+            let lineage = CheckpointLineage::new(arbitrary.entropy().any_u64());
+            let revision = CheckpointRevision::new(lineage, arbitrary.entropy().any_u64());
+            Some(Arc::new(ClaimedCopy { state, revision }))
+        } else {
+            None
+        };
+        StoredBranch {
+            lifetime,
+            claimed_copy,
+        }
+    });
+    let lifecycle = StoredLifecycle {
+        branches,
+        transition,
+    };
+    let payload = lifecycle
+        .encode()
         .assured("a bounded generated lifecycle encodes");
     assert_eq!(
-        measured_encoding(&entries, transition),
+        measured_encoding(
+            &lifetimes(&lifecycle),
+            lifecycle.stored_transition().as_ref()
+        ),
         payload,
         "the measured encoding writes the bytes of the ordinary one"
     );
     let restored = StoredLifecycle::decode(&stored(payload))
         .assured("a stored lifecycle decodes from its own encoding");
-    assert_same_entries(&restored.branches, &entries);
-    assert_eq!(restored.transition, transition);
+    assert_same_lifecycle(&restored, &lifecycle);
 }
 
 #[cfg(test)]
-fn footprint_of(entries: &[BranchSnapshotEntry<Option<BranchKey>>]) -> LifecycleFootprint {
+fn footprint_of(
+    entries: &[BranchSnapshotEntry<Option<BranchKey>>],
+    transition: Option<&StoredTransition>,
+) -> LifecycleFootprint {
     use meticulous::OptionExt as _;
 
     let mut footprint = LifecycleFootprint::default();
@@ -561,6 +849,11 @@ fn footprint_of(entries: &[BranchSnapshotEntry<Option<BranchKey>>]) -> Lifecycle
         footprint
             .add(&entry.key)
             .assured("a bounded lifecycle is counted");
+    }
+    if let Some(transition) = transition {
+        footprint
+            .add_transition(transition)
+            .assured("a bounded lifecycle's claimed copies are counted");
     }
     footprint
 }
@@ -570,11 +863,11 @@ fn footprint_of(entries: &[BranchSnapshotEntry<Option<BranchKey>>]) -> Lifecycle
 #[cfg(test)]
 fn measured_encoding(
     entries: &[BranchSnapshotEntry<Option<BranchKey>>],
-    transition: Option<PartitionEpochNumber>,
+    transition: Option<&StoredTransition>,
 ) -> Vec<u8> {
     use meticulous::{OptionExt as _, ResultExt as _};
 
-    let footprint = footprint_of(entries);
+    let footprint = footprint_of(entries, transition);
     let bound = footprint
         .payload_bytes()
         .assured("a bounded lifecycle's size fits the address space");
@@ -590,19 +883,17 @@ fn measured_encoding(
     payload
 }
 
-/// Arbitrary bytes read as a stored lifecycle either fail with the snapshot's typed decode, key or
-/// incarnation failure, or restore a lifecycle that stores back unchanged.
+/// Arbitrary bytes read as a stored lifecycle either fail with the snapshot's typed decode, key,
+/// incarnation or claimed-copy failure, or restore a lifecycle that stores back unchanged.
 #[cfg(test)]
 pub(in crate::runtime) fn assert_lifecycle_payload_decodes_typed(payload: &[u8]) {
     use meticulous::ResultExt as _;
 
     match StoredLifecycle::decode(payload) {
         Ok(lifecycle) => {
-            let encoded = encode_branch_lru_snapshot(&lifecycle.branches, lifecycle.transition)
-                .assured("a decoded lifecycle encodes");
+            let encoded = lifecycle.encode().assured("a decoded lifecycle encodes");
             let again = StoredLifecycle::decode(&encoded).assured("a re-encoded lifecycle decodes");
-            assert_same_entries(&again.branches, &lifecycle.branches);
-            assert_eq!(again.transition, lifecycle.transition);
+            assert_same_lifecycle(&again, &lifecycle);
         }
         Err(report) => assert!(
             matches!(
@@ -610,6 +901,7 @@ pub(in crate::runtime) fn assert_lifecycle_payload_decodes_typed(payload: &[u8])
                 BranchLruSnapshotError::Decode
                     | BranchLruSnapshotError::BranchKey { .. }
                     | BranchLruSnapshotError::Incarnation { .. }
+                    | BranchLruSnapshotError::ClaimedCopy { .. }
             ),
             "{report:?}"
         ),
@@ -623,6 +915,7 @@ pub(in crate::runtime) fn assert_lifecycle_payload_decodes_typed(payload: &[u8])
 )]
 mod tests {
     use meticulous::OptionExt as _;
+    use nervix_models::{CheckpointLineage, SchemaFingerprint};
 
     use super::*;
     use crate::runtime_schema::RuntimeValue;
@@ -655,12 +948,110 @@ mod tests {
         }];
         let changed = PartitionEpochNumber::FIRST.next();
         for transition in [None, Some(changed), Some(changed.next())] {
-            let encoded = encode_branch_lru_snapshot(&entries, transition)
-                .expect("a current lifecycle snapshot should encode");
+            let encoded =
+                encode_branch_lru_snapshot(&entries, transition.map(StoredTransition::during))
+                    .expect("a current lifecycle snapshot should encode");
             let decoded = StoredLifecycle::decode(&encoded)
                 .expect("a current lifecycle snapshot should decode");
             assert_eq!(decoded.transition, transition);
-            assert_same_entries(&decoded.branches, &entries);
+            assert_same_entries(&lifetimes(&decoded), &entries);
+        }
+    }
+
+    /// The state of a deduplicator whose schema has `fingerprint`.
+    fn state(fingerprint: u8) -> RuntimeState {
+        RuntimeState::Deduplicator {
+            schema: SchemaFingerprint::from_digest([fingerprint; 32]),
+        }
+    }
+
+    fn revision(lineage: u64, lsm: u64) -> CheckpointRevision {
+        CheckpointRevision::new(CheckpointLineage::new(lineage), lsm)
+    }
+
+    fn claimed(state: RuntimeState, revision: CheckpointRevision) -> Option<Arc<ClaimedCopy>> {
+        Some(Arc::new(ClaimedCopy { state, revision }))
+    }
+
+    /// A lifecycle stored during a transition whose branches were taken over with `copies`, or
+    /// began in the unit.
+    fn lifecycle_with(copies: Vec<Option<Arc<ClaimedCopy>>>) -> StoredLifecycle {
+        let branches = copies.into_iter().enumerate();
+        let branches = branches.map(|(index, claimed_copy)| StoredBranch {
+            lifetime: BranchSnapshotEntry {
+                key: super::super::string_branch_key("tenant", &format!("t{index}")),
+                last_ingestion: Timestamp::from_unix_nanos(42),
+                incarnation: 7,
+            },
+            claimed_copy,
+        });
+        StoredLifecycle {
+            branches: branches.collect(),
+            transition: Some(PartitionEpochNumber::FIRST.next()),
+        }
+    }
+
+    /// A lifecycle tells of each branch which copy its unit's claim stored. The copies of one state
+    /// that follow each other name their state once.
+    #[test]
+    fn lifecycle_snapshot_preserves_the_copy_that_each_claim_stored() {
+        let copies = vec![
+            None,
+            claimed(state(1), revision(4, 9)),
+            claimed(state(1), revision(4, 2)),
+            None,
+            claimed(state(2), revision(4, 1)),
+            claimed(state(1), revision(5, 0)),
+        ];
+        let lifecycle = lifecycle_with(copies.clone());
+        let transition = lifecycle
+            .stored_transition()
+            .assured("the lifecycle was stored during a transition");
+        let runs = transition
+            .claimed
+            .iter()
+            .map(|run| (run.state, run.copies.len()))
+            .collect::<Vec<_>>();
+        assert_eq!(runs, [(state(1), 2), (state(2), 1), (state(1), 1)]);
+
+        let encoded = lifecycle.encode().assured("the lifecycle encodes");
+        let decoded = StoredLifecycle::decode(&encoded).assured("the lifecycle decodes");
+        assert_same_lifecycle(&decoded, &lifecycle);
+        let restored = decoded.branches.into_iter();
+        let restored = restored.map(|branch| branch.claimed_copy);
+        assert_eq!(restored.collect::<Vec<_>>(), copies);
+    }
+
+    /// A claimed copy that belongs to no branch of the lifecycle, or that comes before the copy of
+    /// an earlier branch, would tell of a branch what is not known of it.
+    #[test]
+    fn lifecycle_snapshot_refuses_claimed_copies_out_of_its_order() {
+        let lifecycle = lifecycle_with(vec![None, None, None]);
+        for (places, refused) in [(vec![3], 3), (vec![2, 1], 1), (vec![1, 1], 1)] {
+            let copies = places.into_iter().map(|branch| ClaimedRevision {
+                branch,
+                revision: revision(4, 9),
+            });
+            let snapshot = BranchLruSnapshot {
+                entries: lifetimes(&lifecycle)
+                    .iter()
+                    .map(BranchLruSnapshotEntry::from)
+                    .collect(),
+                transition: Some(StoredTransition {
+                    epoch: PartitionEpochNumber::FIRST.next(),
+                    claimed: vec![ClaimedRun {
+                        state: state(1),
+                        copies: copies.collect(),
+                    }],
+                }),
+            };
+            let payload = snapshot.encode().assured("the malformed snapshot encodes");
+            let error = StoredLifecycle::decode(&payload)
+                .expect_err("a claimed copy out of the lifecycle's order must not restore");
+            match error.current_context() {
+                BranchLruSnapshotError::ClaimedCopy { branch } => assert_eq!(*branch, refused),
+                other => panic!("unexpected classification {other:?}"),
+            }
         }
     }
 
@@ -737,6 +1128,31 @@ mod tests {
         ]
     }
 
+    /// What a lifecycle of `branches` branches can say about its transition: none, one whose claims
+    /// stored no copy, one with a copy of the same state for each branch, and one in which every
+    /// copy is of another state than the one before it.
+    fn transitions(branches: usize) -> Vec<Option<StoredTransition>> {
+        let epoch = PartitionEpochNumber::FIRST.next();
+        let of_states = |states: &[RuntimeState]| {
+            let states = states.iter().cycle().take(branches);
+            let copies = states.map(|state| ClaimedCopy {
+                state: *state,
+                revision: revision(4, 9),
+            });
+            let copies = copies.collect::<Vec<_>>();
+            Some(StoredTransition::with_claimed(
+                epoch,
+                copies.iter().map(Some),
+            ))
+        };
+        vec![
+            None,
+            Some(StoredTransition::during(epoch)),
+            of_states(&[state(1)]),
+            of_states(&[state(1), state(2)]),
+        ]
+    }
+
     /// Encoding a measured lifecycle holds at most what its measure says, so the save that admits
     /// that much allocates within its charge.
     #[test]
@@ -744,27 +1160,50 @@ mod tests {
         // The executor gives a job its cancellation, so the job's charge does not cover it.
         let cancellation = Cancellation::cooperative();
         for entries in lifecycles() {
-            let footprint = footprint_of(&entries);
-            let held = footprint
-                .encoding_bytes()
-                .assured("a test lifecycle's measure fits a u64");
-            let transition = Some(PartitionEpochNumber::FIRST.next());
-            let (peak, payload) = crate::test_allocator::peak_of(|| {
-                footprint
-                    .encode(&entries, transition, &cancellation)
-                    .assured("a counted lifecycle encodes")
-            });
-            assert!(
-                peak <= held,
-                "encoding {} branches held {peak} bytes at once, past the {held} it was measured \
-                 at",
-                entries.len()
-            );
-            assert_eq!(
-                payload,
-                encode_branch_lru_snapshot(&entries, transition).assured("the lifecycle encodes"),
-                "the measured encoding writes the bytes of the ordinary one"
-            );
+            for transition in transitions(entries.len()) {
+                let footprint = footprint_of(&entries, transition.as_ref());
+                let held = footprint
+                    .encoding_bytes()
+                    .assured("a test lifecycle's measure fits a u64");
+                let (peak, payload) = crate::test_allocator::peak_of(|| {
+                    footprint
+                        .encode(&entries, transition.as_ref(), &cancellation)
+                        .assured("a counted lifecycle encodes")
+                });
+                assert!(
+                    peak <= held,
+                    "encoding {} branches held {peak} bytes at once, past the {held} it was \
+                     measured at",
+                    entries.len()
+                );
+                assert_eq!(
+                    payload,
+                    encode_branch_lru_snapshot(&entries, transition)
+                        .assured("the lifecycle encodes"),
+                    "the measured encoding writes the bytes of the ordinary one"
+                );
+            }
+        }
+    }
+
+    /// The room that a save beside its unit asks for covers what the lifecycle's claimed copies
+    /// take while it is encoded.
+    #[test]
+    fn a_transition_holds_what_it_says_it_holds() {
+        for branches in [0, 1, 300] {
+            for transition in transitions(branches).into_iter().flatten() {
+                let held = transition
+                    .held_bytes()
+                    .assured("a test transition fits the address space");
+                let held: u64 = held.arch_into();
+                let (peak, copy) = crate::test_allocator::peak_of(|| transition.clone());
+                assert!(
+                    peak <= held,
+                    "a copy of the transition of {branches} branches holds {peak} bytes, past the \
+                     {held} it says"
+                );
+                assert_eq!(copy, transition);
+            }
         }
     }
 

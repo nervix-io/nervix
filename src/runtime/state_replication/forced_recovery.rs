@@ -62,7 +62,7 @@ impl Runtime {
                     identifier: scheduled.identifier.clone(),
                 })?;
             let recovered = self
-                .forced_recovery_checkpoint(&placement, recovery_sources, deadline)
+                .forced_recovery_checkpoint(&placement, None, recovery_sources, deadline)
                 .await?;
             match recovered.copy {
                 Some(copy) => Some((placement, copy)),
@@ -102,7 +102,7 @@ impl Runtime {
                     identifier: scheduled.identifier.clone(),
                 })?;
             let recovered = self
-                .forced_recovery_checkpoint(&placement, recovery_sources, deadline)
+                .forced_recovery_checkpoint(&placement, None, recovery_sources, deadline)
                 .await?;
             match recovered.copy {
                 Some(copy) => checkpoints.push((placement, copy)),
@@ -144,6 +144,10 @@ impl Runtime {
     /// without it, and the new owner takes the branch over as if nobody had begun to. An empty copy
     /// in its place would pass for the branch's state, and the other unit would be asked to forget
     /// the good one.
+    ///
+    /// So would a copy that a node still has from an earlier time the unit had the branch, and a
+    /// replica takes the list before it takes the copies. The list says which copy the lost owner
+    /// took the branch over with, so an older one of the same state counts as none.
     async fn recovered_branches(
         &self,
         request: &nervix_interconnect::PrepareForcedOwnershipRecoveryRequest,
@@ -177,6 +181,7 @@ impl Runtime {
         let mut checkpoints = Vec::with_capacity(branches.len());
         for branch in &branches {
             nervix_primitives::task::consume_budget().await;
+            let key = &branch.lifetime.key;
             let placement = self
                 .owner_state_placement_for_unit(
                     &request.domain,
@@ -184,22 +189,30 @@ impl Runtime {
                     scheduled.kind(),
                     scheduled.identifier.clone(),
                     request.unit,
-                    branch.key.clone(),
+                    key.clone(),
                 )
                 .change_context_lazy(|| OwnershipHandoffError::StatePlacement {
                     kind: scheduled.kind(),
                     identifier: scheduled.identifier.clone(),
                 })?;
+            let may_lie_elsewhere = transition
+                .as_ref()
+                .is_some_and(|transition| transition.may_lie_elsewhere(key));
+            // Once no other unit can have the branch, the newest copy that is left is the best one,
+            // whenever it was made.
+            let oldest = match &branch.claimed_copy {
+                Some(claimed) if may_lie_elsewhere && claimed.state == placement.state => {
+                    Some(claimed.revision)
+                }
+                Some(_) | None => None,
+            };
             let recovered = self
-                .forced_recovery_checkpoint(&placement, recovery_sources, deadline)
+                .forced_recovery_checkpoint(&placement, oldest, recovery_sources, deadline)
                 .await?;
             if let Some(copy) = recovered.copy {
                 checkpoints.push((placement, copy));
                 continue;
             }
-            let may_lie_elsewhere = transition
-                .as_ref()
-                .is_some_and(|transition| transition.may_lie_elsewhere(&branch.key));
             // A copy that exists and cannot be used may be one that the other unit was already
             // asked to forget its own for, so that loss is reported either way.
             if !may_lie_elsewhere
@@ -219,7 +232,7 @@ impl Runtime {
         let mut recovered = checkpoints.iter().peekable();
         branches.retain(|branch| {
             recovered
-                .next_if(|(placement, _)| placement.branch_key == branch.key)
+                .next_if(|(placement, _)| placement.branch_key == branch.lifetime.key)
                 .is_some()
         });
         let copy = if branches.len() == named {
@@ -252,7 +265,8 @@ impl Runtime {
     /// It takes the next revision, because other nodes hold `copy` under its own. Two different
     /// lists of one revision would pass for a conflict in a later recovery, which trusts neither.
     /// The unit stored it in the partition transition it stored `copy` in: that decides which of
-    /// the keys that are moving in the unit has claimed.
+    /// the keys that are moving in the unit has claimed. It took the remaining branches over with
+    /// the same copies.
     async fn shortened_lifecycle(
         &self,
         list: &RuntimeStatePlacement,
@@ -276,7 +290,8 @@ impl Runtime {
                 .lsm
                 .checked_add(1)
                 .assured("a unit saves the list of its branches fewer than 2^64 times"),
-            payload: encode_branch_lru_snapshot(&shortened.branches, shortened.transition)
+            payload: shortened
+                .encode()
                 .map_err(|error| OwnershipHandoffError::state(error.to_string()))?,
         };
         store
@@ -470,7 +485,8 @@ impl Runtime {
         }
     }
 
-    /// The newest checkpoint of `placement` this node or one of `recovery_sources` holds.
+    /// The newest checkpoint of `placement` this node or one of `recovery_sources` holds. One from
+    /// before `oldest` counts as none.
     ///
     /// A source that liveness ended is skipped. A live source that has not answered when
     /// `deadline`, the recovery's budget, passes fails the recovery instead: it may hold a newer
@@ -479,6 +495,7 @@ impl Runtime {
     pub(super) async fn forced_recovery_checkpoint(
         &self,
         placement: &RuntimeStatePlacement,
+        oldest: Option<nervix_models::CheckpointRevision>,
         recovery_sources: &[ClusterNodeName],
         deadline: Instant,
     ) -> OwnershipHandoffResult<ForcedRecoveryCheckpoint> {
@@ -534,6 +551,9 @@ impl Runtime {
             });
         }
         drop(requests);
+        if let Some(oldest) = oldest {
+            candidates.retain(|candidate| candidate.descriptor.revision() >= oldest);
+        }
         // The newest committed history and then its local revision come first; among equal copies
         // this node's own needs no transfer.
         candidates.sort_by(|left, right| {

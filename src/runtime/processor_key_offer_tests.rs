@@ -136,6 +136,7 @@ impl DrivenClaims<'_> {
                 },
                 incarnation: INCARNATION,
                 last_activity: Timestamp::from_unix_nanos(1_000),
+                claimed_copy: None,
             }),
             copies,
             offer,

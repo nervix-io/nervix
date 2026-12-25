@@ -5,8 +5,8 @@
 //!   whether the owner waits for its replicas to confirm it, the order in which those revisions
 //!   changed and branch states went away, the cursor a replica resumes from, and the registrations
 //!   that keep a replaced branch state from changing its successor's entry.
-//! - **Depends on.** Typed branch keys, runtime-state identities, persistent maps and the primitive
-//!   publication boundary.
+//! - **Depends on.** Typed branch keys, runtime-state identities, the copies that claims store,
+//!   persistent maps and the primitive publication boundary.
 //! - **Must not know.** What a checkpoint holds, how it is persisted, announced, fetched or
 //!   installed, schedules, the interconnect, or Plexus.
 
@@ -23,12 +23,13 @@ use std::{
 use imbl::{GenericHashMap, GenericOrdMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{BranchCheckpointCursor, RuntimeState};
+use nervix_models::CheckpointRevision;
 use nervix_primitives::{
     publication::ArcSwap,
     sync::{Arc, Notify, StdArc},
 };
 
-use super::{BranchKey, branch_key::BranchKeyPageBudget};
+use super::{BranchKey, ClaimedCopy, branch_key::BranchKeyPageBudget};
 
 /// The entries of one catalog, by branch. Unparametrized work is the absent key. A persistent map shares
 /// its structure with the catalog it was derived from, so a change copies only the path to the
@@ -410,6 +411,18 @@ impl BranchCheckpointCatalog {
             state: entry.state,
             revision: entry.started_from,
         })
+    }
+
+    /// Whether the state that `branch` has here started from `claimed` or from a later copy of the
+    /// same state, so that every copy it publishes comes after `claimed`. A state that began anew
+    /// since then counts its copies from zero again.
+    pub(super) fn goes_on_from(&self, branch: &Option<BranchKey>, claimed: &ClaimedCopy) -> bool {
+        let current = self.shared.published.load();
+        let Some(entry) = current.entries.get(branch) else {
+            return false;
+        };
+        let started_from = CheckpointRevision::new(entry.lineage, entry.started_from);
+        entry.state == claimed.state && started_from >= claimed.revision
     }
 
     /// The newest checkpoint of the state `branch` has here, or nothing while it has none.

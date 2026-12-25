@@ -2140,7 +2140,12 @@ async fn a_returning_former_owner_serves_its_stored_history_as_a_replica() {
     assert_eq!(described.lineage, former);
     assert_eq!(described.lsm, 50);
     let recovered = runtime
-        .forced_recovery_checkpoint(&placement, &[], Instant::now() + Duration::from_secs(5))
+        .forced_recovery_checkpoint(
+            &placement,
+            None,
+            &[],
+            Instant::now() + Duration::from_secs(5),
+        )
         .await
         .expect("local recovery can inspect the saved former-owner copy");
     assert_eq!(
@@ -2245,7 +2250,12 @@ async fn forced_recovery_reads_a_durable_lifecycle_before_the_replica_task_loads
     assert!(lifecycle.latest().is_none());
 
     let recovered = runtime
-        .forced_recovery_checkpoint(&placement, &[], Instant::now() + Duration::from_secs(5))
+        .forced_recovery_checkpoint(
+            &placement,
+            None,
+            &[],
+            Instant::now() + Duration::from_secs(5),
+        )
         .await
         .expect("the forced recovery can read this replica's state");
     let copy = recovered

@@ -11,6 +11,7 @@ use ahash::HashMap;
 use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_branches::BranchRegistry;
 use nervix_models::{
     Assignment, AssignmentTarget, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
     CorrelatorMatchPolicy, FieldName, InferencerExecutionMode, InferencerTensorDeclaration,
@@ -36,10 +37,11 @@ use super::{
     BranchScope, CompiledDeduplicatorKeyProgram, CompiledProgramWithMaterializedInterest,
     CorrelatorBranchState, DeduplicatorKeyspace, DomainClock, DomainExecutionSnapshot,
     HeldReordererBatch, HeldRowSchemas, HeldRowsCopy, HeldRowsJournal, HeldRowsSnapshot,
-    KeyPartErrors, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage, RelayRecordBatch,
-    ReplicatedWasmProcessorState, ReplicatedWindowProcessorState, RuntimeFlushPolicy,
-    RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming, UnitCourse,
-    WasmGuestStateResetFence, WasmLiveInstance, WindowAccumulatorPlan, WindowProcessorState,
+    KeyPartErrors, ListedBranch, PendingMaterializedBatch, RelayBoundaryServices, RelayMessage,
+    RelayRecordBatch, ReplicatedWasmProcessorState, ReplicatedWindowProcessorState,
+    RuntimeFlushPolicy, RuntimeInputCollectPolicy, RuntimeInputCollector, SharedRemoteAckTiming,
+    StoredTransition, UnitCourse, WasmGuestStateResetFence, WasmLiveInstance,
+    WindowAccumulatorPlan, WindowProcessorState,
     inferencer::{InferenceSession, PreparedInference},
 };
 use crate::{
@@ -245,11 +247,14 @@ pub(super) struct BranchTemplate {
 }
 
 impl BranchTemplate {
-    /// The partition transition the unit takes part in, which every lifecycle it stores names.
-    pub(super) fn transition_epoch(&self) -> Option<PartitionEpochNumber> {
-        self.partition_transition
-            .as_ref()
-            .map(|transition| transition.epoch)
+    /// What the lifecycle that names the branches of `instances`, the unit's own, says about the
+    /// partition transition the unit takes part in.
+    pub(super) fn stored_transition<V: ListedBranch>(
+        &self,
+        instances: &BranchRegistry<Option<BranchKey>, V>,
+    ) -> Option<StoredTransition> {
+        let transition = self.partition_transition.as_ref()?;
+        Some(StoredTransition::naming(transition.epoch, instances))
     }
 
     /// Whether another unit has the newest state of `key`, so that a lifecycle this processor unit

@@ -49,10 +49,10 @@ use nervix_recovery::NoReceiver as _;
 use tracing::{debug, error, warn};
 
 use super::{
-    BranchKey, BranchRegistry, BranchScope, BranchTemplate, DomainClock,
+    BranchKey, BranchRegistry, BranchScope, BranchTemplate, ClaimedCopy, DomainClock, ListedBranch,
     OwnershipHandoffFreezeWatch, ProcessorBranchLifetime, ProcessorBranchTask,
     ProcessorNodeCommand, ProcessorRuntimeContext, RetainedStateOpening, Runtime, RuntimeStateKind,
-    RuntimeStatePlacement, WindowRecoveries,
+    RuntimeStatePlacement, StoredTransition, WindowRecoveries,
     branch_listing::{ListConfirmation, ListedLifetime, UnitBranchLists},
     branch_lru_state::BranchLruSnapshotError,
     branch_runtime::branch_lru_placement,
@@ -101,7 +101,10 @@ pub(super) enum ProcessorBranchSlot {
     /// reset. The step holds the branch's running slot, and the key keeps its lifetime and its
     /// place here until the step ends and its supervisor applies what it did. Input for the key
     /// waits for the step.
-    Changing,
+    Changing {
+        /// See [`ProcessorBranchTask::claimed_copy`]. The unit's lifecycles name the key meanwhile.
+        claimed_copy: Option<Arc<ClaimedCopy>>,
+    },
 }
 
 impl ProcessorBranchSlot {
@@ -109,14 +112,30 @@ impl ProcessorBranchSlot {
     pub(super) fn live(&self) -> Option<&ProcessorBranchTask> {
         match self {
             Self::Live(task) => Some(task),
-            Self::Released(_) | Self::Changing => None,
+            Self::Released(_) | Self::Changing { .. } => None,
+        }
+    }
+
+    /// What stands in the place of this slot while a step of the unit changes its branch.
+    pub(super) fn changing(&self) -> Self {
+        Self::Changing {
+            claimed_copy: self.shared_claimed_copy().clone(),
+        }
+    }
+
+    /// See [`ProcessorBranchTask::claimed_copy`].
+    fn shared_claimed_copy(&self) -> &Option<Arc<ClaimedCopy>> {
+        match self {
+            Self::Live(task) => &task.claimed_copy,
+            Self::Released(released) => &released.claimed_copy,
+            Self::Changing { claimed_copy } => claimed_copy,
         }
     }
 
     /// Whether a step of the unit is changing the key's branch.
     pub(super) fn is_changing(&self) -> bool {
         match self {
-            Self::Changing => true,
+            Self::Changing { .. } => true,
             Self::Live(_) | Self::Released(_) => false,
         }
     }
@@ -124,9 +143,15 @@ impl ProcessorBranchSlot {
     /// The lifetime of the key's released state, while it is released.
     fn released_incarnation(&self) -> Option<u64> {
         match self {
-            Self::Live(_) | Self::Changing => None,
+            Self::Live(_) | Self::Changing { .. } => None,
             Self::Released(released) => Some(released.incarnation),
         }
+    }
+}
+
+impl ListedBranch for ProcessorBranchSlot {
+    fn claimed_copy(&self) -> Option<&ClaimedCopy> {
+        self.shared_claimed_copy().as_deref()
     }
 }
 
@@ -136,6 +161,8 @@ pub(super) struct ReleasedProcessorBranch {
     pub(super) last_activity: Timestamp,
     pub(super) incarnation: u64,
     pub(super) checkpoints: Vec<ReleasedCheckpoint>,
+    /// See [`ProcessorBranchTask::claimed_copy`]. The branch resumes with it where it was released.
+    pub(super) claimed_copy: Option<Arc<ClaimedCopy>>,
     /// The start of this unit's part in the transition that released the key.
     pub(super) start: HolderStart,
 }
@@ -286,6 +313,8 @@ pub(super) enum ClaimedKey {
         origin: ClaimOrigin,
         incarnation: u64,
         last_activity: Timestamp,
+        /// The copy the claim stored. None when the branch had never published any state.
+        claimed_copy: Option<Arc<ClaimedCopy>>,
     },
 }
 
@@ -333,8 +362,8 @@ impl ProcessorPartitionMoves {
     ///
     /// A unit that still has a copy of a restored key can offer it, and may forget it only once this
     /// unit's replicas have the key. They hear of no lifecycle that this node only took over from
-    /// the unit's former one. So the lifecycle gets a revision of its own here, and the unit's next
-    /// snapshot tells them of it.
+    /// the unit's former one. So the lifecycle gets a revision of its own here, which the unit
+    /// offers them at once.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -503,7 +532,8 @@ impl ProcessorPartitionMoves {
             Ok(placement) => {
                 let revision = instances.version();
                 let branches = instances.snapshot_entries();
-                let transition = Some(self.transition.epoch);
+                let transition = StoredTransition::naming(self.transition.epoch, instances);
+                let transition = Some(transition);
                 save.start(runtime, placement, revision, branches, transition, reach);
                 self.holdings
                     .leave_once_stored(revision, |key| instances.contains_key(&Some(key.clone())));
@@ -1057,6 +1087,7 @@ impl ProcessorPartitionMoves {
                         origin,
                         incarnation,
                         last_activity,
+                        claimed_copy,
                     }),
                 offer,
             } => {
@@ -1065,6 +1096,7 @@ impl ProcessorPartitionMoves {
                     key,
                     incarnation,
                     last_activity,
+                    claimed_copy,
                     settlement: InstallSettlement::Claimed { origin, copies },
                     offer,
                 });
@@ -1126,6 +1158,7 @@ impl ProcessorPartitionMoves {
                 key,
                 incarnation: retained.incarnation,
                 last_activity: retained.last_activity,
+                claimed_copy: retained.claimed_copy.clone(),
                 settlement: InstallSettlement::Located {
                     copies: copies.clone(),
                 },
@@ -1202,7 +1235,7 @@ impl ProcessorPartitionMoves {
             };
             match slot.as_ref() {
                 ProcessorBranchSlot::Live(_) => {}
-                ProcessorBranchSlot::Changing => {
+                ProcessorBranchSlot::Changing { .. } => {
                     undecided = true;
                     continue;
                 }
@@ -1406,6 +1439,7 @@ impl ProcessorPartitionMoves {
             last_activity,
             settlement,
             offer,
+            ..
         } = install;
         match settlement {
             InstallSettlement::Located { copies } => {
@@ -1651,6 +1685,8 @@ pub(super) struct ClaimedBranchInstall {
     key: BranchKey,
     incarnation: u64,
     last_activity: Timestamp,
+    /// The copy that this claim, or an earlier one of the unit, took the branch over with.
+    claimed_copy: Option<Arc<ClaimedCopy>>,
     settlement: InstallSettlement,
     offer: Option<TakenOffer>,
 }
@@ -1698,12 +1734,15 @@ impl ClaimedBranchInstall {
         let template = Arc::clone(template);
         let key = self.key.clone();
         let incarnation = self.incarnation;
+        let lifetime = ProcessorBranchLifetime::Restored {
+            claimed_copy: self.claimed_copy.clone(),
+        };
         CapacityAttempt::start(waits, async move {
             PreparedProcessorBranch::prepare(
                 context,
                 &template,
                 Some(key),
-                ProcessorBranchLifetime::Restored,
+                lifetime,
                 incarnation,
                 &opening,
             )
@@ -1844,7 +1883,7 @@ pub(super) fn begin_holder_step(
         return HolderStepStart::Answered;
     };
     match slot.as_ref() {
-        ProcessorBranchSlot::Changing => behind_running_step(request, subject()),
+        ProcessorBranchSlot::Changing { .. } => behind_running_step(request, subject()),
         ProcessorBranchSlot::Released(released) => {
             match request.step {
                 HolderStep::Release { reply, .. } => {
@@ -1897,7 +1936,7 @@ pub(super) fn begin_holder_step(
             if !takes_step || in_reset {
                 return behind_running_step(request, subject());
             }
-            instances.replace_state(&request.key, ProcessorBranchSlot::Changing);
+            instances.replace_state(&request.key, slot.changing());
             let branch = ChangingBranch {
                 key: request.key,
                 slot,
@@ -2098,6 +2137,7 @@ async fn release_branch(
         last_activity: handoff.restored_at,
         incarnation: handoff.incarnation,
         checkpoints,
+        claimed_copy: handoff.claimed_copy,
         start,
     })
 }
@@ -2215,6 +2255,7 @@ impl Runtime {
             .await;
         let branch = Some(key.clone());
         let mut own = own;
+        let mut claimed_copy = None;
         for checkpoint in released.checkpoints {
             nervix_primitives::task::consume_budget().await;
             let holder_placement = RuntimeStatePlacement::from_remote(checkpoint.placement)
@@ -2268,6 +2309,10 @@ impl Runtime {
                     .await
                     .change_context_lazy(install)?;
             }
+            claimed_copy = Some(Arc::new(ClaimedCopy {
+                state: target.state,
+                revision: received.metadata().revision(),
+            }));
             self.install_claimed_checkpoint(&target, received)
                 .await
                 .change_context_lazy(install)?;
@@ -2283,6 +2328,7 @@ impl Runtime {
             },
             incarnation: released.incarnation,
             last_activity: released.last_activity,
+            claimed_copy,
         })
     }
 

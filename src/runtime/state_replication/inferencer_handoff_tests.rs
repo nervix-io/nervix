@@ -210,7 +210,7 @@ async fn forced_recovery_resets_an_inferencer_branch_without_surviving_tensors_t
     let deadline = nervix_primitives::time::Instant::now() + Duration::from_secs(5);
 
     let recovered = runtime
-        .forced_recovery_checkpoint(&placement, &[], deadline)
+        .forced_recovery_checkpoint(&placement, None, &[], deadline)
         .await
         .expect("a recovery without live sources to wait for prepares within its budget");
     assert!(recovered.copy.is_none());

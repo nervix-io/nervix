@@ -281,7 +281,8 @@ impl OpenWindowFixture {
         lsm: u64,
         branches: &[OpenBranch],
     ) {
-        let transition = self.template.transition_epoch();
+        let transition = self.template.partition_transition.as_ref();
+        let transition = transition.map(|transition| transition.epoch);
         self.store_checkpoints_during(transition, runtime, domain, lsm, branches)
             .await;
     }
@@ -304,8 +305,9 @@ impl OpenWindowFixture {
             });
             self.store_window(runtime, domain, 1, branch).await;
         }
-        let lifecycle = encode_branch_lru_snapshot(&lifetimes, transition)
-            .expect("a current branch lifecycle encodes");
+        let lifecycle =
+            encode_branch_lru_snapshot(&lifetimes, transition.map(StoredTransition::during))
+                .expect("a current branch lifecycle encodes");
         let placement = branch_lru_placement(runtime, domain, &self.template)
             .expect("the window processor's lifecycle is placed");
         runtime
@@ -995,6 +997,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
                     },
                     incarnation: 4,
                     last_activity: Timestamp::from_unix_nanos(1_000),
+                    claimed_copy: None,
                 }),
                 offer: None,
             },
@@ -1130,6 +1133,7 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
                 last_activity: released_at,
                 incarnation: 4,
                 checkpoints: Vec::new(),
+                claimed_copy: None,
                 start: holder_start(1),
             }),
         );
@@ -1707,7 +1711,7 @@ async fn removing_a_stale_lifetime_leaves_the_window_the_present_one_saved() {
             &runtime,
             &domain,
             &acme,
-            ProcessorBranchLifetime::Restored,
+            ProcessorBranchLifetime::Restored { claimed_copy: None },
             REPLACED,
         )
         .await;
@@ -1760,7 +1764,7 @@ async fn a_removed_branch_withdraws_the_window_it_saved() {
             &runtime,
             &domain,
             &acme,
-            ProcessorBranchLifetime::Restored,
+            ProcessorBranchLifetime::Restored { claimed_copy: None },
             LIFETIME,
         )
         .await;
@@ -2103,12 +2107,14 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
             key: alpha.clone(),
             restored_at: Timestamp::from_unix_nanos(2_000),
             incarnation: 3,
+            claimed_copy: None,
             pending_materialized: VecDeque::new(),
         },
         ProcessorBranchHandoff {
             key: beta.clone(),
             restored_at: Timestamp::from_unix_nanos(2_000),
             incarnation: 4,
+            claimed_copy: None,
             pending_materialized: VecDeque::new(),
         },
     ];
@@ -2315,6 +2321,7 @@ async fn handed_over_branches_resume_only_under_the_lifecycle_they_belong_to() {
         key: alpha.clone(),
         restored_at: Timestamp::from_unix_nanos(2_000),
         incarnation: 6,
+        claimed_copy: None,
         pending_materialized: VecDeque::new(),
     };
 

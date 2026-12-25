@@ -67,7 +67,8 @@ impl TestNode {
                 incarnation: *incarnation,
             });
         }
-        let payload = encode_branch_lru_snapshot(&entries, stored_during)
+        let transition = stored_during.map(StoredTransition::during);
+        let payload = encode_branch_lru_snapshot(&entries, transition)
             .assured("a registry of a few branches encodes");
         let registry = PersistedRuntimeStateEntry {
             lineage: CheckpointLineage::new(0),
@@ -91,7 +92,7 @@ impl TestNode {
             .assured("the stored registry decodes");
         let mut named = Vec::with_capacity(registry.branches.len());
         for branch in registry.branches {
-            named.push((branch.key, branch.incarnation));
+            named.push((branch.lifetime.key, branch.lifetime.incarnation));
         }
         named
     }

@@ -174,7 +174,7 @@ impl OpenWindowFixture {
             context,
             &self.template,
             key.clone(),
-            ProcessorBranchLifetime::Restored,
+            ProcessorBranchLifetime::Restored { claimed_copy: None },
             INCARNATION,
             &RetainedStateOpening::OnNodeExecutor,
         )
@@ -626,7 +626,7 @@ impl ChangedWindow {
                 node,
                 &self.domain,
                 &self.acme,
-                ProcessorBranchLifetime::Restored,
+                ProcessorBranchLifetime::Restored { claimed_copy: None },
                 INCARNATION,
             )
             .await;

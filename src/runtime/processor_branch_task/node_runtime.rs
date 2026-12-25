@@ -337,7 +337,7 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                     pending_restore = None;
                     confirmation = restored.confirmation;
                     restore_state.send_replace(UnitRestore::Finished);
-                    lifecycle_offers.resumed(instances.appearances());
+                    let restored_lifecycle = instances.version();
                     if restored.copies_await_list && template.parametrizer.is_some() {
                         copies_await_list = true;
                         owner_removal_due = true;
@@ -391,6 +391,12 @@ pub(in crate::runtime) async fn run_processor_node_runtime(
                             ));
                         }
                         moves = Some(begun);
+                    }
+                    // The replicas read the restored lifecycle themselves as they start. They have
+                    // to be told of one that the unit's moves gave a revision of its own, and at
+                    // once, because theirs can name a copy that a branch no longer goes on from.
+                    if instances.version() == restored_lifecycle {
+                        lifecycle_offers.resumed(instances.appearances());
                     }
                 }
                 Err(error) => {

@@ -422,8 +422,8 @@ transaction request's refusal of a queued `START` or `STOP`. The runtime state s
 `transition-marked-lifecycles` format identifies the checkpoints it keeps, including the
 unsigned 64-bit instance identity, the unit every branch-aggregated metric series carries, chunk
 sets named by their local revision and digest, the committed owner history that orders checkpoint
-revisions, the partition transition during which a unit stored its list of branches, and handoff and
-forced-recovery preparations that
+revisions, the partition transition during which a unit stored its list of branches and the copies
+it claimed them with, and handoff and forced-recovery preparations that
 reference stored copies instead of embedding payloads.
 Inherited schedules also retain configuration-fenced source sets, common grouping and suspended
 producers. Inherited keys carry the external coordinate, admitting epoch and actual unit through

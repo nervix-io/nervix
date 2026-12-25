@@ -5,8 +5,9 @@
 //! - **Owns.** What a server that takes over a lost deduplicator's unit prepares for each branch the
 //!   unit's list names while the parametrizer's partition count changes, and what it reports as
 //!   reset: for a branch that keeps its place, one that was moving in, one whose copies cannot be
-//!   used, and one in no change at all. Also that the list it prepares keeps the change the lost
-//!   server stored it in.
+//!   used, one of which only copies from before the lost server's claim are left, and one in no
+//!   change at all. Also that the list it prepares keeps the change the lost server stored it in,
+//!   and the copies its claims took the remaining branches over with.
 //! - **Depends on.** The production recovery of a unit, the state store, a connection to another
 //!   replica and the runtime's test fixtures.
 //! - **Must not know.** Schedule planning, how a claim finds a branch's former unit, or connectors.
@@ -25,9 +26,9 @@ use nervix_interconnect::{
     StateSyncResponse, Transport,
 };
 use nervix_models::{
-    AckMode, CreateDeduplicator, ErrorArms, FlushPolicy, NodeParametrization,
+    AckMode, CheckpointRevision, CreateDeduplicator, ErrorArms, FlushPolicy, NodeParametrization,
     ParametrizerPartitionEpoch, PartitionEpochNumber, ProcessorInputs, ProcessorOutputs,
-    ResolvedParametrizerPartitions, Timestamp, Unit,
+    ResolvedParametrizerPartitions, SchemaFingerprint, Timestamp, Unit,
 };
 use nonzero_ext::nonzero;
 use tempfile::{TempDir, tempdir};
@@ -58,6 +59,9 @@ const UNIT: Unit = Unit::partition(1);
 const LISTED: u64 = 7;
 /// The revision of a branch's state that a replica holds.
 const COPIED: u64 = 3;
+/// The revision under which a claim files a branch's state on a server that already has another one
+/// under [`COPIED`].
+const CLAIMED: u64 = COPIED + 1;
 const FOUR: ResolvedParametrizerPartitions = ResolvedParametrizerPartitions::Direct(nonzero!(4u16));
 const EIGHT: ResolvedParametrizerPartitions =
     ResolvedParametrizerPartitions::Direct(nonzero!(8u16));
@@ -87,6 +91,8 @@ struct Prepared {
     listed: Vec<String>,
     /// The revision of each tenant's state. An empty one that the tenant begins anew with has 0.
     copies: BTreeMap<String, u64>,
+    /// The revision under which the lost server's claim filed the state of each tenant it claimed.
+    claimed: BTreeMap<String, u64>,
 }
 
 impl Prepared {
@@ -95,12 +101,20 @@ impl Prepared {
             list,
             listed: Vec::new(),
             copies: BTreeMap::new(),
+            claimed: BTreeMap::new(),
         };
         for (tenant, revision) in copies {
             prepared.listed.push(tenant.as_str().to_owned());
             prepared.copies.insert(tenant.as_str().to_owned(), revision);
         }
         prepared
+    }
+
+    /// The same, where the list says that the lost server claimed `tenant` with the state it filed
+    /// under `revision`.
+    fn claimed(mut self, tenant: &BranchKey, revision: u64) -> Self {
+        self.claimed.insert(tenant.as_str().to_owned(), revision);
+        self
     }
 }
 
@@ -111,8 +125,8 @@ struct TakeOver {
     transport: Transport,
     authority: TestCertificateAuthority,
     request: PrepareForcedOwnershipRecoveryRequest,
-    /// The change of the partition count the schedule is in. The lost server stored the unit's list
-    /// in it.
+    /// The change of the partition count that the lost server stored the unit's list in: the one the
+    /// schedule is in, unless a test says that it has ended since.
     change: Option<PartitionEpochNumber>,
     _directory: TempDir,
 }
@@ -244,23 +258,49 @@ impl TakeOver {
             .expect("the server stores what it was sent as a replica");
     }
 
-    /// The server stored the unit's list, which names `tenants`.
+    /// The server stored the unit's list, which names `tenants`. The lost server found no state of
+    /// them when it claimed them, or did not claim them at all.
     fn has_list_of(&self, tenants: &[&BranchKey]) {
         let mut listed = Vec::new();
         for tenant in tenants {
-            listed.push(BranchSnapshotEntry {
-                key: Some((*tenant).clone()),
-                last_ingestion: Timestamp::from_unix_nanos(1),
-                incarnation: 1,
+            listed.push((*tenant, None));
+        }
+        self.has_list_with_claims(&listed);
+    }
+
+    /// The server stored the unit's list, which names each of `tenants` with the copy that the lost
+    /// server claimed it with, if it did.
+    fn has_list_with_claims(&self, tenants: &[(&BranchKey, Option<ClaimedCopy>)]) {
+        let mut branches = Vec::new();
+        for (tenant, claimed_copy) in tenants {
+            branches.push(StoredBranch {
+                lifetime: BranchSnapshotEntry {
+                    key: Some((*tenant).clone()),
+                    last_ingestion: Timestamp::from_unix_nanos(1),
+                    incarnation: 1,
+                },
+                claimed_copy: claimed_copy.map(Arc::new),
             });
         }
-        let list = encode_branch_lru_snapshot(&listed, self.change)
-            .expect("a current list of branches encodes");
+        let list = StoredLifecycle {
+            branches,
+            transition: self.change,
+        };
+        let list = list.encode().expect("a current list of branches encodes");
         let placement = self.placement(RuntimeStateKind::BranchLru, None);
         self.store(&placement, LISTED, &list);
     }
 
-    /// The server stored the state of `tenant`.
+    /// The copy of the state of `tenant` that a claim filed under `revision`.
+    fn filed_under(&self, tenant: &BranchKey, revision: u64) -> ClaimedCopy {
+        let placement = self.placement(RuntimeStateKind::Deduplicator, Some(tenant));
+        ClaimedCopy {
+            state: placement.state,
+            revision: CheckpointRevision::new(placement.checkpoint_lineage.current(), revision),
+        }
+    }
+
+    /// The server stored the state of `tenant` under [`COPIED`].
     async fn has_copy_of(&self, tenant: &BranchKey) {
         let placement = self.placement(RuntimeStateKind::Deduplicator, Some(tenant));
         let state = self
@@ -343,7 +383,11 @@ impl TakeOver {
                          has claimed"
                     );
                     for branch in list.branches {
-                        let tenant = branch.key.expect("the list names tenants alone");
+                        let tenant = branch.lifetime.key;
+                        let tenant = tenant.expect("the list names tenants alone");
+                        if let Some(claimed) = branch.claimed_copy {
+                            prepared = prepared.claimed(&tenant, claimed.revision.lsm);
+                        }
                         prepared.listed.push(tenant.as_str().to_owned());
                     }
                 }
@@ -533,4 +577,116 @@ async fn a_branch_that_was_moving_in_is_reported_when_its_copies_cannot_be_used(
     );
     server.shut_down().await;
     replica.shutdown(test_teardown_ceiling()).await;
+}
+
+/// A count that grows and shrinks again brings a tenant back to a unit whose servers still have the
+/// state the tenant once left there. A server stores the new list before the state that came back
+/// with the tenant, so a loss in between leaves it with that list and the outdated state. The other
+/// unit still has the good one, since nobody asked it to forget the tenant yet.
+#[nervix_primitives::test]
+async fn a_state_the_branch_once_left_here_does_not_pass_for_the_one_it_came_back_with() {
+    let merged = ParametrizerPartitionEpoch::changed(None, EIGHT, FOUR);
+    let grown = ParametrizerPartitionEpoch::changed(
+        None,
+        inherited(nonzero!(4u16)),
+        inherited(nonzero!(8u16)),
+    );
+    let mut moving_in = tenants_merged_from(Unit::partition(5));
+    let mut next = || moving_in.next().expect("a tenant moves in");
+    let declared = [next(), next()];
+    let external = ["acme", "beta"].map(|name| inherited_tenant_key(name, 1, grown.number));
+    for (epoch, [copied, outdated]) in [(merged, declared), (grown, external)] {
+        let server = TakeOver::during(&epoch).await;
+        server.has_list_with_claims(&[
+            (&outdated, Some(server.filed_under(&outdated, CLAIMED))),
+            (&copied, Some(server.filed_under(&copied, COPIED))),
+        ]);
+        server.has_copy_of(&outdated).await;
+        server.has_copy_of(&copied).await;
+
+        let outcome = server.prepare().await;
+
+        assert_eq!(
+            server.prepared().await,
+            Prepared::of(LISTED + 1, [(&copied, COPIED)]).claimed(&copied, COPIED),
+            "the tenant whose claimed state is missing is left to the unit that has it: {epoch:?}"
+        );
+        assert_eq!(
+            (outcome.state_recovery, outcome.resets),
+            (OwnershipStateRecoveryOutcome::Unverified, Vec::new()),
+            "the tenant's state is where it was: {epoch:?}"
+        );
+        server.shut_down().await;
+    }
+}
+
+/// Two servers can have been away at different times, so what a tenant once left on them can differ
+/// under one number. None of it is the tenant's state any more.
+#[nervix_primitives::test]
+async fn outdated_states_that_differ_are_no_loss_of_a_branch_that_came_back() {
+    let tenant = tenants_merged_from(Unit::partition(5))
+        .next()
+        .expect("a tenant moves in");
+    let server = TakeOver::during(&ParametrizerPartitionEpoch::changed(None, EIGHT, FOUR)).await;
+    server.has_list_with_claims(&[(&tenant, Some(server.filed_under(&tenant, CLAIMED)))]);
+    server.has_copy_of(&tenant).await;
+    let replica = server.joined_by_replica_with_other_copies().await;
+
+    let outcome = server.prepare().await;
+
+    assert_eq!(server.prepared().await, Prepared::of(LISTED + 1, []));
+    assert_eq!(
+        (outcome.state_recovery, outcome.resets),
+        (OwnershipStateRecoveryOutcome::Unverified, Vec::new())
+    );
+    server.shut_down().await;
+    replica.shutdown(test_teardown_ceiling()).await;
+}
+
+/// The change can only have ended once no other unit had the tenant's state any more. The outdated
+/// one is then the best that is left.
+#[nervix_primitives::test]
+async fn an_outdated_state_is_taken_over_once_no_other_unit_can_have_a_better_one() {
+    let tenant = tenants_merged_from(Unit::partition(5))
+        .next()
+        .expect("a tenant lies in the unit");
+    let settled = ParametrizerPartitionEpoch::settled_change(None, FOUR);
+    let mut server = TakeOver::during(&settled).await;
+    server.change = Some(settled.number);
+    server.has_list_with_claims(&[(&tenant, Some(server.filed_under(&tenant, CLAIMED)))]);
+    server.has_copy_of(&tenant).await;
+
+    let outcome = server.prepare().await;
+
+    assert_eq!(
+        server.prepared().await,
+        Prepared::of(LISTED, [(&tenant, COPIED)]).claimed(&tenant, CLAIMED)
+    );
+    assert_eq!(outcome.resets, Vec::new());
+    server.shut_down().await;
+}
+
+/// A schema that is altered, or a model that is replaced, begins another state, which counts its
+/// copies from the start.
+#[nervix_primitives::test]
+async fn a_state_that_began_after_the_claim_is_taken_over_whatever_its_number() {
+    let tenant = tenants_merged_from(Unit::partition(5))
+        .next()
+        .expect("a tenant moves in");
+    let server = TakeOver::during(&ParametrizerPartitionEpoch::changed(None, EIGHT, FOUR)).await;
+    let mut claimed = server.filed_under(&tenant, CLAIMED);
+    claimed.state = RuntimeState::Deduplicator {
+        schema: SchemaFingerprint::from_digest([1; 32]),
+    };
+    server.has_list_with_claims(&[(&tenant, Some(claimed))]);
+    server.has_copy_of(&tenant).await;
+
+    let outcome = server.prepare().await;
+
+    assert_eq!(
+        server.prepared().await,
+        Prepared::of(LISTED, [(&tenant, COPIED)]).claimed(&tenant, CLAIMED)
+    );
+    assert_eq!(outcome.resets, Vec::new());
+    server.shut_down().await;
 }

@@ -2479,6 +2479,13 @@ impl BranchLaneRuntime {
     }
 }
 
+impl ListedBranch for BranchLaneRuntime {
+    /// An entry point keeps no state for its branches, so no claim brings it a copy.
+    fn claimed_copy(&self) -> Option<&ClaimedCopy> {
+        None
+    }
+}
+
 type EntrypointBranches = BranchRegistry<Option<BranchKey>, BranchLaneRuntime>;
 
 #[cfg_attr(
@@ -2705,7 +2712,7 @@ pub(super) async fn restore_branch_lru_snapshot(
                   explicit lifetime boundary"
     )
 )]
-fn checkpoint_branch_lru_snapshot<V>(
+fn checkpoint_branch_lru_snapshot<V: ListedBranch>(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
@@ -2738,7 +2745,7 @@ fn checkpoint_branch_lru_snapshot<V>(
                   explicit lifetime boundary"
     )
 )]
-pub(super) fn persist_branch_lru_snapshot<V>(
+pub(super) fn persist_branch_lru_snapshot<V: ListedBranch>(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,
@@ -2767,7 +2774,7 @@ pub(super) fn persist_branch_lru_snapshot<V>(
         reason = "an outgoing processor keeps the lifecycle for rollback and for its successor"
     )
 )]
-pub(super) fn handoff_branch_lru_snapshot<V>(
+pub(super) fn handoff_branch_lru_snapshot<V: ListedBranch>(
     runtime: &Runtime,
     template: &BranchTemplate,
     previous: RuntimeStatePlacement,
@@ -2789,12 +2796,12 @@ pub(super) fn handoff_branch_lru_snapshot<V>(
 }
 
 /// The lifecycle that `instances` form in the unit that runs `template`.
-fn branch_lru_snapshot<V>(
+fn branch_lru_snapshot<V: ListedBranch>(
     template: &BranchTemplate,
     instances: &BranchRegistry<Option<BranchKey>, V>,
 ) -> error_stack::Result<PersistedRuntimeStateEntry, BranchLruSnapshotError> {
-    let payload =
-        encode_branch_lru_snapshot(&instances.snapshot_entries(), template.transition_epoch())?;
+    let transition = template.stored_transition(instances);
+    let payload = encode_branch_lru_snapshot(&instances.snapshot_entries(), transition)?;
     Ok(PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm: instances.version(),
@@ -2812,7 +2819,7 @@ fn branch_lru_snapshot<V>(
                   one branch lifetime begins"
     )
 )]
-pub(super) fn publish_branch_lru_snapshot<V>(
+pub(super) fn publish_branch_lru_snapshot<V: ListedBranch>(
     runtime: &Runtime,
     domain: &DomainName,
     template: &BranchTemplate,

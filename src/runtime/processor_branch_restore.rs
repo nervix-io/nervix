@@ -122,10 +122,10 @@ pub(super) type ProcessorBranchRestoreAttempt = CapacityAttempt<RestoreBuilt>;
 /// nothing when the processor never formed a lifecycle, or why it could not build them.
 pub(super) type RestoreBuilt = error_stack::Result<Option<BuiltBranches>, ProcessorBranchTaskError>;
 
-/// The lifecycle a restore's branches belong to and the lifetime each of them resumes.
+/// The lifecycle a restore's branches belong to and what each of them resumes.
 struct RestorePlan {
     lifecycle: RestorableBranchLifecycle,
-    lifetimes: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
+    branches: Vec<StoredBranch>,
     /// How many branches the lifecycle names although their keys had moved to another unit since,
     /// which has their newest state.
     moved_away: usize,
@@ -231,7 +231,7 @@ impl PendingProcessorBranchRestore {
             Err(error) => ProcessorBranchRestoreAttempt::ended(Err(error)),
             // The processor has never formed a branch lifecycle, so it has no branch to restore.
             Ok(None) => ProcessorBranchRestoreAttempt::ended(Ok(None)),
-            Ok(Some(plan)) if plan.lifetimes.is_empty() => {
+            Ok(Some(plan)) if plan.branches.is_empty() => {
                 ProcessorBranchRestoreAttempt::ended(Ok(Some(BuiltBranches {
                     lifecycle: plan.lifecycle,
                     branches: Vec::new(),
@@ -247,8 +247,8 @@ impl PendingProcessorBranchRestore {
         }
     }
 
-    /// The lifecycle this restore's branches belong to, with the lifetime each resumes, or nothing
-    /// when the processor never formed a lifecycle and the restore names no handed-over branch.
+    /// The lifecycle this restore's branches belong to, with what each resumes, or nothing when the
+    /// processor never formed a lifecycle and the restore names no handed-over branch.
     ///
     /// A key the lifecycle names although another unit has its newest state is left out, as if the
     /// unit had stored a lifecycle after it forgot the key.
@@ -269,19 +269,20 @@ impl PendingProcessorBranchRestore {
                     return Ok(None);
                 };
                 let StoredLifecycle {
-                    branches: mut lifetimes,
+                    mut branches,
                     transition: stored_during,
                 } = lifecycle
                     .stored()
                     .change_context(ProcessorBranchTaskError::DecodeLruSnapshot)?;
-                let named = lifetimes.len();
-                lifetimes.retain(|lifetime| !template.has_moved_away(&lifetime.key, stored_during));
+                let named = branches.len();
+                branches
+                    .retain(|branch| !template.has_moved_away(&branch.lifetime.key, stored_during));
                 let moved_away = named
-                    .checked_sub(lifetimes.len())
+                    .checked_sub(branches.len())
                     .assured("retaining some of the branches leaves no more than there were");
                 let plan = RestorePlan {
                     lifecycle,
-                    lifetimes,
+                    branches,
                     moved_away,
                 };
                 self.ask_about_lists(context, template, &plan);
@@ -293,7 +294,7 @@ impl PendingProcessorBranchRestore {
                         ProcessorBranchTaskError::HandedOffLifecycleUnavailable,
                     ));
                 };
-                let mut lifetimes = Vec::with_capacity(handoffs.len());
+                let mut branches = Vec::with_capacity(handoffs.len());
                 for handoff in handoffs {
                     if handoff.incarnation > lifecycle.lsm() {
                         return Err(Report::new(
@@ -304,15 +305,18 @@ impl PendingProcessorBranchRestore {
                             },
                         ));
                     }
-                    lifetimes.push(BranchSnapshotEntry {
-                        key: handoff.key.clone(),
-                        last_ingestion: handoff.restored_at,
-                        incarnation: handoff.incarnation,
+                    branches.push(StoredBranch {
+                        lifetime: BranchSnapshotEntry {
+                            key: handoff.key.clone(),
+                            last_ingestion: handoff.restored_at,
+                            incarnation: handoff.incarnation,
+                        },
+                        claimed_copy: handoff.claimed_copy.clone(),
                     });
                 }
                 let plan = RestorePlan {
                     lifecycle,
-                    lifetimes,
+                    branches,
                     moved_away: 0,
                 };
                 self.ask_about_lists(context, template, &plan);
@@ -335,7 +339,7 @@ impl PendingProcessorBranchRestore {
         let Some(parametrizer) = template.parametrizer.as_ref() else {
             return;
         };
-        if plan.lifetimes.is_empty() {
+        if plan.branches.is_empty() {
             return;
         }
         let lifecycle = plan.lifecycle.revision();
@@ -497,7 +501,7 @@ impl RestorePlan {
     ) -> RestoreBuilt {
         let Self {
             lifecycle,
-            lifetimes,
+            branches: resumed,
             moved_away,
         } = self;
         context
@@ -507,14 +511,18 @@ impl RestorePlan {
             .pause_processor_branch_restore_if_armed(&context.domain, &template.owner.node)
             .await;
         let opening = RetainedStateOpening::ReportingWaits(executor);
-        let mut branches = Vec::with_capacity(lifetimes.len());
-        for lifetime in lifetimes {
+        let mut branches = Vec::with_capacity(resumed.len());
+        for branch in resumed {
             nervix_primitives::task::consume_budget().await;
+            let StoredBranch {
+                lifetime,
+                claimed_copy,
+            } = branch;
             let branch = PreparedProcessorBranch::prepare(
                 context.clone(),
                 &template,
                 lifetime.key.clone(),
-                ProcessorBranchLifetime::Restored,
+                ProcessorBranchLifetime::Restored { claimed_copy },
                 lifetime.incarnation,
                 &opening,
             )

@@ -313,7 +313,7 @@ impl StateKeeper for UnitBranches<'_> {
                 Some(claimed) => StateOrigin::Claimed(claimed),
                 None => self.unclaimed_origin(key),
             },
-            ProcessorBranchSlot::Changing => return KeyHold::Moving,
+            ProcessorBranchSlot::Changing { .. } => return KeyHold::Moving,
             ProcessorBranchSlot::Released(_) => return KeyHold::GivenAway,
         };
         // Unparametrized work has one branch, which no partition ends, and so no lifetime.

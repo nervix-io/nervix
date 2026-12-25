@@ -691,7 +691,6 @@ Feature: Parametrizers inherit their external producers' partitions
   # copy here, so partition 1 keeps its copy of acme's branch although partition 2 has the branch. A
   # record of acme that partition 1 still gets must not wait for a replica: the topic's one reader
   # hands over one record after another, so every record behind it would wait as well.
-  @inherited_partition_lifecycle
   Scenario: A record a grown topic's former partition still has of a moved key passes although no replica has the key
     Given Kafka is running
     And runtime replication is configured with replica count 1 and snapshot interval "100ms"

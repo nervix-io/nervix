@@ -122,6 +122,7 @@ fn held_branch() -> HeldBranch {
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: None,
             claimed: None,
+            claimed_copy: None,
         },
         took,
         told_to_stop,
@@ -621,7 +622,7 @@ async fn an_expiry_passes_over_the_branches_other_steps_hold() {
         changing.clone(),
         long_ago(),
         1,
-        ProcessorBranchSlot::Changing,
+        ProcessorBranchSlot::Changing { claimed_copy: None },
     ));
     drop(instances.insert_restored(
         resetting.clone(),
@@ -714,7 +715,7 @@ async fn an_eviction_counts_and_stops_no_branch_a_step_holds() {
         changing.clone(),
         long_ago(),
         1,
-        ProcessorBranchSlot::Changing,
+        ProcessorBranchSlot::Changing { claimed_copy: None },
     ));
     drop(instances.insert_restored(
         oldest.clone(),
@@ -1002,6 +1003,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
             last_activity: long_ago(),
             incarnation: 1,
             checkpoints: Vec::new(),
+            claimed_copy: None,
             start: holder_start(6),
         }),
     ));
@@ -1009,7 +1011,7 @@ async fn a_holder_answers_at_once_or_waits_for_the_step_that_holds_its_key() {
         changing.clone(),
         long_ago(),
         2,
-        ProcessorBranchSlot::Changing,
+        ProcessorBranchSlot::Changing { claimed_copy: None },
     ));
     drop(instances.insert_restored(
         running.clone(),

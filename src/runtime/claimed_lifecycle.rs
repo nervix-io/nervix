@@ -32,7 +32,6 @@ use error_stack::{Report, ResultExt as _};
 use nervix_execution::{
     AdmissionError, CooperativeUnits, CpuForm, CpuSemaphore, Executor, MemoryClass, Reservation,
 };
-use nervix_models::PartitionEpochNumber;
 use nervix_primitives::{
     sync::{CancellationToken, StdArc},
     task::AbortOnDropHandle,
@@ -42,7 +41,7 @@ use super::{
     BranchKey, BranchSnapshotEntry, CheckpointLineageHandle, PersistedRuntimeStateEntry, Runtime,
     RuntimeStatePlacement, RuntimeStateStore,
     branch_lifecycle_state::{BranchLifecycleCheckpoint, LifecycleReach},
-    branch_lru_state::{BranchLruSnapshotError, LifecycleFootprint},
+    branch_lru_state::{BranchLruSnapshotError, LifecycleFootprint, StoredTransition},
     state_replication::settle_stored_lifecycle,
     stored_revision::{StoredRevision, StoredRevisions},
 };
@@ -224,16 +223,16 @@ impl ClaimedLifecycleSave {
         self.running.is_some()
     }
 
-    /// Starts storing `branches`, the lifecycle of `revision` that the unit has in `transition`,
-    /// under `placement`, for whoever `reach` names to go on from. The caller starts one save at a
-    /// time.
+    /// Starts storing `branches`, the lifecycle of `revision` that the unit has, under `placement`,
+    /// with what `transition` says about the partition transition the unit takes part in, for
+    /// whoever `reach` names to go on from. The caller starts one save at a time.
     pub(super) fn start(
         &mut self,
         runtime: &Runtime,
         placement: RuntimeStatePlacement,
         revision: u64,
         branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
-        transition: Option<PartitionEpochNumber>,
+        transition: Option<StoredTransition>,
         reach: LifecycleReach,
     ) {
         debug_assert!(self.running.is_none(), "one save of a lifecycle at a time");
@@ -274,9 +273,9 @@ impl ClaimedLifecycleSave {
     }
 }
 
-/// Stores `branches` as the lifecycle that the unit of `placement` has at `revision` in
-/// `transition`, for whoever `reach` names to go on from, until `waits` ends it before it has begun
-/// to write.
+/// Stores `branches` as the lifecycle that the unit of `placement` has at `revision`, with what
+/// `transition` says about the partition transition the unit takes part in, for whoever `reach`
+/// names to go on from, until `waits` ends it before it has begun to write.
 ///
 /// The node holds the lifecycle in memory before the store does. A task ended while it waits for
 /// the store never learns that the write completed, and a unit restored in this process reads the
@@ -297,7 +296,7 @@ async fn store_lifecycle(
     placement: RuntimeStatePlacement,
     revision: u64,
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
-    transition: Option<PartitionEpochNumber>,
+    transition: Option<StoredTransition>,
     reach: LifecycleReach,
     waits: CancellationToken,
 ) -> LifecycleSaveEnd {
@@ -355,25 +354,27 @@ struct EncodedLifecycle {
     charge: Reservation,
 }
 
-/// Encodes the lifecycle that `branches` form at `revision` in `transition`, in the owner history
-/// `lineage` names by then, once the bulk class has room for all the save holds.
+/// Encodes the lifecycle that `branches` form at `revision`, beside what `transition` says, in the
+/// owner history `lineage` names by then, once the bulk class has room for all the save holds.
 async fn encode_lifecycle(
     executor: &Executor,
     lineage: CheckpointLineageHandle,
     revision: u64,
     branches: Vec<BranchSnapshotEntry<Option<BranchKey>>>,
-    transition: Option<PartitionEpochNumber>,
+    transition: Option<StoredTransition>,
 ) -> error_stack::Result<EncodedLifecycle, BranchLruSnapshotError> {
     let entries = branches.len();
+    let too_large = || Report::new(BranchLruSnapshotError::Encode { entries });
     let mut footprint = LifecycleFootprint::default();
     let mut cooperative = CooperativeUnits::new();
     for branch in &branches {
         cooperative.item().await;
-        footprint
-            .add(&branch.key)
-            .ok_or_else(|| Report::new(BranchLruSnapshotError::Encode { entries }))?;
+        footprint.add(&branch.key).ok_or_else(too_large)?;
     }
-    let working = saving_bytes(&footprint, &branches)?;
+    if let Some(transition) = &transition {
+        footprint.add_transition(transition).ok_or_else(too_large)?;
+    }
+    let working = saving_bytes(&footprint, &branches, transition.as_ref())?;
     let charge = executor
         .reserve(MemoryClass::Bulk, working)
         .await
@@ -383,7 +384,7 @@ async fn encode_lifecycle(
             CpuForm::BySize(CpuSemaphore::DataPath),
             charge,
             move |charge, cancellation| {
-                let payload = footprint.encode(&branches, transition, cancellation)?;
+                let payload = footprint.encode(&branches, transition.as_ref(), cancellation)?;
                 let snapshot = PersistedRuntimeStateEntry {
                     lineage: lineage.current(),
                     lsm: revision,
@@ -401,16 +402,24 @@ async fn encode_lifecycle(
         .change_context(BranchLruSnapshotError::Admission { entries })?
 }
 
-/// The most a save of `branches`, which `footprint` counted, holds at once: the copy the node
-/// keeps, beside the branches and what encoding them takes, or, once they are encoded, beside the
-/// copies the store makes of the encoding.
+/// The most a save of `branches` and `transition`, which `footprint` counted, holds at once: the
+/// copy the node keeps, beside the two and what encoding them takes, or, once they are encoded,
+/// beside the copies the store makes of the encoding.
 fn saving_bytes(
     footprint: &LifecycleFootprint,
     branches: &[BranchSnapshotEntry<Option<BranchKey>>],
+    transition: Option<&StoredTransition>,
 ) -> error_stack::Result<u64, BranchLruSnapshotError> {
     let entries = branches.len();
     let too_large = || Report::new(BranchLruSnapshotError::Encode { entries });
-    let read: u64 = size_of_val(branches).arch_into();
+    let claimed = match transition {
+        Some(transition) => transition.held_bytes().ok_or_else(too_large)?,
+        None => 0,
+    };
+    let read = size_of_val(branches)
+        .checked_add(claimed)
+        .ok_or_else(too_large)?;
+    let read: u64 = read.arch_into();
     let encoding = footprint.encoding_bytes().ok_or_else(too_large)?;
     let encoding = encoding.checked_add(read).ok_or_else(too_large)?;
     let payload: u64 = footprint.payload_bytes().ok_or_else(too_large)?.arch_into();

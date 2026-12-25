@@ -272,7 +272,7 @@ impl ProcessorPartitionMoves {
         let live = match instances.get(&Some(key.clone())) {
             Some(slot) => match slot.as_ref() {
                 ProcessorBranchSlot::Live(_) => true,
-                ProcessorBranchSlot::Released(_) | ProcessorBranchSlot::Changing => false,
+                ProcessorBranchSlot::Released(_) | ProcessorBranchSlot::Changing { .. } => false,
             },
             None => false,
         };

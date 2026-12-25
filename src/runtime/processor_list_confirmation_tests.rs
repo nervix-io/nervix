@@ -265,6 +265,7 @@ async fn a_window_that_moves_to_a_node_with_an_outdated_list_goes_on() {
             key: node.beta.clone(),
             restored_at: Timestamp::from_unix_nanos(1_000),
             incarnation: BEGAN,
+            claimed_copy: None,
             pending_materialized: VecDeque::new(),
         }],
         false,

@@ -124,10 +124,40 @@ pub(super) enum ProcessorBranchStopMode {
 }
 
 /// Whether a branch resumes a known lifetime or appears after the lifecycle had no such key.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub(super) enum ProcessorBranchLifetime {
-    Restored,
+    Restored {
+        /// The copy that a claim of the unit took the branch over with, if one did.
+        claimed_copy: Option<Arc<ClaimedCopy>>,
+    },
     Appeared,
+}
+
+impl ProcessorBranchLifetime {
+    /// The copy that a claim of the unit took the branch of `key` over with, if the state that the
+    /// branch has just opened goes on from it.
+    ///
+    /// An alteration of the processor can have its branches begin anew. The copies of such a branch
+    /// count from zero again, so the claimed one says nothing about them.
+    fn claimed_copy(
+        self,
+        context: &ProcessorRuntimeContext,
+        template: &BranchTemplate,
+        key: &Option<BranchKey>,
+    ) -> error_stack::Result<Option<Arc<ClaimedCopy>>, StateIdentityError> {
+        let Self::Restored {
+            claimed_copy: Some(claimed),
+        } = self
+        else {
+            return Ok(None);
+        };
+        let runtime = &context.runtime_handle;
+        let lifecycle = branch_lru_placement(runtime, &context.domain, template)?;
+        match runtime.branch_lifecycle(&lifecycle) {
+            Some(lifecycle) if lifecycle.catalog().goes_on_from(key, &claimed) => Ok(Some(claimed)),
+            Some(_) | None => Ok(None),
+        }
+    }
 }
 
 /// What a processor's branches publish when they are asked to checkpoint, decided by who asks.
@@ -181,6 +211,9 @@ pub(super) struct ProcessorBranchTask {
     /// Where the branch's unit claimed its state from, when the branch came here with one key's
     /// claim. A branch the unit restored or began itself has none.
     pub(super) claimed: Option<ClaimOrigin>,
+    /// The copy that a claim of the branch's unit took the branch over with, which the unit's
+    /// lifecycles tell its replicas. A branch the unit restored still has it.
+    pub(super) claimed_copy: Option<Arc<ClaimedCopy>>,
 }
 
 impl ProcessorBranchTask {
@@ -211,6 +244,8 @@ pub(super) struct ProcessorBranchInput {
 pub(super) struct ProcessorBranchRunIdentity {
     pub(super) processor: ModelName,
     pub(super) incarnation: u64,
+    /// See [`ProcessorBranchTask::claimed_copy`]. The branch hands it on with its lifetime.
+    pub(super) claimed_copy: Option<Arc<ClaimedCopy>>,
 }
 
 /// A snapshot task asking the branch task to publish the live state it owns.
@@ -236,6 +271,8 @@ pub(super) struct ProcessorBranchHandoff {
     pub(super) key: Option<BranchKey>,
     pub(super) restored_at: Timestamp,
     pub(super) incarnation: u64,
+    /// See [`ProcessorBranchTask::claimed_copy`].
+    pub(super) claimed_copy: Option<Arc<ClaimedCopy>>,
     pub(super) pending_materialized: VecDeque<PendingMaterializedBatch>,
 }
 
@@ -1438,6 +1475,8 @@ pub(super) struct PreparedProcessorBranch {
     incarnation: u64,
     /// Where the unit claimed the state from that the branch was built for.
     claimed: Option<ClaimOrigin>,
+    /// See [`ProcessorBranchTask::claimed_copy`].
+    claimed_copy: Option<Arc<ClaimedCopy>>,
 }
 
 impl PreparedProcessorBranch {
@@ -1523,12 +1562,18 @@ impl PreparedProcessorBranch {
                     branch: BranchScope::from(&branch_key),
                 })?;
         }
+        let claimed_copy = lifetime
+            .claimed_copy(&context, template, &branch_key)
+            .change_context_lazy(|| ProcessorBranchTaskError::Instantiate {
+                branch: BranchScope::from(&branch_key),
+            })?;
         Ok(Self {
             context,
             branch,
             delivery_lifetime,
             incarnation,
             claimed: None,
+            claimed_copy,
         })
     }
 
@@ -1547,6 +1592,7 @@ impl PreparedProcessorBranch {
             delivery_lifetime,
             incarnation,
             claimed,
+            claimed_copy,
         } = self;
         let processor = branch.owner.node.identifier.clone();
         if let Some(node) = branch.processors.get_mut(&processor) {
@@ -1574,6 +1620,7 @@ impl PreparedProcessorBranch {
         let identity = ProcessorBranchRunIdentity {
             processor,
             incarnation,
+            claimed_copy: claimed_copy.clone(),
         };
         // Commands are answered beside every event the branch runs (`processor_branch_events`).
         let commands = BranchCommands::new(
@@ -1599,6 +1646,7 @@ impl PreparedProcessorBranch {
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: awaited_listing.map(ContinuedCopy::HeldRows),
             claimed,
+            claimed_copy,
         }
     }
 }
@@ -1673,6 +1721,7 @@ async fn run_processor_branch_task(
     let ProcessorBranchRunIdentity {
         processor,
         incarnation,
+        claimed_copy,
     } = identity;
     let ProcessorRuntimeContext {
         runtime_handle,
@@ -2104,6 +2153,7 @@ async fn run_processor_branch_task(
                 key: branch.key.clone(),
                 restored_at,
                 incarnation,
+                claimed_copy,
                 pending_materialized,
             };
             response
@@ -2361,13 +2411,14 @@ pub(super) async fn handoff_all_processor_branches(
                     key,
                     restored_at: released.last_activity,
                     incarnation: released.incarnation,
+                    claimed_copy: released.claimed_copy.clone(),
                     pending_materialized: VecDeque::new(),
                 });
                 continue;
             }
             // A unit hands its branches over once no step runs, so a changing slot remains only
             // when the runtime ended its step's task as it shut down, and the branch with it.
-            ProcessorBranchSlot::Changing => continue,
+            ProcessorBranchSlot::Changing { .. } => continue,
         };
         let handoff = hand_off_processor_branch(
             domain,

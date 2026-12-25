@@ -90,7 +90,7 @@ use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle,
     OwnershipHandoffFreezeState, PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
     branch_key_order::{BranchKeyOrder, OrderedBranchKey},
-    branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
+    branch_lru_state::{BranchLruSnapshotError, StoredTransition, encode_branch_lru_snapshot},
     partition_claims::{LocatedKey, PartitionClaimError, UnitPartitionTransition},
     partition_holdings::HoldingsTracker,
 };
@@ -293,10 +293,12 @@ impl ParametrizerPartition {
                 incarnation: entry.incarnation,
             })
             .collect::<Vec<_>>();
+        // A claim takes a key over into the registry, which is one state of the whole partition,
+        // and stores no copy for the key alone.
         let transition = self
             .transition
             .as_ref()
-            .map(|transition| transition.unit.epoch);
+            .map(|transition| StoredTransition::during(transition.unit.epoch));
         let payload = encode_branch_lru_snapshot(&entries, transition)
             .change_context(BranchOwnershipError::Encode)?;
         Ok(PersistedRuntimeStateEntry {

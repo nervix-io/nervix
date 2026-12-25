@@ -452,9 +452,9 @@ fn checkpointed_lifecycle(
     template: &BranchTemplate,
     instances: &ProcessorBranches,
 ) -> OwnershipHandoffResult<PersistedRuntimeStateEntry> {
-    let payload =
-        encode_branch_lru_snapshot(&instances.snapshot_entries(), template.transition_epoch())
-            .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
+    let transition = template.stored_transition(instances);
+    let payload = encode_branch_lru_snapshot(&instances.snapshot_entries(), transition)
+        .map_err(|error| OwnershipHandoffError::checkpoint(error.to_string()))?;
     Ok(PersistedRuntimeStateEntry {
         lineage: nervix_models::CheckpointLineage::new(0),
         lsm: instances.version(),
@@ -587,7 +587,7 @@ fn begin_branch_stops(
             )
         );
         if slot.live().is_some() {
-            instances.replace_state(&key, ProcessorBranchSlot::Changing);
+            instances.replace_state(&key, slot.changing());
             stopping.push(ChangingBranch { key, slot });
         } else {
             // A released slot holds no running branch, so it leaves at once, and no task of it ends

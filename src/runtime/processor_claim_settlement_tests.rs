@@ -124,6 +124,7 @@ fn installed_claim_from(key: &BranchKey, incarnation: u64, copies: LocatedKey) -
             },
             incarnation,
             last_activity: Timestamp::from_unix_nanos(1_000),
+            claimed_copy: None,
         }),
         copies,
         offer: None,
@@ -544,7 +545,7 @@ impl RepartitionedUnit {
                     &self.runtime,
                     &self.domain,
                     &branch,
-                    ProcessorBranchLifetime::Restored,
+                    ProcessorBranchLifetime::Restored { claimed_copy: None },
                     *incarnation,
                 )
                 .await;
@@ -562,7 +563,8 @@ impl RepartitionedUnit {
     /// as the lifetime 4, and the key's window with one row of latency 10. The unit stored the list
     /// in the partition transition it takes part in, so it had claimed the key by then.
     async fn store_crashed_unit(&self, key: &BranchKey) {
-        let transition = self.fixture.template.transition_epoch();
+        let transition = self.fixture.template.partition_transition.as_ref();
+        let transition = transition.map(|transition| transition.epoch);
         self.store_crashed_unit_during(transition, &[key]).await;
     }
 
@@ -1443,7 +1445,7 @@ async fn a_restored_key_stays_undecided_while_a_step_changes_its_branch() {
         Some(beta.clone()),
         Timestamp::from_unix_nanos(1_000),
         4,
-        ProcessorBranchSlot::Changing,
+        ProcessorBranchSlot::Changing { claimed_copy: None },
     );
     let mut claims = DrivenClaims::begin(&unit, instances);
     claims.progress(ClaimProgress::CatalogRead(Ok(catalog_of(&[&beta]))));

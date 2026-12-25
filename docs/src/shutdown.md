@@ -1373,7 +1373,9 @@ does.
 
 While a parametrizer's [partition count changes](partitioned-branches.md#repartitioning), the lost
 owner may have been taking a branch over from another unit. Its list then can name the branch
-although no surviving node has a copy of the branch's state. The recovery begins no empty branch in
+although no surviving node has a copy of the branch's state. A copy from an earlier time the unit
+had the branch counts as none, because the list says [which copy the lost owner took the branch over
+with](data-plane-concurrency.md#copies-a-key-left-behind). The recovery begins no empty branch in
 that place and reports no reset for it. It leaves the branch out of the list, because the other unit
 [keeps the branch until every replica of this one has
 it](data-plane-concurrency.md#a-forget-waits-for-the-claimants-replicas). The new owner takes it

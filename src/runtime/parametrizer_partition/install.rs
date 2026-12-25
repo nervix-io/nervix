@@ -339,16 +339,17 @@ impl Runtime {
                 .stored()
                 .change_context(BranchOwnershipError::Restore)?;
             let named = branches.len();
-            branches.retain(|branch| !partition.has_moved_away(&branch.key, stored_during));
+            branches
+                .retain(|branch| !partition.has_moved_away(&branch.lifetime.key, stored_during));
             let moved_away = named
                 .checked_sub(branches.len())
                 .assured("retaining some of the branches leaves no more than there were");
-            for BranchSnapshotEntry {
-                key,
-                last_ingestion,
-                incarnation,
-            } in branches
-            {
+            for branch in branches {
+                let BranchSnapshotEntry {
+                    key,
+                    last_ingestion,
+                    incarnation,
+                } = branch.lifetime;
                 let key = key.ok_or_else(|| Report::new(BranchOwnershipError::Restore))?;
                 let Some(key) = owner.table.ordered(key) else {
                     return Err(Report::new(BranchOwnershipError::Restore));

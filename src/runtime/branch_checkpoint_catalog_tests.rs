@@ -274,6 +274,41 @@ fn a_branch_state_keeps_the_copy_it_started_from_until_another_state_takes_its_p
     assert_eq!(catalog.starting_copy(&acme), started_from(1));
 }
 
+/// A later owner's history comes after everything of the earlier one, whatever its numbers. The
+/// copies of another state are never later ones of this state.
+#[test]
+fn a_branch_goes_on_from_a_claimed_copy_only_if_its_state_started_there_or_later() {
+    let history = nervix_models::CheckpointLineage::new;
+    let claimed = ClaimedCopy {
+        state: state(),
+        revision: CheckpointRevision::new(history(10), 5),
+    };
+    let other_state = RuntimeState::Deduplicator {
+        schema: SchemaFingerprint::from_digest([8; 32]),
+    };
+    let acme = tenant("acme");
+    for (state, lineage, lsm, goes_on) in [
+        (state(), history(10), 5, true),
+        (state(), history(10), 6, true),
+        (state(), history(11), 0, true),
+        (state(), history(10), 4, false),
+        (state(), history(10), 0, false),
+        (state(), history(9), 7, false),
+        (other_state, history(11), 9, false),
+    ] {
+        let catalog = BranchCheckpointCatalog::with_epoch(EPOCH);
+        let branch = catalog.register_in_line(acme.clone(), state, lineage, lsm);
+        // What the state publishes later does not change where it started.
+        branch.record(lsm + 5);
+        assert_eq!(
+            catalog.goes_on_from(&acme, &claimed),
+            goes_on,
+            "{state:?} from {lsm} in {lineage:?}"
+        );
+        assert!(!catalog.goes_on_from(&tenant("beta"), &claimed));
+    }
+}
+
 /// The task that offers changed branches sleeps until the catalog changes, so the wait for an idle
 /// branch has to wake it. The end of the wait, and a wait that goes on, must not.
 #[nervix_primitives::test]

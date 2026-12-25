@@ -693,7 +693,7 @@ async fn a_live_source_that_misses_the_recovery_budget_fails_the_attempt() {
     let deadline = Instant::now() + Duration::from_millis(500);
     let failure = owner
         .runtime
-        .forced_recovery_checkpoint(&placement, std::slice::from_ref(&source), deadline)
+        .forced_recovery_checkpoint(&placement, None, std::slice::from_ref(&source), deadline)
         .await
         .err()
         .expect("a live source that has not answered within the budget fails the attempt");

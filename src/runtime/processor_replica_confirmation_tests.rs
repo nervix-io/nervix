@@ -36,6 +36,13 @@ mod several_copies;
 #[path = "processor_offered_key_confirmation_tests.rs"]
 mod offered_keys;
 
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_claimed_copy_tests.rs"]
+mod claimed_copies;
+
 /// The node the claiming unit runs on.
 const LOCAL: &str = "node-1";
 

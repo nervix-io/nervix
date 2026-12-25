@@ -2912,7 +2912,9 @@ write before it, grows with the owner's branches and not with how many appeared.
 branches share an offer: while branches keep appearing, an owner writes its lifecycle at most once
 every publication interval. Each owner still saves its lifecycle on its own cadence as well, and an
 offer that finds its newest lifecycle already saved does not write it again. A branch whose state a
-claim brought from another partition appears in its new unit the same way.
+claim brought from another partition appears in its new unit the same way. So do the branches that a
+processor's unit restores while its partition count changes, because the unit [renews its
+lifecycle](#a-forget-waits-for-the-claimants-replicas) as it starts.
 
 An owner that owes no offer holds no timer, so an established branch's input arms none. An owner
 without a replica forms no lifecycle for its new branches and offers them once a state assignment
@@ -4309,13 +4311,14 @@ branch another state, as a WASM reset does, the wait goes on for that one.
 The end of the unit's moves ends the wait, and the holder keeps the key. Whoever runs the unit next
 finds it in the holder's catalog. A unit that has the key waits for its replicas anew, because it
 does not know what they confirmed to the run before it. For that it gives its lifecycle a new
-revision as it starts, although nothing changed, and its first periodic snapshot tells the replicas
-of it. After a planned move they would hear of none otherwise, as long as the unit is quiet: the
-node the unit left had told them of the lifecycle the move brought. A unit promoted without the key
-claims it from the holder, as the unit before it did. A replica can also have the list that names
-the key and no copy of the key's state. The unit promoted from it [leaves such a key out of its
-list](./shutdown.md#when-the-former-owner-is-gone) instead of beginning it empty, and so claims it
-as well.
+revision as it starts, although nothing changed, and offers it to them at once. After a planned move
+they would hear of none otherwise, as long as the unit is quiet: the node the unit left had told
+them of the lifecycle the move brought. A unit promoted without the key claims it from the holder,
+as the unit before it did. A replica can also have the list that names the key and no copy of the
+key's state, or only [one from an earlier time](#copies-a-key-left-behind) the unit had the key. The
+unit promoted from it [leaves such a key out of its
+list](./shutdown.md#when-the-former-owner-is-gone) instead of beginning it empty or going on from
+the older state, and so claims it as well.
 
 A server the cluster took for lost can still run and reach the holder, without knowing that its unit
 has a new owner. A holder forgets a key for whoever asks in the current epoch. What holds such a
@@ -4332,9 +4335,9 @@ one server alone, like everything else its unit keeps, and is lost with it. Nor 
 former owner back then: it can have a key forgotten that the unit's next owner has yet to claim.
 
 Each of the three claimants waits for its own replicas alone. So a processor's holder can have
-forgotten a key that no replica of the parametrizer's partition has yet. If the partition's server is
-lost for good then, the partition's next owner starts without the key. The processor's unit has the
-only copy of the key's state by now. It keeps the branch, because the table of the key's former
+forgotten a key that no replica of the parametrizer's partition has yet. If the partition's server
+is lost for good then, the partition's next owner starts without the key. The processor's unit has
+the only copy of the key's state by now. It keeps the branch, because the table of the key's former
 partition [still names it](#branch-processor-state), until the next owner has taken the key over
 again.
 
@@ -4697,6 +4700,37 @@ backup](backup-and-restore-architecture.md) names none.
 A parametrizer partition starts from the registry it stored by the same rule. It takes a key that it
 left out over from the partition that has it, like every other key that one's catalog names. If it
 went on with an outdated entry instead, it would have the key's present branch forgotten.
+
+#### Copies A Key Left Behind
+
+Not only a lifecycle can be outdated, but also a copy of a branch's state. When a key leaves a unit,
+the last copy of its state stays in the store of the unit's node and of every replica, because the
+numbers of a later branch of the key [go on from it](#checkpoint-replication). When the key comes
+back, as after a count that grew and shrank again, a replica takes the lifecycle that names it
+first, and the claimed state right after. If the unit's node is lost for good in between, the next
+owner finds a lifecycle that names the key and, as the key's state, only what the key once left
+there, however long ago. Without more to go by it would run the branch on from there and then have
+the holder forget the good copy.
+
+So a lifecycle stored while the count changes also says which copy of its state each branch was
+claimed with: the identity of the state, which is what it depends on, such as a schema, a model or a
+guest's generation, and the revision under which the claim stored the copy. Every copy the branch
+has published in this unit since comes after that one. Every copy the key had left here comes before
+it, because a claim [files what it receives](#checkpoint-replication) after the copy its node still
+has. A [forced recovery](./shutdown.md#when-the-former-owner-is-gone) therefore counts a copy from
+before the claimed one as none while another unit can still have the branch, and then leaves the key
+out of the unit's list. Such a copy is not fetched, and two that differ are no conflict either. Once
+no other unit can have the branch, the newest copy that is left is the best there is, and the
+recovery takes that one. Only a recovery needs all this. A unit that restarts or moves finds its
+lifecycle and the copies its branches stored on one node.
+
+The branch keeps what its lifecycle says about it as part of its lifetime: through a restart and a
+handover of the unit, a release that the claimant gave up, and a WASM reset that was aborted. It
+ends when the branch's state begins anew here, as after a deduplicator's `SET DEDUPLICATE ON`, which
+deletes the former state on every node. The copies of the new state count from zero again, in the
+same history. So a unit that opens a branch's state compares what it opened with the claimed copy,
+and drops what no longer holds. The replicas can still have the unit's former lifecycle at that
+moment, and that one still names the claimed copy. So the unit offers them the renewed one at once.
 
 ### Confirming a forget
 

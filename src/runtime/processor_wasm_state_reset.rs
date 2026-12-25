@@ -150,6 +150,7 @@ async fn restore_processor_wasm_state_reset_branches(
         let ProcessorBranchHandoff {
             restored_at,
             incarnation,
+            claimed_copy,
             pending_materialized,
             ..
         } = handoff;
@@ -162,7 +163,7 @@ async fn restore_processor_wasm_state_reset_branches(
                 template,
                 key.clone(),
                 pending_materialized,
-                ProcessorBranchLifetime::Restored,
+                ProcessorBranchLifetime::Restored { claimed_copy },
                 incarnation,
             )
         )
@@ -414,13 +415,15 @@ impl ProcessorWasmStateResetContext<'_> {
                     ProcessorBranchSlot::Live(_) => Some(slot),
                     // A released key's state moves to the unit claiming it, whose own reset covers
                     // it. A changing one kept the preparation waiting above.
-                    ProcessorBranchSlot::Released(_) | ProcessorBranchSlot::Changing => continue,
+                    ProcessorBranchSlot::Released(_) | ProcessorBranchSlot::Changing { .. } => {
+                        continue;
+                    }
                 },
                 None => None,
             };
             let incarnation = kept_incarnation(instances, published_view.as_deref(), &key);
-            if running.is_some() {
-                instances.replace_state(&key, ProcessorBranchSlot::Changing);
+            if let Some(slot) = &running {
+                instances.replace_state(&key, slot.changing());
             }
             reached.push(ResetTarget {
                 key,
