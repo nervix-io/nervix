@@ -41,13 +41,14 @@ use super::{
 };
 use crate::{
     application::test_fixtures::TestCertificateAuthority,
+    cluster::{start_cluster, tests::loopback_member_settings},
     runtime::{
         DomainRoutingSnapshot, RelayBoundaryServices, SubscriptionInterestIndex,
         remote_dispatch::RemoteDispatcher,
         test_fixtures::{
             EntrypointTestDomain, domain, install_test_domain_revision,
-            install_unpaced_test_domain, join_loopback_cluster, named, parametrized_by,
-            test_relay_boundary_services, test_schema, with_inherit_all,
+            install_unpaced_test_domain, named, parametrized_by, test_relay_boundary_services,
+            test_schema, with_inherit_all,
         },
     },
 };
@@ -302,8 +303,11 @@ impl InstalledPartition {
         let asked = Arc::new(Requests::default());
         answer_for_the_partition(&runtime, &transport, &asked);
         let application = AbortOnDropHandle::new(spawn(take_in(runtime.clone(), incoming)));
-        let seed = seed.map(|seed| &seed.transport);
-        join_loopback_cluster(&runtime, &name, transport.clone(), seed).await;
+        let seed = seed.map(|seed| seed.transport.local_addr());
+        let member = start_cluster(loopback_member_settings(&name, &transport, seed))
+            .await
+            .expect("a node of a loopback cluster should start");
+        runtime.attach_remote_dispatcher(Arc::new(member), transport.clone());
 
         let domain = domain("default");
         install_unpaced_test_domain(&runtime, &domain);

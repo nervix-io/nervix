@@ -630,17 +630,6 @@ pub(super) async fn attach_loopback_cluster_over(
     node_id: &ClusterNodeName,
     interconnect: Transport,
 ) -> ClusterNodeIncarnation {
-    join_loopback_cluster(runtime, node_id, interconnect, None).await
-}
-
-/// Attaches `runtime` to a cluster as [`attach_loopback_cluster_over`] does, and has the node join
-/// the member that listens on `seed`, if there is one.
-pub(super) async fn join_loopback_cluster(
-    runtime: &super::Runtime,
-    node_id: &ClusterNodeName,
-    interconnect: Transport,
-    seed: Option<&Transport>,
-) -> ClusterNodeIncarnation {
     // Nothing serves gRPC or the web console in a runtime test. Gossip only announces these
     // addresses, so they name the interconnect listener.
     let interconnect_addr = interconnect.local_addr();
@@ -655,7 +644,7 @@ pub(super) async fn join_loopback_cluster(
             interconnect_addr,
         ),
         interconnect_advertise_addr: interconnect_addr.into(),
-        bootstrap_host: seed.map(|seed| seed.local_addr().to_string()),
+        bootstrap_host: None,
         recovered_members: Default::default(),
         interconnect: interconnect.clone(),
         membership: crate::cluster::MembershipSettings::default(),
@@ -664,7 +653,7 @@ pub(super) async fn join_loopback_cluster(
         fault_injection: Default::default(),
     })
     .await
-    .expect("a node of a loopback cluster should start");
+    .expect("a loopback cluster of one node should start");
     let incarnation = cluster.local_incarnation();
     runtime.attach_remote_dispatcher(Arc::new(cluster), interconnect);
     incarnation

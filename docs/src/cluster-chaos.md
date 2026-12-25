@@ -354,14 +354,15 @@ A run needs a Linux Docker host with the following.
   `acknowledgements`, `inferencer-errors`, `state-defaults`, `slow-replica` and `credential-renewal`
   mounts it into Pumba's container, after checking Pumba's version and its access with a dry run.
 - **Network fault support.** The partition, degraded-link, former-owner, backup-fault,
-  restore-fault, graceful-stop, drained-expiry, relocated-chain, stopped-confirmations,
-  observed-handoff, moved-partition, hostname-handover and kept-records scenarios, the
-  `owner-partition` and `voter-partition` faults and mixed instability need a kernel that offers the
-  `prio`, `sfq` and `netem` queueing disciplines and `iptables` inside container network namespaces.
-  Each run proves this on the worker before it starts; see [Network Preflight](#network-preflight).
+  restore-fault, graceful-stop, relocated-chain, stopped-confirmations, observed-handoff,
+  moved-partition, hostname-handover and kept-records scenarios, the `owner-partition` and
+  `voter-partition` faults and mixed instability need a kernel that offers the `prio`, `sfq` and
+  `netem` queueing disciplines and `iptables` inside container network namespaces. Each run proves
+  this on the worker before it starts; see [Network Preflight](#network-preflight).
   - GitHub-hosted `ubuntu-24.04` workers qualify once the job has loaded `sch_prio`, `sch_sfq` and
     `sch_netem`. The repository's CI shards run on them, and their job loads those modules before it
     pulls the image and stops the shard there when the kernel cannot provide one.
+  - A [drained-expiry](#drained-expiry) run needs the same support and proves it the same way.
 - **Storage fault support.** The [iceberg-commit-drop](#iceberg-commit-drop) scenario keeps each
   node's temporary files on a filesystem of its own, and the [slow-replica](#slow-replica) scenario
   each node's node database. The filesystem is an ext4 image in the run directory that a
@@ -476,11 +477,14 @@ inspection where a verdict depends on them:
 | Node unavailability timeout | 10 seconds | 15 seconds for `pause-resume`, `replaced-owner`, `--fault owner-pause` and `--fault voter-pause`; 30 seconds for `paused-subscriber`; 2 minutes for `moved-branch --fault holder-crash` |
 | Raft snapshot entry threshold, covered log entries retained | 10,000; 1,000 | 64; 16 for `stale-follower` |
 | State snapshot interval, replica count | 30 seconds; 0 | 1 second, and on three nodes one replica, for `stateful`, `database-failure` and `lifetimes`; 1 second and one replica for `wasm-replica-loss` and `wasm-reset-owner-loss`; 1 second for `returning-branch` and `moved-branch`; 1 second and one replica for `replaced-state`; 1 hour and one replica for `replaced-owner`; one replica for `restore-fault` and `restore-volume` |
-| Branch expiration scan | 30 seconds | 1 second for `drained-expiry`; 1 hour for `replaced-owner` |
+| Branch expiration scan | The option's default, 30 seconds | 1 hour for `replaced-owner` |
 | Command retry validity | 15 minutes | 3 minutes for `restore-fault --fault reclamation-owner-crash` |
 | Interconnect relay receive bound | The executor's encoded relay limit | 8,192 bytes, node by node, for `capability-roll` |
 | Node memory | What the node detects | 1 GiB, on node-2 for `acknowledgements` and on node-3 for `crowded-relays` and `many-rows` |
 | Memory for what other nodes send to a node's relays | A sixteenth of the node's memory | 8 MiB on node-3 for `crowded-links` |
+
+The nodes of a [drained-expiry](#drained-expiry) run scan for expired branches every second, so the
+moment a branch expires tells when its `TTL` began.
 
 The [node-settings](#node-setting-changes) scenarios add `compose.node-settings.yaml`, which
 starts every node through `node-launch.sh` so the controller can choose the settings of each node's
@@ -734,12 +738,15 @@ still fails on any missing, unexpected, corrupt or wrong-branch record. A [grace
 stop](#graceful-stop) touches only its own domain, so its baseline path keeps the baseline's strict
 ledger, and it judges its own sources, whose loads are [bursts](#burst-loads), with the [strict
 verdict](#the-strict-verdict). A [stopped intake](#stopped-intake), a [stopped
-poll](#stopped-poll), an [observed handoff](#observed-handoff), a [drained expiry](#drained-expiry),
-a [moved partition](#moved-partition), [traded keys](#traded-keys), [new keys](#new-keys), a [backup
-of moving keys](#backup-moving-keys), the [kept connections](#kept-connections), the [kept
+poll](#stopped-poll), an [observed handoff](#observed-handoff), a [moved
+partition](#moved-partition), [traded keys](#traded-keys), [new keys](#new-keys), a [backup of
+moving keys](#backup-moving-keys), the [kept connections](#kept-connections), the [kept
 records](#kept-records), the [crowded relays](#crowded-relays), the [many rows](#many-rows) and the
-[crowded links](#crowded-links) do the same. New keys drains a node, which moves the baseline's
-graph nodes too, and a planned move repeats no record.
+[crowded links](#crowded-links) do the same. New keys drains a node, which moves the baseline's graph
+nodes too, and a planned move repeats no record.
+
+A [drained expiry](#drained-expiry) does the same: it faults no node, and it holds records only in
+its own domain.
 
 When a fault scenario's output stays short of the accepted input past its bound, the runner still
 saves the available output and runs the exact verifier, so the ledger names the missing IDs. The

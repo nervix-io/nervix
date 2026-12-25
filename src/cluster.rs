@@ -2432,7 +2432,7 @@ pub fn derive_peer_addr(grpc_addr: SocketAddr) -> Option<SocketAddr> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(all(test, feature = "shuttle"))]
 mod subscription_interest_shuttle_tests;
