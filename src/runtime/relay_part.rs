@@ -993,7 +993,7 @@ impl RelayPart {
     pub(super) fn ingress(&self, route: &StdArc<OwnerRoute>) -> StdArc<RelayOutboundSlot> {
         let mut contents = self.0.contents.lock();
         if let Some(ingress) = &contents.ingress
-            && StdArc::ptr_eq(&ingress.route, route)
+            && ingress.route.is_same_way(route)
         {
             return ingress.slot.clone();
         }

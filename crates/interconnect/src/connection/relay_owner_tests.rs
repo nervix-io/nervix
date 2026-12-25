@@ -239,7 +239,7 @@ impl PeerFixture {
         let metadata = wire::RelayMetadata {
             ack_timing: timing,
             decoded_bytes: 0,
-            route: crate::RelayPayloadRoute::Ingress,
+            route: crate::RelayPayloadRoute::Ingress { installed_by: None },
             domain: nervix_models::DomainName::parse("test").assured("the fixture domain is valid"),
             relay: nervix_models::RelayName::parse("records").assured("the fixture relay is valid"),
             unit: nervix_models::Unit::SINGLE,

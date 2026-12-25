@@ -26,7 +26,7 @@ fn progress_payload(sender: &ClusterNodeName, sequence: u64) -> RelayPayload {
             channel_incarnation: [93; 16],
             sequence,
         },
-        route: crate::RelayPayloadRoute::Ingress,
+        route: crate::RelayPayloadRoute::Ingress { installed_by: None },
         domain: DomainName::parse("progress").expect("the fixture domain is valid"),
         relay: RelayName::parse("records").expect("the fixture relay is valid"),
         unit: nervix_models::Unit::SINGLE,
@@ -230,9 +230,15 @@ async fn open_channel(pair: &mut ConnectedTransports) {
             .admit(),
         RelayAdmissionDecision::Admitted
     );
+    answer(pair, 0, RemoteAckOutcome::Ack).await;
+}
+
+/// Answers the delivery at position `sequence` of the channel with `outcome`, as the receiver's
+/// application does.
+async fn answer(pair: &mut ConnectedTransports, sequence: u64, outcome: RemoteAckOutcome) {
     // The sender's one-item queue also takes the receiver's progress reports, so the terminal
     // outcome is sent while the sender drains them.
-    let resolution = registration(0, &pair.node_a).resolution(RemoteAckOutcome::Ack);
+    let resolution = registration(sequence, &pair.node_a).resolution(outcome);
     let sending = pair
         .transport_b
         .send(&pair.node_a, Envelope::Ack(resolution.clone()));
@@ -342,6 +348,82 @@ async fn a_body_its_receiver_refused_is_undecided_until_the_refusal_is_answered(
     assert!(
         !progress.may_be_held(),
         "a refused attempt leaves nothing at the receiver"
+    );
+
+    pair.transport_a
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+    pair.transport_b
+        .shutdown(crate::test_teardown_ceiling())
+        .await;
+}
+
+/// A batch that the receiver's application gave back is told to its sender as owned elsewhere,
+/// whatever words the delivery's answer carries: before that answer, after it, when only the
+/// position's outcome is left at the receiver, and to the same ask sent once more. It is never
+/// admitted.
+#[nervix_primitives::test]
+async fn a_batch_its_receiver_gave_back_is_told_as_owned_elsewhere() {
+    let mut pair = one_item_pair().await;
+    open_channel(&mut pair).await;
+    let payload = progress_payload(&pair.node_a, 1);
+    let delivery = payload.delivery;
+    let timing = payload.ack_timing;
+    let ask = ask_with(&pair.transport_a, payload).await;
+    let progress = RelaySendProgress::default();
+    pair.transport_a
+        .send_relay(&pair.node_b, &ask, &progress)
+        .await
+        .expect("the receiver takes the body");
+    let admission = pair
+        .incoming_b
+        .recv()
+        .await
+        .expect("the receiver remains connected")
+        .relay_admission
+        .expect("a relay body carries its reserved admission");
+    admission.give_back();
+    assert_eq!(
+        admission.admit(),
+        RelayAdmissionDecision::Cancelled,
+        "a batch given back is never admitted"
+    );
+    assert_eq!(
+        pair.transport_a
+            .relay_admission_status(&pair.node_b, delivery, timing)
+            .await
+            .expect("the receiver answers the delivery's status"),
+        RelayAdmissionStatus::OwnedElsewhere
+    );
+
+    answer(
+        &mut pair,
+        1,
+        RemoteAckOutcome::NoAck("another node owns the relay".to_string()),
+    )
+    .await;
+    drop(admission);
+    assert_eq!(
+        pair.transport_a
+            .cancel_relay(&pair.node_b, delivery, timing)
+            .await
+            .expect("the receiver answers the cancellation"),
+        RelayAdmissionStatus::OwnedElsewhere,
+        "the answer's words do not replace the verdict"
+    );
+    let error = pair
+        .transport_a
+        .send_relay(&pair.node_b, &ask, &progress)
+        .await
+        .expect_err("a batch given back stays given back");
+    assert!(
+        matches!(error.current_context(), TransportError::RelayOwnedElsewhere),
+        "{error:?}"
+    );
+    assert_eq!(
+        progress.undecided_run(),
+        None,
+        "the verdict proves that the run never admitted the batch"
     );
 
     pair.transport_a

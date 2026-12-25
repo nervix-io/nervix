@@ -110,7 +110,7 @@ impl Taken {
 fn shuttle_a_late_sender_never_displaces_the_way_the_others_share() {
     check_interleavings(|| {
         let unit = undivided_unit(1);
-        unit.replace_owner(Some(named("node-2")), RouteChange::Planned);
+        unit.replace_owner(Some(named("node-2")), None, RouteChange::Planned);
         let part = part_of(&unit, "acme", 1, None);
         let senders = [(); 2].map(|()| {
             let part = part.clone();
@@ -118,7 +118,7 @@ fn shuttle_a_late_sender_never_displaces_the_way_the_others_share() {
         });
         let moving = unit.clone();
         let mover = thread::spawn(move || {
-            moving.replace_owner(Some(named("node-3")), RouteChange::Planned);
+            moving.replace_owner(Some(named("node-3")), None, RouteChange::Planned);
         });
         let ways = senders.map(|sender| sender.join().assured(JOINS));
         mover.join().assured(JOINS);
@@ -145,7 +145,7 @@ fn shuttle_an_owners_move_ends_the_ways_of_its_own_partition_alone() {
             let units = [0, 1]
                 .map(|partition| RelayUnit::new(relay.clone(), Unit::partition(partition), None));
             for unit in &units {
-                unit.replace_owner(Some(named("node-2")), RouteChange::Planned);
+                unit.replace_owner(Some(named("node-2")), None, RouteChange::Planned);
             }
             let [moving, staying] = &units;
             let parts = [
@@ -161,7 +161,7 @@ fn shuttle_an_owners_move_ends_the_ways_of_its_own_partition_alone() {
             });
             let mover = {
                 let moving = moving.clone();
-                thread::spawn(move || moving.replace_owner(Some(named("node-3")), change))
+                thread::spawn(move || moving.replace_owner(Some(named("node-3")), None, change))
             };
             let [racing, racing_elsewhere] = senders.map(|sender| sender.join().assured(JOINS));
             mover.join().assured(JOINS);

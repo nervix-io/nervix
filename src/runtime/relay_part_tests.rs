@@ -148,12 +148,12 @@ fn deliver_all(part: &RelayPart, node: &str) -> Vec<i64> {
 #[test]
 fn a_branchs_senders_share_one_way_to_the_owner_and_follow_the_next_one() {
     let unit = undivided_unit(1);
-    unit.replace_owner(Some(named("node-2")), RouteChange::Planned);
+    unit.replace_owner(Some(named("node-2")), None, RouteChange::Planned);
     let part = part_of(&unit, "acme", 1, None);
     let way = part.ingress(&unit.owner_route());
     assert!(StdArc::ptr_eq(&way, &part.ingress(&unit.owner_route())));
 
-    unit.replace_owner(Some(named("node-3")), RouteChange::Planned);
+    unit.replace_owner(Some(named("node-3")), None, RouteChange::Planned);
     assert!(way.cancellation().is_cancelled());
     let next = part.ingress(&unit.owner_route());
     assert!(!next.cancellation().is_cancelled());
@@ -174,7 +174,7 @@ fn a_branchs_senders_share_one_way_to_the_owner_and_follow_the_next_one() {
 #[nervix_primitives::test]
 async fn a_sender_leaves_a_way_that_ends_without_waiting_for_the_one_before_it() {
     let unit = undivided_unit(1);
-    unit.replace_owner(Some(named("node-2")), RouteChange::Planned);
+    unit.replace_owner(Some(named("node-2")), None, RouteChange::Planned);
     let way = part_of(&unit, "acme", 1, None).ingress(&unit.owner_route());
     let turn = way
         .lock_for_delivery()
@@ -184,7 +184,7 @@ async fn a_sender_leaves_a_way_that_ends_without_waiting_for_the_one_before_it()
     tokio::pin!(next);
     assert!(next.as_mut().now_or_never().is_none());
 
-    unit.replace_owner(Some(named("node-3")), RouteChange::Planned);
+    unit.replace_owner(Some(named("node-3")), None, RouteChange::Planned);
 
     assert!(next.await.is_none());
     assert!(way.lock_for_delivery().await.is_none());
@@ -713,7 +713,7 @@ fn bolero_a_branchs_batches_reach_a_reader_elsewhere_once_and_in_order() {
 #[ignore = "same-host measurement of a bound branch's way to its owner and of branch churn"]
 fn relay_part_cost() {
     let unit = undivided_unit(1);
-    unit.replace_owner(Some(named("node-2")), RouteChange::Planned);
+    unit.replace_owner(Some(named("node-2")), None, RouteChange::Planned);
     let part = part_of(&unit, "acme", 1, None);
     let route = unit.owner_route();
     let retained = part.ingress(&route);

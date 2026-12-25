@@ -144,7 +144,7 @@ impl RelaySubscriptions {
             })
             .assured("a relay is not redeclared 2^64 times on one node");
         fence(Ordering::SeqCst);
-        for session in self.attached.list.swap(StdArc::default()).values() {
+        for session in self.attached.list.rcu(|_| SessionList::new()).values() {
             session.end();
         }
     }

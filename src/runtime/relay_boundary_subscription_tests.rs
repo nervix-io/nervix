@@ -314,7 +314,10 @@ async fn a_payload_for_a_relay_this_node_has_not_instantiated_names_its_domain_a
 
     let absent = domain("absent");
     let stream = match runtime
-        .receive_from_test(payload(RelayPayloadRoute::Ingress, &absent))
+        .receive_from_test(payload(
+            RelayPayloadRoute::Ingress { installed_by: None },
+            &absent,
+        ))
         .await
     {
         Ok(()) => panic!("a stream payload needs its domain on this node"),

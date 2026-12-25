@@ -156,7 +156,7 @@ impl RelayUnit {
             transit,
             readers: LocalReaders::default(),
             remote: ArcSwap::from_pointee(RemoteReaders::default()),
-            owner: ArcSwap::from_pointee(OwnerRoute::to(None)),
+            owner: ArcSwap::from_pointee(OwnerRoute::to(None, None)),
             owned: ArcSwapOption::empty(),
         })
     }
@@ -276,9 +276,10 @@ impl RelayUnit {
         self.owner.load_full()
     }
 
-    /// Whether `route` is still the way to the unit's owner.
-    pub(super) fn is_current_route(&self, route: &StdArc<OwnerRoute>) -> bool {
-        StdArc::ptr_eq(&self.owner.load(), route)
+    /// Whether `route` is still the way to the unit's owner. A revision that keeps the owner keeps
+    /// the way.
+    pub(super) fn is_current_route(&self, route: &OwnerRoute) -> bool {
+        self.owner.load().is_same_way(route)
     }
 
     /// Whether the unit's owner runs on `local`, the name of this node when it is part of a
@@ -287,26 +288,56 @@ impl RelayUnit {
         self.owner.load().is_local(local)
     }
 
-    /// Installs `owner` as the unit's owner. Whoever waits under the route this one replaces, or
-    /// has a delivery on its way along it, then follows this one.
-    pub(super) fn replace_owner(&self, owner: Option<ClusterNodeName>, change: RouteChange) {
-        {
-            let current = self.owner.load();
-            if current.owner == owner && !current.end.ended().is_cancelled() {
-                return;
-            }
+    /// Installs `owner` as the unit's owner, as the committed revision `installed_by` places it.
+    /// Whoever waits under the route this one replaces, or has a delivery on its way along it, then
+    /// follows this one. A revision that keeps the owner keeps the way, and what is on it goes on.
+    pub(super) fn replace_owner(
+        &self,
+        owner: Option<ClusterNodeName>,
+        installed_by: Option<u64>,
+        change: RouteChange,
+    ) {
+        let current = self.owner.load_full();
+        let goes_on = current.owner == owner && !current.ended().is_cancelled();
+        if goes_on && (current.is_installed() || installed_by.is_none()) {
+            self.confirm_route(installed_by);
+            return;
         }
         // The new route is there before the replaced one ends: a sender that sees its route end and
         // finds it still installed knows that the relay ended here.
-        let replaced = self.owner.swap(StdArc::new(OwnerRoute::to(owner)));
-        replaced.end.end(change);
+        let next = StdArc::new(OwnerRoute::to(owner, installed_by));
+        let former = self.owner.rcu(|_| next.clone());
+        former.end.end(change);
+        former.replaced.cancel();
+    }
+
+    /// Records that the installed route also stands under `revision`: one that kept the unit's owner,
+    /// or the newest one this node had applied in full before the call. A revision that leaves a
+    /// domain's graph as it is installs no routes, so a route does not learn of it by itself.
+    pub(super) fn confirm_route(&self, revision: Option<u64>) {
+        let mut confirmed = false;
+        let former = self.owner.rcu(|route| {
+            confirmed = route.is_installed()
+                && !route.ended().is_cancelled()
+                && route.installed_by < revision;
+            if confirmed {
+                StdArc::new(route.confirmed_by(revision))
+            } else {
+                route.clone()
+            }
+        });
+        if confirmed {
+            former.replaced.cancel();
+        }
     }
 
     /// Begins an execution of the unit whose readers on other nodes are `readers`. The execution
     /// before it ended with its routes, so nothing is on its way along one that is still here.
     pub(super) fn begin_execution(&self, readers: ReadersElsewhere) {
-        if self.owner.load().ended().is_cancelled() {
-            self.owner.store(StdArc::new(OwnerRoute::to(None)));
+        let former = self.owner.load_full();
+        if former.ended().is_cancelled() {
+            self.owner.store(StdArc::new(OwnerRoute::to(None, None)));
+            former.replaced.cancel();
         }
         for left in self.replace_remote_readers(readers) {
             left.withdraw(RouteChange::Planned);
@@ -323,7 +354,7 @@ impl RelayUnit {
     /// relay ends here.
     pub(super) fn end_routes(&self) {
         self.end_owner_route();
-        let ended = self.remote.swap(StdArc::new(RemoteReaders::default()));
+        let ended = self.remote.rcu(|_| RemoteReaders::default());
         for route in ended.routes.values() {
             route.withdraw(RouteChange::Planned);
         }
@@ -701,18 +732,75 @@ impl RouteEnd {
 }
 
 /// The way to a relay unit's owner, for as long as the installed graph keeps the owner there.
+///
+/// Every node installs a graph change on its own, so two nodes can follow different routes for a
+/// while. The committed revision behind a route tells which of the two is older. A later revision
+/// that keeps the owner puts another route in this one's place, which ends when this one would have
+/// ended: nobody on the way notices, and whoever reads a route reads its owner and its revision
+/// together.
 #[derive(Debug)]
 pub(super) struct OwnerRoute {
     owner: Option<ClusterNodeName>,
-    end: RouteEnd,
+    /// The newest committed runtime revision known to install this route: the one that made it, or a
+    /// later one that kept it. Absent for a route no committed revision installed.
+    installed_by: Option<u64>,
+    /// The end of the way, which the routes of successive revisions share while the owner stays.
+    end: Arc<RouteEnd>,
+    /// Ends once another route took this one's place, to the same owner or to another one.
+    replaced: CancellationToken,
 }
 
 impl OwnerRoute {
-    fn to(owner: Option<ClusterNodeName>) -> Self {
+    fn to(owner: Option<ClusterNodeName>, installed_by: Option<u64>) -> Self {
         Self {
             owner,
-            end: RouteEnd::new(),
+            installed_by,
+            end: Arc::new(RouteEnd::new()),
+            replaced: CancellationToken::new(),
         }
+    }
+
+    /// The same way under the later committed revision `installed_by`, which kept the owner.
+    fn confirmed_by(&self, installed_by: Option<u64>) -> Self {
+        Self {
+            owner: self.owner.clone(),
+            installed_by,
+            end: self.end.clone(),
+            replaced: CancellationToken::new(),
+        }
+    }
+
+    /// Whether both routes are one way to one owner, under whichever revisions.
+    pub(super) fn is_same_way(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.end, &other.end)
+    }
+
+    /// Whether an installation said where the owner runs, or that it runs nowhere. The route of a
+    /// unit whose execution has just begun says neither.
+    pub(super) fn is_installed(&self) -> bool {
+        self.owner.is_some() || self.installed_by.is_some()
+    }
+
+    /// The newest committed revision known to install this route.
+    pub(super) fn installed_by(&self) -> Option<u64> {
+        self.installed_by
+    }
+
+    /// Whether this node has yet to install the change that the route of another node came from, which
+    /// names the revision `followed`. A route no committed revision installed is ahead of none.
+    ///
+    /// `applied` is the newest revision this node had applied in full before this route was read. It
+    /// counts because a revision that leaves the domain as it is installs no route. The route's own
+    /// revision counts apart from it, because a node installs a relay's routes before it has applied
+    /// their revision in full.
+    pub(super) fn is_behind(&self, followed: Option<u64>, applied: Option<u64>) -> bool {
+        // The absence of a revision orders before every revision.
+        self.installed_by.max(applied) < followed
+    }
+
+    /// Ends once another route took this one's place, also one that leads to the same owner.
+    pub(super) fn replaced(&self) -> &CancellationToken {
+        &self.replaced
     }
 
     /// The node the committed schedule places the owner on, or `None` on a graph no schedule has

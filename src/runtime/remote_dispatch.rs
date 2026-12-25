@@ -235,6 +235,15 @@ pub(super) enum RemoteDispatchError {
         target: ClusterNodeName,
         sequence: u64,
     },
+    /// The receiver gave the delivery back, because another node owns the relay's unit by a newer
+    /// graph than the one this node followed.
+    #[error(
+        "node '{target}' gave relay delivery {sequence} back: another node owns the relay by now"
+    )]
+    OwnedElsewhere {
+        target: ClusterNodeName,
+        sequence: u64,
+    },
     #[error("node '{target}' refused the relay grant: {refusal}")]
     GrantRefused {
         target: ClusterNodeName,
@@ -258,10 +267,10 @@ pub(super) enum RemoteDispatchError {
         target: ClusterNodeName,
         timeout: Duration,
     },
-    /// The receiver left the cluster before the delivery reached it, and this node is stopping,
-    /// so the delivery awaits no route that replaces the receiver.
+    /// The receiver took nothing of the delivery and never will along the route the delivery was sent
+    /// on, and this node is stopping, so the delivery awaits no other route.
     #[error("this node is stopping, so it awaits no route that replaces node '{target}'")]
-    ReceiverLeftWhileStopping { target: ClusterNodeName },
+    NoRouteWhileStopping { target: ClusterNodeName },
     #[error("failed to cancel relay delivery {sequence} on node '{target}'")]
     AdmissionCancellation {
         target: ClusterNodeName,
@@ -303,7 +312,10 @@ impl RemoteDispatchError {
     /// them reached the receiver, or it confirmed that it gave them back.
     pub(super) fn nothing_admitted(&self) -> bool {
         match self {
-            Self::Unreached { .. } | Self::Unadmitted { .. } | Self::BranchEvicted { .. } => true,
+            Self::Unreached { .. }
+            | Self::Unadmitted { .. }
+            | Self::BranchEvicted { .. }
+            | Self::OwnedElsewhere { .. } => true,
             Self::ReceiveBounds { .. }
             | Self::RowAboveReceiveBounds { .. }
             | Self::DescriptionLimit { .. }
@@ -322,7 +334,7 @@ impl RemoteDispatchError {
             | Self::ReceiverRunEnded { .. }
             | Self::ReceiverRouteWithdrawn { .. }
             | Self::AdmissionTotalTimeout { .. }
-            | Self::ReceiverLeftWhileStopping { .. }
+            | Self::NoRouteWhileStopping { .. }
             | Self::AdmissionCancellation { .. }
             | Self::AdmissionIndeterminate { .. }
             | Self::AdmissionNonTerminal { .. }
@@ -1036,6 +1048,7 @@ impl RemoteDispatcher {
                 Ok(
                     status @ (RelayAdmissionStatus::Admitted
                     | RelayAdmissionStatus::Rejected(_)
+                    | RelayAdmissionStatus::OwnedElsewhere
                     | RelayAdmissionStatus::BodyInterrupted
                     | RelayAdmissionStatus::Cancelled
                     | RelayAdmissionStatus::Retired
@@ -1095,6 +1108,19 @@ impl RemoteDispatcher {
                             target: node_id.clone(),
                         }),
                 )
+            }
+            RelayAdmissionStatus::OwnedElsewhere => {
+                cancellation_guard.disarm();
+                if earlier_run_may_have_admitted {
+                    indeterminate(original_error)
+                } else {
+                    FailedRelayAdmissionResolution::Failed(original_error.change_context(
+                        RemoteDispatchError::OwnedElsewhere {
+                            target: node_id.clone(),
+                            sequence: delivery.sequence,
+                        },
+                    ))
+                }
             }
             RelayAdmissionStatus::BodyInterrupted => {
                 cancellation_guard.disarm();
@@ -1308,7 +1334,9 @@ fn judge_failed_send(
         return FailedSend::Over(SendEnd::NothingHeld(AskEnd::Smaller(refusal)));
     }
     let failure = match error.current_context() {
-        TransportError::RelayBodyInterrupted | TransportError::RelayCancelled
+        TransportError::RelayBodyInterrupted
+        | TransportError::RelayCancelled
+        | TransportError::RelayOwnedElsewhere
             if progress.earlier_run_may_have_admitted() =>
         {
             let context = RemoteDispatchError::AdmissionIndeterminate { target, sequence };
@@ -1320,6 +1348,10 @@ fn judge_failed_send(
         }
         TransportError::RelayCancelled => {
             let context = RemoteDispatchError::AdmissionCancelled { target, sequence };
+            return FailedSend::Over(SendEnd::Failed(error.change_context(context)));
+        }
+        TransportError::RelayOwnedElsewhere => {
+            let context = RemoteDispatchError::OwnedElsewhere { target, sequence };
             return FailedSend::Over(SendEnd::Failed(error.change_context(context)));
         }
         TransportError::RelayGrantRefused(RelayGrantRefusal::ChannelUnopened)

@@ -325,6 +325,7 @@ impl FixtureInput {
     }
 
     /// The end through which the relay's own state task reads it.
+    #[cfg(feature = "benchmarks")]
     pub(in crate::runtime) fn state_reader(&self) -> RelayRuntimeFanIn {
         let state = NodeRef::new(ModelKind::Relay, &self.relay);
         self.services

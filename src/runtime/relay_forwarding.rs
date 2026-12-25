@@ -30,7 +30,7 @@ use nervix_interconnect::{RelayPayloadRoute, RoutedReader, RoutedRelayBatch, Ses
 
 use super::{
     relay_ask::{OutboundBatch, OutboundShares},
-    relay_boundary::{DepartedReceiverWait, RelayDeliveryChannel},
+    relay_boundary::{RelayDeliveryChannel, StandstillEnd},
     relay_part::{
         Forward, ForwardedBatch, NextForward, PartUse, Recipients, RelayEnd, RelayPart, RunsToStart,
     },
@@ -277,15 +277,13 @@ impl ForwardRun {
             .wait_for_departed_receiver(&self.target, channel, deadline)
             .await
         {
-            DepartedReceiverWait::ChannelEnded | DepartedReceiverWait::ReceiverReturned => {
-                LeftOver::GoesBack
-            }
-            DepartedReceiverWait::NodeStopping => LeftOver::Fails(error.change_context(
-                RemoteDispatchError::ReceiverLeftWhileStopping {
+            StandstillEnd::ChannelEnded | StandstillEnd::ReceiverCanTakeThem => LeftOver::GoesBack,
+            StandstillEnd::NodeStopping => LeftOver::Fails(error.change_context(
+                RemoteDispatchError::NoRouteWhileStopping {
                     target: self.target.clone(),
                 },
             )),
-            DepartedReceiverWait::BoundPassed => {
+            StandstillEnd::BoundPassed => {
                 let timeout = self.dispatcher.registry.timing().remote_relay_total_timeout;
                 LeftOver::Fails(
                     error.change_context(RemoteDispatchError::AdmissionTotalTimeout {

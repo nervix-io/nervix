@@ -348,6 +348,13 @@ path = "src/application/domain_clock/attachments/tests.rs"
 reason = "The observer drives the production watch and lifetime owner under Shuttle rather than running node work through the executor."
 
 [[permission]]
+bound = "Each model creates three participants for one case, one for the refused build, one for the election and one for the voter's report, and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
+items = ["thread::spawn"]
+owner = "Leadership hand-over Shuttle check."
+path = "src/application/leadership_hand_over.rs"
+reason = "Model participants drive the hand-over task's inputs concurrently outside a node executor under the selected scheduler."
+
+[[permission]]
 bound = "Each test or model creates its fixed finite participants for one case and joins them before it returns; modeled exploration and its watchdog use the registered runner bounds."
 items = ["thread::spawn"]
 owner = "Restore-installation Shuttle checks."

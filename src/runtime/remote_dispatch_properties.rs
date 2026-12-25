@@ -271,7 +271,7 @@ fn generated_route(arbitrary: &mut Arbitrary<'_>) -> RelayPayloadRoute {
         }));
     }
     arbitrary.entropy().pick([
-        RelayPayloadRoute::Ingress,
+        RelayPayloadRoute::Ingress { installed_by: None },
         RelayPayloadRoute::SubscriptionFanout(SessionHandOver::Awaited),
         RelayPayloadRoute::SubscriptionFanout(SessionHandOver::Offered),
     ])

@@ -55,14 +55,16 @@ use nervix_connector_kafka::testing_rdkafka::{
     producer::{FutureProducer, FutureRecord},
     topic_partition_list::{Offset, TopicPartitionList},
 };
-use nervix_consensus::{RaftRetentionSettings, RaftTimings};
+use nervix_consensus::{ConsensusTestProbe, RaftRetentionSettings, RaftTimings};
 use nervix_dns::{DnsConfiguration, DnsResolver};
 use nervix_execution::Executor;
 use nervix_interconnect::{
     BootstrapExpectation, ControlEnvelope, Envelope, PeerResolver, PeerTarget, RuntimeErrorEvent,
     TlsConfigBundle, Transport, TransportClock, TransportIdentity, TransportOptions,
 };
-use nervix_models::{ClusterNodeName, NodeEndpoint, NodeTags, TrustRootFingerprint};
+use nervix_models::{
+    ClusterNodeName, DomainName, DomainSchedule, NodeEndpoint, NodeTags, TrustRootFingerprint,
+};
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::{
     runtime::Handle,
@@ -2069,6 +2071,33 @@ impl Cluster {
             .get_mut(node_id)
             .unwrap_or_else(|| panic!("unknown node '{node_id}'"));
         handle.stop().await
+    }
+
+    /// Hands `edit` the committed Models of `domain` in the database of the stopped node `node_id`,
+    /// so its next start finds data that a server with other validation rules could have
+    /// committed. No other node's data changes. `edit` runs on a blocking task.
+    pub(crate) async fn rewrite_stopped_domain_models<E>(
+        &self,
+        node_id: &str,
+        domain: DomainName,
+        edit: E,
+    ) -> io::Result<()>
+    where
+        E: FnOnce(&mut DomainSchedule) + Send + 'static,
+    {
+        let handle = self
+            .nodes
+            .get(node_id)
+            .unwrap_or_else(|| panic!("unknown node '{node_id}'"));
+        assert!(
+            !handle.task.is_running(),
+            "node '{node_id}' holds its database open until it has stopped"
+        );
+        let consensus = handle.spec.db_path()?.join("consensus");
+        crate::common::runner_offload::off_the_runner(move || {
+            ConsensusTestProbe::rewrite_stopped_domain_models(&consensus, &domain, edit)
+        })
+        .await
     }
 
     /// Hold a stopped node's metrics listener until its next failed startup has been cleaned up.

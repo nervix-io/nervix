@@ -165,7 +165,8 @@ impl ConnectionFailureReason {
             | TransportError::RelayCancelled
             | TransportError::RelayIndeterminate
             | TransportError::RelayRejected(_)
-            | TransportError::RelayBodyInterrupted => Self::Handshake,
+            | TransportError::RelayBodyInterrupted
+            | TransportError::RelayOwnedElsewhere => Self::Handshake,
             TransportError::Http2StreamCapacity { .. }
             | TransportError::PoolExhausted
             | TransportError::RelayBoundsRefused(_)
@@ -231,6 +232,7 @@ impl StreamResetReason {
             | TransportError::RelayIndeterminate
             | TransportError::RelayRejected(_)
             | TransportError::RelayBodyInterrupted
+            | TransportError::RelayOwnedElsewhere
             | TransportError::RefusedByPeer { .. }
             | TransportError::IncompatiblePeer { .. }
             | TransportError::StaleRoute { .. } => Self::Peer,

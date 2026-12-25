@@ -124,6 +124,7 @@ impl Runtime {
                 .plan(
                     local_node_id,
                     crate::registry::CommittedRevision {
+                        runtime_revision: None,
                         schedule,
                         domains: &domains,
                     },
@@ -171,7 +172,11 @@ impl Runtime {
         let revision_plan = installed
             .plan(
                 local_node_id,
-                crate::registry::CommittedRevision { schedule, domains },
+                crate::registry::CommittedRevision {
+                    runtime_revision: Some(revision),
+                    schedule,
+                    domains,
+                },
                 &self.served_hostnames(),
             )
             .change_context(RuntimeError::PlanScheduleRevision)?;
@@ -1575,16 +1580,18 @@ impl Runtime {
         }
     }
 
-    /// Where `revision` places the owner of each unit of `relay`.
+    /// Where `revision` places the owner of each unit of `relay`, under the committed revision it
+    /// comes from.
     pub(super) fn scheduled_relay_owners(
         revision: &ExecutionRevision,
         relay: &RelayName,
     ) -> RelayOwnerRoutes {
         let node = NodeRef::new(ModelKind::Relay, ModelName::from(relay));
-        match revision.nodes.get(&node) {
+        let owners = match revision.nodes.get(&node) {
             Some(node) => RelayOwnerRoutes::new(node.unit_execution_nodes()),
             None => RelayOwnerRoutes::default(),
-        }
+        };
+        owners.at_revision(revision.runtime_revision)
     }
 
     pub(super) async fn apply_dynamic_schedule_update(

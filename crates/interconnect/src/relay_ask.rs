@@ -177,7 +177,7 @@ mod tests {
         RelayMetadata {
             ack_timing: RemoteAckTiming::default(),
             decoded_bytes: 64,
-            route: RelayPayloadRoute::Ingress,
+            route: RelayPayloadRoute::Ingress { installed_by: None },
             domain: DomainName::parse("asks").assured("the fixture's domain is valid"),
             relay: RelayName::parse("records").assured("the fixture's relay is valid"),
             unit: Unit::SINGLE,

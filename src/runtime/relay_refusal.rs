@@ -46,6 +46,8 @@ pub(in crate::runtime) enum RelayRefusal {
     ServiceLifetimeEnded,
     #[error("relay owner is unavailable")]
     OwnerUnavailable,
+    #[error("another node owns the relay by a newer graph than the batch's sender follows")]
+    OwnedElsewhere,
     #[error("remote dispatcher is unavailable for relay owner delivery")]
     OwnerDispatcherUnavailable,
     #[error("remote dispatcher unavailable for attached delivery")]

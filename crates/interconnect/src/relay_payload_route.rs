@@ -59,8 +59,18 @@ impl RelayPayloadBranch {
 /// What the receiver of a relay payload does with it.
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub enum RelayPayloadRoute {
-    /// The receiver owns the relay unit and takes the batch into the relay.
-    Ingress,
+    /// The receiver owns the relay unit, as the sender's route names it, and takes the batch into
+    /// the relay.
+    ///
+    /// Every node installs a route change on its own, so the receiver can still be on the route the
+    /// change replaced. `installed_by` is the newest committed runtime revision known to install
+    /// the sender's route: the one that made it, or a later one that keeps it. By it a receiver that
+    /// does not own the unit tells which of the two is behind. It is absent for a route no committed
+    /// revision installed.
+    Ingress {
+        #[rkyv(with = rkyv::with::AsBox)]
+        installed_by: Option<u64>,
+    },
     /// The receiver runs readers of the relay unit, which take a batch its owner admitted.
     Routed(Box<RoutedRelayBatch>),
     /// The receiver runs no reader of the relay unit, only session subscriptions to the relay.
@@ -72,7 +82,9 @@ impl RelayPayloadRoute {
     /// positions its records have in the whole batch. `None` when a position leaves its range.
     pub fn at_offset(&self, rows: u64) -> Option<Self> {
         match self {
-            Self::Ingress => Some(Self::Ingress),
+            Self::Ingress { installed_by } => Some(Self::Ingress {
+                installed_by: *installed_by,
+            }),
             Self::Routed(routed) => Some(Self::Routed(Box::new(RoutedRelayBatch {
                 first: routed.first.offset(rows)?,
                 readers: routed.readers.clone(),
@@ -149,7 +161,10 @@ mod tests {
         assert_eq!(routed(3).at_offset(4), Some(routed(7)));
         assert_eq!(routed(u64::MAX).at_offset(1), None);
         for route in [
-            RelayPayloadRoute::Ingress,
+            RelayPayloadRoute::Ingress { installed_by: None },
+            RelayPayloadRoute::Ingress {
+                installed_by: Some(7),
+            },
             RelayPayloadRoute::SubscriptionFanout(SessionHandOver::Awaited),
             RelayPayloadRoute::SubscriptionFanout(SessionHandOver::Offered),
         ] {

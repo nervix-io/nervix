@@ -428,6 +428,9 @@ ingestor's decode rejection and a record too large for an emitter's destination,
 print its class and the node's kind and name. The node inspection a `SHOW NODES` returns is covered
 by a node that reports its held memory, a node that gave no figures and a node that is lost; the
 report prints a line for every kind of holder, state included, by the holder's name.
+The cluster status is covered by a node that runs the graphs of one revision and refused a newer
+one, and by a node that has loaded no graph; the report prints an absent revision as `none`, so a
+reader that takes it for zero fails.
 
 Streamed `DESCRIBE` replies are covered by four exchanges, each under its own request identity and
 ending with its one terminal outcome, whose message is the complete description. A deduplicator's

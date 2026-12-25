@@ -369,9 +369,9 @@ impl WireCase {
         // most 64 bytes, and a choice read after they run out takes its first option, which would
         // leave nearly every case with the first disposition, status and outcome and no branch
         // key.
-        let disposition_choice = arbitrary.entropy().byte() % 8;
+        let disposition_choice = arbitrary.entropy().byte() % 10;
         let refusal_choice = arbitrary.entropy().byte();
-        let status_choice = arbitrary.entropy().byte() % 8;
+        let status_choice = arbitrary.entropy().byte() % 10;
         let outcome_choice = arbitrary.entropy().byte() % 4;
         let answer_accepts = arbitrary.entropy().flag();
         let route = arbitrary.entropy().pick([
@@ -414,7 +414,13 @@ impl WireCase {
         let decoded_bytes = arbitrary.entropy().any_u64();
         let delivery = delivery(arbitrary.entropy());
         let route = match route {
-            GeneratedRoute::Ingress => RelayPayloadRoute::Ingress,
+            GeneratedRoute::Ingress => RelayPayloadRoute::Ingress {
+                installed_by: if arbitrary.entropy().flag() {
+                    Some(arbitrary.entropy().any_u64())
+                } else {
+                    None
+                },
+            },
             GeneratedRoute::Routed(sessions) => {
                 RelayPayloadRoute::Routed(Box::new(RoutedRelayBatch {
                     first: RelayMessagePosition::new(
@@ -458,6 +464,8 @@ impl WireCase {
             6 => RelayGrantDisposition::Resize(
                 arbitrary.node_capability_record().capabilities.receive,
             ),
+            7 => RelayGrantDisposition::BodyInterrupted,
+            8 => RelayGrantDisposition::OwnedElsewhere,
             _ => RelayGrantDisposition::Refused(refusal(refusal_choice)),
         };
         let status = match status_choice {
@@ -468,6 +476,8 @@ impl WireCase {
             4 => RelayAdmissionStatus::Cancelled,
             5 => RelayAdmissionStatus::Retired,
             6 => RelayAdmissionStatus::Unknown,
+            7 => RelayAdmissionStatus::BodyInterrupted,
+            8 => RelayAdmissionStatus::OwnedElsewhere,
             _ => RelayAdmissionStatus::Indeterminate,
         };
         let outcome = match outcome_choice {
@@ -967,7 +977,7 @@ fn a_grant_request_refused_for_a_registrar_frees_the_registrations_read_before_i
         metadata: RelayMetadata {
             ack_timing: nervix_models::RemoteAckTiming::default(),
             decoded_bytes: 0,
-            route: RelayPayloadRoute::Ingress,
+            route: RelayPayloadRoute::Ingress { installed_by: None },
             domain: DomainName::parse("orders").assured("a literal domain name"),
             relay: RelayName::parse("accepted").assured("a literal relay name"),
             unit: nervix_models::Unit::SINGLE,

@@ -53,7 +53,7 @@ pub(super) use remote_consumers::{ReadUnits, RemoteRuntimeConsumers};
 
 #[path = "relay_boundary_owner_delivery.rs"]
 mod owner_delivery;
-pub(super) use owner_delivery::{DepartedReceiverWait, OwnerDelivery};
+pub(super) use owner_delivery::{OwnerDelivery, StandstillEnd};
 
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "relay_boundary_shuttle_tests.rs"]
@@ -967,7 +967,8 @@ impl RelayBoundaryFanout {
                     // A capacity change says so first and then goes to the part. The pointer to the
                     // part and the capacity share one order of all their accesses, so either the
                     // change finds the new part or the new part reads the change.
-                    let ended = part.swap(StdArc::new(RelayPart::of_relay(unit.clone())));
+                    let next = StdArc::new(RelayPart::of_relay(unit.clone()));
+                    let ended = part.rcu(|_| next.clone());
                     part.load().adopt_capacity();
                     ended.end(end);
                 }
@@ -1152,7 +1153,7 @@ impl RelayBoundaryServices {
             } else {
                 None
             };
-            unit.replace_owner(owner, change);
+            unit.replace_owner(owner, routes.installed_by(), change);
         }
     }
 

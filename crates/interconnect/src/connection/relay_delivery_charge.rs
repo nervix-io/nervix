@@ -187,7 +187,7 @@ mod tests {
             metadata: wire::RelayMetadata {
                 ack_timing: nervix_models::RemoteAckTiming::default(),
                 decoded_bytes,
-                route: RelayPayloadRoute::Ingress,
+                route: RelayPayloadRoute::Ingress { installed_by: None },
                 domain: DomainName::parse("charged").assured("the fixture's domain is valid"),
                 relay: RelayName::parse("records").assured("the fixture's relay is valid"),
                 unit: nervix_models::Unit::SINGLE,

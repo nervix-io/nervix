@@ -107,6 +107,29 @@ impl TakenIn {
     }
 }
 
+/// The relay as an execution runs it here.
+struct RunningRelay {
+    target: RemoteRelayTarget,
+    /// The way to the owner of the delivery's unit. A relay that a drop destroyed has none, and
+    /// neither has one that the installed graph divides into other units.
+    route: Option<StdArc<OwnerRoute>>,
+}
+
+impl RunningRelay {
+    /// Whether a batch that enters the relay itself does so here: this node owns the batch's unit,
+    /// or a drop destroyed the relay, and the batch is done as what the relay held is.
+    fn is_entered_here(&self) -> bool {
+        let services = &self.target.services;
+        if services.is_dropped() {
+            return true;
+        }
+        match &self.route {
+            Some(route) => route.is_local(services.local_node()),
+            None => false,
+        }
+    }
+}
+
 /// How long this node holds a delivery it cannot take in yet.
 struct HeldDelivery<'a> {
     runtime: &'a Runtime,
@@ -168,68 +191,161 @@ impl<'a> HeldDelivery<'a> {
         }
     }
 
-    /// The relay as this node runs it, once it runs the relay and, for a batch that enters the relay
-    /// itself, owns the relay's unit. Nothing when the sender took the batch back.
-    ///
-    /// A delivery can reach this node before the installation that instantiates its relay or makes
-    /// this node the owner of its unit. It can also reach a node the unit has just left, while its
-    /// sender has yet to install the same schedule. Nothing went wrong with either batch, so the
-    /// delivery is held with the room its grant reserved. The hold ends with the installation it
-    /// waits for, or with the delivery: its sender takes it back once its own route to the owner
-    /// changes, once its admission bound passes, or as it ends.
+    /// The relay, once this node runs it and, for a batch that enters the relay itself, owns the
+    /// relay's unit. Nothing when the sender took the batch back.
     async fn relay_here(
         &mut self,
         remote: &RelayPayload,
         routing: &mut DomainRoutingCache,
     ) -> error_stack::Result<Option<RemoteRelayTarget>, RuntimeError> {
+        let Some(running) = self.running_relay(remote, routing).await? else {
+            return Ok(None);
+        };
+        if let RelayPayloadRoute::Ingress { installed_by } = &remote.route
+            && !running.is_entered_here()
+        {
+            return nervix_primitives::expect_lint!(
+                nervix::lifecycle_call,
+                "only a delivery that crosses a graph change on its way waits for an installation",
+                self.owned_relay(remote, *installed_by, routing)
+            )
+            .await;
+        }
+        self.found_relay = true;
+        Ok(Some(running.target))
+    }
+
+    /// The relay, once an execution runs it here. Nothing when the sender took the batch back.
+    ///
+    /// A delivery can reach this node before the installation that instantiates its relay. Nothing
+    /// went wrong with its batch, so it is held with the room its grant reserved, until that
+    /// installation or until its sender takes it back.
+    async fn running_relay(
+        &mut self,
+        remote: &RelayPayload,
+        routing: &mut DomainRoutingCache,
+    ) -> error_stack::Result<Option<RunningRelay>, RuntimeError> {
         loop {
             nervix_primitives::task::consume_budget().await;
             let found =
                 self.runtime
                     .remote_stream_target(routing.load(), &remote.domain, &remote.relay);
-            let target = match found {
-                Ok(target) => target,
-                Err(missing) => {
-                    if self.wait_for_execution(remote, missing).await? {
+            let missing = match found {
+                Ok(target) => {
+                    let unit = match target.services.is_dropped() {
+                        true => None,
+                        false => target.services.unit(remote.unit),
+                    };
+                    let Some(unit) = unit else {
+                        return Ok(Some(RunningRelay {
+                            target,
+                            route: None,
+                        }));
+                    };
+                    let route = unit.owner_route();
+                    if !route.ended().is_cancelled() {
+                        return Ok(Some(RunningRelay {
+                            target,
+                            route: Some(route),
+                        }));
+                    }
+                    if !unit.is_current_route(&route) {
                         continue;
                     }
+                    // A route is replaced before it ends, except at the end of the relay here. The
+                    // execution that runs the relay next installs another one.
+                    Self::not_running(remote)
+                }
+                Err(missing) => missing,
+            };
+            if !self.wait_for_execution(remote, missing).await? {
+                return Ok(None);
+            }
+        }
+    }
+
+    /// The relay, once this node owns the unit that the batch enters, for a delivery that found this
+    /// node not to be the owner. Nothing when the sender took the batch back.
+    ///
+    /// Every node installs a graph change on its own, so for a while two nodes can name different
+    /// owners. `followed` is the revision behind the route the delivery came along, and it tells which
+    /// of the two nodes is behind.
+    ///
+    /// - When this node is, the delivery is held with the room its grant reserved until this node
+    ///   installed the change. It is held as well while this node cannot tell whose the unit is: no
+    ///   route is installed yet, or the owner it names left the cluster and its failover is still to
+    ///   come. The hold ends at the latest with the delivery, when its sender takes the batch back.
+    /// - When the sender is, the delivery is given back at once, and the sender sends the batch
+    ///   along its own next route. Held here, it could keep its node from installing that route: a
+    ///   part that a change replaces delivers what it has left before it stops.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "only a delivery that crosses a graph change on its way waits for an \
+                      installation"
+        )
+    )]
+    async fn owned_relay(
+        &mut self,
+        remote: &RelayPayload,
+        followed: Option<u64>,
+        routing: &mut DomainRoutingCache,
+    ) -> error_stack::Result<Option<RemoteRelayTarget>, RuntimeError> {
+        let mut revisions = self.runtime.inner.applied_runtime_revisions.subscribe();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            // A node installs a revision's routes before it counts the revision as applied, so the
+            // route read after this shows every change that `applied` counts.
+            let applied = revisions.borrow_and_update().latest();
+            let Some(running) = self.running_relay(remote, routing).await? else {
+                return Ok(None);
+            };
+            if running.is_entered_here() {
+                self.found_relay = true;
+                return Ok(Some(running.target));
+            }
+            let RunningRelay { target, route } = running;
+            let Some(route) = route else {
+                if applied >= followed {
+                    // The check of the decoded batch against its unit names the unit it was sent to.
+                    return Ok(Some(target));
+                }
+                // The graph that divides the relay into this unit is not installed here yet.
+                if !self.look_again(Self::not_running(remote)).await? {
                     return Ok(None);
                 }
-            };
-            if target.services.is_dropped() {
-                return Ok(Some(target));
-            }
-            let Some(unit) = target.services.unit(remote.unit) else {
-                // The check of the decoded batch against its unit names the unit it was sent to.
-                return Ok(Some(target));
-            };
-            let route = unit.owner_route();
-            if route.ended().is_cancelled() {
-                // A route is replaced before it ends, except at the end of the relay here. The
-                // execution that runs the relay next installs another one.
-                if unit.is_current_route(&route) {
-                    let missing = Report::new(RuntimeError::relay_not_instantiated(
-                        &remote.domain,
-                        &remote.relay,
-                    ));
-                    if !self.wait_for_execution(remote, missing).await? {
-                        return Ok(None);
-                    }
-                }
                 continue;
-            }
-            let needs_owner = match &remote.route {
-                RelayPayloadRoute::Ingress => true,
-                RelayPayloadRoute::Routed(_) | RelayPayloadRoute::SubscriptionFanout(_) => false,
             };
-            if !needs_owner || route.is_local(target.services.local_node()) {
-                self.found_relay = true;
-                return Ok(Some(target));
+            let departed = match (&target.services.remote_dispatcher, route.owner()) {
+                (Some(dispatcher), Some(owner))
+                    if !dispatcher.interconnect.target_is_live(owner) =>
+                {
+                    Some((dispatcher, owner))
+                }
+                _ => None,
+            };
+            if departed.is_none() && route.is_installed() && !route.is_behind(followed, applied) {
+                return Err(Report::new(RelayRefusal::OwnedElsewhere)
+                    .change_context(Self::not_taken_in(remote)));
             }
+            let owner_returned = async {
+                match departed {
+                    Some((dispatcher, owner)) => {
+                        dispatcher.interconnect.target_returned(owner).await
+                    }
+                    None => std::future::pending().await,
+                }
+            };
             nervix_primitives::select! {
                 biased;
                 () = self.sender.gone() => return Ok(None),
                 () = route.ended().cancelled() => {}
+                () = route.replaced().cancelled() => {}
+                () = owner_returned => {}
+                changed = revisions.changed() => {
+                    changed.assured("the runtime that owns the sender outlives this borrow of it");
+                }
             }
         }
     }
@@ -246,6 +362,14 @@ impl<'a> HeldDelivery<'a> {
                 .change_context(Self::not_taken_in(remote)));
         }
         self.look_again(missing).await
+    }
+
+    /// What a delivery that is held for its relay fails with once its admission bound passes.
+    fn not_running(remote: &RelayPayload) -> Report<RuntimeError> {
+        Report::new(RuntimeError::relay_not_instantiated(
+            &remote.domain,
+            &remote.relay,
+        ))
     }
 
     /// The failure of a delivery that this node never takes in.
@@ -391,12 +515,31 @@ impl Runtime {
         let received = self.receive(granted, delivery, routing).await;
         // Every failure lies before the admission: what a batch that is in the relay runs into is
         // told through its acknowledgements.
-        if let Err(error) = &received {
-            self.send_remote_relay_admission_outcome(
-                &registration,
-                RemoteAckOutcome::NoAck(format!("{error:#}")),
-            )
-            .await;
+        let Err(error) = &received else {
+            return received;
+        };
+        let given_back = matches!(
+            error.downcast_ref::<RelayRefusal>(),
+            Some(RelayRefusal::OwnedElsewhere)
+        );
+        if given_back {
+            // The answer below finds this verdict chosen and leaves it, so the sender learns that it
+            // may send the batch along another route.
+            admission.give_back();
+        }
+        self.send_remote_relay_admission_outcome(
+            &registration,
+            RemoteAckOutcome::NoAck(format!("{error:#}")),
+        )
+        .await;
+        if given_back {
+            // Nothing failed. The sender's node has yet to install the graph this node runs.
+            debug!(
+                target: "nervix_relay_admission",
+                error = %format_args!("{error:#}"),
+                "relay delivery given back to its sender"
+            );
+            return Ok(());
         }
         received
     }
@@ -465,7 +608,7 @@ impl Runtime {
         routing: &mut DomainRoutingCache,
     ) -> error_stack::Result<(), RuntimeError> {
         let hand_over = match &granted.payload.route {
-            RelayPayloadRoute::Ingress | RelayPayloadRoute::Routed(_) => {
+            RelayPayloadRoute::Ingress { .. } | RelayPayloadRoute::Routed(_) => {
                 return self.receive_into_relay(granted, delivery, routing).await;
             }
             RelayPayloadRoute::SubscriptionFanout(hand_over) => *hand_over,
@@ -591,7 +734,7 @@ impl Runtime {
                 };
                 Some(span)
             }
-            RelayPayloadRoute::Ingress | RelayPayloadRoute::SubscriptionFanout(_) => None,
+            RelayPayloadRoute::Ingress { .. } | RelayPayloadRoute::SubscriptionFanout(_) => None,
         };
         let mut watches = Vec::with_capacity(remote.acks.iter().flatten().count());
         let mut acks = Vec::with_capacity(remote.acks.len());
@@ -740,3 +883,11 @@ impl Runtime {
         .await;
     }
 }
+
+#[cfg(all(test, feature = "shuttle"))]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "relay_receiving_shuttle_tests.rs"]
+mod shuttle_tests;

@@ -35,12 +35,13 @@ use rkyv::{Archive, Deserialize, Serialize};
 use strum::IntoStaticStr;
 use thiserror::Error;
 
+mod application_progress;
 mod authentication;
 mod branch_ownership;
 pub use branch_ownership::{
-    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchOwnershipAnswer,
-    BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject, BranchPlaceMode,
-    BranchPublicationRequest, BranchPublicationResponse, BranchTableEntryWire,
+    BranchActivitySource, BranchDecisionChange, BranchDecisionKind, BranchExchangeRefusal,
+    BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
+    BranchPlaceMode, BranchPublicationRequest, BranchPublicationResponse, BranchTableEntryWire,
     BranchTablePageRequest, BranchTablePublication, HeldBranchTable,
 };
 pub mod backup;
@@ -90,6 +91,11 @@ pub mod state_change;
 mod wasm_state;
 mod wire;
 
+pub use application_progress::{
+    ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationProgress,
+    ApplicationProgressPhase, ApplicationProgressReceipt, ApplicationProgressReport,
+    ApplicationRevisionRequest, HttpsListenerInstallation, RuntimeApplicationFailure,
+};
 pub use authentication::TransportClock;
 pub use client_endpoints::{
     ClientEndpoint, ClientEndpointEntity, ClientEndpointsAwaitedRequest,
@@ -145,13 +151,10 @@ pub use publication_rehearsal::{
 #[doc(hidden)]
 pub use request::RkyvMessage;
 pub use request::{
-    ApplicationCompletionPeersRequest, ApplicationCompletionPeersResponse, ApplicationHealthProbe,
-    ApplicationProgress, ApplicationProgressPhase, ApplicationProgressReceipt,
-    ApplicationProgressReport, ApplicationRevisionRequest, DomainClockAttachReceipt,
-    DomainClockAttachRequest, HandlerRegistrationError, HttpsListenerInstallation,
-    InterconnectDuplexRequest, InterconnectRequest, InterconnectStreamRequest,
-    RemoteRequestFailure, RequestContext, RequestError, RequestFitError, RequestSubquota,
-    RuntimeApplicationFailure, StreamHandlerError, StreamingResponse,
+    ApplicationHealthProbe, DomainClockAttachReceipt, DomainClockAttachRequest,
+    HandlerRegistrationError, InterconnectDuplexRequest, InterconnectRequest,
+    InterconnectStreamRequest, RemoteRequestFailure, RequestContext, RequestError, RequestFitError,
+    RequestSubquota, StreamHandlerError, StreamingResponse,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
 pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
@@ -350,6 +353,10 @@ pub enum RelayAdmissionStatus {
     Indeterminate,
     /// The receiver ended the body stream before taking the batch. This position cannot admit it.
     BodyInterrupted,
+    /// The receiver gave the batch back unadmitted, because the relay unit it was sent to has its
+    /// owner on another node by a newer graph than the one its sender follows. This position cannot
+    /// admit it.
+    OwnedElsewhere,
 }
 
 impl RelayAdmissionStatus {
@@ -361,6 +368,7 @@ impl RelayAdmissionStatus {
                 | Self::Cancelled
                 | Self::Retired
                 | Self::BodyInterrupted
+                | Self::OwnedElsewhere
         )
     }
 }
@@ -1841,6 +1849,8 @@ pub enum TransportError {
     RelayRejected(String),
     #[error("relay body transfer ended before runtime admission")]
     RelayBodyInterrupted,
+    #[error("relay delivery was given back, because another node owns its relay unit by now")]
+    RelayOwnedElsewhere,
     /// The dialed node answered this node's handshake with a refusal. The mismatch is seen from
     /// this node: its own value is the local one.
     #[error("node '{peer}' refused this node at join: {mismatch}")]
@@ -1959,6 +1969,7 @@ impl TransportError {
             | Self::RelayIndeterminate
             | Self::RelayRejected(_)
             | Self::RelayBodyInterrupted
+            | Self::RelayOwnedElsewhere
             | Self::PeerProcessChanged { .. }
             | Self::StaleRoute { .. } => true,
             Self::RelayAckTiming

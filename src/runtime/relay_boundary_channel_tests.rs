@@ -78,6 +78,109 @@ fn a_forced_recovery_ends_only_the_way_to_a_lost_owner(#[case] lost: bool) {
     assert_eq!(StdArc::ptr_eq(&way, &former), !lost);
 }
 
+/// A committed revision that leaves a relay's owner where it is still becomes the one the relay's
+/// route names, so a delivery never names an older revision than its sender installed. The way to
+/// the owner that stays goes on, and whoever waits for a later route learns of this one.
+#[test]
+fn a_revision_that_keeps_an_owner_is_the_one_its_route_names() {
+    let owner = named::<ClusterNodeName>("node-2");
+    let services = relay_owned_by(&owner, Some(4));
+    let unit = services
+        .unit(Unit::SINGLE)
+        .expect("an unparametrized relay is one unit");
+    let bound = services
+        .bind_part(&None, None)
+        .expect("an unparametrized relay has its part");
+    let former = unit.owner_route();
+    let way = bound.part().ingress(&former);
+
+    services.replace_owner_routes(
+        &RelayOwnerRoutes::single(owner.clone()).at_revision(Some(5)),
+        RouteChange::Planned,
+    );
+
+    let route = unit.owner_route();
+    assert_eq!(route.owner(), Some(&owner));
+    assert_eq!(route.installed_by(), Some(5));
+    assert!(former.replaced().is_cancelled());
+    assert!(unit.is_current_route(&former), "the way goes on");
+    assert!(!way.cancellation().is_cancelled());
+    assert!(StdArc::ptr_eq(&bound.part().ingress(&route), &way));
+}
+
+/// A revision this node applied in full confirms the route that stands, and only that. It installs
+/// none where none is, never takes one back to an earlier revision, and leaves alone one that ended.
+#[test]
+fn an_applied_revision_confirms_only_a_route_that_stands() {
+    let services = test_relay_boundary_services();
+    let unit = services
+        .unit(Unit::SINGLE)
+        .expect("an unparametrized relay is one unit");
+    let nowhere = unit.owner_route();
+    unit.confirm_route(Some(3));
+    assert_eq!(unit.owner_route().installed_by(), None);
+    assert!(!nowhere.replaced().is_cancelled());
+
+    services.replace_owner_routes(
+        &RelayOwnerRoutes::single(named("node-2")).at_revision(Some(4)),
+        RouteChange::Planned,
+    );
+    let installed = unit.owner_route();
+    for not_later in [Some(4), Some(3), None] {
+        unit.confirm_route(not_later);
+        assert_eq!(unit.owner_route().installed_by(), Some(4));
+    }
+    assert!(!installed.replaced().is_cancelled());
+
+    unit.confirm_route(Some(6));
+    let confirmed = unit.owner_route();
+    assert_eq!(confirmed.installed_by(), Some(6));
+    assert!(confirmed.is_same_way(&installed));
+    assert!(installed.replaced().is_cancelled());
+
+    unit.end_owner_route();
+    unit.confirm_route(Some(7));
+    assert_eq!(unit.owner_route().installed_by(), Some(6));
+    assert!(!confirmed.replaced().is_cancelled());
+}
+
+/// This node is behind a route of another node while neither the revision that installed its own
+/// route nor the newest one it applied in full reaches the revision that route came from.
+#[rstest::rstest]
+#[case::no_revision_installed_the_route(None, Some(1), Some(1), false)]
+#[case::nothing_installed_yet(Some(2), None, None, true)]
+#[case::both_older(Some(2), Some(1), Some(1), true)]
+#[case::the_route_is_there_before_the_node(Some(2), Some(2), Some(1), false)]
+#[case::the_node_is_there_without_a_new_route(Some(2), Some(1), Some(2), false)]
+#[case::the_node_is_there_and_never_had_a_route(Some(2), None, Some(2), false)]
+#[case::the_node_is_past_it(Some(2), Some(3), Some(3), false)]
+fn a_node_is_behind_a_route_neither_its_own_route_nor_the_node_reaches(
+    #[case] followed: Option<u64>,
+    #[case] installed_by: Option<u64>,
+    #[case] applied: Option<u64>,
+    #[case] behind: bool,
+) {
+    let services = relay_owned_by(&named("node-2"), installed_by);
+    let unit = services
+        .unit(Unit::SINGLE)
+        .expect("an unparametrized relay is one unit");
+
+    assert_eq!(unit.owner_route().is_behind(followed, applied), behind);
+}
+
+/// An unparametrized relay whose route the revision `installed_by` installed, to `owner`.
+fn relay_owned_by(
+    owner: &ClusterNodeName,
+    installed_by: Option<u64>,
+) -> Arc<RelayBoundaryServices> {
+    let services = test_relay_boundary_services();
+    services.replace_owner_routes(
+        &RelayOwnerRoutes::single(owner.clone()).at_revision(installed_by),
+        RouteChange::Planned,
+    );
+    services
+}
+
 /// A relay `events` and the graph nodes that read it on other cluster nodes.
 struct EventsRelay {
     services: Arc<RelayBoundaryServices>,

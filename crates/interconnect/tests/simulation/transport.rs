@@ -584,7 +584,9 @@ fn exchange_typed_arrow_batch(run: ScenarioRun) -> Result<(), SimulationError> {
                             channel_incarnation: [49; 16],
                             sequence: 0,
                         },
-                        route: nervix_interconnect::RelayPayloadRoute::Ingress,
+                        route: nervix_interconnect::RelayPayloadRoute::Ingress {
+                            installed_by: None,
+                        },
                         domain: DomainName::parse("simulated").assured("fixture domain is valid"),
                         relay: RelayName::parse("records").assured("fixture relay is valid"),
                         unit: nervix_models::Unit::SINGLE,

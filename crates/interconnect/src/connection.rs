@@ -758,6 +758,7 @@ struct RelayAdmissionProtocol {
 enum RelayAdmissionRejection {
     Refused(String),
     BodyInterrupted,
+    OwnedElsewhere,
 }
 
 struct RelayAdmissionCapacity {
@@ -928,6 +929,15 @@ impl RelayAdmission {
         }
     }
 
+    /// Give the batch back unadmitted, because its relay unit has its owner on another node by a
+    /// newer graph than the one its sender follows. The sender learns it as
+    /// [`RelayAdmissionStatus::OwnedElsewhere`], whatever reason the delivery's answer then names.
+    /// A verdict chosen before stays.
+    pub fn give_back(&self) {
+        self.record
+            .reject_with(RelayAdmissionRejection::OwnedElsewhere);
+    }
+
     /// Take the charge of the acknowledgement watches of the rows this delivery registers, which
     /// its grant took together with everything else the delivery needs. `None` for a delivery that
     /// registers no row, and once it was taken. A charge the application never takes returns to its
@@ -1023,6 +1033,9 @@ impl RelayAdmissionRecord {
                 Some(RelayAdmissionRejection::BodyInterrupted) => {
                     RelayAdmissionStatus::BodyInterrupted
                 }
+                Some(RelayAdmissionRejection::OwnedElsewhere) => {
+                    RelayAdmissionStatus::OwnedElsewhere
+                }
                 None => RelayAdmissionStatus::Cancelled,
             },
         }
@@ -1045,6 +1058,7 @@ impl RelayAdmissionRecord {
             RelayAdmissionStatus::Admitted => RelayGrantDisposition::Admitted,
             RelayAdmissionStatus::Rejected(reason) => RelayGrantDisposition::Rejected(reason),
             RelayAdmissionStatus::BodyInterrupted => RelayGrantDisposition::BodyInterrupted,
+            RelayAdmissionStatus::OwnedElsewhere => RelayGrantDisposition::OwnedElsewhere,
             RelayAdmissionStatus::Cancelled => RelayGrantDisposition::Cancelled,
             RelayAdmissionStatus::Retired
             | RelayAdmissionStatus::Unknown

@@ -181,6 +181,13 @@ impl Runtime {
             .send_modify(|applied| applied.apply(revision, holding));
     }
 
+    /// Records that this run of the node has nothing to change for `revision`, because it runs no
+    /// graph and refused that revision's graphs. A question that waits for this node to apply the
+    /// revision then learns that nothing of its domain runs here.
+    pub(crate) fn pass_over_runtime_revision(&self, revision: u64) {
+        self.record_applied_runtime_revision(revision, []);
+    }
+
     /// Records what applying `revision` discarded for `domain`. Collected entries of the domain's
     /// earlier drops give way to it; an entry no coordinator collected yet stays.
     pub(in crate::runtime) fn record_drop(

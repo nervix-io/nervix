@@ -25,7 +25,7 @@ fn relay_payload(registrar: &ClusterNodeName, sequence: u64) -> RelayPayload {
             channel_incarnation: [7; 16],
             sequence,
         },
-        route: crate::RelayPayloadRoute::Ingress,
+        route: crate::RelayPayloadRoute::Ingress { installed_by: None },
         domain: DomainName::parse("test").expect("test domain should be valid"),
         relay: RelayName::parse("relay").expect("test relay should be valid"),
         unit: nervix_models::Unit::SINGLE,

@@ -65,9 +65,9 @@ The routes of an ingestor end while the plan is still there. Such a route still 
 no more than once for each record: when that question fails, the table decides as well.
 
 A route that ends in a change of a running domain keeps asking, since such a change refuses nothing
-the domain accepted. It turns to the table only when the owner's node has left the cluster or its
-own node's transport has stopped: no answer can come then, and the change that waits for the route
-is what installs the owner's successor.
+the domain accepted. It turns to the table only when the owner's node has left the cluster or [runs
+no graph](control-plane.md#a-node-that-runs-no-graph), or its own node's transport has stopped: no
+answer can come then, and the change that waits for the route is what installs the owner's successor.
 
 ## Where a branch's parts live
 

@@ -250,6 +250,20 @@ impl TakenBatch {
     pub(in crate::runtime) fn decide(self) -> RelayAdmissionDecision {
         self.admission.admit()
     }
+
+    /// Hands the batch to `runtime`, which runs the graphs of the receiving node, as the node's
+    /// application does.
+    pub(in crate::runtime) async fn hand_to(
+        self,
+        runtime: &Runtime,
+    ) -> error_stack::Result<(), RuntimeError> {
+        let mut routing = runtime
+            .domain_routing_cache(&self.payload.domain)
+            .assured("the test installed the batch's domain on the receiving node");
+        runtime
+            .handle_remote_stream(self.payload, self.admission, &mut routing)
+            .await
+    }
 }
 
 impl ReceivingRun {
@@ -275,6 +289,19 @@ impl ReceivingRun {
     /// Admits `taken` and tells its sender, as the node's application does.
     pub(in crate::runtime) async fn admit(&self, taken: TakenBatch) -> RelayPayload {
         assert_eq!(taken.admission.admit(), RelayAdmissionDecision::Admitted);
+        self.answer(&taken, RemoteAckOutcome::Ack).await;
+        taken.payload
+    }
+
+    /// Gives `taken` back to its sender, as a node does that no longer owns the batch's relay.
+    pub(in crate::runtime) async fn give_back(&self, taken: TakenBatch) {
+        taken.admission.give_back();
+        let refusal = RelayRefusal::OwnedElsewhere.to_string();
+        self.answer(&taken, RemoteAckOutcome::NoAck(refusal)).await;
+    }
+
+    /// Tells the sender of `taken` what became of the batch here.
+    async fn answer(&self, taken: &TakenBatch, outcome: RemoteAckOutcome) {
         let registration = taken
             .payload
             .admission
@@ -283,11 +310,10 @@ impl ReceivingRun {
         self.transport
             .send(
                 &taken.sender,
-                Envelope::Ack(registration.resolution(RemoteAckOutcome::Ack)),
+                Envelope::Ack(registration.resolution(outcome)),
             )
             .await
             .expect("the admission outcome reaches the sender");
-        taken.payload
     }
 
     pub(in crate::runtime) async fn admit_next(&mut self) -> RelayPayload {
@@ -297,6 +323,15 @@ impl ReceivingRun {
 
     pub(in crate::runtime) async fn stop(self) {
         self.transport.shutdown(test_teardown_ceiling()).await;
+    }
+
+    /// Asserts that nothing reached the run that its test did not take, and stops the run.
+    pub(in crate::runtime) async fn stop_with_nothing_more(mut self) {
+        assert!(
+            self.received.try_recv().is_err(),
+            "the run received only what its test took"
+        );
+        self.stop().await;
     }
 }
 

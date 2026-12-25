@@ -765,13 +765,7 @@ impl Runtime {
             })
             .collect::<HashMap<_, _>>();
         for (relay, services) in &relay_services {
-            let routes = match revision
-                .nodes
-                .get(&NodeRef::new(ModelKind::Relay, ModelName::from(relay)))
-            {
-                Some(node) => RelayOwnerRoutes::new(node.unit_execution_nodes()),
-                None => RelayOwnerRoutes::default(),
-            };
+            let routes = Self::scheduled_relay_owners(&revision, relay);
             services.replace_owner_routes(&routes, RouteChange::Planned);
         }
         let mut relay_unit_owners = BTreeMap::new();

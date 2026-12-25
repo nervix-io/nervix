@@ -103,6 +103,17 @@ impl ReportLogObserver {
             }
         }
     }
+
+    /// Every record emitted so far whose message is `message`, in the order they were emitted.
+    pub(crate) fn drain(&mut self, message: &str) -> Vec<ReportLogRecord> {
+        let mut records = Vec::new();
+        while let Ok(record) = self.records.try_recv() {
+            if record.reports(message) {
+                records.push(record);
+            }
+        }
+        records
+    }
 }
 
 mod tests {

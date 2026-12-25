@@ -2,13 +2,16 @@
 //!
 //! Layer: test harness.
 //!
-//! - **Owns.** Focused tests that a delivery a route change retires before it reached the owner it
-//!   named follows the unit to its new owner, from the ingest path and from a relay producer, that
-//!   a producer whose own branch ended fails such a delivery instead, and that a delivery whose
-//!   owner left before the delivery reached it waits, holding up no hold, for the route that
-//!   replaces that owner or for the owner's return, and fails only when its admission bound
-//!   passes or its node is stopping.
-//! - **Depends on.** The runtime relay boundary, a loopback cluster and the runtime test fixtures.
+//! - **Owns.** Focused tests that a delivery a route change retires before the owner it named
+//!   admitted it follows the unit to its new owner, from the ingest path and from a relay producer,
+//!   whether nothing of it reached that owner or a live one held it undecided, that one the owner
+//!   admitted does not, and that a producer whose own branch ended fails such a delivery instead.
+//!   Also that a delivery waits, holding up no hold, when its owner left before it got there, or
+//!   gave it back because another node owns the unit by now. It goes on along the route that
+//!   replaces the owner, or to that owner again once it returned or a later revision kept it, and
+//!   it fails only when its admission bound passes or its node is stopping.
+//! - **Depends on.** The runtime relay boundary, a loopback cluster, authenticated loopback
+//!   transports between two nodes and the runtime test fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
 
 #![cfg_attr(
@@ -18,7 +21,8 @@
 
 use std::time::Duration;
 
-use nervix_models::{AckMode, ClusterNodeName};
+use nervix_interconnect::{RelayAdmissionDecision, TransportOptions};
+use nervix_models::{AckMode, ClusterNodeName, ParseAsType, RelayName};
 use nervix_primitives::{
     sync::Arc,
     time::{sleep, timeout},
@@ -26,9 +30,18 @@ use nervix_primitives::{
 
 use super::*;
 use crate::{
-    runtime::remote_dispatch::RemoteDispatchError,
+    runtime::{
+        remote_dispatch::RemoteDispatchError,
+        test_fixtures::{
+            attach_loopback_cluster_over,
+            delivering_nodes::{DeliveringNode, HANG_GUARD, ReceivingRun},
+        },
+    },
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
 };
+
+/// The committed runtime revision that installed the route which names `node-2`.
+const FORMER_ROUTE_REVISION: u64 = 3;
 
 /// A runtime on a loopback cluster of one node, `node-1`, with domain `default`, and the boundary
 /// of its relay `orders`, whose single unit `node-2` owns. Nothing routes to `node-2`, as nothing
@@ -36,7 +49,14 @@ use crate::{
 async fn runtime_forwarding_to_a_departed_owner() -> (Runtime, Arc<RelayBoundaryServices>) {
     let runtime = Runtime::default();
     attach_loopback_cluster(&runtime, &named("node-1")).await;
-    install_unpaced_test_domain(&runtime, &domain("default"));
+    let services = orders_owned_by_node_2(&runtime);
+    (runtime, services)
+}
+
+/// The boundary of relay `orders` in domain `default` on `runtime`, which belongs to a cluster. Its
+/// single unit is owned by `node-2`.
+fn orders_owned_by_node_2(runtime: &Runtime) -> Arc<RelayBoundaryServices> {
+    install_unpaced_test_domain(runtime, &domain("default"));
     let dispatcher = runtime
         .inner
         .remote_dispatcher
@@ -50,10 +70,35 @@ async fn runtime_forwarding_to_a_departed_owner() -> (Runtime, Arc<RelayBoundary
         Arc::new(crate::runtime_ack::AckRootTracker::default()),
     ));
     services.replace_owner_routes(
-        &RelayOwnerRoutes::single(named::<ClusterNodeName>("node-2")),
+        &RelayOwnerRoutes::single(named::<ClusterNodeName>("node-2"))
+            .at_revision(Some(FORMER_ROUTE_REVISION)),
         RouteChange::Planned,
     );
-    (runtime, services)
+    services
+}
+
+/// This node, `node-1`, which forwards batches of its relay `orders` to the relay's owner, `node-2`.
+/// That node is live. It takes in what it is sent and decides nothing about it by itself, as a node
+/// that runs no graph does.
+struct ForwardingNode {
+    node: DeliveringNode,
+    services: Arc<RelayBoundaryServices>,
+    former: ReceivingRun,
+}
+
+impl ForwardingNode {
+    async fn start() -> Self {
+        let node = DeliveringNode::start().await;
+        let former = node
+            .run_of(&named("node-2"), TransportOptions::default())
+            .await;
+        let services = orders_owned_by_node_2(&node.runtime);
+        Self {
+            node,
+            services,
+            former,
+        }
+    }
 }
 
 fn acknowledged_batch() -> (RelayRecordBatch, AckSet, AckCompletion) {
@@ -143,7 +188,7 @@ impl NewOwner {
     /// source share the test holds as `acks`, succeeds through this owner alone.
     async fn assert_delivers_once(&mut self, acks: AckSet, completion: AckCompletion) {
         acks.ack_success();
-        let delivered = timeout(Duration::from_secs(5), self.consumer.recv())
+        let delivered = timeout(HANG_GUARD, self.consumer.recv())
             .await
             .expect("the new owner's relay takes the batch")
             .expect("the consumer stays registered");
@@ -152,7 +197,7 @@ impl NewOwner {
             ack.ack_success();
         }
         assert_eq!(
-            timeout(Duration::from_secs(5), completion.wait())
+            timeout(HANG_GUARD, completion.wait())
                 .await
                 .expect("the record's acknowledgement completes"),
             AckOutcome::Ack,
@@ -268,6 +313,320 @@ async fn a_producer_that_ends_during_the_failover_fails_its_forwarded_rows() {
     new_owner
         .assert_receives_nothing_more("the new owner never receives rows of a producer that ended")
         .await;
+}
+
+/// A change can move a relay unit away from an owner that is live, as it moves the work of a node
+/// that runs no graph. That owner holds the batch it was sent and never admits it. Installing the
+/// new route ends the delivery, the former owner confirms that it admitted nothing, and the batch
+/// goes exactly once to the owner the new route names, here this node. The delivery named the
+/// revision that installed the route it had followed.
+#[nervix_primitives::test]
+async fn a_batch_a_live_owner_never_admitted_follows_the_route_that_replaces_it() {
+    let ForwardingNode {
+        node,
+        services,
+        mut former,
+    } = ForwardingNode::start().await;
+    let (batch, acks, completion) = acknowledged_batch();
+    let forward = spawn_forward(&node.runtime, &services, batch);
+    let held = former.take_next().await;
+    assert_eq!(
+        held.payload.route,
+        RelayPayloadRoute::Ingress {
+            installed_by: Some(FORMER_ROUTE_REVISION),
+        }
+    );
+
+    let mut installation = FailoverInstallation::begin(&services);
+    installation.wait_quiescent().await;
+    let mut new_owner = installation.complete(&services);
+
+    timeout(HANG_GUARD, forward)
+        .await
+        .expect("the former owner confirms that it admitted nothing, so the delivery ends")
+        .expect("the delivery task joins")
+        .expect("the unit's new owner admits the batch");
+    assert_eq!(held.decide(), RelayAdmissionDecision::Cancelled);
+    new_owner.assert_delivers_once(acks, completion).await;
+    former.stop_with_nothing_more().await;
+}
+
+/// The former owner can have admitted the batch when the new route ends its delivery, with its
+/// outcome still on the way. It then answers the cancellation with that admission, and the batch
+/// goes to no second owner.
+#[nervix_primitives::test]
+async fn a_batch_a_live_owner_admitted_does_not_follow_the_route_that_replaces_it() {
+    let ForwardingNode {
+        node,
+        services,
+        mut former,
+    } = ForwardingNode::start().await;
+    let (batch, _acks, _completion) = acknowledged_batch();
+    let forward = spawn_forward(&node.runtime, &services, batch);
+    let held = former.take_next().await;
+    assert_eq!(held.decide(), RelayAdmissionDecision::Admitted);
+
+    let mut installation = FailoverInstallation::begin(&services);
+    installation.wait_quiescent().await;
+    let mut new_owner = installation.complete(&services);
+
+    timeout(HANG_GUARD, forward)
+        .await
+        .expect("the delivery ends with the former owner's answer")
+        .expect("the delivery task joins")
+        .expect("the former owner admitted the batch");
+    new_owner
+        .assert_receives_nothing_more("a batch one owner admitted reaches no second owner")
+        .await;
+    former.stop_with_nothing_more().await;
+}
+
+/// A producer whose own branch ends while a live owner holds its batch undecided fails the batch's
+/// rows for their source to retry, as it does when nothing of the batch reached an owner.
+#[nervix_primitives::test]
+async fn a_producer_that_ends_fails_the_rows_a_live_owner_never_admitted() {
+    let ForwardingNode {
+        node,
+        services,
+        mut former,
+    } = ForwardingNode::start().await;
+    let lifetime = CancellationToken::new();
+    let mut producer = relay_producer(&node.runtime, &services, &lifetime);
+    let (batch, _acks, completion) = acknowledged_batch();
+    let forward =
+        nervix_primitives::task::spawn(
+            async move { producer.dispatch_boundary(&batch, None).await },
+        );
+    let held = former.take_next().await;
+
+    let mut installation = FailoverInstallation::begin(&services);
+    lifetime.cancel();
+    installation.wait_quiescent().await;
+    let mut new_owner = installation.complete(&services);
+
+    let unadmitted = timeout(HANG_GUARD, forward)
+        .await
+        .expect("the delivery ends with its producer")
+        .expect("the delivery task joins")
+        .expect_err("a producer whose branch ended fails its rows");
+    assert_eq!(held.decide(), RelayAdmissionDecision::Cancelled);
+    assert_eq!(unadmitted.rows.batch.batch().num_rows(), 1);
+    assert!(
+        matches!(completion.wait().await, AckOutcome::NoAck(_)),
+        "the record fails for its source to retry"
+    );
+    new_owner
+        .assert_receives_nothing_more("the new owner never receives rows of a producer that ended")
+        .await;
+    former.stop_with_nothing_more().await;
+}
+
+/// An owner that decodes a batch only after its delivery was cancelled answers for none of the
+/// batch's records: it starts no watch of them. The batch has gone to another owner by then, and a
+/// watch here would fail records that owner took in.
+#[nervix_primitives::test]
+async fn an_owner_watches_no_record_of_a_batch_it_never_admitted() {
+    let ForwardingNode {
+        node,
+        services,
+        mut former,
+    } = ForwardingNode::start().await;
+    let former_runtime = Runtime::default();
+    attach_loopback_cluster_over(&former_runtime, &named("node-2"), former.transport.clone()).await;
+    let relay = named::<RelayName>("orders");
+    let former_services = orders_owned_by_node_2(&former_runtime);
+    install_test_domain_execution(
+        &former_runtime,
+        &domain("default"),
+        Vec::new(),
+        DomainRoutingSnapshot {
+            relay_schemas: ahash::HashMap::from_iter([(
+                relay.clone(),
+                test_schema(&[("value", ParseAsType::I64)]),
+            )]),
+            relay_services: ahash::HashMap::from_iter([(relay, former_services)]),
+            ..DomainRoutingSnapshot::default()
+        },
+    );
+    let watches = former_runtime.inner.remote_ack_watcher_tasks.len();
+
+    let (batch, _acks, _completion) = acknowledged_batch();
+    let forward = spawn_forward(&node.runtime, &services, batch);
+    let held = former.take_next().await;
+    assert!(
+        held.payload.acks.iter().any(Option::is_some),
+        "the batch asks its owner to watch its record"
+    );
+    let mut installation = FailoverInstallation::begin(&services);
+    installation.wait_quiescent().await;
+    let _new_owner = installation.complete(&services);
+    timeout(HANG_GUARD, forward)
+        .await
+        .expect("the former owner confirms that it admitted nothing, so the delivery ends")
+        .expect("the delivery task joins")
+        .expect("the unit's new owner admits the batch");
+
+    held.hand_to(&former_runtime)
+        .await
+        .expect("a cancelled delivery is no failure of the node that received it");
+
+    assert_eq!(
+        former_runtime.inner.remote_ack_watcher_tasks.len(),
+        watches,
+        "the former owner watches no record of the batch"
+    );
+    former.stop_with_nothing_more().await;
+}
+
+/// A node that already installed the next graph no longer owns the relay's unit and gives a batch
+/// that comes along the former route back at once. Nothing of the batch stays there. The batch waits
+/// here for the route this node installs next, holds no gate open meanwhile, and goes exactly once
+/// to the owner that route names, here this node.
+#[nervix_primitives::test]
+async fn a_batch_its_owner_gave_back_waits_for_the_next_route_holding_no_gate() {
+    let ForwardingNode {
+        node,
+        services,
+        mut former,
+    } = ForwardingNode::start().await;
+    let (batch, acks, completion) = acknowledged_batch();
+    let forward = spawn_forward(&node.runtime, &services, batch);
+    let taken = former.take_next().await;
+    former.give_back(taken).await;
+
+    let mut other_change = services.fanout.engage_hold(
+        None,
+        RelayHold::Entries,
+        Instant::now() + Duration::from_secs(30),
+        "another change of the domain holds what enters the relay",
+    );
+    wait_quiescent(
+        &mut other_change,
+        "the waiting batch holds no gate open for another change to wait for",
+    )
+    .await;
+    drop(other_change);
+    sleep(Duration::from_millis(200)).await;
+    assert!(
+        !forward.is_finished(),
+        "a batch its owner gave back waits for the next route of this node"
+    );
+
+    let mut installation = FailoverInstallation::begin(&services);
+    installation.wait_quiescent().await;
+    let mut new_owner = installation.complete(&services);
+
+    timeout(HANG_GUARD, forward)
+        .await
+        .expect("the batch goes on once the next route is in force")
+        .expect("the delivery task joins")
+        .expect("the unit's new owner admits the batch");
+    new_owner.assert_delivers_once(acks, completion).await;
+    former.stop_with_nothing_more().await;
+}
+
+/// This node can skip the graph under which the owner gave a batch back, and go on to one that keeps
+/// the owner its route names. The batch then goes to that owner again and names the later revision,
+/// so an owner that is still on its way there holds the batch instead of giving it back.
+#[rstest::rstest]
+#[case::which_installs_the_route_again(true)]
+#[case::which_leaves_the_domain_as_it_is(false)]
+#[nervix_primitives::test]
+async fn a_batch_given_back_goes_to_its_owner_again_under_a_later_revision(
+    #[case] installs_routes: bool,
+) {
+    const LATER_REVISION: u64 = FORMER_ROUTE_REVISION + 2;
+
+    let ForwardingNode {
+        node,
+        services,
+        mut former,
+    } = ForwardingNode::start().await;
+    let (batch, acks, completion) = acknowledged_batch();
+    let forward = spawn_forward(&node.runtime, &services, batch);
+    let taken = former.take_next().await;
+    former.give_back(taken).await;
+
+    if installs_routes {
+        services.replace_owner_routes(
+            &RelayOwnerRoutes::single(named::<ClusterNodeName>("node-2"))
+                .at_revision(Some(LATER_REVISION)),
+            RouteChange::Planned,
+        );
+    } else {
+        node.runtime
+            .record_applied_runtime_revision(LATER_REVISION, []);
+    }
+
+    let admitted = former.admit_next().await;
+    assert_eq!(
+        admitted.route,
+        RelayPayloadRoute::Ingress {
+            installed_by: Some(LATER_REVISION),
+        }
+    );
+    timeout(HANG_GUARD, forward)
+        .await
+        .expect("the delivery ends with the owner's answer")
+        .expect("the delivery task joins")
+        .expect("the owner admits the batch");
+    let record = admitted
+        .acks
+        .first()
+        .and_then(Option::as_ref)
+        .expect("the batch asks its owner to watch its record");
+    node.runtime
+        .handle_remote_ack_resolution(record.resolution(RemoteAckOutcome::Ack));
+    acks.ack_success();
+    assert_eq!(
+        timeout(HANG_GUARD, completion.wait())
+            .await
+            .expect("the record's acknowledgement completes"),
+        AckOutcome::Ack,
+        "the delivery that was given back left nothing of the record open"
+    );
+    former.stop_with_nothing_more().await;
+}
+
+/// A stopping node installs no further route, so a batch its owner gives back fails there at once,
+/// and the failure says why.
+#[nervix_primitives::test]
+async fn a_stopping_node_fails_a_batch_its_owner_gives_back_at_once() {
+    let ForwardingNode {
+        node,
+        services,
+        mut former,
+    } = ForwardingNode::start().await;
+    let (batch, _acks, completion) = acknowledged_batch();
+    let forward = spawn_forward(&node.runtime, &services, batch);
+    let taken = former.take_next().await;
+    node.runtime.close_local_intake();
+    former.give_back(taken).await;
+
+    let unadmitted = timeout(HANG_GUARD, forward)
+        .await
+        .expect("a stopping node awaits no further route")
+        .expect("the delivery task joins")
+        .expect_err("nothing replaces the route on a stopping node");
+
+    assert_eq!(unadmitted.rows.batch.batch().num_rows(), 1);
+    assert!(
+        matches!(
+            unadmitted.cause.downcast_ref::<RemoteDispatchError>(),
+            Some(RemoteDispatchError::NoRouteWhileStopping { .. })
+        ),
+        "{:#}",
+        unadmitted.cause
+    );
+    let AckOutcome::NoAck(reason) = completion.wait().await else {
+        panic!("a batch a stopping node gives up fails its record");
+    };
+    assert!(
+        reason.contains("this node is stopping")
+            && reason.contains("another node owns the relay by now"),
+        "the failure names the stop and why the owner took nothing: {reason}"
+    );
+    former.stop_with_nothing_more().await;
 }
 
 /// Publishes, as discovery does, a membership that lists `live` alone.
@@ -497,7 +856,7 @@ async fn a_stopping_node_fails_a_delivery_whose_owner_left_at_once() {
     assert!(
         matches!(
             unadmitted.cause.downcast_ref::<RemoteDispatchError>(),
-            Some(RemoteDispatchError::ReceiverLeftWhileStopping { .. })
+            Some(RemoteDispatchError::NoRouteWhileStopping { .. })
         ),
         "{:#}",
         unadmitted.cause
@@ -544,7 +903,7 @@ async fn a_delivery_waiting_for_its_departed_owner_fails_once_its_node_begins_st
     assert!(
         matches!(
             unadmitted.cause.downcast_ref::<RemoteDispatchError>(),
-            Some(RemoteDispatchError::ReceiverLeftWhileStopping { .. })
+            Some(RemoteDispatchError::NoRouteWhileStopping { .. })
         ),
         "{:#}",
         unadmitted.cause
