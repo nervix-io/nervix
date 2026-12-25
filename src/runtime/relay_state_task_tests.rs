@@ -1453,6 +1453,84 @@ fn shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed()
     );
 }
 
+/// The partition's owner is out of reach, and this node has not heard that beta began. The relay's
+/// unit keeps beta's first row in any case. Whoever finds that row finds that the node lists no
+/// branches by its table, until the owner's next table settles it and names beta.
+#[cfg(feature = "shuttle")]
+#[test]
+fn shuttle_a_kept_row_is_never_found_beside_a_table_that_lacks_its_branch() {
+    const MODEL_TASK_JOINS: &str =
+        "Shuttle fails the whole execution when a model task panics, so no join observes one";
+    nervix_model_harness::shuttle::check_interleavings(|| {
+        shuttle::future::block_on(async {
+            let runtime = Runtime::default();
+            let domain = domain("default");
+            install_unpaced_test_domain(&runtime, &domain);
+            let relay = named::<RelayName>("profiles");
+            let beta = string_branch_key("tenant", "beta");
+            let concrete = beta.clone().assured("a concrete key");
+            let partition = runtime.install_test_branch_partition(
+                &domain,
+                &named("by_tenant"),
+                Unit::SINGLE,
+                named("node-2"),
+                [],
+            );
+            let schema = test_schema(&[("value", ParseAsType::I64)]);
+            let mut assignment = whole_relay_assignment(&runtime, &domain, &relay, &schema);
+            let state = assignment
+                .originator
+                .take()
+                .assured("the unit can update the relay rows");
+            let read = state.read().clone();
+            let reader = spawn({
+                let runtime = runtime.clone();
+                let domain = domain.clone();
+                let read = read.clone();
+                let beta = beta.clone();
+                async move {
+                    loop {
+                        nervix_primitives::task::consume_budget().await;
+                        let seen = read.held_branch_changes();
+                        if read.record(&beta).is_some() {
+                            break;
+                        }
+                        read.held_branches_changed_since(seen).await;
+                    }
+                    let by_tenant = named("by_tenant");
+                    let listed = runtime.settled_branch_table(&domain, &by_tenant, Unit::SINGLE);
+                    assert!(
+                        listed.is_err(),
+                        "the unit holds a row of a branch that the node's table leaves out"
+                    );
+                    // The owner's table comes only now. An owner that ran beside the unit would
+                    // nearly always have sent it before the row is stored.
+                    let branches = [(concrete.clone(), 1)];
+                    partition.receive_complete_table(2, branches).await;
+                    let table = runtime
+                        .settled_branch_table(&domain, &by_tenant, Unit::SINGLE)
+                        .assured("the owner's table answers what the unit asked before it came");
+                    assert!(table.entry(&concrete).is_some());
+                }
+            });
+            let batch = RelayRecordBatch::single(
+                schema.clone(),
+                beta.clone(),
+                relay_row(1, 1),
+                AckSet::empty(),
+            )
+            .assured("the row builds");
+            let mut run = whole_relay_run(&runtime, &domain, relay, state);
+            assert!(run.apply(batch).await.is_continue());
+            assert!(
+                read.record(&beta).is_some(),
+                "the unit keeps the row of a branch it cannot ask the owner about"
+            );
+            reader.await.assured(MODEL_TASK_JOINS);
+        });
+    });
+}
+
 /// A record of acme reaches its materialized relay unit on a node whose list lacks acme, because
 /// the node was out of reach as the branch began. The unit has the list's owner confirm the list,
 /// and the owner brings the present one, which names acme. The unit compares its rows meanwhile, as

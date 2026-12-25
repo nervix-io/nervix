@@ -21,8 +21,52 @@
     )
 )]
 
+use nervix_connector_declarations::{ConnectorDeclarations, ConnectorKind};
 use nervix_execution::Executor;
 use nervix_tls::OutwardTlsPolicy;
+
+/// A connector's topic partition inspector, declaring the names its connector defines through
+/// [`ConnectorDeclarations`].
+///
+/// Every connector trait in `nervix-connector` (`IngestorConnector`, `EmitterConnector`,
+/// `PooledClient`, and `PartitionInspector`) requires [`ConnectorDeclarations`]:
+///
+/// ```
+/// use nervix_connector::{
+///     ConnectorDeclarations, ConnectorDefinedNames, PartitionInspector,
+/// };
+/// use nervix_models::ConnectorKind;
+///
+/// struct ExampleInspector;
+///
+/// impl ConnectorDeclarations for ExampleInspector {
+///     const DEFINED_NAMES: ConnectorDefinedNames =
+///         ConnectorDefinedNames::empty(ConnectorKind::Kafka);
+/// }
+///
+/// impl PartitionInspector for ExampleInspector {
+///     const CONNECTOR: ConnectorKind = ConnectorKind::Kafka;
+/// }
+///
+/// assert_eq!(ExampleInspector::DEFINED_NAMES.connector, ConnectorKind::Kafka);
+/// ```
+///
+/// Omitting [`ConnectorDeclarations`] fails to compile:
+///
+/// ```compile_fail
+/// use nervix_connector::PartitionInspector;
+/// use nervix_models::ConnectorKind;
+///
+/// struct UndeclaredInspector;
+///
+/// impl PartitionInspector for UndeclaredInspector {
+///     const CONNECTOR: ConnectorKind = ConnectorKind::Kafka;
+/// }
+/// ```
+pub trait PartitionInspector: ConnectorDeclarations + Send + Sync + 'static {
+    /// The connector whose topic partitions this inspector observes.
+    const CONNECTOR: ConnectorKind;
+}
 
 /// What a partition inspector opens and asks through on its node.
 #[cfg_attr(

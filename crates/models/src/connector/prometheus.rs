@@ -19,7 +19,7 @@
 )]
 
 use error_stack::{Report, ResultExt as _};
-use meticulous::OptionExt as _;
+use meticulous::ResultExt as _;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -31,12 +31,15 @@ mod sample;
 
 pub use error_type::PrometheusErrorType;
 pub use exposition::{
-    PROMETHEUS_DOMAIN_LABEL, PROMETHEUS_EMITTER_LABEL, PROMETHEUS_EXPOSITION_VALUE_FIELDS,
-    PROMETHEUS_EXPOSITION_VALUE_TYPES, PROMETHEUS_RESERVED_LABELS, PrometheusEmitter,
-    PrometheusEmitterChange, PrometheusEmitterEntity, PrometheusEmitterMode,
-    PrometheusExpositionEmitter, PrometheusExpositionEmitterChange, PrometheusExpositionMetric,
+    PROMETHEUS_DOMAIN_LABEL, PROMETHEUS_EMITTER_LABEL, PROMETHEUS_RESERVED_LABELS,
+    PrometheusEmitter, PrometheusEmitterChange, PrometheusEmitterMode, PrometheusExpositionEmitter,
+    PrometheusExpositionEmitterChange, PrometheusExpositionMetric,
     PrometheusExpositionPublishingMode, PrometheusLabelName, PrometheusMetricKind,
     PrometheusMetricName,
+};
+pub(super) use exposition::{
+    emitter_entity_capabilities, emitter_external_answers, emitter_external_outcomes,
+    emitter_store_encodings,
 };
 pub use sample::{
     PROMETHEUS_VECTOR_RESULT, PrometheusNonFiniteValue, PrometheusSample, PrometheusSampleValue,
@@ -45,42 +48,25 @@ pub use sample::{
 
 use super::{
     bounds::{
-        BufferBound, BufferCapacity, BufferOverflow, DeadlineKey, DeclaredBounds, DeclaredBuffer,
-        DeclaredWait, OmittedDeadline, WaitBound,
+        BufferBound, BufferCapacity, BufferOverflow, DeclaredBounds, DeclaredBuffer, DeclaredWait,
+        OmittedDeadline, WaitBound,
     },
     configured_client::configured_client,
     entity_union::connector_ingestors,
 };
 use crate::{
-    AcknowledgementConfirmation, ByteSizeUnit, ClientConfigEntry, ClientName, ConnectorKind,
-    ConnectorOutcome, DeclaredDelivery, DeclaredIntakeBatch, DeclaredPolls, DeclaredQuiesce,
-    DomainClockPeriod, ExternalOutcomeDeclaration, ExternalResponseCode, FirstPoll,
-    IngestAcknowledgement, IngestQuiesceMode, IngestorDeclaration, IngestorDrive,
-    IngestorEntityBody, IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy,
-    IngestorMetadataDeclaration, IngestorMetadataField, IngestorMetadataType, IngestorReference,
-    IngestorReferenceKind, NodeResolverUse, OptionDeclaration, OptionForm, OptionPresence,
-    OptionValue, PayloadSizeLimit, PollIntakeBatch, PositionClass,
+    AcknowledgementConfirmation, ByteSizeUnit, ClientConfigEntry, ClientConfigKey,
+    ClientConfigReader, ClientName, ConnectorKind, ConnectorOutcome, DeclaredDelivery,
+    DeclaredIntakeBatch, DeclaredPolls, DeclaredQuiesce, DomainClockPeriod,
+    ExternalOutcomeDeclaration, ExternalResponseCode, FirstPoll, IngestAcknowledgement,
+    IngestQuiesceMode, IngestorDeclaration, IngestorDrive, IngestorEntityBody,
+    IngestorEntityCapabilities, IngestorExecution, IngestorHostPolicy, IngestorMetadataDeclaration,
+    IngestorMetadataField, IngestorMetadataType, IngestorReference, IngestorReferenceKind,
+    NodeResolverUse, OptionDeclaration, OptionForm, OptionPresence, OptionValue, PayloadSizeLimit,
+    PollIntakeBatch, PositionClass,
 };
 
-configured_client!(Prometheus: unpooled, config CLIENT_CONFIG, CreateClientPrometheus => PrometheusConfigEntry);
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
-    ClientConfigSchema::new(
-        &[
-            K::required("addr", V::Url(&["http", "https"])),
-            K::HTTP2_CONNECTION_WINDOW,
-            K::HTTP2_STREAM_WINDOW,
-            K::required("timeout_ms", V::Milliseconds),
-            K::TLS_CA,
-            K::TLS_CERT,
-            K::TLS_KEY,
-        ],
-        &[],
-        &[],
-    )
-};
+configured_client!(Prometheus: unpooled, CreateClientPrometheus => PrometheusConfigEntry);
 
 /// Why a Prometheus client's `CONFIG { … }` block cannot configure a query ingestor. Each error
 /// names the key at fault and never quotes a value, which can name a credential's file.
@@ -134,14 +120,15 @@ impl PrometheusApiRoot {
     pub fn of_client_config(
         config: &[ClientConfigEntry],
     ) -> Result<Self, Report<PrometheusClientConfigError>> {
-        CLIENT_CONFIG
+        let schema = CreateClientPrometheus::<u64>::DECLARATION.config;
+        schema
             .validate(config)
             .change_context(PrometheusClientConfigError::Schema)?;
-        let addr = config
-            .iter()
-            .find(|entry| entry.key == "addr")
-            .assured("the schema requires the address");
-        Self::parse(&addr.value).change_context(PrometheusClientConfigError::Address)
+        let reader = ClientConfigReader::new(ConnectorKind::Prometheus, schema, config);
+        let addr = reader
+            .required(&nervix_connector_prometheus_declarations::ADDR)
+            .verified("the schema requires the address");
+        Self::parse(addr).change_context(PrometheusClientConfigError::Address)
     }
 
     /// The URL of the root.
@@ -209,7 +196,7 @@ const PROMETHEUS_INGESTOR_BOUNDS: DeclaredBounds = DeclaredBounds {
     waits: &[DeclaredWait {
         wait: "a query: name resolution, connection, TLS and the response",
         bound: WaitBound::Key {
-            key: DeadlineKey::Timeout,
+            key: ClientConfigKey::TIMEOUT,
             omitted: OmittedDeadline::Required,
         },
     }],
@@ -437,7 +424,6 @@ connector_ingestors! {
 
 #[cfg(test)]
 mod tests {
-    use meticulous::ResultExt as _;
     use strum::IntoEnumIterator as _;
 
     use super::*;
@@ -490,7 +476,7 @@ mod tests {
     fn the_declared_outcomes_are_the_refusals_an_operator_repairs_and_every_word_of_the_api() {
         let outcome = |answer, outcome| ExternalOutcomeDeclaration { answer, outcome };
         let kind = <PrometheusQueryIngestor as crate::IngestorEntityModel>::KIND;
-        let declared = kind.external_outcomes();
+        let declared = IngestorEntityCapabilities::external_outcomes_of(kind);
         assert_eq!(
             declared,
             &[

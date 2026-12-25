@@ -18,62 +18,45 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    bounds::{DeadlineKey, DeclaredBounds, DeclaredWait, OmittedDeadline, WaitBound},
+    bounds::{DeclaredBounds, DeclaredWait, OmittedDeadline, WaitBound},
     configured_client::configured_client,
     entity_union::connector_emitters,
 };
 use crate::{
-    ClientConfigEntry, ClientConfigSchemaError, ClientName, ConnectorKind, EmitterBatchLegality,
-    EmitterBodyForm, EmitterClientReference, EmitterDeclaration, EmitterEntityBody,
-    EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind, EmitterValueMapping,
-    EmitterValueMappings, LocatorDeclaration, LocatorName, ScalarEncoding, StoreEncoding,
-    StoreEncodings, StorePrecision, StoreScalar,
+    ClientConfigEntry, ClientConfigKey, ClientConfigSchemaError, ClientName, ConnectorKind,
+    EmitterBatchLegality, EmitterBodyForm, EmitterClientReference, EmitterDeclaration,
+    EmitterEntityBody, EmitterEntityCapabilities, EmitterReference, EmitterReferenceKind,
+    EmitterValueMapping, EmitterValueMappings, LocatorDeclaration, LocatorName, ScalarEncoding,
+    StoreEncoding, StoreEncodings, StorePrecision, StoreScalar,
 };
 
-configured_client!(ClickHouse: request_limit, config CLIENT_CONFIG, CreateClientClickHouse => ClickHouseConfigEntry);
-
-/// The current keys this connector reads, shared by validation, completion and inspection.
-const CLIENT_CONFIG: crate::ClientConfigSchema = {
-    use crate::{ClientConfigKey as K, ClientConfigSchema, ClientConfigValue as V};
-    ClientConfigSchema::new(
-        &[
-            K::required("addr", V::Url(&["http", "https"])),
-            K::optional("database", V::String),
-            K::optional("password", V::String).secret(),
-            K::defaulted("pool_idle_timeout_ms", V::Milliseconds, "2000"),
-            K::defaulted("tcp_keepalive_ms", V::TcpKeepaliveMilliseconds, "60000"),
-            K::required("timeout_ms", V::Milliseconds),
-            K::TLS_CA.required_for_scheme("addr", "https"),
-            K::TLS_CERT,
-            K::TLS_KEY,
-            K::optional("user", V::String),
-        ],
-        &[],
-        &[],
-    )
-};
+configured_client!(ClickHouse: request_limit, CreateClientClickHouse => ClickHouseConfigEntry);
 
 /// The ClickHouse transport relationship in addition to the declared key and value schema.
 /// Validation happens after configuration templates and resource mounts have been rendered.
 pub fn validate_clickhouse_client_config(
     entries: &[ClientConfigEntry],
 ) -> Result<(), Report<ClientConfigSchemaError>> {
+    use nervix_connector_clickhouse_declarations::{ADDR, TLS_FILES};
+
     if entries
         .iter()
-        .find(|entry| entry.key == "addr")
+        .find(|entry| entry.key == ADDR.name)
         .and_then(|entry| url::Url::parse(&entry.value).ok())
         .is_some_and(|address| address.scheme() == "http")
     {
-        for key in ["tls_ca_file", "tls_cert_file", "tls_key_file"] {
-            if entries.iter().any(|entry| entry.key == key) {
+        for key in TLS_FILES {
+            if entries.iter().any(|entry| entry.key == key.name) {
                 return Err(Report::new(ClientConfigSchemaError::InvalidValue {
-                    key: key.to_string(),
+                    key: key.name.to_string(),
                     expected: "an HTTPS addr when TLS files are configured",
                 }));
             }
         }
     }
-    CLIENT_CONFIG.validate_rendered(entries)
+    CreateClientClickHouse::<u64>::DECLARATION
+        .config
+        .validate_rendered(entries)
 }
 
 /// The native types of values in a `CLICKHOUSE TABLE` insert, including array elements.
@@ -269,7 +252,7 @@ const CLICKHOUSE_BOUNDS: DeclaredBounds = DeclaredBounds {
         DeclaredWait {
             wait: "an insert: connection, TLS, upload and the response",
             bound: WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Required,
             },
         },
@@ -277,7 +260,7 @@ const CLICKHOUSE_BOUNDS: DeclaredBounds = DeclaredBounds {
             wait: "the table's column description, a DESCRIBE TABLE query: connection, TLS and \
                    the response",
             bound: WaitBound::Key {
-                key: DeadlineKey::Timeout,
+                key: ClientConfigKey::TIMEOUT,
                 omitted: OmittedDeadline::Required,
             },
         },
@@ -309,7 +292,6 @@ impl EmitterDeclaration for ClickHouseTableEmitter {
         }),
         options: &[],
         envelope: &[],
-        properties: &[],
         external_code: Some(CLICKHOUSE_EXCEPTION_NAMES),
         bounds: CLICKHOUSE_BOUNDS,
     };
@@ -451,7 +433,8 @@ mod tests {
                 value: "250".into(),
             },
         ];
-        CLIENT_CONFIG
+        let schema = CreateClientClickHouse::<u64>::DECLARATION.config;
+        schema
             .validate_rendered(&entries)
             .assured("the declared connection intervals configure a ClickHouse client");
         for name in ["tcp_keepalive_ms", "pool_idle_timeout_ms"] {
@@ -462,7 +445,7 @@ mod tests {
                     .find(|entry| entry.key == name)
                     .assured("the fixture contains both connection intervals");
                 entry.value = invalid.to_string();
-                let refusal = CLIENT_CONFIG
+                let refusal = schema
                     .validate_rendered(&invalid_entries)
                     .expect_err("connection intervals must be positive schedulable milliseconds");
                 assert!(
@@ -495,13 +478,13 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        let missing =
-            CLIENT_CONFIG.validate_rendered(&entries(&[("addr", "http://localhost:8123")]));
+        let schema = CreateClientClickHouse::<u64>::DECLARATION.config;
+        let missing = schema.validate_rendered(&entries(&[("addr", "http://localhost:8123")]));
         assert!(matches!(
             missing.unwrap_err().current_context(),
             crate::ClientConfigSchemaError::MissingRequired { key: "timeout_ms" }
         ));
-        let zero = CLIENT_CONFIG.validate_rendered(&entries(&[
+        let zero = schema.validate_rendered(&entries(&[
             ("addr", "http://localhost:8123"),
             ("timeout_ms", "0"),
         ]));
@@ -509,7 +492,7 @@ mod tests {
             zero.unwrap_err().current_context(),
             crate::ClientConfigSchemaError::InvalidValue { key, .. } if key == "timeout_ms"
         ));
-        let no_trust = CLIENT_CONFIG.validate_rendered(&entries(&[
+        let no_trust = schema.validate_rendered(&entries(&[
             ("addr", "https://localhost:8123"),
             ("timeout_ms", "100"),
         ]));

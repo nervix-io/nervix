@@ -50,8 +50,13 @@ branches asks the partition's owner first whether that table is current:
   the copy lacks ends, as [Window Acknowledgements And
   Recovery](processors.md#window-acknowledgements-and-recovery) describes for a window.
 
-The same holds for a row that a materialized relay writes or takes over while the server's table
-does not name its branch and the owner is out of reach. The row stays until the owner has answered.
+A relay that keeps materialized state can meet the same problem with a single record. Suppose its
+server has lost contact with the partition's owner, and the branch `beta` begins. A third server
+that still reaches both delivers the first record of `beta`. The relay keeps the record, so nothing
+is lost while the owner is away, and lets it go only once the owner has answered that `beta` ended.
+From then on `SHOW ... STATE`, `DELETE ... STATE` and `UPDATE ... STATE` of that partition wait on
+the server for the owner's answer as well, so none of them leaves the record of `beta` out. A record
+that the relay takes over from another partition stays in the same way.
 
 While a partition count changes, a server can also miss where a branch went. Say `beta` moves from
 partition 1 to partition 5 while the server that holds the window of `beta` cannot reach the owner

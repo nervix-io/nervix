@@ -117,9 +117,7 @@ impl IngestorRateLimitPlan {
         let handling = if clauses.is_empty() {
             None
         } else {
-            input
-                .entity_kind()
-                .capabilities()
+            nervix_models::IngestorEntityCapabilities::of(input.entity_kind())
                 .rate_limit
                 .handling(input.delivery_kind())
         };
@@ -185,9 +183,7 @@ fn direct_payload_fact(
     if field.scope != FieldScope::Payload {
         return None;
     }
-    input
-        .entity_kind()
-        .capabilities()
+    nervix_models::IngestorEntityCapabilities::of(input.entity_kind())
         .payload
         .field(field.field.as_str())
 }

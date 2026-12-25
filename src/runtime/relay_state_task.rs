@@ -368,7 +368,20 @@ impl RelayStateRun {
         ControlFlow::Continue(match followed {
             FollowedBranch::Held(_) => BatchBranch::Listed,
             FollowedBranch::Removed => BatchBranch::Removed,
-            FollowedBranch::Unknown => BatchBranch::Unlisted,
+            FollowedBranch::Unknown => {
+                // The unit is about to keep the record of a branch that this node's tables may
+                // lack. They are marked before the record is stored, and nobody here lists branches
+                // by them until their owners answered. So whoever can find the record waits for its
+                // branch.
+                let transition = self.moves.as_ref().map(|moves| moves.transition());
+                self.runtime.followed_partition_tables(
+                    &self.domain,
+                    parametrizer,
+                    self.unit,
+                    transition,
+                );
+                BatchBranch::Unlisted
+            }
         })
     }
 

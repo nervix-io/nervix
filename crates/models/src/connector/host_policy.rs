@@ -348,7 +348,7 @@ mod tests {
     #[test]
     fn what_a_paused_broker_loop_reads_bypasses_the_control_exactly_where_it_only_suspends() {
         for kind in IngestorEntityKind::all() {
-            let declared = kind.capabilities();
+            let declared = crate::IngestorEntityCapabilities::of(kind);
             let expected = match declared.host.drive {
                 IngestorDrive::Reads { .. } => {
                     let keeps_arriving = declared.quiesce.iter().any(|mode| {

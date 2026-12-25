@@ -666,12 +666,14 @@ impl CompletionSnapshot<'_> {
                     BuiltinFunctionScope::NodeSelector => {
                         names = FunctionName::node_selector_completion_names();
                     }
-                    BuiltinFunctionScope::IngestorEntity(kind) if kind.reads_headers() => {
+                    BuiltinFunctionScope::IngestorEntity(kind)
+                        if nervix_models::IngestorEntityCapabilities::of(kind).reads_headers() =>
+                    {
                         names.push(FunctionName::ReadHeader.as_str().to_string());
                         names.push(FunctionName::ReadHeaders.as_str().to_string());
                     }
                     BuiltinFunctionScope::EmitterInvocation(kind)
-                        if kind.capabilities().writes_headers() =>
+                        if nervix_models::EmitterEntityCapabilities::of(kind).writes_headers() =>
                     {
                         names.push(FunctionName::WriteHeader.as_str().to_string());
                     }

@@ -18,8 +18,9 @@ use super::*;
 use crate::{
     ClientConfigEntry, ClientConfigNamespace, ClientConfigOwner, ClientConfigPresence,
     ClientConfigSchemaError, ClientConfigValue, ClientPooling, ConnectorOutcome, CreateClientKafka,
-    EmitterEntityKind, EmitterPublishingModeKind, IngestDeliveryKind, IngestQuiesceKind,
-    IngestorEntityKind,
+    EmitterEntityCapabilities, EmitterEntityKind, EmitterPublishingModeKind, IngestDeliveryKind,
+    IngestQuiesceKind, IngestorEntityCapabilities, IngestorEntityKind, KafkaEmitterEntity,
+    KafkaIngestorEntity, defined_names,
 };
 
 /// The keys Nervix sets on every Kafka consumer or producer it runs.
@@ -78,8 +79,9 @@ fn the_kafka_outcome_table_is_its_sections_in_order() {
 
 #[test]
 fn topic_declarations_match_the_replayable_log_and_its_producer() {
-    let ingest = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic));
 
     assert_eq!(
         ingest.delivery,
@@ -122,8 +124,9 @@ fn topic_declarations_match_the_replayable_log_and_its_producer() {
 
 #[test]
 fn both_topic_directions_share_the_topic_rule_and_the_client() {
-    let ingest = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic));
     let topic = Some(LocatorDeclaration {
         keywords: "TOPIC",
         name: LocatorName::External(KafkaTopicName::DECLARATION),
@@ -148,8 +151,9 @@ fn both_topic_directions_share_the_topic_rule_and_the_client() {
 
 #[test]
 fn records_carry_ordered_repeated_headers_and_their_log_position() {
-    let ingest = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic));
     let ordered = HeaderModel::exact(HeaderLayout::OrderedRepeats);
     let read = ingest
         .headers
@@ -185,12 +189,17 @@ fn records_carry_ordered_repeated_headers_and_their_log_position() {
             EnvelopeClauseKind::Timestamp,
         ]
     );
-    assert!(emit.properties.is_empty());
+    assert!(
+        defined_names(ConnectorKind::Kafka)
+            .properties_for(EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic))
+            .is_empty()
+    );
 }
 
 #[test]
 fn offsets_belong_to_the_domain_or_to_a_named_consumer_group() {
-    let ingest = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic));
     let [offsets, instances] = ingest.options else {
         panic!("a Kafka topic ingestor declares its offset ownership and its instances");
     };
@@ -298,15 +307,16 @@ fn transport_partition_instances_require_the_domains_offsets(
 
 #[test]
 fn batching_is_optional_and_bounded_by_what_the_producer_learns() {
-    let emit = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic).capabilities();
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic));
 
     assert_eq!(emit.batch, EmitterBatchLegality::Optional { maximum: None });
 }
 
 #[test]
 fn no_client_deadline_key_bounds_a_kafka_wait() {
-    let ingest = IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic).capabilities();
-    let emit = EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic).capabilities();
+    let ingest =
+        IngestorEntityCapabilities::of(IngestorEntityKind::Kafka(KafkaIngestorEntity::Topic));
+    let emit = EmitterEntityCapabilities::of(EmitterEntityKind::Kafka(KafkaEmitterEntity::Topic));
 
     assert!(ingest.bounds.deadline_keys().is_empty());
     assert!(emit.bounds.deadline_keys().is_empty());

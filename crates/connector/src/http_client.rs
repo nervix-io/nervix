@@ -25,19 +25,14 @@ use std::fmt;
 use base64::Engine as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::OptionExt as _;
+use nervix_connector_declarations::{ClientConfigKey, ClientConfigReader};
 use nervix_dns::DnsResolver;
 use percent_encoding::percent_decode_str;
 use reqwest::{Client as HttpClient, Proxy, redirect};
 use thiserror::Error;
 use url::Url;
 
-use crate::{
-    client_config::optional_client_config_value, client_deadline::ConfiguredDeadline,
-    tls::RustlsClientConfigProvider,
-};
-
-/// The configuration key that names a client's proxy.
-const PROXY: &str = "proxy";
+use crate::{client_deadline::ConfiguredDeadline, tls::RustlsClientConfigProvider};
 
 /// The HTTP/2 receive windows of an HTTP client: how many bytes of one response, and of all the
 /// responses on one connection, the server may send before the client reads them. The client's
@@ -50,34 +45,31 @@ pub struct Http2Windows {
 }
 
 impl Http2Windows {
-    /// The windows `entries` set, or their declared defaults.
+    /// The windows `reader` reads from its client, applying declared defaults in one place.
     pub fn read(
-        entries: &[nervix_models::ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
         label: &'static str,
     ) -> Result<Self, Report<HttpClientConfigError>> {
-        use nervix_models::ClientConfigKey as K;
         Ok(Self {
-            stream: Self::window(entries, label, K::HTTP2_STREAM_WINDOW)?,
-            connection: Self::window(entries, label, K::HTTP2_CONNECTION_WINDOW)?,
+            stream: Self::window(reader, label, ClientConfigKey::HTTP2_STREAM_WINDOW)?,
+            connection: Self::window(reader, label, ClientConfigKey::HTTP2_CONNECTION_WINDOW)?,
         })
     }
 
     fn window(
-        entries: &[nervix_models::ClientConfigEntry],
+        reader: ClientConfigReader<'_>,
         label: &'static str,
-        key: nervix_models::ClientConfigKey,
+        canonical: ClientConfigKey,
     ) -> Result<u32, Report<HttpClientConfigError>> {
-        let default = match key.presence {
-            nervix_models::ClientConfigPresence::Defaulted(default) => Some(default),
-            _ => None,
-        }
-        .verified("an HTTP/2 window key declares its default");
-        let value = optional_client_config_value(entries, key.name).unwrap_or(default);
+        let declared = reader
+            .declared_shared_key(&canonical)
+            .verified("an HTTP client schema declares its HTTP/2 window keys");
+        let value = reader.defaulted(declared);
         let invalid = || HttpClientConfigError::InvalidHttp2Window {
             label,
-            key: key.name,
+            key: declared.name,
         };
-        key.validate(value).change_context_lazy(invalid)?;
+        declared.validate(value).change_context_lazy(invalid)?;
         value.parse::<u32>().change_context_lazy(invalid)
     }
 }
@@ -111,7 +103,8 @@ enum RequestDeadline {
 }
 
 pub struct HttpClientConfig<'a> {
-    entries: &'a [nervix_models::ClientConfigEntry],
+    reader: ClientConfigReader<'a>,
+    proxy_key: Option<&'static ClientConfigKey>,
     label: &'static str,
     dns: &'a DnsResolver,
     policy: &'a nervix_tls::OutwardTlsPolicy,
@@ -193,17 +186,24 @@ impl DeclaredProxy {
 
 impl<'a> HttpClientConfig<'a> {
     pub fn new(
-        entries: &'a [nervix_models::ClientConfigEntry],
+        reader: ClientConfigReader<'a>,
         label: &'static str,
         dns: &'a DnsResolver,
         policy: &'a nervix_tls::OutwardTlsPolicy,
     ) -> Self {
         Self {
-            entries,
+            reader,
+            proxy_key: None,
             label,
             dns,
             policy,
         }
+    }
+
+    /// Reads an optional proxy URL through `key`, which the connector's schema declares.
+    pub fn with_proxy(mut self, key: &'static ClientConfigKey) -> Self {
+        self.proxy_key = Some(key);
+        self
     }
 
     /// The client every request is sent through. It resolves names through the node's resolver,
@@ -250,9 +250,12 @@ impl<'a> HttpClientConfig<'a> {
         })
     }
 
-    /// The proxy the client declares with its `proxy` key, where it declares one.
+    /// The proxy the client declares through its declared proxy key, where it declares one.
     pub fn proxy(&self) -> Result<Option<DeclaredProxy>, Report<HttpClientConfigError>> {
-        let Some(value) = optional_client_config_value(self.entries, PROXY) else {
+        let Some(key) = self.proxy_key else {
+            return Ok(None);
+        };
+        let Some(value) = self.reader.optional(key) else {
             return Ok(None);
         };
         let proxy = DeclaredProxy::parse(value, self.label)?;
@@ -266,13 +269,13 @@ impl<'a> HttpClientConfig<'a> {
         // Reqwest's default policy sends a request again after an HTTP/2 refusal, `REFUSED_STREAM`
         // or a graceful `GOAWAY`, on a schedule the connector never sees. The refusal is the
         // attempt's failure instead, which the connector's own retry policy paces.
-        let windows = Http2Windows::read(self.entries, self.label)?;
+        let windows = Http2Windows::read(self.reader, self.label)?;
         let mut builder = HttpClient::builder()
             .dns_resolver(self.dns.clone())
             .retry(reqwest::retry::never())
             .http2_initial_stream_window_size(windows.stream)
             .http2_initial_connection_window_size(windows.connection);
-        let timeout = ConfiguredDeadline::timeout(self.entries)
+        let timeout = ConfiguredDeadline::timeout(self.reader)
             .change_context(HttpClientConfigError::InvalidTimeout { label: self.label })?;
         match (deadline, timeout) {
             (RequestDeadline::WholeExchange, Some(timeout)) => {
@@ -281,7 +284,7 @@ impl<'a> HttpClientConfig<'a> {
             (RequestDeadline::WholeExchange, None) | (RequestDeadline::CallerBound, _) => {}
         }
 
-        let tls = RustlsClientConfigProvider::new(self.entries, self.policy)
+        let tls = RustlsClientConfigProvider::new(self.reader, self.policy)
             .build_with_default_roots()
             .change_context(HttpClientConfigError::Tls { label: self.label })?;
         let mut tls = (*tls).clone();
@@ -298,12 +301,34 @@ impl<'a> HttpClientConfig<'a> {
 )]
 mod tests {
     use meticulous::ResultExt as _;
+    use nervix_connector_declarations::{ClientConfigSchema, ClientConfigValue, ConnectorKind};
     use nervix_dns::{DnsConfiguration, DnsConfigurationError};
     use nervix_models::ClientConfigEntry;
     use nervix_primitives::{net::TcpListener, sync::StdArc};
     use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _};
 
     use super::*;
+
+    const TEST_PROXY: ClientConfigKey =
+        ClientConfigKey::optional("proxy", ClientConfigValue::Url(&["http", "https"]));
+
+    const TEST_HTTP_SCHEMA: ClientConfigSchema = ClientConfigSchema::new(
+        &[
+            ClientConfigKey::HTTP2_CONNECTION_WINDOW,
+            ClientConfigKey::HTTP2_STREAM_WINDOW,
+            TEST_PROXY,
+            ClientConfigKey::TIMEOUT,
+            ClientConfigKey::TLS_CA,
+            ClientConfigKey::TLS_CERT,
+            ClientConfigKey::TLS_KEY,
+        ],
+        &[],
+        &[],
+    );
+
+    fn http_reader(entries: &[ClientConfigEntry]) -> ClientConfigReader<'_> {
+        ClientConfigReader::new(ConnectorKind::Http, TEST_HTTP_SCHEMA, entries)
+    }
 
     fn entry(key: &str, value: &str) -> ClientConfigEntry {
         ClientConfigEntry {
@@ -343,7 +368,7 @@ mod tests {
     #[test]
     fn a_clients_http2_windows_are_its_keys_or_their_declared_defaults() {
         assert_eq!(
-            Http2Windows::read(&[], "http").expect("the declared defaults"),
+            Http2Windows::read(http_reader(&[]), "http").expect("the declared defaults"),
             Http2Windows {
                 stream: 2 * 1024 * 1024,
                 connection: 5 * 1024 * 1024,
@@ -354,7 +379,7 @@ mod tests {
             entry("http2_connection_window_bytes", "1048576"),
         ];
         assert_eq!(
-            Http2Windows::read(&written, "http").expect("written windows"),
+            Http2Windows::read(http_reader(&written), "http").expect("written windows"),
             Http2Windows {
                 stream: 65_535,
                 connection: 1_048_576,
@@ -364,7 +389,8 @@ mod tests {
             ("http2_stream_window_bytes", "0"),
             ("http2_connection_window_bytes", "2147483648"),
         ] {
-            let refused = Http2Windows::read(&[entry(key, value)], "http")
+            let entries = [entry(key, value)];
+            let refused = Http2Windows::read(http_reader(&entries), "http")
                 .expect_err("a window outside the protocol's range");
             assert!(matches!(
                 refused.current_context(),
@@ -391,9 +417,10 @@ mod tests {
               close\r\n\r\n",
         ));
         let entries = [entry("timeout_ms", "5000")];
-        let client = HttpClientConfig::new(&entries, "HTTP", &dns, &Default::default())
-            .build()
-            .expect("a client with a timeout builds");
+        let client =
+            HttpClientConfig::new(http_reader(&entries), "HTTP", &dns, &Default::default())
+                .build()
+                .expect("a client with a timeout builds");
         let response = client
             .get(format!("http://{origin}/events"))
             .send()
@@ -425,9 +452,11 @@ mod tests {
             entry("timeout_ms", "5000"),
             entry("proxy", &format!("http://scenario:p%40ss@{proxy}")),
         ];
-        let client = HttpClientConfig::new(&entries, "HTTP", &dns, &Default::default())
-            .build()
-            .expect("a client with a declared proxy builds");
+        let client =
+            HttpClientConfig::new(http_reader(&entries), "HTTP", &dns, &Default::default())
+                .with_proxy(&TEST_PROXY)
+                .build()
+                .expect("a client with a declared proxy builds");
         // Only the proxy can resolve the target's name, so the answer proves the request went
         // through it.
         let response = client
@@ -466,10 +495,12 @@ mod tests {
             "proxy",
             "https://egress%20user:se%3Acret@proxy.internal:3128",
         )];
-        let proxy = HttpClientConfig::new(&declared, "HTTP", &dns, &Default::default())
-            .proxy()
-            .expect("an https proxy URL is valid")
-            .expect("the client declares a proxy");
+        let proxy =
+            HttpClientConfig::new(http_reader(&declared), "HTTP", &dns, &Default::default())
+                .with_proxy(&TEST_PROXY)
+                .proxy()
+                .expect("an https proxy URL is valid")
+                .expect("the client declares a proxy");
         assert_eq!(proxy.address().as_str(), "https://proxy.internal:3128/");
         assert_eq!(
             proxy.authorization(),
@@ -488,10 +519,12 @@ mod tests {
         );
 
         let user_only = [entry("proxy", "http://reader@proxy.internal")];
-        let user_only = HttpClientConfig::new(&user_only, "HTTP", &dns, &Default::default())
-            .proxy()
-            .expect("a proxy URL with a user is valid")
-            .expect("the client declares a proxy");
+        let user_only =
+            HttpClientConfig::new(http_reader(&user_only), "HTTP", &dns, &Default::default())
+                .with_proxy(&TEST_PROXY)
+                .proxy()
+                .expect("a proxy URL with a user is valid")
+                .expect("the client declares a proxy");
         assert_eq!(
             user_only.authorization(),
             Some(
@@ -504,14 +537,17 @@ mod tests {
         );
 
         let anonymous = [entry("proxy", "http://proxy.internal:3128")];
-        let anonymous = HttpClientConfig::new(&anonymous, "HTTP", &dns, &Default::default())
-            .proxy()
-            .expect("a proxy URL without credentials is valid")
-            .expect("the client declares a proxy");
+        let anonymous =
+            HttpClientConfig::new(http_reader(&anonymous), "HTTP", &dns, &Default::default())
+                .with_proxy(&TEST_PROXY)
+                .proxy()
+                .expect("a proxy URL without credentials is valid")
+                .expect("the client declares a proxy");
         assert_eq!(anonymous.authorization(), None);
 
         assert!(
-            HttpClientConfig::new(&[], "HTTP", &dns, &Default::default())
+            HttpClientConfig::new(http_reader(&[]), "HTTP", &dns, &Default::default())
+                .with_proxy(&TEST_PROXY)
                 .proxy()
                 .expect("no proxy is valid")
                 .is_none()
@@ -522,9 +558,11 @@ mod tests {
             "file:///proxy",
         ] {
             let declared = [entry("proxy", invalid)];
-            let refusal = HttpClientConfig::new(&declared, "HTTP", &dns, &Default::default())
-                .proxy()
-                .expect_err("only an http or https URL with a host names a proxy");
+            let refusal =
+                HttpClientConfig::new(http_reader(&declared), "HTTP", &dns, &Default::default())
+                    .with_proxy(&TEST_PROXY)
+                    .proxy()
+                    .expect_err("only an http or https URL with a host names a proxy");
             assert!(matches!(
                 refusal.current_context(),
                 HttpClientConfigError::InvalidProxy { label: "HTTP" }
@@ -637,9 +675,10 @@ mod tests {
             entry("timeout_ms", "5000"),
             entry("tls_ca_file", &endpoint.ca.to_string_lossy()),
         ];
-        let client = HttpClientConfig::new(&entries, "HTTP", &dns, &Default::default())
-            .build()
-            .assured("a client that trusts the endpoint's authority builds");
+        let client =
+            HttpClientConfig::new(http_reader(&entries), "HTTP", &dns, &Default::default())
+                .build()
+                .assured("a client that trusts the endpoint's authority builds");
 
         let outcome = client.get(format!("https://{address}/events")).send().await;
         let refused = outcome.is_err();
@@ -666,11 +705,12 @@ mod tests {
             nervix_dns::DnsSettings::default(),
         )
         .await?;
+        let valid_entries = [ClientConfigEntry {
+            key: "timeout_ms".to_string(),
+            value: "250".to_string(),
+        }];
         let client = HttpClientConfig::new(
-            &[ClientConfigEntry {
-                key: "timeout_ms".to_string(),
-                value: "250".to_string(),
-            }],
+            http_reader(&valid_entries),
             "HTTP",
             &dns,
             &Default::default(),
@@ -678,11 +718,12 @@ mod tests {
         .build();
         assert!(client.is_ok());
 
+        let invalid_entries = [ClientConfigEntry {
+            key: "timeout_ms".to_string(),
+            value: "oops".to_string(),
+        }];
         let err = HttpClientConfig::new(
-            &[ClientConfigEntry {
-                key: "timeout_ms".to_string(),
-                value: "oops".to_string(),
-            }],
+            http_reader(&invalid_entries),
             "HTTP",
             &dns,
             &Default::default(),
@@ -704,7 +745,7 @@ mod tests {
             )
             .await?;
             let entries = [entry("timeout_ms", "5000")];
-            HttpClientConfig::new(&entries, "HTTP", &dns, &Default::default())
+            HttpClientConfig::new(http_reader(&entries), "HTTP", &dns, &Default::default())
                 .build()
                 .expect("the bundled roots suffice when native roots are empty");
             return Ok(());
@@ -759,7 +800,7 @@ mod tests {
         )
         .expect("the malformed CA fixture is writable");
         let entries = [entry("tls_ca_file", &ca.to_string_lossy())];
-        let error = HttpClientConfig::new(&entries, "HTTP", &dns, &Default::default())
+        let error = HttpClientConfig::new(http_reader(&entries), "HTTP", &dns, &Default::default())
             .build()
             .expect_err("a malformed trust anchor must refuse the client");
         let cause = error
@@ -800,7 +841,7 @@ mod tests {
             key: "tls_ca_file".to_string(),
             value: invalid.clone(),
         }];
-        let ca = HttpClientConfig::new(&ca_entries, "HTTP", &dns, &Default::default())
+        let ca = HttpClientConfig::new(http_reader(&ca_entries), "HTTP", &dns, &Default::default())
             .build()
             .expect_err("an invalid CA certificate must fail");
         assert!(matches!(
@@ -818,9 +859,14 @@ mod tests {
                 value: invalid,
             },
         ];
-        let identity = HttpClientConfig::new(&identity_entries, "HTTP", &dns, &Default::default())
-            .build()
-            .expect_err("an invalid client identity must fail");
+        let identity = HttpClientConfig::new(
+            http_reader(&identity_entries),
+            "HTTP",
+            &dns,
+            &Default::default(),
+        )
+        .build()
+        .expect_err("an invalid client identity must fail");
         assert!(matches!(
             identity.current_context(),
             HttpClientConfigError::Tls { label: "HTTP" }
