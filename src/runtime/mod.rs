@@ -404,6 +404,7 @@ mod remote_unit_watch;
 mod reorderer;
 mod reorderer_state;
 mod replicated_branch_state;
+mod required_wait_queue;
 mod resources;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -483,9 +484,9 @@ use branch_lru_state::{
     BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
 };
 use branch_runtime::{
-    BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedBatchWaitContext,
-    MaterializedDomainHandles, PendingMaterializedBatch, RouteStop, branch_lru_placement,
-    flush_branch_junction, persist_branch_lru_snapshot, publish_branch_lru_snapshot,
+    BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedDomainHandles,
+    PendingMaterializedBatch, RouteStop, branch_lru_placement, flush_branch_junction,
+    persist_branch_lru_snapshot, publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
 #[cfg(test)]

@@ -1,12 +1,15 @@
-//! Exact comparison of two `DECIMAL` operands of any digits.
+//! Exact calculation with `DECIMAL` operands of any digits.
 //!
 //! Layer: engines and infrastructure.
 //!
-//! - **Owns.** The kernel `=`, `!=`, `<`, `<=`, `>`, `>=` and `IS [NOT] DISTINCT FROM` run on two
-//!   decimal operands, each a column or a scalar of either width and any precision and scale, and
-//!   the members of an `IN` set moved to the digits of the operand it tests.
+//! - **Owns.** The two widths a kernel reads a decimal operand in and the digits its values are
+//!   declared with; the kernel `=`, `!=`, `<`, `<=`, `>`, `>=` and `IS [NOT] DISTINCT FROM` run on
+//!   two decimal operands, each a column or a scalar of any precision and scale; the members of an
+//!   `IN` set moved to the digits of the operand it tests; and, in its submodules, arithmetic
+//!   between two decimals and the functions of one decimal that keep its type.
 //! - **Depends on.** `nervix-decimal`, which alone decides how two decimals of different digits
-//!   compare and how a value moves to other digits, and Arrow's decimal arrays.
+//!   compare and combine and how a value moves to other digits, the checked lanes and the operators
+//!   of the numeric kernels, and Arrow's decimal arrays.
 //! - **Must not know.** Registers, programs, the compiler or anything outside the VM.
 //!
 //! Arrow's own comparison kernels refuse two decimals of different digits, and compare two of the
@@ -26,131 +29,147 @@
 
 use std::cmp::Ordering;
 
-use arrow_array::{Array, BooleanArray, Decimal128Array, Decimal256Array};
+use arrow_array::{
+    Array, BooleanArray, Decimal128Array, Decimal256Array, PrimitiveArray,
+    types::DecimalType as ArrowDecimal,
+};
 use arrow_buffer::{BooleanBuffer, NullBuffer};
-use nervix_models::{DecimalScaleComparison, DecimalType, DecimalValue, i256};
+use meticulous::OptionExt as _;
+use nervix_models::{DecimalDigits, DecimalScaleComparison, DecimalType, DecimalValue, i256};
 
-use crate::{batch::TypedArray, operand::Operand, program::BinaryOp, semantics::Equality};
+use crate::{batch::TypedArray, numeric::Comparison, operand::Operand, semantics::Equality};
 
-/// One decimal operand of a comparison: a column or a scalar of either width, with its scale.
+mod arithmetic;
+mod rounding;
+
+pub(crate) use rounding::{absolute_value, negation, rounded, rounded_to_digits, sign};
+
+/// One decimal operand of a kernel: a column or a scalar of either width.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum DecimalOperand<'a> {
     /// Up to 38 digits, held in 128 bits.
-    Narrow {
-        values: Operand<'a, Decimal128Array>,
-        scale: u8,
-    },
+    Narrow(Operand<'a, Decimal128Array>),
     /// 39 to 76 digits, held in 256 bits.
-    Wide {
-        values: Operand<'a, Decimal256Array>,
-        scale: u8,
-    },
+    Wide(Operand<'a, Decimal256Array>),
 }
 
 impl DecimalOperand<'_> {
+    /// The digits the operand's values are declared with.
+    pub(crate) fn digits(self) -> DecimalDigits {
+        match self {
+            Self::Narrow(values) => column_digits(values.array()),
+            Self::Wide(values) => column_digits(values.array()),
+        }
+    }
+
+    /// Whether the value at `row`, which is present, is zero.
+    pub(crate) fn is_zero(self, row: usize) -> bool {
+        match self {
+            Self::Narrow(values) => values.array().value(values.index(row)) == 0,
+            Self::Wide(values) => values.array().value(values.index(row)) == i256::ZERO,
+        }
+    }
+
     fn is_null(self, row: usize) -> bool {
         match self {
-            Self::Narrow { values, .. } => values.is_null(row),
-            Self::Wide { values, .. } => values.is_null(row),
+            Self::Narrow(values) => values.is_null(row),
+            Self::Wide(values) => values.is_null(row),
         }
     }
 
     fn validity(self, rows: usize) -> BooleanBuffer {
         match self {
-            Self::Narrow { values, .. } => values.validity(rows),
-            Self::Wide { values, .. } => values.validity(rows),
+            Self::Narrow(values) => values.validity(rows),
+            Self::Wide(values) => values.validity(rows),
         }
     }
 
     /// The unscaled value at `row`, widened to 256 bits.
     fn wide_value(self, row: usize) -> i256 {
         match self {
-            Self::Narrow { values, .. } => i256::from_i128(values.array().value(values.index(row))),
-            Self::Wide { values, .. } => values.array().value(values.index(row)),
-        }
-    }
-
-    const fn scale(self) -> u8 {
-        match self {
-            Self::Narrow { scale, .. } | Self::Wide { scale, .. } => scale,
+            Self::Narrow(values) => i256::from_i128(values.array().value(values.index(row))),
+            Self::Wide(values) => values.array().value(values.index(row)),
         }
     }
 }
 
-/// How the numbers `left` and `right` hold at `row` compare, both present there. `scales` is the
-/// comparison of the two operands' scales.
-fn ordering_at(
+/// The digits the values of a decimal column are declared with.
+pub(crate) fn column_digits<T: ArrowDecimal>(values: &PrimitiveArray<T>) -> DecimalDigits {
+    DecimalType::of_arrow(values.data_type())
+        .verified("the VM accepts decimal columns only with valid precision and scale")
+        .digits()
+}
+
+/// Two decimal operands of one batch, compared row by row by the numbers they hold.
+struct ComparedOperands<'a> {
+    left: DecimalOperand<'a>,
+    right: DecimalOperand<'a>,
+    /// What brings the scales of the two together.
     scales: DecimalScaleComparison,
-    left: DecimalOperand<'_>,
-    right: DecimalOperand<'_>,
-    row: usize,
-) -> Ordering {
-    match (left, right) {
-        (
-            DecimalOperand::Narrow {
-                values: left_values,
-                ..
-            },
-            DecimalOperand::Narrow {
-                values: right_values,
-                ..
-            },
-        ) => scales.compare_i128(
-            left_values.array().value(left_values.index(row)),
-            right_values.array().value(right_values.index(row)),
-        ),
-        _ => scales.compare(left.wide_value(row), right.wide_value(row)),
+    rows: usize,
+}
+
+impl ComparedOperands<'_> {
+    /// How the two numbers at `row` compare, both present there.
+    fn ordering(&self, row: usize) -> Ordering {
+        match (self.left, self.right) {
+            (DecimalOperand::Narrow(left), DecimalOperand::Narrow(right)) => {
+                self.scales.compare_i128(
+                    left.array().value(left.index(row)),
+                    right.array().value(right.index(row)),
+                )
+            }
+            _ => self
+                .scales
+                .compare(self.left.wide_value(row), self.right.wide_value(row)),
+        }
+    }
+
+    /// Whether the rows hold equal numbers, where two nulls are equal and a null and a value are
+    /// not.
+    fn evaluate_equality(&self, equality: Equality) -> BooleanArray {
+        let values = BooleanBuffer::collect_bool(self.rows, |row| {
+            let equal = match (self.left.is_null(row), self.right.is_null(row)) {
+                (true, true) => true,
+                (false, false) => self.ordering(row) == Ordering::Equal,
+                (true, false) | (false, true) => false,
+            };
+            equality.answer(equal)
+        });
+        BooleanArray::new(values, None)
+    }
+
+    /// Whether `holds` is true of how the numbers of each row compare, and null where either is.
+    fn evaluate_order(&self, holds: impl Fn(Ordering) -> bool) -> BooleanArray {
+        let validity = &self.left.validity(self.rows) & &self.right.validity(self.rows);
+        let values = BooleanBuffer::collect_bool(self.rows, |row| {
+            validity.value(row) && holds(self.ordering(row))
+        });
+        BooleanArray::new(values, Some(NullBuffer::new(validity)))
     }
 }
 
-/// Compares `left` with `right` over `rows` rows under `op`, one of the comparison operators.
-///
-/// `None` for an arithmetic or boolean operator, which no decimal takes: the compiler refuses
-/// both before a program runs.
+/// Compares `left` with `right` over `rows` rows.
 pub(crate) fn compare(
     left: DecimalOperand<'_>,
     right: DecimalOperand<'_>,
-    op: BinaryOp,
+    comparison: Comparison,
     rows: usize,
-) -> Option<BooleanArray> {
-    let scales = DecimalScaleComparison::new(left.scale(), right.scale());
-    if let Some(equality) = op.equality() {
-        // Null-safe: two nulls are equal, a null and a value unequal.
-        let values = BooleanBuffer::collect_bool(rows, |row| {
-            let equal = match (left.is_null(row), right.is_null(row)) {
-                (true, true) => true,
-                (false, false) => ordering_at(scales, left, right, row) == Ordering::Equal,
-                (true, false) | (false, true) => false,
-            };
-            match equality {
-                Equality::Equal => equal,
-                Equality::Unequal => !equal,
-            }
-        });
-        return Some(BooleanArray::new(values, None));
-    }
-    let holds: fn(Ordering) -> bool = match op {
-        BinaryOp::Gt => Ordering::is_gt,
-        BinaryOp::Lt => Ordering::is_lt,
-        BinaryOp::GtEq => Ordering::is_ge,
-        BinaryOp::LtEq => Ordering::is_le,
-        BinaryOp::Add
-        | BinaryOp::Sub
-        | BinaryOp::Mul
-        | BinaryOp::Div
-        | BinaryOp::Rem
-        | BinaryOp::And
-        | BinaryOp::Or
-        | BinaryOp::Eq
-        | BinaryOp::NotEq
-        | BinaryOp::IsDistinctFrom
-        | BinaryOp::IsNotDistinctFrom => return None,
+) -> BooleanArray {
+    let operands = ComparedOperands {
+        left,
+        right,
+        scales: DecimalScaleComparison::new(left.digits().scale(), right.digits().scale()),
+        rows,
     };
-    let validity = &left.validity(rows) & &right.validity(rows);
-    let values = BooleanBuffer::collect_bool(rows, |row| {
-        validity.value(row) && holds(ordering_at(scales, left, right, row))
-    });
-    Some(BooleanArray::new(values, Some(NullBuffer::new(validity))))
+    match comparison {
+        Comparison::Eq => operands.evaluate_equality(Equality::Equal),
+        Comparison::NotEq => operands.evaluate_equality(Equality::Unequal),
+        Comparison::Lt => operands.evaluate_order(Ordering::is_lt),
+        Comparison::LtEq => operands.evaluate_order(Ordering::is_le),
+        Comparison::Gt => operands.evaluate_order(Ordering::is_gt),
+        Comparison::GtEq => operands.evaluate_order(Ordering::is_ge),
+    }
 }
 
 /// The members of an `IN` set of decimals, each moved to `operand`'s digits: the unscaled values,

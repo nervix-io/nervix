@@ -36,6 +36,8 @@ pub(in crate::runtime) struct EmitterCut {
     /// The records the emitter had neither delivered nor failed: those it buffered, gave up or
     /// staged for a commit, and those whose failure the teardown kept from its error arms.
     pub(in crate::runtime) undelivered: u64,
+    /// The batches the emitter retained on `REQUIRED WAIT` for missing materialized state.
+    pub(in crate::runtime) required_wait: u64,
     /// The batches the emitter had taken from its relays and not buffered yet, and those one of
     /// its error arms had not finished with.
     pub(in crate::runtime) in_hand: u64,
@@ -51,6 +53,11 @@ impl EmitterCut {
             emitter.clone(),
             StopCutKind::EmitterUndelivered,
             self.undelivered,
+        );
+        cuts.add(
+            emitter.clone(),
+            StopCutKind::RequiredWaitMessages,
+            self.required_wait,
         );
         cuts.add(emitter.clone(), StopCutKind::NodeBatches, self.in_hand);
         cuts.add(
@@ -180,8 +187,10 @@ impl EmitterTaskLoop<'_> {
             .in_hand
             .checked_add(collected)
             .assured("every batch counted here is one this node holds in memory");
+        let required_wait: u64 = self.required_wait.len().arch_into();
         self.context.cut_report.answer(EmitterCut {
             undelivered,
+            required_wait,
             in_hand,
             on_the_wire: self.state.attempt_cut,
         });
