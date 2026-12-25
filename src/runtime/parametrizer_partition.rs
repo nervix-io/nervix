@@ -16,6 +16,7 @@
 
 use std::{collections::BTreeSet, num::NonZeroUsize};
 
+mod confirmation;
 #[cfg(test)]
 pub(super) mod follower_tests;
 mod followers;
@@ -30,6 +31,7 @@ mod owned_view_tests;
 #[cfg(test)]
 mod paused_takeover_tests;
 mod planned_move;
+mod prior_claims;
 mod publication;
 mod requests;
 mod service_restore;
@@ -42,7 +44,7 @@ mod transition;
 #[cfg(all(test, feature = "shuttle"))]
 mod transition_shuttle_tests;
 #[cfg(test)]
-mod transition_tests;
+pub(super) mod transition_tests;
 mod walk;
 
 use arch_into::ArchInto as _;
@@ -73,7 +75,14 @@ pub(super) use planned_move::{PartitionMove, PartitionMoveWait};
 pub(super) use table::{BranchTable, BranchTableEntry, BranchTableView};
 pub(super) use walk::{BranchWalk, WalkedBranch};
 
-use self::{followers::PartitionFollowers, transition::OwnerTransition};
+use self::{
+    confirmation::TableConfirmation, followers::PartitionFollowers, transition::OwnerTransition,
+};
+pub(super) use self::{
+    confirmation::{FollowedTables, UnitTables},
+    prior_claims::{PriorClaim, TableAtRead, TableBeforeRead},
+    transition::{AnnouncedTable, KeyInUse},
+};
 use super::{
     BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle,
     OwnershipHandoffFreezeState, PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
@@ -714,6 +723,10 @@ impl ParametrizerPartition {
 pub(super) struct ParametrizerPartitionService {
     pub(super) subject: BranchPartitionSubject,
     scheduled_owner: ClusterNodeName,
+    /// Whether this node decides the partition, rather than follow its scheduled owner.
+    decides_here: bool,
+    /// What a follower's node asked the owner about the table it follows.
+    confirmation: TableConfirmation,
     partitioning: RelayPartitioning,
     generation: u64,
     /// This partition's turn to take keys over from other partitions: one place request, or one
@@ -756,6 +769,8 @@ impl ParametrizerPartitionService {
         Arc::new(Self {
             subject,
             scheduled_owner,
+            decides_here: owner.is_some(),
+            confirmation: TableConfirmation::new(),
             partitioning,
             generation,
             claims: Mutex::new(()),
@@ -865,7 +880,7 @@ impl ParametrizerPartitionService {
         let leads_on = self.view.load().version == publication.follows
             && owner.table.version == publication.version;
         if leads_on {
-            self.show(BranchTableView::of_table(
+            self.replace_view(BranchTableView::of_table(
                 &owner.table,
                 self.scheduled_owner.clone(),
             ));
@@ -915,21 +930,23 @@ impl ParametrizerPartitionService {
         });
     }
 
-    /// Makes `view` this node's view, unless the node already follows a later table of its owner.
-    fn show(&self, view: BranchTableView) {
+    /// Put the complete table `view` in the place of this node's view, unless that is a later one
+    /// of the same owner. Returns whether it did. The caller announces the view.
+    fn replace_view(&self, view: BranchTableView) -> bool {
         let view = StdArc::new(view);
+        let taken = std::cell::Cell::new(true);
         self.view.rcu(|current| {
-            if current.owner == view.owner && current.version > view.version {
+            // As for a change, the answer must describe the final attempt.
+            taken.set(current.owner != view.owner || current.version <= view.version);
+            if !taken.get() {
                 current.clone()
-            } else {
+            } else if self.decides_here {
                 view.clone()
+            } else {
+                StdArc::new(BranchTableView::clone(&view).read_beside(current))
             }
         });
-    }
-
-    fn replace_view(&self, view: BranchTableView) {
-        self.show(view);
-        self.announce_view();
+        taken.get()
     }
 
     /// Bring the view of the owner's own node to the owner's table after the view missed a change.
@@ -950,6 +967,7 @@ impl ParametrizerPartitionService {
             &owner.table,
             self.scheduled_owner.clone(),
         ));
+        self.announce_view();
         self.count_created(created);
     }
 }
@@ -1120,12 +1138,7 @@ impl Runtime {
         // A shrink keeps the previous count's extra units scheduled until their processor
         // state has moved. Their owner views still name live incarnations before a new
         // partition claims them; omitting those views would authorize an early removal.
-        let units = transition
-            .current
-            .units()
-            .into_iter()
-            .chain(transition.previous.units())
-            .collect::<BTreeSet<_>>();
+        let units = transition.units();
         if units.is_empty() {
             return None;
         }
@@ -1529,10 +1542,11 @@ impl Runtime {
         service: &ParametrizerPartitionService,
     ) -> error_stack::Result<(), BranchOwnershipError> {
         let owner = self.branch_partition_owner(&service.subject)?;
-        let view = self
+        let question = service.confirmation.begin_question();
+        let table = self
             .fetch_branch_partition_view(&service.subject, owner, None)
             .await?;
-        service.replace_view(view);
+        service.take_read_table(&table, question);
         Ok(())
     }
 
@@ -1564,9 +1578,19 @@ impl Runtime {
                 self.answer_branch_table_page(&request)
                     .map_err(BranchOwnershipError::Refused)
             } else {
-                dispatcher
-                    .request(&owner, request)
-                    .await
+                let answered = match expected_version {
+                    // The owner told this node to take exactly this table. The connection that a
+                    // node had before it was out of reach fails its first page, and another one
+                    // carries it.
+                    Some(_) => {
+                        dispatcher
+                            .retry::<BranchTablePageRequest>(&owner)
+                            .until_answered(|| dispatcher.request(&owner, request.clone()))
+                            .await
+                    }
+                    None => dispatcher.request(&owner, request).await,
+                };
+                answered
                     .change_context(BranchOwnershipError::Request)?
                     .result
                     .map_err(BranchOwnershipError::from)
@@ -2277,17 +2301,16 @@ impl TestBranchPartition {
     }
 
     /// Replaces this node's view with the owner's complete table holding `branches` at
-    /// `version`, the way a follower installs the owner's table after it joins.
+    /// `version`, the way a node takes the table that it reads for a branch it lacks.
     pub(super) fn replace(
         &self,
         version: u64,
         branches: impl IntoIterator<Item = (BranchKey, u64)>,
     ) {
-        self.service.replace_view(test_table_view(
-            self.service.scheduled_owner.clone(),
-            version,
-            branches,
-        ));
+        let question = self.service.confirmation.begin_question();
+        let owner = self.service.scheduled_owner.clone();
+        self.service
+            .take_read_table(&test_table_view(owner, version, branches), question);
     }
 
     /// Places `key` in the partition this node owns, as its owner does for a first record of the
@@ -2374,32 +2397,13 @@ impl Runtime {
         unit: Unit,
         owner: ClusterNodeName,
     ) -> TestBranchPartition {
-        let subject = BranchPartitionSubject {
-            domain: domain.clone(),
-            parametrizer: parametrizer.clone(),
+        self.install_test_owned_branch_partition_of_epoch(
+            domain,
+            parametrizer,
             unit,
-            epoch: PartitionEpochNumber::FIRST,
-        };
-        let registry = ParametrizerPartition::new(
-            subject.clone(),
-            NonZeroUsize::new(64).expect("64 is positive"),
-            std::time::Duration::from_secs(3600),
-            Vec::new(),
-            tenant_order(),
-            nervix_models::CheckpointLineage::new(1).into(),
-        );
-        let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
-        let service = ParametrizerPartitionService::new(
-            subject,
-            Some(registry),
+            PartitionEpochNumber::FIRST,
             owner,
-            RelayPartitioning::Whole,
-            tenant_order(),
-            1,
-            freeze,
-        );
-        self.install_partition_service(&service);
-        TestBranchPartition { service }
+        )
     }
 
     /// Installs the service of `parametrizer`'s partition `unit` in `domain` on this node before
@@ -2437,10 +2441,21 @@ impl Runtime {
             unit,
             epoch,
         };
+        self.install_test_partition_service(subject, None, owner)
+    }
+
+    /// Installs the service of the partition `subject`, which `owner` decides, with the `registry`
+    /// it decides by when that is this node.
+    fn install_test_partition_service(
+        &self,
+        subject: BranchPartitionSubject,
+        registry: Option<ParametrizerPartition>,
+        owner: ClusterNodeName,
+    ) -> TestBranchPartition {
         let freeze = OwnershipHandoffFreezeState::of_unit(self, partition_key(&subject));
         let service = ParametrizerPartitionService::new(
             subject,
-            None,
+            registry,
             owner,
             RelayPartitioning::Whole,
             tenant_order(),

@@ -17,6 +17,27 @@ use std::future::Future;
 
 use super::{followers::FollowerNews, *};
 
+impl BranchTableView {
+    /// This complete table, which the node read by itself while it held `held`, with what the node
+    /// knows of how each branch came in.
+    ///
+    /// A branch that `held` lacks came in while the node followed the table, or the node missed the
+    /// change that brought it. The owner knows which, and answers a node that missed one with its
+    /// own complete table, in which no branch counts as witnessed.
+    pub(super) fn read_beside(mut self, held: &Self) -> Self {
+        if held.owner != self.owner {
+            return self;
+        }
+        for (key, entry) in self.branches.iter_mut() {
+            entry.witnessed = match held.entry(key) {
+                Some(held) if held.incarnation == entry.incarnation => held.witnessed,
+                Some(_) | None => true,
+            };
+        }
+        self
+    }
+}
+
 impl ParametrizerPartitionService {
     /// Whether this node's view shows the table of `owner`.
     fn shows_table_of(&self, owner: &ParametrizerPartition) -> bool {
@@ -42,6 +63,30 @@ impl ParametrizerPartitionService {
         news: &impl FollowerNews,
     ) -> bool {
         !self.table_is_current(owner, news) || owner.reaches_followers_without_graphs(news)
+    }
+
+    /// Bring every follower `news` reaches to the table of `owner`, if one may be behind. No
+    /// decision calls for it: a follower can be back, or its node can run its first graphs, without
+    /// anybody asking the owner for a branch.
+    ///
+    /// The caller holds the owner's lock, as for [`Self::publish_table`].
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a follower that missed a branch-table revision gets the complete table when \
+                      it is back, or with the partition's next maintenance tick"
+        )
+    )]
+    pub(super) async fn tell_followers_behind(
+        &self,
+        owner: &mut ParametrizerPartition,
+        news: &impl FollowerNews,
+    ) -> Result<(), RemoteOperationFailure> {
+        if !self.owes_news(owner, news) {
+            return Ok(());
+        }
+        self.publish_table(owner, None, news).await
     }
 
     /// Whether every step of a claim that `owner` took is settled, so that the other partition may
@@ -81,13 +126,48 @@ impl ParametrizerPartitionService {
         if let Some(change) = change {
             self.publish_own(owner, change);
         }
-        if !self.shows_table_of(owner) {
-            // This view missed a decision whose registry could not be stored at the time. Followers
-            // read the complete table from this view, so it comes first.
-            news.store(owner)?;
-            self.replace_from_owner(owner);
-        }
+        self.show_table_of(owner, news)?;
         owner.tell_followers(change, news).await
+    }
+
+    /// Bring this node's view to the table of `owner` if it missed a decision, one whose registry
+    /// could not be stored at the time. Followers read the complete table from this view, so it
+    /// comes before them.
+    fn show_table_of(
+        &self,
+        owner: &mut ParametrizerPartition,
+        news: &impl FollowerNews,
+    ) -> Result<(), RemoteOperationFailure> {
+        if self.shows_table_of(owner) {
+            return Ok(());
+        }
+        news.store(owner)?;
+        self.replace_from_owner(owner);
+        Ok(())
+    }
+
+    /// Answer `follower`, which holds `held` and asks whether that is still the table of `owner`,
+    /// once it holds the present one.
+    ///
+    /// The caller holds the owner's lock, so no decision comes between the answer and the table it
+    /// confirms.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a follower asks once for each time its node restored branches that this \
+                      table decides about"
+        )
+    )]
+    pub(super) async fn confirm_table(
+        &self,
+        owner: &mut ParametrizerPartition,
+        follower: &ClusterNodeName,
+        held: HeldBranchTable,
+        news: &impl FollowerNews,
+    ) -> Result<(), RemoteOperationFailure> {
+        self.show_table_of(owner, news)?;
+        owner.confirm_follower(follower, held, news).await
     }
 
     /// Take `news` of the partition's owner, which `peer` sent, into this node's view. `fetch`
@@ -127,8 +207,18 @@ impl ParametrizerPartitionService {
         }
     }
 
+    /// Take `table`, a complete table of the owner that this node began to read by itself after
+    /// `question` was asked, unless the view is a later one of the same owner.
+    pub(super) fn take_read_table(&self, table: &BranchTableView, question: u64) {
+        if self.replace_view(table.clone()) {
+            // Whoever the announcement wakes may go by the table at once.
+            self.confirmation.table_read(question);
+        }
+        self.announce_view();
+    }
+
     /// The revision of the scheduled owner's table this node holds, if it holds one.
-    fn held_table(&self) -> HeldBranchTable {
+    pub(super) fn held_table(&self) -> HeldBranchTable {
         HeldBranchTable {
             version: self.followed_view().map(|view| view.version),
         }
@@ -145,6 +235,9 @@ impl ParametrizerPartitionService {
     /// longer waits for the table it asked for, while this node may still be fetching it. By the
     /// time it arrives the owner may have brought this node further, and counts on that. The fetch
     /// starts over then, and fails if the owner has moved past the table it asked for.
+    ///
+    /// The table answers every question asked before the fetch began, and nobody is told of the
+    /// table before that.
     async fn install_table<Fetched>(
         &self,
         fetch: impl Fn() -> Fetched,
@@ -155,10 +248,12 @@ impl ParametrizerPartitionService {
         loop {
             nervix_primitives::task::consume_budget().await;
             let replaced = self.view.load_full();
+            let question = self.confirmation.begin_question();
             let table = StdArc::new(fetch().await?);
             let version = table.version;
             let found = self.view.compare_and_swap(&replaced, table);
             if StdArc::ptr_eq(&found, &replaced) {
+                self.confirmation.owner_answered(question);
                 self.announce_view();
                 return Ok(HeldBranchTable {
                     version: Some(version),

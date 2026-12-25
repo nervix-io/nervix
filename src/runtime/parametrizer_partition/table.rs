@@ -34,6 +34,21 @@ pub(in crate::runtime) struct BranchTableEntry {
     /// the branch. The branch stays here at least until then. Only an owner in a partition
     /// transition reads it.
     pub(super) pending_forget: Option<Unit>,
+    /// Whether this node was following the table as the branch came into it. One that came with a
+    /// complete table may have been in it for long. Only a follower's view reads this.
+    pub(super) witnessed: bool,
+}
+
+impl BranchTableEntry {
+    /// A branch that takes input, whose table says nothing else about it.
+    fn live(incarnation: u64) -> Self {
+        Self {
+            incarnation,
+            draining: false,
+            pending_forget: None,
+            witnessed: false,
+        }
+    }
 }
 
 /// The owner's immutable publication. Only the owner constructs its next value.
@@ -96,11 +111,8 @@ impl BranchTable {
         incarnation: u64,
         pending_forget: Option<Unit>,
     ) {
-        let entry = BranchTableEntry {
-            incarnation,
-            draining: false,
-            pending_forget,
-        };
+        let mut entry = BranchTableEntry::live(incarnation);
+        entry.pending_forget = pending_forget;
         let replaced = self.branches.insert(key, entry);
         self.uncount_draining(replaced);
     }
@@ -204,21 +216,21 @@ impl BranchTableView {
         let mut next = self.clone();
         for change in &publication.changes {
             let key = next.decoded(change.key.clone())?;
-            let running = BranchTableEntry {
-                incarnation: change.incarnation,
-                draining: false,
-                pending_forget: None,
-            };
             match change.kind {
                 BranchDecisionKind::Create => {
-                    next.branches.insert(key, running);
+                    let mut created = BranchTableEntry::live(change.incarnation);
+                    created.witnessed = true;
+                    next.branches.insert(key, created);
                 }
                 BranchDecisionKind::Keep => {
-                    // A kept branch takes the external origin of the key this change names.
-                    let kept = next.branches.replace(key, running)?;
-                    if kept.incarnation != change.incarnation {
+                    let held = next.entry(key.key())?;
+                    if held.incarnation != change.incarnation {
                         return None;
                     }
+                    // A kept branch takes the external origin of the key this change names.
+                    let mut kept = BranchTableEntry::live(change.incarnation);
+                    kept.witnessed = held.witnessed;
+                    next.branches.replace(key, kept);
                 }
                 BranchDecisionKind::Drain => {
                     let entry = next.branches.get_mut(key.key())?;
@@ -270,11 +282,8 @@ impl BranchTableView {
         let mut next = Self::empty(order);
         for held in entries {
             let key = next.decoded(held.key)?;
-            let entry = BranchTableEntry {
-                incarnation: held.incarnation,
-                draining: held.draining,
-                pending_forget: None,
-            };
+            let mut entry = BranchTableEntry::live(held.incarnation);
+            entry.draining = held.draining;
             next.branches.insert(key, entry);
         }
         next.version = version;
