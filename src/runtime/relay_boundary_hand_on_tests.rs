@@ -20,11 +20,11 @@ use nervix_models::{AckMode, ClusterNodeName, ParseAsType, RelayName};
 use nervix_primitives::time::timeout;
 
 use super::{
-    hand_on::{PartHandOn, RowsToHandOn},
+    hand_on::{PartHandOn, RowsToHandOn, ToldOwner},
     *,
 };
 use crate::{
-    runtime::test_fixtures::string_branch_key,
+    runtime::test_fixtures::{staying_unit, string_branch_key},
     runtime_ack::AckSet,
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -75,18 +75,16 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
     );
     let domain = domain("default");
     let faults = ConfiguredFaultInjection::default();
-    let (_owner_runs, owner_stop) = watch::channel(false);
+    let (_owner_orders, orders) = watch::channel(RelayOwnerOrder::Serve);
+    let tenure = staying_unit();
+    let told = ToldOwner {
+        orders: &orders,
+        tenure: &tenure,
+    };
 
     let first_of_a = RowsToHandOn::Batch(branch_batch("a"));
     let PartHandOn::Remote(first) = services
-        .hand_owner_batch_on(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            first_of_a,
-            &faults,
-            &owner_stop,
-        )
+        .hand_owner_batch_on(&domain, &relay, Unit::SINGLE, first_of_a, &faults, told)
         .await
         .part
     else {
@@ -96,28 +94,15 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
     let first_of_b = RowsToHandOn::Batch(branch_batch("b"));
     let other_branch = timeout(
         Duration::from_secs(1),
-        services.hand_owner_batch_on(
-            &domain,
-            &relay,
-            Unit::SINGLE,
-            first_of_b,
-            &faults,
-            &owner_stop,
-        ),
+        services.hand_owner_batch_on(&domain, &relay, Unit::SINGLE, first_of_b, &faults, told),
     )
     .await
     .expect("a batch of another branch is handed on while the first waits for its consumer");
     assert!(matches!(other_branch.part, PartHandOn::Remote(_)));
 
     let second_of_a = RowsToHandOn::Batch(branch_batch("a"));
-    let same_branch = services.hand_owner_batch_on(
-        &domain,
-        &relay,
-        Unit::SINGLE,
-        second_of_a,
-        &faults,
-        &owner_stop,
-    );
+    let same_branch =
+        services.hand_owner_batch_on(&domain, &relay, Unit::SINGLE, second_of_a, &faults, told);
     tokio::pin!(same_branch);
     assert!(
         timeout(Duration::from_secs(1), &mut same_branch)

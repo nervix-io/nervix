@@ -58,11 +58,11 @@ impl SendingNode {
             .into_iter()
             .flatten()
             .collect();
-        part.add(
-            &self.registry,
-            &receiver,
-            self.registry.records_return(ids[0]),
-        );
+        let records = self
+            .registry
+            .records_return(ids[0])
+            .expect("the delivery's records are out");
+        part.add(&self.registry, &receiver, records);
         UnansweredRows {
             registry: self.registry.clone(),
             ids,

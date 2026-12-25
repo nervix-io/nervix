@@ -327,8 +327,8 @@ async fn a_branch_an_expiry_stops_holds_its_input_while_its_sibling_takes_input(
         template: &template,
         domain_clock: &domain_clock,
         course: &course_that_runs_on(),
-        told_to_end: &CancellationToken::new(),
         stop: &stop,
+        tenure: &staying_unit(),
     };
     let input = batch_for(&runtime, &domain, &beta);
     let dispatched = dispatch_processor_node_input_beside_builds(
@@ -434,8 +434,8 @@ async fn a_batch_of_a_keys_next_lifetime_waits_while_the_branch_of_the_earlier_o
         template: &template,
         domain_clock: &domain_clock,
         course: &course,
-        told_to_end: &CancellationToken::new(),
         stop: &stop,
+        tenure: &staying_unit(),
     };
 
     let input = batch_for(&runtime, &domain, &acme);
@@ -1407,8 +1407,8 @@ mod shuttle_checks {
                     template: &template,
                     domain_clock: &domain_clock,
                     course: &course_that_runs_on(),
-                    told_to_end: &CancellationToken::new(),
                     stop: &stop,
+                    tenure: &staying_unit(),
                 };
                 let input = batch_for(&runtime, &domain, &beta);
                 let dispatched = dispatch_processor_node_input_beside_builds(
@@ -1543,8 +1543,8 @@ mod shuttle_checks {
                 template: &template,
                 domain_clock: &domain_clock,
                 course: &course_that_runs_on(),
-                told_to_end: &CancellationToken::new(),
                 stop: &stop,
+                tenure: &staying_unit(),
             },
             &mut instances,
             input.relay,

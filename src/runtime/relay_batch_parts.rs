@@ -59,21 +59,19 @@ struct UnansweredDelivery {
 }
 
 impl SentPart {
-    /// Adds the deliveries of the part's rows to `receiver` whose records `registry` stores and
-    /// `returns` wait for.
+    /// Adds a delivery of rows of the part to `receiver`, whose records `registry` stores and
+    /// `records` waits for.
     pub(super) fn add(
         &mut self,
         registry: &Arc<RemoteDispatchRegistry>,
         receiver: &ClusterNodeName,
-        returns: impl IntoIterator<Item = RecordsReturn>,
+        records: RecordsReturn,
     ) {
-        for records in returns {
-            self.deliveries.push(UnansweredDelivery {
-                receiver: receiver.clone(),
-                registry: registry.clone(),
-                records,
-            });
-        }
+        self.deliveries.push(UnansweredDelivery {
+            receiver: receiver.clone(),
+            registry: registry.clone(),
+            records,
+        });
     }
 
     /// Resolves once every row of the part was answered, or ended in another way, so that nothing

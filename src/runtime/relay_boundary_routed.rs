@@ -1,16 +1,19 @@
-//! Remote relay payload construction and consumer dispatch classification.
+//! A relay batch on its way from its owner to the runtime consumers on another node.
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Destination-specific relay envelopes and the acknowledgement meaning of routed input.
-//! - **Depends on.** Typed relay delivery, shared encoded batches and runtime consumer handles.
+//! - **Owns.** Destination-specific relay envelopes. Handing a batch another node's owner routed
+//!   here to this node's runtime consumers: its wait while a swap here replaces them, and what its
+//!   acknowledgements mean when none is left.
+//! - **Depends on.** Typed relay delivery, shared encoded batches, runtime consumer handles and the
+//!   relay's gates.
 //! - **Must not know.** Plexus text, placement policy, connector drivers or persistence.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(
         data_plane,
-        reason = "owns routed relay envelopes and dispatch classification"
+        reason = "owns routed relay envelopes and their delivery to this node's consumers"
     )
 )]
 #![cfg_attr(
@@ -103,34 +106,138 @@ impl RemoteRuntimeConsumer {
     }
 }
 
-/// How a batch reaches this node's runtime consumers of a relay, which decides what reaching no
-/// attached consumer here means.
-#[derive(Debug, Clone, Copy)]
-pub(in crate::runtime) enum RuntimeConsumerDispatch {
-    /// The relay owner fans out a batch of its own relay. Its remote consumers can take what no
-    /// local consumer does, and a relay that no attached consumer reads leaves nothing to wait for.
-    Owner,
-    /// The owner of the relay on another node routed the batch here, because its schedule places an
-    /// attached consumer of the relay on this node.
-    Routed,
-    /// The owner routed the batch here for attached consumers a drop destroyed on this node before
-    /// that owner applied the drop. Their share counts as done, as the share of every message they
-    /// held does, so the batch needs no attached consumer here.
-    RoutedToDroppedConsumers,
-}
-
-impl RuntimeConsumerDispatch {
-    /// Whether a batch that carries record acknowledgements must reach an attached consumer on this
-    /// node.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "retained relay handles route each admitted record and keep channel ordering and \
+                  fences"
+    )
+)]
+impl RelayBoundaryServices {
+    /// Hands a batch another node's owner of `unit` routed here to the runtime consumers this node
+    /// runs for it.
     ///
-    /// A routed batch that finds none was routed for a consumer that has since left the node, as
-    /// when a forced recovery moves it off a node the scheduler judged unavailable while the batch
-    /// was in flight. Nothing here can complete the work its acknowledgements stand for, so
-    /// completing them would report records no consumer processed.
-    pub(super) fn requires_local_attached_consumer(self) -> bool {
-        match self {
-            Self::Owner | Self::RoutedToDroppedConsumers => false,
-            Self::Routed => true,
+    /// While a swap here replaces one of them, the batch waits, and goes to whoever reads the relay
+    /// once the swap has ended: the replacement, or the former consumer where the swap failed. A
+    /// batch that carries record acknowledgements fails them when no attached consumer of the relay
+    /// runs here any more, so its source delivers it again along the owner's current routes rather
+    /// than committing a record no consumer processed.
+    pub(in crate::runtime) async fn dispatch_routed_message(
+        &self,
+        unit: Unit,
+        batch: &RelayRecordBatch,
+    ) -> RelayDispatchResult {
+        // A batch routed for a relay a drop removed here counts as done, as everything the
+        // relay's dropped consumers held does.
+        if self.is_dropped() {
+            return Ok(());
+        }
+        // A delivery into a single partition is refused while a swap here holds that partition's
+        // hand-on back. Waiting here can hold back the owner that sent it, and this gate closes
+        // before this node's own owners have handed on what they hold, so two nodes that swap at
+        // once could wait for each other. The relay's routed gate below closes after that.
+        let _unit_permit = if let Some(gate) = self.unit_dispatch_gate(unit) {
+            let Some(permit) = gate.try_acquire_hand_on() else {
+                return RelayRejection::refuse(
+                    batch,
+                    RelayRefusal::PartitionRoutingChangedBeforeRoutedDelivery,
+                );
+            };
+            Some(permit)
+        } else {
+            None
+        };
+        self.fanout_local_subscriptions(batch).await;
+        match self.unit_runtime_consumers.get(&unit) {
+            Some(of_unit) => {
+                let audiences = &of_unit.audiences;
+                let attached = || audiences.attached.publication();
+                let detached = || audiences.detached.publication();
+                self.hand_on_routed(Some(of_unit), attached, detached, batch)
+                    .await
+            }
+            None => {
+                let consumers = self.fanout.consumers();
+                let attached = || consumers.attached_runtime_consumers.publication();
+                let detached = || consumers.detached_runtime_consumers.publication();
+                self.hand_on_routed(None, attached, detached, batch).await
+            }
         }
     }
+
+    /// Hands a routed `batch` to the consumers `attached` and then to those `detached` selects,
+    /// each group in one step, under a permit of the relay's routed gate.
+    ///
+    /// The delivery gives its wait for room up as soon as the gate closes, so a swap never waits
+    /// for a consumer that takes nothing. Once the gate is open again it selects anew, and attached
+    /// consumers that have the batch already do not get it twice. Where there was none, the swap
+    /// can have attached one that was detached before.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the two local publication callbacks borrow their retained \
+                                   common or unit fan-out and only read its immutable \
+                                   registration snapshot")
+    )]
+    async fn hand_on_routed<'a, Selection: RelayConsumerSelection<RelayRecordBatch>>(
+        &self,
+        of_unit: Option<&UnitRuntimeConsumers>,
+        attached: impl Fn() -> RelayPublication<'a, RelayRecordBatch, Selection>,
+        detached: impl Fn() -> RelayPublication<'a, RelayRecordBatch, Selection>,
+        batch: &RelayRecordBatch,
+    ) -> RelayDispatchResult {
+        let gate = self.fanout.routed_gate();
+        let mut attached_have_it = false;
+        let mut held_back = false;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            held_back |= gate.is_closed();
+            let _permit = gate.acquire_dispatch().await;
+            // The relay can have been dropped while the batch waited.
+            if self.is_dropped() {
+                return Ok(());
+            }
+            if !attached_have_it {
+                let handed = nervix_primitives::select! {
+                    biased;
+                    handed = self.hand_to_attached(of_unit, &attached, batch) => handed,
+                    () = gate.wait_closed() => continue,
+                };
+                let readers = handed?;
+                if readers == 0 && self.misses_attached_consumer(batch) {
+                    return RelayRejection::refuse(batch, RelayRefusal::NoAttachedConsumerOnNode);
+                }
+                attached_have_it = readers > 0;
+            }
+            let readers = nervix_primitives::select! {
+                biased;
+                readers = self.hand_to_detached(of_unit, &detached, batch) => readers,
+                () = gate.wait_closed() => continue,
+            };
+            if held_back && !attached_have_it && readers == 0 {
+                warn!(
+                    rows = batch.message_count(),
+                    "a change on this node left no reader for a relay batch that waited for it"
+                );
+            }
+            return Ok(());
+        }
+    }
+
+    /// Whether a routed `batch` that found no attached consumer here must be refused.
+    ///
+    /// Its owner routed it for a consumer that has since left the node, as when a forced recovery
+    /// moves it off a node the scheduler judged unavailable while the batch was in flight. Nothing
+    /// here can complete the work its acknowledgements stand for, so completing them would report
+    /// records no consumer processed. Where a drop destroyed the consumers before that owner
+    /// applied it, their share counts as done instead, as the share of every message they held
+    /// does.
+    fn misses_attached_consumer(&self, batch: &RelayRecordBatch) -> bool {
+        batch.carries_record_acknowledgements()
+            && !self.attached_consumers_dropped.load(Ordering::Acquire)
+    }
 }
+
+#[cfg(test)]
+#[path = "relay_boundary_routed_tests.rs"]
+mod tests;

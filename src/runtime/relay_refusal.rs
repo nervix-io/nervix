@@ -38,10 +38,6 @@ pub(in crate::runtime) enum RelayRefusal {
     NoAttachedConsumerOnNode,
     #[error("relay owner buffer is unavailable")]
     OwnerBufferUnavailable,
-    #[error("relay partition routing changed before owner fan-out")]
-    PartitionRoutingChangedBeforeOwnerFanOut,
-    #[error("relay routing changed before owner fan-out")]
-    RoutingChangedBeforeOwnerFanOut,
     #[error("relay partition routing changed before routed delivery")]
     PartitionRoutingChangedBeforeRoutedDelivery,
     #[error("the batch's relay partition cannot be resolved")]
@@ -68,6 +64,10 @@ pub(in crate::runtime) enum RelayRefusal {
     RemoteAdmission,
     #[error("this branch holds no part of the relay")]
     MissingBranchPart,
+    #[error(
+        "another node has gone on from an earlier copy of the state the relay's rows end in here"
+    )]
+    StateLeftBehind,
     #[cfg(feature = "testing")]
     #[error("the fault injector refused the forward")]
     InjectedForwardRefusal,
@@ -101,6 +101,20 @@ impl RelayRejection {
     ) -> Box<Self> {
         let reason = refusal.to_string();
         for ack in &batch.acks {
+            ack.no_ack(reason.clone());
+        }
+        Self::new(batch.clone(), Report::new(refusal))
+    }
+
+    /// Refuses every row of `batch` for `refusal` when no consumer was left to take `prepared`, the
+    /// copy made for them, answering each share that copy holds as [`Self::refused`] does.
+    pub(in crate::runtime) fn returned(
+        batch: &RelayRecordBatch,
+        prepared: &RelayRecordBatch,
+        refusal: RelayRefusal,
+    ) -> Box<Self> {
+        let reason = refusal.to_string();
+        for ack in &prepared.acks {
             ack.no_ack(reason.clone());
         }
         Self::new(batch.clone(), Report::new(refusal))

@@ -343,7 +343,9 @@ impl RelayBoundaryServices {
                     BatchDelivery::Admitted(records) => records,
                     BatchDelivery::Ended(undelivered) => &undelivered.records,
                 };
-                part.add(&dispatcher.registry, &consumer.node_id, records.returns());
+                for records in records.returns() {
+                    part.add(&dispatcher.registry, &consumer.node_id, records);
+                }
             }
             let undelivered = match delivery {
                 BatchDelivery::Admitted(_) => continue,

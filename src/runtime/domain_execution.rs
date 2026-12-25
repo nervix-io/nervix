@@ -361,6 +361,13 @@ impl RelayUnitRef {
 }
 
 impl DomainExecution {
+    /// The units of `relay` whose owner task this execution runs, in unit order.
+    pub(super) fn relay_owner_units(&self, relay: &RelayName) -> impl Iterator<Item = Unit> {
+        self.relay_owner_tasks
+            .range(RelayUnitRef::units_of(relay))
+            .map(|(owned, _)| owned.unit)
+    }
+
     /// Keeps every record that fails in an emitter from now on from that emitter's error arms, so
     /// the emitter's answer to the teardown counts it.
     pub(super) fn keep_emitter_failures(&self) {

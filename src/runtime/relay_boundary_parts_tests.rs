@@ -8,9 +8,10 @@
 //!   of either was answered, and no gate or relay memory held or asked for in between. That a row
 //!   can wait for one in the part after it, that a batch waits for as long as its rows are
 //!   answered, and that it ends when none of them is for a whole delivery's bound. That a route
-//!   change, the end of the batch's producer or of the relay's owner, a drop of the relay and a
-//!   part that fails each reach only the rows no node admitted yet, and that the owner hands no
-//!   later batch on before the last part. That whoever handed the batch on, a correlator and an
+//!   change, the end of the batch's producer, a drop of the relay, state left behind and a part
+//!   that fails each reach only the rows no node admitted yet, and that the owner hands no later
+//!   batch on before the last part, nor ends before it. That a swap sees each part that got
+//!   through. That whoever handed the batch on, a correlator and an
 //!   error route included, answers each row by what became of the row's own part, and that until
 //!   then the source of every row hears that it is still in hand. And that a batch whose records
 //!   just fit goes whole.
@@ -23,7 +24,11 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use std::{collections::VecDeque, ops::Range, time::Duration};
+use std::{
+    collections::{BTreeSet, VecDeque},
+    ops::Range,
+    time::Duration,
+};
 
 use arrow_array::{cast::AsArray as _, types::Int64Type};
 use futures_util::FutureExt as _;
@@ -56,6 +61,8 @@ use crate::{
         message_error_delivery::{MessageErrorDelivery, MessageErrorRouteTarget, tests::test_plan},
         processors::{RelayProcessorOutputNode, RelayProcessorOutputsNode},
         relay_batch::CutRelayBatch,
+        relay_owner_order::RelayOwnerHandOnOutcome,
+        relay_transit::RelayStanding,
         test_fixtures::{
             attach_loopback_cluster_over, commit_relay_batch_bound,
             commit_remote_ack_alive_interval,
@@ -74,6 +81,9 @@ pub(super) const WAITING: Duration = Duration::from_millis(200);
 /// How many parts of one batch are out at once: with their receiver, which has not answered every
 /// row of them.
 const PARTS_OUT: usize = 2;
+
+/// How long a swap waits for the next batch to leave an owner it ends.
+const GATE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Rows whose records alone take more than the whole relay memory of [`small_node`].
 pub(super) const ROWS: usize = 1_200;
@@ -637,7 +647,7 @@ pub(super) fn spawn_hand_on(
     let services = services.clone();
     let batch = batch.attached();
     spawn(async move {
-        let (_owner_runs, owner_stop) = watch::channel(false);
+        let (_owner_orders, orders) = watch::channel(RelayOwnerOrder::Serve);
         services
             .fanout_owner_batch(
                 &domain("default"),
@@ -645,7 +655,7 @@ pub(super) fn spawn_hand_on(
                 Unit::SINGLE,
                 &batch,
                 &ConfiguredFaultInjection::default(),
-                &owner_stop,
+                &orders,
             )
             .await
     })
@@ -691,9 +701,26 @@ async fn stop_gracefully(owner: RelayOwnerTask) {
 fn hold_hand_on(services: &RelayBoundaryServices) -> RelayDispatchGateLease {
     RelayDispatchGateLease::engage(
         services.fanout.dispatch_gate(),
-        Instant::now() + HANG_GUARD,
+        Instant::now() + Duration::from_secs(86_400),
         "a swap changes where the relay's owner hands its batches on",
     )
+}
+
+/// How far the relay of `services` is on this node, as a swap that has yet to hold it sees it.
+fn standing(services: &RelayBoundaryServices) -> RelayStanding {
+    services.transit_for_unit(Unit::SINGLE).standing()
+}
+
+/// Waits until the relay of `services` shows that something got through it since `before`.
+async fn until_shown_through(services: &RelayBoundaryServices, before: RelayStanding) {
+    let shown = timeout(HANG_GUARD, async {
+        while !standing(services).let_a_batch_through_since(before) {
+            nervix_primitives::task::consume_budget().await;
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    assert!(shown.is_ok(), "the relay shows what got through it");
 }
 
 /// Asserts that `consumer`, on the relay's own node, gets the rows with the numbers `rest` whole,
@@ -754,6 +781,7 @@ fn branch_ingesting_orders(
             processor_outputs: ahash::HashMap::default(),
         },
         remote_ack_timing: runtime.remote_ack_timing().clone(),
+        unit_tenure: None,
     }
 }
 
@@ -1262,7 +1290,7 @@ async fn the_owner_lets_a_swap_pass_between_two_parts_and_hands_the_rest_on_wher
     let mut taken = TakenParts::from_the_relays_owner(&runtime, &mut former).await;
 
     let mut swap = hold_hand_on(&services);
-    services.fence_routing_change(&services.owners.load_full(), &[]);
+    services.fence_routing_change(&services.owners.load_full(), &[], &BTreeSet::new());
     let fenced = timeout(Duration::from_secs(1), swap.wait_quiescent())
         .await
         .expect("the owner holds no hand-on permit between two parts");
@@ -1326,12 +1354,98 @@ async fn an_owner_told_to_stop_between_two_parts_hands_the_rest_on_first() {
     consumer.stop_with_nothing_more().await;
 }
 
-/// The owner is told to stop by a swap that holds its hand-on back while a batch waits between two
-/// parts. The swap waits for the owner to end, and what it holds back can be what the records the
-/// batch waits for need, so the owner waits for neither. It fails the rows no part took for their
-/// source to send again, and the consumer goes on answering for the parts it admitted.
+/// A swap holds the relay's hand-on back and ends its owner here while a batch waits between two
+/// parts. The owner hands the rows after them on in spite of that hold, along the routes the relay
+/// has, each part once an earlier one was answered. Each part that leaves tells the swap that the
+/// owner goes on, so together they may take longer than the swap waits for one batch. The owner
+/// answers that it holds nothing once the last one left it.
 #[nervix_primitives::test]
-async fn an_owner_a_swap_stops_between_two_parts_waits_for_no_record() {
+async fn an_owner_a_swap_ends_between_two_parts_hands_the_rest_on_under_its_hold() {
+    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let services = orders_consumed_by(&runtime, &["orders"]);
+    let owner = start_owner(&runtime, &services);
+    let mut rows = NumberedRows::new(0..ROWS);
+    enqueue(&services, &rows.batch).await;
+    let mut taken = TakenParts::from_the_relays_owner(&runtime, &mut consumer).await;
+
+    let swap = hold_hand_on(&services);
+    let ended = BTreeSet::from([RelayUnitRef::new(named("orders"), Unit::SINGLE)]);
+    let (hand_on, mut answers) = RelayOwnerOrder::to_hand_on(ended);
+    owner.follow(hand_on);
+    let emptied = spawn(async move { answers.until_emptied(GATE_DEADLINE).await });
+    for part in parts_of_all_rows(&runtime).into_iter().skip(PARTS_OUT) {
+        nervix_primitives::task::consume_budget().await;
+        let_time_pass(GATE_DEADLINE * 4 / 5).await;
+        assert!(!emptied.is_finished(), "the owner holds rows");
+        let before = standing(&services);
+        taken.answer_the_earliest(&runtime);
+        let arrived = ArrivedPart::sent_to(&mut consumer).await;
+        assert_eq!(arrived.numbers, numbers(part));
+        taken.parts.push_back(TakenPart::of(arrived, &runtime));
+        until_shown_through(&services, before).await;
+    }
+    let outcome = timeout(HANG_GUARD, emptied)
+        .await
+        .expect("an owner that holds nothing answers")
+        .expect("the wait for the owner joins");
+    assert_eq!(outcome, RelayOwnerHandOnOutcome::Emptied);
+
+    stop_gracefully(owner).await;
+    drop(swap);
+    taken.answer_the_rest(&runtime);
+    rows.assert_each_answered_once(0..ROWS).await;
+    assert_relay_memory_is_back(&runtime).await;
+    consumer.stop_with_nothing_more().await;
+}
+
+/// The consumer of a relay whose owner a swap ends answers for no row while a batch waits between
+/// two parts, so nothing leaves the owner. The swap gives up after the time it waits for one batch,
+/// and the owner serves on. The rows it still holds go on once the consumer answers, so none is
+/// lost and none is refused.
+#[nervix_primitives::test]
+async fn a_swap_gives_up_over_an_owner_whose_next_part_waits_and_the_owner_serves_on() {
+    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let services = orders_consumed_by(&runtime, &["orders"]);
+    let owner = start_owner(&runtime, &services);
+    let mut rows = NumberedRows::new(0..ROWS);
+    enqueue(&services, &rows.batch).await;
+    let taken = TakenParts::from_the_relays_owner(&runtime, &mut consumer).await;
+
+    let swap = hold_hand_on(&services);
+    let unit = RelayUnitRef::new(named("orders"), Unit::SINGLE);
+    let (hand_on, mut answers) = RelayOwnerOrder::to_hand_on(BTreeSet::from([unit.clone()]));
+    owner.follow(hand_on);
+    let gives_up = spawn(async move { answers.until_emptied(GATE_DEADLINE).await });
+    let_time_pass(GATE_DEADLINE * 2).await;
+    let outcome = timeout(HANG_GUARD, gives_up)
+        .await
+        .expect("a swap waits no longer than one batch may take")
+        .expect("the wait for the owner joins");
+    assert_eq!(outcome, RelayOwnerHandOnOutcome::Stalled { owner: unit });
+    owner.follow(RelayOwnerOrder::Serve);
+    taken.answer_the_rest(&runtime);
+    assert_nothing_arrives(&mut consumer).await;
+
+    drop(swap);
+    for part in parts_of_all_rows(&runtime).into_iter().skip(PARTS_OUT) {
+        nervix_primitives::task::consume_budget().await;
+        let arrived = ArrivedPart::sent_to(&mut consumer).await;
+        assert_eq!(arrived.numbers, numbers(part));
+        arrived.admit(&runtime);
+        arrived.acknowledge_all(&runtime);
+    }
+    stop_gracefully(owner).await;
+    rows.assert_each_answered_once(0..ROWS).await;
+    assert_relay_memory_is_back(&runtime).await;
+    consumer.stop_with_nothing_more().await;
+}
+
+/// Another node goes on from an earlier copy of the state the relay's rows end in here while a
+/// batch waits between two parts. The rows of the parts before keep the answers of their consumer.
+/// The owner still hands the rows after them on to every reader, and refuses them beside the
+/// readers' answers, so their source sends them again, to the node that has the state now.
+#[nervix_primitives::test]
+async fn an_owner_refuses_the_parts_it_hands_on_once_their_state_was_left_behind() {
     let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
     let services = orders_consumed_by(&runtime, &["orders"]);
     let owner = start_owner(&runtime, &services);
@@ -1340,15 +1454,71 @@ async fn an_owner_a_swap_stops_between_two_parts_waits_for_no_record() {
     let taken = TakenParts::from_the_relays_owner(&runtime, &mut consumer).await;
     let sent = taken.sent;
 
-    let swap = hold_hand_on(&services);
-    stop_gracefully(owner).await;
-    drop(swap);
-
-    rows.assert_each_refused(sent..ROWS).await;
+    UnitTenure::leave_state_behind(&owner.tenure);
     taken.answer_the_rest(&runtime);
+    for part in parts_of_all_rows(&runtime).into_iter().skip(PARTS_OUT) {
+        nervix_primitives::task::consume_budget().await;
+        let arrived = ArrivedPart::sent_to(&mut consumer).await;
+        assert_eq!(arrived.numbers, numbers(part));
+        arrived.admit(&runtime);
+        arrived.acknowledge_all(&runtime);
+    }
+
+    stop_gracefully(owner).await;
     rows.assert_each_answered_once(0..sent).await;
+    let refused = AckOutcome::NoAck(RelayRefusal::StateLeftBehind.to_string());
+    for row in sent..ROWS {
+        nervix_primitives::task::consume_budget().await;
+        assert_eq!(rows.outcome(row).await, refused, "row {row}");
+    }
     assert_relay_memory_is_back(&runtime).await;
     consumer.stop_with_nothing_more().await;
+}
+
+/// A swap gives up over a relay it has yet to hold when batches wait there and none gets through.
+/// A batch on its way to its relay's owner on another node shows with each part the owner took that
+/// it goes on, and that it waits until the last one is through.
+#[nervix_primitives::test]
+async fn a_batch_in_parts_shows_each_part_its_owner_elsewhere_took() {
+    let (runtime, services, mut owner) = node_forwarding_to_a_live_owner(small_node()).await;
+    let mut rows = NumberedRows::new(0..ROWS);
+    let mut forward = spawn_forward(&runtime, &services, rows.batch.clone());
+    let mut taken = VecDeque::new();
+    for part in parts_of_all_rows(&runtime) {
+        nervix_primitives::task::consume_budget().await;
+        let before = standing(&services);
+        if taken.len() == PARTS_OUT {
+            let earliest: Option<TakenPart> = taken.pop_front();
+            earliest
+                .expect("two parts are out")
+                .acknowledge_all(&runtime);
+        }
+        let arrived = ArrivedPart::next(&mut owner, &mut forward).await;
+        assert_eq!(arrived.numbers, numbers(part.clone()));
+        let undecided = standing(&services);
+        assert!(undecided.has_batches_waiting());
+        assert!(
+            !undecided.let_a_batch_through_since(before),
+            "a part its owner has not taken is not through"
+        );
+        taken.push_back(TakenPart::of(arrived, &runtime));
+        until_shown_through(&services, before).await;
+        assert_eq!(
+            standing(&services).has_batches_waiting(),
+            part.end < ROWS,
+            "the batch waits until its last part is through"
+        );
+    }
+    end_of(&mut forward)
+        .await
+        .expect("the owner took every part");
+
+    for part in taken {
+        part.acknowledge_all(&runtime);
+    }
+    rows.assert_each_answered_once(0..ROWS).await;
+    assert_relay_memory_is_back(&runtime).await;
+    owner.stop_with_nothing_more().await;
 }
 
 /// A drop removes the relay while a batch waits between two parts. Every consumer of the relay went

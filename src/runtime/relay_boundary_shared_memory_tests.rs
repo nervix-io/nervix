@@ -794,7 +794,7 @@ async fn a_consumer_taken_away_between_two_deliveries_leaves_only_the_rows_not_s
     first.admit(&runtime);
     assert_waits(&mut consumer, &mut hand_on).await;
 
-    services.fence_routing_change(&services.owners.load_full(), &[]);
+    services.fence_routing_change(&services.owners.load_full(), &[], &BTreeSet::new());
     let refused = end_of(&mut hand_on)
         .await
         .expect_err("nothing more goes to a consumer that was taken away");
@@ -823,7 +823,7 @@ async fn a_detached_consumer_taken_away_before_it_got_the_batch_fails_no_row() {
     let mut hand_on = spawn_hand_on(&services, &rows.batch);
     assert_waits(&mut consumer, &mut hand_on).await;
 
-    services.fence_routing_change(&services.owners.load_full(), &[]);
+    services.fence_routing_change(&services.owners.load_full(), &[], &BTreeSet::new());
     end_of(&mut hand_on)
         .await
         .expect("a consumer that answers for no row refuses none");
