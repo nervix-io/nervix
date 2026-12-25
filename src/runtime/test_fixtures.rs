@@ -24,7 +24,12 @@ pub(super) use self::owner_questions::SilentOwner;
 pub(super) mod counting_guest;
 pub(super) mod node_worker_stack;
 mod owner_questions;
-mod scheduled_domains;
+pub(super) mod receiver_run;
+// The tests that change a running domain also fail and pause its swaps through the swap fault
+// injection, which only a test build carries.
+#[cfg(feature = "testing")]
+pub(super) mod running_domain;
+pub(super) mod scheduled_domains;
 
 pub(in crate::runtime) const STUPID_CHANNEL_CAPACITY_REMOVE_ME: NonZeroUsize = NonZeroUsize::MIN;
 
@@ -53,7 +58,7 @@ use nervix_wasm::{
     WasmAckSidecar, WasmEnvelope, WasmOutputColumnRef, WasmOutputRow, WasmRoutedOutput,
 };
 
-pub(super) use self::scheduled_domains::scheduled_single_partition;
+pub(super) use self::scheduled_domains::{scheduled_single_partition, scheduled_statements};
 use super::{
     wasm_output::{WasmMaterializedOutput, WasmOutputError, WasmOutputValidator},
     wasm_processor::wasm_envelope_from_relay_batch,
@@ -94,6 +99,7 @@ pub(super) fn scheduled_unit(
 ) -> ScheduledNodeTask {
     let (_restoring, restore) = watch::channel(UnitRestore::Finished);
     let (course, _unit) = watch::channel(UnitCourse::RunsOn);
+    let (tenure, _unit) = watch::channel(UnitTenure::Stays);
     ScheduledNodeTask {
         commands,
         reads,
@@ -101,7 +107,7 @@ pub(super) fn scheduled_unit(
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
         claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
         course,
-        told_to_end: CancellationToken::new(),
+        tenure,
         task,
     }
 }
@@ -111,6 +117,13 @@ pub(super) fn scheduled_unit(
 pub(super) fn course_that_runs_on() -> watch::Receiver<UnitCourse> {
     let (_unit, course) = watch::channel(UnitCourse::RunsOn);
     course
+}
+
+/// The tenure of a unit that nobody asks to hand over, for a test that dispatches a unit's input
+/// without the unit's handle.
+pub(super) fn staying_unit() -> watch::Receiver<UnitTenure> {
+    let (_unit, tenure) = watch::channel(UnitTenure::Stays);
+    tenure
 }
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
@@ -1723,8 +1736,8 @@ pub(super) fn scheduled_model(model: nervix_models::Model) -> NodeSchedule {
         )
 }
 
-/// The graph node that `statement` creates, scheduled as [`scheduled_model`] schedules its Model.
-/// The statement names no resource.
+/// The graph node that `statement` creates, scheduled as [`scheduled_model`] schedules its Model. A
+/// statement that binds a resource names its version.
 pub(super) fn scheduled_statement(statement: &str) -> NodeSchedule {
     let Statement::Create(created) = nervix_plexus::statement::parse_statement(statement)
         .assured("the fixture uses complete current statements")
@@ -1732,10 +1745,11 @@ pub(super) fn scheduled_statement(statement: &str) -> NodeSchedule {
         panic!("the fixture only creates graph Models");
     };
     let model: nervix_models::Model = (*created.body)
-        .try_map_resource_versions(|_, _| -> Result<u64, std::convert::Infallible> {
-            unreachable!("these literal statements bind no resources")
+        .try_map_resource_versions(|resource, requested| match requested {
+            nervix_models::RequestedResourceVersion::Number(version) => Ok(version),
+            nervix_models::RequestedResourceVersion::Latest => Err(resource.clone()),
         })
-        .assured("models without resource references need no resolution");
+        .assured("the fixture's statement names the version of each resource it binds");
     scheduled_model(model)
 }
 
@@ -2046,54 +2060,7 @@ pub(super) fn test_repartitioning_revision(
     epoch: &nervix_models::ParametrizerPartitionEpoch,
     followers: impl IntoIterator<Item = nervix_models::Model>,
 ) -> Arc<ExecutionRevision> {
-    let parametrizer = named::<ParametrizerName>("by_tenant");
-    let key = CreateSchema {
-        labels: Default::default(),
-        name: named("tenant_key"),
-        fields: vec![SchemaField {
-            name: named("tenant"),
-            ty: ParseAsType::String,
-            optional: false,
-            sensitive: false,
-        }],
-    };
-    let declared = match epoch.partitions {
-        nervix_models::ResolvedParametrizerPartitions::Direct(count) => {
-            nervix_models::ParametrizerPartitions::Direct(count)
-        }
-        nervix_models::ResolvedParametrizerPartitions::Inherited(_) => {
-            nervix_models::ParametrizerPartitions::Inherited
-        }
-    };
-    let mut units = epoch.partitions.units();
-    units.extend(epoch.holding_units());
-    let divided = |model: nervix_models::Model| {
-        NodeSchedule::new(model, SchemaFingerprint::from_digest([1; 32]))
-            .with_resolved_parametrization(Some(ResolvedParametrization::parametrized(
-                parametrizer.clone(),
-                key.clone(),
-                epoch.partitions,
-            )))
-            .with_units(&units)
-            .placed_on(Some(named("node-1")), vec![named("node-1")])
-    };
-    let mut nodes = test_event_relays(&[]);
-    nodes.push(scheduled_model(nervix_models::Model::Schema(key.clone())));
-    nodes.push(divided(nervix_models::Model::Parametrizer(
-        CreateParametrizer {
-            labels: Default::default(),
-            name: parametrizer.clone(),
-            schema: key.name.clone(),
-            ttl: "5m".to_string(),
-            partitions: declared,
-            max_branches: nonzero_ext::nonzero!(1024u64),
-        },
-    )));
-    for follower in followers {
-        nodes.push(divided(follower));
-    }
-    let scheduled = ScheduledDomain::new(domain.clone(), nodes, Vec::new())
-        .with_partition_epochs(BTreeMap::from([(parametrizer.clone(), epoch.clone())]));
+    let scheduled = scheduled_domains::scheduled_repartitioning(domain, epoch, "node-1", followers);
     ExecutionRevision::from_scheduled(&scheduled)
         .assured("the test fixture schedules a complete domain revision")
 }

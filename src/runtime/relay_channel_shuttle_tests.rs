@@ -605,13 +605,85 @@ fn hand_on_passes_a_producers_hold_and_waits_behind_a_swap(deadline: Instant) {
     });
 }
 
-/// A hand-on (an owner's fan-out or a routed delivery) passes a hold that holds producers only,
-/// never overlaps the quiescent lease of a hold that holds hand-on back, and is woken by that
-/// hold's release rather than refused or left waiting.
+/// A hand-on passes a hold that holds producers only, never overlaps the quiescent lease of a hold
+/// that holds hand-on back, and is woken by that hold's release rather than refused or left
+/// waiting.
 #[test]
 fn shuttle_hand_on_passes_a_producers_hold_and_waits_behind_a_swap_until_its_release() {
     let deadline = far_future_deadline(Instant::now());
     explore(move || hand_on_passes_a_producers_hold_and_waits_behind_a_swap(deadline));
+}
+
+/// Waits until the gate lets reads of the relay's state go on, which it must never do while
+/// `state_changes_hands`.
+async fn read_state_once(gate: Arc<RelayDispatchGate>, state_changes_hands: Arc<AtomicBool>) {
+    gate.wait_state_reads_open().await;
+    assert!(
+        !state_changes_hands.load(Ordering::SeqCst),
+        "a read of the state goes on only once the state has changed hands"
+    );
+}
+
+fn holds_of_a_relay_and_of_its_state_end_apart(deadline: Instant) {
+    shuttle::future::block_on(async {
+        let gate = Arc::new(RelayDispatchGate::new());
+        let mut first_swap = RelayDispatchGateLease::engage(gate.clone(), deadline, "first swap");
+        assert!(
+            first_swap.wait_quiescent().await,
+            "no dispatch holds a permit before the check starts"
+        );
+        let state_changes_hands = Arc::new(AtomicBool::new(true));
+        let state = RelayDispatchGateLease::engage_state_reads(gate.clone(), "shuttle state");
+
+        let reader = nervix_primitives::task::spawn(read_state_once(
+            gate.clone(),
+            state_changes_hands.clone(),
+        ));
+        let dispatcher = nervix_primitives::task::spawn(dispatch_once(gate.clone()));
+        let open_waiter = nervix_primitives::task::spawn({
+            let gate = gate.clone();
+            async move { gate.wait_open().await }
+        });
+        nervix_primitives::task::yield_now().await;
+
+        // The state is still held as these two finish, so nothing but the end of the swap's hold
+        // lets them go on. That end wakes the reader as well, which has to wait again.
+        drop(first_swap);
+        dispatcher
+            .await
+            .assured("a check task that panics fails the execution before its join returns");
+        open_waiter
+            .await
+            .assured("a check task that panics fails the execution before its join returns");
+
+        // The other way round: the relay is held again, and only the hold of its state ends.
+        let mut second_swap = RelayDispatchGateLease::engage(gate.clone(), deadline, "second swap");
+        assert!(
+            second_swap.wait_quiescent().await,
+            "the only dispatch of the check dropped its permit"
+        );
+        state_changes_hands.store(false, Ordering::SeqCst);
+        drop(state);
+        reader
+            .await
+            .assured("a check task that panics fails the execution before its join returns");
+        assert!(gate.is_engaged(), "the second swap still holds producers");
+        drop(second_swap);
+        assert_eq!(
+            gate.in_flight_dispatches(),
+            0,
+            "every permit and rolled-back acquisition returns its dispatch count"
+        );
+    });
+}
+
+/// A swap holds a relay and reads of the state the relay keeps for different lengths of time. The
+/// end of either hold frees whoever it kept waiting, though the other one lasts, and lets nobody
+/// past the other one.
+#[test]
+fn shuttle_a_hold_of_a_relay_and_one_of_its_state_each_free_only_their_own_waiters() {
+    let deadline = far_future_deadline(Instant::now());
+    explore(move || holds_of_a_relay_and_of_its_state_end_apart(deadline));
 }
 
 fn capacity(value: usize) -> NonZeroUsize {

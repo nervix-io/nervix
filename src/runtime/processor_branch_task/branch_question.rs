@@ -95,10 +95,10 @@ impl ProcessorNodeDispatchContext<'_> {
             }));
         };
         let mut watched = None;
-        // Whether the unit had been told to end when it asked.
-        let mut ends = false;
         loop {
             nervix_primitives::task::consume_budget().await;
+            // Read before the question, so a unit asks once more after it was told to end.
+            let ends = UnitTenure::ends(self.tenure);
             let refusal = match self
                 .runtime_handle
                 .report_branch_activity(
@@ -114,8 +114,7 @@ impl ProcessorNodeDispatchContext<'_> {
                 Ok(()) => return BatchBranch::Held(incarnation),
                 Err(refusal) => refusal,
             };
-            if !ends && self.told_to_end.is_cancelled() {
-                ends = true;
+            if !ends && UnitTenure::ends(self.tenure) {
                 continue;
             }
             // A unit that ends or stops waits for no move.
