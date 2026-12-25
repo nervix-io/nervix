@@ -292,8 +292,8 @@ pub(super) enum PeerRunStanding {
     /// Live membership lists the peer, and this is the run its owner is bound to. Relay work of the
     /// run starts.
     Live,
-    /// A connection bound the run before live membership lists the peer. Connections come first when
-    /// a node starts, and when one that was frozen or cut off returns.
+    /// A connection bound the run before live membership lists the peer. Connections come first
+    /// when a node starts, and when one that was frozen or cut off returns.
     AwaitingMembership,
     /// A newer run of the peer replaced it, or its owner ended. The owner keeps nothing of it.
     Ended,

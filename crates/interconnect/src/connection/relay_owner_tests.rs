@@ -1508,10 +1508,10 @@ fn shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_pee
 }
 
 /// A grant waits for the standing of its sender's run while another connection binds that run,
-/// which wakes the wait and decides nothing, and `settlement` then decides it. A decision that lands
-/// between the waiter's read of the standing and its registration for the next republication must
-/// still end the wait: lost, the grant would wait for its whole bound, and Shuttle, whose timers
-/// never fire, would report the deadlock.
+/// which wakes the wait and decides nothing, and `settlement` then decides it. A decision that
+/// lands between the waiter's read of the standing and its registration for the next republication
+/// must still end the wait: lost, the grant would wait for its whole bound, and Shuttle, whose
+/// timers never fire, would report the deadlock.
 #[cfg(feature = "shuttle")]
 fn a_decision_after_a_waiters_read_ends_its_wait(settlement: Settlement) {
     const MODEL_TASK_JOINS: &str =

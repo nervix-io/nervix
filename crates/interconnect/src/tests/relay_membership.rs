@@ -92,8 +92,8 @@ async fn a_grant_asked_before_the_receiver_lists_its_sender_waits_and_is_granted
 }
 
 /// A receiver holds a grant only for as long as its sender lets it. A sender that is still not
-/// listed by then gets an answer without a verdict on its delivery, and the same delivery is granted
-/// when it is asked for again after the receiver lists its sender.
+/// listed by then gets an answer without a verdict on its delivery, and the same delivery is
+/// granted when it is asked for again after the receiver lists its sender.
 #[nervix_primitives::test]
 async fn a_grant_whose_sender_stays_unlisted_through_its_wait_is_granted_when_asked_again() {
     let ConnectedTransports {

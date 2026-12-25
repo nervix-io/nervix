@@ -808,8 +808,8 @@ async fn a_batch_whose_owner_left_before_it_granted_it_follows_the_route_that_re
     former.stop_with_nothing_more().await;
 }
 
-/// The owner can also come back before any route replaces it. It then gets the batch it was asked to
-/// grant, exactly once, as soon as it lists this node as well.
+/// The owner can also come back before any route replaces it. It then gets the batch it was asked
+/// to grant, exactly once, as soon as it lists this node as well.
 #[nervix_primitives::test]
 async fn a_batch_whose_owner_left_before_it_granted_it_goes_to_that_owner_when_it_returns() {
     let (runtime, services, owner) = runtime_forwarding_to_a_live_owner().await;

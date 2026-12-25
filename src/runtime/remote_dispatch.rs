@@ -794,10 +794,10 @@ impl RemoteDispatcher {
     /// receiver leaving the cluster or its run ending, its route changing, the relay owner that
     /// sends it leaving this node while its receiver answers none of this node's probes, or
     /// `deadline`, the delivery's admission bound, passing. A receiver that is slow or applies
-    /// backpressure holds the delivery back for as long as that takes, and so does one that does not
-    /// list this node as a live member yet. So does a reader's node that left the cluster before it
-    /// was handed the batch, where the owner that sends it leaves this node, until that reader's
-    /// node is back or lost.
+    /// backpressure holds the delivery back for as long as that takes, and so does one that does
+    /// not list this node as a live member yet. So does a reader's node that left the cluster
+    /// before it was handed the batch, where the owner that sends it leaves this node, until that
+    /// reader's node is back or lost.
     pub(super) async fn dispatch_admitted_relay_payload(
         &self,
         node_id: &ClusterNodeName,
@@ -953,7 +953,11 @@ impl RemoteDispatcher {
                 }
                 () = self.node_stops() => DepartedReaderWait::NodeStopping,
                 () = self.run_probes.until_lost(node_id) => DepartedReaderWait::ReaderLost,
-                () = nervix_primitives::declare_timer!(deadline, "Bounds the wait by the operation's deadline", sleep_until(deadline)) => DepartedReaderWait::BoundPassed,
+                () = nervix_primitives::declare_timer!(
+                    deadline,
+                    "Bounds the wait by the operation's deadline",
+                    sleep_until(deadline)
+                ) => DepartedReaderWait::BoundPassed,
             }
         })
     }
