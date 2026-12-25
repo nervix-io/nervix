@@ -7068,9 +7068,10 @@ A few soak entries need explanation:
 - **`missed-inherited-move`.** The other chaos reproduction of [Branch Ownership
   19](https://app.clickup.com/t/1k5v1m796cx), so a node that deletes the state of a branch it finds
   in no list, before it has heard from every partition, cannot return unnoticed. It joins shard 15,
-  one of the lightest, with 15 minutes. On a developer worker, a run against an image that has the defect
-  took eight minutes, more than five of them for the verifier self-check that a suite runs once for
-  every entry. The first runs on the CI worker against the image of the fix measure it again.
+  one of the lightest, with 15 minutes. On a developer worker, a run against an image that has the
+  defect took eight minutes, more than five of them for the verifier self-check that a suite runs
+  once for every entry. The first runs on the CI worker against the image of the fix measure it
+  again.
 - **`traded-keys` and `new-keys`.** The chaos reproductions of [Branch Ownership
   14](https://app.clickup.com/t/1k5v1m793x5). With them, neither a count change that never ends
   because two partitions wait for each other nor a new customer whom a partition refuses for good
