@@ -522,7 +522,7 @@ nor a submitted batch can be withdrawn, so `RequestCancelled` never answers any 
 | `DetachDomainClockRequest` | `DomainClockDetachOutcome` |
 | `OpenIngestorRequest` | `OpenIngestorOutcome` |
 | `ProducerCreditRequest` | `ProducerCreditOutcome` |
-| `SubmitBatchRequest` | `SubmissionOutcome` |
+| `SubmitBatchRequest` | `SubmissionOutcome` or a sequence of `SubmissionRowsPart` replies |
 | `CloseIngestorRequest` | `CloseIngestorOutcome` |
 | `OpenEmitterRequest` | `OpenEmitterOutcome` |
 | `ReadEmitterBatchRequest` | `ReadEmitterBatchOutcome` |
@@ -2076,15 +2076,14 @@ and it cannot be opened while the session holds a transaction.
 `SubmitBatchRequest` carries the producer, the request identity of the granted credit it uses, and
 one canonical Arrow IPC stream as opaque bytes. One credit carries one batch of at most its bytes.
 The receive loop takes the credit and hands the batch, with the memory the credit holds, to the
-producer's task without waiting for anything; the batch's reply, a `SubmissionOutcome`, follows
-whenever its outcome is decided, and the batch's memory and its share of the window are released
-when that reply is queued. The session never decodes a batch: the node that executes the ingestor
-validates and admits it. A batch that names no granted credit of its producer, a credit already
-used, or a credit smaller than the batch is answered at once as not admitted with
-`CreditExceeded`, and the producer is closed and later ended as `ProtocolViolated`; the batches it
-already submitted still receive their outcomes. A batch answered as temporarily not admitted has
-released its credit with that answer, so the client asks for credit again before it sends the
-batch again.
+producer's task without waiting for anything. A `SubmissionOutcome` or an ordered sequence of
+`SubmissionRowsPart` replies follows when the outcome is decided. The producer releases the batch's
+memory and its share of the window before queuing the reply. The session never decodes a batch.
+The node that executes the ingestor validates and admits it. A batch that names no granted credit of its
+producer, a credit already used, or a credit smaller than the batch is answered at once as not
+admitted with `CreditExceeded`. The producer is closed and later ended as `ProtocolViolated`.
+Its earlier submissions still receive their outcomes. A temporarily refused batch has released its
+credit with that answer, so the client asks for credit before sending the batch again.
 
 `CloseIngestorRequest` stops admission for the producer: its queued batches are refused, its
 admitted batches are answered as they resolve, its credit requests still waiting are answered
