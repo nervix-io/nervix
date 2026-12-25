@@ -24,6 +24,14 @@ use crate::runtime::DomainClockLifecycle;
 enum MaintenanceWake {
     /// An expiry scan or a snapshot is due, or the node's own save moved on.
     Look,
+    /// Something happened that the maintenance answers at once.
+    Event(MaintenanceEvent),
+}
+
+/// What the maintenance of a partition answers as soon as it hears of it, whenever its next tick is
+/// due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaintenanceEvent {
     /// Keys are left to take over: this node's capture held them back until now, or another
     /// partition still has one that this partition's owner lost on its way here.
     TakeOver,
@@ -356,6 +364,29 @@ impl Runtime {
             ));
         }
     }
+
+    /// Does what `event` asks of the maintenance of the partition `service` holds. Its tick stays
+    /// due when it was.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "one answer to each event that wakes a partition's maintenance between ticks"
+        )
+    )]
+    async fn answer_maintenance_event(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        clock: &DomainClockLifecycle,
+        event: MaintenanceEvent,
+    ) {
+        match event {
+            MaintenanceEvent::TakeOver => self.claim_moved_keys(service, clock).await,
+            MaintenanceEvent::Forget => self.forget_confirmed_keys(service, clock).await,
+            MaintenanceEvent::MembersReturned => self.tell_returned_followers(service).await,
+        }
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -427,10 +458,14 @@ impl Runtime {
                         MaintenanceWake::Look
                     },
                     _ = node_save.changed() => MaintenanceWake::Look,
-                    _ = capture_ends.changed() => MaintenanceWake::TakeOver,
-                    _ = takeovers.changed() => MaintenanceWake::TakeOver,
-                    () = withheld.released() => MaintenanceWake::Forget,
-                    () = members_returned(&mut member_returns) => MaintenanceWake::MembersReturned,
+                    _ = capture_ends.changed() => {
+                        MaintenanceWake::Event(MaintenanceEvent::TakeOver)
+                    },
+                    _ = takeovers.changed() => MaintenanceWake::Event(MaintenanceEvent::TakeOver),
+                    () = withheld.released() => MaintenanceWake::Event(MaintenanceEvent::Forget),
+                    () = members_returned(&mut member_returns) => {
+                        MaintenanceWake::Event(MaintenanceEvent::MembersReturned)
+                    },
                 };
                 if node_save.borrow().is_saving() {
                     break;
@@ -441,21 +476,11 @@ impl Runtime {
                 if service.generation != generation {
                     break;
                 }
-                // Neither the keys left to take over nor the forgets held back wait for a tick.
-                match wake {
-                    MaintenanceWake::Look => {}
-                    MaintenanceWake::TakeOver => {
-                        runtime.claim_moved_keys(&service, &lifecycle).await;
-                        continue;
-                    }
-                    MaintenanceWake::Forget => {
-                        runtime.forget_confirmed_keys(&service, &lifecycle).await;
-                        continue;
-                    }
-                    MaintenanceWake::MembersReturned => {
-                        runtime.tell_returned_followers(&service).await;
-                        continue;
-                    }
+                if let MaintenanceWake::Event(event) = wake {
+                    runtime
+                        .answer_maintenance_event(&service, &lifecycle, event)
+                        .await;
+                    continue;
                 }
                 let scan_due = Instant::now() >= next_expiration_scan;
                 let snapshot = if scan_due {
