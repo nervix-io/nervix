@@ -37,8 +37,9 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
     AwaitedUnitHoldings, ChangedUnitHoldings, PartitionCatalogKey, PartitionCatalogShard,
     PartitionClaimSubject, PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse,
-    PartitionTransitionAnswer, PartitionTransitionDrainStatus, PartitionTransitionRequest,
-    RemoteOperationFailure, RemoteOperationSubject, UnitHoldingsRevision, UnitPartitionHoldings,
+    PartitionReleaseTime, PartitionTransitionAnswer, PartitionTransitionDrainStatus,
+    PartitionTransitionRequest, RemoteOperationFailure, RemoteOperationSubject,
+    UnitHoldingsRevision, UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchKeyFingerprint, DomainName, DomainNodeUnitRef, HolderStart, ModelKind, NodeUnitRef,
@@ -328,6 +329,37 @@ impl PartitionHoldingsRegistry {
         Some(published.value().load_full())
     }
 
+    /// The next key after `after` that `unit` holds outside its partition in `epoch`, in
+    /// fingerprint order.
+    pub(super) fn next_misplaced(
+        &self,
+        unit: &DomainNodeUnitRef,
+        epoch: PartitionEpochNumber,
+        after: Option<BranchKeyFingerprint>,
+    ) -> Option<(BranchKeyFingerprint, BranchKey)> {
+        let holdings = self.get(unit)?;
+        if holdings.epoch != epoch {
+            return None;
+        }
+        let (fingerprint, held) = holdings.misplaced_after(after).next()?;
+        Some((*fingerprint, held.key.clone()))
+    }
+
+    /// Whether `unit` still holds the key of `fingerprint` outside its partition in `epoch`.
+    pub(super) fn misplaces(
+        &self,
+        unit: &DomainNodeUnitRef,
+        epoch: PartitionEpochNumber,
+        fingerprint: &BranchKeyFingerprint,
+    ) -> bool {
+        match self.get(unit) {
+            Some(holdings) => {
+                holdings.epoch == epoch && holdings.misplaced.contains_key(fingerprint)
+            }
+            None => false,
+        }
+    }
+
     /// The holdings every unit of `parametrizer`'s entities in `domain` publishes in `epoch`.
     fn holdings_in(
         &self,
@@ -438,8 +470,8 @@ impl UnitHoldingsPublication {
         self.publish(holdings);
     }
 
-    /// Counts one key claimed into the unit in the node's claimed counter of its parametrizer.
-    fn observe_claimed(&self, parametrizer: &ParametrizerName) {
+    /// Counts `keys` claimed into the unit in the node's claimed counter of its parametrizer.
+    fn observe_claimed(&self, parametrizer: &ParametrizerName, keys: u64) {
         let Some(runtime) = self.runtime.upgrade() else {
             return;
         };
@@ -447,12 +479,13 @@ impl UnitHoldingsPublication {
         runtime
             .inner
             .metrics
-            .observe_parametrizer_partition_key_claimed(
+            .observe_parametrizer_partition_keys_claimed(
                 &self.unit.entity.domain,
                 parametrizer,
                 dispatcher
                     .as_deref()
                     .map(super::RemoteDispatcher::local_node_id),
+                keys,
             );
     }
 }
@@ -619,6 +652,11 @@ impl HoldingsTracker {
         }
     }
 
+    /// Whether the unit holds a key outside its partition.
+    pub(super) fn holds_misplaced(&self) -> bool {
+        !self.misplaced.is_empty()
+    }
+
     /// Which start of the unit's part in the transition this is. A key the unit releases carries
     /// it, so its claimant knows which of the unit's owners gave the key's state away.
     pub(super) fn start(&self) -> HolderStart {
@@ -692,11 +730,17 @@ impl HoldingsTracker {
 
     /// Counts one key claimed into this unit.
     pub(super) fn claimed_one(&mut self) {
+        self.claimed(1);
+    }
+
+    /// Counts `keys` claimed into this unit.
+    pub(super) fn claimed(&mut self, keys: usize) {
+        let keys = u64::try_from(keys).assured("a unit claims fewer keys at once than 2^64");
         self.claimed = self
             .claimed
-            .checked_add(1)
+            .checked_add(keys)
             .assured("a unit claims fewer than 2^64 keys in one epoch");
-        self.publication.observe_claimed(&self.parametrizer);
+        self.publication.observe_claimed(&self.parametrizer, keys);
     }
 
     /// Drops every key `holds` says this unit no longer holds, and reports whether any was.
@@ -929,8 +973,8 @@ impl Runtime {
                     self.partition_catalog_page(&holdings, subject.claimant, after, page),
                 ))
             }
-            PartitionTransitionRequest::Release { subject, key } => {
-                self.answer_partition_release(&subject, key).await
+            PartitionTransitionRequest::Release { subject, key, time } => {
+                self.answer_partition_release(&subject, key, time).await
             }
             PartitionTransitionRequest::Forget { subject, keys } => {
                 self.answer_partition_forget(&subject, keys).await
@@ -940,11 +984,13 @@ impl Runtime {
 
     /// Hands the release of one key to the owner of the holding unit `subject` names: the partition
     /// of a parametrizer, the state task of a materialized relay's unit, or the supervisor of a
-    /// processor's.
+    /// processor's. Only a processor's branch holds work, so a partition's entry and a relay's row
+    /// are released at once, whatever `time` says.
     async fn answer_partition_release(
         &self,
         subject: &PartitionClaimSubject,
         key: nervix_models::RemoteBranchKey,
+        time: PartitionReleaseTime,
     ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
         let key = claimed_key(subject, key)?;
         let outcome = match subject.entity.kind {
@@ -964,7 +1010,7 @@ impl Runtime {
                     ProcessorNodeCommand::PartitionKey(HolderKeyRequest {
                         epoch: subject.epoch,
                         key,
-                        step: HolderStep::Release(reply),
+                        step: HolderStep::Release { time, reply },
                     })
                 })
                 .await?
@@ -1045,10 +1091,20 @@ impl Runtime {
         &self,
         subject: &PartitionClaimSubject,
     ) -> Result<mpsc::Sender<ProcessorNodeCommand>, RemoteOperationFailure> {
+        self.processor_unit_commands(subject, subject.holder)
+    }
+
+    /// The commands of `unit`, one of the two processor units that `subject` names, while this node
+    /// runs it.
+    pub(super) fn processor_unit_commands(
+        &self,
+        subject: &PartitionClaimSubject,
+        unit: Unit,
+    ) -> Result<mpsc::Sender<ProcessorNodeCommand>, RemoteOperationFailure> {
         let Some(execution) = self.inner.executions.get(&subject.domain) else {
             return Err(RemoteOperationFailure::unavailable(subject.operation()));
         };
-        let unit = NodeUnitRef::new(subject.entity.clone(), subject.holder);
+        let unit = NodeUnitRef::new(subject.entity.clone(), unit);
         match execution.node_tasks.get(&unit) {
             Some(task) => Ok(task.commands.clone()),
             None => Err(RemoteOperationFailure::not_ready(subject.operation())),

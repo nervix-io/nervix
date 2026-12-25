@@ -12,6 +12,7 @@ use nervix_connector::{ClientResourceMounts, ResolvedClientConfig, render_client
 use nervix_execution::{CpuForm, CpuSemaphore, MemoryClass};
 
 use super::*;
+use crate::node_files::{NodeFile, NodeFileOperation as Op, NodeFiles};
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub(crate) enum RuntimeResourceError {
@@ -185,13 +186,20 @@ impl ProtobufDescriptorCompileConfig {
                 .collect::<error_stack::Result<Vec<_>, RuntimeResourceError>>()?
         };
 
-        protox::compile(files, includes).map_err(|error| {
-            Report::new(RuntimeResourceError::ProtobufCompilation {
-                resource: id.identifier.clone(),
-                version: id.version,
+        // Protox preserves the I/O cause for source and import files, but uses the same error
+        // type for a failed open, size check or read.
+        store
+            .node_files()
+            .attempt_with_error(NodeFile::ResourceContent, Op::Read, || {
+                protox::compile(files, includes)
             })
-            .attach_printable(error)
-        })
+            .map_err(|error| {
+                Report::new(RuntimeResourceError::ProtobufCompilation {
+                    resource: id.identifier.clone(),
+                    version: id.version,
+                })
+                .attach_printable(error)
+            })
     }
 
     pub(super) fn collect_resource_proto_files(
@@ -200,34 +208,47 @@ impl ProtobufDescriptorCompileConfig {
     ) -> error_stack::Result<Vec<PathBuf>, RuntimeResourceError> {
         let root = store.content_root(id);
         let mut files = BTreeSet::new();
-        Self::collect_proto_files_recursive(&root, &mut files)?;
+        Self::collect_proto_files_recursive(store.node_files(), &root, &mut files)?;
         Ok(files.into_iter().collect())
     }
 
-    pub(super) fn collect_proto_files_recursive(
+    fn collect_proto_files_recursive(
+        node_files: &NodeFiles,
         directory: &PathBuf,
         files: &mut BTreeSet<PathBuf>,
     ) -> error_stack::Result<(), RuntimeResourceError> {
-        let entries = std::fs::read_dir(directory).map_err(|error| {
-            Report::new(RuntimeResourceError::ReadProtobufDirectory {
-                directory: directory.clone(),
+        let mut entries = node_files
+            .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+                std::fs::read_dir(directory)
             })
-            .attach_printable(error)
-        })?;
-        for entry in entries {
-            let entry = entry.map_err(|error| {
-                Report::new(RuntimeResourceError::ReadProtobufDirectoryEntry {
+            .map_err(|error| {
+                Report::new(RuntimeResourceError::ReadProtobufDirectory {
                     directory: directory.clone(),
                 })
                 .attach_printable(error)
             })?;
+        while let Some(entry) = node_files
+            .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+                entries.next().transpose()
+            })
+            .map_err(|error| {
+                Report::new(RuntimeResourceError::ReadProtobufDirectoryEntry {
+                    directory: directory.clone(),
+                })
+                .attach_printable(error)
+            })?
+        {
             let path = entry.path();
-            let file_type = entry.file_type().map_err(|error| {
-                Report::new(RuntimeResourceError::InspectProtobufPath { path: path.clone() })
-                    .attach_printable(error)
-            })?;
+            let file_type = node_files
+                .attempt(NodeFile::ResourceDirectory, Op::Inspect, || {
+                    entry.file_type()
+                })
+                .map_err(|error| {
+                    Report::new(RuntimeResourceError::InspectProtobufPath { path: path.clone() })
+                        .attach_printable(error)
+                })?;
             if file_type.is_dir() {
-                Self::collect_proto_files_recursive(&path, files)?;
+                Self::collect_proto_files_recursive(node_files, &path, files)?;
             } else if file_type.is_file()
                 && path
                     .extension()
@@ -651,6 +672,7 @@ mod tests {
 
         let missing_directory = store_root.path().join("missing-directory");
         let directory = ProtobufDescriptorCompileConfig::collect_proto_files_recursive(
+            store.node_files(),
             &missing_directory,
             &mut BTreeSet::new(),
         )

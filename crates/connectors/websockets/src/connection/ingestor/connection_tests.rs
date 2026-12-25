@@ -32,6 +32,23 @@ use tokio_tungstenite::{
 
 use super::{connection::ConnectionEnding, *};
 
+#[test]
+fn upgrade_request_preserves_utf8_application_header_bytes() {
+    let value = "Zürich ✓";
+    let headers = WebsocketsUpgradeHeaders::parse(&[nervix_models::WebsocketsUpgradeHeader {
+        name: "X-Tenant".to_string(),
+        value: value.to_string(),
+    }])
+    .assured("UTF-8 application header text is valid");
+    let mut request = "ws://localhost/events"
+        .into_client_request()
+        .assured("the fixture URL forms an upgrade request");
+
+    WebsocketConnection::install_request_headers(&mut request, &headers);
+
+    assert_eq!(request.headers()["x-tenant"].as_bytes(), value.as_bytes());
+}
+
 #[nervix_primitives::test]
 async fn a_message_retains_its_upgrade_snapshot_and_exact_data_frame_kind() {
     struct FrameCase {

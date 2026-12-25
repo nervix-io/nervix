@@ -198,7 +198,7 @@ async fn an_http_export_answer_that_is_no_export_response_keeps_the_decode_error
         ),
         "{failure:?}"
     );
-    assert!(failure.contains::<otel_prost::DecodeError>(), "{failure:?}");
+    assert!(failure.contains::<prost::DecodeError>(), "{failure:?}");
     let description = description(&failure).assured("an export failure describes itself");
     assert!(
         description.starts_with("failed to decode OTEL HTTP protobuf response: "),

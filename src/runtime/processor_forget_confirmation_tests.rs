@@ -18,8 +18,8 @@
 )]
 
 use nervix_interconnect::{
-    PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, PartitionTransitionAnswer,
-    PartitionTransitionRequest, RemoteOperationFailure,
+    PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionRequest, RemoteOperationFailure,
 };
 
 use super::*;
@@ -230,6 +230,7 @@ impl Holder {
         let request = PartitionTransitionRequest::Release {
             subject: self.unit.subject(),
             key: BranchKey::to_remote_key(&Some(key.clone())),
+            time: PartitionReleaseTime::WorkFinished,
         };
         answer_of(self.ask(request)).await
     }
@@ -445,6 +446,7 @@ async fn a_key_confirmed_while_a_forget_waits_for_its_save_is_found_here_no_long
     let located = holder.progress(ClaimProgress::Located {
         key: kept.clone(),
         result: Ok(Some(HOLDER)),
+        offer: None,
     });
     assert_eq!(
         located.released.len(),
