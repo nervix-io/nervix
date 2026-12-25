@@ -30,7 +30,6 @@ use crate::runtime::{
     materialized_partition_moves::MaterializedPartitionMoves,
     materialized_state::{PublishedMaterializedRow, RecordMove},
     processor_partition_moves::{ProcessorBranchSlot, ProcessorPartitionMoves},
-    processor_parts::ProcessorParts,
 };
 
 /// The task that keeps a unit's state, as a lookup reads it between two of the task's events.

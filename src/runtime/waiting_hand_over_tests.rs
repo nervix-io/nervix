@@ -38,7 +38,8 @@ use crate::{
 /// idle.
 const UNTIL_IDLE: Duration = Duration::from_secs(60);
 
-/// Names the branches `acme` and `globex` in this node's table, so a route asks nobody about them.
+/// Names the branches `acme` and `globex` in this node's table, so the supervisor of a route asks
+/// nobody about them.
 fn name_tenants(runtime: &Runtime, domain: &DomainName) -> TestBranchPartition {
     schedule_parametrizer(runtime, domain);
     runtime.install_test_branch_partition(
@@ -333,6 +334,9 @@ async fn an_enforced_stop_refuses_what_a_waiting_route_has_on_the_way_to_its_bra
         ModelKind::Ingestor,
     );
     let mut tenants = TenantRoute::into_relay(&runtime, &domain, relay);
+    // The domain began to stop, so the route goes by this node's table and asks no owner about the
+    // branch. Until the stop is enforced it holds back like any other route.
+    tenants.route.begin_stop(RouteStop::FinishWithDomain);
     let mut events = runtime.subscribe_events();
     let mut completions = Vec::new();
     for value in 1..=5 {
