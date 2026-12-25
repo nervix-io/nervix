@@ -65,6 +65,10 @@ const PROGRESS: Duration = Duration::from_secs(20);
 
 const MIB: u64 = 1024 * 1024;
 
+/// The smallest staging area, in MiB, that a restore of a small archive with state runs in: one block
+/// for the archive and one to convert its state in.
+const SMALLEST_AREA: u64 = 2;
+
 /// One short key, so an archive of it takes a single block of a staging area.
 const SMALL_KEY: Keyspace = Keyspace {
     groups: 1,
@@ -317,7 +321,7 @@ fn configuration_only() -> Restore {
 /// the archive once room frees, and keeps none of the room.
 #[nervix_primitives::test]
 async fn a_dry_run_waits_for_staging_room_before_it_reads_its_archive() {
-    let node = RestoringNode::with_staging_area(1).await;
+    let node = RestoringNode::with_staging_area(SMALLEST_AREA).await;
     let archive = node.archive(SMALL_KEY).await;
     let held = node.staging().filled();
 
@@ -337,7 +341,7 @@ async fn a_dry_run_waits_for_staging_room_before_it_reads_its_archive() {
         "a dry run changes nothing in the cluster"
     );
     assert!(
-        node.staging().can_promise(1),
+        node.staging().can_promise(SMALLEST_AREA),
         "a dry run that ended keeps no room"
     );
     node.discard();
@@ -387,7 +391,7 @@ async fn a_restore_waits_for_staging_room_and_installs_state_larger_than_the_are
 /// A client that goes away while its restore waits takes the restore's place in the line with it.
 #[nervix_primitives::test]
 async fn a_restore_whose_caller_goes_away_takes_no_room() {
-    let node = RestoringNode::with_staging_area(1).await;
+    let node = RestoringNode::with_staging_area(SMALLEST_AREA).await;
     let archive = node.archive(SMALL_KEY).await;
     let held = node.staging().filled();
 
@@ -401,7 +405,7 @@ async fn a_restore_whose_caller_goes_away_takes_no_room() {
     drop(held);
 
     assert!(
-        node.staging().can_promise(1),
+        node.staging().can_promise(SMALLEST_AREA),
         "nobody waits for the room any more"
     );
     assert_eq!(*call.read.borrow(), 0);
@@ -413,7 +417,7 @@ async fn a_restore_whose_caller_goes_away_takes_no_room() {
 /// what it waited for.
 #[nervix_primitives::test]
 async fn a_restore_stops_waiting_for_staging_room_when_its_retry_validity_ends() {
-    let node = RestoringNode::with_staging_area(1).await;
+    let node = RestoringNode::with_staging_area(SMALLEST_AREA).await;
     let archive = node.archive(SMALL_KEY).await;
     let held = node.staging().filled();
     let validity = node.service().command_execution_policy().retry_validity();
@@ -433,7 +437,7 @@ async fn a_restore_stops_waiting_for_staging_room_when_its_retry_validity_ends()
     assert_eq!(*read.borrow(), 0);
     drop(held);
     assert!(
-        node.staging().can_promise(1),
+        node.staging().can_promise(SMALLEST_AREA),
         "a restore that ended has no claim to the room any more"
     );
     node.discard();
@@ -443,7 +447,7 @@ async fn a_restore_stops_waiting_for_staging_room_when_its_retry_validity_ends()
 /// leading is sent on instead of held.
 #[nervix_primitives::test]
 async fn a_restore_stops_waiting_for_staging_room_when_its_node_stops_leading() {
-    let node = RestoringNode::with_staging_area(1).await;
+    let node = RestoringNode::with_staging_area(SMALLEST_AREA).await;
     let archive = node.archive(SMALL_KEY).await;
     let held = node.staging().filled();
 
@@ -462,7 +466,7 @@ async fn a_restore_stops_waiting_for_staging_room_when_its_node_stops_leading() 
     );
     assert_eq!(*read.borrow(), 0);
     drop(held);
-    assert!(node.staging().can_promise(1));
+    assert!(node.staging().can_promise(SMALLEST_AREA));
     node.discard();
 }
 
@@ -527,8 +531,12 @@ async fn an_archive_that_leaves_no_room_for_its_state_is_refused_before_anything
 /// answered with the outcome of the restore, which ran once.
 #[nervix_primitives::test]
 async fn a_repeated_restore_waits_for_the_one_before_it_and_returns_its_outcome() {
-    let node = RestoringNode::with_staging_area(1).await;
+    let node = RestoringNode::with_staging_area(SMALLEST_AREA).await;
     let archive = node.archive(SMALL_KEY).await;
+    let other =
+        node.staging().stage(1).await.assured(
+            "the empty area has room for a file beside the one archive it is left room for",
+        );
     let reference = test_execution_reference();
     let (released, release) = oneshot::channel::<()>();
     let mut parts = parts_of(&archive).into_iter();
@@ -565,6 +573,7 @@ async fn a_repeated_restore_waits_for_the_one_before_it_and_returns_its_outcome(
         0,
         "the outcome is recorded, so the repeated archive is not needed"
     );
-    assert!(node.staging().can_promise(1));
+    drop(other);
+    assert!(node.staging().can_promise(SMALLEST_AREA));
     node.discard();
 }

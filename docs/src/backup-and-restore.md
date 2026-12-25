@@ -279,7 +279,8 @@ download is reported as a failure with its reference.
 ## Downloading The Archive
 
 The leader assembles the archive in its [staging area](#staging-room) and retains it under the
-backup's execution reference. The client then downloads it through the session service's `DownloadBackup` streaming
+backup's execution reference. The client then downloads it through the session service's
+`DownloadBackup` streaming
 call, which the web console reaches through a console WebSocket of its own;
 [Sessions](sessions.md#backup-downloads) describes the call.
 
@@ -569,9 +570,9 @@ it has room and a permit. Each deduplicator, window or materialized relay conver
 the classes it uses, which it waits for while it holds nothing of them, so it never waits behind its
 own charges. A conversion that needs more than its share gives everything back and converts again
 from its first group within a share at least twice as large. A full [staging area](#staging-room)
-never fails a conversion either: one that finds no room for its whole checkpoint writes it in pieces,
-at the cost of converting it again for each. A request larger than a whole memory class, and archived
-content that does not fit the restored shapes, end a restore at once.
+never fails a conversion either: one that finds no room for its whole checkpoint writes it in
+pieces, at the cost of converting it again for each. A request larger than a whole memory class, and
+archived content that does not fit the restored shapes, end a restore at once.
 
 ### Restore Checkpoint Storage Quota And Metrics
 
@@ -586,7 +587,8 @@ partial chunks, headers, indices and receipts, reading each unpublished entry on
 without assembling a payload. The complete footprint of a checkpoint must fit before its first chunk
 is sent to the node, and it counts from then on, so restores of several domains cannot exceed the
 allowance together. Staging a checkpoint again first removes the earlier attempt at the same
-placement in that generation, complete or not, and reuses its allowance. A node keeps its measurement for as long
+placement in that generation, complete or not, and reuses its allowance. A node keeps its
+measurement for as long
 as it stays exact, so admission and a sweep that deletes nothing read no staged entry; [Restore
 Staging Maintenance](./backup-and-restore-architecture.md#restore-staging-maintenance) describes
 when it measures again.
@@ -602,7 +604,8 @@ fresh reference. A terminal failed restore requires a fresh target domain for an
 Maintenance runs no sweep on a timer. A node sweeps once at startup, when a domain's committed
 restore installation changes or a restore that installs state stops applying, and when it stages or
 publishes restored state itself. It reclaims a chunk set on its own when the last hold on it is
-released, as when a restore's coordinator is lost while it sends a checkpoint, so a node where nothing changes scans nothing; [Restore Staging
+released, as when a restore's coordinator is lost while it sends a checkpoint, so a node where
+nothing changes scans nothing; [Restore Staging
 Maintenance](./backup-and-restore-architecture.md#restore-staging-maintenance) lists every input. A
 round runs only when the node's bulk memory has room for its 2 MiB working set; under bulk memory
 pressure it is skipped and runs again after `--control-plane-restore-staging-memory-retry-interval`,
@@ -1016,21 +1019,21 @@ that compare restored and re-exported state.
 A node keeps archives, and state on its way to or from another node, in a staging area on disk. Its
 size is `nervix-server --runtime-snapshot-staging-bytes <bytes>` or
 `NERVIX_RUNTIME_SNAPSHOT_STAGING_BYTES`. Without them it is the smaller of `128GiB` and the size of
-the volume that holds the node's temporary directory. A full staging area makes a backup or a restore
-wait. It fails neither.
+the volume that holds the node's temporary directory. A full staging area makes a backup or a
+restore wait. It fails neither.
 
-Take a leader with a 10 GiB staging area that still retains yesterday's 7 GiB archive, because nobody
-downloaded it. A new backup of 5 GiB finds no room for its files. It gives up what it staged so far,
-counts what it needs on every node, and waits until each of them has promised that room. When the old
-archive is downloaded, or its retry validity ends, the new backup captures its domains again and
-completes. Its domains keep running while it waits.
+Take a leader with a 10 GiB staging area that still retains yesterday's 7 GiB archive, because
+nobody downloaded it. A new backup of 5 GiB finds no room for its files. It gives up what it staged
+so far, counts what it needs on every node, and waits until each of them has promised that room.
+When the old archive is downloaded, or its retry validity ends, the new backup captures its domains
+again and completes. Its domains keep running while it waits.
 
 - **A backup** needs room for its archive on the leader, and for one domain's share of the state on
   each node that owns state. A backup that finds the room at its first attempt waits for nobody. One
   that had to wait captures every domain again, so a quiesced backup pauses each domain once more.
   `TIMEOUT` bounds each of these cuts, never the wait between them.
-- **A restore** waits before the leader reads the archive. It needs room for the archive and, unless it
-  is `WITHOUT STATE` or a dry run, a little more to convert state in: 8 MiB, or what the area has
+- **A restore** waits before the leader reads the archive. It needs room for the archive and, unless
+  it is `WITHOUT STATE` or a dry run, a little more to convert state in: 8 MiB, or what the area has
   left beside the archive if that is less. After that it never waits for room again.
 - **A client that waits** is not told so. The client and the server still bound each call, so a long
   wait can cut a restore's call. The Rust client, `nervix-cli` and the web console then send the
@@ -1039,13 +1042,13 @@ completes. Its domains keep running while it waits.
 - **The wait ends** when the retry validity of the command's execution reference does, 15 minutes by
   default. The command then fails and has changed nothing: send it again as a new one. It also ends
   when another node takes over as leader, which the client follows.
-- **Only size is refused.** A backup that needs more than a node's whole staging area names the node,
-  what it needs and what the area holds. A restore is refused when its archive is larger than the
-  leader's whole area, or fills it completely while it holds state to convert. Give the node a larger
-  area and restart it.
+- **Only size is refused.** A backup that needs more than a node's whole staging area names the
+  node, what it needs and what the area holds. A restore is refused when its archive is larger than
+  the leader's whole area, or fills it completely while it holds state to convert. Give the node a
+  larger area and restart it.
 
-The state that nodes save in ordinary operation never waits for this room and never fails for want of
-it. A save that finds none writes straight into the node's database instead.
+The state that nodes save in ordinary operation never waits for this room and never fails for want
+of it. A save that finds none writes straight into the node's database instead.
 
 ## Limits
 
@@ -1103,10 +1106,11 @@ produced them, range from a tenth of a second for a few branches to about three 
 thousand branches on one node and seven on three, and stay under two seconds with 72 MiB of WASM
 guest state, all far inside the drain timeout.
 
-The leader keeps the sections it captured or received as parts of the archive and copies none of them
-again, so a backup takes about its archive's size in the leader's staging area.
+The leader keeps the sections it captured or received as parts of the archive and copies none of
+them again, so a backup takes about its archive's size in the leader's staging area.
 
-A restore's model batch is not bounded by the statement and source-byte limits of a transaction. Each node must admit the
+A restore's model batch is not bounded by the statement and source-byte limits of a transaction.
+Each node must admit the
 bounded installation or publication job within its bulk working-memory budget (32 MiB by default).
 A state set, and an individual materialized relay, deduplicator keyspace or window, may exceed that
 budget. An individual job that cannot be admitted fails with the start gate still closed.
@@ -1129,8 +1133,8 @@ contents. The reasons are:
   back to themselves
 - a domain's clock mapping cannot be read at the capture time
 - a resource version's bytes are not installed on the leader, or do not match their catalog entry
-- the backup needs more [staging room](#staging-room) than a node's whole staging area has, naming the
-  node, or its retry validity ended before a node had the room
+- the backup needs more [staging room](#staging-room) than a node's whole staging area has, naming
+  the node, or its retry validity ended before a node had the room
 - the archive could not be written on this node, or a record does not encode
 - a materialized checkpoint's next read, request envelope, staging operation or group conversion
   cannot fit beside the Bulk memory it retains; the additional allocation refuses immediately
@@ -1159,9 +1163,10 @@ contents. The reasons are:
 - the backup coordinator lost its leader tenure while capturing a domain
 
 A backup that fails or is interrupted assembles no archive. The leader drops its own files and asks
-every node the backup reached to release what it staged. What such a request does not reach holds its
-staging room until its node finds the leader's run ended or `COMMAND_RETRY_VALIDITY` passed. The
-backup can be sent again, and takes a new cut. The same refusal applies to a selected stored keyspace or window
+every node the backup reached to release what it staged. What such a request does not reach holds
+its staging room until its node finds the leader's run ended or `COMMAND_RETRY_VALIDITY` passed. The
+backup can be sent again, and takes a new cut. The same refusal applies to a selected stored
+keyspace or window
 whose immutable view, native validation, typed metadata or bounded projection cannot be admitted.
 Cancellation is checked between stored chunks, identities and keys; refused or interrupted staging
 drops its files and returns their room. No partial branch checkpoint becomes an archive section.
@@ -1169,8 +1174,8 @@ drops its files and returns their room. No partial branch checkpoint becomes an 
 A restore stream the leader refuses reports `restore refused (<failure>):` and the reason, and
 changed nothing. The failures are `InvalidStream` and `InvalidStatement` for a stream that does not
 open with one `RESTORE` statement or continue with chunks, `SizeMismatch` and `DigestMismatch` for
-chunks that add up to another size or have another digest, `QuotaExceeded` for an archive larger than
-the leader's whole staging area, or one that area had no [room](#staging-room) for before the
+chunks that add up to another size or have another digest, `QuotaExceeded` for an archive larger
+than the leader's whole staging area, or one that area had no [room](#staging-room) for before the
 restore's retry validity ended, and `StagingFailed` for an archive the leader could not write.
 
 A restore the leader refuses after it received the archive reports `restore refused:` and the
@@ -1201,8 +1206,9 @@ reason, and changed nothing. The reasons are:
   restored entity declares no parametrization its archived branch keys could belong to
 - an archived materialized relay, deduplicator keyspace or window does not convert under the shape
   its restored model gives it, or its conversion cannot be admitted, naming the entity; a dry run
-  runs the same conversion. A deduplicator or window conversion the node refuses only for room is
-  converted again first, and is refused only once that refusal has lasted its 30-second wait
+  runs the same conversion
+- the archive holds state to convert and fills the leader's whole [staging area](#staging-room), so
+  nothing is left beside it to convert the state in, naming both sizes
 - the archive's metadata exceeds the node's whole restore preparation budget, or the keys of one of
   its deduplicator keyspaces need more than the metadata leaves of it, naming the deduplicator, the
   bytes its keys need and the bytes the node has
@@ -1215,8 +1221,9 @@ models the restore did not apply, a model batch the leader refused, such as a co
 cap that its Models exceed, lookup data that does not load at its path or TLS material that does
 not load, and state that does not convert or install. A node that applies the installation
 revision slowly costs the step latency, never a failure. Installation converts
-each keyspace and window as planning did, with the same wait for room, so a momentarily busy node
-does not fail the step; a refusal for room that outlasts the wait does. A node whose restore
+each keyspace and window as planning did. A busy node or a full staging area does not fail the step;
+a checkpoint that a node's [restore checkpoint storage
+quota](#restore-checkpoint-storage-quota-and-metrics) cannot hold does. A node whose restore
 preparation budget has no room for a keyspace's keys now delays the step: the restore gives back all
 the memory it holds of that budget while it waits, and goes on from the step. An admitted restore
 that cannot reach its first step not recorded, because the leader no longer holds its archive or the

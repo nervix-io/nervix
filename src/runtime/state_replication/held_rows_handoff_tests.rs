@@ -261,7 +261,7 @@ async fn a_replica_is_answered_with_the_newest_rows_while_the_staging_area_is_fu
         .await
         .assured("an empty area has room for one file");
     // More than one snapshot section of rows, which are never encoded in memory together.
-    let held = node.hold_with_notes(12, 1024 * 1024);
+    let held = node.hold_with_notes(4, 3 * 1024 * 1024);
     assert_eq!(node.answered(None).await, Some(1));
     let stored = node.stored().assured("the answer's copy was saved first");
     let continued = node

@@ -1714,8 +1714,11 @@ waits for all of them. A snapshot task and a checkpoint writer hold the runtime 
 so these waits, the domain's and this one, are what keep the node database from being released
 under a write: they have no grace and cancel nothing, and last as long as the slowest of those
 writes. A materialized relay, and a window whose retained rows exceed one snapshot section, are
-sealed and published in bounded pieces through the node's bounded executor and its storage jobs, so
-their writes wait for capacity like any other job. The node logs nothing for these waits; a write that fails is
+written in bounded pieces through the node's bounded executor and its storage jobs, so their writes
+wait for memory and for a job like any other. None of them waits for disk room: a copy that finds no
+room for a file in the node's staging area goes [straight into the state
+store](./backup-and-restore-architecture.md#generation-storage), so a backup or a restore that fills
+the area never holds up a stop. The node logs nothing for these waits; a write that fails is
 logged at `warn` as `failed to flush branch state snapshot during shutdown`,
 `failed to flush materialized relay snapshot during shutdown`,
 `failed to flush kafka offset snapshot during shutdown` or
@@ -1897,7 +1900,7 @@ strongly consistent, selected runtime state is checkpointed, and the hot path is
 | Committed control-plane state: models, schedules, domain lifecycle, cordons, users, resources | Reopens from the committed generation | Reopens from the last committed generation; nothing acknowledged is lost |
 | Published consensus snapshots | Reopen from the current manifest; a marked installation is finished before state is exposed | Reopen from the current manifest; a marked installation is redone before state is exposed |
 | Durable handoff and forced-recovery preparations | Preserved, then reconciled or activated | Preserved, then reconciled or activated |
-| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, also when the limit of the node's termination ended it; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are sealed to quota-owned files and written as segments synchronized before their header | Reopen at the last completed periodic checkpoint; a window continues without the rows it confirmed after that checkpoint, which no source sends again |
+| Runtime-state checkpoints: Kafka domain offsets, deduplicator and window state, materialized relay records | Written once more before their domain's stop completes: Kafka domain offsets and materialized relay records once the tasks that change them have ended, and a deduplicator or window branch what it published last, also when the limit of the node's termination ended it; a materialized relay, and a window whose retained rows exceed one 8 MiB snapshot section, are written as segments synchronized before their header, from a staged file or, when the staging area has no room for one, straight from memory | Reopen at the last completed periodic checkpoint; a window continues without the rows it confirmed after that checkpoint, which no source sends again |
 | Stateful inferencer tensors | The branch's final published tensor generation is persisted before its stop completes, also when the limit of the node's termination ended it; `STOP` and `START` retain it | Reopen at the newest surviving snapshot for the same model identity and branch incarnation; admitted inputs after that snapshot are not replayed |
 | Rows a reorderer holds | Cut and negatively acknowledged; the branch's last snapshot is an empty one, so none returns beside the row its source sends again | Continue, in order, from the newest surviving snapshot. Rows taken in after it come again only from a source that waits for their acknowledgement; a row of the snapshot that such a source sends again is passed on twice |
 | WASM guest state | Each branch's newest state, which its guest saved after its last callback, is written before its domain's stop completes, also when the limit of the node's termination ended the branch; `STOP` and `START` retain it | Reopens at the last completed periodic checkpoint; the changes made after it are lost, although their inputs were acknowledged, and no source sends those again |
@@ -1917,16 +1920,18 @@ branches a full idle lifetime while preserving their record event watermarks. A 
 retains its durable activation gate across restart. A normal `START` creates a new generation and clears materialized
 rows while retaining compatible WASM, offset, branch lifecycle, deduplicator, window and stateful
 inferencer state. Periodic materialized
-flushes seal to quota-owned files and write bounded database segments, synchronizing their data
-before the replacement header, so a large relay has the same shutdown durability boundary. See
+flushes write bounded database segments, from a staged file where the staging area has room for one,
+and synchronize their data before the replacement header, so a large relay has the same shutdown
+durability boundary. See
 [Generation Storage](backup-and-restore-architecture.md#generation-storage). A deduplicator or
 window backup likewise captures what each branch task publishes when the cut's lifecycle
 checkpoint asks it to, independently of the periodic interval, and a restore rebuilds each branch's
 native checkpoint from its archived Arrow groups and streams it through the same publisher, one
 bounded group at a time, including a keyspace or a window larger than the bulk memory budget. A
 window whose retained rows exceed one 8 MiB snapshot section is persisted the way a materialized
-relay is: its periodic and stopping checkpoints seal in bounded pieces to a quota-owned file, and
-its segments are synchronized before the header that selects them, so a restored window larger
+relay is: its periodic and stopping checkpoints are written in bounded pieces, through a staged file
+or straight into the state store, and its segments are synchronized before the header that selects
+them, so a restored window larger
 than the bulk memory budget survives a graceful restart with the rows it admitted afterwards.
 
 The graceful column does not hold for a domain's enforced `STOP`: a deduplicator, window, stateful
@@ -2248,7 +2253,9 @@ dot as `%2E`, so startup never removes its versions. See
 
 A backup archive a node retains for download is a temporary file in its staging area and is never
 durable. Stopping the node, gracefully or not, loses it: a later download is refused, while the
-backup's recorded outcome stays retained under its execution reference. See
+backup's recorded outcome stays retained under its execution reference. A backup that the stop cuts
+off gives back what it staged on this node as it ends, and what other nodes staged for it once they
+see that this run of the node ended. See
 [Backup And Restore](./backup-and-restore.md#downloading-the-archive).
 
 Unpublished restore checkpoint namespaces remain in the runtime database after an interrupted

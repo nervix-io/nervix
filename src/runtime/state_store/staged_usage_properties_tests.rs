@@ -78,6 +78,8 @@ fn generated_payload(arbitrary: &mut Arbitrary<'_>) -> Vec<u8> {
 }
 
 /// The description of a checkpoint that holds `payload`.
+///
+/// Non-security BLAKE3: names the content of the test payload.
 fn described(payload: &[u8]) -> CheckpointMetadata {
     CheckpointMetadata {
         lineage: nervix_models::CheckpointLineage::new(0),

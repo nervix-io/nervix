@@ -47,6 +47,7 @@ impl UploadedCheckpoint {
         }
     }
 
+    /// Non-security BLAKE3: describes the test payload as its coordinator describes it.
     fn metadata(&self) -> CheckpointMetadata {
         CheckpointMetadata {
             lineage: nervix_models::CheckpointLineage::new(0),

@@ -764,6 +764,10 @@ mod tests {
     /// on how rows were grouped into runs, which archive groups change.
     const MERGED_OUTPUT: &str = "mean_latency";
 
+    /// More than any window of these tests takes as a checkpoint, and far less than the area the
+    /// native checkpoint keeps its own part of.
+    const CHECKPOINT_ROOM: u64 = 64 * 1024 * 1024;
+
     /// The archive group limit that seals every row as a group of its own.
     const ROW_GROUP_LIMIT: u64 = 64;
 
@@ -1107,9 +1111,9 @@ mod tests {
         .conversion()
         .assured("a bounded window's buckets fit the address space");
         let mut file = staging
-            .stage(SnapshotStagingLimits::default().staging_bytes)
+            .stage(CHECKPOINT_ROOM)
             .await
-            .assured("an empty staging area has room for the checkpoint");
+            .assured("the staging area has room for the checkpoint beside the native one");
         let mut builder = conversion
             .checkpoint(executor, &mut file)
             .assured("the checkpoint starts");

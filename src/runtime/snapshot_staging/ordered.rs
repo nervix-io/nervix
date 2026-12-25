@@ -50,8 +50,9 @@ pub(crate) trait LaidOutCheckpoint: Sync {
     /// The most bytes the checkpoint takes, which is the room its file needs.
     fn bound(&self) -> u64;
 
-    /// The bytes of the parts it writes only after what follows them, such as a header that counts
-    /// it, and zero for a checkpoint written in order.
+    /// The most bytes of the parts it writes only after what follows them, such as a header that
+    /// counts it, and zero for a checkpoint written in order. A part that nothing follows is written
+    /// in order after all, so an empty checkpoint may write less than this late.
     fn late_bytes(&self) -> u64;
 
     /// The most state-read memory one write of it holds for what its parts are encoded from, beside

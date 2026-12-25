@@ -79,6 +79,8 @@ pub(super) struct EncodingWriter<'a> {
 impl<'a> EncodingWriter<'a> {
     /// A writer of at most `maximum` bytes into `output`, one unit of `unit` bytes at a time, which
     /// `hasher` checksums as `output` takes them.
+    ///
+    /// Non-security BLAKE3: takes the checksum of the artifact these bytes are part of.
     pub(super) fn new(
         output: &'a mut dyn Write,
         unit: usize,

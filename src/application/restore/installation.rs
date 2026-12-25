@@ -23,6 +23,7 @@ use std::collections::BTreeMap;
 
 use arch_into::ArchInto as _;
 use error_stack::Report;
+use futures_util::future::BoxFuture;
 use meticulous::OptionExt as _;
 use nervix_interconnect::{StatePlacementEnvelope, backup::RestoreStateInventory};
 use nervix_models::{
@@ -83,43 +84,50 @@ pub(super) struct CheckpointInstaller<'a> {
 impl CheckpointInstaller<'_> {
     /// Installs the checkpoint `conversion` gives and counts it in `inventories`. Nothing is
     /// installed when the archive holds nothing the checkpoint would keep.
-    pub(super) async fn install_converted<C: CheckpointConversion>(
-        &self,
-        checkpoint: PlacedCheckpoint<'_>,
-        conversion: &C,
-        inventories: &mut BTreeMap<ClusterNodeName, RestoreStateInventory>,
-    ) -> Result<(), StepFailure> {
-        let converted = self
-            .room
-            .convert(conversion)
-            .await
-            .map_err(|error| checkpoint.conversion_failure(&error))?;
-        let Some(mut pieces) = converted else {
-            return Ok(());
-        };
-        let mut upload =
-            CheckpointUpload::begin(self, &checkpoint, pieces.length(), pieces.digest()).await?;
-        loop {
-            nervix_primitives::task::consume_budget().await;
-            let piece = pieces
-                .next()
+    ///
+    /// The installation runs from the heap. The step that installs a domain's state calls this once
+    /// for every kind of state, and would otherwise carry a whole conversion of each kind on its
+    /// stack.
+    pub(super) fn install_converted<'i, C: CheckpointConversion>(
+        &'i self,
+        checkpoint: PlacedCheckpoint<'i>,
+        conversion: &'i C,
+        inventories: &'i mut BTreeMap<ClusterNodeName, RestoreStateInventory>,
+    ) -> BoxFuture<'i, Result<(), StepFailure>> {
+        Box::pin(async move {
+            let converted = self
+                .room
+                .convert(conversion)
                 .await
                 .map_err(|error| checkpoint.conversion_failure(&error))?;
-            let Some(piece) = piece else {
-                break;
+            let Some(mut pieces) = converted else {
+                return Ok(());
             };
-            let length = piece.length();
-            // The piece is let go of once every node took it: its room is what the next one is
-            // converted in.
-            upload
-                .send(StagedBytes {
-                    file: piece,
-                    position: 0,
-                    length,
-                })
-                .await?;
-        }
-        upload.finish(inventories).await
+            let mut upload =
+                CheckpointUpload::begin(self, &checkpoint, pieces.length(), pieces.digest())
+                    .await?;
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                let piece = pieces
+                    .next()
+                    .await
+                    .map_err(|error| checkpoint.conversion_failure(&error))?;
+                let Some(piece) = piece else {
+                    break;
+                };
+                let length = piece.length();
+                // The piece is let go of once every node took it: its room is what the next one is
+                // converted in.
+                upload
+                    .send(StagedBytes {
+                        file: piece,
+                        position: 0,
+                        length,
+                    })
+                    .await?;
+            }
+            upload.finish(inventories).await
+        })
     }
 
     /// Installs the checkpoint whose native form `bytes` already are, under their `digest`, and

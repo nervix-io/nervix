@@ -4,7 +4,7 @@
 //! - **Owns.** Capturing a revision, encoding it into a staged file or in memory, transferring
 //!   bounded chunks, waiting for the room a received checkpoint lands in, verifying it, and
 //!   installing it through the replica's assignment token.
-//! - **Depends on.** Kafka offset state, admitted execution, quota-owned staging and interconnect.
+//! - **Depends on.** Kafka offset state, admitted execution, the staging area and interconnect.
 //! - **Must not know.** Brokers, consumer groups, Plexus, or scheduling policy.
 
 #![cfg_attr(
@@ -27,7 +27,9 @@ use futures_util::{
     stream::{self, BoxStream},
 };
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_execution::{BudgetedBuffer, ChargedBytes, CpuForm, CpuSemaphore, MemoryClass};
+use nervix_execution::{
+    BudgetedBuffer, COOPERATIVE_UNIT_BYTES, ChargedBytes, CpuForm, CpuSemaphore, MemoryClass,
+};
 use nervix_interconnect::{
     DescribeKafkaOffsets, IncomingByteStream, KafkaOffsetRevision, RemoteOperationFailure,
     RemoteOperationSubject, StreamHandlerError, StreamingResponse, SyncKafkaOffsets,
@@ -346,21 +348,29 @@ impl Runtime {
         let (charge, scratch) = charge
             .split(bounds.encoded)
             .map_err(StreamHandlerError::with_cause)?;
-        let bytes = executor
+        let (bytes, digest) = executor
             .run(
-                CpuForm::Behind(CpuSemaphore::DataPath),
+                CpuForm::BySize(CpuSemaphore::DataPath),
                 charge,
                 move |charge, cancellation| {
                     let _scratch = scratch;
                     let mut encoded = BudgetedBuffer::with_limit(charge, bounds.encoded);
                     captured.write(&mut encoded, cancellation)?;
-                    Ok::<_, Report<RuntimePersistenceError>>(ChargedBytes::from_buffer(encoded))
+                    let bytes = ChargedBytes::from_buffer(encoded);
+                    let mut hasher = blake3::Hasher::new();
+                    for unit in bytes.chunks(COOPERATIVE_UNIT_BYTES.arch_into()) {
+                        cancellation
+                            .check()
+                            .change_context(RuntimePersistenceError::Cancelled)?;
+                        hasher.update(unit);
+                    }
+                    let digest = *hasher.finalize().as_bytes();
+                    Ok::<_, Report<RuntimePersistenceError>>((bytes, digest))
                 },
             )
             .await
             .map_err(StreamHandlerError::with_cause)?
             .map_err(StreamHandlerError::with_cause)?;
-        let digest = *blake3::hash(&bytes).as_bytes();
         // The transport sends the checkpoint in the receiver's chunks.
         Ok(EncodedOffsets {
             length: bytes.len().arch_into(),

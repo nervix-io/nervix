@@ -949,7 +949,7 @@ Choose checks relevant to the configured graph:
   restore into a fresh target name.
   Restore metadata preparation has a separate per-node `restore_metadata` memory grant, defaulting
   to 2 GiB and admitted before decoding or planning. Native lifecycle, Kafka, deduplicator and
-  window checkpoints stream through quota-owned files and 64 KiB windows with a fixed 2 MiB bulk
+  window checkpoints are converted on disk and sent in 64 KiB chunks with a fixed 2 MiB bulk
   I/O grant per operation, so a keyspace or window larger than the 32 MiB bulk budget restores; a
   deduplicator conversion also charges its resident keyspace to `restore_metadata` while it runs.
   Observe `nervix_execution_memory_reserved_bytes` by class; database and runtime `START` memory

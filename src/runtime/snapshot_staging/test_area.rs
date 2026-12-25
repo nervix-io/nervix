@@ -93,26 +93,18 @@ pub(super) async fn room_for_late_parts(executor: &Executor, bytes: u64) -> Rese
 }
 
 /// The bytes of `layout` in the order a save without a file writes them: once for its late parts,
-/// once for its length and digest, and once for its bytes. The layout states exactly what it writes
-/// late, and its measurement names exactly its bytes.
+/// once for its length and digest, and once for its bytes. Its late parts have the room it states
+/// for them and no more, so a layout that states too little ends the first run, and its measurement
+/// names exactly its bytes.
+///
+/// Non-security BLAKE3: the digest the measurement is compared with.
 pub(crate) async fn written_in_order<L: LaidOutCheckpoint>(
     layout: &L,
     executor: &Executor,
 ) -> Vec<u8> {
-    let held = || executor.memory(MemoryClass::StateRead).reserved_bytes;
-    let held_before = held();
     let room = room_for_late_parts(executor, layout.late_bytes()).await;
     let late = StagedSnapshotWriter::late_parts(executor, room);
-    let late = run(layout, late, executor).await;
-    let late_bytes = held()
-        .checked_sub(held_before)
-        .assured("nothing else gives memory back meanwhile");
-    assert_eq!(
-        late_bytes,
-        layout.late_bytes(),
-        "a layout states exactly what it writes late"
-    );
-    let late = Arc::new(late);
+    let late = Arc::new(run(layout, late, executor).await);
     let measured = StagedSnapshotWriter::in_order(Measuring::new(executor), late.clone());
     let measured = run(layout, measured, executor).await;
     let taken = StagedSnapshotWriter::in_order(Taken::default(), late);
