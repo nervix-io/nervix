@@ -6183,6 +6183,12 @@ test-chaos-wasm-reset-owner-loss:
 test-chaos-replaced-owner:
     exec bash scripts/chaos/tests/replaced-owner-self-test.sh
 
+# Run the returned-replica option checks, its deployment, the parts it gives the nodes, the place it
+# requires of the parametrizer's partition, its records and its strict verdict without the other
+# external harness checks.
+test-chaos-returned-replica:
+    exec bash scripts/chaos/tests/returned-replica-self-test.sh
+
 # Run the replaced-state option checks, its record generator, the parts it gives the nodes, the
 # statements that place its graph and replace every state, its expected results and its strict verdict
 # without the other external harness checks.
