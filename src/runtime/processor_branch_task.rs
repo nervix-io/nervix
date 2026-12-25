@@ -1762,7 +1762,7 @@ async fn deliver_processor_node_input(
     key: Option<BranchKey>,
     input: BranchTaskInput,
 ) {
-    if context.refuses_for_lost_state(&key, &batch) {
+    if context.refuses_for_lost_state(&key, &input.input.batch) {
         return;
     }
     let ProcessorNodeDispatchContext {

@@ -72,7 +72,7 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
     );
     let domain = domain("default");
     let faults = ConfiguredFaultInjection::default();
-    let (_owner_runs, owner_stop) = watch::channel(false);
+    let (_owner_orders, orders) = watch::channel(RelayOwnerOrder::Serve);
 
     let first_of_a = branch_batch("a");
     let OwnerHandOn::Remote(first) = services
@@ -82,7 +82,7 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
             Unit::SINGLE,
             &first_of_a,
             &faults,
-            &owner_stop,
+            &orders,
         )
         .await
     else {
@@ -98,7 +98,7 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
             Unit::SINGLE,
             &first_of_b,
             &faults,
-            &owner_stop,
+            &orders,
         ),
     )
     .await
@@ -112,7 +112,7 @@ async fn a_hand_on_leaves_its_delivery_to_the_caller_and_keeps_each_branch_in_or
         Unit::SINGLE,
         &second_of_a,
         &faults,
-        &owner_stop,
+        &orders,
     );
     tokio::pin!(same_branch);
     assert!(
