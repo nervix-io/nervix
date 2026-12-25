@@ -705,6 +705,7 @@ async fn a_flush_change_names_the_emitter_whose_task_did_not_take_it() {
             ),
             ScheduledEmitterTask {
                 client_stop: nervix_connector::ClientReceiveStop::default(),
+                cut_report: Arc::default(),
                 commands,
                 flush_policy: watch::channel(FlushPolicy::Immediate).0,
                 stop_signal,
@@ -864,6 +865,7 @@ async fn an_emitter_swap_keeps_the_task_that_did_not_stop() {
             emitter.clone(),
             ScheduledEmitterTask {
                 client_stop: nervix_connector::ClientReceiveStop::default(),
+                cut_report: Arc::default(),
                 commands,
                 flush_policy: watch::channel(FlushPolicy::Immediate).0,
                 stop_signal,

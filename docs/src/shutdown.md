@@ -154,8 +154,8 @@ Every other wait of a shutdown has a bound of its own:
   deadline passes, or when the node it is for took it or left the cluster. For a Kafka position kept
   with `OFFSET BY DOMAIN` the assigned state replicas answer. A replica that lost this node before it
   could answer does so once the two can reach each other again.
-- Each emitter finishes what its client holds within the domain drain timeout, as a domain's stop
-  gives it.
+- As its task ends, each emitter lets an attempt a retry just began run to its outcome and finishes
+  what its client holds, both within the domain drain timeout, as a domain's stop gives it.
 - The release of the cordon the moves set waits for what remains of the shutdown timeout, and for
   at least four Raft heartbeats, as [Releasing The Drain Cordon](#releasing-the-drain-cordon)
   describes.
@@ -655,8 +655,37 @@ local intake closure is permanent for the stopping process.
 reads as stopping on the node, as a domain's `STOP` makes it read on every node, whatever the
 domain's committed status; a domain the node installs while it saves reads as stopping from its
 start. An emitter that a flush finds waiting for a retry completes the flush at once, and one whose
-publish fails during a flush hands its records to its retry schedule rather than retrying inline,
-so a destination that is down cannot hold the save.
+publish or commit fails during a flush hands its records to its retry schedule rather than retrying
+inline. A flush or a commit that was already waiting out a retry of its own as the domain began to
+stop hands them over at that moment.
+
+**What waits behind a retry.** An emitter that retries a record leaves its further input in its
+relays, and the routes and ingestors before them wait for room. What the save does with that input
+depends on whether the domain goes on without this node:
+
+- **The domain ends with this node.** No other node can take this node's work, and none that stays
+  runs a part of the domain. The emitter takes that input as well, as it does for a `STOP` of its
+  domain, so the batches behind the retried one, in a relay, in a route or in an ingestor's hand,
+  reach the emitter and rest there. A destination that is down therefore cannot hold the save. Only
+  an emitter with a `REQUIRED WAIT` dependency still leaves its input where it is, and the save
+  waits for its destination.
+- **The domain goes on elsewhere.** The emitter leaves that input where it is. The other nodes keep
+  what they hold for the emitter until its next owner runs and delivers it; a record the emitter
+  took now would only be cut with the rest of the save. A batch this node itself still holds for an
+  emitter whose destination is down, on this node or on another, keeps the save open until that
+  emitter can take it.
+
+Every domain goes on elsewhere while another node can take new work. When none can, because each of
+them is cordoned, lost or stopping too, or there is none, a domain goes on only where a node that
+stays runs a part of it, as a cordoned node goes on running the units it has. An ingestor that every
+node runs, such as an endpoint's, is no such part, since the relays it fills end with this node. A
+request another node's endpoint takes in while this node saves therefore reaches those relays as
+usual, and the save cuts it with the rest.
+
+The node reads this as the save begins, follows every change of it while it saves, and logs both at
+`info`. So once the last of the other nodes begins to stop too, the emitter takes its input after
+all. A node that left before this one heard that it stops counts until `node-unavailability-timeout`
+shows that it is gone, which delays the save by that time at most.
 
 **Letting the work in motion come to rest.** While the save runs, the node's relays, processors,
 emitters, and acknowledgement paths stay alive, and so do the supporting services that work
@@ -725,7 +754,9 @@ The save ends with a confirmation pass. After a flush generation observes no wor
 more generation must also observe none, and no relay may have admitted or handed on a batch, and no
 acknowledgement may have set out, since it was requested, so work that an upstream node publishes
 after a downstream node finished its own flush is not left behind. A domain rests only when that
-confirming generation completes that way.
+confirming generation completes that way. A participant counts as at work while it handles the
+generation. The save therefore takes the count it compares with before it requests the generation,
+and judges the domain only once every participant completed it.
 Quiesced backup applies the same admitted-work view to its selected domain across all live nodes.
 Like the save, it asks a node for a draining generation only while that node holds admitted
 work, and it requests a separate cluster-wide confirming generation before capturing checkpoints.
@@ -794,7 +825,8 @@ never holds the save open:
   finish, because the dependency is not there. Every force flush retries it against the state that
   is present.
 - **Records an emitter holds for a retry.** Its destination did not take them, and only its retry
-  schedule would send them again.
+  schedule would send them again. The records that waited behind them rest there too once the
+  emitter took them, which it does when the domain ends with this node.
 - **Rows a reorderer holds until their release time, and records a correlator holds until their
   partner arrives.**
 - **Outstanding force-flush obligations.** They are the mechanism of the save, not work waiting
@@ -813,14 +845,23 @@ about a branch and goes by the branch table its node holds, as described below.
 **What the save cuts.** The last look shows held work alone. A publish that a retry put on the wire
 since the domains rested is work in motion, and so is the acknowledgement it sends on its way. The
 save therefore drains on until the destination answered or its client's own request deadline passed,
-and until that acknowledgement reached its source. The held work whose kind has no saved form yet is
-cut as the executions stop, and the save reports each cut at `warn` with its `domain`,
-`entity_kind`, `entity`, `kind` and `items`:
+and until that acknowledgement reached its source. A slow transport costs the save time, never a
+confirmation. The save then lists, domain by domain, what stopping the execution is about to cut, in
+the same step that tells the execution to stop. Only what the emitters hold is recorded later,
+because a destination can still come back. An emitter goes on retrying until the save ends its task.
+It then lets an attempt on the wire run to its outcome, within the domain drain timeout, begins no
+other, and counts what it still holds. A record its destination confirmed is therefore never reported
+as cut. The node's ingestors have ended by then, so a source with acknowledgements may send such a
+record once more after the restart. From the moment the node lists what the rest of a domain holds,
+a record that fails in an emitter reaches no `ON … ERROR` arm, which could only send it into a graph
+that ends. It counts with what the emitter still holds. The node reports each cut at `warn` with its
+`domain`, `entity_kind`, `entity`, `kind` and `items`:
 
 | Log message | Kinds | What was cut |
 | --- | --- | --- |
-| `graceful shutdown cut held work that has no saved form yet` | `required_wait_messages`, `emitter_undelivered`, `reorderer_rows`, `correlator_records`, `relay_batches`, `node_batches` | Held work whose kind has no saved form yet |
+| `graceful shutdown cut held work that has no saved form yet` | `required_wait_messages`, `emitter_undelivered`, `reorderer_rows`, `correlator_records`, `relay_batches`, `node_batches` | Held work whose kind has no saved form yet, listed where it rests. The two kinds of batches name held work that moved on after its domain rested, such as a reorderer's rows whose time came, or records an emitter gave up while one of its error arms was at work on them |
 | `graceful shutdown ended an ingestor's session and cut the payloads its pause retained` | `ingestor_pause_buffer` | Payloads an ingestor's quiesce buffer still retained at the stop, for a hold still open or from an earlier one |
+| `graceful shutdown cut work that was still in motion as it saved` | `publish_on_the_wire`, `relay_admitting` | An attempt a retry began after its domain rested and whose destination had not answered when the domain drain timeout passed, so it may have taken the records reported as undelivered beside it, or a relay that took a batch while the node looked at what it would cut |
 
 What is cut is negatively acknowledged when the domain's execution stops: an ingestor with external
 acknowledgements redelivers it after the restart, and an ingestor in `MODE NO ACK` loses it. A
@@ -1486,15 +1527,16 @@ redeliver the record after restart; an unacknowledged endpoint ingestor cannot. 
 applied a request whose successful response was lost can receive it again after that redelivery.
 Stopping the emitter's execution cancels an HTTP attempt its task still waits in, at once. It does
 not wait for that client's full attempt timeout or turn the canceled request into a record-specific
-success or rejection.
+success or rejection. A completed `STOP` and a node's save report what they cut, so they let such an
+attempt run to its outcome first, within the domain drain timeout.
 
 A `NO ACK` emitter on Kafka, Pulsar or MQTT QoS 0 reaches its completion point when its client
 takes a record, so the save can rest while the client still holds records it has not sent. Every
 emitter therefore finishes its emitter when it stops: the host calls the emitter contract's finish hook
 once the emitter will publish nothing more, and records what the hook did. An emitter that moves to
 another node finishes as part of that move's stop, by the stop's deadline. An emitter that stops in
-place finishes when the save stops its domain's execution, which ends the emitter task wherever it
-is and gives the hook the domain drain timeout. Kafka flushes its
+place finishes when the save stops its domain's execution, which ends the emitter task after its
+last attempt and gives the hook the rest of the domain drain timeout. Kafka flushes its
 producer's local queue within that time, ignoring `linger.ms`; records still awaiting their delivery
 report when it ends are lost, and the emitter logs at `warn` how many, counting records alone and
 not the events waiting in librdkafka's queue, and reports them as its transient error and an error
@@ -1678,27 +1720,29 @@ with each emitter's count of publishes on the wire so the last one ending wakes 
 is about to cut, and then ends the domain's tasks with the final snapshot writes described above.
 Each node records its cut while the domain's tasks still run, before it installs the stopped domain
 clock that the same committed revision carries, because a branch that loses its clock ends on its
-own and with it the count of what it held. An enforced stop's teardown, once a request's
-`ENFORCE AFTER` or the licensing stop's fixed time has passed, records what it cuts and ends the
-tasks at once, with no time of their own: emitters get no time to finish, every relay, processor,
-generator, reingestor and placement task ends where it is, and each deduplicator, window,
-inferencer, reorderer and WASM processor branch keeps the last snapshot it took before the stop
-instead of writing what it published since; a window that continues from a running copy after
-`START` is reported as [What Survives](#what-survives) describes. The report lists what a reorderer
-held as cut, because its sources are told that the rows were not processed. The rows of its last
-snapshot continue after `START` all the same. What the domain's ingestors have in hand is cut the
-same way: a request, a frame, a client batch or a payload from a broker or a poll that is still
-being decoded or still waiting for its routes, and a payload a pause retained that is being
-delivered. The client of a request or a batch that was cut hears that its outcome is unknown, with
-cause `interrupted`, because some of its rows can be in the graph already. A broker's payload stays
-unconfirmed, so the broker delivers it again after the next `START`, and a transport that keeps no
-positions loses what was cut. An acknowledgement the end overtakes on its way to its source is no
-cut, because the domain finished its record, but the source never confirms the position and presents
-the record again. Each node keeps what its teardown cut, by entity and kind, until the owner collects
-it into the stop's report. The owner asks every node for its report at once over the drain exchange,
-and a node answers as soon as its teardown ended, announced by its record of the cut. A node that
-left before it answered, or that restarted or never ran the domain and so holds no report for that
-stop, is unreported, and a node that becomes live while the owner collects is asked too. See
+own and with it the count of what it held. An emitter can still deliver until its task ends, so each
+answers then what it holds, and the node adds the answers to its record as the teardown ends. An
+enforced stop's teardown, once a request's `ENFORCE AFTER` or the licensing stop's fixed time has
+passed, records what it cuts and ends the tasks at once, with no time of their own: emitters get no
+time to finish, every relay, processor, generator, reingestor and placement task ends where it is,
+and each deduplicator, window, inferencer, reorderer and WASM processor branch keeps the last
+snapshot it took before the stop instead of writing what it published since; a window that continues
+from a running copy after `START` is reported as [What Survives](#what-survives) describes. The
+report lists what a reorderer held as cut, because its sources are told that the rows were not
+processed. The rows of its last snapshot continue after `START` all the same. What the domain's
+ingestors have in hand is cut the same way: a request, a frame, a client batch or a payload from a
+broker or a poll that is still being decoded or still waiting for its routes, and a payload a pause
+retained that is being delivered. The client of a request or a batch that was cut hears that its
+outcome is unknown, with cause `interrupted`, because some of its rows can be in the graph already.
+A broker's payload stays unconfirmed, so the broker delivers it again after the next `START`, and a
+transport that keeps no positions loses what was cut. An acknowledgement the end overtakes on its
+way to its source is no cut, because the domain finished its record, but the source never confirms
+the position and presents the record again. Each node keeps what its teardown cut, by entity and
+kind, until the owner collects it into the stop's report. The owner asks every node for its report
+at once over the drain exchange, and a node answers as soon as its teardown ended, announced by its
+record of the cut. A node that left before it answered, or that restarted or never ran the domain
+and so holds no report for that stop, is unreported, and a node that becomes live while the owner
+collects is asked too. See
 [Stopping A
 Domain](./domains-and-time.md#stopping-a-domain) for the statement, its clauses and its answers.
 
@@ -2300,7 +2344,9 @@ The phase records are the primary signal:
 | `info` | `public listeners still hold client connections after their grace period; cutting them` |
 | `info` | `shutdown admission phase finished` |
 | `info` | `this node is turning off and stopped taking part in service work` |
+| `info` | `judged which domains other nodes go on running while this node saves what it holds`, with them in `elsewhere` |
 | `info` | `closed local intake; saving what this node holds` |
+| `info` | `the domains other nodes go on running changed while this node saves what it holds`, with them in `elsewhere` |
 | `info` | `the work in motion on this node rests` |
 | `warn` | `graceful shutdown cut held work that has no saved form yet`, and the other cuts of [What The Save Cuts](#saving-what-the-node-holds) |
 | `info` | `this node saved what it holds` |
@@ -2417,7 +2463,9 @@ Start from the outcome on each phase record.
 - **`shutdown save phase finished` absent, process killed.** The save did not end before the
   supervisor's grace period. The save waits only for work in motion; read the node's last records
   for a publish on the wire whose destination does not answer, or for storage that stopped
-  answering.
+  answering. Where `judged which domains other nodes go on running while this node saves what it
+  holds` names a domain that goes on elsewhere, look for an emitter of it whose destination is down
+  as well: batches that wait behind the record it retries hold the save open.
 - **`shutdown move phase finished outcome=Disrupted`, exit status `1`.** The node's units did not all
   move to other nodes. The records below say why; the units that did not move stay saved on the
   node, and their work stops until it restarts or the cluster gives them other nodes. Raise
@@ -2444,8 +2492,8 @@ Start from the outcome on each phase record.
   collector that needs longer to take the last spans.
 - **`graceful shutdown cut held work that has no saved form yet`.** Expected for work that only a
   timer or further input could move, such as records an emitter holds for a retry because its
-  destination is down. An ingestor with external acknowledgements redelivers the cut work after the
-  restart.
+  destination is down, and those that waited behind them. An ingestor with external acknowledgements
+  redelivers the cut work after the restart.
 - **`timed out reaching the leader before requesting a graceful shutdown drain`.** The node observed
   no leader before its shutdown timeout passed, so none of its units moved.
 - **`failed to drain local node before graceful shutdown`.** The leader moved only part of the

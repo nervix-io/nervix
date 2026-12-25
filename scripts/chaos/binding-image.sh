@@ -2,6 +2,18 @@
 # Source-derived binding tool images have one immutable identity for a suite. Their source and
 # installed-wheel provenance must agree with the product revision before the client starts.
 
+# The scenarios whose client runs in the binding image. Each of them requires one, and no other
+# scenario takes one.
+binding_image_scenarios=(binding-endpoints crowded-links)
+
+binding_image_used_by() {
+    local scenario
+    for scenario in "${binding_image_scenarios[@]}"; do
+        [[ "${scenario}" != "$1" ]] || return 0
+    done
+    return 1
+}
+
 binding_image_labels_match() {
     local labels="$1"
     local revision="$2"

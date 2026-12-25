@@ -6061,7 +6061,7 @@ coverage-chaos-binding:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p "{{ cargo_target_dir }}/chaos-binding-coverage"
-    PYTHONDONTWRITEBYTECODE=1 uvx --from coverage==7.11.0 coverage run --data-file "{{ cargo_target_dir }}/chaos-binding-coverage/python.coverage" --branch --source=scripts.chaos.binding_client,scripts.chaos.binding_evidence,scripts.chaos.install_binding -m unittest scripts.chaos.tests.test_binding
+    PYTHONDONTWRITEBYTECODE=1 uvx --from coverage==7.11.0 coverage run --data-file "{{ cargo_target_dir }}/chaos-binding-coverage/python.coverage" --branch --source=scripts.chaos.binding_client,scripts.chaos.binding_evidence,scripts.chaos.install_binding,scripts.chaos.crowded_links_client -m unittest scripts.chaos.tests.test_binding scripts.chaos.tests.test_crowded_links
     uvx --from coverage==7.11.0 coverage lcov --data-file "{{ cargo_target_dir }}/chaos-binding-coverage/python.coverage" -o "{{ cargo_target_dir }}/chaos-binding-coverage/python.lcov"
 
 # Build the binding tool image before an experiment, so a chaos run compiles nothing: a debug wheel
@@ -6297,6 +6297,12 @@ test-chaos-crowded-relays:
 # batch was too long to describe at once and its verdict without the other external harness checks.
 test-chaos-many-rows:
     exec bash scripts/chaos/tests/many-rows-self-test.sh
+
+# Run the crowded-links option checks, its graph and placement, its verdict and the controls of its
+# client program without the other external harness checks.
+test-chaos-crowded-links:
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.chaos.tests.test_crowded_links
+    bash scripts/chaos/tests/crowded-links-self-test.sh
 
 # Run the hostname-handover option checks, its record generator, its client's routes mode and its
 # verdict without the other external harness checks.
