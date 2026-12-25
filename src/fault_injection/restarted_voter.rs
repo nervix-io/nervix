@@ -183,7 +183,7 @@ impl FaultInjection {
         pause.release();
         pause.wait_until_delivered().await;
         self.inner.relayed_voter_gossip.remove(observer);
-        self.inner.gossip_links.send_replace(());
+        self.inner.gossip_links.send_modify(|_| {});
     }
 
     /// Arm only after every node has stopped, so the judgement a fixture waits for belongs to a

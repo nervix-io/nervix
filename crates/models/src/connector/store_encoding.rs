@@ -457,7 +457,7 @@ impl StoreEncodings {
 /// How a list written as JSON text holds its elements, as every store that writes a list as one
 /// JSON value does: JSON numbers hold every integer exactly and every finite float, but no NaN or
 /// infinity; octets travel as padded base64 strings and instants as RFC 3339 strings. No JSON value
-/// is a `DURATION`, and no `DECIMAL` is written as one.
+/// is a `DURATION`. Decimals are written in full to a text destination that keeps the JSON text.
 pub const JSON_TEXT_ELEMENTS: [ScalarEncoding; StoreScalar::COUNT] = {
     use StoreEncoding as E;
     use StoreScalar as S;
@@ -489,12 +489,7 @@ pub const JSON_TEXT_ELEMENTS: [ScalarEncoding; StoreScalar::COUNT] = {
                 reason: "no JSON value holds a DURATION losslessly",
             },
         ),
-        ScalarEncoding::new(
-            S::Decimal,
-            E::Rejected {
-                reason: "no DECIMAL is written as a JSON value",
-            },
-        ),
+        ScalarEncoding::new(S::Decimal, E::exact("exact JSON number in a text column")),
     ]
 };
 

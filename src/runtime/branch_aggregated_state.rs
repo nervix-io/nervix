@@ -21,383 +21,6 @@ use super::{
 };
 use crate::metrics::{RuntimeMetrics, RuntimeMetricsSnapshot};
 
-#[cfg(test)]
-mod tests {
-    use meticulous::ResultExt as _;
-    use nervix_models::{ModelKind, ModelName, Unit};
-
-    use super::*;
-    use crate::{
-        metrics::NodeBatchMetricsSpec,
-        runtime::{
-            RuntimeState,
-            test_fixtures::{domain, named},
-        },
-    };
-
-    #[test]
-    fn a_handed_off_instance_recovers_its_totals_and_keeps_a_local_sibling() {
-        let domain = domain("instances");
-        let source: ModelName = named("source");
-        let relay = named("events");
-        let first_node = ClusterNodeName::parse("node-1").expect("valid node");
-        let next_node = ClusterNodeName::parse("node-2").expect("valid node");
-        let placement = RuntimeStatePlacement {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
-            domain: domain.clone(),
-            state: RuntimeState::BranchAggregated,
-            kind: ModelKind::Ingestor,
-            identifier: source.clone(),
-            unit: Unit::try_instance(1).assured("the fixture index fits the execution-unit range"),
-            branch_key: None,
-        };
-        let record = |metrics: &RuntimeMetrics, unit, node: &ClusterNodeName, count| {
-            metrics
-                .resolve_node_batch_metrics(NodeBatchMetricsSpec {
-                    unit,
-                    domain: &domain,
-                    kind: ModelKind::Ingestor,
-                    node: &source,
-                    relay: &relay,
-                    physical_node_id: Some(node),
-                    direction: "sent",
-                    branch: None,
-                })
-                .observe(count, 64, None);
-        };
-        let previous_metrics = RuntimeMetrics::default();
-        let previous = ReplicatedBranchAggregatedState::new(
-            placement.clone(),
-            Some(first_node.clone()),
-            &previous_metrics,
-            None,
-        )
-        .expect("the first owner installs its instance state");
-        record(
-            &previous_metrics,
-            Unit::try_instance(1).assured("the fixture index fits the execution-unit range"),
-            &first_node,
-            2,
-        );
-        previous.mark_metrics_updated();
-        let checkpoint = previous
-            .latest_snapshot(&previous_metrics)
-            .expect("the ending owner captures its final totals");
-
-        let metrics = RuntimeMetrics::default();
-        record(&metrics, Unit::FIRST_INSTANCE, &next_node, 7);
-        record(
-            &metrics,
-            Unit::try_instance(1).assured("the fixture index fits the execution-unit range"),
-            &next_node,
-            100,
-        );
-        let successor = ReplicatedBranchAggregatedState::new(
-            placement.clone(),
-            Some(next_node.clone()),
-            &metrics,
-            Some(checkpoint),
-        )
-        .expect("the successor installs exactly the transferred instance");
-        let total = |metrics: &RuntimeMetrics, unit: Unit| {
-            let nervix_models::UnitKind::Instance(index) = unit.kind() else {
-                unreachable!("the test names only instance units")
-            };
-            metrics
-                .describe_global_target(&domain, "INGESTOR", &source)
-                .iter()
-                .map(|line| line.trim_start())
-                .filter(|line| {
-                    line.starts_with("messages_total sent ")
-                        && line.contains(&format!(" instance={index} "))
-                })
-                .map(|line| {
-                    line.split("total=")
-                        .nth(1)
-                        .expect("a counter renders its total")
-                        .split_whitespace()
-                        .next()
-                        .expect("a total has a value")
-                        .parse::<u64>()
-                        .expect("the total is an integer")
-                })
-                .sum::<u64>()
-        };
-        assert_eq!(total(&metrics, Unit::FIRST_INSTANCE), 7);
-        assert_eq!(
-            total(
-                &metrics,
-                Unit::try_instance(1).assured("the fixture index fits the execution-unit range")
-            ),
-            2
-        );
-        record(
-            &metrics,
-            Unit::try_instance(1).assured("the fixture index fits the execution-unit range"),
-            &next_node,
-            3,
-        );
-        successor.mark_metrics_updated();
-        let checkpoint = successor
-            .latest_snapshot(&metrics)
-            .expect("the new revision includes both physical contributions");
-        let lines = metrics.describe_global_target(&domain, "INGESTOR", &source);
-        for (node, value) in [("node-1", 2), ("node-2", 3)] {
-            assert!(lines.iter().map(|line| line.trim_start()).any(|line| {
-                line.starts_with("messages_total sent ")
-                    && line.contains(" instance=1 ")
-                    && line.contains(&format!("physical_node={node} total={value} "))
-            }));
-        }
-        let restored_metrics = RuntimeMetrics::default();
-        record(&restored_metrics, Unit::FIRST_INSTANCE, &next_node, 9);
-        ReplicatedBranchAggregatedState::new(
-            placement,
-            Some(next_node),
-            &restored_metrics,
-            Some(checkpoint),
-        )
-        .expect("a restart restores the unit-qualified checkpoint");
-        assert_eq!(total(&restored_metrics, Unit::FIRST_INSTANCE), 9);
-        assert_eq!(
-            total(
-                &restored_metrics,
-                Unit::try_instance(1).assured("the fixture index fits the execution-unit range")
-            ),
-            5
-        );
-    }
-
-    #[test]
-    fn a_metrics_revision_keeps_its_exact_bytes_until_the_next_dirty_mark() {
-        let metrics = RuntimeMetrics::default();
-        let node = ClusterNodeName::parse("node-1").expect("valid node");
-        let placement = RuntimeStatePlacement {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
-            domain: domain("default"),
-            state: RuntimeState::BranchAggregated,
-            kind: ModelKind::Ingestor,
-            identifier: named("source"),
-            unit: nervix_models::Unit::SINGLE,
-            branch_key: None,
-        };
-        let state = ReplicatedBranchAggregatedState::new(
-            placement.clone(),
-            Some(node.clone()),
-            &metrics,
-            None,
-        )
-        .expect("the metric placement initializes");
-        let relay = named("events");
-        let batch = metrics.resolve_node_batch_metrics(NodeBatchMetricsSpec {
-            unit: Unit::SINGLE,
-            domain: &placement.domain,
-            kind: placement.kind,
-            node: &placement.identifier,
-            relay: &relay,
-            physical_node_id: Some(&node),
-            direction: "sent",
-            branch: None,
-        });
-        batch.observe(2, 64, None);
-        state.mark_metrics_updated();
-        let described = state
-            .latest_snapshot(&metrics)
-            .expect("capture the descriptor bytes");
-        // A batch records its metrics before publishing the dirty mark. A request reaching
-        // that interval must still stream the bytes already chosen for the current revision.
-        batch.observe(3, 96, None);
-        let streamed = state
-            .latest_snapshot(&metrics)
-            .expect("capture the stream bytes");
-        assert_eq!(streamed.lsm, described.lsm);
-        assert_eq!(streamed.payload, described.payload);
-        state.mark_metrics_updated();
-        let next = state
-            .latest_snapshot(&metrics)
-            .expect("capture the next metric revision");
-        assert!(next.lsm > described.lsm);
-        assert_ne!(next.payload, described.payload);
-        let restored_metrics = RuntimeMetrics::default();
-        let restored = ReplicatedBranchAggregatedState::new(
-            placement,
-            Some(node.clone()),
-            &restored_metrics,
-            Some(next.clone()),
-        )
-        .expect("restore the chosen checkpoint");
-        let captured = restored
-            .latest_snapshot(&restored_metrics)
-            .expect("capture restored bytes");
-        assert_eq!(captured.lsm, next.lsm);
-        assert_eq!(captured.payload, next.payload);
-        assert!(
-            restored_metrics
-                .describe_global_target(
-                    &restored.placement.domain,
-                    "INGESTOR",
-                    &restored.placement.identifier,
-                )
-                .iter()
-                .any(|line| line.contains("messages_total sent relay=events")
-                    && line.contains("total=5"))
-        );
-        let applied_lsm = next.lsm + 1;
-        restored
-            .apply_snapshot(
-                &restored_metrics,
-                nervix_models::CheckpointRevision::new(
-                    restored.placement.checkpoint_lineage.current(),
-                    applied_lsm,
-                ),
-                &described.payload,
-            )
-            .expect("a replica installs the selected bytes");
-        let applied = restored
-            .latest_snapshot(&restored_metrics)
-            .expect("capture replica bytes");
-        assert_eq!(applied.lsm, applied_lsm);
-        assert_eq!(applied.payload, described.payload);
-        let persisted = PersistedRuntimeStateEntry {
-            lineage: nervix_models::CheckpointLineage::new(0),
-            lsm: applied_lsm + 1,
-            payload: next.payload,
-        };
-        restored
-            .restore_persisted_snapshot(&restored_metrics, persisted.clone())
-            .expect("recovery installs the selected persisted bytes");
-        let recovered = restored
-            .latest_snapshot(&restored_metrics)
-            .expect("capture recovered bytes");
-        assert_eq!(recovered.lsm, persisted.lsm);
-        assert_eq!(recovered.payload, persisted.payload);
-    }
-
-    #[test]
-    fn inspecting_a_current_owner_checkpoint_keeps_its_live_metric_recorder() {
-        let metrics = RuntimeMetrics::default();
-        let owner = ClusterNodeName::parse("node-1").expect("valid node");
-        let placement = RuntimeStatePlacement {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(42).into(),
-            domain: domain("default"),
-            state: RuntimeState::BranchAggregated,
-            kind: ModelKind::Emitter,
-            identifier: named("assembled"),
-            unit: Unit::SINGLE,
-            branch_key: None,
-        };
-        let state = ReplicatedBranchAggregatedState::new(
-            placement.clone(),
-            Some(owner.clone()),
-            &metrics,
-            None,
-        )
-        .expect("the current owner starts its metric checkpoint");
-        let input = metrics.resolve_node_input_metrics(
-            &placement.domain,
-            placement.kind,
-            &placement.identifier,
-            &named("source_a_events"),
-            Some(&owner),
-            None,
-        );
-        input.observe_delivery(&crate::metrics::DeliveryObservation {
-            messages: 1,
-            bytes: 20,
-            delivered_at: nervix_connector::physical_time::actual_utc_now(),
-            ingested_at: &[],
-        });
-        state.mark_metrics_updated();
-        let saved = state
-            .latest_snapshot(&metrics)
-            .expect("the owner can capture its current checkpoint");
-        assert_eq!(saved.lineage, placement.checkpoint_lineage.current());
-
-        // DESCRIBE reads the saved checkpoint after the first input while the same emitter
-        // keeps its metric handle for later inputs.
-        state
-            .restore_persisted_snapshot(&metrics, saved)
-            .expect("inspection accepts the current checkpoint");
-        input.observe_delivery(&crate::metrics::DeliveryObservation {
-            messages: 1,
-            bytes: 20,
-            delivered_at: nervix_connector::physical_time::actual_utc_now(),
-            ingested_at: &[],
-        });
-        state.mark_metrics_updated();
-        let described = metrics.describe_global_units(
-            &placement.domain,
-            "EMITTER",
-            &placement.identifier,
-            &std::collections::BTreeSet::from([Unit::SINGLE]),
-        );
-        assert!(
-            described.iter().any(|line| {
-                line.contains("messages_total received relay=source_a_events")
-                    && line.contains("total=2")
-            }),
-            "the live input recorder must remain visible after inspection: {described:?}"
-        );
-    }
-
-    #[test]
-    fn inspection_before_the_first_measurement_keeps_the_owner_recorder() {
-        let metrics = RuntimeMetrics::default();
-        let owner = ClusterNodeName::parse("node-1").expect("valid node");
-        let placement = RuntimeStatePlacement {
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(42).into(),
-            domain: domain("default"),
-            state: RuntimeState::BranchAggregated,
-            kind: ModelKind::Emitter,
-            identifier: named("assembled"),
-            unit: Unit::SINGLE,
-            branch_key: None,
-        };
-        let state = ReplicatedBranchAggregatedState::new(
-            placement.clone(),
-            Some(owner.clone()),
-            &metrics,
-            None,
-        )
-        .expect("the owner starts its metric checkpoint");
-        let input = metrics.resolve_node_input_metrics(
-            &placement.domain,
-            placement.kind,
-            &placement.identifier,
-            &named("source_a_events"),
-            Some(&owner),
-            None,
-        );
-        let saved = state
-            .latest_snapshot(&metrics)
-            .expect("inspection can capture the empty current checkpoint");
-        state.begin_owner_run();
-        state
-            .restore_persisted_snapshot(&metrics, saved)
-            .expect("inspection reads the current checkpoint");
-        input.observe_delivery(&crate::metrics::DeliveryObservation {
-            messages: 1,
-            bytes: 20,
-            delivered_at: nervix_connector::physical_time::actual_utc_now(),
-            ingested_at: &[],
-        });
-        state.mark_metrics_updated();
-        let described = metrics.describe_global_units(
-            &placement.domain,
-            "EMITTER",
-            &placement.identifier,
-            &std::collections::BTreeSet::from([Unit::SINGLE]),
-        );
-        assert!(
-            described.iter().any(|line| {
-                line.contains("messages_total received relay=source_a_events")
-                    && line.contains("total=1")
-            }),
-            "inspection must keep the bound recorder for the first measurement: {described:?}"
-        );
-    }
-}
-
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 pub(super) struct BranchAggregatedRuntimeStateSnapshot {
     pub(super) metrics: RuntimeMetricsSnapshot,
@@ -843,5 +466,382 @@ pub(in crate::runtime) fn assert_metrics_payload_decodes_typed(payload: &[u8]) {
             ),
             "{error:?}"
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use meticulous::ResultExt as _;
+    use nervix_models::{ModelKind, ModelName, Unit};
+
+    use super::*;
+    use crate::{
+        metrics::NodeBatchMetricsSpec,
+        runtime::{
+            RuntimeState,
+            test_fixtures::{domain, named},
+        },
+    };
+
+    #[test]
+    fn a_handed_off_instance_recovers_its_totals_and_keeps_a_local_sibling() {
+        let domain = domain("instances");
+        let source: ModelName = named("source");
+        let relay = named("events");
+        let first_node = ClusterNodeName::parse("node-1").expect("valid node");
+        let next_node = ClusterNodeName::parse("node-2").expect("valid node");
+        let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+            domain: domain.clone(),
+            state: RuntimeState::BranchAggregated,
+            kind: ModelKind::Ingestor,
+            identifier: source.clone(),
+            unit: Unit::try_instance(1).assured("the fixture index fits the execution-unit range"),
+            branch_key: None,
+        };
+        let record = |metrics: &RuntimeMetrics, unit, node: &ClusterNodeName, count| {
+            metrics
+                .resolve_node_batch_metrics(NodeBatchMetricsSpec {
+                    unit,
+                    domain: &domain,
+                    kind: ModelKind::Ingestor,
+                    node: &source,
+                    relay: &relay,
+                    physical_node_id: Some(node),
+                    direction: "sent",
+                    branch: None,
+                })
+                .observe(count, 64, None);
+        };
+        let previous_metrics = RuntimeMetrics::default();
+        let previous = ReplicatedBranchAggregatedState::new(
+            placement.clone(),
+            Some(first_node.clone()),
+            &previous_metrics,
+            None,
+        )
+        .expect("the first owner installs its instance state");
+        record(
+            &previous_metrics,
+            Unit::try_instance(1).assured("the fixture index fits the execution-unit range"),
+            &first_node,
+            2,
+        );
+        previous.mark_metrics_updated();
+        let checkpoint = previous
+            .latest_snapshot(&previous_metrics)
+            .expect("the ending owner captures its final totals");
+
+        let metrics = RuntimeMetrics::default();
+        record(&metrics, Unit::FIRST_INSTANCE, &next_node, 7);
+        record(
+            &metrics,
+            Unit::try_instance(1).assured("the fixture index fits the execution-unit range"),
+            &next_node,
+            100,
+        );
+        let successor = ReplicatedBranchAggregatedState::new(
+            placement.clone(),
+            Some(next_node.clone()),
+            &metrics,
+            Some(checkpoint),
+        )
+        .expect("the successor installs exactly the transferred instance");
+        let total = |metrics: &RuntimeMetrics, unit: Unit| {
+            let nervix_models::UnitKind::Instance(index) = unit.kind() else {
+                unreachable!("the test names only instance units")
+            };
+            metrics
+                .describe_global_target(&domain, "INGESTOR", &source)
+                .iter()
+                .map(|line| line.trim_start())
+                .filter(|line| {
+                    line.starts_with("messages_total sent ")
+                        && line.contains(&format!(" instance={index} "))
+                })
+                .map(|line| {
+                    line.split("total=")
+                        .nth(1)
+                        .expect("a counter renders its total")
+                        .split_whitespace()
+                        .next()
+                        .expect("a total has a value")
+                        .parse::<u64>()
+                        .expect("the total is an integer")
+                })
+                .sum::<u64>()
+        };
+        assert_eq!(total(&metrics, Unit::FIRST_INSTANCE), 7);
+        assert_eq!(
+            total(
+                &metrics,
+                Unit::try_instance(1).assured("the fixture index fits the execution-unit range")
+            ),
+            2
+        );
+        record(
+            &metrics,
+            Unit::try_instance(1).assured("the fixture index fits the execution-unit range"),
+            &next_node,
+            3,
+        );
+        successor.mark_metrics_updated();
+        let checkpoint = successor
+            .latest_snapshot(&metrics)
+            .expect("the new revision includes both physical contributions");
+        let lines = metrics.describe_global_target(&domain, "INGESTOR", &source);
+        for (node, value) in [("node-1", 2), ("node-2", 3)] {
+            assert!(lines.iter().map(|line| line.trim_start()).any(|line| {
+                line.starts_with("messages_total sent ")
+                    && line.contains(" instance=1 ")
+                    && line.contains(&format!("physical_node={node} total={value} "))
+            }));
+        }
+        let restored_metrics = RuntimeMetrics::default();
+        record(&restored_metrics, Unit::FIRST_INSTANCE, &next_node, 9);
+        ReplicatedBranchAggregatedState::new(
+            placement,
+            Some(next_node),
+            &restored_metrics,
+            Some(checkpoint),
+        )
+        .expect("a restart restores the unit-qualified checkpoint");
+        assert_eq!(total(&restored_metrics, Unit::FIRST_INSTANCE), 9);
+        assert_eq!(
+            total(
+                &restored_metrics,
+                Unit::try_instance(1).assured("the fixture index fits the execution-unit range")
+            ),
+            5
+        );
+    }
+
+    #[test]
+    fn a_metrics_revision_keeps_its_exact_bytes_until_the_next_dirty_mark() {
+        let metrics = RuntimeMetrics::default();
+        let node = ClusterNodeName::parse("node-1").expect("valid node");
+        let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+            domain: domain("default"),
+            state: RuntimeState::BranchAggregated,
+            kind: ModelKind::Ingestor,
+            identifier: named("source"),
+            unit: nervix_models::Unit::SINGLE,
+            branch_key: None,
+        };
+        let state = ReplicatedBranchAggregatedState::new(
+            placement.clone(),
+            Some(node.clone()),
+            &metrics,
+            None,
+        )
+        .expect("the metric placement initializes");
+        let relay = named("events");
+        let batch = metrics.resolve_node_batch_metrics(NodeBatchMetricsSpec {
+            unit: Unit::SINGLE,
+            domain: &placement.domain,
+            kind: placement.kind,
+            node: &placement.identifier,
+            relay: &relay,
+            physical_node_id: Some(&node),
+            direction: "sent",
+            branch: None,
+        });
+        batch.observe(2, 64, None);
+        state.mark_metrics_updated();
+        let described = state
+            .latest_snapshot(&metrics)
+            .expect("capture the descriptor bytes");
+        // A batch records its metrics before publishing the dirty mark. A request reaching
+        // that interval must still stream the bytes already chosen for the current revision.
+        batch.observe(3, 96, None);
+        let streamed = state
+            .latest_snapshot(&metrics)
+            .expect("capture the stream bytes");
+        assert_eq!(streamed.lsm, described.lsm);
+        assert_eq!(streamed.payload, described.payload);
+        state.mark_metrics_updated();
+        let next = state
+            .latest_snapshot(&metrics)
+            .expect("capture the next metric revision");
+        assert!(next.lsm > described.lsm);
+        assert_ne!(next.payload, described.payload);
+        let restored_metrics = RuntimeMetrics::default();
+        let restored = ReplicatedBranchAggregatedState::new(
+            placement,
+            Some(node.clone()),
+            &restored_metrics,
+            Some(next.clone()),
+        )
+        .expect("restore the chosen checkpoint");
+        let captured = restored
+            .latest_snapshot(&restored_metrics)
+            .expect("capture restored bytes");
+        assert_eq!(captured.lsm, next.lsm);
+        assert_eq!(captured.payload, next.payload);
+        assert!(
+            restored_metrics
+                .describe_global_target(
+                    &restored.placement.domain,
+                    "INGESTOR",
+                    &restored.placement.identifier,
+                )
+                .iter()
+                .any(|line| line.contains("messages_total sent relay=events")
+                    && line.contains("total=5"))
+        );
+        let applied_lsm = next.lsm + 1;
+        restored
+            .apply_snapshot(
+                &restored_metrics,
+                nervix_models::CheckpointRevision::new(
+                    restored.placement.checkpoint_lineage.current(),
+                    applied_lsm,
+                ),
+                &described.payload,
+            )
+            .expect("a replica installs the selected bytes");
+        let applied = restored
+            .latest_snapshot(&restored_metrics)
+            .expect("capture replica bytes");
+        assert_eq!(applied.lsm, applied_lsm);
+        assert_eq!(applied.payload, described.payload);
+        let persisted = PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
+            lsm: applied_lsm + 1,
+            payload: next.payload,
+        };
+        restored
+            .restore_persisted_snapshot(&restored_metrics, persisted.clone())
+            .expect("recovery installs the selected persisted bytes");
+        let recovered = restored
+            .latest_snapshot(&restored_metrics)
+            .expect("capture recovered bytes");
+        assert_eq!(recovered.lsm, persisted.lsm);
+        assert_eq!(recovered.payload, persisted.payload);
+    }
+
+    #[test]
+    fn inspecting_a_current_owner_checkpoint_keeps_its_live_metric_recorder() {
+        let metrics = RuntimeMetrics::default();
+        let owner = ClusterNodeName::parse("node-1").expect("valid node");
+        let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(42).into(),
+            domain: domain("default"),
+            state: RuntimeState::BranchAggregated,
+            kind: ModelKind::Emitter,
+            identifier: named("assembled"),
+            unit: Unit::SINGLE,
+            branch_key: None,
+        };
+        let state = ReplicatedBranchAggregatedState::new(
+            placement.clone(),
+            Some(owner.clone()),
+            &metrics,
+            None,
+        )
+        .expect("the current owner starts its metric checkpoint");
+        let input = metrics.resolve_node_input_metrics(
+            &placement.domain,
+            placement.kind,
+            &placement.identifier,
+            &named("source_a_events"),
+            Some(&owner),
+            None,
+        );
+        input.observe_delivery(&crate::metrics::DeliveryObservation {
+            messages: 1,
+            bytes: 20,
+            delivered_at: nervix_connector::physical_time::actual_utc_now(),
+            ingested_at: &[],
+        });
+        state.mark_metrics_updated();
+        let saved = state
+            .latest_snapshot(&metrics)
+            .expect("the owner can capture its current checkpoint");
+        assert_eq!(saved.lineage, placement.checkpoint_lineage.current());
+
+        // DESCRIBE reads the saved checkpoint after the first input while the same emitter
+        // keeps its metric handle for later inputs.
+        state
+            .restore_persisted_snapshot(&metrics, saved)
+            .expect("inspection accepts the current checkpoint");
+        input.observe_delivery(&crate::metrics::DeliveryObservation {
+            messages: 1,
+            bytes: 20,
+            delivered_at: nervix_connector::physical_time::actual_utc_now(),
+            ingested_at: &[],
+        });
+        state.mark_metrics_updated();
+        let described = metrics.describe_global_units(
+            &placement.domain,
+            "EMITTER",
+            &placement.identifier,
+            &std::collections::BTreeSet::from([Unit::SINGLE]),
+        );
+        assert!(
+            described.iter().any(|line| {
+                line.contains("messages_total received relay=source_a_events")
+                    && line.contains("total=2")
+            }),
+            "the live input recorder must remain visible after inspection: {described:?}"
+        );
+    }
+
+    #[test]
+    fn inspection_before_the_first_measurement_keeps_the_owner_recorder() {
+        let metrics = RuntimeMetrics::default();
+        let owner = ClusterNodeName::parse("node-1").expect("valid node");
+        let placement = RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(42).into(),
+            domain: domain("default"),
+            state: RuntimeState::BranchAggregated,
+            kind: ModelKind::Emitter,
+            identifier: named("assembled"),
+            unit: Unit::SINGLE,
+            branch_key: None,
+        };
+        let state = ReplicatedBranchAggregatedState::new(
+            placement.clone(),
+            Some(owner.clone()),
+            &metrics,
+            None,
+        )
+        .expect("the owner starts its metric checkpoint");
+        let input = metrics.resolve_node_input_metrics(
+            &placement.domain,
+            placement.kind,
+            &placement.identifier,
+            &named("source_a_events"),
+            Some(&owner),
+            None,
+        );
+        let saved = state
+            .latest_snapshot(&metrics)
+            .expect("inspection can capture the empty current checkpoint");
+        state.begin_owner_run();
+        state
+            .restore_persisted_snapshot(&metrics, saved)
+            .expect("inspection reads the current checkpoint");
+        input.observe_delivery(&crate::metrics::DeliveryObservation {
+            messages: 1,
+            bytes: 20,
+            delivered_at: nervix_connector::physical_time::actual_utc_now(),
+            ingested_at: &[],
+        });
+        state.mark_metrics_updated();
+        let described = metrics.describe_global_units(
+            &placement.domain,
+            "EMITTER",
+            &placement.identifier,
+            &std::collections::BTreeSet::from([Unit::SINGLE]),
+        );
+        assert!(
+            described.iter().any(|line| {
+                line.contains("messages_total received relay=source_a_events")
+                    && line.contains("total=1")
+            }),
+            "inspection must keep the bound recorder for the first measurement: {described:?}"
+        );
     }
 }

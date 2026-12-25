@@ -19,6 +19,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::Metadata,
     io,
     path::{Path, PathBuf},
 };
@@ -50,8 +51,10 @@ use zeroize::Zeroizing;
 
 use super::AppError;
 use crate::{
-    ConfiguredFaultInjection, cluster::ClusterHandle, registry::DomainActivationPlan,
-    resource::ResourceStore,
+    ConfiguredFaultInjection,
+    cluster::ClusterHandle,
+    registry::DomainActivationPlan,
+    resource::{ResourceContentFile, ResourceStore},
 };
 
 #[derive(Clone)]
@@ -632,35 +635,32 @@ pub(in crate::application) async fn load_vhost_tls_materials(
     resource_store: &ResourceStore,
     id: &ResourceId,
 ) -> Result<CertifiedKey, Report<TlsMaterialError>> {
-    let cert_path = resource_store
-        .resolve_content_path(id, VHOST_TLS_CERT_PATH)
+    let cert = resource_store
+        .resolve_content_file(id, VHOST_TLS_CERT_PATH)
         .change_context(TlsMaterialError::ResolvePath {
             file: TlsFileKind::Certificate,
         })?;
-    let key_path = resource_store
-        .resolve_content_path(id, VHOST_TLS_KEY_PATH)
+    let key = resource_store
+        .resolve_content_file(id, VHOST_TLS_KEY_PATH)
         .change_context(TlsMaterialError::ResolvePath {
             file: TlsFileKind::PrivateKey,
         })?;
-    let ca_path = resource_store
-        .resolve_content_path(id, VHOST_TLS_CA_PATH)
+    let ca = resource_store
+        .resolve_content_file(id, VHOST_TLS_CA_PATH)
         .change_context(TlsMaterialError::ResolvePath {
             file: TlsFileKind::CaCertificate,
         })?;
 
-    ensure_file_exists(&cert_path, "tls certificate")
-        .await
+    require_regular_file(cert.metadata().await, "tls certificate")
         .change_context(TlsMaterialError::Unavailable)?;
-    ensure_file_exists(&key_path, "tls private key")
-        .await
+    require_regular_file(key.metadata().await, "tls private key")
         .change_context(TlsMaterialError::Unavailable)?;
-    ensure_file_exists(&ca_path, "tls CA certificate")
-        .await
+    require_regular_file(ca.metadata().await, "tls CA certificate")
         .change_context(TlsMaterialError::Unavailable)?;
 
-    load_root_store_from_pem_file(&ca_path)?;
-    let cert_chain = load_certificates_from_pem_file(&cert_path, TlsFileKind::Certificate)?;
-    let private_key = load_private_key_from_pem_file(&key_path)?;
+    load_root_store_from_pem_file(&ca)?;
+    let cert_chain = load_certificates_from_pem_file(&cert, TlsFileKind::Certificate)?;
+    let private_key = load_private_key_from_pem_file(&key)?;
     certified_key(cert_chain, private_key)
 }
 
@@ -675,13 +675,12 @@ fn certified_key(
         .map_err(|source| Report::new(TlsMaterialError::CertifiedKey { source }))
 }
 
-pub(in crate::application) async fn ensure_file_exists(
-    path: &Path,
+pub(in crate::application) fn require_regular_file(
+    metadata: io::Result<Metadata>,
     label: &'static str,
 ) -> Result<(), Report<ResourceFileError>> {
-    let metadata = tokio::fs::metadata(path)
-        .await
-        .map_err(|source| Report::new(ResourceFileError::Missing { label, source }))?;
+    let metadata =
+        metadata.map_err(|source| Report::new(ResourceFileError::Missing { label, source }))?;
     if metadata.is_file() {
         Ok(())
     } else {
@@ -689,8 +688,10 @@ pub(in crate::application) async fn ensure_file_exists(
     }
 }
 
-fn load_root_store_from_pem_file(path: &Path) -> Result<RootCertStore, Report<TlsMaterialError>> {
-    let certs = load_certificates_from_pem_file(path, TlsFileKind::CaCertificate)?;
+fn load_root_store_from_pem_file(
+    content: &ResourceContentFile,
+) -> Result<RootCertStore, Report<TlsMaterialError>> {
+    let certs = load_certificates_from_pem_file(content, TlsFileKind::CaCertificate)?;
     let mut roots = RootCertStore::empty();
     for cert in certs {
         roots
@@ -701,11 +702,13 @@ fn load_root_store_from_pem_file(path: &Path) -> Result<RootCertStore, Report<Tl
 }
 
 fn load_certificates_from_pem_file(
-    path: &Path,
+    content: &ResourceContentFile,
     file: TlsFileKind,
 ) -> Result<Vec<CertificateDer<'static>>, Report<TlsMaterialError>> {
-    let certs = CertificateDer::pem_file_iter(path)
-        .map_err(|source| TlsMaterialError::pem(file, source))?
+    let reader = content
+        .open()
+        .map_err(|source| TlsMaterialError::pem(file, PemError::Io(source)))?;
+    let certs = CertificateDer::pem_reader_iter(reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|source| TlsMaterialError::pem(file, source))?;
     if certs.is_empty() {
@@ -715,10 +718,13 @@ fn load_certificates_from_pem_file(
 }
 
 fn load_private_key_from_pem_file(
-    path: &Path,
+    content: &ResourceContentFile,
 ) -> Result<PrivateKeyDer<'static>, Report<TlsMaterialError>> {
-    PrivateKeyDer::from_pem_file(path)
-        .map_err(|source| TlsMaterialError::pem(TlsFileKind::PrivateKey, source))
+    let file = TlsFileKind::PrivateKey;
+    let reader = content
+        .open()
+        .map_err(|source| TlsMaterialError::pem(file, PemError::Io(source)))?;
+    PrivateKeyDer::from_pem_reader(reader).map_err(|source| TlsMaterialError::pem(file, source))
 }
 
 /// Which VHOST of which domain a listener entry presents.

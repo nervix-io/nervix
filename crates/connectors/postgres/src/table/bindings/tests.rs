@@ -6,14 +6,14 @@
 //! - **Must not know.** Graph execution, PostgreSQL catalog contents or runtime retry policy.
 
 use arrow_array::{
-    ArrayRef, BinaryArray, BooleanArray, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, StringArray, TimestampNanosecondArray, UInt8Array, UInt16Array,
-    UInt32Array, UInt64Array,
-    builder::{BinaryBuilder, ListBuilder},
+    ArrayRef, BinaryArray, BooleanArray, Decimal128Array, Float32Array, Float64Array, Int8Array,
+    Int16Array, Int32Array, Int64Array, StringArray, TimestampNanosecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
+    builder::{BinaryBuilder, Decimal256Builder, ListBuilder},
 };
 use arrow_schema::{Field, Schema};
 use nervix_connector::MappedEmitterCarrier;
-use nervix_models::Timestamp;
+use nervix_models::{DecimalDigits, DecimalValue, Timestamp};
 use nervix_primitives::sync::StdArc;
 use sqlx::{Arguments as _, Execute as _};
 
@@ -305,5 +305,101 @@ fn bolero_native_nested_bindings_preserve_shape_and_elements() {
         .with_type::<NestedSamples>()
         .for_each(|samples| {
             check_binding(samples.array(), |bindings| samples.check(bindings));
+        });
+}
+
+/// Reads PostgreSQL's NUMERIC header and base-10,000 digits independently of SQLx.
+fn numeric_value(bytes: &[u8]) -> bigdecimal::BigDecimal {
+    use bigdecimal::{BigDecimal, num_bigint::BigInt};
+
+    let field = |offset| i16::from_be_bytes(bytes[offset..offset + 2].try_into().unwrap());
+    let groups = usize::try_from(field(0)).unwrap();
+    let weight = i64::from(field(2));
+    let sign = field(4);
+    let scale = i64::from(field(6));
+    assert_eq!(bytes.len(), 8 + 2 * groups);
+    let mut coefficient = BigInt::from(0);
+    for offset in (8..bytes.len()).step_by(2) {
+        let digit = field(offset);
+        assert!((0..10_000).contains(&digit));
+        coefficient = coefficient * 10_000 + digit;
+    }
+    match sign {
+        0 => {}
+        16_384 => coefficient = -coefficient,
+        _ => panic!("unexpected PostgreSQL numeric sign {sign}"),
+    }
+    let group_scale = 4 * (i64::try_from(groups).unwrap() - 1 - weight);
+    BigDecimal::new(coefficient, group_scale).with_scale(scale)
+}
+
+fn check_numeric(array: ArrayRef, expected: &str, list: bool) {
+    use bigdecimal::BigDecimal;
+    use sqlx::Encode as _;
+
+    check_binding(array, |bindings| {
+        let [column] = bindings.columns.as_slice() else {
+            panic!("one field makes one native binding");
+        };
+        let Values::Numeric(values) = &column.values else {
+            panic!("decimals use native NUMERIC arguments");
+        };
+        assert_eq!(values.len(), 2);
+        assert!(values[1].is_none());
+        let value = values[0].as_ref().expect("the first element is present");
+        let mut bytes = sqlx::postgres::PgArgumentBuffer::default();
+        let _null = value.encode_by_ref(&mut bytes).unwrap();
+        let expected: BigDecimal = expected.parse().unwrap();
+        let actual = numeric_value(&bytes);
+        assert_eq!(actual, expected);
+        assert_eq!(
+            actual.fractional_digit_count(),
+            expected.fractional_digit_count()
+        );
+        let mut size = 2 * ELEMENT_LENGTH_BYTES + count(bytes.len());
+        if list {
+            let shape = column.array_rows.as_ref().unwrap();
+            assert_eq!(shape.dimensions, 1);
+            assert_eq!(shape.rows[0].as_ref().unwrap().elements, 0..2);
+            assert!(shape.rows[1].is_none());
+            size += shape.shape_bytes(true) + shape.shape_bytes(false);
+        }
+        assert_eq!(bindings.element_bytes(0..2), size);
+        assert_eq!(
+            arguments_for(bindings, 0..2).len(),
+            if list { 3 } else { 1 }
+        );
+    });
+}
+
+#[test]
+fn bolero_numeric_bindings_preserve_digits_and_wire_size() {
+    bolero::check!()
+        .with_iterations(256)
+        .with_max_len(64)
+        .with_type::<(i64, u64, u16)>()
+        .for_each(|&(whole, more, fraction)| {
+            let whole = if whole == 0 { 1 } else { whole };
+            let fraction = fraction % 10_000;
+            let narrow = format!("{whole}.{fraction:04}");
+            let digits = DecimalDigits::new(38, 4).unwrap();
+            let value = DecimalValue::read(&narrow, digits).unwrap();
+            let scalar = Decimal128Array::from(vec![value.unscaled_i128(), None])
+                .with_precision_and_scale(38, 4)
+                .unwrap();
+            check_numeric(StdArc::new(scalar), &narrow, false);
+
+            let wide = format!("{whole}{more:020}.{fraction:04}");
+            let digits = DecimalDigits::new(76, 4).unwrap();
+            let value = DecimalValue::read(&wide, digits).unwrap();
+            let builder = Decimal256Builder::new()
+                .with_precision_and_scale(76, 4)
+                .unwrap();
+            let mut lists = ListBuilder::new(builder);
+            lists.values().append_value(value.unscaled());
+            lists.values().append_null();
+            lists.append(true);
+            lists.append(false);
+            check_numeric(StdArc::new(lists.finish()), &wide, true);
         });
 }
