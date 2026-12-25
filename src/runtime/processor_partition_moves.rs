@@ -42,7 +42,7 @@ use nervix_interconnect::{
 };
 use nervix_models::{
     DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind, ModelName, NodeRef,
-    PartitionEpochNumber, Timestamp, Unit, WasmStateResetScope,
+    PartitionEpochNumber, Timestamp, Unit, WasmStateGeneration, WasmStateResetScope,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, DropGuard, watch};
 use nervix_recovery::NoReceiver as _;
@@ -2152,6 +2152,13 @@ async fn describe_released_checkpoints(
     }])
 }
 
+/// The generations of one key's WASM guest state in the two units that its claim moves it between,
+/// as one installed revision names them.
+struct ClaimedGuestGenerations {
+    holder: WasmStateGeneration,
+    claimant: WasmStateGeneration,
+}
+
 /// Stops the branch of a key its claimant asked this unit to forget, which ran here again after a
 /// restart.
 async fn forget_branch(
@@ -2179,9 +2186,9 @@ impl Runtime {
     /// released checkpoint over the bulk pool and installs it under the claimant's placement as
     /// that placement's newest revision.
     ///
-    /// WASM guest state moves only within one generation. What a reset that this node applied
-    /// replaced stays behind, so the key's guest begins afresh. State from a reset that only the
-    /// holder's node applied so far fails the claim until this node applied it too.
+    /// WASM guest state goes on in the claimant's unit only as the state of the same lifetime, which
+    /// [`Self::check_released_lifetime`] makes sure of. A holder whose state a reset replaced since
+    /// has none to release, and the key's guest begins afresh.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -2240,20 +2247,10 @@ impl Runtime {
                 ..
             } = holder_placement.state
                 && let RuntimeState::WasmProcessor {
-                    generation: current,
-                    ..
+                    generation: target, ..
                 } = target.state
             {
-                match released.cmp(&current) {
-                    std::cmp::Ordering::Less => continue,
-                    std::cmp::Ordering::Equal => {}
-                    std::cmp::Ordering::Greater => {
-                        return Err(Report::new(PartitionClaimError::UnappliedReset {
-                            unit: subject.holder,
-                            branch: BranchScope::from(&branch),
-                        }));
-                    }
-                }
+                self.check_released_lifetime(subject, key, released, target)?;
             }
             let receive = || {
                 self.receive_released_checkpoint_into(
@@ -2292,6 +2289,77 @@ impl Runtime {
             },
             incarnation: released.incarnation,
             last_activity: released.last_activity,
+        })
+    }
+
+    /// Checks that the WASM guest state `subject`'s holder released for `key` can go on in the
+    /// claimant's unit. `released` is the state's generation in the holder's unit, and `target` the
+    /// one the claimant's unit runs the key in now.
+    ///
+    /// Each unit counts the lifetimes of its guest state for itself. A unit that a count change
+    /// added starts with the first one, however often its siblings were reset, and a reset of one
+    /// branch or a forced recovery advances one unit alone. So the two generations say nothing next
+    /// to each other. The released one is compared with the generation this node's installed
+    /// revision names for the same unit, the holder's:
+    ///
+    /// - An earlier one was replaced. The holder has to release the key again, with what it has now.
+    /// - A later one comes from a schedule that this node has yet to apply.
+    ///
+    /// This node publishes the generations of a schedule unit by unit, and installs the schedule's
+    /// revision after all of them. So `target` has to be of the installed revision too. Otherwise
+    /// this node is applying the next one, and state from before a reset would go on in the
+    /// generation that the reset begins.
+    pub(super) fn check_released_lifetime(
+        &self,
+        subject: &PartitionClaimSubject,
+        key: &BranchKey,
+        released: WasmStateGeneration,
+        target: WasmStateGeneration,
+    ) -> error_stack::Result<(), PartitionClaimError> {
+        let unit = subject.holder;
+        let branch = BranchScope::from(&Some(key.clone()));
+        let Some(installed) = self.installed_guest_generations(subject, key) else {
+            return Err(Report::new(PartitionClaimError::UnappliedLifetime {
+                unit,
+                branch,
+            }));
+        };
+        if released < installed.holder {
+            return Err(Report::new(PartitionClaimError::ReplacedLifetime {
+                unit,
+                branch,
+            }));
+        }
+        if released > installed.holder || target != installed.claimant {
+            return Err(Report::new(PartitionClaimError::UnappliedLifetime {
+                unit,
+                branch,
+            }));
+        }
+        Ok(())
+    }
+
+    /// The generations the installed revision names for the guest state of `key` in the two units of
+    /// `subject`. Absent while the revision that places both units is not installed here.
+    fn installed_guest_generations(
+        &self,
+        subject: &PartitionClaimSubject,
+        key: &BranchKey,
+    ) -> Option<ClaimedGuestGenerations> {
+        let execution = self.inner.executions.get(&subject.domain)?;
+        let processor = execution.revision.nodes.get(&subject.entity)?;
+        let key = key.fingerprint();
+        let holder = processor.units.get(&subject.holder)?;
+        let claimant = processor.units.get(&subject.claimant)?;
+        Some(ClaimedGuestGenerations {
+            holder: holder
+                .wasm_state_generations
+                .as_ref()?
+                .of_branch(Some(&key)),
+            claimant: claimant
+                .wasm_state_generations
+                .as_ref()?
+                .of_branch(Some(&key)),
         })
     }
 

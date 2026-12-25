@@ -514,6 +514,7 @@ checks = [
   "runtime::partition_claims::shuttle_tests::shuttle_a_claim_step_waits_for_its_own_node_to_apply_a_reset",
   "runtime::partition_claims::shuttle_tests::shuttle_a_claim_step_waits_for_the_revision_that_ends_its_failure",
   "runtime::partition_claims::shuttle_tests::shuttle_a_claimed_key_runs_its_input_once_in_arrival_order_after_its_state_installs",
+  "runtime::partition_claims::shuttle_tests::shuttle_state_from_before_a_reset_never_goes_on_in_the_lifetime_the_reset_begins",
   "runtime::partition_holdings::shuttle_tests::shuttle_a_successor_unit_owner_keeps_its_holdings_when_its_predecessor_withdraws",
   "runtime::processor_branch_restore::tests::shuttle_checks::shuttle_a_handed_over_restore_waits_for_a_lifecycle_installed_beside_its_attempt",
   "runtime::processor_branch_task::tests::accepted_work_shuttle::shuttle_accepted_branch_wait_cancellation_races_worker_room_and_eviction",

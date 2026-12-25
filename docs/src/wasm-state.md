@@ -276,15 +276,21 @@ Transfer](./interconnect.md#membership-consensus-and-bulk-transfer).
 
 ### Generations
 
-A generation is one lifetime of a branch's guest state. The processor's schedule entry holds a
-default generation for every branch and a generation of its own for each branch reset
-separately since the default last advanced. A new generation number is always the successor of the
-highest one the processor has handed out, so a branch's generation only moves forward.
+A generation is one lifetime of a branch's guest state. Each execution unit counts generations for
+itself. Its entry in the schedule holds a default generation for every branch and a generation of its
+own for each branch reset separately since the default last advanced. A new generation number is
+always the successor of the highest one the unit has handed out, so within a unit a branch's
+generation only moves forward.
 
 Each execution unit retains its own generations, reset and recovery attempts when it is
 rescheduled. A changed module binding starts new lifetimes in every retained unit and clears the
 attempts spent on its preceding lifetimes. A newly declared unit starts with its own initial
 generations; it never borrows another partition's state.
+
+The numbers of two units say nothing next to each other. When four partitions are reset once and then
+become eight, the first four are in generation 2 and the new ones in generation 1. A branch that
+[moves between them](#branches-that-are-moving) keeps its state, which goes on in the generation of
+its new partition.
 
 | Event | Generation effect |
 | --- | --- |
@@ -293,6 +299,7 @@ generations; it never borrows another partition's state.
 | A reset of every branch, or of the unparametrized instance | The default moves to the next generation and every per-branch generation is cleared, which also covers branches that exist only as stored checkpoints |
 | A forced recovery after owner loss | Every branch moves to the next generation, in the publication that names the new owner |
 | A binding change: another resource, version, or module file | Every branch moves to the next generation, in the publication that commits the change |
+| A change of the partition count | No change; a partition that it adds starts in generation 1 |
 | A change of the schemas the processor's records are laid out by | No change; the state moves to a placement under the new fingerprint, which starts without a checkpoint |
 | A planned ownership handoff, a limits or policy change, a no-op rebinding | No change |
 
@@ -581,6 +588,9 @@ again:
 - every checkpoint is written, served, installed, transferred, staged, and restored under the
   generation the committed schedule names for its branch, so a snapshot of an earlier generation is
   never current, whatever revision it carries;
+- a branch that moves to another partition takes only state of the lifetime that the new partition's
+  node knows as the current one in both partitions, so state from before a transition never goes on in
+  a lifetime the transition began;
 - a replica records what it holds of each placement apart, and its report counts only toward the
   placement it names, so a checkpoint of a replaced generation never speaks for the current one;
 - a handoff or forced-recovery preparation is bound to the fingerprint of the unit's target
@@ -735,10 +745,17 @@ such a branch wherever it is at that moment, and does not wait until the move ha
 The records that wait for the branch to arrive wait for the reset as well. After both have ended,
 each of them runs once, and in their order.
 
-Each node installs the schedule of a reset on its own, so one of the two partitions can be in the new
-lifetime before the other. State of a newer lifetime than the new partition's node knows waits there
-until the node has installed the schedule. State whose lifetime the former partition's node has ended
-is not taken over, and the branch starts with a fresh guest.
+The branch keeps its state whatever [generation numbers](#generations) the two partitions are in, so a
+reset that ended before the move doesn't touch it. What decides is whether the state is of the
+lifetime that its former partition is in now. Each node installs the schedule of a reset on its own,
+so one of the two partitions can learn of a new lifetime before the other:
+
+- When the former partition knows it first, the state it hands over waits until the new partition's
+  node has installed the same schedule.
+- When the new partition knows it first, it leaves the state it was handed behind and asks for the
+  branch again. After a reset of every branch the former partition has nothing left to hand over, and
+  the branch starts with a fresh guest. After a forced recovery of the former partition, its next
+  owner hands over the state it recovered.
 
 A reset does not wait for a branch whose start waits for memory either, since it may need that memory
 for its own fresh guests. The start is given up and begins again after the reset.

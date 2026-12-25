@@ -3,9 +3,11 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of a unit that a reset reaches while keys move between units: what each key's
-//!   guest starts from once the reset is ready, was aborted or stopped halfway; that every row that
-//!   waited runs once, or is refused where nobody goes on with the reset; what the unit answers the
-//!   claimants of its keys meanwhile; and what a unit leaves behind that ends first.
+//!   guest starts from once the reset is ready, was aborted or stopped halfway; which state of a
+//!   moving key goes on in the unit it moves to, though each unit counts the lifetimes of its guest
+//!   state for itself; that every row that waited runs once, or is refused where nobody goes on with
+//!   the reset; what the unit answers the claimants of its keys meanwhile; and what a unit leaves
+//!   behind that ends first.
 //! - **Depends on.** The claimant unit of the claim settlement tests, the production supervisor
 //!   loop, a guest that counts its input, the runtime's entity gates, a loopback cluster in which
 //!   the unit's node owns the unit's partition, and the threads a node runs its units on.
@@ -19,7 +21,7 @@
 
 use nervix_branches::BranchRegistry;
 use nervix_execution::{ExecutionConfig, RuntimeThreadOverrides, RuntimeThreadSettings};
-use nervix_interconnect::{ReleasedBranch, ReleasedCheckpoint, ReleasedKey, StateSnapshotEnvelope};
+use nervix_interconnect::{ReleasedBranch, ReleasedCheckpoint, ReleasedKey};
 use nervix_models::{
     CoordinationIdentity, EntityGateTargets, ResourceName, WasmProcessorLimits,
     WasmRejectedStatePolicy, WasmStateGenerations, WasmStateReset,
@@ -27,8 +29,10 @@ use nervix_models::{
 
 use super::*;
 use crate::runtime::{
-    RelayBoundaryFanout, RuntimeState,
+    RelayBoundaryFanout, RuntimeStateStore,
+    installed_revision_fixtures::{replace_test_domain_revision, set_test_guest_generations},
     parametrizer_partition::ParametrizerPartition,
+    state_checkpoint_transfer::envelope_of,
     test_fixtures::{compiled_wasm_guest, scheduled_unit_without_reads},
 };
 
@@ -98,11 +102,52 @@ struct DrivenReset {
     gate: CoordinationIdentity,
 }
 
+/// The generations of guest state in which one schedule runs the two units that the moving keys
+/// move between.
+struct GuestGenerations {
+    claimant: WasmStateGenerations,
+    holder: WasmStateGenerations,
+}
+
+impl GuestGenerations {
+    fn first() -> Self {
+        Self {
+            claimant: WasmStateGenerations::first(),
+            holder: WasmStateGenerations::first(),
+        }
+    }
+
+    /// The generations of a claimant that a larger count added after one reset of every branch,
+    /// which its holder counted and it did not.
+    fn of_a_claimant_added_after_a_reset() -> Self {
+        let mut generations = Self::first();
+        generations.holder.begin_every_branch();
+        generations
+    }
+
+    fn of(&self, unit: Unit) -> &WasmStateGenerations {
+        if unit == HOLDER {
+            &self.holder
+        } else {
+            &self.claimant
+        }
+    }
+
+    /// Begins the lifetimes of a reset of `scope`. A reset of every branch reaches both units, and
+    /// a reset of one moving key only the claimant, where the current count places it.
+    fn begin_reset(&mut self, scope: &WasmStateResetScope) {
+        if matches!(scope, WasmStateResetScope::AllBranches) {
+            self.holder.begin_reset(scope);
+        }
+        self.claimant.begin_reset(scope);
+    }
+}
+
 /// A unit of a WASM processor whose guest counts its branch's batches.
 struct CountingUnit {
     unit: RepartitionedUnit,
-    /// The generations of guest state this node runs the processor under.
-    generations: WasmStateGenerations,
+    /// The generations of guest state in the schedule this node applies.
+    generations: GuestGenerations,
     partition: TestBranchPartition,
     input: RelayBroadcast<RelayRecordBatch>,
     processor: RunningProcessor,
@@ -114,16 +159,22 @@ impl CountingUnit {
     /// The claimant. Its partition's table names `beta`, which the unit takes over from its holder,
     /// as the lifetime 4, and `zeta` as the lifetime 2.
     async fn claimant() -> Self {
+        Self::claimant_in(GuestGenerations::first()).await
+    }
+
+    /// The claimant under a schedule whose guest state is in `generations`.
+    async fn claimant_in(generations: GuestGenerations) -> Self {
         let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-        let (unit, partition) = counting(unit, &[("beta", 4), ("zeta", 2)]).await;
-        Self::run(unit, partition).await
+        let (unit, partition) = counting(unit, &[("beta", 4), ("zeta", 2)], &generations).await;
+        Self::run(unit, partition, generations).await
     }
 
     /// The holder, which came back with `beta`, a key the claimant takes over, as the lifetime 3
     /// and with `gamma`, which stays, as the lifetime 4. Their guests had counted 7 and 2 batches.
     async fn holder() -> Self {
         let unit = RepartitionedUnit::holder(SNAPSHOTS_LATER);
-        let (unit, partition) = counting(unit, &[("gamma", 4)]).await;
+        let generations = GuestGenerations::first();
+        let (unit, partition) = counting(unit, &[("gamma", 4)], &generations).await;
         let mut lifetimes = Vec::new();
         for (name, incarnation, batches) in [("beta", 3, 7), ("gamma", 4, 2)] {
             let key = tenant(name);
@@ -137,15 +188,19 @@ impl CountingUnit {
         let lifecycle =
             encode_branch_lru_snapshot(&lifetimes).expect("a current branch lifecycle encodes");
         unit.store_state(&unit.lifecycle_placement(), 5, &lifecycle);
-        Self::run(unit, partition).await
+        Self::run(unit, partition, generations).await
     }
 
-    async fn run(unit: RepartitionedUnit, partition: TestBranchPartition) -> Self {
+    async fn run(
+        unit: RepartitionedUnit,
+        partition: TestBranchPartition,
+        generations: GuestGenerations,
+    ) -> Self {
         let input = RelayBroadcast::with_capacity(nonzero_capacity(INPUT_CAPACITY));
         let processor = unit.start(&input).await;
         Self {
             unit,
-            generations: WasmStateGenerations::first(),
+            generations,
             partition,
             input,
             processor,
@@ -318,11 +373,32 @@ impl CountingUnit {
         futures_util::future::join(self.prepare(driven, branch), held).await;
     }
 
-    /// Publishes the generation `driven` begins and has the unit commit it.
+    /// Has the unit's node apply the schedule that begins the lifetimes of `driven`, which has the
+    /// unit commit the reset.
     async fn publish(&mut self, driven: &DrivenReset) {
+        self.begin_applying(driven);
+        self.finish_applying(driven).await;
+    }
+
+    /// The first step in which the unit's node applies the schedule of `driven`: it publishes the
+    /// generations of the schedule.
+    fn begin_applying(&mut self, driven: &DrivenReset) {
         self.generations.begin_reset(driven.reset.scope());
         publish_generations(&self.unit, &self.generations);
+    }
+
+    /// The steps after [`Self::begin_applying`]: the unit commits `driven`, and the node installs
+    /// the schedule's revision.
+    async fn finish_applying(&self, driven: &DrivenReset) {
         self.apply(driven.reset.clone()).await;
+        install_generations(&self.unit, &self.generations);
+    }
+
+    /// Has the unit's node apply the schedule of a forced recovery of the holder, whose next owner
+    /// goes on with the holder's state in the next lifetime of that one unit.
+    fn recover_holder(&mut self) {
+        self.generations.holder.begin_every_branch();
+        install_generations(&self.unit, &self.generations);
     }
 
     /// Tells the unit that every unit committed `driven`, and opens the unit again.
@@ -395,27 +471,26 @@ impl CountingUnit {
             .expect("the unit checkpoints its branches");
     }
 
-    /// The checkpoint a holder releases of `key`, whose guest state its node keeps under
-    /// `generations`.
-    fn released_under(
+    /// The checkpoint the holder releases of `key`, whose guest counted `batches`, from a node that
+    /// runs the holder in `generations`. The claimant's node serves it in place of the holder's.
+    fn released_in(
         &self,
-        key: &BranchKey,
         generations: &WasmStateGenerations,
+        key: &BranchKey,
+        batches: u64,
     ) -> ReleasedCheckpoint {
-        let mut placement = self.unit.guest_placement(key);
-        placement.unit = HOLDER;
-        let RuntimeState::WasmProcessor { generation, .. } = &mut placement.state else {
-            panic!("a WASM processor's unit keeps guest state for its keys");
-        };
-        *generation = generations.of_branch(Some(&key.fingerprint()));
+        let unit = &self.unit;
+        publish_unit_generations(unit, HOLDER, generations);
+        let placement = unit.guest_placement_in(HOLDER, key);
+        unit.store_state(&placement, 1, &batches.to_le_bytes());
+        let stored = unit
+            .state_store()
+            .selected_copy(&placement)
+            .expect("the released state reads")
+            .expect("the released state was stored above");
         ReleasedCheckpoint {
             placement: placement.to_remote(),
-            snapshot: StateSnapshotEnvelope {
-                lineage: nervix_models::CheckpointLineage::new(0),
-                lsm: 1,
-                length: 8,
-                digest: [0; 32],
-            },
+            snapshot: envelope_of(stored.metadata),
         }
     }
 }
@@ -428,35 +503,46 @@ impl RepartitionedUnit {
 
     /// Stores `state` as the checkpoint of `revision` at `placement`.
     fn store_state(&self, placement: &RuntimeStatePlacement, revision: u64, state: &[u8]) {
-        self.runtime
-            .inner
-            .state_store
-            .clone()
-            .expect("the runtime has a state store")
+        self.state_store()
             .persist_latest_snapshot(placement, revision, state)
             .expect("the checkpoint is stored");
     }
 
+    fn state_store(&self) -> &RuntimeStateStore {
+        self.runtime
+            .inner
+            .state_store
+            .as_ref()
+            .expect("the runtime has a state store")
+    }
+
+    /// Where the unit keeps the guest state of `key`.
     fn guest_placement(&self, key: &BranchKey) -> RuntimeStatePlacement {
+        self.guest_placement_in(self.transition.unit, key)
+    }
+
+    /// Where `unit` of the processor keeps the guest state of `key`.
+    fn guest_placement_in(&self, unit: Unit, key: &BranchKey) -> RuntimeStatePlacement {
         self.runtime
             .owner_state_placement_for_unit(
                 &self.domain,
                 RuntimeStateKind::WasmProcessor,
                 ModelKind::WasmProcessor,
                 self.fixture.processor.clone(),
-                self.transition.unit,
+                unit,
                 Some(key.clone()),
             )
             .expect("the processor's unit has a published state identity")
     }
 }
 
-/// `unit` with the counting guest in place of its window, on a node that runs the first generation
-/// of its guest state, and the partition its branches follow. The node owns that partition, which
-/// has `branches`, each in the lifetime it is given with.
+/// `unit` with the counting guest in place of its window, on a node whose schedule has the guest
+/// state in `generations`, and the partition its branches follow. The node owns that partition,
+/// which has `branches`, each in the lifetime it is given with.
 async fn counting(
     mut unit: RepartitionedUnit,
     branches: &[(&str, u64)],
+    generations: &GuestGenerations,
 ) -> (RepartitionedUnit, TestBranchPartition) {
     // A unit reports the activity of a row's branch to the owner of its partition before the branch
     // takes the row, and a node outside a cluster asks no owner.
@@ -517,7 +603,8 @@ async fn counting(
         ),
         RelayBoundaryFanout::direct_with_capacity(nonzero_capacity(INPUT_CAPACITY)),
     );
-    publish_generations(&unit, &WasmStateGenerations::first());
+    publish_generations(&unit, generations);
+    install_generations(&unit, generations);
     (unit, partition)
 }
 
@@ -544,13 +631,36 @@ async fn own(partition: &TestBranchPartition, branches: &[(&str, u64)]) {
     *partition.service.owner.lock().await = Some(owner);
 }
 
-/// Publishes the state identity of the processor of `unit` on its node, which owns the unit's
-/// state and whose guest state is in `generations`, as the committed schedule does.
-fn publish_generations(unit: &RepartitionedUnit, generations: &WasmStateGenerations) {
+/// Publishes the state identity of `unit`, whose guest state is in `generations`, on its node, as
+/// the node does first when it applies a schedule.
+fn publish_generations(unit: &RepartitionedUnit, generations: &GuestGenerations) {
+    let own = unit.transition.unit;
+    publish_unit_generations(unit, own, generations.of(own));
+}
+
+/// Installs the revision whose schedule has the guest state in `generations` on the node of `unit`,
+/// and announces it, as the node does last when it applies the schedule.
+fn install_generations(unit: &RepartitionedUnit, generations: &GuestGenerations) {
+    let mut revision = unit.current_revision();
+    set_test_guest_generations(
+        &mut revision,
+        &unit.fixture.template.owner.node,
+        [CLAIMANT, HOLDER].map(|moving| (moving, generations.of(moving).clone())),
+    );
+    replace_test_domain_revision(&unit.runtime, &unit.domain, revision);
+}
+
+/// Publishes the state identity of `published`, a unit of the processor of `unit`, on this node,
+/// which owns its state in `generations`.
+fn publish_unit_generations(
+    unit: &RepartitionedUnit,
+    published: Unit,
+    generations: &WasmStateGenerations,
+) {
     let local = named::<ClusterNodeName>("node-1");
-    let owner = &unit.fixture.template.owner;
+    let processor = &unit.fixture.template.owner.node;
     unit.runtime.publish_unit_state_assignment(
-        DomainNodeUnitRef::new(owner.node.in_domain(&unit.domain), owner.unit),
+        DomainNodeUnitRef::new(processor.in_domain(&unit.domain), published),
         ScheduledStateAssignment {
             identity: ScheduledStateIdentity {
                 schema_fingerprint: nervix_models::SchemaFingerprint::from_digest([7; 32]),
@@ -874,30 +984,137 @@ fn a_holder_gives_no_moved_key_away_between_a_resets_preparation_and_its_commit(
     });
 }
 
-/// The holder can release a key before a reset, and the claimant can learn of it only once the reset
-/// ended. The state the holder kept is older than the reset, so it stays behind, and the row that
-/// waited for the key is the first one its guest counts.
+/// Each unit counts the lifetimes of its guest state for itself. A unit that a larger count added
+/// starts with the first one, however often its siblings were reset, and a branch that was reset
+/// alone counts one more lifetime in its own unit only. None of this makes the state of a moving
+/// key old, so the key's guest counts on in the unit the key moves to.
+#[test]
+fn a_moving_key_keeps_its_state_whichever_lifetimes_its_two_units_are_in() {
+    on_a_nodes_runtime(async {
+        let beta = tenant("beta");
+        let first = WasmStateGenerations::first();
+        let mut reset_twice = first.clone();
+        reset_twice.begin_every_branch();
+        reset_twice.begin_every_branch();
+        let mut reset_alone = first.clone();
+        reset_alone.begin_branch(beta.fingerprint());
+        let later_in_the_holder = [&reset_twice, &reset_alone].map(|later| GuestGenerations {
+            claimant: first.clone(),
+            holder: later.clone(),
+        });
+        let later_in_the_claimant = [&reset_twice, &reset_alone].map(|later| GuestGenerations {
+            claimant: later.clone(),
+            holder: first.clone(),
+        });
+
+        for generations in later_in_the_holder.into_iter().chain(later_in_the_claimant) {
+            let unit = CountingUnit::claimant_in(generations).await;
+            let mut holder = PlayedHolder::beside(&unit);
+            let waiting = unit.claim(&beta).await;
+            let released = holder.asked_to_release(&beta).await;
+            let kept = unit.released_in(&unit.generations.holder, &beta, 7);
+
+            released.answer(Ok(released_with(vec![kept])));
+
+            unit.until_counted(&beta, 8, &mut [waiting]).await;
+            unit.processor.stop().await;
+        }
+    });
+}
+
+/// The holder can release a key before a reset, and the claimant can learn of it only once its own
+/// node applied the reset, while the holder's node still serves the released state. That state is
+/// older than the reset, although its generation in the holder has the number that the key's
+/// lifetime in the claimant has now. The claimant leaves it behind and asks the holder again, which
+/// has nothing of the new lifetime. So the row that waited is the first one the key's guest counts.
 #[test]
 fn a_key_released_before_a_reset_leaves_its_replaced_state_behind() {
+    on_a_nodes_runtime(async {
+        let generations = GuestGenerations::of_a_claimant_added_after_a_reset();
+        let mut unit = CountingUnit::claimant_in(generations).await;
+        let beta = tenant("beta");
+        let mut holder = PlayedHolder::beside(&unit);
+        let waiting = unit.claim(&beta).await;
+        let released = holder.asked_to_release(&beta).await;
+        let replaced = unit.released_in(&unit.generations.holder, &beta, 7);
+        unit.reset_every_branch().await;
+
+        released.answer(Ok(released_with(vec![replaced])));
+
+        let released = holder.asked_to_release(&beta).await;
+        released.answer(Ok(released_with(Vec::new())));
+        unit.until_counted(&beta, 1, &mut [waiting]).await;
+        unit.processor.stop().await;
+    });
+}
+
+/// A forced recovery begins the next lifetime in the recovered unit alone, and the unit's next owner
+/// goes on with its state there. A claimant that learns of the recovery between a key's release and
+/// its fetch does not take the state for replaced for good. It asks the next owner, and the key's
+/// guest counts on.
+#[test]
+fn a_key_released_before_its_holders_recovery_keeps_the_state_the_next_owner_has() {
     on_a_nodes_runtime(async {
         let mut unit = CountingUnit::claimant().await;
         let beta = tenant("beta");
         let mut holder = PlayedHolder::beside(&unit);
         let waiting = unit.claim(&beta).await;
         let released = holder.asked_to_release(&beta).await;
-        let replaced = unit.released_under(&beta, &unit.generations);
-        unit.reset_every_branch().await;
+        let former = unit.released_in(&unit.generations.holder, &beta, 7);
+        unit.recover_holder();
+
+        released.answer(Ok(released_with(vec![former])));
+
+        let released = holder.asked_to_release(&beta).await;
+        let recovered = unit.released_in(&unit.generations.holder, &beta, 7);
+        released.answer(Ok(released_with(vec![recovered])));
+        unit.until_counted(&beta, 8, &mut [waiting]).await;
+        unit.processor.stop().await;
+    });
+}
+
+/// A node publishes the generations of a reset before it installs the reset's revision. A claim that
+/// took a key over in between would let state from before the reset go on in the lifetime the reset
+/// begins. So it waits for the revision, and the key's guest begins with the row that waited.
+#[test]
+fn a_claim_takes_no_state_over_while_its_node_applies_a_reset() {
+    on_a_nodes_runtime(async {
+        let mut unit = CountingUnit::claimant().await;
+        let beta = tenant("beta");
+        let mut holder = PlayedHolder::beside(&unit);
+        let waiting = unit.claim(&beta).await;
+        let released = holder.asked_to_release(&beta).await;
+        let replaced = unit.released_in(&unit.generations.holder, &beta, 7);
+        let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
+        unit.prepare(&reset, None).await;
+        unit.begin_applying(&reset);
 
         released.answer(Ok(released_with(vec![replaced])));
 
+        // A claim that waited for nothing would take the state over within the pause.
+        sleep(Duration::from_millis(50)).await;
+        let taken_over = unit
+            .unit
+            .state_store()
+            .selected_copy(&unit.unit.guest_placement(&beta))
+            .expect("the claimant's state of the key reads");
+        assert!(
+            taken_over.is_none(),
+            "the state from before the reset stays in the lifetime it had"
+        );
+        unit.finish_applying(&reset).await;
+        let released = holder.asked_to_release(&beta).await;
+        released.answer(Ok(released_with(Vec::new())));
+        unit.complete(reset).await;
         unit.until_counted(&beta, 1, &mut [waiting]).await;
         unit.processor.stop().await;
     });
 }
 
 /// The holder's node can apply a reset before the claimant's node does. What the holder releases then
-/// belongs to a generation the claimant's node does not know yet, so the claim waits until its node
-/// applied the reset too, and asks the holder again.
+/// belongs to a lifetime the claimant's node does not know yet, so the claim waits until its node
+/// applied the reset too, and asks the holder again. The key's guest goes on with what it counted
+/// in the holder since the reset.
 #[test]
 fn a_claim_waits_for_a_reset_that_only_its_holders_node_applied() {
     on_a_nodes_runtime(async {
@@ -908,12 +1125,11 @@ fn a_claim_waits_for_a_reset_that_only_its_holders_node_applied() {
         let released = holder.asked_to_release(&beta).await;
         let reset = unit.close_for_reset(WasmStateResetScope::AllBranches).await;
         unit.prepare(&reset, None).await;
-        let mut published = unit.generations.clone();
-        published.begin_reset(reset.reset.scope());
+        let mut applied = unit.generations.holder.clone();
+        applied.begin_reset(reset.reset.scope());
+        let since_the_reset = unit.released_in(&applied, &beta, 2);
 
-        released.answer(Ok(released_with(vec![
-            unit.released_under(&beta, &published),
-        ])));
+        released.answer(Ok(released_with(vec![since_the_reset.clone()])));
 
         // A claim that waited for nothing would ask again within the pause.
         sleep(Duration::from_millis(50)).await;
@@ -923,9 +1139,9 @@ fn a_claim_waits_for_a_reset_that_only_its_holders_node_applied() {
         );
         unit.publish(&reset).await;
         let released = holder.asked_to_release(&beta).await;
-        released.answer(Ok(released_with(Vec::new())));
+        released.answer(Ok(released_with(vec![since_the_reset])));
         unit.complete(reset).await;
-        unit.until_counted(&beta, 1, &mut [waiting]).await;
+        unit.until_counted(&beta, 3, &mut [waiting]).await;
         unit.processor.stop().await;
     });
 }
@@ -1098,7 +1314,8 @@ async fn a_claimed_branch_built_as_a_reset_begins_is_built_again_after_it() {
 #[nervix_primitives::test]
 async fn a_claimed_branch_that_opened_replaced_state_is_built_again() {
     let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
-    let (unit, _partition) = counting(unit, &[("beta", 4)]).await;
+    let mut generations = GuestGenerations::first();
+    let (unit, _partition) = counting(unit, &[("beta", 4)], &generations).await;
     let beta = tenant("beta");
     let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
     assert!(claims.admit(&beta, 20).is_none());
@@ -1110,8 +1327,7 @@ async fn a_claimed_branch_that_opened_replaced_state_is_built_again() {
         .begin(&claims.context, &claims.template)
         .outcome()
         .await;
-    let mut generations = WasmStateGenerations::first();
-    generations.begin_every_branch();
+    generations.begin_reset(&WasmStateResetScope::AllBranches);
     publish_generations(&unit, &generations);
 
     let outcome = claims.progress(ClaimProgress::Built {

@@ -300,15 +300,7 @@ impl RepartitionedUnit {
     /// Makes the unit's branches follow the partition their parametrizer's new count places them
     /// in, on a node no table of that partition has reached yet.
     fn follow_partition(&mut self) -> TestBranchPartition {
-        let mut epoch = ParametrizerPartitionEpoch::changed(
-            None,
-            ResolvedParametrizerPartitions::Direct(FORMER_PARTITIONS),
-            ResolvedParametrizerPartitions::Direct(PARTITIONS),
-        );
-        if self.fixture.template.partition_transition.is_none() {
-            epoch = epoch.retired();
-        }
-        self.route_by(PARTITIONS, Some(epoch));
+        self.route_by(self.current_revision());
         self.install_own_partition()
     }
 
@@ -319,7 +311,7 @@ impl RepartitionedUnit {
         key: &BranchKey,
         incarnation: u64,
     ) -> TestBranchPartition {
-        self.route_by(FORMER_PARTITIONS, None);
+        self.route_by(self.revision_with(FORMER_PARTITIONS, None));
         self.runtime.install_test_branch_partition(
             &self.domain,
             &self.transition.parametrizer,
@@ -342,9 +334,36 @@ impl RepartitionedUnit {
         )
     }
 
-    /// Publishes the revision this node routes by: the unit's parametrizer with `partitions`
-    /// partitions, in `epoch` once its count changed.
-    fn route_by(&self, partitions: NonZeroU16, epoch: Option<ParametrizerPartitionEpoch>) {
+    /// Publishes `revision` as the one this node routes by.
+    fn route_by(&self, revision: Arc<ExecutionRevision>) {
+        install_test_domain_revision(
+            &self.runtime,
+            &self.domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
+    }
+
+    /// The revision of the unit's own count, in the epoch the unit runs in.
+    fn current_revision(&self) -> Arc<ExecutionRevision> {
+        let mut epoch = ParametrizerPartitionEpoch::changed(
+            None,
+            ResolvedParametrizerPartitions::Direct(FORMER_PARTITIONS),
+            ResolvedParametrizerPartitions::Direct(PARTITIONS),
+        );
+        if self.fixture.template.partition_transition.is_none() {
+            epoch = epoch.retired();
+        }
+        self.revision_with(PARTITIONS, Some(epoch))
+    }
+
+    /// The revision that has the unit's parametrizer with `partitions` partitions, in `epoch` once
+    /// its count changed, and the processor's units on this node.
+    fn revision_with(
+        &self,
+        partitions: NonZeroU16,
+        epoch: Option<ParametrizerPartitionEpoch>,
+    ) -> Arc<ExecutionRevision> {
         let parametrizer = self.transition.parametrizer.clone();
         let key_schema = nervix_models::CreateSchema {
             labels: Default::default(),
@@ -397,12 +416,7 @@ impl RepartitionedUnit {
             (0..u32::from(PARTITIONS.get())).map(Unit::partition),
             &node,
         );
-        install_test_domain_revision(
-            &self.runtime,
-            &self.domain,
-            revision,
-            DomainRoutingSnapshot::default(),
-        );
+        revision
     }
 
     /// The branches a unit runs once its restore brought back `lifetimes`, each a key and the
