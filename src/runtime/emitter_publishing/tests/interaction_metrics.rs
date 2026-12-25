@@ -509,18 +509,17 @@ async fn a_failed_commit_retains_staged_rows_and_counts_its_successful_retry_sep
     metrics.durations("commit", 1.0);
     let wait = control.backoff.next_delay();
     let acknowledgements = connector.pending_acks(&buffer);
-    assert!(
-        EmitterConnectorState::wait_for_commit_retry(
-            "scripted",
-            &context,
-            &mut control,
-            &acknowledgements,
-            &failure,
-            None,
-        )
-        .await
-        .assured("the declared commit delay completes")
-    );
+    let backoff_end = EmitterConnectorState::wait_for_commit_retry(
+        "scripted",
+        &context,
+        &mut control,
+        &acknowledgements,
+        &failure,
+        None,
+    )
+    .await
+    .assured("the declared commit delay completes");
+    assert_eq!(backoff_end, InlineBackoffEnd::Due);
     metrics.event("nervix_emitter_retries_total", &[("cause", "commit")], 1.0);
     metrics.event(
         "nervix_emitter_retry_wait_seconds_total",
