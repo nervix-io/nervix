@@ -32,7 +32,7 @@ use crate::{
         test_fixtures::{
             FilledCpuPlace, assert_no_runtime_events, domain, emitter_context, input_batch_with,
             install_committed_test_domain_revision, install_unpaced_test_domain, named,
-            nonzero_capacity, offloaded_vm_settings, on_a_node_worker_stack,
+            node_worker_stack::on_a_node_worker_stack, nonzero_capacity, offloaded_vm_settings,
             publish_state_identity, scheduled_model, single_worker_executor,
         },
     },

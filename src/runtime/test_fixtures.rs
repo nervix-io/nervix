@@ -19,6 +19,9 @@ use std::{
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
+pub(super) mod counting_guest;
+pub(super) mod node_worker_stack;
+
 pub(in crate::runtime) const STUPID_CHANNEL_CAPACITY_REMOVE_ME: NonZeroUsize = NonZeroUsize::MIN;
 
 use std::time::Duration;
@@ -92,127 +95,6 @@ pub(super) fn scheduled_unit_without_reads(
 pub(super) fn course_that_runs_on() -> watch::Receiver<UnitCourse> {
     let (_unit, course) = watch::channel(UnitCourse::RunsOn);
     course
-}
-
-/// A compiled guest of the unparametrized `counting_guest` processor, with what an instance of one
-/// of its branches starts from.
-pub(super) struct CountingGuest {
-    pub(super) compiled: super::WasmCompiledBranchProcessor,
-    pub(super) module: super::WasmBranchModule,
-    pub(super) limits: nervix_models::WasmProcessorLimits,
-    pub(super) init: nervix_wasm::WasmBranchInit,
-}
-
-/// The instructions of the exports in which one test guest differs from another.
-pub(super) struct GuestBodies<'a> {
-    /// What `nervix_load_state` runs.
-    pub(super) load: &'a str,
-    /// What `nervix_dump_state` runs.
-    pub(super) dump: &'a str,
-    /// What `nervix_flush` runs.
-    pub(super) flush: &'a str,
-}
-
-impl CountingGuest {
-    /// Compiles a guest whose `nervix_load_state` and `nervix_dump_state` run `load` and `dump`, and
-    /// whose every other export succeeds without emitting anything.
-    pub(super) async fn compile(
-        executor: &nervix_execution::Executor,
-        load: &str,
-        dump: &str,
-    ) -> Self {
-        let bodies = GuestBodies {
-            load,
-            dump,
-            flush: "i32.const 0",
-        };
-        Self::compile_bodies(executor, bodies).await
-    }
-
-    /// Compiles a guest that runs `bodies`. Its every other export succeeds without emitting
-    /// anything. Its memory starts with one page, and its buffer begins at offset 1024.
-    pub(super) async fn compile_bodies(
-        executor: &nervix_execution::Executor,
-        bodies: GuestBodies<'_>,
-    ) -> Self {
-        let GuestBodies { load, dump, flush } = bodies;
-        let wat = format!(
-            r#"
-            (module
-                (memory (export "memory") 1)
-                (func (export "nervix_buffer_ptr") (result i32) i32.const 1024)
-                (func (export "nervix_alloc") (param i32) (result i32) i32.const 1024)
-                (func (export "nervix_init") (param i32 i32) (result i32) i32.const 0)
-                (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
-                (func (export "nervix_process_batch") (param i32 i32) (result i32) i32.const 0)
-                (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
-                (func (export "nervix_flush") (result i32) {flush})
-                (func (export "nervix_read_emit") (result i32) i32.const 0)
-                (func (export "nervix_dump_state") (result i32) {dump})
-                (func (export "nervix_load_state") (param i32 i32) (result i32) {load})
-                (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
-                (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
-                (func (export "nervix_global_error_len") (result i32) i32.const 0)
-                (func (export "nervix_clear_global_error") (result i32) i32.const 0)
-            )
-            "#
-        );
-        let runtime = nervix_wasm::WasmRuntime::new(nervix_wasm::WasmRuntimeConfig::default())
-            .assured("the default WASM runtime configures");
-        let compiled = runtime
-            .compile_processor(executor, wat)
-            .await
-            .assured("the fixture module compiles");
-        Self {
-            compiled: super::WasmCompiledBranchProcessor {
-                compiled: Arc::new(compiled),
-            },
-            module: super::WasmBranchModule {
-                processor: named("counting_guest"),
-                branch: None,
-                resource: nervix_models::ResourceId::new(
-                    named("events"),
-                    named("counting_guest"),
-                    1,
-                ),
-                file: "guest.wasm".to_string(),
-            },
-            limits: nervix_models::WasmProcessorLimits {
-                max_fuel: nonzero_ext::nonzero!(1_000_000u64),
-                max_memory_bytes: nonzero_ext::nonzero!(16_777_216u64),
-                max_table_elements: 0,
-            },
-            init: nervix_wasm::WasmBranchInit {
-                domain_name: "events".to_string(),
-                domain_type: "runtime".to_string(),
-                branch_key: None,
-                input_schema: nervix_wasm::WasmProcessorSchema {
-                    name: "counts".to_string(),
-                    fields: Vec::new(),
-                },
-                output_schemas: Vec::new(),
-            },
-        }
-    }
-
-    /// An instance that starts without a saved state and takes its memory from `executor`.
-    pub(super) async fn instance(
-        &self,
-        executor: &nervix_execution::Executor,
-    ) -> super::WasmLiveInstance {
-        self.compiled
-            .instantiate_branch(
-                executor,
-                self.module.clone(),
-                self.limits,
-                self.init.clone(),
-                Timestamp::from_unix_nanos(0),
-                None,
-            )
-            .await
-            .assured("a guest whose exports succeed starts")
-    }
 }
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
@@ -2935,28 +2817,6 @@ impl FilledCpuPlace {
             job.await
                 .assured("the fixture's jobs end once the fill is released");
         }
-    }
-}
-
-/// Runs `test` on a thread with the stack a node gives each of its own runtime workers, which run the
-/// tasks of a domain's graph. An unoptimized build keeps a copy of every future a task's loop awaits
-/// in the frame of that loop, which leaves too little of a test thread's stack for what runs deep in
-/// one, as the programs and arms of an emitter's batch and a branch's WASM guest do.
-pub(super) fn on_a_node_worker_stack(test: impl Future<Output = ()> + Send + 'static) {
-    let stack = usize::try_from(nervix_execution::RuntimeThreadStackSize::default_bytes().as_u64())
-        .assured("the declared worker stack fits the address space");
-    let worker = nervix_primitives::thread::Builder::new()
-        .stack_size(stack)
-        .spawn(move || {
-            nervix_primitives::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .assured("the test runtime starts")
-                .block_on(test);
-        })
-        .assured("the thread of the test starts");
-    if let Err(failure) = worker.join() {
-        std::panic::resume_unwind(failure);
     }
 }
 

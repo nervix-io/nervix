@@ -36,8 +36,8 @@ use crate::{
         client_emitter::{ClientEmitterAnswer, ClientEmitterConsumer, ClientEmitterDelivery},
         domain_stop::StopTeardown,
         test_fixtures::{
-            FilledCpuPlace, named, offloaded_vm_settings, on_a_node_worker_stack,
-            unpaced_domain_state,
+            FilledCpuPlace, named, node_worker_stack::on_a_node_worker_stack,
+            offloaded_vm_settings, unpaced_domain_state,
         },
     },
     runtime_ack::AckOutcome,

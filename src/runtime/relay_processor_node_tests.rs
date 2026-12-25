@@ -12,7 +12,10 @@ use super::*;
 use crate::{
     runtime::{
         RuntimeEvent,
-        test_fixtures::{CountingGuest, GuestBodies, on_a_node_worker_stack},
+        test_fixtures::{
+            counting_guest::{CountingGuest, GuestBodies},
+            node_worker_stack::on_a_node_worker_stack,
+        },
     },
     runtime_ack::{AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
