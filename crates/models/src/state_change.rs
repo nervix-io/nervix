@@ -54,7 +54,9 @@ pub enum StateRowChange {
     Delete,
     /// The fields the assignments name take new values. The row keeps its other fields and its
     /// place in the state.
-    Update(StateAssignments),
+    ///
+    /// The list has a box of its own, so a statement without one does not take the room for it.
+    Update(Box<StateAssignments>),
 }
 
 impl StateRowChange {

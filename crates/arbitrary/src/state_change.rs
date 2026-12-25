@@ -79,7 +79,8 @@ impl Arbitrary<'_> {
                 let first = assignments
                     .next()
                     .assured("the list was asked for one assignment at least");
-                StateRowChange::Update(StateAssignments::new(first, assignments.collect()))
+                let assignments = StateAssignments::new(first, assignments.collect());
+                StateRowChange::Update(Box::new(assignments))
             }
         }
     }

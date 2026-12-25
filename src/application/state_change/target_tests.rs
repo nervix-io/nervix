@@ -16,16 +16,19 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
     Assignment, AssignmentTarget, AssignmentTargetScope, ChangeState, DomainName, Literal,
     ModelName, ParametrizerName, PartitionEpochNumber, PartitionTransition, ReordererName,
-    StateAssignments, StateInspectedProcessor, StateRowChange,
+    StateAssignments, StateInspectedProcessor, StateRowChange, Timestamp,
 };
 use nervix_primitives::sync::Arc;
 use nervix_recovery::Discarded as _;
+use nervix_roto::UdfExecutor;
+use nervix_vm::VmSettings;
 use nonzero_ext::nonzero;
 
 use super::*;
 use crate::{
     application::{
         session_service::SessionServiceImpl,
+        state_change::columns::{TableColumns, UnitChangeError},
         subscription::SessionSubscriptions,
         test_fixtures::{TestService, build_test_service, named, test_command_request},
     },
@@ -150,16 +153,14 @@ fn record_of(relay: &str) -> ChangeState {
 
 /// The change that sets `txn_id` to one in every selected row.
 fn set_txn_id() -> StateRowChange {
-    StateRowChange::Update(StateAssignments::new(
-        Assignment {
-            target: AssignmentTarget {
-                scope: AssignmentTargetScope::Bare,
-                field: named("txn_id"),
-            },
-            value: Expression::Literal(Literal::I64(1)),
+    let one = Assignment {
+        target: AssignmentTarget {
+            scope: AssignmentTargetScope::Bare,
+            field: named("txn_id"),
         },
-        Vec::new(),
-    ))
+        value: Expression::Literal(Literal::I64(1)),
+    };
+    StateRowChange::Update(Box::new(StateAssignments::new(one, Vec::new())))
 }
 
 /// What `statement` names in `domain`, which declares it.
@@ -337,6 +338,38 @@ fn a_refusal_names_every_change_a_table_of_the_same_kind_accepts() {
         "table 'rows' of relay 'profiles' does not accept UPDATE; tables of this relay that \
          accept a change: record (DELETE, UPDATE); tables that accept UPDATE: relay record"
     );
+}
+
+/// Planning refuses an update of a deduplicator's keys, so only a request that no plan made asks a
+/// unit for one. The node that runs the unit refuses it too, and never takes it for a deletion.
+#[nervix_primitives::test]
+async fn the_node_that_runs_a_unit_refuses_an_update_of_keys_too() {
+    let shop = Shop::open().await;
+    let deletion = shop.planned(keys_of_seen_txns()).await;
+    let update = StateTableChange {
+        row_change: set_txn_id(),
+        ..deletion.clone()
+    };
+    let schedule = shop.schedule().await;
+    let target = target_of(domain_of(&schedule), &keys_of_seen_txns());
+    let compiled = |change: &StateTableChange| {
+        TableColumns::of(&target).compile(
+            change,
+            Unit::partition(2),
+            &UdfExecutor::default(),
+            VmSettings::default(),
+            Timestamp::from_unix_nanos(0),
+        )
+    };
+    assert!(compiled(&deletion).is_ok());
+    let Err(refusal) = compiled(&update) else {
+        panic!("an update of a deduplicator's keys has no fields it could set");
+    };
+    assert!(matches!(
+        refusal.current_context(),
+        UnitChangeError::NotAccepted
+    ));
+    shop.close().await;
 }
 
 #[nervix_primitives::test]

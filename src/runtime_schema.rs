@@ -7434,13 +7434,10 @@ mod tests {
                 .to_string()
         };
         let replacing = "replace the Arrow columns of a row";
+        let text: ArrayRef = StdArc::new(StringArray::from(vec!["43"]));
 
         for (reason, column, values) in [
-            (
-                "another type",
-                0,
-                StdArc::new(StringArray::from(vec!["43"])) as ArrayRef,
-            ),
+            ("another type", 0, text),
             (
                 "no value in a required field",
                 0,

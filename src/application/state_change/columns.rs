@@ -97,12 +97,12 @@ impl<'a> TableColumns<'a> {
     /// What a `SET` list reads and sets.
     fn row_columns(&self) -> StateRowColumns<'_> {
         let (own, derived) = self.state.split_at(self.own);
-        let branch = match &self.target.parametrizer {
-            Some(_) => Some(self.target.branch_fields.as_slice()),
-            None => None,
-        };
         StateRowColumns {
-            branch,
+            branch: self
+                .target
+                .parametrizer
+                .as_ref()
+                .map(|_| self.target.branch_fields.as_slice()),
             own,
             derived,
         }

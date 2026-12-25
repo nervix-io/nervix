@@ -66,7 +66,7 @@ pub(crate) fn change_state_parser<'src>()
     let update = kw(Identifier::Update)
         .ignore_then(changed_node())
         .then(state_table_ref())
-        .then(set_clause().map(StateRowChange::Update));
+        .then(set_clause().map(|assignments| StateRowChange::Update(Box::new(assignments))));
     choice((delete, update))
         .then(where_expression().or_not())
         .then(cancel_after_clause().or_not())

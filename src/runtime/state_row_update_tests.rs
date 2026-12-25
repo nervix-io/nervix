@@ -59,7 +59,7 @@ fn list(text: &str) -> StateAssignments {
     else {
         panic!("an UPDATE ... STATE updates rows: {statement:?}");
     };
-    assignments
+    *assignments
 }
 
 fn field(name: &str, ty: ParseAsType) -> SchemaField {

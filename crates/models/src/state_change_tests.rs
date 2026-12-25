@@ -40,7 +40,7 @@ fn a_change_of_rows_keeps_its_operation_and_the_order_of_its_assignments() {
         .collect::<Vec<_>>();
     assert_eq!(written, ["tier", "label", "tier"]);
     assert_eq!(
-        StateRowChange::Update(assignments).operation(),
+        StateRowChange::Update(Box::new(assignments)).operation(),
         StateChangeOperation::Update
     );
 }
