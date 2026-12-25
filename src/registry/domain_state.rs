@@ -176,9 +176,7 @@ impl DomainState {
         for &(key, model) in &ordered {
             let identifier = &key.identifier;
             if let Some(client) = model.configured_client() {
-                let declaration = client
-                    .connector
-                    .client()
+                let declaration = nervix_models::ClientDeclaration::of(client.connector)
                     .assured("a configured client has a connector declaration");
                 declaration
                     .config
@@ -653,7 +651,10 @@ impl DomainState {
                                         "this model was resolved as a client above, and every \
                                          client model configures a connector",
                                     );
-                                    if let Some(required) = kind.client_connector()
+                                    if let Some(required) =
+                                        nervix_models::IngestorEntityCapabilities::of(kind)
+                                            .reference
+                                            .client_connector()
                                         && found != required
                                     {
                                         return Err(Report::new(
@@ -708,7 +709,9 @@ impl DomainState {
                                         .kind
                                         .endpoint_type();
                                     if let Some(required) =
-                                        kind.capabilities().reference.endpoint_type()
+                                        nervix_models::IngestorEntityCapabilities::of(kind)
+                                            .reference
+                                            .endpoint_type()
                                         && found != required
                                     {
                                         return Err(Report::new(

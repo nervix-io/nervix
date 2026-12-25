@@ -101,7 +101,8 @@ pub(crate) struct IngestorSpec {
 impl IngestorSpec {
     /// Whether the ingestor's programs may read the transport headers of its messages.
     pub(crate) fn reads_headers(&self) -> bool {
-        self.declared_input.entity_kind().reads_headers()
+        nervix_models::IngestorEntityCapabilities::of(self.declared_input.entity_kind())
+            .reads_headers()
     }
 }
 
@@ -698,15 +699,14 @@ impl IngestorStartPlan {
             declared_input: DeclaredIngestorInput {
                 entity: ingestor.input.entity_kind(),
                 quiesce: ingestor.input.quiesce().clone(),
-                allowed_quiesce: ingestor
-                    .input
-                    .entity_kind()
-                    .capabilities()
-                    .quiesce
-                    .iter()
-                    .map(|declared| declared.kind)
-                    .filter(|kind| ingestor.input.supports_quiesce_kind(*kind))
-                    .collect(),
+                allowed_quiesce: nervix_models::IngestorEntityCapabilities::of(
+                    ingestor.input.entity_kind(),
+                )
+                .quiesce
+                .iter()
+                .map(|declared| declared.kind)
+                .filter(|kind| ingestor.input.supports_quiesce_kind(*kind))
+                .collect(),
             },
         };
         Ok(Self {

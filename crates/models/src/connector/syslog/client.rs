@@ -14,91 +14,28 @@
 )]
 
 use std::{
-    collections::BTreeMap,
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
-    str::FromStr as _,
 };
 
 use error_stack::{Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
-use strum::VariantNames as _;
+use nervix_connector_syslog_declarations::{
+    ADDR, CLIENT_CONFIG, COLLECTOR_CONFIG_ENTITY, CONNECT_TIMEOUT, FRAMING, LISTENER_CONFIG_ENTITY,
+    MAX_CONNECTIONS, MAX_MESSAGE_SIZE, PROTOCOL, SyslogFraming, SyslogProtocol, TLS_CERT,
+    TLS_CLIENT_CA, TLS_KEY, TLS_PROTOCOL,
+};
 
-use super::{CLIENT_CONFIG, COLLECTOR_CONFIG_ENTITY, LISTENER_CONFIG_ENTITY};
-use crate::{ClientConfigBlock, ClientConfigEntry, ClientConfigSchemaError, HostPort};
-
-pub(super) const ADDRESS_KEY: &str = "addr";
-pub(super) const CONNECT_TIMEOUT_KEY: &str = "connect_timeout_ms";
-pub(super) const FRAMING_KEY: &str = "framing";
-pub(super) const MAX_CONNECTIONS_KEY: &str = "max_connections";
-pub(super) const MAX_MESSAGE_SIZE_KEY: &str = "max_message_size";
-pub(super) const PROTOCOL_KEY: &str = "protocol";
-pub(super) const TLS_CERT_KEY: &str = "tls_cert_file";
-pub(super) const TLS_CLIENT_CA_KEY: &str = "tls_client_ca_file";
-pub(super) const TLS_KEY_KEY: &str = "tls_key_file";
-
-/// The protocols a TLS file or a TLS listener's handshake deadline means something over.
-pub(super) const TLS_PROTOCOL: &[&str] = &["tls"];
-/// The protocols that carry a byte stream, which alone have framing and idle connections.
-pub(super) const STREAM_PROTOCOLS: &[&str] = &["tcp", "tls"];
+use crate::{
+    ClientConfigBlock, ClientConfigEntry, ClientConfigKey, ClientConfigReader,
+    ClientConfigSchemaError, HostPort,
+};
 
 /// What a listener's `addr` must be, so that binding it asks no resolver.
 const LITERAL_ADDRESS: &str = "literal IP address and port";
 /// The framing RFC 5425 fixes for TLS.
 const TLS_FRAMING: &str = "octet-counting over tls";
-
-/// The transport a client's `protocol` key selects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::VariantNames)]
-#[strum(serialize_all = "lowercase")]
-pub(super) enum SyslogProtocol {
-    Udp,
-    Tcp,
-    Tls,
-}
-
-/// The choices `protocol` declares.
-pub(super) const SYSLOG_PROTOCOLS: &[&str] = SyslogProtocol::VARIANTS;
-
-impl SyslogProtocol {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::error_boundary(
-            outcome,
-            reason = "a protocol outside the declared choices is the declaration's refusal, which \
-                      validation reports with the key"
-        )
-    )]
-    fn of_choice(value: &str) -> Result<Self, strum::ParseError> {
-        Self::from_str(value)
-    }
-}
-
-/// How a stream carries its frames, which `framing` selects: RFC 6587 octet counting, or
-/// non-transparent framing, in which a trailer byte ends each frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::EnumString, strum::VariantNames)]
-#[strum(serialize_all = "kebab-case")]
-pub enum SyslogFraming {
-    OctetCounting,
-    NonTransparent,
-}
-
-/// The choices `framing` declares.
-pub(super) const SYSLOG_FRAMINGS: &[&str] = SyslogFraming::VARIANTS;
-
-impl SyslogFraming {
-    #[cfg_attr(
-        nervix_lint,
-        nervix::error_boundary(
-            outcome,
-            reason = "a framing outside the declared choices is the declaration's refusal, which \
-                      validation reports with the key"
-        )
-    )]
-    fn of_choice(value: &str) -> Result<Self, strum::ParseError> {
-        Self::from_str(value)
-    }
-}
 
 /// The TLS files a listener's client names.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,28 +117,26 @@ pub struct SyslogCollectorClient {
     pub transport: SyslogCollectorTransport,
 }
 
-/// A client's entries by key.
+/// A client's entries read through its declared schema.
 struct SyslogEntries<'a> {
-    values: BTreeMap<&'a str, &'a str>,
+    reader: ClientConfigReader<'a>,
 }
 
 impl<'a> SyslogEntries<'a> {
     fn of(config: &'a [ClientConfigEntry]) -> Self {
-        let values = config
-            .iter()
-            .map(|entry| (entry.key.as_str(), entry.value.as_str()))
-            .collect();
-        Self { values }
+        Self {
+            reader: ClientConfigReader::new(crate::ConnectorKind::Syslog, CLIENT_CONFIG, config),
+        }
     }
 
-    fn has(&self, key: &str) -> bool {
-        self.values.contains_key(key)
+    fn has(&self, key: &ClientConfigKey) -> bool {
+        self.reader.has(key)
     }
 
     /// The value of `key`, unless it still holds a template. A value that holds one is judged once
     /// it is rendered.
-    fn rendered(&self, key: &str) -> Option<&'a str> {
-        let value = *self.values.get(key)?;
+    fn rendered(&self, key: &ClientConfigKey) -> Option<&'a str> {
+        let value = self.reader.optional(key)?;
         if value.contains("{{") {
             return None;
         }
@@ -211,13 +146,13 @@ impl<'a> SyslogEntries<'a> {
     /// The transport the client selects, when `protocol` is rendered and one of its choices. The
     /// declaration owns the refusal of any other value.
     fn protocol(&self) -> Option<SyslogProtocol> {
-        let protocol = self.rendered(PROTOCOL_KEY)?;
+        let protocol = self.rendered(&PROTOCOL)?;
         SyslogProtocol::of_choice(protocol).ok()
     }
 
     /// The framing the client selects, when `framing` is rendered and one of its choices.
     fn framing(&self) -> Option<SyslogFraming> {
-        let framing = self.rendered(FRAMING_KEY)?;
+        let framing = self.rendered(&FRAMING)?;
         SyslogFraming::of_choice(framing).ok()
     }
 
@@ -227,7 +162,7 @@ impl<'a> SyslogEntries<'a> {
             && self.framing() == Some(SyslogFraming::NonTransparent);
         if refused {
             return Err(Report::new(ClientConfigSchemaError::InvalidValue {
-                key: FRAMING_KEY.to_string(),
+                key: FRAMING.name.to_string(),
                 expected: TLS_FRAMING,
             }));
         }
@@ -239,24 +174,24 @@ impl<'a> SyslogEntries<'a> {
     /// to bound, since a listener opens no connection of its own.
     fn validate_listener(&self) -> Result<(), Report<ClientConfigSchemaError>> {
         self.validate_framing()?;
-        if let Some(address) = self.rendered(ADDRESS_KEY) {
+        if let Some(address) = self.rendered(&ADDR) {
             Self::literal_address(address)?;
         }
         match self.protocol() {
             Some(SyslogProtocol::Tls) => {
-                for key in [TLS_CERT_KEY, TLS_KEY_KEY] {
+                for key in [&TLS_CERT, &TLS_KEY] {
                     if !self.has(key) {
                         return Err(Report::new(ClientConfigSchemaError::MissingRequired {
-                            key,
+                            key: key.name,
                         }));
                     }
                 }
             }
-            Some(SyslogProtocol::Udp | SyslogProtocol::Tcp) if self.has(CONNECT_TIMEOUT_KEY) => {
+            Some(SyslogProtocol::Udp | SyslogProtocol::Tcp) if self.has(&CONNECT_TIMEOUT) => {
                 return Err(Report::new(ClientConfigSchemaError::EntityChoice {
-                    key: CONNECT_TIMEOUT_KEY,
+                    key: CONNECT_TIMEOUT.name,
                     block: ClientConfigBlock::Global,
-                    selector: PROTOCOL_KEY,
+                    selector: PROTOCOL.name,
                     choices: TLS_PROTOCOL,
                 }));
             }
@@ -267,7 +202,7 @@ impl<'a> SyslogEntries<'a> {
 
     fn literal_address(address: &str) -> Result<SocketAddr, Report<ClientConfigSchemaError>> {
         let refusal = || ClientConfigSchemaError::InvalidValue {
-            key: ADDRESS_KEY.to_string(),
+            key: ADDR.name.to_string(),
             expected: LITERAL_ADDRESS,
         };
         let address = HostPort::parse(address).change_context_lazy(refusal)?;
@@ -277,30 +212,27 @@ impl<'a> SyslogEntries<'a> {
         }
     }
 
-    /// The value of a key that rendered, effective entries always hold: one the declaration
-    /// requires, or one it gives a default.
-    fn required(&self, key: &'static str) -> &'a str {
-        self.values.get(key).copied().verified(
-            "validate_rendered refused entries without a required key, and effective_entries \
-             wrote every default",
-        )
+    /// The value of a required key that rendered entries always hold.
+    fn required(&self, key: &ClientConfigKey) -> &'a str {
+        self.reader
+            .required(key)
+            .verified("validate_rendered refused entries without a required key")
     }
 
-    fn file(&self, key: &str) -> Option<PathBuf> {
-        let value = self.values.get(key)?;
+    fn file(&self, key: &ClientConfigKey) -> Option<PathBuf> {
+        let value = self.reader.optional(key)?;
         Some(PathBuf::from(value))
     }
 
     /// The connection ceiling the declaration requires for a listener using a stream protocol.
     fn max_connections(&self) -> Result<NonZeroU32, Report<ClientConfigSchemaError>> {
         let connections = self
-            .values
-            .get(MAX_CONNECTIONS_KEY)
-            .copied()
+            .reader
+            .optional(&MAX_CONNECTIONS)
             .verified("the binding requires max_connections of a stream listener's client");
         connections.parse::<NonZeroU32>().change_context_lazy(|| {
             ClientConfigSchemaError::InvalidValue {
-                key: MAX_CONNECTIONS_KEY.to_string(),
+                key: MAX_CONNECTIONS.name.to_string(),
                 expected: "positive integer of at most 4294967295",
             }
         })
@@ -308,10 +240,10 @@ impl<'a> SyslogEntries<'a> {
 
     /// The largest message a listener admits: the key, or the default its declaration states.
     fn max_message_size(&self) -> Result<NonZeroUsize, Report<ClientConfigSchemaError>> {
-        let size = self.required(MAX_MESSAGE_SIZE_KEY);
+        let size = self.reader.defaulted(&MAX_MESSAGE_SIZE);
         size.parse::<NonZeroUsize>()
             .change_context_lazy(|| ClientConfigSchemaError::InvalidValue {
-                key: MAX_MESSAGE_SIZE_KEY.to_string(),
+                key: MAX_MESSAGE_SIZE.name.to_string(),
                 expected: "positive integer that fits this node's address space",
             })
     }
@@ -322,8 +254,7 @@ impl SyslogListenerClient {
     pub fn read(config: &[ClientConfigEntry]) -> Result<Self, Report<ClientConfigSchemaError>> {
         CLIENT_CONFIG.validate_rendered(config)?;
         CLIENT_CONFIG.validate_entity_readers(config, LISTENER_CONFIG_ENTITY)?;
-        let effective = CLIENT_CONFIG.effective_entries(config);
-        let entries = SyslogEntries::of(&effective);
+        let entries = SyslogEntries::of(config);
         entries.validate_listener()?;
         CLIENT_CONFIG.validate_entity_requirements(config, LISTENER_CONFIG_ENTITY)?;
         let protocol = entries
@@ -338,18 +269,18 @@ impl SyslogListenerClient {
             SyslogProtocol::Tls => SyslogListenerTransport::Tls {
                 files: SyslogListenerTls {
                     cert_file: entries
-                        .file(TLS_CERT_KEY)
+                        .file(&TLS_CERT)
                         .verified("validate_listener requires a TLS listener's certificate"),
                     key_file: entries
-                        .file(TLS_KEY_KEY)
+                        .file(&TLS_KEY)
                         .verified("validate_listener requires a TLS listener's key"),
-                    client_ca_file: entries.file(TLS_CLIENT_CA_KEY),
+                    client_ca_file: entries.file(&TLS_CLIENT_CA),
                 },
                 max_connections: entries.max_connections()?,
             },
         };
         Ok(Self {
-            bind: SyslogEntries::literal_address(entries.required(ADDRESS_KEY))?,
+            bind: SyslogEntries::literal_address(entries.required(&ADDR))?,
             max_message_size: entries.max_message_size()?,
             transport,
         })
@@ -376,7 +307,7 @@ impl SyslogCollectorClient {
             }
             SyslogProtocol::Tls => SyslogCollectorTransport::Tls,
         };
-        let target = HostPort::parse(entries.required(ADDRESS_KEY))
+        let target = HostPort::parse(entries.required(&ADDR))
             .verified("validate_rendered held addr to its declared host:port value");
         Ok(Self { target, transport })
     }

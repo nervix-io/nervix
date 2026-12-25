@@ -43,21 +43,23 @@ use async_trait::async_trait;
 use error_stack::{Context, Report, ResultExt as _};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_connector::{
-    ClientConfigError, ClientPlaces, ConfiguredDeadline, EmitterFinish, EmitterFinishResult,
-    EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition, EmitterStartResult,
-    EmitterWriteError, EmitterWriteResult, EntityVerification, EntityVerificationError,
-    MappedEmitterMember, MappedEmitterRows, MappedSqlDecimal, MeasuredRequest,
-    MissingExternalEntity, PerRecordOutcome, PooledClient, PooledClientHost, PooledClientLease,
-    RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits, SqlDecimalDigits,
-    SqlDecimalShape, client_tls_paths, optional_bool_client_config_value,
-    optional_client_config_value,
+    ClientConfigError, ClientConfigKey, ClientConfigReader, ClientConfigReaderExt as _,
+    ClientPlaces, ConfiguredDeadline, ConnectorDeclarations, ConnectorDefinedNames, EmitterFinish,
+    EmitterFinishResult, EmitterHost, EmitterLifecycle, EmitterOpenError, EmitterRecordPosition,
+    EmitterStartResult, EmitterWriteError, EmitterWriteResult, EntityVerification,
+    EntityVerificationError, MappedEmitterMember, MappedEmitterRows, MappedSqlDecimal,
+    MeasuredRequest, MissingExternalEntity, PerRecordOutcome, PooledClient, PooledClientHost,
+    PooledClientLease, RejectedEmitterMember, RowEmitter, RowRequest, RowRequestLimits,
+    SqlDecimalDigits, SqlDecimalShape, client_tls_paths,
+};
+use nervix_connector_postgres_declarations::{
+    self as postgres_decl, POSTGRES_DRIVER_URL, PostgresDeclarations, PostgresSslMode,
 };
 use nervix_execution::Executor;
 use nervix_models::{
     ClientConfigEntry, ClientConfigSchemaError, ClientDeadline, ClientPoolBounds, ConnectorKind,
     ConnectorOutcome, EmitterBatchPolicy, ExternalErrorCode, ExternalResponseCode, FieldPath,
-    POSTGRES_ADDRESS_KEY, POSTGRES_DRIVER_URL, POSTGRES_MESSAGE_SIZE_MAXIMUM,
-    POSTGRES_SQLSTATE_CODES, PostgresSslMode, PostgresTableName, Timestamp,
+    POSTGRES_MESSAGE_SIZE_MAXIMUM, POSTGRES_SQLSTATE_CODES, PostgresTableName, Timestamp,
 };
 use nervix_primitives::{sync::OwnedSemaphorePermit, time::Instant};
 use sqlx::{
@@ -159,6 +161,10 @@ impl ConnectionCheckout for PooledClientLease<PostgresPool> {
     async fn connection(&self) -> EmitterWriteResult<PostgresConnection> {
         self.checkout(self.client().connection()).await
     }
+}
+
+impl ConnectorDeclarations for PostgresPool {
+    const DEFINED_NAMES: ConnectorDefinedNames = PostgresDeclarations::DEFINED_NAMES;
 }
 
 /// The node's shared pool is the pooled client of a Postgres `CLIENT`, which the host opens once
@@ -560,27 +566,22 @@ struct PostgresPoolPolicy {
 }
 
 impl PostgresPoolPolicy {
-    /// The policy `config` declares, each value held to its rule again before the pool opens.
-    fn read(config: &[ClientConfigEntry]) -> EmitterStartResult<Self> {
+    /// The policy `reader` reads, each value held to its rule again before the pool opens.
+    fn read(reader: ClientConfigReader<'_>) -> EmitterStartResult<Self> {
         let invalid = || EmitterOpenError::InvalidConfiguration {
             connector: POSTGRES.keyword(),
         };
-        let effective = ConnectorKind::Postgres
-            .client()
-            .assured("the Postgres connector declares a configured client")
-            .config
-            .effective_entries(config);
-        let checkout = ConfiguredDeadline::pool_acquire(&effective)
+        let checkout = ConfiguredDeadline::pool_acquire(reader)
             .change_context_lazy(invalid)?
-            .assured("the effective configuration supplies every defaulted key");
-        let test_before_acquire =
-            optional_bool_client_config_value(&effective, "pool_test_before_acquire")
-                .change_context_lazy(invalid)?
-                .assured("the effective configuration supplies every defaulted key");
-        let idle =
-            Self::lifetime(&effective, "pool_idle_timeout_ms").change_context_lazy(invalid)?;
-        let maximum =
-            Self::lifetime(&effective, "pool_max_lifetime_ms").change_context_lazy(invalid)?;
+            .assured("the schema supplies every defaulted key");
+        let test_before_acquire = reader
+            .optional_bool_config(&postgres_decl::POOL_TEST_BEFORE_ACQUIRE)
+            .change_context_lazy(invalid)?
+            .assured("the schema supplies every defaulted key");
+        let idle = Self::lifetime(reader, &postgres_decl::POOL_IDLE_TIMEOUT)
+            .change_context_lazy(invalid)?;
+        let maximum = Self::lifetime(reader, &postgres_decl::POOL_MAX_LIFETIME)
+            .change_context_lazy(invalid)?;
         Ok(Self {
             checkout,
             idle,
@@ -589,15 +590,14 @@ impl PostgresPoolPolicy {
         })
     }
 
-    /// The lifetime the declared key `name` sets in `effective`, held to the rule of its value.
+    /// The lifetime the declared `key` sets in `reader`, held to the rule of its value.
     fn lifetime(
-        effective: &[ClientConfigEntry],
-        name: &'static str,
+        reader: ClientConfigReader<'_>,
+        key: &ClientConfigKey,
     ) -> Result<Duration, Report<ClientConfigError>> {
-        let value = optional_client_config_value(effective, name)
-            .assured("the effective configuration supplies every defaulted key");
+        let value = reader.defaulted(key);
         let lifetime = ClientDeadline::parse(value)
-            .change_context(ClientConfigError::InvalidDeadline { key: name })?;
+            .change_context(ClientConfigError::InvalidDeadline { key: key.name })?;
         Ok(lifetime.duration())
     }
 
@@ -624,9 +624,10 @@ impl PostgresPool {
         bounds: ClientPoolBounds,
         executor: &Executor,
     ) -> EmitterStartResult<Self> {
-        let Some(addr) = optional_client_config_value(config, POSTGRES_ADDRESS_KEY) else {
+        let reader = ClientConfigReader::for_connector::<PostgresDeclarations>(config);
+        let Some(addr) = reader.optional(&postgres_decl::ADDR) else {
             let cause = ClientConfigSchemaError::MissingRequired {
-                key: POSTGRES_ADDRESS_KEY,
+                key: postgres_decl::ADDR.name,
             };
             return Err(Report::new(cause.clone())
                 .change_context(EmitterOpenError::InvalidConfiguration {
@@ -634,8 +635,8 @@ impl PostgresPool {
                 })
                 .attach_printable(cause));
         };
-        let PostgresConnectionOptions { driver, statement } = connect_options(addr, config)?;
-        let policy = PostgresPoolPolicy::read(config)?;
+        let PostgresConnectionOptions { driver, statement } = connect_options(addr, reader)?;
+        let policy = PostgresPoolPolicy::read(reader)?;
         let tls_files = PostgresTlsFiles::new(&driver, executor.clone());
         let opened = policy.pool_options(bounds).connect_with(driver).await;
         match opened {
@@ -733,7 +734,7 @@ fn checkout_failure<C: Context>(
 /// encrypted connection without peer verification are both refused rather than silently allowed.
 pub(crate) fn connect_options(
     addr: &str,
-    config: &[ClientConfigEntry],
+    reader: ClientConfigReader<'_>,
 ) -> EmitterStartResult<PostgresConnectionOptions> {
     let invalid = || EmitterOpenError::InvalidConfiguration {
         connector: POSTGRES.keyword(),
@@ -746,7 +747,7 @@ pub(crate) fn connect_options(
                 .attach_printable(PostgresConfigurationError::Address(cause)));
         }
     };
-    if let Err(report) = POSTGRES_DRIVER_URL.validate_scheme(POSTGRES_ADDRESS_KEY, &url) {
+    if let Err(report) = POSTGRES_DRIVER_URL.validate_scheme(postgres_decl::ADDR.name, &url) {
         let description = report.current_context().clone();
         return Err(report
             .change_context(invalid())
@@ -763,7 +764,7 @@ pub(crate) fn connect_options(
     };
     options = options.ssl_mode(driver_mode);
 
-    let tls = client_tls_paths(config);
+    let tls = client_tls_paths(reader);
     if !tls.is_empty() && !verify_full {
         let cause = PostgresConfigurationError::TlsFilesRequireVerification;
         return Err(Report::new(cause)
@@ -784,7 +785,7 @@ pub(crate) fn connect_options(
     if let Some(ca_file) = &tls.ca_file {
         options = options.ssl_root_cert(ca_file);
     }
-    let statement = PostgresStatementDeadline::read(config).change_context_lazy(invalid)?;
+    let statement = PostgresStatementDeadline::read(reader).change_context_lazy(invalid)?;
     if let Some(deadline) = statement {
         options = deadline.configure(options);
     }
@@ -1741,6 +1742,10 @@ impl UnnestInserts<'_> {
         let framed = add_bytes(statement, self.statement.header_bytes);
         add_bytes(framed, self.bindings.element_bytes(members))
     }
+}
+
+impl ConnectorDeclarations for PostgresTableEmitter {
+    const DEFINED_NAMES: ConnectorDefinedNames = PostgresDeclarations::DEFINED_NAMES;
 }
 
 impl nervix_connector::EmitterConnector for PostgresTableEmitter {

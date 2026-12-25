@@ -135,10 +135,7 @@ pub(in crate::registry) fn validate_ingestor_source(
             quiesce.kind_label()
         );
         if let Some(acknowledgement) = ingestor.input.transport_acknowledgement()
-            && ingestor
-                .input
-                .entity_kind()
-                .capabilities()
+            && nervix_models::IngestorEntityCapabilities::of(ingestor.input.entity_kind())
                 .reference
                 .endpoint_type()
                 .is_some()
@@ -282,10 +279,9 @@ pub(in crate::registry) fn validate_emitter_client(
         Some(entry.value.clone())
     };
     if let (Some(mode_kind), Some(retry)) = (publishing.kind(), publishing.retry_policy())
-        && let Err(refusal) =
-            kind.capabilities()
-                .lost_in_flight
-                .check(kind, mode_kind, retry.lost_in_flight, &chosen)
+        && let Err(refusal) = nervix_models::EmitterEntityCapabilities::of(kind)
+            .lost_in_flight
+            .check(kind, mode_kind, retry.lost_in_flight, &chosen)
     {
         return Err(Report::new(refusal).change_context(context()));
     }
@@ -340,12 +336,9 @@ pub(in crate::registry) fn validate_emitter_publishing_contract(
     let publishing = emitter.connector.publishing();
     let unwritten = |_: &str| -> Option<String> { None };
     if let (Some(mode_kind), Some(retry)) = (publishing.kind(), publishing.retry_policy())
-        && let Err(refusal) = kind.capabilities().lost_in_flight.check(
-            kind,
-            mode_kind,
-            retry.lost_in_flight,
-            &unwritten,
-        )
+        && let Err(refusal) = nervix_models::EmitterEntityCapabilities::of(kind)
+            .lost_in_flight
+            .check(kind, mode_kind, retry.lost_in_flight, &unwritten)
     {
         return Err(Report::new(RegistryError::InvalidConnectorDeclaration {
             domain: domain.clone(),
@@ -495,7 +488,13 @@ fn validate_prometheus_exposition_contract(
     if exposition.metric.help.as_deref() == Some("") {
         return Err(invalid(ConnectorDeclarationIssue::EmptyPrometheusHelp));
     }
-    let required_value = nervix_models::PROMETHEUS_EXPOSITION_VALUE_FIELDS
+    let required_value = nervix_models::defined_names(nervix_models::ConnectorKind::Prometheus)
+        .values_for(nervix_models::EmitterEntityKind::Prometheus(
+            nervix_models::PrometheusEmitterEntity::Exposition,
+        ))
+        .assured("Prometheus exposition declares a closed VALUES contract")
+        .shapes[0]
+        .fields
         .first()
         .assured("Prometheus exposition declares the value field")
         .key;
@@ -893,7 +892,7 @@ fn validate_otel_mapping_contract(
     }
     for field in connector.value_fields() {
         if let Some(expression) = value_expressions.get(field.key) {
-            if !field.rule.admits_literal(expression) {
+            if !nervix_models::value_rule_admits_literal(field.rule, expression) {
                 return Err(invalid(OtelMappingIssue::LiteralValue {
                     signal,
                     key: field.key,
@@ -906,12 +905,12 @@ fn validate_otel_mapping_contract(
             continue;
         }
         let issue = match field.presence {
-            nervix_models::OtelValuePresence::Delta => OtelMappingIssue::MissingDeltaValue {
+            nervix_models::ValueFieldPresence::Delta => OtelMappingIssue::MissingDeltaValue {
                 signal,
                 key: field.key,
             },
-            nervix_models::OtelValuePresence::Required
-            | nervix_models::OtelValuePresence::Optional => OtelMappingIssue::MissingValue {
+            nervix_models::ValueFieldPresence::Required
+            | nervix_models::ValueFieldPresence::Optional => OtelMappingIssue::MissingValue {
                 signal,
                 key: field.key,
             },
@@ -1192,9 +1191,10 @@ fn envelope_values(emitter: &CreateEmitter) -> Vec<EnvelopeValue<'_>> {
             expected,
         });
     }
-    let declared = emitter.connector.capabilities();
+    let kind = emitter.connector.kind();
+    let defined_names = nervix_models::defined_names(kind.connector());
     for property in &emitter.envelope.properties {
-        let Some(declaration) = declared.property(&property.name) else {
+        let Some(declaration) = defined_names.property(kind, &property.name) else {
             continue;
         };
         values.push(EnvelopeValue {
@@ -1692,7 +1692,7 @@ fn refuse_undeclared_metadata_reads(
     program: &Program,
 ) -> Result<(), Report<RegistryError>> {
     let kind = ingestor.input.entity_kind();
-    let declared = kind.capabilities().metadata;
+    let declared = nervix_models::IngestorEntityCapabilities::of(kind).metadata;
     for (namespace, field) in collect_program_field_refs(program) {
         if namespace != "metadata" || declared.position(&field).is_some() {
             continue;
@@ -1804,7 +1804,7 @@ pub(in crate::registry) fn validate_ingestor_rate_limit_measures(
             }));
         }
         let schema = measure_schema();
-        let capabilities = input.entity_kind().capabilities();
+        let capabilities = nervix_models::IngestorEntityCapabilities::of(input.entity_kind());
         let mut bindings = vec![CompileBinding::readonly(
             "payload",
             StdArc::new(capabilities.payload.arrow_schema()),
@@ -1863,7 +1863,7 @@ fn refuse_undeclared_payload_reads(
     program: &Program,
 ) -> Result<(), Report<RegistryError>> {
     let kind = input.entity_kind();
-    let declared = kind.capabilities().payload;
+    let declared = nervix_models::IngestorEntityCapabilities::of(kind).payload;
     for (namespace, field) in collect_program_field_refs(program) {
         if namespace != "payload" {
             continue;
@@ -1910,7 +1910,10 @@ pub(in crate::registry) fn ensure_ingestor_timestamp_source(
         None | Some(IngestTimestampSource::Now) => Ok(()),
         Some(IngestTimestampSource::AtMetadata(field)) => {
             let kind = ingestor.input.entity_kind();
-            let Some(declared) = kind.capabilities().metadata.field(field.as_str()) else {
+            let Some(declared) = nervix_models::IngestorEntityCapabilities::of(kind)
+                .metadata
+                .field(field.as_str())
+            else {
                 return Err(Report::new(
                     RegistryError::UndeclaredIngestorTimestampMetadata {
                         domain: domain.clone(),
@@ -2009,7 +2012,7 @@ pub(in crate::registry) fn validate_ingestor_filter_where_for_internal_schemas(
             ),
         }));
     }
-    let capabilities = input.entity_kind().capabilities();
+    let capabilities = nervix_models::IngestorEntityCapabilities::of(input.entity_kind());
     let mut bindings = vec![CompileBinding::readonly(
         "payload",
         StdArc::new(capabilities.payload.arrow_schema()),
@@ -2087,17 +2090,11 @@ pub(in crate::registry) fn effective_ingestor_output_filter_map_schema(
         readonly_binding_for_internal_schema("input", input_schema),
         writable_binding_for_internal_schema("output", output_schema),
     ];
-    let declared_metadata = ingestor.input.entity_kind().capabilities().metadata;
+    let capabilities = nervix_models::IngestorEntityCapabilities::of(ingestor.input.entity_kind());
+    let declared_metadata = capabilities.metadata;
     bindings.push(CompileBinding::readonly(
         "payload",
-        StdArc::new(
-            ingestor
-                .input
-                .entity_kind()
-                .capabilities()
-                .payload
-                .arrow_schema(),
-        ),
+        StdArc::new(capabilities.payload.arrow_schema()),
     ));
     if let Some(metadata_schema) = declared_metadata.arrow_schema() {
         bindings.push(CompileBinding::readonly(

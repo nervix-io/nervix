@@ -46,6 +46,15 @@ pub struct PulsarTopicPartitionInspector {
     budget: Duration,
 }
 
+impl nervix_connector::ConnectorDeclarations for PulsarTopicPartitionInspector {
+    const DEFINED_NAMES: nervix_connector::ConnectorDefinedNames =
+        nervix_connector_pulsar_declarations::PulsarDeclarations::DEFINED_NAMES;
+}
+
+impl nervix_connector::PartitionInspector for PulsarTopicPartitionInspector {
+    const CONNECTOR: nervix_models::ConnectorKind = nervix_models::ConnectorKind::Pulsar;
+}
+
 impl PulsarTopicPartitionInspector {
     /// Connects the inspector's client for `topic`, with its handshakes under the outward TLS
     /// policy `host` hands over.
