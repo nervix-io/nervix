@@ -69,10 +69,12 @@ leaving sibling calls and their shared parent token intact.
 Cancelling a waiter never rolls back admitted work. Prepare a durable command once and execute
 the same handle again to recover an uncertain, cancelled or expired attempt. Session-local
 subscription and clock commands have no durable outcome identity: a repeat can be refused after
-the first took effect, so the application inspects its state or events. A `DELETE ... STATE` has none
-either. After its wait was cancelled it goes on until it is done, its `CANCEL AFTER` passes or its
-session closes, the session's next command waits behind it, and executing it again deletes the rows
-that match then. Cancelling a producer
+the first took effect, so the application inspects its state or events. A `DELETE ... STATE` and an
+`UPDATE ... STATE` have none either. After its wait was cancelled such a statement goes on until it is
+done, its `CANCEL AFTER` passes or its session closes, the session's next command waits behind it, and
+executing it again changes the rows that match then. When the session is lost, the shared runtime
+sends a `DELETE` again and reports an `UPDATE` as uncertain, because running one twice could change a
+row twice. Cancelling a producer
 outcome wait leaves its submission with the producer; releasing a delivery never settles it.
 Cancelling a call that has just reopened the session leaves the session's restoration running, so
 every subscription, clock, producer and consumer the session held is opened there again.

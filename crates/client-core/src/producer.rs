@@ -57,7 +57,7 @@ use nervix_models::{
     ClientSubmissionOutcome, ClientSubmissionRefusal, ClientSubmissionRows, DomainName,
     IngestorName, SchemaField,
 };
-use nervix_primitives::sync::{Arc, StdArc, StdWeak, blocking::Mutex as SyncMutex, oneshot, watch};
+use nervix_primitives::sync::{Arc, StdArc, StdWeak, blocking::Mutex as SyncMutex, watch};
 use nervix_recovery::Discarded as _;
 use thiserror::Error;
 use tracing::debug;
@@ -630,31 +630,25 @@ impl Client {
         };
         let registry = self.inner.events.emitters.producers.clone();
         let client = self.clone();
-        let (answer, answered) = oneshot::channel();
         // The open runs in a task of its own, so a caller that stops waiting leaves behind a task
         // that closes a producer the server opens anyway.
         let poison = self.inner.events.emitters.poison.clone();
-        poison.spawn("a producer's open", async move {
-            let sent = request_on_exchange(
-                &exchange,
-                ClientRequest::OpenIngestor(request.clone()),
-                RequestKind::OpenIngestor,
-            )
-            .await;
-            let opened = match sent {
-                Ok(sent) => {
-                    ProducerInner::opened(sent, request, client, exchange, generation, registry)
+        poison
+            .run_to_its_end("a producer's open", async move {
+                let sent = request_on_exchange(
+                    &exchange,
+                    ClientRequest::OpenIngestor(request.clone()),
+                    RequestKind::OpenIngestor,
+                )
+                .await;
+                match sent {
+                    Ok(sent) => {
+                        ProducerInner::opened(sent, request, client, exchange, generation, registry)
+                    }
+                    Err(error) => Err(error),
                 }
-                Err(error) => Err(error),
-            };
-            if let Err(Ok(producer)) = answer.send(opened) {
-                drop(producer);
-            }
-        });
-        let Ok(opened) = answered.await else {
-            return Err(Report::new(ClientError::SessionClosed));
-        };
-        opened
+            })
+            .await?
     }
 }
 
@@ -1603,23 +1597,10 @@ impl Producer {
             return Ok(());
         };
         let deadline = self.inner.client.inner.connector.request_timeout();
-        let (answer, answered) = oneshot::channel();
         let poison = attachment.exchange.poison.clone();
-        poison.spawn("a producer's close", async move {
-            let result = close_attachment(attachment, deadline).await;
-            answer
-                .send(result)
-                .discarded("a cancelled close still releases its attachment");
-        });
-        match answered.await {
-            Ok(result) => result,
-            // The close's task ended without an answer: its panic poisoned the session, or the
-            // session closed.
-            Err(_) => {
-                poison.check()?;
-                Err(Report::new(ClientError::SessionClosed))
-            }
-        }
+        poison
+            .run_to_its_end("a producer's close", close_attachment(attachment, deadline))
+            .await?
     }
 }
 

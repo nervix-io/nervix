@@ -540,9 +540,9 @@ pub use state_branch_selection::{
     ResolvedStateBranchSelection, StateBranchField, StateBranchSelection, StateBranchSelectionError,
 };
 pub use state_change::{
-    DeleteState, FailedBranchChange, FailedBranchChanges, KeyVisit, PartitionChangeOutcome,
-    PartitionStateChange, StateChangeCancellation, StateChangeCounts, StateChangeFailure,
-    StateChangeReport,
+    ChangeState, FailedBranchChange, FailedBranchChanges, KeyVisit, PartitionChangeOutcome,
+    PartitionStateChange, StateAssignments, StateChangeCancellation, StateChangeCounts,
+    StateChangeFailure, StateChangeReport, StateRowChange,
 };
 pub use state_inspection::{
     CORRELATION_KEY_SCOPE, ORDERING_KEY_SCOPE, PartitionTransitionTotals, ProcessorStateSection,
