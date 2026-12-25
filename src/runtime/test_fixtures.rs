@@ -90,6 +90,7 @@ pub(super) fn scheduled_unit_without_reads(
         commands,
         reads,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
+        claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
         held_rows,
         tenure,
         task,

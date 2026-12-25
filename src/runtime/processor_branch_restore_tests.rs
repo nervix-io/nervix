@@ -641,12 +641,12 @@ impl RunningProcessor {
 
     /// Has the processor hand its branches over through the handle a swap does it by.
     async fn handoff(self) -> Vec<ProcessorBranchHandoff> {
-        let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
         let unit = ScheduledNodeTask {
             commands: self.commands,
             reads: self.reads,
             change_turn: crate::runtime::state_change::ChangeTurn::default(),
-            held_rows,
+            claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
+            held_rows: watch::channel(HeldRowOrdering::Continues).0,
             tenure: self.tenure,
             task: self.task,
         };
