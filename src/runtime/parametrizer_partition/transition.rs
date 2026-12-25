@@ -143,8 +143,9 @@ impl Runtime {
     /// it, for a unit that holds the key's state outside its partition.
     ///
     /// Under an inherited count the key keeps the origin it was last seen with, and only an origin
-    /// of the current epoch says where it belongs now. A table this node does not know, and a
-    /// branch that drains, name nothing.
+    /// of the current epoch says where it belongs now. A table this node does not know names
+    /// nothing, and neither does one that has the key's branch as draining or gave it to another
+    /// partition.
     pub(in crate::runtime) fn partition_using_key(
         &self,
         domain: &DomainName,

@@ -1712,11 +1712,12 @@ the batch's domain-time snapshot. The selector borrows that executor for the cal
   subscription stops taking batches, and the relay's fan-out waits for it before it goes on to the
   next batch: on the relay owner that holds back the relay itself, including its runtime consumers,
   and on another node it holds back that node's ordered delivery from the owner, which waits within
-  its relay admission bounds. The wait lasts only while the branch of the rows takes records. Once
-  the branch drains, because its [`TTL`](./relay.md#ttl) passed, or is removed, rows that find no
-  room are discarded and counted, and `SubscriptionDeliveryLost` carries the count as soon as the
-  lane has room: before the subscription's next frame, or on its own when no frame follows. Rows
-  that find room are delivered as always, and so is every frame the lane already holds.
+  its relay admission bounds. The wait lasts only while the branch of the rows takes records, as far
+  as the node [has heard](./data-plane-concurrency.md#what-a-branch-has-in-motion). Once the branch
+  drains, because its [`TTL`](./relay.md#ttl) passed, or is removed, rows that find no room are
+  discarded and counted, and `SubscriptionDeliveryLost` carries the count as soon as the lane has
+  room: before the subscription's next frame, or on its own when no frame follows. Rows that find
+  room are delivered as always, and so is every frame the lane already holds.
 - **`DROPPING`.** A frame that finds the lane full is discarded, and its rows are counted. Before
   the subscription's next rows, the session sends `SubscriptionDeliveryLost` with the count, if that
   report itself finds room; otherwise the next rows are discarded too and counted with the rest.

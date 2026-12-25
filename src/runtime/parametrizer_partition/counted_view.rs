@@ -35,9 +35,6 @@ use crate::runtime::{
     branch_work::{BranchStanding, BranchWork, ViewGeneration},
 };
 
-/// How many keys that no table names a view keeps before it looks for counts nobody uses.
-const FIRST_SWEEP: usize = 64;
-
 pub(super) type BranchViewMap =
     GenericHashMap<BranchKey, BranchViewEntry, ahash::RandomState, DefaultSharedPtr>;
 
@@ -357,8 +354,7 @@ impl BranchTableView {
     /// looks at every key, so it waits until those that are kept only for counts are as many as the
     /// branches of the table, and twice as many as were left the last time.
     fn before_a_further_count(&self) -> Self {
-        let enough = self.next_sweep.max(self.held).max(FIRST_SWEEP);
-        if self.unnamed_keys() < enough {
+        if self.unnamed_keys() < self.next_sweep.max(self.held) {
             return self.clone();
         }
         // A map of its own. One that is changed in place copies the handles beside each changed

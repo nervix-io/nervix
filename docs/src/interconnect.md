@@ -784,9 +784,10 @@ A deduplicator checkpoint records the incarnation of the branch its keys belong 
 deduplicator codec reads, so nodes that exchange one also agree on that shape.
 The fingerprint also covers how the nodes tell the owner of a parametrizer partition what a branch
 [has in motion](#parametrizer-partition-decisions): the `ReadWork` request with the units whose held
-rows have to be back, the `Finished` request, the answers to both, the drain decision and the
-draining standing of a branch in the owner's table, and the branch incarnation and origin that a
-relay payload carries.
+rows have to be back and with what the owner says of the branches, the `Finished` request, the
+answers to both, the `Ending` request to a node with sessions, the drain decision and the draining
+standing of a branch in the owner's table, and the branch incarnation and origin that a relay
+payload carries.
 Checkpoint descriptions, branch catalogs and announcements, fetch requests, replication
 acknowledgements, and Kafka offset stream headers carry the committed owner history with the local
 revision. Receivers compare the pair in that order and reject a fetch or acknowledgement from a
@@ -2410,11 +2411,12 @@ Units](partitioned-branches.md#execution-units) describes the unit. A route that
 one typed place request to that owner while retaining its one source record and acknowledgement.
 The owner serializes these requests, chooses any capacity removal, persists its registry revision,
 and publishes the removal and creation in one immutable branch-table revision. Every node that runs
-a unit of the domain or listens for its input keeps one view of that partition's table. A node whose
-sessions read a relay of the partition's branches keeps one too, although it may run no part of the
-graph. The owner takes the nodes of the first kind from the domain's schedule and those of the
-second from the [subscription interest](#membership-consensus-and-bulk-transfer) the cluster
-announces.
+a unit of the domain keeps one view of that partition's table, and so does the node of an entry
+point that has asked the owner for a place. The owner takes the first from the domain's schedule.
+Other nodes that can hold something of a branch do not follow the owner, and no request waits for
+them: [What a branch has in motion](data-plane-concurrency.md#what-a-branch-has-in-motion) says how
+the owner asks a node that only listens for input, and who tells a node with sessions that a branch
+ends.
 
 The owner tells these followers of a revision before it answers the request that caused it. A
 `branch_publication` request carries the news on [command slots of its
@@ -2466,15 +2468,22 @@ from what the nodes tell it:
 - `ReadWork` asks a node about a page of branches, each named by its key and incarnation. The node
   answers for each whether it has heard that the branch drains, whether something the branch accepted
   or made by itself is in motion there, how many holds it has taken, and when the last accepted one
-  ended. A node that does not follow the owner's table yet refuses as not ready, and the refusal
-  names the parametrizer. The request also lists the partition's reorderer units on that node. One
-  that starts again gets back [the rows it held](processors.md#held-rows-when-a-node-is-lost), so the
-  node refuses as not ready, and names the reorderer, until all of them have restored their branches.
-- a `Drain` decision in a table publication tells every node that a branch starts nothing new. It is
-  distinct from `Release`, with which a partition gives a key up to the partition that claims it.
+  ended. The request says that the node follows the owner, whose table then tells it how the
+  branches stand. A follower without that table refuses as not ready, and the refusal names the
+  parametrizer. To any other node the request says that the branches live, or that they drain, and
+  such a node gives back whatever table it had. The request also lists the partition's reorderer
+  units on that node. One that starts again gets back [the rows it
+  held](processors.md#held-rows-when-a-node-is-lost), so the node refuses as not ready, and names
+  the reorderer, until all of them have restored their branches.
+- a `Drain` decision in a table publication tells every follower that a branch starts nothing new.
+  It is distinct from `Release`, with which a partition gives a key up to the partition that claims
+  it.
 - `Finished` tells the owner of draining branches whose last work on the sending node has ended. The
   node sends it again until the owner answers, and an owner that was installed since asks about every
   draining branch by itself.
+- `Ending` comes from the node that hands a relay's rows on. It tells a node whose sessions got such
+  rows that their branch takes nothing new any more, so a blocked session there lets them go. The
+  partition's owner tells the same nodes with a `ReadWork` whose answer nobody uses.
 
 Each list of names uses at most half of the configured command payload limit, like a table page. A
 relay delivery names its branch's incarnation and whether its rows came from input or from the branch

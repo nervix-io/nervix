@@ -528,7 +528,7 @@ async fn a_view_keeps_no_counts_that_nobody_uses() {
 
         let view = node.partition.service.view.load();
         assert!(
-            view.branches.len() < 100,
+            view.branches.len() < 10,
             "a view with a table ({has_table}) keeps {} keys, and three of them are in use",
             view.branches.len()
         );
