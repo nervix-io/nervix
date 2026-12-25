@@ -4242,6 +4242,14 @@ that does not answer leaves one branch waiting to be forgotten, and not one for 
 A node out of reach that may keep state of the keys leaves every key waiting that is taken over
 meanwhile, at most all that the former partitions held when the count changed.
 
+So many branches can stay beyond the share: in the claimant those it took over, in the former
+partition those it gave away. Nothing touches the latter any more, so they would be the first ones a
+partition comes upon each time it makes room. The owner therefore takes a branch that a claim keeps
+out of the order in which its branches leave, as soon as the branch is given away or due. Making room
+and looking for idle branches go by that order alone, so they take no longer for the branches that
+only wait. A record brings a waiting branch back into the order as the most recent one, and the end
+of the claim as the first one to leave.
+
 An owner that starts again, as after a restart or a move of its partition, goes on from a stored
 registry. That names the branches alone, not what became of them in a claim. Where the count places
 the keys, a node out of reach can keep a claim open for long, so the owner makes up for it:

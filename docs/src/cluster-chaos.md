@@ -6651,8 +6651,8 @@ Move](#missed-inherited-move) keep one steady interval as well and cut one node 
 `partition-moves.sh` holds what they share with Moved Branch: reading what a parametrizer says about
 its partitions and their moves, and placing the partitions of a change on chosen nodes. Missed
 Inherited Move runs on the functions of `missed-move-scenario.sh` for the parts of the nodes, the
-moves it waits for and the outage. Its source topic has several partitions, so it has its own ways to send the
-records of a step and to see that their source has confirmed them.
+moves it waits for and the outage. Its source topic has several partitions, so it has its own ways
+to send the records of a step and to see that their source has confirmed them.
 
 ### State Defaults
 

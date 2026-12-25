@@ -343,7 +343,12 @@ impl Partition {
         let key = customer.key_in_partition(1 + 4 * partition, self.epoch.number);
         let now = at(self.now);
         match self.owner.registry.incarnation_of(&key) {
-            Some(incarnation) if !asks => self.owner.report(&key, incarnation, now).1,
+            Some(incarnation) if !asks => {
+                let (_, reported) = self.owner.report(&key, incarnation, now);
+                // A branch that a claim kept counts again now. The partition makes room for it with
+                // its next look at its share.
+                self.owner.append_limit_removals(reported, None)
+            }
             _ => self.owner.place(ordered(key), now).publication,
         }
     }
