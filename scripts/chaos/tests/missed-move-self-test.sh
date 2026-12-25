@@ -2,10 +2,9 @@
 set -euo pipefail
 
 # Self-test of the missed-move scenario: its option checks, its record generator, the part it gives
-# each node, the moves and the outage it waits for, the order in which it requires the window node to
-# hear of the branches, the results it expects from the accepted readings, the readings it names as
-# lost, and its strict verdict over synthetic ledgers. Every check runs without a container or a
-# product image.
+# each node, the moves it waits for, the two cuts it makes and the order in which it ends them, the
+# results it expects from the accepted readings, the readings it names as lost, and its strict verdict
+# over synthetic ledgers. Every check runs without a container or a product image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -248,32 +247,140 @@ one_moved='with_entries(if .value.held == 0 then .value.claimed += 1 else .value
     out_of_reach && fail 'a node that does not answer passes'
     [[ "${cli_host}" == nervix-1 ]] || fail 'a node that does not answer leaves the CLI on it'
 
-    # The former partitions tell the window node their branches before the new ones look again.
-    node_fault_isolate() {
-        [[ "$2 $5" == 'nervix-3 missed_move_while_away' ]]
+    # The former node reaches the window node again, whatever it says of the new one.
+    reached() {
+        warnings=([nervix-1]="$1")
+        missed_move_reached "${case_dir}/half-back"
+    }
+    for warning in none "raft member 'node-2' is marked unavailable by application health"; do
+        reached "${warning}" || fail "a former node that says \"${warning}\" is not taken to reach the window node"
+    done
+    for warning in "${silent}" "${unanswered}"; do
+        reached "${warning}" && fail "a former node that says \"${warning}\" passes for one that reaches the window node"
+    done
+    exit 0
+) || exit 1
+
+# --- The outage ----------------------------------------------------------------------------------
+
+(
+    # The steps call the nodes, the brokers and the injectors, whose places the test takes.
+    script_dir="${chaos_dir}"
+    artifact_dir="${tmp_dir}"
+    scenario=missed-move
+    CHAOS_STATE_SNAPSHOT_INTERVAL=120s
+    node_names=(node-1 node-2 node-3)
+    node_hosts=(nervix-1 nervix-2 nervix-3)
+    # shellcheck source=../missed-move-scenario.sh
+    source "${chaos_dir}/missed-move-scenario.sh"
+    case_dir="${tmp_dir}/outage"
+    mkdir -p "${case_dir}"
+    missed_move_former_node=node-1
+    missed_move_new_node=node-2
+    missed_move_window_node=node-3
+    recovery_fail() {
+        printf '%s %s\n' "$1" "$2" >"${tmp_dir}/failure.txt"
+        exit 1
+    }
+    wait_for() {
+        shift 2
+        "$@"
+    }
+
+    # Each cut names the window node and one other node alone.
+    declare -A CHAOS_ADDRESSES=([nervix-1]=10.0.0.1 [nervix-2]=10.0.0.2 [nervix-3]=10.0.0.3)
+    node_address() {
+        printf '%s\n' "${CHAOS_ADDRESSES[$1]}"
+    }
+    made=()
+    install_partition() {
+        made+=("cut $2 $(jq -r '.intended_blocked | sort | join(" ")' "$1/plan.json")")
+        "${chaos_dir}/verify-partition-evidence.sh" plan "$1/plan.json" || fail "the plan of cut $2 is refused"
+        [[ "${node_hosts[*]}" == "$(jq -r '.addresses | keys | join(" ")' "$1/plan.json")" ]] \
+            || fail "cut $2 is not limited to the hosts of its plan"
+    }
+    heal_partition() {
+        made+=("heal $2 ${node_hosts[*]}")
+    }
+    installed_as_planned() {
+        [[ "${still_cut}" == true && "$1" == */new-node-link ]]
+    }
+    node_fault_begin() {
+        made+=(begin)
     }
     node_fault_check_events() {
-        return 0
+        made+=(events)
+    }
+    cluster_settled_and_connected() {
+        made+=("settled ${node_hosts[*]}")
+        cli_host=nervix-3
+    }
+    missed_move_out_of_reach() {
+        made+=("lost ${1##*/}")
+        [[ "${1##*/}" != "${in_reach}" ]]
+    }
+    missed_move_reached() {
+        made+=(reached)
+    }
+    # The branches each new partition has taken over: the late ones too once the run waits for them.
+    missed_move_taken_over() {
+        made+=("${1##*/} $2")
+        [[ "$2" == "${taken_over[${1##*/}]}" ]]
     }
     branch_saves_phase() {
         return 0
     }
+    branch_saves_hold() {
+        made+=(hold)
+    }
     branch_saves_observe() {
-        return 0
+        made+=("observe $2")
     }
     branch_saves_send() {
-        [[ "$2" == staying ]]
+        made+=("send $2")
     }
-    epoch_ms() {
-        printf '%s\n' "${now_ms}"
+    still_cut=true
+    in_reach=''
+    declare -A taken_over=([before-late]=1 [late]=2)
+    missed_move_away "${case_dir}" missed_move_late
+    diff - <(printf '%s\n' "${made[@]}") <<'STEPS' || fail 'the outage does not take its steps in order'
+begin
+cut 1 nervix-2>nervix-3 nervix-3>nervix-2
+cut 2 nervix-1>nervix-3 nervix-3>nervix-1
+lost lost
+before-late 1
+late 2
+hold
+lost late
+heal 2 nervix-1 nervix-3
+reached
+send staying
+hold
+observe told
+heal 1 nervix-2 nervix-3
+settled nervix-1 nervix-2 nervix-3
+events
+STEPS
+    [[ "${cli_host}" == nervix-1 ]] || fail 'the CLI does not go back to the former node'
+    # A run that shows nothing says why.
+    refuses() {
+        local case_name="$1"
+        local expected="$2"
+        (missed_move_away "${case_dir}" missed_move_late) && fail "${case_name} passes"
+        grep -Fq "${expected}" "${tmp_dir}/failure.txt" || fail "${case_name} is not named: $(cat "${tmp_dir}/failure.txt")"
     }
-    missed_move_changed_ms=1000
-    now_ms=240999
-    (missed_move_away "${case_dir}") || fail 'a run whose former partitions told the window node first fails'
-    now_ms=241000
-    (missed_move_away "${case_dir}") && fail 'a run whose new partitions may have told the window node first passes'
-    grep -Fq 'the new partitions may have told node-3 their branches' "${tmp_dir}/failure.txt" \
-        || fail 'a run that shows nothing does not say why'
+    in_reach=lost
+    refuses 'a window node that was never lost' 'injection the cut did not make both others take node-3 for lost'
+    in_reach=late
+    refuses 'a window node that came back too early' 'injection node-3 came back before the late branches had moved'
+    in_reach=''
+    still_cut=false
+    refuses 'a window node that heard the new partitions first' 'injection node-2 may have reached node-3 before node-1 did'
+    still_cut=true
+    taken_over[before-late]=2
+    refuses 'a late branch that moved before the outage' 'injection a late branch moved before node-3 was lost'
+    taken_over=([before-late]=1 [late]=1)
+    refuses 'a late branch that did not move' 'product the new partitions did not take the late branches over'
     exit 0
 ) || exit 1
 

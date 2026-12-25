@@ -6,7 +6,7 @@
 #
 # The domain chaos_grown installs fixtures/missed-inherited-move.plexus: a window that sums three
 # readings per branch, under a parametrizer whose partitions are those of the source's topic. The
-# parts of the nodes, and what a run waits for, are those of the missed-move scenario
+# parts of the nodes, the cuts and what a run waits for are those of the missed-move scenario
 # (missed-move-scenario.sh). There the partition count is declared, and a new partition finds out by
 # itself which branches it takes over. Here only the producer decides where a branch lies, so a
 # branch moves once a record of it arrives in its new partition, and no partition can know of it
@@ -29,14 +29,15 @@
 #   return      the window node reaches the new partitions' node too
 #   completion  every branch sends the readings that complete its window
 #
-# The former partitions do not wait for the window node before they give a late branch up: older
-# records of it may still lie in its former Kafka partition, and they get no further until the
-# partition has. So the window node finds a late branch in no list it knows. It must not take the
-# branch for gone before the owner of every partition has told it so. One that does deletes the
-# window, and with it the reading of before the change that the source heard was processed. The
-# verdict is strict: the results are exactly what the accepted readings produce, three at a time per
-# branch, and every note has left once. readings-lost names the readings a window passed over, and
-# change-unfinished a change that did not finish once the node was back.
+# Unlike in missed-move, the former partitions wait for no node out of reach before they give a late
+# branch up. Records of the branch can still be unread in its former Kafka partition, and nothing its
+# source reads after them goes on until the branch has left. So the window node finds a late branch in
+# no list it knows. It must not take the branch for gone before the owner of every partition has told
+# it so. One that does deletes the window, and with it the reading of before the change that the
+# source heard was processed. The verdict is strict: the results are exactly what the accepted
+# readings produce, three at a time per branch, and every note has left once. readings-lost names the
+# readings a window passed over, and change-unfinished a change that did not finish once the node was
+# back.
 
 # The deployment keeps the default interval. The late branches move with their notes, whenever a
 # partition looks after what it knows.
@@ -53,7 +54,6 @@ branch_saves_window=grown_window
 branch_saves_parametrizer=by_grown_key
 
 missed_inherited_move_notes_topic=chaos_grown_notes
-missed_inherited_move_reached_bound=60
 
 # Installs the graph on the former node, moves the window onto its own node, and has every graph node
 # stay on the nodes that have its part.
@@ -144,37 +144,6 @@ missed_inherited_move_change() {
         || recovery_fail product 'the early branches did not move; see missed-inherited-move/early.txt'
 }
 
-# Runs STEP, a function of partition-scenario.sh that cuts nodes off from each other, for the links
-# between the window node and PEER alone. Those functions work on the hosts node_hosts names, and
-# each link has a cut of its own, so one can end while the other holds.
-missed_inherited_move_on_link() {
-    local peer="$1"
-    shift
-    local node_hosts=("$(branch_saves_host "${peer}")" "$(branch_saves_host "${missed_move_window_node}")")
-    "$@"
-}
-
-# Cuts the window node off from PEER. DIR keeps the cut's evidence, and ORDINAL names its injectors.
-missed_inherited_move_cut() {
-    local peer="$1"
-    local dir="$2"
-    local ordinal="$3"
-    mkdir -p "${dir}"
-    missed_inherited_move_on_link "${peer}" plan_isolation "${missed_move_window_node} from ${peer}" \
-        "$(branch_saves_host "${missed_move_window_node}")" "${dir}/plan.json"
-    missed_inherited_move_on_link "${peer}" install_partition "${dir}" "${ordinal}"
-    failure_category=product
-}
-
-# Ends the cut between the window node and PEER.
-missed_inherited_move_heal() {
-    local peer="$1"
-    local dir="$2"
-    local ordinal="$3"
-    missed_inherited_move_on_link "${peer}" heal_partition "${dir}" "${ordinal}"
-    failure_category=product
-}
-
 # True once the late branches have moved too, by the description it keeps in OUTPUT: every new
 # partition of the parametrizer has taken two branches over, and no former one has any left.
 missed_inherited_move_given_up() {
@@ -185,60 +154,13 @@ missed_inherited_move_given_up() {
         "${output}.json" >/dev/null
 }
 
-# True once the former node reaches the window node again: its own status, kept in OUTPUT, warns of
-# nothing about it.
-missed_inherited_move_reached() {
-    local output="$1"
-    partition_node_status "$(branch_saves_host "${missed_move_former_node}")" "${output}.txt" || return 1
-    jq -e --arg window "${missed_move_window_node}" '
-        all(.warnings[]; startswith("raft member \u0027\($window)\u0027") | not)' "${output}.json" >/dev/null
-}
-
-# Cuts the window node off while the late branches move, and lets it hear the former partitions
-# before the new ones. A run in which the window node was not lost to both others while the late
-# branches moved, or in which it may have heard the new partitions first, shows nothing.
-missed_inherited_move_away() {
+# Moves the late branches. Each sends a note, which its new partition receives.
+missed_inherited_move_late() {
     local case_dir="$1"
-    local away_dir="${case_dir}/away"
-    local new_link="${away_dir}/new-node-link"
-    local former_link="${away_dir}/former-node-link"
-    mkdir -p "${away_dir}/settled"
-    branch_saves_phase cut
-    node_fault_begin ''
-    node_fault_expected_events=()
-    missed_inherited_move_cut "${missed_move_new_node}" "${new_link}" 1
-    missed_inherited_move_cut "${missed_move_former_node}" "${former_link}" 2
-    wait_for "${missed_move_former_node} and ${missed_move_new_node} to take ${missed_move_window_node} for lost" \
-        "${missed_move_lost_bound}" missed_move_out_of_reach "${away_dir}/lost" \
-        || recovery_fail injection "the cut did not make both others take ${missed_move_window_node} for lost; see missed-inherited-move/away/lost"
-
     branch_saves_send "${case_dir}" late 0
     wait_for 'the late branches in their new partitions' "${missed_move_moves_bound}" \
         missed_inherited_move_given_up "${case_dir}/late" \
         || recovery_fail product 'the late branches did not move; see missed-inherited-move/late.txt'
-    missed_move_out_of_reach "${away_dir}/late" \
-        || recovery_fail injection "${missed_move_window_node} came back before the late branches had moved; see missed-inherited-move/away/late"
-
-    branch_saves_phase 'half back'
-    missed_inherited_move_heal "${missed_move_former_node}" "${former_link}" 2
-    wait_for "${missed_move_former_node} to reach ${missed_move_window_node} again" "${missed_inherited_move_reached_bound}" \
-        missed_inherited_move_reached "${away_dir}/half-back" \
-        || recovery_fail product "${missed_move_former_node} did not reach ${missed_move_window_node} again; see missed-inherited-move/away/half-back.txt"
-    branch_saves_send "${case_dir}" staying 0
-    # The window node compares its branches with the lists it knows as soon as one of them changes.
-    branch_saves_hold
-    missed_inherited_move_on_link "${missed_move_new_node}" installed_as_planned "${new_link}" \
-        || recovery_fail injection "${missed_move_new_node} may have reached ${missed_move_window_node} before ${missed_move_former_node} did"
-    branch_saves_observe "${case_dir}" told
-
-    branch_saves_phase return
-    missed_inherited_move_heal "${missed_move_new_node}" "${new_link}" 1
-    wait_for 'the whole cluster' "${missed_move_settle_bound}" \
-        cluster_settled_and_connected "${away_dir}/settled" \
-        || recovery_fail product "the cluster did not settle once ${missed_move_window_node} was back"
-    # Reading every node's status leaves the CLI on another node.
-    cli_host="$(branch_saves_host "${missed_move_former_node}")"
-    node_fault_check_events "${away_dir}"
 }
 
 # Reads every accepted record into CASE_DIR/accepted.ndjson, and the results of the window and the
@@ -295,7 +217,7 @@ run_missed_inherited_move() {
 
     branch_saves_send "${case_dir}" first 0
     missed_inherited_move_change "${case_dir}"
-    missed_inherited_move_away "${case_dir}"
+    missed_move_away "${case_dir}" missed_inherited_move_late
 
     branch_saves_complete "${case_dir}" 12
     missed_move_await_change "${case_dir}"

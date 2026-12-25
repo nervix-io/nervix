@@ -359,11 +359,11 @@ A run needs a Linux Docker host with the following.
   mounts it into Pumba's container, after checking Pumba's version and its access with a dry run.
 - **Network fault support.** The partition, degraded-link, former-owner, backup-fault,
   restore-fault, graceful-stop, relocated-chain, stopped-confirmations, observed-handoff,
-  moved-partition, moved-rows, interrupted-copy, hostname-handover and kept-records scenarios, the
-  `owner-partition` and `voter-partition` faults and mixed instability need a kernel that offers the
-  `prio`, `sfq` and `netem` queueing disciplines and `iptables` inside container network namespaces.
-  Each run proves this on the worker before it starts; see [Network
-  Preflight](#network-preflight).
+  moved-partition, moved-rows, interrupted-copy, missed-move, missed-inherited-move,
+  hostname-handover and kept-records scenarios, the `owner-partition` and `voter-partition` faults
+  and mixed instability need a kernel that offers the `prio`, `sfq` and `netem` queueing disciplines
+  and `iptables` inside container network namespaces. Each run proves this on the worker before it
+  starts; see [Network Preflight](#network-preflight).
   - GitHub-hosted `ubuntu-24.04` workers qualify once the job has loaded `sch_prio`, `sch_sfq` and
     `sch_netem`. The repository's CI shards run on them, and their job loads those modules before it
     pulls the image and stops the shard there when the kernel cannot provide one.
@@ -604,8 +604,8 @@ The focused checks run parts of the runner on their own:
 | `just test-chaos-name-server` | The [name server](#network-and-addresses) of a [moved-branch](#moved-branch) run that crashes all three nodes: the deployment its overlay renders with the Compose plugin and without a daemon, the answers the run waits for, the questions it reads in the server's log, and the [late start](#process-faults) of the last node, its order, its delay and its failure when Docker was too slow |
 | `just test-chaos-replaced-owner` | The option rules of [replaced-owner](#replaced-owner), its deployment, its record generator, the part it gives each node by who owns the parametrizer's partition, when the window lies on its planned nodes, the lead it requires of the former owner, the results it expects from accepted readings, and its verdict on an exact ledger, readings lost because the former owner took over without a branch, a missing result, a result produced twice and a result whose total differs from its readings |
 | `just test-chaos-returned-replica` | The option rules of [returned-replica](#returned-replica), the records it sends, the part it gives each node, with the parametrizer's partition on the steady one, the place it requires of that partition before the second loss, the order of its steps, and its verdict on an exact ledger and on readings lost with a branch that began while the former owner was away |
-| `just test-chaos-missed-move` | The option rules of [missed-move](#missed-move), its record generator, the part it gives each node, the moves and the outage it waits for, the order in which it requires the window's node to hear of the branches, the results it expects from accepted readings, and its verdict on an exact ledger, readings lost because the window's node deleted a branch that had moved, a missing result, a result produced twice, a result whose total differs from its readings and a partition change that never finished |
-| `just test-chaos-missed-inherited-move` | The option rules of [missed-inherited-move](#missed-inherited-move), its record generator with the Kafka partition of every record, when it takes the records of a step for confirmed, the cut it makes on each link and the order in which it ends them, the results it expects from accepted records, and its verdict on exact ledgers, readings lost because the window's node deleted a branch that had moved, a missing result, a note that did not leave or left twice, and a partition change that never finished |
+| `just test-chaos-missed-move` | The option rules of [missed-move](#missed-move), its record generator, the part it gives each node, the moves it waits for, the cut it makes on each link and the order in which it ends them, the results it expects from accepted readings, and its verdict on an exact ledger, readings lost because the window's node deleted a branch that had moved, a missing result, a result produced twice, a result whose total differs from its readings and a partition change that never finished |
+| `just test-chaos-missed-inherited-move` | The option rules of [missed-inherited-move](#missed-inherited-move), its record generator with the Kafka partition of every record, when it takes the records of a step for confirmed, what it waits for during the outage, the results it expects from accepted records, and its verdict on exact ledgers, readings lost because the window's node deleted a branch that had moved, a missing result, a note that did not leave or left twice, and a partition change that never finished |
 | `just test-chaos-replaced-state` | The option rules of [replaced-state](#replaced-state), its record generator, the part it gives each node by who owns the parametrizer's partition, when the four graph nodes lie on their planned nodes, the statements that place the graph and replace every state, the results it expects from accepted readings, and its verdict on exact ledgers, states that all started from nothing, a window that lost one branch or one reading, a total that differs from its readings, and for each other graph node a result that is missing, repeated or different |
 | `just test-chaos-wasm-replica-loss` | The option rules of [wasm-replica-loss](#wasm-replica-loss), its record generator, how it sends a burst to both sources, what it reads from a placement answer and from its bursts, and its verdict on an exact ledger, records whose count was taken back, records read again, a record counted twice, records and a whole branch that never arrived, and records that waited for the lost replica |
 | `just test-chaos-wasm-reset-owner-loss` | The option rules of [wasm-reset-owner-loss](#wasm-reset-owner-loss), its rounds, the resets it asks for, how it recognizes the server that took the processor over, and its verdict on an exact ledger, a new state that was lost with its owner, a reset state that came back, a branch nobody reset that lost its state, a record counted and delivered twice, a record that never arrived, and refusals before and after the loss |
@@ -4678,10 +4678,10 @@ just chaos run missed-move --image <image of the base revision> \
 The run reproduces the defect [Branch Ownership 19](https://app.clickup.com/t/1k5v1m796cx) repairs.
 When a parametrizer gets more partitions, a new partition takes a branch over and then asks the
 former one to give it up. The owner of each partition tells every node that runs the branch's parts
-which branches it has, and a node deletes the state of a branch that no partition's list names. The
-new partition used to ask without waiting for a node that was out of reach. Once that node was back,
-it could hear from the former partition first. The branch was then in no list the node knew, so it
-deleted the branch's only window, and with it readings the source had been told were processed.
+which branches it has, and a node deletes the state of a branch that no partition's list names. A
+node that was out of reach while the branch moved can hear from the former partition first. The
+branch is then in no list the node knows, although it goes on in the new partition. The node used to
+delete the branch's only window then, and with it readings the source had been told were processed.
 
 The scenario runs on three nodes without a state replica. The domain `chaos_missed` installs
 `fixtures/missed-move.plexus`: an acknowledged Kafka source feeds a window that sums three readings
@@ -4696,36 +4696,39 @@ branches of each former one. The *early* branch sends a reading right after the 
   windows wait for this one while it is away, as they would for the only node with a graphics card.
   Without the rule they would move to another node ten seconds into the outage.
 
-Two conditions let the window node hear from the former partitions first, and the run arranges both.
-A node deletes a window only when it knows the list of every partition, so the early branches move
-before the outage and every partition tells the node its list. After the outage, an owner tells the
-node what it missed as soon as it decides something about a branch of its own, and otherwise only
-when it looks after what it knows, once per state snapshot interval. The deployment commits an
-interval of two minutes, and `compose.hourly-scan.yaml` spaces the branch expiration scans, which
-come with the same look, an hour apart. The readings come one burst
-(`fixtures/generate-missed-move.jq`) at a time:
+A node deletes a window only when it knows the list of every partition. So the early branches move
+before the outage, and every partition tells the window node its list. The late branches have to move
+during the outage. A new partition takes over the branches that sent nothing since the change when it
+looks for them, which it does once per state snapshot interval and when a node is back. The deployment
+commits an interval of two minutes, which leaves time to cut the window node off first, and
+`compose.hourly-scan.yaml` spaces the branch expiration scans, which come with the same look, an hour
+apart. An owner tells a node what it missed as soon as it reaches the node again. So the window node
+gets the former node back before the new one, and hears from the former partitions first. The readings
+come one burst (`fixtures/generate-missed-move.jq`) at a time:
 
 1. The eight branches that will move send one reading each.
 2. `ALTER PARAMETRIZER by_missed_key SET PARTITIONS 8`. The early branches send a second reading and
    move.
-3. The window node is cut off from both others, and the run waits until both take it for lost. A cut
-   from one of them would show nothing: that one still learns through the other's gossip that the
-   node is alive, and waits for it.
-4. The new partitions look two minutes after the change and take the late branches over. The cut
-   heals once `DESCRIBE PARAMETRIZER` shows that.
-5. A new branch of each former partition sends a reading, so these partitions tell the window node
-   their lists. The new ones tell it theirs four minutes after the change, when they look again. The
-   run fails as an injection failure when this step ends later than that.
-6. Every branch sends the readings that complete its window, and the run waits up to five minutes
-   for the change to finish.
+3. The window node is cut off from both others, each link with a cut of its own, and the run waits
+   until both take it for lost. A cut from one of them would show nothing: that one still learns
+   through the other's gossip that the node is alive, and waits for it.
+4. The new partitions look two minutes after the change and take the late branches over, as `DESCRIBE
+   PARAMETRIZER` has to show. The run fails as an injection failure when a late branch moved before
+   both others had lost the window node.
+5. The cut between the window node and the former partitions' node ends. A new branch of each former
+   partition sends a reading, so these partitions tell the window node their lists. The other cut has
+   to hold until that is done, or the run fails as an injection failure.
+6. That cut ends too. Every branch sends the readings that complete its window, and the run waits up
+   to five minutes for the change to finish.
 
 The branches that move send two readings more than their first window needs, so a window that lost
 the first one completes as well and shows which ones it holds.
 
-**On the base revision.** The former partitions give the late branches up during the outage. Once
-the window node is back, it holds no window of the four, before any further reading of theirs. The
-next result of each counts readings two to four instead of one to three, and nothing reports the one
-that is missing.
+**On the base revision.** The former partitions give the late branches up in step 4, and the window
+node deletes their four windows in step 5, before any further reading of theirs. The next result of
+each counts readings two to four instead of one to three, and nothing reports the one that is
+missing. The former partitions now keep a branch until the window node knows where it went, as
+[Repartitioning](partitioned-branches.md#repartitioning) describes.
 
 The verdict is strict. `window-readings-expected.jq` derives each branch's results from the accepted
 readings, three at a time in sequence order, and `verify-ledger.sh` requires exactly those results,
@@ -4734,11 +4737,11 @@ every field included. `window-readings-lost.jq` names the readings a window pass
 readings, and `change-unfinished` when the partition change did not finish in time.
 
 `missed-move/` holds the parts of the nodes, the accepted records, the expected and observed
-results, the descriptions that showed each move, `away/` with the evidence of the cut and what both
-others said about the lost node, and the window's state and the parametrizer's description after the
-outage and at the end. `just test-chaos-missed-move` checks the option rules, the record generator,
-the nodes' parts, the moves and the outage the run waits for, the order it requires after the
-outage, the expected results, the lost readings and the verdict without a container.
+results, the descriptions that showed each move, `away/` with the evidence of both cuts and what the
+others said about the lost node, and the window's state and the parametrizer's description between the
+two cuts' ends and at the end. `just test-chaos-missed-move` checks the option rules, the record
+generator, the nodes' parts, the moves the run waits for, the cuts and the order of their ends, the
+expected results, the lost readings and the verdict without a container.
 
 ### Missed Inherited Move
 
@@ -4750,12 +4753,12 @@ just chaos run missed-inherited-move --image <image of the base revision> \
 
 The run reproduces the other form of the defect [Branch Ownership
 19](https://app.clickup.com/t/1k5v1m796cx) repairs. With `PARTITIONS INHERITED` the producer decides
-where a branch lies, by the Kafka partition it writes to. A former partition gives a branch up at
-once there. It cannot wait for a node out of reach as in [Missed Move](#missed-move), because older
-records of the branch may still lie in its former Kafka partition, and the reader gets no further
-until the branch is given up. So a node that comes back can find a branch in no list it knows, while
-the branch goes on in a partition this node has not heard from yet. It used to delete the branch's
-state then, and with it readings the source had been told were processed.
+where a branch lies, by the Kafka partition it writes to, and a branch moves with the first record
+its new partition receives. As in [Missed Move](#missed-move), a node that comes back can find a
+branch in no list it knows, while the branch goes on in a partition this node has not heard from yet.
+It used to delete the branch's state then, and with it readings the source had been told were
+processed. A former partition cannot wait for the node here, because every record its source reads
+after an older one of the branch would wait as well. So the node has to ask where the branch went.
 
 The scenario runs on three nodes without a state replica and gives them the parts Missed Move gives
 them. The domain `chaos_grown` installs `fixtures/missed-inherited-move.plexus`: an acknowledged
@@ -4795,8 +4798,8 @@ observed results and notes, the descriptions that showed each move, `away/` with
 both cuts and what the others said about the lost node, and the window's state and the
 parametrizer's description between the two cuts' ends and at the end.
 `just test-chaos-missed-inherited-move` checks the option rules, the record generator, when a step
-counts as confirmed, the cuts and the order of their ends, the expected results, the lost readings
-and the verdict without a container.
+counts as confirmed, what the run waits for during the outage, the expected results, the lost
+readings and the verdict without a container.
 
 ### Replaced State
 
@@ -6569,8 +6572,8 @@ by its results alone. [Missed Move](#missed-move) and [Missed Inherited
 Move](#missed-inherited-move) keep one steady interval as well and cut one node off.
 `partition-moves.sh` holds what they share with Moved Branch: reading what a parametrizer says about
 its partitions and their moves, and placing the partitions of a change on chosen nodes. Missed
-Inherited Move runs on the functions of `missed-move-scenario.sh` for the parts of the nodes and the
-moves it waits for. Its source topic has several partitions, so it has its own ways to send the
+Inherited Move runs on the functions of `missed-move-scenario.sh` for the parts of the nodes, the
+moves it waits for and the outage. Its source topic has several partitions, so it has its own ways to send the
 records of a step and to see that their source has confirmed them.
 
 ### State Defaults
@@ -6986,7 +6989,7 @@ Each run writes bounded evidence under `ARTIFACTS/RUN_ID/`, by default `target/c
 | `traffic/` | Accepted input, observed output, every Kafka end-offset read, the output-boundary polls, consumer groups, load timestamps and producer results |
 | `results/` | The verdicts: the scenario's result and progress, the ledger, the output boundary, load pacing, container images, a diagnostic run's evidence verdict, `finding.json`, and the symptoms of a scenario whose verdict names them, `symptoms.json`. Also the verifier self-check's output, `verifier-self-test.txt`, and in a run of a suite the record it adopted, `verifier-self-check.json` |
 | `diagnostics/` | The live event recording and its bounds, container inspection, Compose logs (a fresh-cluster restore adds `fresh-compose-ps.json` and `fresh-compose.log` for its second project), the image-package and startup-status records, preflight and healing records, cleanup output. Also `verifier-self-test/`, the evidence of a [verifier self-check](#the-verifier-self-check) that did not pass or left something behind |
-| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `replaced-state/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `traded-keys/`, `new-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
+| `backup/`, `backup-cycles/`, `backup-fault/`, `restore-fresh/`, `restore-fault/`, `restore-volume/`, `restarts/`, `crash/`, `pauses/`, `partitions/`, `degraded/`, `stale/`, `former-owner/`, `restart/`, `capability-roll/`, `parameter-return/`, `parameter-live/`, `prerequisite-refusal/`, `credential-renewal/`, `stateful/`, `domain-time/`, `graceful-stop/`, `stopped-intake/`, `stopped-poll/`, `replaced-owner/`, `returned-replica/`, `missed-move/`, `missed-inherited-move/`, `replaced-state/`, `observed-handoff/`, `moved-partition/`, `moved-rows/`, `interrupted-copy/`, `traded-keys/`, `new-keys/`, `backup-moving-keys/`, `stopped-requests/`, `stopped-confirmations/`, `iceberg-commit-drop/`, `paused-subscriber/`, `state-defaults/`, `slow-replica/`, `kept-connections/`, `kept-records/`, `wasm-replica-loss/`, `wasm-reset-owner-loss/`, `crowded-relays/`, `many-rows/`, `crowded-links/`, `mixed/` | Each scenario's own evidence, in catalog order: `restarts/` belongs to rolling restarts and `restart/` to cluster restarts |
 | `node-launch/` | A node-settings run's launch settings: each node's `settings.env` and every change to them in `changes.ndjson` |
 | `hostname-handover/` | A [hostname-handover](#hostname-handover) run's plan, routes, posts, answers, installed revisions and verdict |
 | `deadlock/` | A diagnostic run's per-node evidence files, their inspections and qualifications, in `node-N/` for the run's nodes and `fresh-N/` for a fresh-cluster restore's |
@@ -7346,9 +7349,7 @@ A few soak entries need explanation:
   state on a node that was out of reach cannot return unnoticed. It joins shard 13, one of the
   lightest, with 15 minutes. On a developer worker, a run against an image that still has the defect
   took eight minutes, more than four of them for the verifier self-check that a suite runs once for
-  every entry. With the fix, the change finishes only when the new partitions look again, about a
-  minute and a half later. The first runs on the CI worker against the image of the fix measure it
-  again.
+  every entry. The first runs on the CI worker against the image of the fix measure it again.
 - **`missed-inherited-move`.** The other chaos reproduction of [Branch Ownership
   19](https://app.clickup.com/t/1k5v1m796cx), so a node that deletes the state of a branch it finds
   in no list, before it has heard from every partition, cannot return unnoticed. It joins shard 12,

@@ -2,11 +2,10 @@
 set -euo pipefail
 
 # Self-test of the missed-inherited-move scenario: its option checks, its record generator, when it
-# takes a step's records for confirmed, the two cuts it makes and the order in which it ends them,
-# what it waits for while the window node is away, the results it expects from the accepted records,
-# and its strict verdict over synthetic ledgers. The nodes' parts and the moves a run waits for are
-# the missed-move scenario's, and missed-move-self-test.sh covers them. Every check runs without a
-# container or a product image.
+# takes a step's records for confirmed, what it waits for while the window node is away, the results
+# it expects from the accepted records, and its strict verdict over synthetic ledgers. The nodes'
+# parts, the moves a run waits for and the outage are the missed-move scenario's, and
+# missed-move-self-test.sh covers them. Every check runs without a container or a product image.
 
 chaos_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmp_dir="$(mktemp -d)"
@@ -89,7 +88,7 @@ jq -e -s --args '
 # --- The steps -----------------------------------------------------------------------------------
 
 (
-    # The steps read the brokers' and the nodes' answers, which the test writes in their place.
+    # The steps read the broker's answers, which the test writes in its place.
     script_dir="${chaos_dir}"
     artifact_dir="${tmp_dir}"
     scenario=missed-inherited-move
@@ -101,17 +100,6 @@ jq -e -s --args '
     case_dir="${tmp_dir}/case"
     mkdir -p "${case_dir}"
     [[ "${missed_move_look_seconds}" == 30 ]] || fail 'the scenario does not keep the default snapshot interval'
-    missed_move_former_node=node-1
-    missed_move_new_node=node-2
-    missed_move_window_node=node-3
-    recovery_fail() {
-        printf '%s %s\n' "$1" "$2" >"${tmp_dir}/failure.txt"
-        exit 1
-    }
-    wait_for() {
-        shift 2
-        "$@"
-    }
     epoch_ms() {
         printf '1000\n'
     }
@@ -145,91 +133,6 @@ jq -e -s --args '
     jq -e -s 'length == 4 and .[0] == {at_ms: 1000, step: "step", input_end: 3, committed: 3, output_end: 3, expected_results: 3}
               and .[2].committed == 2 and .[3].committed == 0' "${case_dir}/settle.ndjson" >/dev/null \
         || fail 'the observations of a step are not kept'
-
-    # Each cut names the window node and one other node alone.
-    declare -A CHAOS_ADDRESSES=([nervix-1]=10.0.0.1 [nervix-2]=10.0.0.2 [nervix-3]=10.0.0.3)
-    node_address() {
-        printf '%s\n' "${CHAOS_ADDRESSES[$1]}"
-    }
-    made=()
-    install_partition() {
-        made+=("cut $2 $(jq -r '.intended_blocked | sort | join(" ")' "$1/plan.json")")
-        "${chaos_dir}/verify-partition-evidence.sh" plan "$1/plan.json" || fail "the plan of cut $2 is refused"
-        [[ "${node_hosts[*]}" == "$(jq -r '.addresses | keys | join(" ")' "$1/plan.json")" ]] \
-            || fail "cut $2 is not limited to the hosts of its plan"
-    }
-    heal_partition() {
-        made+=("heal $2 ${node_hosts[*]}")
-    }
-    installed_as_planned() {
-        [[ "${still_cut}" == true && "$1" == */new-node-link ]]
-    }
-    node_fault_begin() {
-        made+=(begin)
-    }
-    node_fault_check_events() {
-        made+=(events)
-    }
-    cluster_settled_and_connected() {
-        made+=("settled ${node_hosts[*]}")
-        cli_host=nervix-3
-    }
-    missed_move_out_of_reach() {
-        made+=("lost ${1##*/}")
-        [[ "${1##*/}" != "${in_reach}" ]]
-    }
-    missed_inherited_move_given_up() {
-        made+=(given-up)
-    }
-    missed_inherited_move_reached() {
-        made+=(reached)
-    }
-    branch_saves_phase() {
-        return 0
-    }
-    branch_saves_hold() {
-        return 0
-    }
-    branch_saves_observe() {
-        made+=("observe $2")
-    }
-    branch_saves_send() {
-        made+=("send $2")
-    }
-    still_cut=true
-    in_reach=''
-    missed_inherited_move_away "${case_dir}"
-    diff - <(printf '%s\n' "${made[@]}") <<'STEPS' || fail 'the outage does not take its steps in order'
-begin
-cut 1 nervix-2>nervix-3 nervix-3>nervix-2
-cut 2 nervix-1>nervix-3 nervix-3>nervix-1
-lost lost
-send late
-given-up
-lost late
-heal 2 nervix-1 nervix-3
-reached
-send staying
-observe told
-heal 1 nervix-2 nervix-3
-settled nervix-1 nervix-2 nervix-3
-events
-STEPS
-    [[ "${cli_host}" == nervix-1 ]] || fail 'the CLI does not go back to the former node'
-    # A run that shows nothing says why.
-    refuses() {
-        local case_name="$1"
-        local expected="$2"
-        (missed_inherited_move_away "${case_dir}") && fail "${case_name} passes"
-        grep -Fq "${expected}" "${tmp_dir}/failure.txt" || fail "${case_name} is not named: $(cat "${tmp_dir}/failure.txt")"
-    }
-    in_reach=lost
-    refuses 'a window node that was never lost' 'injection the cut did not make both others take node-3 for lost'
-    in_reach=late
-    refuses 'a window node that came back too early' 'injection node-3 came back before the late branches had moved'
-    in_reach=''
-    still_cut=false
-    refuses 'a window node that heard the new partitions first' 'injection node-2 may have reached node-3 before node-1 did'
     exit 0
 ) || exit 1
 
@@ -239,8 +142,6 @@ STEPS
     scenario=missed-inherited-move
     # shellcheck source=../missed-inherited-move-scenario.sh
     source "${chaos_dir}/missed-inherited-move-scenario.sh"
-    missed_move_former_node=node-1
-    missed_move_window_node=node-3
     output="${tmp_dir}/observed"
 
     # The late branches are at their new partitions, and the former ones gave them up.
@@ -262,18 +163,28 @@ STEPS
     held 0
     missed_inherited_move_given_up "${output}" && fail 'late branches that did not move pass for ones that did'
 
-    # The former node reaches the window node again, whatever it says of the new one.
-    partition_node_status() {
-        [[ "$1" == nervix-1 ]] || return 1
-        jq -n --arg warning "${warning}" '{warnings: [$warning]}' >"${2%.txt}.json"
+    # The late branches move with their notes, and a run whose late branches stay says so.
+    recovery_fail() {
+        printf '%s %s\n' "$1" "$2" >"${tmp_dir}/failure.txt"
+        exit 1
     }
-    for warning in none "raft member 'node-2' is marked unavailable by application health"; do
-        missed_inherited_move_reached "${output}" || fail "a former node that says \"${warning}\" is not taken to reach the window node"
-    done
-    for warning in "raft member 'node-3' is not currently visible in gossip" \
-        "raft member 'node-3' is marked unavailable by application health"; do
-        missed_inherited_move_reached "${output}" && fail "a former node that says \"${warning}\" passes for one that reaches the window node"
-    done
+    wait_for() {
+        shift 2
+        "$@"
+    }
+    branch_saves_send() {
+        printf '%s\n' "$2" >"${tmp_dir}/sent.txt"
+    }
+    missed_inherited_move_given_up() {
+        [[ "$1" == */late && "${given_up}" == true ]]
+    }
+    given_up=true
+    (missed_inherited_move_late "${tmp_dir}") || fail 'late branches that moved with their notes are refused'
+    [[ "$(<"${tmp_dir}/sent.txt")" == late ]] || fail 'the late branches do not send their notes'
+    given_up=false
+    (missed_inherited_move_late "${tmp_dir}") && fail 'late branches that stayed pass'
+    grep -Fq 'product the late branches did not move' "${tmp_dir}/failure.txt" \
+        || fail 'a run whose late branches stayed does not say why'
     exit 0
 ) || exit 1
 

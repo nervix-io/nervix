@@ -14,29 +14,30 @@
 #                 for this node while it is away, as they do for the only node with a graphics card
 #
 # The owner of a partition looks after what it knows once per state snapshot interval, two minutes
-# here: it takes over the branches that sent nothing since the change, and it tells the nodes that
-# missed something. In between, it tells such a node only when a branch of its own sends a reading.
-# The new partitions therefore look two minutes after the change, and again two minutes later:
+# here, and takes over the branches that sent nothing since the change. So the new partitions look two
+# minutes after the change. An owner also tells a node what it missed as soon as it reaches the node
+# again, so the window node gets the former node back first and the new one later:
 #
 #   first       eight branches send a reading each
 #   change      four partitions become eight, and two branches of each former partition have to move
 #   early       one of the two sends a reading and moves. Every partition tells the window node its
 #               list of branches as it does, and only a node that knows all of them deletes a window
-#   away        the window node is cut off, and both others take it for lost
+#   cut         the window node is cut off from both others, and they take it for lost
 #   late        the other of the two has sent nothing. The new partitions look and take it over, and
 #               the window node hears nothing of it
-#   return      the window node is back
+#   half back   the window node reaches the former partitions' node again, but not the new ones'
 #   staying     a new branch of each former partition sends a reading, so every former partition
-#               tells the window node its list of branches. The new partitions tell it theirs only
-#               when they look again
+#               tells the window node its list of branches
+#   return      the window node reaches the new partitions' node too
 #   completion  every branch sends the readings that complete its window
 #
-# A former partition must keep a late branch until the window node knows where the branch went. One
-# that gave it up while the window node was away tells that node only that the branch is gone. No list
-# the node knows names the branch then, so it deletes the window, and with it the reading of before
-# the change that the source heard was processed. The verdict is strict: the result ledger is exactly
-# what the accepted readings produce, three at a time per branch. readings-lost names the readings a
-# window passed over, and change-unfinished a change that did not finish once the node was back.
+# A former partition must keep a late branch until the window node knows where the branch went. When
+# it gives the branch up earlier, the window node hears only that the branch left, and finds it in no
+# list it knows. The node must not take such a branch for gone before the owner of every partition has
+# told it so. One that does deletes the window, and with it the reading of before the change that the
+# source heard was processed. The verdict is strict: the result ledger is exactly what the accepted
+# readings produce, three at a time per branch. readings-lost names the readings a window passed over,
+# and change-unfinished a change that did not finish once the node was back.
 
 # shellcheck source=branch-saves.sh
 source "${script_dir}/branch-saves.sh"
@@ -58,16 +59,11 @@ missed_move_look_seconds="${CHAOS_STATE_SNAPSHOT_INTERVAL%s}"
 missed_move_settle_bound=120
 missed_move_moves_bound=60
 missed_move_lost_bound=60
-# The cut outlasts the deployment's 10-second unavailability timeout, and holds until the late
-# branches have moved.
-missed_move_away_seconds=16
-# The nodes' parts, set by missed_move_choose_nodes, the moment the change began, and the run's case
-# directory, which the steps held inside the cut read.
+missed_move_reached_bound=60
+# The nodes' parts, set by missed_move_choose_nodes.
 missed_move_former_node=''
 missed_move_new_node=''
 missed_move_window_node=''
-missed_move_changed_ms=0
-missed_move_dir=''
 
 # Gives every node its part.
 missed_move_choose_nodes() {
@@ -187,7 +183,6 @@ missed_move_out_of_reach() {
 # former partition, and leaves the other of the two where it is.
 missed_move_change() {
     local case_dir="$1"
-    missed_move_changed_ms="$(epoch_ms)"
     partition_moves_change "${case_dir}" "${missed_move_changed_partitions}" "${missed_move_former_node}"
     wait_for 'the partitions of the change on their nodes' "${partition_moves_placement_bound}" \
         missed_move_taken_over "${case_dir}/changed" 0 \
@@ -198,15 +193,51 @@ missed_move_change() {
         || recovery_fail product 'the early branches did not move; see missed-move/early.txt'
 }
 
-# While the window node is cut off: the new partitions take the late branches over. A run whose late
-# branches moved before both others had lost the window node, or had not moved when it came back,
-# shows nothing.
-missed_move_while_away() {
-    local case_dir="${missed_move_dir}"
-    branch_saves_phase 'the window node is away'
-    wait_for "${missed_move_former_node} and ${missed_move_new_node} to take ${missed_move_window_node} for lost" \
-        "${missed_move_lost_bound}" missed_move_out_of_reach "${case_dir}/away/lost" \
-        || recovery_fail injection "the cut did not make both others take ${missed_move_window_node} for lost; see missed-move/away/lost"
+# Runs STEP, a function of partition-scenario.sh that cuts nodes off from each other, for the links
+# between the window node and PEER alone. Those functions work on the hosts node_hosts names, and
+# each link has a cut of its own, so one can end while the other holds.
+missed_move_on_link() {
+    local peer="$1"
+    shift
+    local node_hosts=("$(branch_saves_host "${peer}")" "$(branch_saves_host "${missed_move_window_node}")")
+    "$@"
+}
+
+# Cuts the window node off from PEER. DIR keeps the cut's evidence, and ORDINAL names its injectors.
+missed_move_cut() {
+    local peer="$1"
+    local dir="$2"
+    local ordinal="$3"
+    mkdir -p "${dir}"
+    missed_move_on_link "${peer}" plan_isolation "${missed_move_window_node} from ${peer}" \
+        "$(branch_saves_host "${missed_move_window_node}")" "${dir}/plan.json"
+    missed_move_on_link "${peer}" install_partition "${dir}" "${ordinal}"
+    failure_category=product
+}
+
+# Ends the cut between the window node and PEER.
+missed_move_heal() {
+    local peer="$1"
+    local dir="$2"
+    local ordinal="$3"
+    missed_move_on_link "${peer}" heal_partition "${dir}" "${ordinal}"
+    failure_category=product
+}
+
+# True once the former node reaches the window node again: its own status, kept in OUTPUT, warns of
+# nothing about it.
+missed_move_reached() {
+    local output="$1"
+    partition_node_status "$(branch_saves_host "${missed_move_former_node}")" "${output}.txt" || return 1
+    jq -e --arg window "${missed_move_window_node}" '
+        all(.warnings[]; startswith("raft member \u0027\($window)\u0027") | not)' "${output}.json" >/dev/null
+}
+
+# Has the new partitions take the late branches over. They sent nothing since the change, so a new
+# partition finds them when it looks. A run whose late branches moved before both others had lost the
+# window node shows nothing. Whether the former partitions keep the branches is the verdict's.
+missed_move_late() {
+    local case_dir="$1"
     missed_move_taken_over "${case_dir}/before-late" 1 \
         || recovery_fail injection "a late branch moved before ${missed_move_window_node} was lost; see missed-move/before-late.txt"
     branch_saves_phase late
@@ -215,30 +246,53 @@ missed_move_while_away() {
         || recovery_fail product 'the new partitions did not take the late branches over; see missed-move/late.txt'
     # A partition asks the former one to give a branch up right after it took the branch over.
     branch_saves_hold
-    missed_move_out_of_reach "${case_dir}/away/late" \
-        || recovery_fail injection "${missed_move_window_node} came back before the late branches had moved; see missed-move/away/late"
 }
 
-# Cuts the window node off from both others until the late branches have moved, and waits until it is
-# back. The former partitions then tell it their lists of branches before the new ones do, or the run
-# shows nothing.
+# Cuts the window node off, has the function MOVE_LATE move the late branches meanwhile, and lets the
+# window node hear the former partitions before the new ones. A run in which the window node was not
+# lost to both others while the late branches moved, or in which it may have heard the new partitions
+# first, shows nothing.
 missed_move_away() {
     local case_dir="$1"
+    local move_late="$2"
     local away_dir="${case_dir}/away"
+    local evidence="${branch_saves_scenario}/away"
+    local new_link="${away_dir}/new-node-link"
+    local former_link="${away_dir}/former-node-link"
     mkdir -p "${away_dir}/settled"
-    node_fault_isolate "${away_dir}" "$(branch_saves_host "${missed_move_window_node}")" \
-        "${missed_move_away_seconds}" '' missed_move_while_away
+    branch_saves_phase cut
+    node_fault_begin ''
+    node_fault_expected_events=()
+    missed_move_cut "${missed_move_new_node}" "${new_link}" 1
+    missed_move_cut "${missed_move_former_node}" "${former_link}" 2
+    wait_for "${missed_move_former_node} and ${missed_move_new_node} to take ${missed_move_window_node} for lost" \
+        "${missed_move_lost_bound}" missed_move_out_of_reach "${away_dir}/lost" \
+        || recovery_fail injection "the cut did not make both others take ${missed_move_window_node} for lost; see ${evidence}/lost"
+
+    "${move_late}" "${case_dir}"
+    missed_move_out_of_reach "${away_dir}/late" \
+        || recovery_fail injection "${missed_move_window_node} came back before the late branches had moved; see ${evidence}/late"
+
+    branch_saves_phase 'half back'
+    missed_move_heal "${missed_move_former_node}" "${former_link}" 2
+    wait_for "${missed_move_former_node} to reach ${missed_move_window_node} again" "${missed_move_reached_bound}" \
+        missed_move_reached "${away_dir}/half-back" \
+        || recovery_fail product "${missed_move_former_node} did not reach ${missed_move_window_node} again; see ${evidence}/half-back.txt"
+    branch_saves_send "${case_dir}" staying 0
+    # The window node compares its branches with the lists it knows as soon as one of them changes.
+    branch_saves_hold
+    missed_move_on_link "${missed_move_new_node}" installed_as_planned "${new_link}" \
+        || recovery_fail injection "${missed_move_new_node} may have reached ${missed_move_window_node} before ${missed_move_former_node} did"
+    branch_saves_observe "${case_dir}" told
+
     branch_saves_phase return
+    missed_move_heal "${missed_move_new_node}" "${new_link}" 1
     wait_for 'the whole cluster' "${missed_move_settle_bound}" \
         cluster_settled_and_connected "${away_dir}/settled" \
         || recovery_fail product "the cluster did not settle once ${missed_move_window_node} was back"
     # Reading every node's status leaves the CLI on another node.
     cli_host="$(branch_saves_host "${missed_move_former_node}")"
     node_fault_check_events "${away_dir}"
-    branch_saves_send "${case_dir}" staying 0
-    (($(epoch_ms) < missed_move_changed_ms + 2 * missed_move_look_seconds * 1000)) \
-        || recovery_fail injection "the new partitions may have told ${missed_move_window_node} their branches before the former ones did"
-    branch_saves_observe "${case_dir}" told
 }
 
 # True once the parametrizer runs its new partitions and moves no branch any more. OUTPUT keeps the
@@ -274,15 +328,14 @@ missed_move_verify() {
 }
 
 run_missed_move() {
-    missed_move_dir="${artifact_dir}/missed-move"
-    local case_dir="${missed_move_dir}"
+    local case_dir="${artifact_dir}/missed-move"
     mkdir -p "${case_dir}"
     recovery_traffic_startup "${case_dir}"
     missed_move_install "${case_dir}"
 
     branch_saves_send "${case_dir}" first 0
     missed_move_change "${case_dir}"
-    missed_move_away "${case_dir}"
+    missed_move_away "${case_dir}" missed_move_late
 
     branch_saves_complete "${case_dir}" 12
     missed_move_await_change "${case_dir}"

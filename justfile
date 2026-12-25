@@ -6179,15 +6179,15 @@ test-chaos-returning-branch:
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
 
-# Run the missed-move option checks, its record generator, the parts it gives the nodes, the moves and
-# the outage it waits for, the order it requires after the outage, its expected results and its strict
-# verdict without the other external harness checks.
+# Run the missed-move option checks, its record generator, the parts it gives the nodes, the moves it
+# waits for, the cuts it makes and the order in which it ends them, its expected results and its
+# strict verdict without the other external harness checks.
 test-chaos-missed-move:
     exec bash scripts/chaos/tests/missed-move-self-test.sh
 
 # Run the missed-inherited-move option checks, its record generator, when it takes a step for
-# confirmed, the cuts it makes and the order in which it ends them, its expected results and its
-# strict verdict without the other external harness checks.
+# confirmed, what it waits for during the outage, its expected results and its strict verdict without
+# the other external harness checks.
 test-chaos-missed-inherited-move:
     exec bash scripts/chaos/tests/missed-inherited-move-self-test.sh
 
