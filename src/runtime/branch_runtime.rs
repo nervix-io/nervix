@@ -1659,6 +1659,7 @@ impl BranchExecutionRuntime {
                 domain,
                 key.clone(),
                 incarnation,
+                BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
         )
@@ -2647,6 +2648,7 @@ pub(super) async fn restore_branch_lru_snapshot(
                 domain,
                 lifetime.key.clone(),
                 lifetime.incarnation,
+                BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await

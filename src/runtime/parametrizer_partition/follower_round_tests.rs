@@ -60,7 +60,7 @@ impl Table {
         let branches = owner.table.branches.iter();
         Self::of(
             owner.table.version,
-            branches.map(|(key, entry)| (key, *entry)),
+            branches.map(|(key, entry)| (key, entry.clone())),
         )
     }
 
@@ -334,9 +334,10 @@ pub(super) fn owner_from(
         key,
         last_ingestion,
         incarnation,
+        wasm,
     } in stored.entries
     {
-        owner.restore_entry(key, last_ingestion, incarnation);
+        owner.restore_entry(key, last_ingestion, incarnation, wasm);
     }
     owner.registry.set_version(stored.version);
     owner.table.version = stored.version;

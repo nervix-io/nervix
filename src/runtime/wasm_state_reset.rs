@@ -72,6 +72,17 @@ pub(crate) enum WasmStateResetRuntimeError {
     )]
     InitialCheckpoint { processor: ModelName },
     #[error(
+        "failed to record a reset branch's guest-state generation of WASM processor '{}' at its \
+         parametrizer partition",
+        .processor.as_str()
+    )]
+    RecordBranchGeneration { processor: ModelName },
+    #[error(
+        "failed to end the guest state a reset replaced for WASM processor '{}'",
+        .processor.as_str()
+    )]
+    RetireSupersededGeneration { processor: ModelName },
+    #[error(
         "failed to restore WASM processor '{}' after its reset was aborted",
         .processor.as_str()
     )]
@@ -88,7 +99,6 @@ pub(crate) struct WasmStateResetPreparation {
     pub(super) scope: WasmStateResetScope,
     pub(super) branch_key: Option<BranchKey>,
     pub(super) published: bool,
-    pub(super) reason: nervix_models::WasmStateResetReason,
 }
 
 impl WasmStateResetPreparation {
@@ -98,7 +108,6 @@ impl WasmStateResetPreparation {
         scope: WasmStateResetScope,
         branch_key: nervix_models::RemoteBranchKey,
         published: bool,
-        reason: nervix_models::WasmStateResetReason,
     ) -> error_stack::Result<Self, WasmStateResetRuntimeError> {
         let branch_key = BranchKey::from_remote_key(branch_key).change_context_lazy(|| {
             WasmStateResetRuntimeError::InvalidBranchKey {
@@ -110,7 +119,6 @@ impl WasmStateResetPreparation {
             scope,
             branch_key,
             published,
-            reason,
         })
     }
 }
@@ -169,6 +177,7 @@ impl BranchTemplate {
                 domain,
                 key.clone(),
                 1,
+                BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await
@@ -450,9 +459,9 @@ impl Runtime {
         Ok(())
     }
 
-    /// Make a fresh snapshot the first committed checkpoint of the selected branch's currently
-    /// published generation. This uses the same local durability and replica-confirmation boundary
-    /// as an ordinary callback checkpoint.
+    /// Make a fresh snapshot the first committed checkpoint of `generation`, the one the reset
+    /// began for the selected branch. This uses the same local durability and replica-confirmation
+    /// boundary as an ordinary callback checkpoint.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -466,20 +475,14 @@ impl Runtime {
         processor: &ModelName,
         unit: Unit,
         key: Option<BranchKey>,
+        generation: WasmStateGeneration,
         stored: Vec<u8>,
     ) -> error_stack::Result<(), WasmStateResetRuntimeError> {
         let failed = || WasmStateResetRuntimeError::InitialCheckpoint {
             processor: processor.clone(),
         };
         let placement = self
-            .owner_state_placement_for_unit(
-                domain,
-                RuntimeStateKind::WasmProcessor,
-                ModelKind::WasmProcessor,
-                processor,
-                unit,
-                key,
-            )
+            .owner_wasm_state_placement_for_branch(domain, processor, unit, key, Some(generation))
             .change_context_lazy(failed)?;
         let state = self
             .replicated_wasm_processor_state(placement)

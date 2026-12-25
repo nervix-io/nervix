@@ -320,8 +320,8 @@ impl ScheduleDelta {
             return false;
         };
         let mut expected = existing_generations.clone();
-        expected.begin_reset(reset.scope());
-        &expected == desired_generations
+        let generation = expected.begin_reset(reset.scope());
+        &expected == desired_generations && generation == reset.generation()
     }
 
     pub(crate) const fn quiesce_level(&self) -> QuiesceLevel {
@@ -504,15 +504,15 @@ mod tests {
     use std::num::NonZeroUsize;
 
     use nervix_models::{
-        AckMode, BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, CreateEmitter,
-        CreateIngestor, CreateJunction, CreatePlacement, CreateRelay, CreateVhost,
-        CreateWasmProcessor, DomainName, DynamicModelUpdate, EmitterEntity, EndpointIngestMode,
-        Expression, FlushPolicy, HttpEndpointIngestor, HttpIngestor, IngestorEntity, Literal,
-        Model, ModelKind, NodeParametrization, NodePlacement, NodeRef, NodeSchedule, NodeUnitRef,
-        PlacementPolicy, ProcessorInputs, ProcessorOutput, ProcessorOutputs, QuiesceLevel,
-        RelayParametrization, ResolvedParametrization, RetryPolicy, RouteConstruction,
-        RouteParametrization, ScheduledDomain, SchemaFingerprint, VhostTlsResource,
-        WasmProcessorLimits, WasmStateResetScope, ZeroMqEmitter, ZeroMqPushEmitter,
+        AckMode, ClusterNodeName, CommandExecutionReference, CreateEmitter, CreateIngestor,
+        CreateJunction, CreatePlacement, CreateRelay, CreateVhost, CreateWasmProcessor, DomainName,
+        DynamicModelUpdate, EmitterEntity, EndpointIngestMode, Expression, FlushPolicy,
+        HttpEndpointIngestor, HttpIngestor, IngestorEntity, Literal, Model, ModelKind,
+        NodeParametrization, NodePlacement, NodeRef, NodeSchedule, NodeUnitRef, PlacementPolicy,
+        ProcessorInputs, ProcessorOutput, ProcessorOutputs, QuiesceLevel, RelayParametrization,
+        ResolvedParametrization, RetryPolicy, RouteConstruction, RouteParametrization,
+        ScheduledDomain, SchemaFingerprint, VhostTlsResource, WasmProcessorLimits,
+        WasmStateResetScope, ZeroMqEmitter, ZeroMqPushEmitter,
     };
     use nonzero_ext::nonzero;
 
@@ -1232,9 +1232,6 @@ mod tests {
         let existing = wasm_processor_schedule("node-1");
         let mut every_branch = wasm_processor_schedule("node-1");
         first_placement(&mut every_branch).begin_wasm_state_generation();
-        let mut one_branch = wasm_processor_schedule("node-1");
-        first_placement(&mut one_branch)
-            .begin_wasm_branch_state_generation(BranchKeyFingerprint::new([3; 32]), None);
         let swap = ScheduleDelta::EntitySwap {
             entities: vec![wasm_processor_ref()],
             reassignments: Vec::new(),
@@ -1242,7 +1239,6 @@ mod tests {
         };
 
         assert_eq!(ScheduleDelta::classify(&existing, &every_branch), swap);
-        assert_eq!(ScheduleDelta::classify(&existing, &one_branch), swap);
         assert_eq!(
             ScheduleDelta::classify(&every_branch, &every_branch),
             ScheduleDelta::Unchanged

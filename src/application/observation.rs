@@ -1113,25 +1113,22 @@ impl SessionServiceImpl {
         metric_kind: &str,
     ) -> RemoteDescribeMetricsEnvelope {
         let identifier = identifier.into();
-        let (checkpoints, guests) = if let ModelKind::WasmProcessor = kind {
-            let checkpoints = self
-                .inner
-                .runtime
-                .inspect_wasm_processor_state_for(domain, identifier.clone());
-            let guests = self
-                .inner
-                .runtime
-                .wasm_unit_guests_for(domain, identifier.clone());
-            (checkpoints, guests)
-        } else {
-            (Vec::new(), Vec::new())
-        };
+        let mut checkpoints = Vec::new();
+        let mut recoveries = Vec::new();
+        let mut guests = Vec::new();
+        if let ModelKind::WasmProcessor = kind {
+            let runtime = &self.inner.runtime;
+            checkpoints = runtime.inspect_wasm_processor_state_for(domain, identifier.clone());
+            recoveries = runtime.inspect_wasm_branch_recoveries_for(domain, &identifier);
+            guests = runtime.wasm_unit_guests_for(domain, identifier.clone());
+        }
         RemoteDescribeMetricsEnvelope {
             metrics: self
                 .inner
                 .runtime
                 .describe_metrics_for(domain, metric_kind, identifier),
             checkpoints,
+            recoveries,
             guests,
         }
     }
@@ -1561,7 +1558,8 @@ impl SessionServiceImpl {
                     }
                     by_unit
                 };
-                match wasm_state::wasm_unit_summaries(node, checkpoints) {
+                match wasm_state::wasm_unit_summaries(node, checkpoints, runtime_details.recoveries)
+                {
                     Ok(summaries) => summaries,
                     Err(error) => {
                         return command_error(format!(

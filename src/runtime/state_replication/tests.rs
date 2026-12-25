@@ -16,12 +16,13 @@ use nervix_interconnect::{
     ActivateOwnershipHandoffStateRequest, EntityGatePurpose, PrepareOwnershipHandoffStateRequest,
 };
 use nervix_models::{
-    ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CoordinationIdentity, CreateRelay,
-    CreateSchema, DomainNodeRef, DomainStatus, MaterializedRelayState, ModelKind, ModelName,
-    NodeRef, NodeSchedule, NodeUnitRef, OwnershipStateRecoveryOutcome, OwnershipStateReset,
-    OwnershipStateResetCause, OwnershipTransition, ParseAsType, RelayName, RelayParametrization,
-    ResolvedParametrization, ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName,
-    SettingDefinition as _, Timestamp,
+    ClusterNodeIncarnation, ClusterNodeName, ClusterSchedule, CommandExecutionReference,
+    CoordinationIdentity, CreateRelay, CreateSchema, DomainNodeRef, DomainStatus,
+    MaterializedRelayState, ModelKind, ModelName, NodeRef, NodeSchedule, NodeUnitRef,
+    OwnershipStateRecoveryOutcome, OwnershipStateReset, OwnershipStateResetCause,
+    OwnershipTransition, ParseAsType, RelayName, RelayParametrization, ResolvedParametrization,
+    ScheduledDomain, SchemaField, SchemaFingerprint, SchemaName, SettingDefinition as _, Timestamp,
+    WasmStateResetReason, WasmStateResetScope,
 };
 use nervix_primitives::{
     sync::{
@@ -525,6 +526,7 @@ async fn stopped_wasm_ownership_recovery_preserves_the_complete_checkpoint_inven
         key: None,
         last_ingestion: Timestamp::from_unix_nanos(42),
         incarnation: 7,
+        wasm: nervix_models::BranchWasmStates::none(),
     }];
     let store = runtime
         .inner

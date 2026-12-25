@@ -190,17 +190,15 @@ pub(in crate::runtime) struct ScheduledStateIdentity {
 }
 
 impl ScheduledStateIdentity {
-    /// Whether `state` for `branch` is the state this identity currently names.
+    /// Whether `state` is the state this identity currently names.
     ///
     /// State that depends on no schema is current for as long as its node is scheduled. Every other
     /// kind is current only under this identity's schema fingerprint, and WASM guest state only in
-    /// the generation this identity names for its branch, so a snapshot of an earlier lifetime is
-    /// never current, whatever revision it carries.
-    pub(in crate::runtime) fn names(
-        &self,
-        state: RuntimeState,
-        branch: Option<&BranchKeyFingerprint>,
-    ) -> bool {
+    /// a generation this identity's unit can still run, so a snapshot of a lifetime every branch
+    /// has left is never current, whatever revision it carries. Which of those generations one
+    /// branch runs is its partition's record, which the branch's owner and the unit's lifecycle
+    /// hold; the bound is what every node checks without it.
+    pub(in crate::runtime) fn names(&self, state: RuntimeState) -> bool {
         if let StateSchema::Fingerprinted(schema) = state.schema()
             && schema != self.schema_fingerprint
         {
@@ -215,16 +213,14 @@ impl ScheduledStateIdentity {
         let Some(generations) = self.wasm_state_generations.as_ref() else {
             return false;
         };
-        generations.of_branch(branch) == generation
+        generations.admits(generation)
     }
 
-    /// The state of `kind` for `branch` in the lifetime this identity names, or `None` for WASM
-    /// guest state when this identity names no guest-state generation.
-    pub(in crate::runtime) fn state_of(
-        &self,
-        kind: RuntimeStateKind,
-        branch: Option<&BranchKeyFingerprint>,
-    ) -> Option<RuntimeState> {
+    /// The state of `kind` in the lifetime this identity names, or `None` for WASM
+    /// guest state when this identity names no guest-state generation. WASM guest state is named
+    /// in the generation of every branch that has not started one of its own; a branch that did
+    /// places its state in that generation through `Runtime::wasm_state_placement_for_branch`.
+    pub(in crate::runtime) fn state_of(&self, kind: RuntimeStateKind) -> Option<RuntimeState> {
         let schema = self.schema_fingerprint;
         let state = match kind {
             RuntimeStateKind::Inferencer => RuntimeState::Inferencer {
@@ -240,7 +236,7 @@ impl ScheduledStateIdentity {
                 let generations = self.wasm_state_generations.as_ref()?;
                 RuntimeState::WasmProcessor {
                     schema,
-                    generation: generations.of_branch(branch),
+                    generation: generations.default_generation(),
                 }
             }
             RuntimeStateKind::WindowProcessor => RuntimeState::WindowProcessor { schema },
@@ -1543,8 +1539,9 @@ impl RuntimeStatePlacement {
     }
 
     /// This placement in the lifetimes a committed schedule publishes for its node. WASM guest
-    /// state moves to the generation `generations` names for its branch; every other kind of state
-    /// has a single lifetime and keeps its placement.
+    /// state moves to the generation `generations` names for every branch, which a forced recovery
+    /// begins anew for its unit; every other kind of state has a single lifetime and keeps its
+    /// placement.
     pub(in crate::runtime) fn published_in(
         self,
         generations: Option<&WasmStateGenerations>,
@@ -1555,11 +1552,10 @@ impl RuntimeStatePlacement {
         let Some(generations) = generations else {
             return self;
         };
-        let branch = self.branch_key.as_ref().map(BranchKey::fingerprint);
         Self {
             state: RuntimeState::WasmProcessor {
                 schema,
-                generation: generations.of_branch(branch.as_ref()),
+                generation: generations.default_generation(),
             },
             ..self
         }
@@ -2747,7 +2743,7 @@ impl RuntimeStateStore {
             let (_, stored) = physical_placement(&key)?;
             let node = NodeUnitRef::new(NodeRef::new(stored.kind, stored.identifier), stored.unit);
             let is_current = match current.get(&node) {
-                Some(identity) => identity.names(stored.state, stored.branch.as_ref()),
+                Some(identity) => identity.names(stored.state),
                 None => false,
             };
             if !is_current {

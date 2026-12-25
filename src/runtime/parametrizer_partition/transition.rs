@@ -41,7 +41,7 @@ impl OwnerTransition {
         runtime: &Runtime,
         subject: &BranchPartitionSubject,
         unit: UnitPartitionTransition,
-        registry: &BranchRegistry<BranchKey, ()>,
+        registry: &BranchRegistry<BranchKey, BranchWasmStates>,
     ) -> Self {
         let holdings = HoldingsTracker::begin(
             runtime,
@@ -119,7 +119,10 @@ impl OwnerTransition {
     }
 
     /// Withdraws every published key `registry` no longer holds.
-    pub(super) fn withdraw_removed(&mut self, registry: &BranchRegistry<BranchKey, ()>) {
+    pub(super) fn withdraw_removed(
+        &mut self,
+        registry: &BranchRegistry<BranchKey, BranchWasmStates>,
+    ) {
         if self.holdings.retain(|key| registry.contains_key(key)) {
             self.holdings.publish(0, 0);
         }
@@ -191,6 +194,9 @@ impl Runtime {
         let Some(service) = installed else {
             return;
         };
+        // Its followers on this node end with the revision; waking them lets each notice that its
+        // partition unit no longer runs here.
+        service.supersede();
         self.inner
             .previous_parametrizer_partitions
             .insert((partition.clone(), service.subject.epoch), service.clone());

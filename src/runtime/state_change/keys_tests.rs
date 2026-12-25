@@ -20,8 +20,9 @@ use std::time::Duration;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_branches::{KeyHold, StateOrigin};
 use nervix_interconnect::{
-    BranchExchangeRefusal, BranchOwnershipAnswer, BranchOwnershipResponse, BranchTableEntryWire,
-    BranchTablePageRequest, EntityGatePurpose, RemoteOperationFailure, RemoteOperationSubject,
+    BranchDecisionKind, BranchExchangeRefusal, BranchOwnershipAnswer, BranchOwnershipResponse,
+    BranchTableEntryWire, BranchTablePageRequest, EntityGatePurpose, RemoteOperationFailure,
+    RemoteOperationSubject,
 };
 use nervix_models::{
     ClusterNodeName, CoordinationIdentity, DomainName, DomainNodeRef, DomainNodeUnitRef,
@@ -206,6 +207,8 @@ impl PlayedUnit {
             },
             reads,
             supervisor: PlayedSupervisor {
+                // The unit follows the partition installed above, which decides about its branches.
+                parts: ProcessorParts::new(&runtime, &domain, &template),
                 runtime,
                 domain,
                 template,
@@ -534,6 +537,7 @@ async fn a_page_asks_the_partitions_owner_for_the_table_its_node_has_not_got() {
             key: BranchKey::to_remote_key(&Some(key.clone())),
             incarnation: 1,
             draining: false,
+            wasm: nervix_models::BranchWasmStates::none(),
         })
         .collect::<Vec<_>>();
     let took_over = AtomicBool::new(false);

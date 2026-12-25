@@ -1025,7 +1025,7 @@ pub(super) async fn ensure_wasm_processor_instance(
                 {
                     branch
                         .runtime
-                        .raise_wasm_state_recovery(replicated_state, rejection);
+                        .raise_wasm_state_recovery(replicated_state, lifetime, rejection);
                 }
                 return Err(failure);
             }

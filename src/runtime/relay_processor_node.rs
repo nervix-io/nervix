@@ -569,20 +569,54 @@ impl RelayProcessorNode {
     /// End the guest state of a WASM branch the partition removed, once the branch and its
     /// guest have ended: as [`BranchLifetime::removal`] decides for the newest save the branch's
     /// state holds, the save ends with the branch, unless a later lifetime of the key made it.
-    pub(super) fn retire_removed_wasm_state(
-        &self,
-        runtime: &Runtime,
-    ) -> error_stack::Result<(), super::RuntimePersistenceError> {
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "retirement follows the exact removed branch task and its guest ending"
+        )
+    )]
+    pub(super) fn retire_removed_wasm_state(&self, branch: &BranchRuntime) {
         let RelayProcessorOperationNode::WasmProcessor {
             replicated_state,
             lifetime,
             ..
         } = &self.operation
         else {
-            return Ok(());
+            return;
         };
         let newest = replicated_state.newest_save_lifetime();
-        runtime.retire_removed_wasm_guest_state(replicated_state, lifetime.removal(newest))
+        let removal = lifetime.removal(newest);
+        if let Err(error) = branch
+            .runtime
+            .retire_removed_wasm_guest_state(replicated_state, removal)
+        {
+            // The save names the lifetime that made it, so no later lifetime of the key restores
+            // it; it stays on this node's storage until the key's state is replaced or the
+            // processor is dropped.
+            warn!(
+                domain = branch.domain.as_str(),
+                processor = self.processor.as_str(),
+                scope = %BranchScope::from(&branch.key),
+                error = %format_args!("{error:#}"),
+                "failed to remove a removed WASM branch's guest state"
+            );
+        }
+    }
+
+    /// The generation of guest state this node's WASM branch runs, or `None` for any other kind
+    /// of processor.
+    pub(super) fn wasm_generation(&self) -> Option<nervix_models::WasmStateGeneration> {
+        let RelayProcessorOperationNode::WasmProcessor {
+            replicated_state, ..
+        } = &self.operation
+        else {
+            return None;
+        };
+        match replicated_state.placement.state {
+            RuntimeState::WasmProcessor { generation, .. } => Some(generation),
+            _ => None,
+        }
     }
 
     pub(super) fn evict_inferencer_state(&mut self) {

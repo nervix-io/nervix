@@ -625,7 +625,6 @@ async fn a_reset_held_past_the_lifecycle_snapshot_interval_leaves_its_unit_takin
                 ),
                 branch_key: alpha.clone(),
                 published: false,
-                reason: WasmStateResetReason::Operator,
             },
             response,
         })

@@ -243,13 +243,13 @@ impl WireValues<'_> {
                 WasmStateResetReason::Guest,
                 WasmStateResetReason::RejectedSnapshot,
             ]);
-            let mut reset = WasmStateReset::publishing(request, scope, reason);
+            let generation = self.wasm_generation();
+            let mut reset = WasmStateReset::publishing(request, scope, reason, generation);
             if self.arbitrary.entropy().flag() {
                 reset.mark_ready();
             }
             Some(WasmStateResetInspection {
                 reset,
-                generation: self.wasm_generation(),
                 readiness: self.arbitrary.entropy().pick([
                     WasmStateResetReadiness::Resetting,
                     WasmStateResetReadiness::AwaitingUsableExecution,

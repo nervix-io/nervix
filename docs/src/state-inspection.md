@@ -195,7 +195,7 @@ The whole read, every unit and page included, runs under the serving node's
 | Inferencer | The record generation each selected branch published | `state` rows only | The declared fields' bytes of each selected branch | The publication cut, the owner incarnations, the committed revision and the selector |
 | Reorderer | A bounded copy of what the branch task held at the end of its last event | Held rows, once per route that holds them | The logical Arrow bytes each route charges against `MAX BATCH SIZE` | Every read branch's lifetime and the events it handled |
 | Correlator | A bounded copy of what the branch task held at the end of its last event | Pending records of both sides | The batches the pending records keep alive, each counted once | As for a reorderer |
-| WASM processor | The unit's committed guest-state lifetimes, latest reset, recoveries and checkpoint samples, and a scratch render of each returned checkpoint | None: `LIMIT` counts branch entries, `branches` counts the selected branches and `rows` is zero | Zero | The committed control revision the read was planned at |
+| WASM processor | The unit's committed guest-state lifetimes and latest reset, the recoveries its schedule and its branches' partition entries record, its checkpoint samples, and a scratch render of each returned checkpoint | None: `LIMIT` counts branch entries, `branches` counts the selected branches and `rows` is zero | Zero | The committed control revision the read was planned at |
 | License | The published licensing policy revision and its committed usage | Rows of its three sections | The sections' bytes | No continuation: one complete page |
 
 Published generations are immutable, so a read of a deduplicator, window, inferencer or

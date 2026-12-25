@@ -259,6 +259,7 @@ async fn a_branch_built_too_late_leaves_its_batch_to_the_keys_present_lifetime()
         acme.clone(),
         ProcessorBranchLifetime::Appeared,
         1,
+        BranchWasmGeneration::Recorded,
         &RetainedStateOpening::OnNodeExecutor,
     )
     .await;

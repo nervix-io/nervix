@@ -362,13 +362,14 @@ mod tests {
             WasmStateResetReason::Guest,
             WasmStateResetReason::RejectedSnapshot,
         ]);
-        let mut reset = WasmStateReset::publishing(arbitrary.execution_reference(), scope, reason);
+        let begun = generation(arbitrary);
+        let mut reset =
+            WasmStateReset::publishing(arbitrary.execution_reference(), scope, reason, begun);
         if arbitrary.entropy().flag() {
             reset.mark_ready();
         }
         WasmStateResetInspection {
             reset,
-            generation: generation(arbitrary),
             readiness: arbitrary.entropy().pick([
                 WasmStateResetReadiness::Resetting,
                 WasmStateResetReadiness::AwaitingUsableExecution,
@@ -430,6 +431,7 @@ mod tests {
             CommandExecutionReference::parse("reset-0004").assured("a literal reference"),
             WasmStateResetScope::Branch(branch),
             WasmStateResetReason::Guest,
+            generation(2),
         );
         reset.mark_ready();
         let checkpoint = WasmCheckpointState {
@@ -452,7 +454,6 @@ mod tests {
                 default_generation: generation(1),
                 reset: Some(WasmStateResetInspection {
                     reset,
-                    generation: generation(2),
                     readiness: WasmStateResetReadiness::AwaitingUsableExecution,
                 }),
                 entries: 3,

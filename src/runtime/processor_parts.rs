@@ -348,7 +348,8 @@ impl ProcessorParts {
         match (&self.held, key) {
             (HeldProcessorParts::Unparametrized(_), _) => Some(self.next_lifetime()),
             (HeldProcessorParts::Parametrized { partition, .. }, Some(key)) => {
-                let entry = partition.current()?.entry(key)?;
+                let view = partition.current()?;
+                let entry = view.entry(key)?;
                 Some(entry.incarnation)
             }
             (HeldProcessorParts::Parametrized { .. }, None) => None,
@@ -410,6 +411,20 @@ impl ProcessorParts {
     }
 }
 
+impl ProcessorParts {
+    /// What the unit's lifecycle records about `branch`'s WASM guest state: the generation its
+    /// running branch of a WASM processor runs, which a replica holds the branch's copies against.
+    /// A branch whose task is changing or was released records none, and nothing is judged
+    /// against it.
+    fn lifecycle_wasm_record(&self, branch: &HeldBranch) -> nervix_models::BranchWasmStates {
+        let mut record = nervix_models::BranchWasmStates::none();
+        if let Some(generation) = branch.slot.live().and_then(|task| task.wasm_generation) {
+            record.begin_generation(self.node.identifier.clone(), generation);
+        }
+        record
+    }
+}
+
 impl BranchLifecycle for ProcessorParts {
     fn version(&self) -> u64 {
         self.revision.current()
@@ -420,6 +435,7 @@ impl BranchLifecycle for ProcessorParts {
         let mut entries = read
             .held(&self.node)
             .map(|branch| BranchSnapshotEntry {
+                wasm: self.lifecycle_wasm_record(&branch),
                 key: branch.key,
                 last_ingestion: branch.last_activity,
                 incarnation: branch.incarnation,

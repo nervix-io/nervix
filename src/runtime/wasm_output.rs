@@ -1614,6 +1614,7 @@ mod tests {
                 &domain,
                 None,
                 1,
+                BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await
@@ -2162,6 +2163,7 @@ mod tests {
                 &domain,
                 None,
                 1,
+                BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await

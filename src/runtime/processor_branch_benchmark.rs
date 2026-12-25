@@ -576,6 +576,7 @@ impl ProcessorBranchFixture {
             None,
             ProcessorBranchLifetime::Appeared,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await

@@ -144,6 +144,7 @@ impl LaneRelays {
                 &self.domain,
                 key_of(tenant),
                 lifetime,
+                crate::runtime::BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await

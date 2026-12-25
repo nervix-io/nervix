@@ -49,6 +49,32 @@ fn guest_writer_bytes(executor: &Executor) -> u64 {
         .assured("two 64 KiB segments beside a bulk chunk validated to fit u32 fit u64")
 }
 
+/// The saves of `captured`, keeping of each branch of each unit only its newest generation. A reset
+/// of one branch keeps the generation it replaced until its own commit ends it, and generations
+/// only move forward, so the newest one is the generation the branch runs.
+fn newest_generation_of_each_branch(
+    mut captured: Vec<CapturedGuestSave>,
+) -> Vec<CapturedGuestSave> {
+    let generation = |save: &CapturedGuestSave| match save.placement.state {
+        RuntimeState::WasmProcessor { generation, .. } => Some(generation),
+        _ => None,
+    };
+    captured.sort_by(|left, right| {
+        left.placement
+            .identifier
+            .cmp(&right.placement.identifier)
+            .then_with(|| left.placement.unit.cmp(&right.placement.unit))
+            .then_with(|| left.branch_fingerprint.cmp(&right.branch_fingerprint))
+            .then_with(|| generation(right).cmp(&generation(left)))
+    });
+    captured.dedup_by(|later, kept| {
+        later.placement.identifier == kept.placement.identifier
+            && later.placement.unit == kept.placement.unit
+            && later.branch_fingerprint == kept.branch_fingerprint
+    });
+    captured
+}
+
 impl SessionServiceImpl {
     /// A save superseded by a scheduled generation never opens its checkpoint payload. Only one
     /// selected save at a time holds a conversion charge, and the descriptor uses the revision
@@ -61,6 +87,7 @@ impl SessionServiceImpl {
         request: &CaptureDomainStateRequest,
     ) -> Result<Vec<CapturedSection>, Report<RemoteOperationFailure>> {
         let local_node = self.inner.consensus.local_node_id();
+        let captured = newest_generation_of_each_branch(captured);
         let mut staged = Vec::new();
         for save in captured {
             nervix_primitives::task::consume_budget().await;
@@ -76,7 +103,7 @@ impl SessionServiceImpl {
             let Some(generations) = unit.wasm_state_generations.as_ref() else {
                 continue;
             };
-            if generations.of_branch(save.branch_fingerprint.as_ref()) != generation {
+            if !generations.admits(generation) {
                 continue;
             }
             let placement = save.placement.clone();

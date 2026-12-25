@@ -184,10 +184,7 @@ pub(in crate::runtime) async fn run_processor_unit(
     let mut look = relays.look();
     let mut next_expiration_scan = Instant::now() + expiration_scan_interval;
     let mut next_lru_snapshot = Instant::now() + runtime_handle.state_snapshot_interval();
-    let mut reset_fence = template
-        .wasm_state_reset
-        .clone()
-        .filter(|reset| reset.phase() == nervix_models::WasmStateResetPhase::Publishing);
+    let mut reset_fence = WasmStateResetFence::of_published(template.wasm_state_reset.as_ref());
     let mut prepared_reset = None::<PreparedWasmStateReset>;
     let mut moves = None::<ProcessorPartitionMoves>;
     // The opening of the branch a waiting batch needs, which goes on beside the unit's reads, its
@@ -1209,9 +1206,8 @@ pub(in crate::runtime) async fn run_processor_unit(
                 )
                 .await;
                 if result.is_ok() {
-                    reset_fence = template.wasm_state_reset.clone().filter(|reset| {
-                        reset.phase() == nervix_models::WasmStateResetPhase::Publishing
-                    });
+                    reset_fence =
+                        WasmStateResetFence::of_published(template.wasm_state_reset.as_ref());
                     look.start_over();
                 }
                 response
@@ -1231,7 +1227,7 @@ pub(in crate::runtime) async fn run_processor_unit(
             ProcessorNodeCommand::ApplyWasmStateReset { reset, response } => {
                 match reset.phase() {
                     nervix_models::WasmStateResetPhase::Publishing => {
-                        reset_fence = Some(reset.clone());
+                        reset_fence = WasmStateResetFence::of_published(Some(&reset));
                         let reset_context = ProcessorWasmStateResetContext::new(
                             &runtime_handle,
                             &domain,

@@ -6,7 +6,9 @@
 //! benchmark operations instead of Nervix runtime carriers, placements or stores.
 
 use nervix_interconnect::BranchCheckpointCursor;
-use nervix_models::{ClusterNodeName, DomainName, DomainNodeRef, ModelKind, ModelName, Timestamp};
+use nervix_models::{
+    BranchWasmStates, ClusterNodeName, DomainName, DomainNodeRef, ModelKind, ModelName, Timestamp,
+};
 use nervix_primitives::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use super::{
@@ -152,6 +154,7 @@ impl StateReplicationBenchmark {
                 key: Some(key),
                 last_ingestion: Timestamp::from_unix_nanos(1),
                 incarnation: 1,
+                wasm: BranchWasmStates::none(),
             });
         }
         let lifecycle = PersistedRuntimeStateEntry {
@@ -217,14 +220,14 @@ impl StateReplicationBenchmark {
     }
 
     /// Decide, for each branch checkpoint of the deduplicator, whether this replica's branch
-    /// lifecycle names its branch, as installing each of those checkpoints does. Returns how many
-    /// it names.
+    /// lifecycle holds its branch's state, as installing each of those checkpoints does. Returns how
+    /// many it holds.
     pub fn check_every_branch_checkpoint(&self) -> usize {
         let mut named = 0_usize;
         for placement in &self.branch_checkpoints {
             let current = self
                 .lifecycle
-                .names(placement.branch_key.as_ref())
+                .holds(placement)
                 .assured("the benchmark branch lifecycle decodes");
             if current {
                 named = named
@@ -393,6 +396,7 @@ impl ReplicaCatchUpBenchmark {
                 key: Some(key),
                 last_ingestion: Timestamp::from_unix_nanos(1),
                 incarnation: 1,
+                wasm: BranchWasmStates::none(),
             });
         }
         let lifecycle_snapshot = PersistedRuntimeStateEntry {

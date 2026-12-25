@@ -702,6 +702,7 @@ impl Runtime {
         };
         let dispatcher = self.inner.remote_dispatcher.load_full();
         let local = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
+        let mut current = Vec::new();
         for state in self.inner.replicated_wasm_processor_states.iter() {
             let placement = &state.placement;
             if &placement.domain != domain
@@ -712,7 +713,6 @@ impl Runtime {
             {
                 continue;
             }
-            let branch = placement.branch_key.as_ref().map(BranchKey::fingerprint);
             let Some(generations) = scheduled
                 .units
                 .get(&placement.unit)
@@ -720,10 +720,31 @@ impl Runtime {
             else {
                 continue;
             };
-            if generations.of_branch(branch.as_ref()) != state.generation() {
+            if !generations.admits(state.generation()) {
                 continue;
             }
-            visit(placement.unit, &state);
+            current.push(state.value().clone());
+        }
+        // A reset of one branch holds the generation it replaces until its own commit ends it.
+        // Generations only move forward, so the newest one of each branch is the one it runs.
+        current.sort_by(|left, right| {
+            left.placement
+                .unit
+                .cmp(&right.placement.unit)
+                .then_with(|| {
+                    BranchKey::canonical_order(
+                        &left.placement.branch_key,
+                        &right.placement.branch_key,
+                    )
+                })
+                .then_with(|| right.generation().cmp(&left.generation()))
+        });
+        current.dedup_by(|later, kept| {
+            later.placement.unit == kept.placement.unit
+                && later.placement.branch_key == kept.placement.branch_key
+        });
+        for state in &current {
+            visit(state.placement.unit, state);
         }
     }
 

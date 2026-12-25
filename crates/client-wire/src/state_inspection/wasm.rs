@@ -211,7 +211,7 @@ fn encode_reset<'fbb>(
             scope: Some(scope.value),
             phase: Some(reset.reset.phase().into()),
             reason: Some(reset.reset.reason().into()),
-            generation: u64::from(reset.generation),
+            generation: u64::from(reset.generation()),
             readiness: Some(reset.readiness.into()),
         },
     ))
@@ -232,14 +232,13 @@ fn decode_reset(
         Report::new(error).change_context(invalid_generation("WasmResetFacts.generation"))
     })?;
     let readiness = decoder.required_enumeration("WasmResetFacts.readiness", reset.readiness())?;
-    let mut decoded = WasmStateReset::publishing(request, scope, reason);
+    let mut decoded = WasmStateReset::publishing(request, scope, reason, generation);
     match phase {
         WasmStateResetPhase::Publishing => {}
         WasmStateResetPhase::Ready => decoded.mark_ready(),
     }
     Ok(WasmStateResetInspection {
         reset: decoded,
-        generation,
         readiness,
     })
 }
@@ -702,7 +701,7 @@ pub fn wasm_unit_summary_lines(state: &WasmUnitStateInspection) -> Vec<String> {
             "state reset: {}, {}, generation {}",
             reset.reset.phase().as_ref(),
             reset.reset.scope().kind(),
-            reset.generation
+            reset.generation()
         ));
         lines.push(format!(
             "state reset reason: {}",
@@ -940,7 +939,7 @@ impl Serialize for ResetJson<'_> {
         output.serialize_entry("scope", &ScopeJson(reset.reset.scope()))?;
         output.serialize_entry("phase", reset_phase_name(reset.reset.phase()))?;
         output.serialize_entry("reason", reset_reason_name(reset.reset.reason()))?;
-        output.serialize_entry("generation", &reset.generation)?;
+        output.serialize_entry("generation", &reset.generation())?;
         output.serialize_entry("readiness", reset_readiness_name(reset.readiness))?;
         output.end()
     }

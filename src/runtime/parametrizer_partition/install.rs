@@ -113,9 +113,10 @@ impl Runtime {
                 key,
                 last_ingestion,
                 incarnation,
+                wasm,
             } in entries
             {
-                owner.restore_entry(key, last_ingestion, incarnation);
+                owner.restore_entry(key, last_ingestion, incarnation, wasm);
             }
             owner.registry.set_version(version);
             owner.table.version = version;
@@ -128,12 +129,13 @@ impl Runtime {
                 key,
                 last_ingestion,
                 incarnation,
+                wasm,
             } in restored
                 .branches()
                 .change_context(BranchOwnershipError::Restore)?
             {
                 let key = key.ok_or_else(|| Report::new(BranchOwnershipError::Restore))?;
-                owner.restore_entry(key, last_ingestion, incarnation);
+                owner.restore_entry(key, last_ingestion, incarnation, wasm);
             }
             owner.registry.set_version(lsm);
             owner.table.version = lsm;
@@ -209,6 +211,21 @@ impl Runtime {
             };
             let ttl = parse_duration_text(&declaration.ttl)
                 .change_context(BranchOwnershipError::InvalidTtl)?;
+            // The WASM processors this parametrizer divides; a branch's record of any other one
+            // belongs to a processor that left the schedule.
+            let wasm_processors = revision
+                .nodes
+                .values()
+                .filter(|divided| {
+                    divided.identity.kind == ModelKind::WasmProcessor
+                        && divided
+                            .resolved_parametrization
+                            .as_ref()
+                            .and_then(|parametrization| parametrization.parametrizer())
+                            == Some(&declaration.name)
+                })
+                .map(|divided| divided.identifier.clone())
+                .collect::<BTreeSet<_>>();
             let epoch = match revision.partition_epochs.get(&declaration.name) {
                 Some(epoch) => epoch.number,
                 None => PartitionEpochNumber::FIRST,
@@ -259,6 +276,7 @@ impl Runtime {
                         current.limit = limit;
                         current.ttl = ttl;
                         current.limit_needs_trim = true;
+                        current.forget_wasm_records_except(&wasm_processors);
                         // An ingress node can keep using an existing branch without another
                         // place request. Keep its publication subscription across a revision
                         // that leaves this owner in place.
@@ -281,7 +299,9 @@ impl Runtime {
                             // checkpoint. Carry its current lifetime and origin metadata into
                             // the new owner on this node, including the LRU order.
                             retained = Some((
-                                current.registry.snapshot_entries(),
+                                current
+                                    .registry
+                                    .snapshot_entries_with(nervix_models::BranchWasmStates::clone),
                                 current.registry.version(),
                             ));
                         }
@@ -315,7 +335,10 @@ impl Runtime {
                     }
                 }
                 let owner = if node.unit_executes_on(unit, local_node_id) {
-                    Some(self.build_partition_owner(node, &subject, limit, ttl, &peers, retained)?)
+                    let mut owner =
+                        self.build_partition_owner(node, &subject, limit, ttl, &peers, retained)?;
+                    owner.forget_wasm_records_except(&wasm_processors);
+                    Some(owner)
                 } else {
                     None
                 };

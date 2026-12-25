@@ -332,7 +332,7 @@ async fn encode_lifecycle(
     for branch in &branches {
         cooperative.item().await;
         footprint
-            .add(&branch.key)
+            .add(branch)
             .ok_or_else(|| Report::new(BranchLruSnapshotError::Encode { entries }))?;
     }
     let working = saving_bytes(&footprint, &branches)?;

@@ -125,6 +125,7 @@ impl FollowedDecisions {
                 branch.clone(),
                 ProcessorBranchLifetime::Appeared,
                 decision.incarnation,
+                BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await;

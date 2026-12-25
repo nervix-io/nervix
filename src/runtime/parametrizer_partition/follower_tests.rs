@@ -392,9 +392,10 @@ impl OwnerAndFollower {
             key,
             last_ingestion,
             incarnation,
+            wasm,
         } in checkpoint.entries
         {
-            owner.restore_entry(key, last_ingestion, incarnation);
+            owner.restore_entry(key, last_ingestion, incarnation, wasm);
         }
         owner.registry.set_version(checkpoint.version);
         owner.table.version = checkpoint.version;

@@ -257,6 +257,7 @@ impl DeduplicatorUnit {
             key.clone(),
             ProcessorBranchLifetime::Restored,
             incarnation,
+            BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await

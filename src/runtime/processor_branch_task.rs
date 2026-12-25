@@ -24,7 +24,7 @@
 use error_stack::ResultExt as _;
 use nervix_branches::ClaimOrigin;
 use nervix_execution::CapacityWaits;
-use nervix_models::DiscardedWorkKind;
+use nervix_models::{DiscardedWorkKind, WasmStateGeneration};
 
 use super::{
     capacity_attempt::{CapacityAttempt, DetachedAttempt},
@@ -42,7 +42,7 @@ use super::{
     },
     processor_wasm_state_reset::{
         AfterPreparation, CommitStart, PreparationAsked, ProcessorWasmStateResetContext,
-        abort_processor_wasm_state_reset, complete_processor_wasm_state_reset,
+        WasmStateResetFence, abort_processor_wasm_state_reset, complete_processor_wasm_state_reset,
     },
     relay_branch_readers::RelayBranchReaders,
     relay_interaction::{RELAY_INTERACTION_COMMAND_CAPACITY, wait_for_shutdown},
@@ -154,6 +154,9 @@ pub(super) struct ProcessorBranchTask {
     /// The copy a restore continued the branch from, when the partition's list of branches decides
     /// whether the branch keeps the rows of that copy.
     pub(super) continued_copy: Option<ContinuedCopy>,
+    /// The generation of guest state a WASM branch runs, which its unit's lifecycle lists for the
+    /// branch. `None` for any other kind of processor.
+    pub(super) wasm_generation: Option<WasmStateGeneration>,
     /// Where the branch's unit claimed its state from, when the branch came here with one key's
     /// claim. A branch the unit restored or began itself has none.
     pub(super) claimed: Option<ClaimOrigin>,
@@ -217,6 +220,7 @@ impl ProcessorBranchTask {
             delivery_lifetime: CancellationToken::new(),
             task: nervix_primitives::sync::blocking::Mutex::new(task.map(AbortOnDropHandle::new)),
             continued_copy: None,
+            wasm_generation: None,
             claimed: None,
         }
     }
@@ -756,6 +760,7 @@ pub(super) async fn spawn_processor_branch_task(
     pending_materialized: VecDeque<PendingMaterializedBatch>,
     lifetime: ProcessorBranchLifetime,
     incarnation: u64,
+    wasm_generation: BranchWasmGeneration,
 ) -> error_stack::Result<ProcessorBranchTask, ProcessorBranchTaskError> {
     // A WASM reset's rebuilds build branches whose guest their task instantiates later, so a build
     // here waits for no capacity in the unit's loop; the opening of a waiting batch's branch and a
@@ -766,6 +771,7 @@ pub(super) async fn spawn_processor_branch_task(
         key,
         lifetime,
         incarnation,
+        wasm_generation,
         &RetainedStateOpening::OnNodeExecutor,
     )
     .await?;
@@ -815,6 +821,7 @@ impl PreparedProcessorBranch {
         key: Option<BranchKey>,
         lifetime: ProcessorBranchLifetime,
         incarnation: u64,
+        wasm_generation: BranchWasmGeneration,
         opening: &RetainedStateOpening,
     ) -> error_stack::Result<Self, ProcessorBranchTaskError> {
         let published_template = if matches!(lifetime, ProcessorBranchLifetime::Appeared) {
@@ -842,6 +849,7 @@ impl PreparedProcessorBranch {
                 &context.domain,
                 key,
                 incarnation,
+                wasm_generation,
                 opening,
             )
             .await
@@ -895,8 +903,10 @@ impl PreparedProcessorBranch {
             claimed,
         } = self;
         let processor = branch.owner.node.identifier.clone();
+        let mut wasm_generation = None;
         if let Some(node) = branch.processors.get_mut(&processor) {
             node.pending_materialized = pending_materialized;
+            wasm_generation = node.wasm_generation();
         }
         let (command_tx, command_rx) = mpsc::channel(BRANCH_COMMAND_CAPACITY);
         let (snapshot_shutdown_tx, _) = watch::channel(false);
@@ -940,6 +950,7 @@ impl PreparedProcessorBranch {
             delivery_lifetime,
             task: nervix_primitives::sync::blocking::Mutex::new(Some(AbortOnDropHandle::new(task))),
             continued_copy: awaited_listing.map(ContinuedCopy::HeldRows),
+            wasm_generation,
             claimed,
         }
     }
@@ -1397,23 +1408,11 @@ async fn run_processor_branch_task(
                      retirement",
                     node.retire_evicted_state(&branch.runtime)
                 );
-                let retired = nervix_primitives::expect_lint!(
+                nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
                     "the removed branch and its guest have ended before its guest state ends",
-                    node.retire_removed_wasm_state(&branch.runtime)
+                    node.retire_removed_wasm_state(&branch)
                 );
-                if let Err(error) = retired {
-                    // The save names the lifetime that made it, so no later lifetime of the key
-                    // restores it; it stays on this node's storage until the key's state is
-                    // replaced or the processor is dropped.
-                    warn!(
-                        domain = domain.as_str(),
-                        processor = processor.as_str(),
-                        scope = %BranchScope::from(&branch.key),
-                        error = %format_args!("{error:#}"),
-                        "failed to remove a removed WASM branch's guest state"
-                    );
-                }
             }
         }
         Some(ProcessorBranchStopMode::Handoff(response)) => {

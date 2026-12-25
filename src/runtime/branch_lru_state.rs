@@ -21,7 +21,10 @@ use arch_into::ArchInto as _;
 use error_stack::{Report, ResultExt as _};
 use meticulous::ResultExt as _;
 use nervix_execution::Cancellation;
-use nervix_models::{RemoteRuntimeElementValue, RemoteRuntimeField, RemoteRuntimeValue, Timestamp};
+use nervix_models::{
+    BranchWasmState, BranchWasmStates, ModelName, RemoteRuntimeElementValue, RemoteRuntimeField,
+    RemoteRuntimeValue, Timestamp,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use thiserror::Error;
 
@@ -31,13 +34,17 @@ use super::{
         CancellableEntry, CancellableIterator, IteratorAsVec, scratch_bytes,
     },
 };
-use crate::runtime_schema::alignment_padding;
+use crate::runtime_schema::{RemoteFootprint, alignment_padding};
 
 #[derive(Debug, Clone, Archive, RkyvSerialize, RkyvDeserialize)]
 struct BranchLruSnapshotEntry {
     key: nervix_models::RemoteBranchKey,
     last_ingestion_unix_nanos: i64,
     incarnation: u64,
+    /// What the lifetime records about WASM guest state, which the lifecycle's owner keeps with
+    /// the lifetime: a partition's per-processor generations and recovery budgets, or the
+    /// generation a WASM unit's branch runs.
+    wasm: BranchWasmStates,
 }
 
 impl From<&BranchSnapshotEntry<Option<BranchKey>>> for BranchLruSnapshotEntry {
@@ -46,6 +53,7 @@ impl From<&BranchSnapshotEntry<Option<BranchKey>>> for BranchLruSnapshotEntry {
             key: BranchKey::to_remote_key(&branch.key),
             last_ingestion_unix_nanos: branch.last_ingestion.unix_nanos(),
             incarnation: branch.incarnation,
+            wasm: branch.wasm.clone(),
         }
     }
 }
@@ -100,6 +108,10 @@ pub(super) fn write_branch_lru_snapshot(
             key: BranchKey::to_remote_key(&key),
             last_ingestion_unix_nanos: entry.last_ingestion.unix_nanos(),
             incarnation: entry.incarnation,
+            // A restored lifecycle starts every branch in its processors' every-branch generation
+            // with an unspent budget, as the restored schedule does; an empty record also needs no
+            // scratch beyond the key's.
+            wasm: BranchWasmStates::none(),
         }
     });
     stream_branch_lru_snapshot(entries, nested, writer, cancellation)
@@ -155,14 +167,21 @@ pub(super) struct LifecycleFootprint {
 }
 
 impl LifecycleFootprint {
-    /// Counts one more branch, of the key `key`. Nothing when what the lifecycle takes does not fit
-    /// a `u64`.
-    pub(super) fn add(&mut self, key: &Option<BranchKey>) -> Option<()> {
-        let key = BranchKey::remote_footprint(key)?;
+    /// Counts one more branch: its key and its WASM record. Nothing when what the lifecycle takes
+    /// does not fit a `u64`.
+    pub(super) fn add(&mut self, branch: &BranchSnapshotEntry<Option<BranchKey>>) -> Option<()> {
+        let key = BranchKey::remote_footprint(&branch.key)?;
+        let wasm = wasm_record_footprint(&branch.wasm)?;
         self.branches = self.branches.checked_add(1)?;
-        self.archived = self.archived.checked_add(key.archived)?;
-        self.nested = self.nested.max(key.resolvers);
-        self.converted = self.converted.max(key.heap.checked_add(key.growing)?);
+        self.archived = self
+            .archived
+            .checked_add(key.archived)?
+            .checked_add(wasm.archived)?;
+        // The entry archives its key and then its record, each with the scratch of its own.
+        self.nested = self.nested.max(key.resolvers).max(wasm.resolvers);
+        // The converted branch holds its remote key and its copy of the record at once.
+        let converted = key.heap.checked_add(key.growing)?.checked_add(wasm.heap)?;
+        self.converted = self.converted.max(converted);
         Some(())
     }
 
@@ -220,6 +239,100 @@ impl LifecycleFootprint {
         );
         Ok(payload)
     }
+}
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "rkyv 0.8 archives an ordered map as a B-tree of five entries in a node, its \
+                  DEFAULT_ENTRIES_PER_NODE"
+    )
+)]
+const ARCHIVED_BTREE_NODE_ENTRIES: usize = 5;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "an inner node of rkyv 0.8's archived B-tree points to one more child than its \
+                  entries"
+    )
+)]
+const ARCHIVED_BTREE_NODE_CHILDREN: usize = ARCHIVED_BTREE_NODE_ENTRIES + 1;
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "a node of rkyv 0.8's archived B-tree lays out its kind, its keys and values, \
+                  its count or children in that order, each field at most one alignment short of \
+                  the next, the node rounded to its alignment, and the node starts behind one more"
+    )
+)]
+const ARCHIVED_BTREE_NODE_PADDINGS: usize = 5;
+
+/// One node of rkyv's archived B-tree of a branch's WASM record, at most, behind the padding that
+/// aligns it: the node's kind, its keys and values, and both its count, which a leaf holds, and its
+/// children, which an inner node points to.
+fn archived_wasm_node_bytes() -> Option<usize> {
+    type Key = rkyv::Archived<ModelName>;
+    type Value = rkyv::Archived<BranchWasmState>;
+    type Count = rkyv::primitive::ArchivedUsize;
+    type Child = rkyv::RawRelPtr;
+    let padding = alignment_padding::<Key>()
+        .max(alignment_padding::<Value>())
+        .max(alignment_padding::<Count>())
+        .max(alignment_padding::<Child>());
+    let entries = ARCHIVED_BTREE_NODE_ENTRIES
+        .checked_mul(size_of::<Key>().checked_add(size_of::<Value>())?)?;
+    let children = ARCHIVED_BTREE_NODE_CHILDREN.checked_mul(size_of::<Child>())?;
+    size_of::<u8>()
+        .checked_add(entries)?
+        .checked_add(size_of::<Count>())?
+        .checked_add(children)?
+        .checked_add(ARCHIVED_BTREE_NODE_PADDINGS.checked_mul(padding)?)
+}
+
+/// What a branch's WASM record takes beyond its archived entry, at most.
+///
+/// Archived: rkyv writes at most one B-tree node for each processor the record names, each behind
+/// the padding that aligns it, and the text of each processor's name and of each recovery request.
+/// Resolvers: while the tree is written, rkyv keeps one open node of borrowed entries for each level
+/// above the leaves, fewer levels than processors. Heap: the copy of the record the converted entry
+/// holds, the ordered map and each recovery request's text; a name's copy shares its text.
+fn wasm_record_footprint(record: &BranchWasmStates) -> Option<RemoteFootprint> {
+    type OpenNode<'a> = rkyv::util::InlineVec<
+        (&'a ModelName, &'a BranchWasmState, Option<usize>),
+        ARCHIVED_BTREE_NODE_ENTRIES,
+    >;
+    let processors = record.iter().count();
+    if processors == 0 {
+        return Some(RemoteFootprint::default());
+    }
+    let node = archived_wasm_node_bytes()?;
+    let mut archived: u64 = processors.checked_mul(node)?.arch_into();
+    let resolvers: u64 = processors
+        .checked_mul(size_of::<OpenNode<'_>>())?
+        .checked_add(alignment_padding::<OpenNode<'_>>())?
+        .arch_into();
+    let mut heap =
+        crate::std_collection_memory::btree_map_bytes::<ModelName, BranchWasmState>(processors)?;
+    for (processor, state) in record.iter() {
+        let name: u64 = processor.as_str().len().arch_into();
+        archived = archived.checked_add(name)?;
+        if let Some(attempt) = state.recovery.attempt() {
+            let request: u64 = attempt.request().as_str().len().arch_into();
+            archived = archived.checked_add(request)?;
+            heap = heap.checked_add(request)?;
+        }
+    }
+    Some(RemoteFootprint {
+        heap,
+        archived,
+        resolvers,
+        growing: 0,
+    })
 }
 
 fn field_scratch(fields: &[RemoteRuntimeField]) -> Option<usize> {
@@ -330,10 +443,13 @@ impl ArchivedBranchLruSnapshotEntry {
         }
         let key = BranchKey::from_remote_key(self.stored_key()?)
             .change_context(BranchLruSnapshotError::BranchKey { entry: index })?;
+        let wasm = rkyv::deserialize::<BranchWasmStates, rkyv::rancor::Error>(&self.wasm)
+            .map_err(|error| Report::new(BranchLruSnapshotError::Decode).attach_printable(error))?;
         Ok(BranchSnapshotEntry {
             key,
             last_ingestion: self.last_ingestion(),
             incarnation,
+            wasm,
         })
     }
 
@@ -465,11 +581,12 @@ fn assert_same_entries(
         assert_eq!(key_bits(&restored.key), key_bits(&expected.key));
         assert_eq!(restored.last_ingestion, expected.last_ingestion);
         assert_eq!(restored.incarnation, expected.incarnation);
+        assert_eq!(restored.wasm, expected.wasm);
     }
 }
 
 /// A generated lifecycle snapshot stores through `stored`, the checkpoint envelope a node keeps it
-/// in, and restores every branch's typed key, last activity and incarnation in order.
+/// in, and restores every branch's typed key, last activity, incarnation and WASM record in order.
 #[cfg(test)]
 pub(in crate::runtime) fn assert_generated_lifecycle_survives(
     arbitrary: &mut nervix_arbitrary::Arbitrary<'_>,
@@ -481,6 +598,7 @@ pub(in crate::runtime) fn assert_generated_lifecycle_survives(
         key: BranchKey::generated_scope(arbitrary),
         last_ingestion: arbitrary.timestamp(),
         incarnation: arbitrary.positive_u64().get(),
+        wasm: arbitrary.branch_wasm_states(),
     });
     let payload =
         encode_branch_lru_snapshot(&entries).assured("a bounded generated lifecycle encodes");
@@ -501,7 +619,7 @@ fn footprint_of(entries: &[BranchSnapshotEntry<Option<BranchKey>>]) -> Lifecycle
     let mut footprint = LifecycleFootprint::default();
     for entry in entries {
         footprint
-            .add(&entry.key)
+            .add(entry)
             .assured("a bounded lifecycle is counted");
     }
     footprint
@@ -572,6 +690,7 @@ mod tests {
             key: None,
             last_ingestion: Timestamp::from_unix_nanos(42),
             incarnation: 7,
+            wasm: BranchWasmStates::none(),
         }];
         let encoded = encode_branch_lru_snapshot(&entries)
             .expect("a current lifecycle snapshot should encode");
@@ -590,6 +709,7 @@ mod tests {
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 last_ingestion_unix_nanos: 42,
                 incarnation: 0,
+                wasm: BranchWasmStates::none(),
             }],
         };
         let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)
@@ -608,14 +728,47 @@ mod tests {
         aligned
     }
 
-    /// Lifecycles of the shapes a unit stores: none, the unparametrized branch alone, and many
+    /// The WASM record of a branch that `processors` WASM processors with long names reset on
+    /// their own, each with a recovery attempt whose request has a long reference.
+    fn wasm_record(processors: u64) -> BranchWasmStates {
+        let mut record = BranchWasmStates::none();
+        for index in 0..processors {
+            let processor = ModelName::from(
+                &nervix_models::WasmProcessorName::parse(&format!(
+                    "a_guest_with_a_long_name_{index}"
+                ))
+                .assured("a literal processor name parses"),
+            );
+            let generation = nervix_models::WasmStateGeneration::try_from(index + 2)
+                .assured("a positive test generation");
+            record.begin_generation(processor.clone(), generation);
+            let request = nervix_models::CommandExecutionReference::parse(format!(
+                "a-recovery-request-with-a-long-reference-{index}"
+            ))
+            .assured("a literal reference parses");
+            let admission = record.recovery_of(processor).admit(
+                generation,
+                nervix_models::WasmSavedStateRejection::ApplicationState,
+                request,
+            );
+            assert!(matches!(
+                admission,
+                nervix_models::WasmStateRecoveryAdmission::Admitted(_)
+            ));
+        }
+        record
+    }
+
+    /// Lifecycles of the shapes a unit stores: none, the unparametrized branch alone, many
     /// branches with a short key, a key past the archive's inline text and a key of several fields
-    /// with a list.
+    /// with a list, and branches whose WASM records name from one to more processors than one node
+    /// of the archived tree holds.
     fn lifecycles() -> Vec<Vec<BranchSnapshotEntry<Option<BranchKey>>>> {
         let branch = |index: u64, key| BranchSnapshotEntry {
             key,
             last_ingestion: Timestamp::from_unix_nanos(42),
             incarnation: index + 1,
+            wasm: BranchWasmStates::none(),
         };
         let text = |name: &str, value: String| {
             (
@@ -651,6 +804,15 @@ mod tests {
                 .collect(),
             (0..300)
                 .map(|index| branch(index, Some(wide(index))))
+                .collect(),
+            (0..300)
+                .map(|index| {
+                    let tenant = format!("a tenant with a long name {index}");
+                    BranchSnapshotEntry {
+                        wasm: wasm_record(index % 13 + 1),
+                        ..branch(index, super::super::string_branch_key("tenant", &tenant))
+                    }
+                })
                 .collect(),
         ]
     }
@@ -692,16 +854,19 @@ mod tests {
                 key: super::super::string_branch_key("tenant", "beta"),
                 last_ingestion: Timestamp::from_unix_nanos(7),
                 incarnation: 3,
+                wasm: BranchWasmStates::none(),
             },
             BranchSnapshotEntry {
                 key: None,
                 last_ingestion: Timestamp::from_unix_nanos(5),
                 incarnation: 1,
+                wasm: BranchWasmStates::none(),
             },
             BranchSnapshotEntry {
                 key: super::super::string_branch_key("tenant", "alpha"),
                 last_ingestion: Timestamp::from_unix_nanos(9),
                 incarnation: 8,
+                wasm: BranchWasmStates::none(),
             },
         ];
         let payload = encode_branch_lru_snapshot(&entries).assured("a current lifecycle encodes");
@@ -747,6 +912,7 @@ mod tests {
                 key: nervix_models::RemoteBranchKey::Unparametrized,
                 last_ingestion_unix_nanos: 42,
                 incarnation: 0,
+                wasm: BranchWasmStates::none(),
             }],
         };
         let zero = rkyv::to_bytes::<rkyv::rancor::Error>(&zero)
@@ -757,6 +923,7 @@ mod tests {
                 key: nervix_models::RemoteBranchKey::Direct((Vec::new()).into()),
                 last_ingestion_unix_nanos: 0,
                 incarnation: 1,
+                wasm: BranchWasmStates::none(),
             }],
         };
         let empty_key = rkyv::to_bytes::<rkyv::rancor::Error>(&empty_key)
@@ -775,6 +942,7 @@ mod tests {
                 ),
                 last_ingestion_unix_nanos: 0,
                 incarnation: 1,
+                wasm: BranchWasmStates::none(),
             }],
         };
         let unordered_key = rkyv::to_bytes::<rkyv::rancor::Error>(&unordered_key)
@@ -829,6 +997,7 @@ mod tests {
                 key: nervix_models::RemoteBranchKey::Direct((Vec::new()).into()),
                 last_ingestion_unix_nanos: 0,
                 incarnation: 1,
+                wasm: BranchWasmStates::none(),
             }],
         };
         let payload = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)

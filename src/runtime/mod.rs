@@ -347,6 +347,7 @@ mod node_settings;
 mod observability;
 mod ownership_handoff_error;
 mod parametrizer_partition;
+pub(crate) use parametrizer_partition::BranchWasmLifetime;
 mod partition_claims;
 mod partition_holdings;
 mod partition_retirement;
@@ -706,8 +707,9 @@ use processor_state_inspection::{
     RouteFlush, SelectedStateBranches, answer_branch_state,
 };
 use processor_template::{
-    MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
-    RetainedStateOpening, wasm_guest_call_schemas, wasm_instance_next_deadline,
+    BranchWasmGeneration, MaterializedDependencyResolution, ProcessorInputFilterKind,
+    ProcessorTemplateError, RetainedStateOpening, wasm_guest_call_schemas,
+    wasm_instance_next_deadline,
 };
 use processors::{
     BranchTemplate, CompiledCorrelatorOutputProgram, CompiledCorrelatorWhereProgram,

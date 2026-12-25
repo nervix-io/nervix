@@ -1693,8 +1693,7 @@ impl Runtime {
                         identifier: unit.entity.node.identifier,
                     }));
                 };
-                let branch = branch_key.as_ref().map(BranchKey::fingerprint);
-                let Some(state) = assignment.identity.state_of(state, branch.as_ref()) else {
+                let Some(state) = assignment.identity.state_of(state) else {
                     return Err(Report::new(StateIdentityError::GuestGeneration {
                         domain: unit.entity.domain,
                         kind: unit.entity.node.kind,
@@ -1720,6 +1719,137 @@ impl Runtime {
             kind: unit.entity.node.kind,
             identifier: unit.entity.node.identifier,
             unit: unit.unit,
+            branch_key,
+        })
+    }
+
+    /// The placement of `processor`'s guest state for the branch of `branch_key` in `unit`, in the
+    /// generation the branch runs: the one it started of its own, `own`, while the unit's
+    /// generations still admit it, and every branch's otherwise. It is placed in the history of the
+    /// unit's committed owner, as [`Self::owner_state_placement_for_unit`] places other state.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a branch's creation, restore or reset resolves one unit's published guest \
+                      state identity"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the typed model-name conversion")
+    )]
+    pub(in crate::runtime) fn owner_wasm_state_placement_for_branch(
+        &self,
+        domain: &DomainName,
+        processor: impl Into<ModelName>,
+        unit: nervix_models::Unit,
+        branch_key: Option<BranchKey>,
+        own: Option<nervix_models::WasmStateGeneration>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        self.place_wasm_branch_state(
+            domain,
+            processor.into(),
+            unit,
+            UnitHistory::CommittedOwner,
+            branch_key,
+            own,
+        )
+    }
+
+    /// The placement [`Self::owner_wasm_state_placement_for_branch`] names, in the history in which
+    /// this node's own run of `unit` forms its state, as
+    /// [`Self::run_state_placement_for_unit`] places other state.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a running unit resolves its own published guest state identity as it begins \
+                      or resets a branch"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies the typed model-name conversion")
+    )]
+    pub(in crate::runtime) fn run_wasm_state_placement_for_branch(
+        &self,
+        domain: &DomainName,
+        processor: impl Into<ModelName>,
+        unit: nervix_models::Unit,
+        branch_key: Option<BranchKey>,
+        own: Option<nervix_models::WasmStateGeneration>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        self.place_wasm_branch_state(
+            domain,
+            processor.into(),
+            unit,
+            UnitHistory::LocalRun,
+            branch_key,
+            own,
+        )
+    }
+
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "a branch's creation, restore or reset resolves one unit's published guest \
+                      state identity"
+        )
+    )]
+    fn place_wasm_branch_state(
+        &self,
+        domain: &DomainName,
+        identifier: ModelName,
+        unit: nervix_models::Unit,
+        history: UnitHistory,
+        branch_key: Option<BranchKey>,
+        own: Option<nervix_models::WasmStateGeneration>,
+    ) -> error_stack::Result<RuntimeStatePlacement, StateIdentityError> {
+        let kind = ModelKind::WasmProcessor;
+        let node = DomainNodeUnitRef::new(
+            DomainNodeRef::node_in(domain.clone(), kind, identifier.clone()),
+            unit,
+        );
+        let assignment = self
+            .inner
+            .state_replication_routing
+            .assignment_for_unit(&node)
+            .and_then(|slot| slot.load_full());
+        let Some(assignment) = assignment else {
+            return Err(Report::new(StateIdentityError::SchemaFingerprint {
+                domain: domain.clone(),
+                kind,
+                identifier,
+            }));
+        };
+        let Some(generations) = assignment.identity.wasm_state_generations.as_ref() else {
+            return Err(Report::new(StateIdentityError::GuestGeneration {
+                domain: domain.clone(),
+                kind,
+                identifier,
+            }));
+        };
+        if !cfg!(test) && assignment.checkpoint_lineage.raft_index() == 0 {
+            return Err(Report::new(StateIdentityError::CheckpointLineage {
+                domain: domain.clone(),
+                kind,
+                identifier,
+            }));
+        }
+        let checkpoint_lineage =
+            self.checkpoint_lineage_for_unit(&node, history, assignment.checkpoint_lineage);
+        Ok(RuntimeStatePlacement {
+            checkpoint_lineage,
+            domain: domain.clone(),
+            state: RuntimeState::WasmProcessor {
+                schema: assignment.identity.schema_fingerprint,
+                generation: generations.of_branch(own),
+            },
+            kind,
+            identifier,
+            unit,
             branch_key,
         })
     }

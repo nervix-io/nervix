@@ -45,6 +45,7 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
         key: BranchKey::to_remote_key(&Some(key)),
         incarnation,
         draining: false,
+        wasm: nervix_models::BranchWasmStates::none(),
     };
     let old = BranchTableView::replace_from_wire(lost_owner, 100, vec![entry(tenant("old"), 100)])
         .expect("valid old owner's table");
@@ -394,5 +395,153 @@ fn a_moving_key_is_held_while_any_view_of_either_partition_count_holds_it() {
         holds_incarnation(&tenant("beta"), 1),
         Some(false),
         "a view holding another incarnation does not hold this one"
+    );
+}
+
+fn wasm_processor(name: &str) -> ModelName {
+    ModelName::from(&nervix_models::WasmProcessorName::parse(name).expect("valid processor"))
+}
+
+fn wasm_generation(value: u64) -> WasmStateGeneration {
+    WasmStateGeneration::try_from(value).expect("a positive generation")
+}
+
+/// What a lifetime records about WASM guest state belongs to that lifetime: the owner changes it
+/// only for the lifetime it holds, publishes each change as a `Record` decision a follower's view
+/// applies, saves it with its registry, and a returning key starts without it.
+#[test]
+fn a_lifetimes_wasm_record_changes_only_for_that_lifetime_and_ends_with_it() {
+    let mut owner = ParametrizerPartition::new(
+        subject(),
+        NonZeroUsize::new(4).expect("positive limit"),
+        std::time::Duration::from_secs(60),
+        Vec::new(),
+        BranchRegistry::new(),
+        nervix_models::CheckpointLineage::new(1).into(),
+    );
+    let guest = wasm_processor("guest");
+    let a = tenant("A");
+    let created = owner.place(a.clone(), at(1));
+    let view = BranchTableView::default()
+        .apply(
+            &created
+                .publication
+                .expect("a new key publishes its creation"),
+        )
+        .expect("valid creation");
+
+    let other_lifetime = created
+        .incarnation
+        .checked_add(1)
+        .expect("a bounded test incarnation");
+    assert!(
+        owner
+            .change_wasm_record(&a, other_lifetime, |record| {
+                record.begin_generation(guest.clone(), wasm_generation(2))
+            })
+            .is_none(),
+        "a record of another lifetime of the key is not this one's"
+    );
+
+    let version = owner.registry.version();
+    let (began, publication) = owner
+        .change_wasm_record(&a, created.incarnation, |record| {
+            record.begin_generation(guest.clone(), wasm_generation(2))
+        })
+        .expect("the owner holds the lifetime");
+    assert!(began);
+    let publication = publication.expect("a changed record is published");
+    assert!(
+        owner.registry.version() > version,
+        "a changed record is a lifecycle change the next save records"
+    );
+    assert_eq!(publication.changes.len(), 1);
+    assert_eq!(publication.changes[0].kind, BranchDecisionKind::Record);
+    assert_eq!(
+        publication.changes[0].wasm.generation_of(&guest),
+        Some(wasm_generation(2))
+    );
+    let followed = view
+        .apply(&publication)
+        .expect("a valid record publication");
+    assert_eq!(
+        followed
+            .entry(&a)
+            .expect("the branch stays decided")
+            .wasm
+            .generation_of(&guest),
+        Some(wasm_generation(2))
+    );
+    let saved = owner
+        .registry
+        .snapshot_entries_with(BranchWasmStates::clone);
+    assert_eq!(
+        saved[0].wasm.generation_of(&guest),
+        Some(wasm_generation(2))
+    );
+
+    let (_, unchanged) = owner
+        .change_wasm_record(&a, created.incarnation, |record| {
+            record.begin_generation(guest.clone(), wasm_generation(2))
+        })
+        .expect("the owner holds the lifetime");
+    assert!(unchanged.is_none(), "an unchanged record publishes nothing");
+
+    owner.registry.remove(&a);
+    owner.table.branches.remove(&a);
+    let returned = owner.place(a.clone(), at(2));
+    assert_eq!(
+        owner
+            .registry
+            .get(&a)
+            .expect("the returning key has a new lifetime")
+            .generation_of(&guest),
+        None
+    );
+    assert_ne!(returned.incarnation, created.incarnation);
+}
+
+/// A processor that left the schedule takes its records with it; the records of the processors
+/// that remain stay, and the owner's table moves to a revision no follower confirmed, so each one
+/// gets the changed entries.
+#[test]
+fn a_processor_that_left_the_schedule_leaves_no_record_in_any_lifetime() {
+    let mut owner = ParametrizerPartition::new(
+        subject(),
+        NonZeroUsize::new(4).expect("positive limit"),
+        std::time::Duration::from_secs(60),
+        Vec::new(),
+        BranchRegistry::new(),
+        nervix_models::CheckpointLineage::new(1).into(),
+    );
+    let kept = wasm_processor("kept");
+    let dropped = wasm_processor("dropped");
+    let a = tenant("A");
+    let created = owner.place(a.clone(), at(1));
+    owner
+        .change_wasm_record(&a, created.incarnation, |record| {
+            record.begin_generation(kept.clone(), wasm_generation(2));
+            record.begin_generation(dropped.clone(), wasm_generation(3));
+        })
+        .expect("the owner holds the lifetime");
+    let before = owner.table.version;
+
+    owner.forget_wasm_records_except(&BTreeSet::from([kept.clone()]));
+
+    let record = owner.registry.get(&a).expect("the lifetime remains");
+    assert_eq!(record.generation_of(&kept), Some(wasm_generation(2)));
+    assert_eq!(record.generation_of(&dropped), None);
+    assert_eq!(
+        owner.table.branches.get(&a).map(|entry| entry.wasm.clone()),
+        Some(BranchWasmStates::clone(&record))
+    );
+    assert!(owner.table.version > before);
+    assert_eq!(owner.table.version, owner.registry.version());
+
+    let settled = owner.table.version;
+    owner.forget_wasm_records_except(&BTreeSet::from([kept]));
+    assert_eq!(
+        owner.table.version, settled,
+        "nothing left to forget changes nothing"
     );
 }

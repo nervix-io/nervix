@@ -109,11 +109,13 @@ fn reset_target_keys_enforce_processor_kind_parametrization_and_fingerprint() {
                 key: BranchKey::to_remote_key(&Some(alpha.clone())),
                 incarnation: 1,
                 draining: false,
+                wasm: nervix_models::BranchWasmStates::none(),
             },
             BranchTableEntryWire {
                 key: BranchKey::to_remote_key(&Some(beta.clone())),
                 incarnation: 2,
                 draining: true,
+                wasm: nervix_models::BranchWasmStates::none(),
             },
         ],
     )
@@ -165,14 +167,16 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
         request.clone(),
         WasmStateResetScope::Unparametrized,
         nervix_models::WasmStateResetReason::Operator,
+        nervix_models::WasmStateGeneration::try_from(2).expect("two is a generation"),
     );
     ready.mark_ready();
 
-    let mut fence = Some(nervix_models::WasmStateReset::publishing(
-        other.clone(),
-        WasmStateResetScope::Unparametrized,
-        nervix_models::WasmStateResetReason::Operator,
-    ));
+    let mut fence = Some(
+        super::processor_wasm_state_reset::WasmStateResetFence::preparing(
+            other.clone(),
+            WasmStateResetScope::Unparametrized,
+        ),
+    );
     let mut prepared = None;
     let error = complete_processor_wasm_state_reset(&processor, &ready, &mut fence, &mut prepared)
         .expect_err("a ready revision cannot clear another request's fence");
@@ -181,11 +185,12 @@ fn reset_completion_rejects_a_different_fence_or_preparation() {
         WasmStateResetRuntimeError::RequestConflict { .. }
     ));
 
-    fence = Some(nervix_models::WasmStateReset::publishing(
-        request.clone(),
-        WasmStateResetScope::Unparametrized,
-        nervix_models::WasmStateResetReason::Operator,
-    ));
+    fence = Some(
+        super::processor_wasm_state_reset::WasmStateResetFence::preparing(
+            request.clone(),
+            WasmStateResetScope::Unparametrized,
+        ),
+    );
     prepared = Some(PreparedWasmStateReset {
         request: other,
         scope: WasmStateResetScope::Unparametrized,
@@ -797,6 +802,7 @@ async fn detached_branch_publishes_buffered_route_output_before_it_stops() {
             &domain,
             None,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -887,6 +893,7 @@ async fn junction_branch_into(
             domain,
             None,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await
@@ -1693,6 +1700,7 @@ mod waiting_for_required_state {
                 None,
                 ProcessorBranchLifetime::Appeared,
                 1,
+                BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await

@@ -11,8 +11,10 @@
 )]
 
 use nervix_models::{
-    ClusterNodeName, DomainName, NodeUnitRef, ParametrizerName, PartitionEpochNumber,
-    RemoteBranchKey, Timestamp, Unit,
+    BranchWasmStates, ClusterNodeName, CommandExecutionReference, DomainName, ModelName,
+    NodeUnitRef, ParametrizerName, PartitionEpochNumber, RemoteBranchKey, Timestamp, Unit,
+    WasmSavedStateRejection, WasmStateGeneration, WasmStateRecoveryAdmission,
+    WasmStateRecoveryOutcome,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 use thiserror::Error;
@@ -52,6 +54,8 @@ pub enum BranchDecisionKind {
     Keep,
     Drain,
     Remove,
+    /// The same lifetime, whose WASM guest-state record changed.
+    Record,
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
@@ -59,6 +63,9 @@ pub struct BranchDecisionChange {
     pub key: RemoteBranchKey,
     pub incarnation: u64,
     pub kind: BranchDecisionKind,
+    /// The lifetime's WASM guest-state record after the change, for a change that keeps or records
+    /// the lifetime. Empty for a drain or a removal.
+    pub wasm: BranchWasmStates,
 }
 
 /// One committed table revision. Removal and creation caused by one admission travel together.
@@ -77,6 +84,7 @@ pub struct BranchTableEntryWire {
     pub key: RemoteBranchKey,
     pub incarnation: u64,
     pub draining: bool,
+    pub wasm: BranchWasmStates,
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
@@ -113,6 +121,37 @@ pub enum BranchOwnershipRequest {
         incarnation: u64,
         part: NodeUnitRef,
         pending_work: u64,
+    },
+    /// The owner of a WASM processor's unit asks the owner to record, in the entry of the branch's
+    /// lifetime `incarnation`, that the branch began `generation` of `processor`'s guest state, as
+    /// a coordinated reset of that one branch commits. Answered once the record is saved and
+    /// published.
+    BeginWasmGeneration {
+        subject: BranchPartitionSubject,
+        key: RemoteBranchKey,
+        incarnation: u64,
+        processor: ModelName,
+        generation: WasmStateGeneration,
+    },
+    /// The leader asks the owner what the refused `generation` of `processor`'s guest state in the
+    /// branch's lifetime `incarnation` is entitled to, recording an admitted attempt in the entry
+    /// before it answers.
+    AdmitWasmRecovery {
+        subject: BranchPartitionSubject,
+        key: RemoteBranchKey,
+        incarnation: u64,
+        processor: ModelName,
+        generation: WasmStateGeneration,
+        rejection: WasmSavedStateRejection,
+    },
+    /// The leader records what the admitted recovery attempt `request` achieved.
+    SettleWasmRecovery {
+        subject: BranchPartitionSubject,
+        key: RemoteBranchKey,
+        incarnation: u64,
+        processor: ModelName,
+        request: CommandExecutionReference,
+        outcome: WasmStateRecoveryOutcome,
     },
 }
 
@@ -198,6 +237,17 @@ pub enum BranchOwnershipAnswer {
         total: u64,
         entries: Vec<BranchTableEntryWire>,
     },
+    /// The WASM guest-state record is saved and published at `version`.
+    WasmRecorded {
+        version: u64,
+    },
+    /// What a refused lifetime is entitled to. A lifetime the branch has already left, or a
+    /// branch that ended, is answered as already recovered: there is nothing left to discard.
+    WasmRecovery(WasmStateRecoveryAdmission),
+    /// Whether the settled attempt was the one recorded and still unresolved.
+    WasmRecoverySettled {
+        settled: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Archive, Serialize, Deserialize)]
@@ -249,6 +299,9 @@ mod properties {
         time: i64,
         pending: u64,
         draining: bool,
+        generation: u64,
+        rejection: bool,
+        outcome: u8,
         change_count: u8,
     }
 
@@ -275,11 +328,51 @@ mod properties {
             )
         }
 
+        fn processor(&self) -> ModelName {
+            ModelName::parse("guest").assured("valid processor")
+        }
+
+        fn generation(&self) -> WasmStateGeneration {
+            WasmStateGeneration::try_from(self.generation.max(1)).assured("positive generation")
+        }
+
+        fn rejection(&self) -> WasmSavedStateRejection {
+            match self.rejection {
+                true => WasmSavedStateRejection::SnapshotEnvelope,
+                false => WasmSavedStateRejection::ApplicationState,
+            }
+        }
+
+        fn reset(&self) -> CommandExecutionReference {
+            CommandExecutionReference::parse(format!("wasm-recovery.{}", self.generation()))
+                .assured("a generation renders as reference characters")
+        }
+
+        fn outcome(&self) -> WasmStateRecoveryOutcome {
+            match self.outcome % 3 {
+                0 => WasmStateRecoveryOutcome::Attempted,
+                1 => WasmStateRecoveryOutcome::Recovered,
+                _ => WasmStateRecoveryOutcome::Failed,
+            }
+        }
+
+        /// A lifetime's WASM record: a generation of its own, and a recovery attempt that may be
+        /// settled.
+        fn wasm(&self) -> BranchWasmStates {
+            let mut wasm = BranchWasmStates::none();
+            wasm.begin_generation(self.processor(), self.generation());
+            let budget = wasm.recovery_of(self.processor());
+            budget.admit(self.generation(), self.rejection(), self.reset());
+            budget.settle(&self.reset(), self.outcome());
+            wasm
+        }
+
         fn change(&self, kind: BranchDecisionKind) -> BranchDecisionChange {
             BranchDecisionChange {
                 key: self.key(),
                 incarnation: self.incarnation,
                 kind,
+                wasm: self.wasm(),
             }
         }
 
@@ -289,6 +382,7 @@ mod properties {
                 BranchDecisionKind::Keep,
                 BranchDecisionKind::Drain,
                 BranchDecisionKind::Remove,
+                BranchDecisionKind::Record,
             ];
             BranchTablePublication {
                 subject: self.subject(),
@@ -296,7 +390,7 @@ mod properties {
                 version: self.revision,
                 changes: kinds
                     .into_iter()
-                    .take(usize::from(self.change_count % 5))
+                    .take(usize::from(self.change_count % 6))
                     .map(|kind| self.change(kind))
                     .collect(),
             }
@@ -307,6 +401,7 @@ mod properties {
                 key: self.key(),
                 incarnation: self.incarnation,
                 draining: self.draining,
+                wasm: self.wasm(),
             }]
         }
 
@@ -355,6 +450,29 @@ mod properties {
                 incarnation: self.incarnation,
                 part,
                 pending_work: self.pending,
+            });
+            requests.push(BranchOwnershipRequest::BeginWasmGeneration {
+                subject: self.subject(),
+                key: self.key(),
+                incarnation: self.incarnation,
+                processor: self.processor(),
+                generation: self.generation(),
+            });
+            requests.push(BranchOwnershipRequest::AdmitWasmRecovery {
+                subject: self.subject(),
+                key: self.key(),
+                incarnation: self.incarnation,
+                processor: self.processor(),
+                generation: self.generation(),
+                rejection: self.rejection(),
+            });
+            requests.push(BranchOwnershipRequest::SettleWasmRecovery {
+                subject: self.subject(),
+                key: self.key(),
+                incarnation: self.incarnation,
+                processor: self.processor(),
+                request: self.reset(),
+                outcome: self.outcome(),
             });
             requests
         }
@@ -425,6 +543,36 @@ mod properties {
                             .try_into()
                             .assured("bounded property entries"),
                         entries: self.entries(),
+                    }),
+                },
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::WasmRecorded {
+                        version: self.revision,
+                    }),
+                },
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::WasmRecovery(
+                        WasmStateRecoveryAdmission::Admitted(self.reset()),
+                    )),
+                },
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::WasmRecovery(
+                        WasmStateRecoveryAdmission::Resumed(self.reset()),
+                    )),
+                },
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::WasmRecovery(
+                        WasmStateRecoveryAdmission::AlreadyRecovered,
+                    )),
+                },
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::WasmRecovery(
+                        WasmStateRecoveryAdmission::Exhausted,
+                    )),
+                },
+                BranchOwnershipResponse {
+                    result: Ok(BranchOwnershipAnswer::WasmRecoverySettled {
+                        settled: self.draining,
                     }),
                 },
             ];

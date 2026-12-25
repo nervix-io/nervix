@@ -39,6 +39,7 @@ impl TestBranchPartition {
                     key: BranchKey::to_remote_key(&Some(key)),
                     incarnation,
                     kind,
+                    wasm: BranchWasmStates::none(),
                 })
                 .collect(),
         };
@@ -120,6 +121,7 @@ pub(in crate::runtime) fn test_table_view(
                 key: BranchKey::to_remote_key(&Some(key)),
                 incarnation,
                 draining: false,
+                wasm: BranchWasmStates::none(),
             })
             .collect(),
     )

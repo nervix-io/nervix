@@ -43,6 +43,13 @@ pub struct DescribeInheritedWasmStateResponse {
     >,
 }
 
+/// The recovery attempt one branch of a unit spent, as the branch's partition entry records it.
+#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WasmUnitBranchRecovery {
+    pub unit: nervix_models::Unit,
+    pub recovery: nervix_models::WasmBranchRecovery,
+}
+
 impl InterconnectRequest for DescribeInheritedWasmStateRequest {
     type Response = DescribeInheritedWasmStateResponse;
     const NAME: &'static str = "describe_inherited_wasm_state";
@@ -56,7 +63,6 @@ pub enum WasmStateResetRuntimeAction {
     Prepare {
         branch_key: nervix_models::RemoteBranchKey,
         published: bool,
-        reason: WasmStateResetReason,
     },
     /// Apply the currently committed schedule while the reset gate remains held. Replicas install
     /// the new generation before the execution owner writes its initial checkpoint.

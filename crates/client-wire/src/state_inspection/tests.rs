@@ -155,6 +155,7 @@ pub(crate) fn wasm_inspection() -> StateInspection {
         reference("0192d4e4-7b36-7c3e-9f00-5b2d8c3a1e44"),
         WasmStateResetScope::Branch(BranchKeyFingerprint::new([1; 32])),
         WasmStateResetReason::Transaction,
+        generation(2),
     );
     reset.mark_ready();
     let counts = StateInspectionCounts {
@@ -190,7 +191,6 @@ pub(crate) fn wasm_inspection() -> StateInspection {
                     default_generation: generation(1),
                     reset: Some(WasmStateResetInspection {
                         reset,
-                        generation: generation(2),
                         readiness: WasmStateResetReadiness::Ready,
                     }),
                     entries: 3,
@@ -1099,7 +1099,12 @@ fn every_wasm_stage_reset_and_recovery_variant_has_a_lossless_wire_variant() {
                     panic!("page");
                 };
                 let unit = page.units[0].wasm.as_mut().assured("WASM facts");
-                let mut reset = WasmStateReset::publishing(reference("reset-0002"), scope, reason);
+                let mut reset = WasmStateReset::publishing(
+                    reference("reset-0002"),
+                    scope,
+                    reason,
+                    generation(2),
+                );
                 if phase == nervix_models::WasmStateResetPhase::Ready {
                     reset.mark_ready();
                 }

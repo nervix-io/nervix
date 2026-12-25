@@ -56,6 +56,7 @@ impl OneProcessorBranch {
                 &domain,
                 None,
                 1,
+                crate::runtime::BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await
@@ -1030,6 +1031,7 @@ async fn second_route_failure_answers_the_rows_already_handed_to_the_first_relay
             &domain,
             None,
             1,
+            crate::runtime::BranchWasmGeneration::Recorded,
             &RetainedStateOpening::OnNodeExecutor,
         )
         .await

@@ -10,8 +10,8 @@ use std::convert::Infallible;
 
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_models::{
-    BranchKeyFingerprint, ClusterNodeIdentity, ClusterNodeIncarnation, ClusterNodeName,
-    ClusterStatus, CommandExecutionReference, DiscardedWork, DiscardedWorkKind,
+    BranchKeyFingerprint, BranchWasmStates, ClusterNodeIdentity, ClusterNodeIncarnation,
+    ClusterNodeName, ClusterStatus, CommandExecutionReference, DiscardedWork, DiscardedWorkKind,
     DomainClockAuthority, DomainClockAuthorityRevision, DomainClockState, DomainConfig, DomainName,
     DomainPace, DomainStartPoint, DomainState, DomainStatus, DomainStop, DomainStopCause,
     DomainStopEnding, DomainStopReport, DomainStopping, DropReport, LicensingStopReason, Model,
@@ -22,8 +22,9 @@ use nervix_models::{
     ResourceNodeStatus, ResourceReplicaKey, ResourceUpload, ResourceUploadIdentity,
     ResourceUploadKey, ResourceUploadState, ResourceVersion, RestoreStateAuthority,
     ScheduledDomain, SchemaFingerprint, StopCutKind, StopCuts, StopEnding, StopReport,
-    StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection, WasmStateRecoveryAdmission,
-    WasmStateRecoveryOutcome, WasmStateResetPhase, WasmStateResetReason, WasmStateResetScope,
+    StopRequestId, Timestamp, WaitLimit, WasmSavedStateRejection, WasmStateGeneration,
+    WasmStateRecoveryAdmission, WasmStateRecoveryOutcome, WasmStateResetPhase,
+    WasmStateResetReason, WasmStateResetScope,
 };
 
 use crate::Arbitrary;
@@ -1250,6 +1251,40 @@ impl Arbitrary<'_> {
         }
     }
 
+    /// What one branch's entry records about WASM guest state: for a few processors, the generation
+    /// the branch started of its own, when it started one, and its recovery budget, spent or not.
+    pub fn branch_wasm_states(&mut self) -> BranchWasmStates {
+        let mut states = BranchWasmStates::none();
+        for _ in 0..self.entropy.count(RECORDS) {
+            let processor = self.name::<ModelName>();
+            if self.entropy.flag() {
+                let generation = WasmStateGeneration::try_from(self.positive_u64().get())
+                    .assured("a positive number is a generation");
+                states.begin_generation(processor.clone(), generation);
+            }
+            if self.entropy.flag() {
+                let generation = WasmStateGeneration::try_from(self.positive_u64().get())
+                    .assured("a positive number is a generation");
+                let rejection = self.entropy.pick([
+                    WasmSavedStateRejection::SnapshotEnvelope,
+                    WasmSavedStateRejection::ApplicationState,
+                ]);
+                let budget = states.recovery_of(processor);
+                let admission = budget.admit(generation, rejection, self.execution_reference());
+                if let WasmStateRecoveryAdmission::Admitted(request) = admission
+                    && self.entropy.flag()
+                {
+                    let outcome = self.entropy.pick([
+                        WasmStateRecoveryOutcome::Recovered,
+                        WasmStateRecoveryOutcome::Failed,
+                    ]);
+                    budget.settle(&request, outcome);
+                }
+            }
+        }
+        states
+    }
+
     /// The guest-state scope a coordinated reset or a recovery attempt selects.
     fn reset_scope(&mut self) -> WasmStateResetScope {
         match self.entropy.byte() % 3 {
@@ -1260,9 +1295,11 @@ impl Arbitrary<'_> {
     }
 
     /// Records what a scheduled WASM processor published about its guest state, through the same
-    /// transitions the control plane applies: new lifetimes for every branch or one branch,
-    /// coordinated resets begun and completed, and recovery attempts admitted and settled. Every
-    /// other kind of node holds no guest state and is left as it is.
+    /// transitions the control plane applies: new lifetimes for every branch, coordinated resets
+    /// begun and completed, which hand out one branch's generation too, and recovery attempts of
+    /// the unparametrized execution admitted and settled. A branch's own generation and recovery
+    /// attempt belong to its parametrizer partition, not to the schedule. Every other kind of node
+    /// holds no guest state and is left as it is.
     fn advance_wasm_state(&mut self, scheduled: &mut NodeSchedule) {
         if scheduled.node.wasm_processor().is_none() {
             return;
@@ -1271,15 +1308,9 @@ impl Arbitrary<'_> {
         let parametrization = parametrization.as_ref();
         let steps = self.entropy.count(RECORDS);
         for _ in 0..steps {
-            match self.entropy.byte() % 5 {
+            match self.entropy.byte() % 4 {
                 0 => scheduled.placement.begin_wasm_state_generation(),
                 1 => {
-                    let branch = self.branch_fingerprint();
-                    scheduled
-                        .placement
-                        .begin_wasm_branch_state_generation(branch, parametrization);
-                }
-                2 => {
                     let request = self.execution_reference();
                     let scope = self.reset_scope();
                     let reason = self.entropy.pick([
@@ -1295,7 +1326,7 @@ impl Arbitrary<'_> {
                         parametrization,
                     );
                 }
-                3 => {
+                2 => {
                     let Some(reset) = scheduled
                         .placement
                         .units
@@ -1313,55 +1344,26 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// Admits a recovery attempt for a refused lifetime of one scope of `scheduled`, and settles it
-    /// with an outcome when the admission recorded or resumed one.
+    /// Admits a recovery attempt for a refused lifetime of the unparametrized execution of
+    /// `scheduled`, and settles it with an outcome when the admission recorded or resumed one.
     fn attempt_wasm_state_recovery(&mut self, scheduled: &mut NodeSchedule) {
-        let scope = self.reset_scope();
-        let branch = match &scope {
-            WasmStateResetScope::Branch(branch) => Some(branch),
-            WasmStateResetScope::Unparametrized => None,
-            WasmStateResetScope::AllBranches => return,
-        };
-        let origin = match (
-            branch,
-            scheduled
-                .node
-                .resolved_parametrization
-                .as_ref()
-                .and_then(|parametrization| parametrization.partitions()),
-        ) {
-            (Some(_), Some(partitions)) if partitions.is_inherited() => {
-                let partition =
-                    nervix_models::ExternalPartition::new(u32::from(self.entropy.byte()));
-                Some(nervix_models::InheritedPartitionOrigin {
-                    partition,
-                    epoch: nervix_models::PartitionEpochNumber::FIRST,
-                    unit: partitions.unit_of(partition.seed()),
-                })
-            }
-            _ => None,
-        };
-        let unit = match origin {
-            Some(origin) => origin.unit,
-            None => match scheduled.placed().unit_of_branch(branch) {
-                Some(unit) => unit,
-                None => return,
-            },
+        let Some(unit) = scheduled.placed().unit_of_branch(None) else {
+            return;
         };
         let Some(generations) = scheduled
             .placed()
-            .wasm_state_generations_of_key(branch, Some(unit))
+            .wasm_state_generations_of_key(None, Some(unit))
         else {
             return;
         };
-        let generation = generations.of_reset_scope(&scope);
+        let generation = generations.default_generation();
         let rejection = self.entropy.pick([
             WasmSavedStateRejection::SnapshotEnvelope,
             WasmSavedStateRejection::ApplicationState,
         ]);
         let admission = scheduled
             .placement
-            .admit_wasm_state_recovery(scope, generation, rejection, unit);
+            .admit_wasm_state_recovery(generation, rejection, unit);
         let request = match admission {
             Some(
                 WasmStateRecoveryAdmission::Admitted(request)
@@ -1383,7 +1385,7 @@ impl Arbitrary<'_> {
         ]);
         scheduled
             .placement
-            .settle_wasm_state_recovery(&scope, &request, outcome, unit);
+            .settle_wasm_state_recovery(&request, outcome, unit);
     }
 
     /// One node of a domain, built the way the scheduler builds one: any Model with its resource

@@ -183,7 +183,7 @@ pub use wasm_state::{
     DescribeInheritedWasmStateRequest, DescribeInheritedWasmStateResponse,
     RecoverWasmProcessorStateRequest, RecoverWasmProcessorStateResponse,
     WasmStateResetRuntimeAction, WasmStateResetRuntimeRequest, WasmStateResetRuntimeResponse,
-    WasmStateResetTarget,
+    WasmStateResetTarget, WasmUnitBranchRecovery,
 };
 pub use wire::WIRE_CONTRACT;
 
@@ -1164,6 +1164,8 @@ pub struct DescribeMetricsResponse {
 pub struct DescribeMetricsEnvelope {
     pub metrics: Vec<String>,
     pub checkpoints: Vec<nervix_models::WasmCheckpointInspection>,
+    /// The recovery attempts the branches of a WASM processor's units on the answering node spent.
+    pub recoveries: Vec<WasmUnitBranchRecovery>,
     /// What the guests of each unit the answering node executes hold, for a WASM processor.
     pub guests: Vec<nervix_models::WasmUnitGuests>,
 }

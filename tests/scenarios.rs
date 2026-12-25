@@ -33062,7 +33062,7 @@ fn then_last_client_outcome_reports_wasm_reset(
     );
     for reset in resets {
         assert_eq!(reset.reset.phase().as_ref(), phase);
-        assert_eq!(u64::from(reset.generation), generation);
+        assert_eq!(u64::from(reset.generation()), generation);
     }
 }
 

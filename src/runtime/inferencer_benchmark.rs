@@ -394,6 +394,7 @@ impl InferencerBranchFixture {
                 &domain,
                 None,
                 1,
+                crate::runtime::BranchWasmGeneration::Recorded,
                 &RetainedStateOpening::OnNodeExecutor,
             )
             .await

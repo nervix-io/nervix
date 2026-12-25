@@ -722,9 +722,9 @@ expression-only SQS FIFO groups. A deduplicator Model carries its named key sche
 construction, an inferencer Model its state schema, `INITIALIZE` and `SAVE` records and the
 `INPUTS` bindings that read a state field, and a call of `SUM`, `AVG`, `sum` or `mean` and a
 `JSON_VALUE` or `TRY_JSON_VALUE` read the result type it wrote, if any. The dedicated database
-owns exactly four current keyspaces: `raft_a92c6de599250130_logs`,
-`raft_a92c6de599250130_meta`, `raft_a92c6de599250130_state` and
-`raft_a92c6de599250130_snapshots`, named by the stored-shape marker `a92c6de599250130` ([Keyspace
+owns exactly four current keyspaces: `raft_64fa02554fffb2cb_logs`,
+`raft_64fa02554fffb2cb_meta`, `raft_64fa02554fffb2cb_state` and
+`raft_64fa02554fffb2cb_snapshots`, named by the stored-shape marker `64fa02554fffb2cb` ([Keyspace
 Names And The Stored-Shape Marker](#keyspace-names-and-the-stored-shape-marker)). Opening it
 validates the complete keyspace namespace before reading any records. The committed
 cluster-parameter record stores ordered typed TLS cipher suites and key-exchange groups. Recovery
@@ -831,7 +831,7 @@ each under a generation that rises with every write of it:
 | Tag | Key | Value |
 |---|---|---|
 | `s` | The domain | The domain's Models: each node's Model, resolved parametrization and schema fingerprint, the hard colocation groups, the partition epochs and the partition topology |
-| `U` | The domain, the node and the unit | Where the unit is: its primary and assigned nodes, its ownership transition, and a WASM processor's guest-state generations, resets and recovery attempts |
+| `U` | The domain, the node and the unit | Where the unit is: its primary and assigned nodes, its ownership transition, and a WASM processor's guest-state generations, its latest reset and its unparametrized execution's recovery attempt; a branch's own generation and attempt are its partition entry's |
 | `M` | The domain | The MQTT session retirements its ingestor instances owe: each instance unit with the generation of the Models write the debt arose at |
 
 The Models say nothing about where a unit runs, and a Model nothing schedules, such as a schema, has

@@ -548,6 +548,7 @@ async fn a_forget_of_a_key_the_holder_lacks_waits_for_a_stored_list_that_lacks_i
             key: Some(gamma.clone()),
             last_ingestion: Timestamp::from_unix_nanos(1_000),
             incarnation: 4,
+            wasm: nervix_models::BranchWasmStates::none(),
         }])
         .expect("the list encodes"),
     };

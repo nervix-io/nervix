@@ -29,10 +29,10 @@ use serde::{Deserialize, Serialize};
 use strum::AsRefStr;
 
 use crate::{
-    BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, EntityGateTargets, Model,
-    NodeRef, NodeUnitRef, OwnershipStateComponent, PlacementGroup, ResolvedParametrization, Unit,
-    WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations, WasmStateRecoveries,
-    WasmStateRecoveryAdmission, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetPhase,
+    ClusterNodeName, CommandExecutionReference, EntityGateTargets, Model, NodeRef, NodeUnitRef,
+    OwnershipStateComponent, PlacementGroup, ResolvedParametrization, Unit,
+    WasmSavedStateRejection, WasmStateGeneration, WasmStateGenerations, WasmStateRecoveryAdmission,
+    WasmStateRecoveryBudget, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetPhase,
     WasmStateResetReason, WasmStateResetScope,
 };
 
@@ -107,10 +107,13 @@ pub struct ScheduledUnit {
     pub primary_node: Option<ClusterNodeName>,
     pub assigned_nodes: Vec<ClusterNodeName>,
     pub ownership_transition: Option<OwnershipTransition>,
-    /// Present only for a WASM processor. Every unit owns its own branch generations.
+    /// Present only for a WASM processor. Every unit owns its own generations; a branch's own
+    /// generation is kept by its parametrizer partition.
     pub wasm_state_generations: Option<WasmStateGenerations>,
     pub wasm_state_reset: Option<WasmStateReset>,
-    pub wasm_state_recoveries: Option<WasmStateRecoveries>,
+    /// Present only for a WASM processor: the recovery budget of its unparametrized execution. A
+    /// branch's budget is kept by its parametrizer partition.
+    pub wasm_state_recovery: Option<WasmStateRecoveryBudget>,
 }
 
 impl ScheduledUnit {
@@ -158,10 +161,10 @@ impl ScheduledUnit {
 
     /// The unit of a node configured by `config`, before any cluster node runs it.
     pub fn unplaced(config: &Model) -> Self {
-        let (wasm_state_generations, wasm_state_recoveries) = match config {
+        let (wasm_state_generations, wasm_state_recovery) = match config {
             Model::WasmProcessor(_) => (
                 Some(WasmStateGenerations::first()),
-                Some(WasmStateRecoveries::empty()),
+                Some(WasmStateRecoveryBudget::unspent()),
             ),
             _ => (None, None),
         };
@@ -171,7 +174,7 @@ impl ScheduledUnit {
             ownership_transition: None,
             wasm_state_generations,
             wasm_state_reset: None,
-            wasm_state_recoveries,
+            wasm_state_recovery,
         }
     }
 }
@@ -367,7 +370,7 @@ impl NodePlacement {
         }
     }
 
-    /// The guest-state generation of every branch, when this is a WASM processor's placement.
+    /// The guest-state generations of a single-unit WASM processor's placement.
     pub fn wasm_state_generations(&self) -> Option<&WasmStateGenerations> {
         self.sole_unit()?.wasm_state_generations.as_ref()
     }
@@ -377,9 +380,9 @@ impl NodePlacement {
         self.sole_unit()?.wasm_state_reset.as_ref()
     }
 
-    /// The recovery attempts this WASM processor's refused guest-state lifetimes have spent.
-    pub fn wasm_state_recoveries(&self) -> Option<&WasmStateRecoveries> {
-        self.sole_unit()?.wasm_state_recoveries.as_ref()
+    /// The recovery budget of this WASM processor's unparametrized execution.
+    pub fn wasm_state_recovery(&self) -> Option<&WasmStateRecoveryBudget> {
+        self.sole_unit()?.wasm_state_recovery.as_ref()
     }
 
     /// The concrete units selected by one reset of a node of `parametrization`, in unit order.
@@ -395,30 +398,30 @@ impl NodePlacement {
             .collect()
     }
 
-    /// Decide what the refused `generation` of `scope` is entitled to, recording an admitted
-    /// attempt so that a restart, a leader change, or another owner reads the same decision. `unit`
-    /// is the unit the refused lifetime belongs to.
+    /// Decide what the refused `generation` of this WASM processor's unparametrized execution is
+    /// entitled to, recording an admitted attempt so that a restart, a leader change, or another
+    /// owner reads the same decision. A branch's refused lifetime is decided by its parametrizer
+    /// partition instead.
     ///
-    /// Returns `None` when that unit holds no WASM guest state, and therefore nothing that could
+    /// Returns `None` when `unit` holds no WASM guest state, and therefore nothing that could
     /// have been refused.
     pub fn admit_wasm_state_recovery(
         &mut self,
-        scope: WasmStateResetScope,
         generation: WasmStateGeneration,
         rejection: WasmSavedStateRejection,
         unit: Unit,
     ) -> Option<WasmStateRecoveryAdmission> {
-        let recoveries = self.units.get_mut(&unit)?.wasm_state_recoveries.as_mut()?;
-        let request = scope.recovery_request(generation);
-        Some(recoveries.admit(scope, generation, rejection, request))
+        let budget = self.units.get_mut(&unit)?.wasm_state_recovery.as_mut()?;
+        let request = WasmStateResetScope::Unparametrized.recovery_request(generation);
+        Some(budget.admit(generation, rejection, request))
     }
 
-    /// Record what the admitted recovery attempt of `scope` in `unit` achieved.
+    /// Record what the admitted recovery attempt of the unparametrized execution in `unit`
+    /// achieved.
     ///
-    /// Returns `false` when that unit holds no unresolved attempt for `scope` under `request`.
+    /// Returns `false` when that unit holds no unresolved attempt under `request`.
     pub fn settle_wasm_state_recovery(
         &mut self,
-        scope: &WasmStateResetScope,
         request: &CommandExecutionReference,
         outcome: WasmStateRecoveryOutcome,
         unit: Unit,
@@ -426,10 +429,10 @@ impl NodePlacement {
         let Some(unit) = self.units.get_mut(&unit) else {
             return false;
         };
-        let Some(recoveries) = unit.wasm_state_recoveries.as_mut() else {
+        let Some(budget) = unit.wasm_state_recovery.as_mut() else {
             return false;
         };
-        recoveries.settle(scope, request, outcome)
+        budget.settle(request, outcome)
     }
 
     /// Start a new guest-state lifetime for every branch of this WASM processor, including branches
@@ -449,24 +452,6 @@ impl NodePlacement {
             && let Some(generations) = unit.wasm_state_generations.as_mut()
         {
             generations.begin_every_branch();
-        }
-    }
-
-    /// Start a new guest-state lifetime for one branch of a WASM processor of `parametrization`,
-    /// leaving every other branch in the lifetime it has.
-    pub fn begin_wasm_branch_state_generation(
-        &mut self,
-        branch: BranchKeyFingerprint,
-        parametrization: Option<&ResolvedParametrization>,
-    ) {
-        let selected =
-            self.units_for_wasm_state_scope(&WasmStateResetScope::Branch(branch), parametrization);
-        for identity in selected {
-            if let Some(unit) = self.units.get_mut(&identity)
-                && let Some(generations) = unit.wasm_state_generations.as_mut()
-            {
-                generations.begin_branch(branch);
-            }
         }
     }
 
@@ -500,9 +485,13 @@ impl NodePlacement {
             {
                 continue;
             }
-            generations.begin_reset(&scope);
-            unit.wasm_state_reset =
-                Some(WasmStateReset::publishing(request.clone(), scope, reason));
+            let generation = generations.begin_reset(&scope);
+            unit.wasm_state_reset = Some(WasmStateReset::publishing(
+                request.clone(),
+                scope,
+                reason,
+                generation,
+            ));
             began = true;
         }
         began
@@ -553,9 +542,9 @@ impl NodePlacement {
             };
             // A recovery attempt belongs to its unit's admitted lifetime. A changed binding
             // restarts that lifetime, so its preceding attempts no longer name a refusal.
-            unit.wasm_state_recoveries = match rebound {
-                true => Some(WasmStateRecoveries::empty()),
-                false => existing_unit.wasm_state_recoveries.clone(),
+            unit.wasm_state_recovery = match rebound {
+                true => Some(WasmStateRecoveryBudget::unspent()),
+                false => existing_unit.wasm_state_recovery.clone(),
             };
         }
     }

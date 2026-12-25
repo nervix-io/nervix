@@ -1190,9 +1190,7 @@ impl Runtime {
         let Some(assignment) = slot.load_full() else {
             return false;
         };
-        assignment
-            .identity
-            .names(stored.state, stored.branch.as_ref())
+        assignment.identity.names(stored.state)
     }
 
     /// The typed keys of the `needed` branches, read from the captured lifecycles of `current`.
@@ -1441,7 +1439,7 @@ impl Runtime {
                 placement.unit,
             ))?;
         let assignment = slot.load_full()?;
-        if !assignment.identity.names(placement.state, branch.as_ref()) {
+        if !assignment.identity.names(placement.state) {
             return None;
         }
         Some(BranchStateIdentity { node, branch })
@@ -1683,6 +1681,7 @@ mod tests {
                 1_000 + i64::try_from(incarnation).assured("a small incarnation fits"),
             ),
             incarnation,
+            wasm: nervix_models::BranchWasmStates::none(),
         }
     }
 

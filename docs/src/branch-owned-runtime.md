@@ -69,6 +69,15 @@ the domain accepted. It turns to the table only when the owner's node has left t
 no graph](control-plane.md#a-node-that-runs-no-graph), or its own node's transport has stopped: no
 answer can come then, and the change that waits for the route is what installs the owner's successor.
 
+A branch's entry also records, for each WASM processor the partition divides, the guest-state
+generation a reset of that one branch began and the recovery attempt a refused lifetime of the
+branch spends. Only the partition's owner changes them, at the request of the processor unit that
+commits the reset or raised the refusal, and it saves its registry and publishes the changed entry
+to every node's view before it answers, as [WASM State And Recovery](wasm-state.md#generations)
+describes. The record belongs to the lifetime: it ends when the branch is removed, a returning key
+starts without one, and the owner drops a processor's record once the processor leaves the
+schedule. A key that moves to another partition starts there without one.
+
 ## Where a branch's parts live
 
 Every cluster node keeps one view of each partition's branch table. Each entry of the view holds

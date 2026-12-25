@@ -15,12 +15,12 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
-use ahash::{HashMap, HashSet};
+use ahash::HashMap;
 use imbl::{GenericHashMap, shared_ptr::DefaultSharedPtr};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_checkpoint_replication::CheckpointReplication;
 use nervix_interconnect::{BranchCheckpointCursor, RuntimeState};
-use nervix_models::CheckpointRevision;
+use nervix_models::{BranchWasmStates, CheckpointRevision};
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption},
     sync::{
@@ -201,14 +201,15 @@ impl ReplicatedBranchLifecycle {
         });
     }
 
-    /// Stop holding the copies of every branch `branches` does not name, and return the
+    /// Stop holding the copies of every branch `branches` does not name, and of every generation
+    /// of WASM guest state older than the one `branches` lists for its branch, and return the
     /// placements of those copies.
     pub(super) fn prune_passive_checkpoints(
         &self,
         branches: &NamedBranches,
     ) -> Vec<RuntimeStatePlacement> {
         let named = |placement: &RuntimeStatePlacement| {
-            placement.branch_key.is_none() || branches.names(placement.branch_key.as_ref())
+            placement.branch_key.is_none() || branches.holds(placement)
         };
         let previous = self.passive.rcu(|current| {
             #[cfg_attr(nervix_lint, expect(nervix::branch_inversion, reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"))]
@@ -319,7 +320,8 @@ pub(super) struct BranchLifecycleCheckpoint {
     branches: OnceLock<NamedBranches>,
 }
 
-/// The branches one lifecycle checkpoint names.
+/// The branches one lifecycle checkpoint names, with what each records about its WASM guest
+/// state.
 #[derive(Debug, Default)]
 pub(super) struct NamedBranches {
     /// Whether the entity held unparametrized work, which has no branch key.
@@ -331,7 +333,7 @@ pub(super) struct NamedBranches {
             reason = "this branch collection supports checkpoints, partition transfers or state recovery; use the owning partition in https://app.clickup.com/t/86bd1z3ng"
         )
     )]
-    concrete: HashSet<BranchKey>,
+    concrete: HashMap<BranchKey, BranchWasmStates>,
 }
 
 impl RuntimeStatePlacement {
@@ -586,16 +588,17 @@ impl ReplicatedBranchLifecycle {
         }
     }
 
-    /// Whether the newest lifecycle checkpoint this node holds names the branch `key` identifies.
-    /// A node that holds no lifecycle yet names no branch.
-    pub(super) fn names(
+    /// Whether the newest lifecycle checkpoint this node holds holds the state `placement` names:
+    /// its branch, in no older generation of WASM guest state than the one it lists for the
+    /// branch. A node that holds no lifecycle yet holds no branch's state.
+    pub(super) fn holds(
         &self,
-        key: Option<&BranchKey>,
+        placement: &RuntimeStatePlacement,
     ) -> error_stack::Result<bool, BranchLruSnapshotError> {
         let Some(held) = self.latest() else {
             return Ok(false);
         };
-        Ok(held.branches()?.names(key))
+        Ok(held.branches()?.holds(placement))
     }
 
     pub(super) fn replication(&self) -> &CheckpointReplication {
@@ -730,7 +733,7 @@ impl BranchLifecycleCheckpoint {
         for entry in entries {
             match entry.key {
                 Some(key) => {
-                    named.concrete.insert(key);
+                    named.concrete.insert(key, entry.wasm);
                 }
                 None => named.unparametrized = true,
             }
@@ -751,9 +754,27 @@ impl NamedBranches {
     /// work.
     pub(super) fn names(&self, key: Option<&BranchKey>) -> bool {
         match key {
-            Some(key) => self.concrete.contains(key),
+            Some(key) => self.concrete.contains_key(key),
             None => self.unparametrized,
         }
+    }
+
+    /// Whether the checkpoint names the branch `placement` keeps state for, and, for WASM guest
+    /// state, lists no later generation for that branch than the one `placement` holds. A
+    /// generation older than the listed one was replaced by a reset of the branch.
+    pub(super) fn holds(&self, placement: &RuntimeStatePlacement) -> bool {
+        let Some(key) = placement.branch_key.as_ref() else {
+            return self.unparametrized;
+        };
+        let Some(record) = self.concrete.get(key) else {
+            return false;
+        };
+        let RuntimeState::WasmProcessor { generation, .. } = placement.state else {
+            return true;
+        };
+        record
+            .generation_of(&placement.identifier)
+            .is_none_or(|listed| generation >= listed)
     }
 
     /// The branches a lifecycle names, for a test that plans against a lifecycle it made up.
@@ -763,7 +784,7 @@ impl NamedBranches {
         for key in keys {
             match key {
                 Some(key) => {
-                    named.concrete.insert(key);
+                    named.concrete.insert(key, BranchWasmStates::none());
                 }
                 None => named.unparametrized = true,
             }
@@ -775,3 +796,81 @@ impl NamedBranches {
 #[cfg(all(test, feature = "shuttle"))]
 #[path = "branch_lifecycle_state_shuttle_tests.rs"]
 mod shuttle_tests;
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+mod tests {
+    use nervix_branches::BranchSnapshotEntry;
+    use nervix_models::{
+        DomainName, ModelKind, ModelName, SchemaFingerprint, Timestamp, Unit, WasmProcessorName,
+        WasmStateGeneration,
+    };
+
+    use super::*;
+    use crate::runtime::branch_lru_state::encode_branch_lru_snapshot;
+
+    fn generation(value: u64) -> WasmStateGeneration {
+        WasmStateGeneration::try_from(value).assured("a positive test generation")
+    }
+
+    fn processor() -> ModelName {
+        ModelName::from(&WasmProcessorName::parse("guest").assured("a valid processor name"))
+    }
+
+    fn placement(key: Option<BranchKey>, generation: WasmStateGeneration) -> RuntimeStatePlacement {
+        RuntimeStatePlacement {
+            checkpoint_lineage: nervix_models::CheckpointLineage::new(0).into(),
+            domain: DomainName::parse("default").assured("a valid domain name"),
+            state: RuntimeState::WasmProcessor {
+                schema: SchemaFingerprint::from_digest([1; 32]),
+                generation,
+            },
+            kind: ModelKind::WasmProcessor,
+            identifier: processor(),
+            unit: Unit::SINGLE,
+            branch_key: key,
+        }
+    }
+
+    /// A replica holds a branch's guest state only in a generation no older than the one its
+    /// lifecycle lists for the branch: a reset of that one branch replaced every older one. A
+    /// branch the lifecycle lists no generation for, or does not name, is judged by its name.
+    #[test]
+    fn a_lifecycle_holds_no_generation_older_than_the_one_it_lists_for_a_branch() {
+        let reset = super::super::string_branch_key("tenant", "reset");
+        let plain = super::super::string_branch_key("tenant", "plain");
+        let evicted = super::super::string_branch_key("tenant", "evicted");
+        let mut record = BranchWasmStates::none();
+        record.begin_generation(processor(), generation(3));
+        let entries = [
+            BranchSnapshotEntry {
+                key: reset.clone(),
+                last_ingestion: Timestamp::from_unix_nanos(1),
+                incarnation: 1,
+                wasm: record,
+            },
+            BranchSnapshotEntry {
+                key: plain.clone(),
+                last_ingestion: Timestamp::from_unix_nanos(2),
+                incarnation: 2,
+                wasm: BranchWasmStates::none(),
+            },
+        ];
+        let checkpoint = BranchLifecycleCheckpoint::new(PersistedRuntimeStateEntry {
+            lineage: nervix_models::CheckpointLineage::new(0),
+            lsm: 2,
+            payload: encode_branch_lru_snapshot(&entries).assured("a current lifecycle encodes"),
+        });
+        let named = checkpoint.branches().assured("the lifecycle decodes");
+
+        assert!(!named.holds(&placement(reset.clone(), generation(2))));
+        assert!(named.holds(&placement(reset.clone(), generation(3))));
+        assert!(named.holds(&placement(reset, generation(4))));
+        assert!(named.holds(&placement(plain.clone(), generation(1))));
+        assert!(!named.holds(&placement(evicted, generation(3))));
+        assert!(named.names(plain.as_ref()));
+    }
+}

@@ -114,15 +114,13 @@ impl WaitingInput<'_> {
         &self,
         parts: &ProcessorParts,
         steps: &UnitSteps,
-        reset_fence: Option<&nervix_models::WasmStateReset>,
+        reset_fence: Option<&WasmStateResetFence>,
         moves: Option<&mut ProcessorPartitionMoves>,
         found: &FoundInput,
     ) -> Attention {
         let key = &found.key;
         let fenced = match reset_fence {
-            Some(reset) => reset
-                .scope()
-                .contains(key.as_ref().map(BranchKey::fingerprint).as_ref()),
+            Some(fence) => fence.contains(key.as_ref().map(BranchKey::fingerprint).as_ref()),
             None => false,
         };
         // A reset that owns the branch, or a step that holds its input back, ends before the batch
@@ -306,6 +304,7 @@ impl WaitingInput<'_> {
                 key,
                 ProcessorBranchLifetime::Appeared,
                 incarnation,
+                BranchWasmGeneration::Recorded,
                 &opening,
             )
             .await
