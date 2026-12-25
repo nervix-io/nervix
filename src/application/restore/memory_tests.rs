@@ -28,9 +28,9 @@ use error_stack::Report;
 use futures_util::stream;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_backup::{
-    ArchiveLayout, ArchiveRecord as _, ArchiveScope, BackupManifest, DeduplicatorStateDescriptor,
-    DescribedRuntimeState, DomainCapture, DomainRecord, RaftLogPosition, SectionContent,
-    SectionDigester, SectionEntry, SectionPath,
+    ArchiveLayout, ArchiveRecord as _, ArchiveScope, BackupManifest, BranchLifecycleEntry,
+    BranchLifecycleRecord, DeduplicatorStateDescriptor, DescribedRuntimeState, DomainCapture,
+    DomainRecord, RaftLogPosition, SectionContent, SectionDigester, SectionEntry, SectionPath,
 };
 use nervix_execution::{
     ChargedBytes, ExecutionConfig, Executor, MemoryBudgets, MemoryClass, Reservation,
@@ -208,6 +208,20 @@ pub(super) async fn archive(keyspace: Keyspace, schema: SchemaFingerprint) -> Ve
         keys: keyspace.keys(),
         groups: keyspace.groups,
     };
+    // A backup takes a deduplicator's keys only together with the lifecycle that names their branch.
+    let lifecycle = BranchLifecycleRecord {
+        domain: domain.clone(),
+        owner_kind: ModelKind::Deduplicator,
+        entity: entity.clone(),
+        unit: Unit::SINGLE,
+        schema,
+        revision: 5,
+        branches: vec![BranchLifecycleEntry {
+            key: BranchKeyFields::Unparametrized,
+            last_ingestion: Timestamp::from_unix_nanos(1_790_000_000_000_000_000),
+            incarnation: 1,
+        }],
+    };
     let mut sections = vec![
         section(
             SectionPath::domain_record(&domain),
@@ -218,6 +232,11 @@ pub(super) async fn archive(keyspace: Keyspace, schema: SchemaFingerprint) -> Ve
             SectionPath::domain_models(&domain),
             SectionContent::Plexus,
             MODELS.as_bytes().to_vec(),
+        ),
+        section(
+            SectionPath::branch_lifecycle(&domain, ModelKind::Deduplicator, &entity, Unit::SINGLE),
+            SectionContent::Record(BranchLifecycleRecord::KIND),
+            lifecycle.encode().assured("the branch lifecycle encodes"),
         ),
         section(
             SectionPath::deduplicator_descriptor(&domain, &entity, Unit::SINGLE, None),
