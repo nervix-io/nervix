@@ -1157,16 +1157,11 @@ fn an_older_record_racing_the_end_of_the_branch_that_moved() {
             mut holder,
             asked,
             claimant: _idle,
-            mut reports,
+            reports: _unread,
             claimants,
             older,
             newer,
         } = DividedKey::new();
-        nervix_primitives::task::spawn(async move {
-            while reports.recv().await.is_some() {
-                nervix_primitives::task::consume_budget().await;
-            }
-        });
         let spared = Arc::new(Mutex::new(false));
         nervix_primitives::task::spawn({
             let spared = Arc::clone(&spared);
