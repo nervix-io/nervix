@@ -14,7 +14,7 @@
 )]
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_model_harness::shuttle::check_interleavings;
+use nervix_model_harness::shuttle::{check_pct, check_random};
 use nervix_primitives::task::{spawn, yield_now};
 
 use super::{
@@ -158,5 +158,14 @@ fn notices_racing_the_decisions_of_an_owner() {
 
 #[test]
 fn shuttle_nodes_with_sessions_hear_of_every_ended_branch_once_and_after_the_followers() {
-    check_interleavings(notices_racing_the_decisions_of_an_owner);
+    const SCHEDULES: usize = 1_000;
+    const PCT_DEPTH: usize = 3;
+
+    // Fair select polling requests modeled random data, so both searches supply that data.
+    check_random(notices_racing_the_decisions_of_an_owner, SCHEDULES);
+    check_pct(
+        notices_racing_the_decisions_of_an_owner,
+        SCHEDULES,
+        PCT_DEPTH,
+    );
 }
