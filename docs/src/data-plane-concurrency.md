@@ -1508,6 +1508,13 @@ A unit that moves can also be asked to forget keys that other partitions took ov
 takes that request while it is frozen. It counts the forget as its work in the same way, and refuses
 it once it is frozen, as [Confirming a forget](#confirming-a-forget) explains.
 
+Such a unit can be taking keys over from other partitions as well. The drain waits for a claim that
+input waits for, because that input counts as the unit's work, and for a claim that the key's holder
+offered. It does not wait for a claim that nothing waits for, which may still be asking another
+cluster node. Once a relay's unit takes such a row in, that counts as its work in the same way. A
+frozen unit takes no key in, as [A planned move of a claimant takes no key
+in](#a-planned-move-of-a-claimant-takes-no-key-in) explains.
+
 A hold closes and observes only the relays it names, so a held graph node can still take a batch in
 from another relay after it flushed, as when the node in front of it moves too and the relay between
 them runs on another cluster node. Work therefore arrives at two moments: as it enters a route's
@@ -4268,7 +4275,9 @@ Two other failures can still bring an outdated copy back:
 `shuttle_a_materialized_holder_confirms_a_forget_only_once_the_stored_rows_lack_its_row` race
 repeated requests with the saves they wait for and with the holder's own interval.
 `shuttle_a_planned_move_captures_no_row_whose_forget_its_materialized_holder_confirms` races a
-forget of several rows with the drain, the freeze and the capture of a planned move. In the scenario
+forget of several rows with the drain, the freeze and the capture of a planned move. A move of the
+claimant raises the question from the other side, and [A planned move of a claimant takes no key
+in](#a-planned-move-of-a-claimant-takes-no-key-in) answers it. In the scenario
 `A partition returns without the keys it gave away when only its server is killed`, the claimants
 run on, so nobody asks a second time, and another key still has to move. The external chaos scenario
 [moved-branch](./cluster-chaos.md#moved-branch) does the same on the packaged image with `--fault
@@ -4289,6 +4298,58 @@ The owner test `a_frozen_holder_gives_a_key_away_and_forgets_it_only_once_its_fr
 processor's unit to this rule, and one that names a row in place of a key does the same for a relay's.
 `a_step_whose_holder_moved_waits_for_what_the_holders_next_owner_publishes` holds the claimant's wait
 to the holder's next owner.
+
+### A Planned Move Of A Claimant Takes No Key In
+
+A planned move can also begin while the unit still claims keys. The move captures the unit once it is
+frozen, and the next owner starts from what was captured. A key that the former owner took in after
+that would stay behind with it. Its node would save the key, and the holder would be told to forget
+its copy, so no running unit would have the key any more. If that save came before the next owner had
+fetched the captured state, it would even replace that state, and the move would fail. A key therefore
+either is in what the move captures, or stays with its holder until the move is over. Which one it is
+depends on what waits for the claim:
+
+- **Input waits for the key.** The parked input counts as the unit's work. The drain waits until the
+  key is settled and its input has run, so the move captures the unit with the key. This holds for
+  every claim that a record begins, in a processor's unit as in a relay's.
+- **The key's holder waits for an answer.** A processor's unit also claims a key that its holder
+  [offers](#keys-whose-records-never-arrive) it. Such a claim counts as the unit's work from its
+  beginning to its end, so the drain waits for it as well. A unit that a move holds takes no offer.
+  The holder keeps the key and offers it again after a later scan, to whichever owner the unit has
+  by then.
+- **Nothing waits for the key.** A relay's unit claims every row its catalog names as it starts, and
+  a [statement that changes state](#state-changes) can have either kind of unit claim a key. Such a
+  claim does not count as the unit's work, so the move does not wait for it, and the unit can be
+  frozen before the key arrives. A frozen unit takes no claimed key in. The claim's report waits for
+  the end of the freeze, and the holder keeps the key meanwhile, because a release changes nothing
+  there.
+
+A key can also arrive in the very moment the unit is frozen. A relay's state task runs beside the
+capture, so it counts the row it takes in as the unit's work before it looks at the freeze, and the
+drain reads that count once more after it published the freeze. Either the drain finds that work and
+lifts the freeze again until it is done, or the task finds the unit frozen and leaves the row with
+its holder. A processor's unit takes claimed keys in and answers the capture in one loop. A turn of
+that loop that did not see the freeze yet ends before the capture begins, so the capture has its key.
+
+When the move is called off, the unit takes the key in as soon as the freeze ends. When the move
+completes, the report ends with the former owner's task, and the next owner claims the key from its
+holder again: a relay's unit from the catalog it reads at its start, a processor's unit with the
+key's next input, offer or statement. Nothing is refused for good, and no record waits longer than
+the move. A claim whose report waits still counts among those the unit may have [in
+flight](#partition-transitions-and-key-claims), so a frozen unit keeps no more rows waiting than that.
+
+The owner test `a_frozen_materialized_unit_takes_in_a_claimed_row_only_once_its_freeze_ends` holds a
+relay's unit to this rule. A processor's unit is held to its three cases by
+`a_planned_move_waits_until_the_key_a_record_asked_for_has_settled`,
+`a_planned_move_waits_until_an_offered_claim_has_ended` with
+`a_unit_frozen_by_a_planned_move_takes_no_offered_key`, and
+`a_frozen_unit_takes_in_a_key_a_statement_asked_for_only_once_its_freeze_ends`.
+`shuttle_a_planned_move_captures_every_row_whose_forget_its_materialized_claimant_asks_for` races the
+claims of two rows with the drain, the freeze and the capture of a planned move, which is then
+completed or given up. `tests/features/cluster/relay_partition_move.feature` holds a row back until
+its claimant was captured, for a move that completes and for one that is given up. The external
+chaos scenario [moved-rows](./cluster-chaos.md#moved-rows) drains the claimant's node while thousands
+of rows move on the packaged image. The waits are asynchronous, so Deloxide does not observe them.
 
 ### State changes
 
@@ -4388,12 +4449,9 @@ the statement:
   processor claimed moves until a stored lifecycle of its unit names it.
 
 A key can be claimed for a statement while no input of it waits, so nothing counts the claim as the
-unit's work, and a planned move can freeze the unit before the state arrives. A frozen unit takes no
-claimed key in, whoever asked for it: the move may have captured its state already, and the old unit
-would be told to forget a key the next owner never gets. The claim's report waits for the end of the
-freeze instead. When the move is called off, the unit takes the key in then. When the move completes,
-the report ends with the unit's task, and the old unit still holds the key for the next owner. The
-same holds for a relay's records, which a unit claims at its start without an input or a statement.
+unit's work, and a planned move can freeze the unit before the state arrives. [A frozen unit takes no
+claimed key in](#a-planned-move-of-a-claimant-takes-no-key-in), so the page waits for the end of the
+move.
 
 The decision is a synchronous function of `nervix-branches` with [proofs of its
 own](./kani-proofs.md#the-registered-families). A relay changes a claimed record only once the
@@ -6471,7 +6529,7 @@ A family of names means each member runs independently through the recipe.
 | Rust client domain clock restoration (`crates/client-core/src/domain_clock.rs`) | `shuttle_a_detach_racing_a_restoration_leaves_no_attachment_of_its_clock` races a detach of an interrupted clock against the production restoration decision, with a modeled session that serves both in the order it receives them and applies each reply through the production owner: once the detach is answered the session holds no attachment of the clock and the client does not follow it, whether the restoration attached first, waited for the detach, or found the clock released. `shuttle_a_reader_racing_the_end_of_its_session_reads_the_interruption_before_restoring` races the end of the session holding an attachment against the production decision of a reader waiting for clock events, which registers for the next change and then decides under one lock between an unread event, a restoration and a wait: the reader reads the interruption, found unread or after the end woke it, and never decides to restore the clock while the interruption is unread. It fails under a decision that reads the unread events and the clocks awaiting restoration under two acquisitions, which lets the end land between them. |
 | Rust client subscription restoration (`crates/client-core/src/subscriptions.rs`) | `shuttle_a_restoration_ended_for_good_racing_a_deletion_releases_the_name` races the application's deletion of a subscription against the production owner ending its restoration for good, as the restoration follower does when the server refuses it because its relay is gone or was redefined: whichever lands first, the deletion never asks the server about a subscription nothing opened, the deleted subscription leaves no event for the application, and its name opens again once the deletion completes. |
 | Partition transitions of a parametrizer (`src/runtime/parametrizer_partition/transition_shuttle_tests.rs`) | `shuttle_a_partition_leaving_its_transition_never_refuses_a_late_claimant` races a partition owner that the retired count keeps, as it leaves the transition, against a claimant that locates a key, reads the catalog, releases and forgets. `shuttle_a_partition_set_aside_by_a_retirement_never_refuses_a_late_claimant` races the same claimant against a partition the retired count drops, whose service moves from the installed ones to those set aside. Every step finds the partition and hears that it holds nothing, wherever the end lands, and no step drains or removes a branch the partition keeps. `shuttle_a_claim_never_takes_the_branch_an_older_record_got` races an older record of an inherited key against a claimant that takes the key over from the record's partition and repeats its forget: the record is refused while the key waits to be forgotten, and the branch it gets otherwise is neither given away nor forgotten. `shuttle_a_key_taken_over_around_a_pause_is_in_one_of_the_two_copies` races the maintenance of a partition, which has one key to take over and still owes the forget of another since before it restarted, against a pause and the copies of both partitions. The former partition is copied beside the takeover and once more after it: each time its copy and the new partition's have both keys between them, and after the resume each key is in its new partition alone. `shuttle_a_key_demanded_around_a_pause_is_in_one_of_the_two_copies` does the same with a record that asks for the key. |
-| Settled claims and confirmed forgets of moved keys (`src/runtime/processor_partition_moves_shuttle_tests.rs`, `src/runtime/relay_forget_shuttle_tests.rs`) | `shuttle_a_claimed_keys_input_and_forget_follow_a_stored_lifecycle_that_names_it` races two claims against the saves they wait for: a claimed key's input runs, and its holder is asked to forget the key, only once a stored lifecycle of the claimant names it. `shuttle_a_forget_is_confirmed_only_once_the_stored_lifecycle_no_longer_names_its_key` races two requests to forget two keys, one of which both requests name, against the saves they wait for and the holder's own snapshot: both requests are confirmed, neither while the stored lifecycle names one of its keys, and a key stays in the published holdings for as long as the stored lifecycle names it. `shuttle_a_materialized_holder_confirms_a_forget_only_once_the_stored_rows_lack_its_row` holds a relay's rows and its checkpoint writer, which saves when it is asked and on its interval, to the same. `shuttle_a_planned_move_captures_no_row_whose_forget_its_materialized_holder_confirms` races a forget of several rows with a planned move of the holding relay unit: the captured rows lack every row of a confirmed forget and hold every row of a refused one, nothing changes them while the move holds the unit, and a refused forget is taken once the move is given up. |
+| Settled claims and confirmed forgets of moved keys (`src/runtime/processor_partition_moves_shuttle_tests.rs`, `src/runtime/relay_forget_shuttle_tests.rs`, `src/runtime/relay_claim_shuttle_tests.rs`) | `shuttle_a_claimed_keys_input_and_forget_follow_a_stored_lifecycle_that_names_it` races two claims against the saves they wait for: a claimed key's input runs, and its holder is asked to forget the key, only once a stored lifecycle of the claimant names it. `shuttle_a_forget_is_confirmed_only_once_the_stored_lifecycle_no_longer_names_its_key` races two requests to forget two keys, one of which both requests name, against the saves they wait for and the holder's own snapshot: both requests are confirmed, neither while the stored lifecycle names one of its keys, and a key stays in the published holdings for as long as the stored lifecycle names it. `shuttle_a_materialized_holder_confirms_a_forget_only_once_the_stored_rows_lack_its_row` holds a relay's rows and its checkpoint writer, which saves when it is asked and on its interval, to the same. `shuttle_a_planned_move_captures_no_row_whose_forget_its_materialized_holder_confirms` races a forget of several rows with a planned move of the holding relay unit: the captured rows lack every row of a confirmed forget and hold every row of a refused one, nothing changes them while the move holds the unit, and a refused forget is taken once the move is given up. `shuttle_a_planned_move_captures_every_row_whose_forget_its_materialized_claimant_asks_for` races the claims of two rows with a planned move of the claiming relay unit: the captured rows hold every row the former unit no longer has, and once the move is completed or given up, the unit that runs has every row and the former unit none. |
 | Rows that move between a materialized relay's units (`src/runtime/relay_state_task_tests.rs`, `src/runtime/materialized_partition_moves.rs`) | `shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies` runs the state tasks of two units, of which one takes two rows over from the other, one of them for a record, against a pause and the copies of both units. The former unit is copied beside the takeovers and once more after the demanded row moved: each time its copy and the new unit's have both rows between them, and after the resume the new unit alone holds both. `shuttle_a_claimed_row_is_forgotten_whenever_its_node_stores_it` races a node that stores revision after revision and offers each to the replicas, the claimed row in the last one, against the unit that installs the row and then waits: the unit goes on in every order and has the row's holder forget it. |
 | Relay branch following (`src/runtime/relay_branch_following_shuttle_tests.rs`, `src/runtime/relay_state_task_tests.rs`) | `shuttle_an_observer_reads_every_table_publication_whole_and_never_an_older_one` races a parametrizer partition's publications, which create a branch, remove one and create it again, against an observer that reads the node's table throughout: every read is a table the owner published whole and never older than one the observer read before. `shuttle_a_relay_owner_keeps_no_part_or_channel_of_a_branch_its_partition_removed` races the publication of a branch's removal against the relay owner's fan-out of a batch of that branch: once the owner has followed the removal it holds no part of the branch, and the branch's channels on the node have ended, whether the batch made a part the removal ended or came after the removal and ended its own channels. `shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed` races the same removal against a materialized relay unit's write of the branch's row: once the unit has followed the removal it holds no row of the branch. |
 | Moving parametrizer partition (`src/runtime/parametrizer_partition/planned_move.rs`, `planned_move_shuttle_tests.rs`) | `shuttle_a_branch_placed_during_a_committed_move_is_known_to_the_next_owner` races the places of two entry points, each for a new key, against the production copy and installation of a planned move, on a source and a destination node. The first races the copy. The second starts after it, and the schedule is installed once an owner answered it, while it begins to watch the move, asks again or waits: whichever owner answers, the partition's next owner knows both branches, and a place that met the resting owner is woken by the installed schedule alone, before the hold ends. `shuttle_a_branch_placed_while_a_move_is_given_up_is_known_to_the_owner_that_stays` races the same two places against the copy and the release of the hold: the owner changes nothing while the move holds the copy, the owner that stays knows both branches, and a waiter no release wakes is a deadlock. Neither sends anything between nodes; the owner tests connect a second node. |
@@ -6681,7 +6739,7 @@ against reports and announcements.
 | `runtime.acknowledgement.confirmed-after-resolved` | A reading of a tracker's confirmed roots never counts a confirmation without the resolution before it: a root's resolution is counted before its owner confirms it, the count of the confirmation releases the resolution, and a reading acquires the confirmed total before it reads the resolved one | `loom_a_reading_never_counts_a_confirmation_without_its_resolution` (`src/runtime_ack/loom_models.rs`); fails when `self.confirmed.hand_on(Ordering::Release)` in `src/runtime_ack.rs` weakened to `self.confirmed.hand_on(Ordering::Relaxed)` |
 | `runtime.acknowledgement.answered-before-let-go` | A reader that finds a row's holder at rest finds the row's answer on its way to its source: the holder answers for the row, which counts the root's resolution, before it lets go of the work the row was, and the reader acquires that work count before it reads the tracker. The channel that hands the outcome to its owner stays opaque | `loom_a_reader_that_finds_a_rows_holder_at_rest_finds_the_answer_on_its_way` (`src/runtime_ack/loom_models.rs`); fails when `self.word.fetch_sub(items, Ordering::AcqRel)` in `src/runtime_drain_count.rs` weakened to `self.word.fetch_sub(items, Ordering::Relaxed)` |
 | `runtime.ownership-handoff.flush-completion` | The ownership handoff's drain sees either an unfinished flush or the admitted message it resumed: it acquires flush completion before it reads admitted work. Parked work is retained for transfer and does not hold this drain | `loom_an_ownership_handoff_drain_sees_work_resumed_before_flush_completion` (`src/runtime/local_drain_loom_models.rs`); fails when `self.force_flushes.load(Ordering::Acquire)` in `src/runtime/entity_gate.rs` weakened to `self.force_flushes.load(Ordering::Relaxed)` |
-| `runtime.entity-drain.own-work` | Work a unit starts by itself, such as a timer that fell due or a forget of keys it gave away, either shows in the reading a planned move's drain makes after it published the unit's freeze, or the unit finds itself frozen: the unit counts the work before it looks at the freeze, the drain publishes the freeze before it updates the same count, and both reach the count by read-modify-write, so one observes the other. An ingestor's host relies on the same order, with the quiesce decision in place of the freeze: it counts the input it takes in before it reads the decision. A flag stands for the freeze and the decision, whose `ArcSwap` stays opaque | `loom_counted_work_shows_in_a_drains_reading_or_sees_what_the_drain_published` (`src/runtime_drain_count/loom_models.rs`); fails when the drain's update of the count is weakened from `AcqRel` to `Relaxed` |
+| `runtime.entity-drain.own-work` | Work a unit starts by itself, such as a timer that fell due, a forget of keys it gave away or a claimed row it takes in, either shows in the reading a planned move's drain makes after it published the unit's freeze, or the unit finds itself frozen: the unit counts the work before it looks at the freeze, the drain publishes the freeze before it updates the same count, and both reach the count by read-modify-write, so one observes the other. An ingestor's host relies on the same order, with the quiesce decision in place of the freeze: it counts the input it takes in before it reads the decision. A flag stands for the freeze and the decision, whose `ArcSwap` stays opaque | `loom_counted_work_shows_in_a_drains_reading_or_sees_what_the_drain_published` (`src/runtime_drain_count/loom_models.rs`); fails when the drain's update of the count is weakened from `AcqRel` to `Relaxed` |
 | `server.state-assignment.drained-publication` | A state-assignment drain observes every write an operation admitted under the superseded assignment completed before it returns; `ArcSwap` internals stay opaque | `loom_assignment_drain_observes_every_completed_materialized_publication` (`src/runtime/state_store_loom_models.rs`); fails when `.fetch_sub(1, Ordering::Release)` in `src/runtime/state_store.rs` weakened to `.fetch_sub(1, Ordering::Relaxed)` |
 | `interconnect.relay.irreversible-admission` | Concurrent runtime admission and transport cancellation choose exactly one irreversible relay verdict, and a later participant cannot overwrite the winner | `loom_admission_and_cancellation_choose_one_irreversible_verdict` (`crates/interconnect/src/connection/relay_admission_choice.rs`); fails when the verdict's `compare_exchange` from pending is weakened to a `swap` |
 | `runtime.kafka-offset-state.snapshot-revision` | A Kafka offset snapshot stamped with a commit's revision encodes that commit's offset: the commit stores the partition's offset before it advances the revision, the snapshot reads the revision before the offsets, and advancing releases what reading the revision acquires | `loom_a_snapshot_carrying_a_commits_revision_carries_its_offset` (`src/runtime/kafka_offset_state.rs`); fails when `LsmSequence::advance` is weakened from `SeqCst` to `Relaxed` |

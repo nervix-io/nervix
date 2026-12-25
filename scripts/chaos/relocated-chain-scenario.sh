@@ -101,30 +101,6 @@ relocated_chain_choose_nodes() {
         '{source_node: $source, window_node: $window, destination: $destination}' >"${case_dir}/nodes.json"
 }
 
-# Slows the link from the node of the sources to the node of the windows until
-# relocated_chain_heal_link, and proves on the link itself that it is slow.
-relocated_chain_slow_link() {
-    local link_dir="$1/link"
-    local sender="nervix-${relocated_chain_source_node#node-}"
-    local receiver="nervix-${relocated_chain_window_node#node-}"
-    mkdir -p "${link_dir}"
-    link_ping "${link_dir}/ping-baseline.txt" "${sender}" "${receiver}" baseline
-    link_degradation_start "${link_dir}" "${sender}" "${receiver}" delay "${project_name}-slow-link" \
-        "${overall_timeout}"
-    link_degradation_verify "${link_dir}" "${sender}" "${receiver}" delay
-    link_ping "${link_dir}/ping-fault.txt" "${sender}" "${receiver}" delay
-    "${script_dir}/verify-degraded-evidence.sh" effect delay "${link_dir}/ping-baseline.json" \
-        "${link_dir}/ping-fault.json" >"${link_dir}/effect-verdict.txt" 2>&1 \
-        || relocated_chain_fail injection "the link from ${sender} to ${receiver} did not slow down"
-}
-
-relocated_chain_heal_link() {
-    local link_dir="$1/link"
-    link_degradation_heal "${link_dir}" "nervix-${relocated_chain_source_node#node-}" \
-        "nervix-${relocated_chain_window_node#node-}" "${link_degradation_injector_id}" \
-        "${link_dir}/ping-baseline.json"
-}
-
 # Moves the graph nodes NODES names onto NODE with one RELOCATE, whose answer CASE_DIR keeps as STEP.
 # Returns 1 when it is refused.
 relocated_chain_move() {
@@ -492,7 +468,9 @@ run_relocated_chain() {
 
     phase 'relocated chain: slow the link to the windows'
     failure_category=injection
-    relocated_chain_slow_link "${case_dir}"
+    local source_host="nervix-${relocated_chain_source_node#node-}"
+    local window_host="nervix-${relocated_chain_window_node#node-}"
+    link_delay_start "${case_dir}/link" "${source_host}" "${window_host}"
     failure_category=product
 
     local round
@@ -507,7 +485,7 @@ run_relocated_chain() {
 
     phase 'relocated chain: last move and settlement'
     failure_category=injection
-    relocated_chain_heal_link "${case_dir}"
+    link_delay_heal "${case_dir}/link" "${source_host}" "${window_host}"
     failure_category=product
     # A planned move makes the junction send on what it holds, long before its collection ends.
     relocated_chain_relocate "${case_dir}" release "${relocated_chain_source_node}" 'JUNCTION chain_collect'
