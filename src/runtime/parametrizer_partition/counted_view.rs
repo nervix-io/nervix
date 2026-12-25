@@ -359,17 +359,16 @@ impl BranchTableView {
         }
         // A map of its own. One that is changed in place copies the handles beside each changed
         // key, and a count with a second handle looks used.
-        let mut branches = BranchViewMap::default();
+        let mut swept = Self {
+            branches: BranchViewMap::default(),
+            ..self.clone()
+        };
         for (key, entry) in &self.branches {
             let entry = entry.without_unused_counts();
             if !entry.is_empty() {
-                branches.insert(key.clone(), entry);
+                swept.branches.insert(key.clone(), entry);
             }
         }
-        let mut swept = Self {
-            branches,
-            ..self.clone()
-        };
         swept.next_sweep = swept
             .unnamed_keys()
             .checked_mul(2)
@@ -761,6 +760,11 @@ impl ParametrizerPartitionService {
     /// nothing new goes by it: an entry point here asks the owner for a place next, and follows its
     /// table from then on. A table that this node is reading right now can be older than what the
     /// owner said with its question, so that one is read again.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::dispatch(reason = "the caller supplies one synchronous look at the counts of \
+                                   the branches it was asked about, under the update of the view")
+    )]
     fn answer_without_table(
         &self,
         answer: impl FnOnce(&mut BranchTableView) -> Vec<NodeWork>,

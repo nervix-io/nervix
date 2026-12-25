@@ -302,6 +302,13 @@ async fn follow_ended_branches(
                   whose sessions read them"
     )
 )]
+#[cfg_attr(
+    nervix_lint,
+    nervix::dispatch(
+        reason = "the caller supplies the iteration over the names of these nodes, which it \
+                  already holds"
+    )
+)]
 async fn tell_nodes<'nodes>(
     dispatcher: &RemoteDispatcher,
     nodes: impl Iterator<Item = &'nodes ClusterNodeName>,
