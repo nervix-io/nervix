@@ -574,6 +574,10 @@ the answer names each graph node that keeps one, and the statement succeeds besi
 | `iceberg_staged_rows` | Rows an Iceberg emitter staged for its next commit |
 | `rate_limit_allowances` | What an ingestor's `RATE LIMIT` still allows |
 
+What an emitter has delivered is no state of the graph, and the answer does not name it. The series
+that a [Prometheus exposition emitter](emitters.md#prometheus) serves are such output: they start
+from nothing when its server restarts or another server takes the emitter over.
+
 #### What A Sync Waits For
 
 A `SYNC` has no time limit of its own. What cannot be saved or copied yet is waited for, and the
