@@ -127,9 +127,7 @@ async fn codec_request(runtime: &Runtime, binding: &EndpointIngestBinding) -> Ac
         match decoding.next(runtime, &mut collector).await {
             Ok(DecodeEvent::Run { messages, .. }) => runs.push(IngestRun {
                 metadata,
-                acks: root
-                    .attach_client_batch(std::num::NonZeroU32::MIN)
-                    .row_sets(),
+                acks: root.attached(),
                 messages,
             }),
             Ok(DecodeEvent::Ended { .. }) => {}
@@ -157,7 +155,9 @@ async fn batch_request(runtime: &Runtime, intake: &RequestIntake) -> AckOutcome 
                 user: &user,
                 batch: row.one_row_batch(),
                 payload_bytes: 8,
-                acks: root.attached(),
+                acks: root
+                    .attach_client_batch(std::num::NonZeroU32::MIN)
+                    .row_sets(),
                 ingested_at: Timestamp::from_unix_nanos(1),
             },
         )

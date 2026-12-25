@@ -17,9 +17,10 @@ use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 
 use nervix_execution::CpuSemaphore;
 use nervix_models::{
-    AckWindow, ClientEndpointContract, ClientProducerAdmission, ClientProducerEndReason,
-    ClientProducerLimits, ClientProducerPolicy, ClientProducerRefusal, ClientRowResult,
-    ClientSubmissionOutcome, ClientSubmissionRefusal, FieldName, ParseAsType, SchemaField,
+    AckWindow, ClientEndpointContract, ClientProcessingFailure, ClientProducerAdmission,
+    ClientProducerEndReason, ClientProducerLimits, ClientProducerPolicy, ClientProducerRefusal,
+    ClientRowResult, ClientSubmissionOutcome, ClientSubmissionRefusal, FieldName, ParseAsType,
+    SchemaField,
 };
 use nervix_primitives::{sync::mpsc, time::timeout};
 

@@ -448,10 +448,7 @@ fn an_enforced_stop_meets_a_worker_with_batches() {
                 AdmissionResult::Admitted {
                     completion, rows, ..
                 } => {
-                    completion
-                        .wait()
-                        .await
-                        .discarded("the rows identify the failed dispatch");
+                    assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
                     let rows = rows.assured("the admitted batch has one row");
                     assert_eq!(
                         rows.completed(),
