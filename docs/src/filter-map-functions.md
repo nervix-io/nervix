@@ -501,8 +501,40 @@ declared types must have the same exact type. A bare `NULL` can appear on either
 | `42` and `7` | `FALSE` | `TRUE` |
 
 `IS NOT DISTINCT FROM` and `IS DISTINCT FROM` give the same answers as `=` and `!=`, respectively.
-A simple `CASE`, `IN`, and `nullif(a, b)` use the same equality rule. Use the
-[array and vector functions](#array-and-vector-functions) to compare elements of `ARRAY` and `VEC`.
+A simple `CASE`, `IN`, `NOT IN`, `nullif(a, b)`, and constructed processor keys (deduplicator,
+reorderer, and correlator keys) all use this same equality rule. Use the
+[array and vector functions](#array-and-vector-functions) to compare elements of `ARRAY` and `VEC`
+in expressions; processor keys compare nested `ARRAY` and `VEC` fields recursively by length and
+element order, treating two missing optional lists as equal and a missing list as distinct from an
+empty list.
+
+Because `=` and `!=` always produce a required `BOOL` even when both operands are `OPTIONAL`, they
+can directly populate required boolean fields, filter routes and subscriptions, match `WHEN NULL`
+in simple `CASE`, test membership with `NULL`, and inspect processor keys consistently:
+
+```plexus,ignore
+-- Route assignment and filter on optional fields (both NULL => TRUE)
+SET codes_match = input.delivery_code = input.expected_code,
+    code_changed = input.delivery_code != input.expected_code
+WHERE input.delivery_code = input.expected_code
+
+-- Simple CASE and membership with NULL
+SET bucket = CASE input.tier
+  WHEN NULL THEN 'unset'
+  WHEN 'gold' THEN 'priority'
+  ELSE 'standard'
+END,
+    is_special = input.tier IN ('gold', NULL)
+```
+
+- **Subscriptions.** `CREATE SUBSCRIPTION s TO orders WHERE input.delivery_code = input.expected_code;`
+  and `nervix-cli subscribe s orders --where "input.delivery_code = NULL"` use the same truth table,
+  so rows where both optional fields are missing pass `=` and rows with a missing code match `= NULL`.
+- **Constructed processor keys and state inspection.** A deduplicator key, reorderer key or
+  correlator key built from an `OPTIONAL` field treats two typed `NULL`s in that field as equal and
+  a `NULL` opposite a present value as unequal. Querying the same keys with
+  `SHOW DEDUPLICATOR ... STATE keys WHERE state.coupon = NULL` or
+  `SHOW CORRELATOR ... STATE left WHERE correlation_key.coupon = NULL` follows the identical rule.
 
 The ordering comparisons `<`, `<=`, `>`, and `>=` accept two numeric, `STRING`, `DATETIME`, or
 `DURATION` operands of the same exact type, or two `DECIMAL` operands of any digits. A shorter
