@@ -1233,15 +1233,16 @@ release that fails leaves the key's branch where it was. While a step runs, the 
   reset's preparation for several snapshot intervals while a sibling branch's batch arrives.
 
 A checkpoint visits every branch, so it waits for every running step and runs alone, and the unit
-takes no input until it ends. An eviction to the branch limit holds the unit's input until the
-branches it stops have stopped, as the loop held it while it stopped them itself. A stop, a handoff
-or a drop, and the end of the domain's clock, wait for every running step and are handled once they
-have ended, while the loop keeps answering reads: a step's branch is never cut short by its unit's
-end. A drop shortens one wait. A branch that its partition removed can still have [a result to
-send](#ownership-handoff-drain-before-freeze) and wait for its relay to take it, but a drop waits for
-nothing the unit holds. So the unit's course says that it is dropped before the command is sent, and
-the step that stops the branch then ends the branch's deliveries. The course reaches the step also
-while the loop takes no command, because a batch waits for that step.
+takes no input until it ends. One that a planned move asks for visits only branches that move [still
+wants](#ownership-handoff-drain-before-freeze). An eviction to the branch limit holds the unit's
+input until the branches it stops have stopped, as the loop held it while it stopped them itself. A
+stop, a handoff or a drop, and the end of the domain's clock, wait for every running step and are
+handled once they have ended, while the loop keeps answering reads: a step's branch is never cut
+short by its unit's end. A drop shortens one wait. A branch that its partition removed can still
+have [a result to send](#ownership-handoff-drain-before-freeze) and wait for its relay to take it,
+but a drop waits for nothing the unit holds. So the unit's course says that it is dropped before the
+command is sent, and the step that stops the branch then ends the branch's deliveries. The course
+reaches the step also while the loop takes no command, because a batch waits for that step.
 
 The loop runs three other heavy steps as attempts, each of which can wait for a CPU permit or
 for room in a memory class:
@@ -1440,6 +1441,15 @@ every participant answered the first. The reading that then finds the local scop
 the ownership freeze. Capture requires both the held operation and its own coordination identity's
 freeze. The observation retains the operation's registry guard through publication, so release cannot
 withdraw its hold between observing drain and publishing capture readiness.
+
+A capture has the branches of a processor's unit hand over one after another, and its move can be
+given up meanwhile, for example because another participant's capture failed. The branches that have
+not had their turn then hand nothing over and keep what they hold, and a capture that is still
+waiting for another step of the unit is refused. The branch whose turn it is finishes first, and
+until it has, the unit stays frozen. Otherwise a reorderer's branch could still publish its copy
+without rows after the unit went on, over a save that counts those rows as kept. The publication of
+the freeze therefore counts the hand-overs that run beside the moves that hold the unit, and
+whichever ends last wakes everyone who waits for the unit.
 
 A move's reading covers every relay its units read, also one the hold leaves open because its rows
 stay inside this node. It reads the counts in the order a batch passes them: what each relay holds
@@ -2491,7 +2501,9 @@ A planned operation refuses the rows it cuts to their sources, so no copy may br
   alteration, publishes that it holds nothing. The snapshot task has stored that empty copy before
   the branch refuses its first row.
 - A handoff's checkpoint publishes the empty copy, and the branch publishes nothing more while its
-  unit is frozen. When the move is abandoned, the next publication holds the rows again.
+  unit is frozen. When the move is abandoned, the next publication holds the rows again. A request
+  for one can reach the branch together with the end of the freeze, so the branch reads the freeze
+  anew for each request.
 - An evicted branch publishes the empty copy before its replication route retires, and a branch of a
   later lifetime of the key withdraws what an earlier one published.
 
@@ -3178,12 +3190,14 @@ part. The server answers while it runs the unit as one of all servers, and the l
 as lost once that server's own run ended.
 
 A unit that a [planned move holds frozen](#ownership-handoff-drain-before-freeze) answers only once
-the freeze ended. A branch of a reorderer publishes a copy without rows as it hands over, because the
-move cuts the rows it holds once the move is committed. If the move is given up instead, the branch
-goes on with those rows, and a save made meanwhile holds none of them. The owner therefore
+the freeze ended. A branch of a reorderer publishes a copy without rows as it hands over, because
+the move cuts the rows it holds once the move is committed. If the move is given up instead, the
+branch goes on with those rows, and a save made meanwhile holds none of them. The owner therefore
 subscribes to the unit's freeze beside the changes above. The freeze counts the moves that have
 begun to freeze the unit, in the same publication, so a save during which one began is made again,
-even if that move is over by the time the save ends.
+even if that move is over by the time the save ends. A move that is given up while branches hand
+over to it leaves the unit frozen [until they are done](#ownership-handoff-drain-before-freeze), so
+no copy without rows follows a save that the owner counted.
 
 What the owner saved stands for the unit for as long as the unit goes on from it: while the unit
 keeps its history, the identity of its stored state, the kinds of state it keeps and, for the states
@@ -3226,10 +3240,11 @@ owner offered last. It looks again after each round one of them finishes. While 
 something, the next follows at once. A round that brought nothing failed, and nothing announces when
 it would succeed, so it is repeated after `OWNERSHIP_HANDOFF_POLL_INTERVAL`, the pause after which a
 node asks another one again. How seldom owners offer new states has no part in it. The follower
-holds that timer only while it owes such a retry. A round whose owner has left the live set has not
-failed: it [waits for the owner's return](#replica-catch-up). The follower wakes no task whose
-offers the replica [declines](#checkpoint-replication), because the owner offers its newest state
-again once the replica takes offers.
+holds that timer only while it owes such a retry. A round has not failed while it [waits for its
+owner's return or for a new connection to it](#replica-catch-up). The follower wakes no task that
+[declines](#checkpoint-replication) the offers of the unit's present owner, because that owner
+offers its newest state again once the replica takes them. A former owner's offer that arrives late
+is declined too. Nobody repeats that one, so it holds no follower back.
 
 Once the copy is complete, the follower ends its subscription to the rounds and, for a durable
 level, forces the store to disk once. The copy stays complete for as long as the node keeps it,

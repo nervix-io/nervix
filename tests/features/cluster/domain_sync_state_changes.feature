@@ -1,14 +1,15 @@
-@domain_sync @domain_sync_deletions
-Feature: A row deleted before a SYNC does not come back when its server is lost
-  DELETE ... STATE takes a wrong row out of a running graph at once. What the graph saved and copied
-  before still holds the row until the next regular save, so losing the server until then brings the
-  row back. A SYNC after the DELETE saves and copies what is left, and answers once that is done.
+@domain_sync @domain_sync_state_changes
+Feature: What an operator deleted or corrected before a SYNC stays so when its server is lost
+  DELETE ... STATE takes a wrong row out of a running graph at once, and UPDATE ... STATE corrects a
+  wrong value in one. What the graph saved and copied before still holds the wrong row until the next
+  regular save, so losing the server until then brings it back. A SYNC after the change saves and
+  copies what the change left, and answers once that is done.
 
-  # The first SYNC saves everything while it still holds the rows that go, and the schedule for
-  # saving never comes due, so only the second statement can save what is left. The row whose second
-  # statement saves nothing is the control: the deleted rows come back. Payments of both tenants
-  # keep arriving at the same deduplicator until the crash ends them.
-  Scenario Outline: After "<statement>" a crash of every server brings <returned> of 3 deleted rows back on <cluster_size> servers
+  # The first SYNC saves everything while it still holds the wrong rows, and the schedule for
+  # saving never comes due, so only the second statement can save what the changes left. The row
+  # whose second statement saves nothing is the control: the deleted rows and the wrong amount come
+  # back. Payments of both tenants keep arriving at the same deduplicator until the crash ends them.
+  Scenario Outline: After "<statement>" a crash of every server undoes <undone> of 3 deletions and 1 correction on <cluster_size> servers
     Given a <cluster_size> node nervix-server process cluster is started with state snapshot interval "10h"
     And the server process cluster leader is saved as placeholder "entry"
     # A slow restart of one server must not count as its loss, which would move its partitions.
@@ -97,6 +98,15 @@ Feature: A row deleted before a SYNC does not come back when its server is lost
       delete record of relay limits
       single unit: applied, examined 1, changed 1, rows 1, in flight 0
       """
+    When client "app" executes these Plexus commands
+      """
+      UPDATE RELAY limits MATERIALIZED STATE record SET amount = 150 WHERE branch.tenant = 'alpha';
+      """
+    Then the typed state change report is
+      """
+      update record of relay limits
+      single unit: applied, examined 1, changed 1, rows 1, in flight 0
+      """
     And the HTTP load admits 20 more payloads
     And the number of payloads the HTTP load got admitted is saved as placeholder "loaded_after"
     When these Plexus commands are executed on the server process cluster
@@ -108,6 +118,15 @@ Feature: A row deleted before a SYNC does not come back when its server is lost
     And client "after-restart" is connected to server process node "{{entry}}"
     Then within "60s" client "after-restart" sees deduplicator "ledger" hold at least "<loaded>" rows
     And within "60s" client "after-restart" sees relay "limits" hold <limits> materialized rows
+    When client "after-restart" executes these Plexus commands
+      """
+      SHOW RELAY limits MATERIALIZED STATE record FORMAT JSON;
+      """
+    Then the last typed inspection rows match
+      """
+      {"branch":{"tenant":"alpha"},"fields":{"tenant":"alpha","amount":<alpha_limit>}}
+      <beta_limit>
+      """
     When client "after-restart" executes these Plexus commands
       """
       SHOW DEDUPLICATOR ledger STATE keys WHERE starts_with(state.payment_id, 'paid-') FORMAT JSON;
@@ -147,16 +166,16 @@ Feature: A row deleted before a SYNC does not come back when its server is lost
       """
 
     Examples:
-      | cluster_size | statement             | returned | passes | limits | loaded            | alpha_deleted                                                  | beta_deleted                                                  |
-      | 1            | SYNC DURABLE TO OWNER | 0        | paid-1 | 1      | {{loaded_after}}  |                                                                |                                                               |
-      | 3            | SYNC DURABLE TO OWNER | 0        | paid-1 | 1      | {{loaded_after}}  |                                                                |                                                               |
-      | 1            | SHOW OPERATIONS       | 3        | paid-3 | 2      | {{loaded_before}} | {"branch":{"tenant":"alpha"},"fields":{"payment_id":"paid-1"}} | {"branch":{"tenant":"beta"},"fields":{"payment_id":"paid-1"}} |
-      | 3            | SHOW OPERATIONS       | 3        | paid-3 | 2      | {{loaded_before}} | {"branch":{"tenant":"alpha"},"fields":{"payment_id":"paid-1"}} | {"branch":{"tenant":"beta"},"fields":{"payment_id":"paid-1"}} |
+      | cluster_size | statement             | undone | passes | limits | alpha_limit | beta_limit                                                           | loaded            | alpha_deleted                                                  | beta_deleted                                                  |
+      | 1            | SYNC DURABLE TO OWNER | none   | paid-1 | 1      | 150         |                                                                      | {{loaded_after}}  |                                                                |                                                               |
+      | 3            | SYNC DURABLE TO OWNER | none   | paid-1 | 1      | 150         |                                                                      | {{loaded_after}}  |                                                                |                                                               |
+      | 1            | SHOW OPERATIONS       | all    | paid-3 | 2      | 100         | {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","amount":200}} | {{loaded_before}} | {"branch":{"tenant":"alpha"},"fields":{"payment_id":"paid-1"}} | {"branch":{"tenant":"beta"},"fields":{"payment_id":"paid-1"}} |
+      | 3            | SHOW OPERATIONS       | all    | paid-3 | 2      | 100         | {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","amount":200}} | {{loaded_before}} | {"branch":{"tenant":"alpha"},"fields":{"payment_id":"paid-1"}} | {"branch":{"tenant":"beta"},"fields":{"payment_id":"paid-1"}} |
 
-  # The first SYNC copies everything to a second server while it still holds the rows that go, and
+  # The first SYNC copies everything to a second server while it still holds the wrong rows, and
   # the schedules for saving and copying never come due. So only the second statement can tell the
-  # other server what went. Payments of both tenants keep arriving at the same deduplicator.
-  Scenario Outline: After "<statement>" the server that takes over brings <returned> of 3 deleted rows back
+  # other server what changed. Payments of both tenants keep arriving at the same deduplicator.
+  Scenario Outline: After "<statement>" the server that takes over undoes <undone> of 3 deletions and 1 correction
     Given node-1 starts with runtime-state-publication-interval = 10h
     And node-2 starts with runtime-state-publication-interval = 10h
     And node-3 starts with runtime-state-publication-interval = 10h
@@ -260,6 +279,15 @@ Feature: A row deleted before a SYNC does not come back when its server is lost
       delete record of relay limits
       single unit: applied, examined 1, changed 1, rows 1, in flight 0
       """
+    When client "app" executes these Plexus commands
+      """
+      UPDATE RELAY limits MATERIALIZED STATE record SET amount = 150 WHERE branch.tenant = 'alpha';
+      """
+    Then the typed state change report is
+      """
+      update record of relay limits
+      single unit: applied, examined 1, changed 1, rows 1, in flight 0
+      """
     And the HTTP load admits 20 more payloads
     And the number of payloads the HTTP load got admitted is saved as placeholder "loaded_after"
     When client "app" executes these Plexus commands
@@ -274,6 +302,15 @@ Feature: A row deleted before a SYNC does not come back when its server is lost
       """
     Then within "60s" client "app" sees deduplicator "ledger" hold at least "<loaded>" rows
     And within "60s" client "app" sees relay "limits" hold <limits> materialized rows
+    When client "app" executes these Plexus commands
+      """
+      SHOW RELAY limits MATERIALIZED STATE record FORMAT JSON;
+      """
+    Then the last typed inspection rows match
+      """
+      {"branch":{"tenant":"alpha"},"fields":{"tenant":"alpha","amount":<alpha_limit>}}
+      <beta_limit>
+      """
     When client "app" executes these Plexus commands
       """
       SHOW DEDUPLICATOR ledger STATE keys WHERE starts_with(state.payment_id, 'paid-') FORMAT JSON;
@@ -311,6 +348,6 @@ Feature: A row deleted before a SYNC does not come back when its server is lost
       """
 
     Examples:
-      | statement                    | returned | passes | limits | loaded            | alpha_deleted                                                  | beta_deleted                                                  |
-      | SYNC IN MEMORY TO 1 REPLICAS | 0        | paid-1 | 1      | {{loaded_after}}  |                                                                |                                                               |
-      | SHOW OPERATIONS              | 3        | paid-3 | 2      | {{loaded_before}} | {"branch":{"tenant":"alpha"},"fields":{"payment_id":"paid-1"}} | {"branch":{"tenant":"beta"},"fields":{"payment_id":"paid-1"}} |
+      | statement                    | undone | passes | limits | alpha_limit | beta_limit                                                           | loaded            | alpha_deleted                                                  | beta_deleted                                                  |
+      | SYNC IN MEMORY TO 1 REPLICAS | none   | paid-1 | 1      | 150         |                                                                      | {{loaded_after}}  |                                                                |                                                               |
+      | SHOW OPERATIONS              | all    | paid-3 | 2      | 100         | {"branch":{"tenant":"beta"},"fields":{"tenant":"beta","amount":200}} | {{loaded_before}} | {"branch":{"tenant":"alpha"},"fields":{"payment_id":"paid-1"}} | {"branch":{"tenant":"beta"},"fields":{"payment_id":"paid-1"}} |

@@ -732,9 +732,10 @@ branch by fingerprint, and the other branches are corrected. [What A `SET` List
 Writes](state-inspection.md#what-a-set-list-writes) has the complete rules.
 
 In everything else the statement works as [`DELETE`](#delete-materialized-records) does: the
-condition, the reply with one line for each partition, the waits, the three ways to end it early, and
-no place in a transaction. A correction that was not saved yet goes with the node that ran the
-partition when that node is lost.
+condition, the reply with one line for each partition, the waits, the three ways to end it early,
+and no place in a transaction. A correction that was not saved yet goes with the node that ran the
+partition when that node is lost. A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) after
+the statement saves and copies it at once.
 
 ### Describe A Relay's State
 

@@ -532,12 +532,13 @@ wait for it, and the regular saves keep their schedule.
 #### What A Sync Covers
 
 A `SYNC` covers every change the domain's graph nodes had made to their state before the statement
-was sent. A branch that had only just appeared is covered as well, and so are the rows that a
-[`DELETE ... STATE`](state-inspection.md#changing-state) removed: no loss that the level covers
-brings them back. What changes after the statement was sent may be saved with it or not. Each
-partition is saved at a moment of its own, so the saves together are no picture of the domain at one
-instant; a [backup](backup-and-restore.md) takes one. A graph node created after the request is not
-covered, and one that is dropped meanwhile is left out of the answer. [What Each Graph Node
+was sent. A branch that had only just appeared is covered as well, and so is what an operator
+[changed in the state](state-inspection.md#changing-state): no loss that the level covers brings
+back a row that a `DELETE ... STATE` removed, or undoes what an `UPDATE ... STATE` corrected. What
+changes after the statement was sent may be saved with it or not. Each partition is saved at a
+moment of its own, so the saves together are no picture of the domain at one instant; a
+[backup](backup-and-restore.md) takes one. A graph node created after the request is not covered,
+and one that is dropped meanwhile is left out of the answer. [What Each Graph Node
 Keeps](control-plane.md#what-each-graph-node-keeps) lists the states.
 
 A graph node that runs on every server, such as the ingestor of an HTTP endpoint, keeps a state of

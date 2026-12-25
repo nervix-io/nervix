@@ -1579,6 +1579,10 @@ its producers stay fenced, whoever ended the hold and however slowly the partici
 move. A participant that is cut off from the cluster's majority learns of no end and keeps the moved
 part held until it reaches the majority again; its records wait meanwhile, and none is lost.
 
+A coordinator can also give a move up while its source still captures a processor. The source then
+stays frozen a little longer than the hold, until the branch that is just [handing
+over](data-plane-concurrency.md#ownership-handoff-drain-before-freeze) is done.
+
 The write that commits a planned move carries the leadership, its node and its term, under which the
 hold was taken, and consensus refuses it under any other. A coordinator that lost its leadership and
 leads again therefore never commits a move it planned before, whose source may have run on since. A

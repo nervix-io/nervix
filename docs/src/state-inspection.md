@@ -870,7 +870,8 @@ The change is made in the owner's memory. The regular snapshot saves it, and the
 with the next publication. A change made just before its owner is lost can be lost with it, like any
 other update of that state, although the statement reported it as applied. A
 [`SYNC`](domains-and-time.md#saving-a-domain-on-request) sent after the statement saves and copies
-at once what is left. Once it has succeeded, no loss that its level covers brings a deleted row back.
+at once what is left. Once it has succeeded, no loss that its level covers brings a deleted row back
+or undoes a correction.
 
 ## Guarantees And Limits
 
