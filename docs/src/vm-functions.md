@@ -126,6 +126,7 @@ lowering fixes the scopes a bare field name reads and writes:
 | `lower_set_only_route` | Set-only constructions, such as a set-only processor route or a materialized-state `DEFAULT` | write `output` only |
 | `lower_generated_route` | Generator routes | read `generated`, write `output` |
 | `lower_parametrization` | `PARAMETRIZED BY ... SET` | read and write `branch` |
+| `lower_state_row_update` | The `SET` list of `UPDATE ... STATE` | write the row's `state` columns; reads name `state` or `branch` |
 | `lower_finalized_output_filter` | A route `WHERE` over finalized output | read `output` only |
 | `lower_route_construction` | A construction under a scope policy its caller chooses, such as a correlator route, an emitter `VALUES` mapping, or an error record | set by the caller |
 | `lower_expression` | One standalone expression, such as a subscription `WHERE` | set by the caller |

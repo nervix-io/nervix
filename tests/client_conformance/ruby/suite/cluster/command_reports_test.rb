@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 module RubySuite
-  # The typed reports of a DROP, a STOP, a DELETE of state rows and a SYNC: what a dropped entity
+  # The typed reports of a DROP, a STOP, a change of state rows and a SYNC: what a dropped entity
   # discarded, how a stop ended and what it cut, what each partition changed, and how far each
   # partition of a domain came. Each test creates its own graph.
   class CommandReportsTest < ClusterTest
@@ -127,6 +127,21 @@ module RubySuite
       applied = completed("DELETE DEDUPLICATOR #{deduplicator} STATE keys;").state_change
       assert_equal [NX::PartitionChangeOutcome::APPLIED], applied.partitions.map(&:outcome).uniq
       assert_equal 1, applied.partitions.sum(&:rows_changed)
+
+      relay = "signals_#{deduplicator}"
+      RubySuite.wait_until('the relay did not keep four readings') do
+        records_kept(relay, 'state.reading >= 0') == 4
+      end
+      # Dividing by the reading fails for the sensor whose reading is zero, which keeps its record.
+      updated = execute("UPDATE RELAY #{relay} MATERIALIZED STATE record SET reading = 100 / state.reading;")
+      assert_equal NX::Disposition::FAILED, updated.disposition
+      report = updated.state_change
+      assert_equal ['RELAY', relay], [report.entity_kind, report.entity]
+      assert_equal ['record', NX::StateChangeOperation::UPDATE], [report.table, report.operation]
+      assert_equal [NX::StateChangeFailure::ASSIGNMENT_FAILED], report.failed_branches.map(&:failure)
+      assert_equal 3, report.partitions.sum(&:rows_changed)
+      assert_equal 1, records_kept(relay, 'state.reading = 0')
+      assert_equal 3, records_kept(relay, 'state.reading > 10')
       assert_nil execute('SHOW NODES;').state_change
     end
 
@@ -190,8 +205,15 @@ module RubySuite
 
     private
 
+    # How many of the records the relay keeps satisfy the condition.
+    def records_kept(relay, condition)
+      completed("SHOW RELAY #{relay} MATERIALIZED STATE record WHERE #{condition} FORMAT JSON;")
+        .state_inspection.table.rows
+    end
+
     # A deduplicator that has let one reading of each of four sensors through and remembers it in the
-    # sensor's own branch. The first sensor's reading is zero. Returns the deduplicator's name.
+    # sensor's own branch, where relay signals_<name> keeps the reading as its record. The first
+    # sensor's reading is zero. Returns the deduplicator's name.
     def readings_seen_by_a_deduplicator
       deduplicator = unique('seen')
       [
@@ -201,7 +223,7 @@ module RubySuite
         "CREATE PARAMETRIZER by_sensor_#{deduplicator} SCHEMA sensor_#{deduplicator} " \
         'TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;',
         "CREATE RELAY signals_#{deduplicator} SCHEMA signal_#{deduplicator} " \
-        "PARAMETRIZED BY by_sensor_#{deduplicator};",
+        "PARAMETRIZED BY by_sensor_#{deduplicator} WITH MATERIALIZED STATE LAST BY TIMESTAMP;",
         "CREATE RELAY fresh_#{deduplicator} SCHEMA signal_#{deduplicator} " \
         "PARAMETRIZED BY by_sensor_#{deduplicator};",
         "CREATE CLIENT PRODUCER INGESTOR signals_in_#{deduplicator} FROM SCHEMA signal_#{deduplicator} " \

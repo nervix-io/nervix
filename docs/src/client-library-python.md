@@ -114,8 +114,9 @@ A call that ends before you learn the outcome, because its token was cancelled, 
 or its session was lost, raises an exception that carries the command's `execution_reference`. The
 command may already have run. Execute the same `Execution` again: the session sends it under the same
 identity, so the cluster runs it once and answers its one outcome. Preparing the statement again
-would make a second command. A `DELETE ... STATE` keeps no outcome, and executing it again deletes
-again: see [Read What A State Change Did](#read-what-a-state-change-did).
+would make a second command. A `DELETE ... STATE` or `UPDATE ... STATE` keeps no outcome, and
+executing it again changes rows again: see [Read What A State Change
+Did](#read-what-a-state-change-did).
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_execute.py:recover_cancelled}}
@@ -204,10 +205,11 @@ Reports](client-session-protocol.md#drop-and-stop-reports)).
 
 ### Read What A State Change Did
 
-`outcome.state_change` holds a `StateChangeReport` after a `DELETE ... STATE <table>` that began,
-also when it was cancelled or failed on part of the table, and is `None` otherwise. The disposition is
-`COMPLETED` only when every partition was changed as asked; otherwise it is `FAILED`, and what the
-report counts as changed stays changed. Each `PartitionStateChange` has its `partition`, or `None`
+`outcome.state_change` holds a `StateChangeReport` after a `DELETE ... STATE <table>` or `UPDATE ...
+STATE <table>` that began, also when it was cancelled or failed on part of the table, and is `None`
+otherwise. The disposition is `COMPLETED` only when every partition was changed as asked; otherwise it
+is `FAILED`, and what the report counts as changed stays changed. Its `operation` says which of the two
+statements it was. Each `PartitionStateChange` has its `partition`, or `None`
 for a graph node that runs as one unit, how many branches the statement examined and changed, how
 many rows it changed, how many it left alone because a message that brought them is still in flight,
 and its `outcome` with the `cancellation` or the `failure` behind it. `failed_branches` names at most a
@@ -216,10 +218,16 @@ counts the others ([Changing State](state-inspection.md#changing-state)). The re
 outcome.
 
 A token or a deadline ends only your wait. The statement goes on, and the session's next command
-waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed. The cluster
-keeps no outcome of it: executing the same `Execution` again deletes the rows that match then, and a
-`SHOW` with the same condition lists what is left. A statement that meets a stopped domain or a
-partition whose node is gone waits for it, so write a `CANCEL AFTER <duration>` where that must end.
+waits behind it, until it is done, its `CANCEL AFTER` passes or the session is closed. A statement
+that meets a stopped domain or a partition whose node is gone waits for it, so write a `CANCEL AFTER
+<duration>` where that must end.
+
+The cluster keeps no outcome of it, so executing the same `Execution` again runs the statement again
+on the rows that match then. After a `DELETE`, a `SHOW` with the same condition lists what is left.
+After an `UPDATE`, a `SHOW` of the table lists the values its rows have. Look there before you execute
+an `UPDATE` again: a second `SET quota = state.quota + 1` raises a quota twice. For the same reason the
+package never sends one again by itself, and an `UPDATE` whose session was lost raises
+`UncertainOutcomeError`.
 
 ```python
 {{#include ../../tests/client_conformance/python/suite/cluster/test_command_reports.py:state_change}}
@@ -710,7 +718,7 @@ the class or the kind, never on the message, which is the whole chain of the fai
 | `ReopenRequiredError` | `REOPEN_REQUIRED` | The endpoint changed and has to be opened again; `reopen` says why. |
 | `FatalError` | `FATAL` | A defect in the Nervix client, never an outcome of the call. The session is poisoned: every call on it, and on what was opened on it, raises `FatalError`. Release what you hold, and stop the program (N-6). |
 
-A `DELETE ... STATE` is the exception to executing again: it [keeps no
+A `DELETE ... STATE` and an `UPDATE ... STATE` are the exceptions to executing again: they [keep no
 outcome](#read-what-a-state-change-did) to learn.
 
 `execution_reference` names the command an uncertain, cancelled or timed-out call concerns, and is

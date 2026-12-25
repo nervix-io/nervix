@@ -1,4 +1,4 @@
-"""The typed reports of a DROP, a STOP, a DELETE of state rows and a SYNC: what a dropped entity
+"""The typed reports of a DROP, a STOP, a change of state rows and a SYNC: what a dropped entity
 discarded, how a stop ended and what it cut, what each partition changed, and how far each partition
 of a domain came. Each test creates its own graph."""
 
@@ -119,7 +119,8 @@ def test_a_stop_report_says_how_the_stop_ended_and_what_it_cut(
 
 def readings_seen_by_a_deduplicator(session: nx.Session, domain: str, unique: str) -> str:
     """A deduplicator that has let one reading of each of four sensors through and remembers it in the
-    sensor's own branch. The first sensor's reading is zero. Returns the deduplicator's name."""
+    sensor's own branch, where relay `signals_{unique}` keeps the reading as its record. The first
+    sensor's reading is zero. Returns the deduplicator's name."""
 
     deduplicator = f"seen_{unique}"
     for statement in (
@@ -128,7 +129,8 @@ def readings_seen_by_a_deduplicator(session: nx.Session, domain: str, unique: st
         f"CREATE SCHEMA reading_key_{unique} ( reading I64 );",
         f"""CREATE PARAMETRIZER by_sensor_{unique} SCHEMA sensor_{unique}
             TTL 1h PARTITIONS 2 MAX BRANCHES 64 EVICT LRU;""",
-        f"CREATE RELAY signals_{unique} SCHEMA signal_{unique} PARAMETRIZED BY by_sensor_{unique};",
+        f"""CREATE RELAY signals_{unique} SCHEMA signal_{unique} PARAMETRIZED BY by_sensor_{unique}
+            WITH MATERIALIZED STATE LAST BY TIMESTAMP;""",
         f"CREATE RELAY fresh_{unique} SCHEMA signal_{unique} PARAMETRIZED BY by_sensor_{unique};",
         f"""CREATE CLIENT PRODUCER INGESTOR signals_in_{unique}
             FROM SCHEMA signal_{unique}
@@ -154,6 +156,17 @@ def readings_seen_by_a_deduplicator(session: nx.Session, domain: str, unique: st
         outcome = producer.rejoin(submission, cancel=deadline())
         assert outcome.result == nx.SubmissionResult.COMPLETED
     return deduplicator
+
+
+def records_kept(session: nx.Session, relay: str, condition: str) -> int:
+    """How many of the records `relay` keeps satisfy `condition`."""
+
+    outcome = completed(
+        session, f"SHOW RELAY {relay} MATERIALIZED STATE record WHERE {condition} FORMAT JSON;"
+    )
+    inspection = outcome.state_inspection
+    assert inspection is not None and inspection.table is not None
+    return inspection.table.rows
 
 
 def test_a_state_change_report_says_what_each_partition_changed(
@@ -209,6 +222,25 @@ def test_a_state_change_report_says_what_each_partition_changed(
     assert applied is not None
     assert {change.outcome for change in applied.partitions} == {nx.PartitionChangeOutcome.APPLIED}
     assert sum(change.rows_changed for change in applied.partitions) == 1
+
+    relay = f"signals_{unique}"
+    wait_until(
+        lambda: records_kept(session, relay, "state.reading >= 0") == 4, "the relay keeping four readings"
+    )
+    # Dividing by the reading fails for the sensor whose reading is zero, which keeps its record.
+    updated = execute(
+        session, f"UPDATE RELAY {relay} MATERIALIZED STATE record SET reading = 100 / state.reading;"
+    )
+    assert updated.disposition == nx.Disposition.FAILED
+    report = updated.state_change
+    assert report is not None
+    assert (report.entity_kind, report.entity) == ("RELAY", relay)
+    assert (report.table, report.operation) == ("record", nx.StateChangeOperation.UPDATE)
+    (failed,) = report.failed_branches
+    assert failed.failure == nx.StateChangeFailure.ASSIGNMENT_FAILED
+    assert sum(change.rows_changed for change in report.partitions) == 3
+    assert records_kept(session, relay, "state.reading = 0") == 1
+    assert records_kept(session, relay, "state.reading > 10") == 3
     assert execute(session, "SHOW NODES;").state_change is None
 
 

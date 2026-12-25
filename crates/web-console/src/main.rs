@@ -746,6 +746,25 @@ impl ConsoleRequest {
         }
     }
 
+    /// Whether the request is an `UPDATE ... STATE`. The server keeps no outcome of it, and a
+    /// second run computes its values from the ones the first one wrote, so the console never
+    /// sends one again that reached the server.
+    fn updates_state_rows(&self) -> bool {
+        match self {
+            Self::Command { request, .. } => query_updates_state_rows(&request.query),
+            Self::ListDomains
+            | Self::SubscriptionStart { .. }
+            | Self::SubscriptionStop { .. }
+            | Self::SelectDomain(_)
+            | Self::DomainClockAttach { .. }
+            | Self::DomainClockDetach { .. }
+            | Self::Suggest(_)
+            | Self::Choice { .. }
+            | Self::AttachTransaction(_)
+            | Self::InspectTransaction(_) => false,
+        }
+    }
+
     /// Whether the request keeps its place in the order the console issued requests: it waits
     /// until the session can serve it and outlives a connection that ended before answering it.
     ///
@@ -1077,6 +1096,9 @@ struct SessionRequests {
     attach_owed: Option<IssuedRequest>,
     /// The pauses of tabs refused since the session loop last took them.
     tab_pauses: Vec<TabPause>,
+    /// The statements that update state rows, reached the server and lost their answers with their
+    /// connection, since the session loop last took them.
+    lost_updates: Vec<String>,
 }
 
 impl SessionRequests {
@@ -1107,6 +1129,7 @@ impl SessionRequests {
             attaching: None,
             attach_owed: None,
             tab_pauses: Vec::new(),
+            lost_updates: Vec::new(),
         }
     }
 
@@ -1676,10 +1699,23 @@ impl SessionRequests {
         }
     }
 
+    /// Holds a request the server received and whose answer its connection cannot give any more.
+    /// An update of state rows is lost instead, because sending it again could apply it twice.
+    fn hold_unanswered(&mut self, issued: IssuedRequest) {
+        if let ConsoleRequest::Command { request, .. } = &issued.request
+            && issued.request.updates_state_rows()
+        {
+            self.lost_updates.push(request.query.clone());
+            return;
+        }
+        self.hold_interrupted(issued);
+    }
+
     /// Forgets the connection that ended. Every ordered request it left unanswered waits for the
     /// next connection in its place in the issue order; a command keeps its execution reference,
     /// so the server recovers its recorded outcome instead of executing it twice. A request that
-    /// belongs to the ended connection ends with it.
+    /// belongs to the ended connection ends with it, and so does an update of state rows that
+    /// reached the server.
     fn end_connection(&mut self) {
         self.limits = None;
         self.command_retries.end_waits();
@@ -1704,16 +1740,19 @@ impl SessionRequests {
             let Some(issued) = request.awaited else {
                 continue;
             };
-            if handoff.is_some_and(|last| request_id <= last)
-                && matches!(&issued.request, ConsoleRequest::Command { .. })
-            {
+            let may_be_received = handoff.is_some_and(|last| request_id <= last);
+            if !may_be_received {
+                self.hold_interrupted(issued);
+                continue;
+            }
+            if let ConsoleRequest::Command { .. } = &issued.request {
                 let last = match self.unconfirmed_commands {
                     Some(last) => last.max(issued.order),
                     None => issued.order,
                 };
                 self.unconfirmed_commands = Some(last);
             }
-            self.hold_interrupted(issued);
+            self.hold_unanswered(issued);
         }
         self.held
             .retain(|_, request| !request.belongs_to_connection());
@@ -3051,8 +3090,7 @@ async fn run_websocket_session(
                     () = credentials.replaced(&current_auth_token).fuse() => {}
                 }
                 if !credentials.use_token(&current_auth_token) {
-                    requests.end_connection();
-                    signals.create.connection_lost();
+                    end_requests_of_connection(signals, &mut requests);
                     interrupt_subscription_tabs(signals);
                     continue;
                 }
@@ -3091,8 +3129,7 @@ async fn run_websocket_session(
                 };
                 if let Some(ended) = ended {
                     if !credentials.use_token(&current_auth_token) {
-                        requests.end_connection();
-                        signals.create.connection_lost();
+                        end_requests_of_connection(signals, &mut requests);
                         interrupt_subscription_tabs(signals);
                         continue;
                     }
@@ -3106,8 +3143,7 @@ async fn run_websocket_session(
                         // name the next one.
                         consoles.paused_at(leader.console().as_deref());
                     }
-                    requests.end_connection();
-                    signals.create.connection_lost();
+                    end_requests_of_connection(signals, &mut requests);
                     if !matches!(&ended, ConnectionEnd::ConsoleClosed) {
                         interrupt_subscription_tabs(signals);
                     }
@@ -3477,6 +3513,48 @@ async fn next_wait<Ended>(waits: &mut FuturesUnordered<LocalBoxFuture<'static, E
         .next()
         .await
         .assured("this connection owns the nonempty timer set exclusively")
+}
+
+/// Whether `query` is one `UPDATE ... STATE`.
+fn query_updates_state_rows(query: &str) -> bool {
+    match parse_client_statement(query) {
+        Ok(statement) => statement.updates_state_rows(),
+        Err(_) => false,
+    }
+}
+
+/// Ends the requests of a connection that is gone, and says in the terminal which updates of state
+/// rows it took along unanswered: the operator decides whether to run one again.
+fn end_requests_of_connection(signals: WebConsoleSignals, requests: &mut SessionRequests) {
+    requests.end_connection();
+    for query in std::mem::take(&mut requests.lost_updates) {
+        signals
+            .terminal_lines
+            .update(|terminal| terminal.extend(lost_update_lines(&query)));
+    }
+    signals.create.connection_lost();
+}
+
+/// The terminal lines about the statement `query`, which updates state rows and whose connection
+/// ended before its answer arrived.
+fn lost_update_lines(query: &str) -> [TermLine; 2] {
+    [
+        TermLine::error(format!(
+            "the connection ended before this statement was answered, so what it updated is \
+             unknown: {query}"
+        )),
+        unrepeated_update_line(),
+    ]
+}
+
+/// What the terminal says about an update of state rows that reached the server and whose outcome
+/// is unknown.
+fn unrepeated_update_line() -> TermLine {
+    TermLine::info(
+        "The server keeps no outcome of an UPDATE ... STATE, so the console does not send it \
+         again. A SHOW of the same table lists the values its rows have now. Running the \
+         statement again updates every row that matches then, also one it has updated already.",
+    )
 }
 
 /// An acknowledged subscription belongs to the connection that ended. Its tab remains desired,
@@ -4169,7 +4247,7 @@ fn apply_reply(
             SessionStep::Continue
         }
         (request, _) => {
-            requests.hold_interrupted(IssuedRequest { order, request });
+            requests.hold_unanswered(IssuedRequest { order, request });
             signals.interrupt_unreadable_session(UNEXPECTED_REPLY)
         }
     }
@@ -4183,8 +4261,9 @@ fn apply_reply(
 /// leader could not bind to the session's transaction is sent again once the transaction is
 /// attached. An unknown outcome waits before repeating on the open connection, which continues
 /// serving other messages. Each attempt keeps the command's execution reference, so the server
-/// recovers its recorded outcome instead of running it twice. A definitive outcome goes to
-/// whoever reads the command.
+/// recovers its recorded outcome instead of running it twice. The server records no outcome of an
+/// update of state rows, so the console does not repeat one whose outcome is unknown. A definitive
+/// outcome goes to whoever reads the command, and so does the unknown one of such an update.
 fn apply_command_outcome(
     signals: WebConsoleSignals,
     requests: &mut SessionRequests,
@@ -4217,7 +4296,9 @@ fn apply_command_outcome(
         };
         return repeat_at_leader(signals, requests, issued, redirect);
     }
-    if matches!(outcome.disposition, CommandDisposition::OutcomeUnknown(_)) {
+    if matches!(outcome.disposition, CommandDisposition::OutcomeUnknown(_))
+        && !query_updates_state_rows(&request.query)
+    {
         let wait = requests.command_retries.wait(
             order,
             RetryCause::OutcomeUnknown,
@@ -4288,7 +4369,8 @@ fn apply_command_outcome(
 #[derive(Debug, thiserror::Error)]
 #[error(
     "protocol violation: the reply to command execution '{expected}' names execution \
-     '{received}'; the console reconnects and sends the command again under its own reference"
+     '{received}'; the console reconnects and sends the command again under its own reference, \
+     unless that could apply it twice"
 )]
 struct ForeignCommandOutcome {
     expected: CommandExecutionReference,
@@ -4303,7 +4385,8 @@ struct ForeignCommandOutcome {
 /// the connection, which interrupts every request still waiting on it (F-8). The command keeps
 /// its place in the issue order and its whole original request, so the next connection sends it
 /// again under its own execution reference, and the server answers with the command's own
-/// recorded outcome instead of running it twice (E-3).
+/// recorded outcome instead of running it twice (E-3). An update of state rows leaves no outcome
+/// to recover, so it is lost instead.
 fn refuse_foreign_outcome(
     signals: WebConsoleSignals,
     requests: &mut SessionRequests,
@@ -4324,7 +4407,7 @@ fn refuse_foreign_outcome(
             .create
             .queued_reconnect(context.attempt, context.draft_revision);
     }
-    requests.hold_again(IssuedRequest {
+    requests.hold_unanswered(IssuedRequest {
         order,
         request: ConsoleRequest::Command { request, purpose },
     });
@@ -4983,10 +5066,15 @@ fn command_outcome_lines(outcome: CommandOutcome, query: &str) -> Vec<TermLine> 
             lines
         }
         CommandDisposition::NotLeader(redirect) => not_leader_lines(&redirect, diagnostics, query),
+        // Every command but an update of state rows is repeated until its outcome is known.
+        CommandDisposition::OutcomeUnknown(_) => {
+            let mut lines = failed_lines(message, diagnostics, query);
+            lines.push(unrepeated_update_line());
+            lines
+        }
         CommandDisposition::Failed
         | CommandDisposition::TransactionDetached { .. }
         | CommandDisposition::TransactionTakenOver { .. }
-        | CommandDisposition::OutcomeUnknown(_)
         | CommandDisposition::ExecutionReferenceConflict(_)
         | CommandDisposition::ExecutionReferenceExpired
         | CommandDisposition::PreviewStale { .. } => {
@@ -9894,6 +9982,7 @@ impl TermLineKind {
 mod tests {
     mod foreign_execution;
     mod leader_waits;
+    mod lost_updates;
     mod reply_kind;
     mod subscription_restoration;
     mod unreadable_reply;

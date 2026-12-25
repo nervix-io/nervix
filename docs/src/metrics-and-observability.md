@@ -1219,13 +1219,14 @@ back from copies.
 
 ## Changed State Rows
 
-`DELETE ... STATE` removes rows of a deduplicator's keys or of a materialized relay's records
-([Changing State](state-inspection.md#changing-state)).
+`DELETE ... STATE` removes rows of a deduplicator's keys or of a materialized relay's records, and
+`UPDATE ... STATE` corrects a materialized relay's records in place ([Changing
+State](state-inspection.md#changing-state)).
 `nervix_state_rows_changed_total{domain,node_kind,node,table,operation,outcome}` counts those rows
-on the physical node that ran the partition when they went. `node_kind` is the kind of the graph
+on the physical node that ran the partition when they changed. `node_kind` is the kind of the graph
 node in its snake_case name (`deduplicator`, `relay`), `table` the table the statement named (`keys`,
-`record`) and `operation` what it did (`delete`). `outcome` says how the statement's part on that
-physical node ended:
+`record`) and `operation` what it did (`delete`, `update`). `outcome` says how the statement's part on
+that physical node ended:
 
 - `applied`: it reached every branch it was asked for, or its partition moved to another physical
   node, which went on with the rest;
@@ -1233,10 +1234,10 @@ physical node ended:
   early;
 - `failed`: at least one branch could not be changed, or the physical node refused the change.
 
-Rows count under `cancelled` and `failed` as well, because what a statement removed before it ended
-stays removed. A graph node exposes a series only for an outcome that removed a row, and its series
+Rows count under `cancelled` and `failed` as well, because what a statement changed before it ended
+stays changed. A graph node exposes a series only for an outcome that changed a row, and its series
 leave with the graph node. They stay when the graph node is altered, and rows that a physical node
-removed before a partition left it stay in the count of that physical node. No label carries a branch
+changed before a partition left it stay in the count of that physical node. No label carries a branch
 key or a value of a row.
 
 `DESCRIBE DEDUPLICATOR` and `DESCRIBE RELAY` show the same counts as each physical node that runs
@@ -1248,8 +1249,8 @@ state_changes:
 ```
 
 Each statement also writes one `info` event on the node that served it, with the target, the table,
-the counts and how the statement ended. The event carries neither the condition nor a value of a row,
-because both can be sensitive.
+the counts and how the statement ended. The event carries neither the condition, nor the `SET` list
+of an `UPDATE`, nor a value of a row, because each of them can be sensitive.
 
 ## Branch Lifecycle Signals
 

@@ -31,8 +31,9 @@ use nervix_models::{
     CanonicalImpactSet, CommandExecutionReference, DomainLifecycleCommand, DomainName, DomainState,
     DomainStatus, ExecutionStepImpactReport, ImpactNodeCoverage, ImpactPlanningBasis, Model,
     ModelIndex, OwnershipMoveImpact, ResourceId, ResourceName, ResourceUploads, ScheduledDomain,
-    Statement, Timestamp, TransactionOperationAdmission, TransactionOperationNumber,
-    TransactionPosition, TransactionPreviewIdentity, TransactionStatus, UserName,
+    StateChangeOperation, Statement, Timestamp, TransactionOperationAdmission,
+    TransactionOperationNumber, TransactionPosition, TransactionPreviewIdentity, TransactionStatus,
+    UserName,
 };
 use nervix_plexus::client_statement::ClientStatement;
 use nervix_primitives::{
@@ -705,7 +706,10 @@ pub(in crate::application) fn transaction_statement_label(statement: &Statement)
         Statement::Backup(_) => "BACKUP",
         Statement::Restore(_) => "RESTORE",
         Statement::ResetWasmState(_) => "RESET WASM PROCESSOR STATE",
-        Statement::DeleteState(_) => "DELETE STATE",
+        Statement::ChangeState(change) => match change.change.operation() {
+            StateChangeOperation::Delete => "DELETE STATE",
+            StateChangeOperation::Update => "UPDATE STATE",
+        },
         Statement::DropNode(_) => "DROP NODE",
         Statement::CordonNode(_) => "CORDON",
         Statement::UncordonNode(_) => "UNCORDON",

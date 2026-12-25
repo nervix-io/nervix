@@ -338,9 +338,9 @@ Read-only `SHOW`, `DESCRIBE`, and `LOOKUP` statements are rejected at queue time
 `SHOW LABELS` request reads beside the queue. `CREATE DOMAIN`, `CREATE USER` and domain or
 user label edits are administrative commands that run outside the transaction.
 Session subscriptions, `UPLOAD RESOURCE`, `BACKUP`, `RESTORE`, `ROTATE CONTINUATION SECRET`,
-`DELETE ... STATE`, and node scheduling or membership operations (`CORDON`, `UNCORDON`, `DRAIN`,
-`DROP NODE`, and `RELOCATE`) are also immediate, non-transaction content. Run those statements
-outside `BEGIN`/`COMMIT`.
+`DELETE ... STATE`, `UPDATE ... STATE`, and node scheduling or membership operations (`CORDON`,
+`UNCORDON`, `DRAIN`, `DROP NODE`, and `RELOCATE`) are also immediate, non-transaction content. Run
+those statements outside `BEGIN`/`COMMIT`.
 
 Queue admission is not a blind append. The leader replays the replicated transaction prefix into a
 side-effect-free ordered plan, then checks the new statement against that plan. The planner uses one

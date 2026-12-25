@@ -61,6 +61,7 @@ fn failure_code(failure: StateChangeFailure) -> i32 {
         StateChangeFailure::RowsTooLarge => 2,
         StateChangeFailure::Interrupted => 3,
         StateChangeFailure::Refused => 4,
+        StateChangeFailure::AssignmentFailed => 5,
     }
 }
 
@@ -68,6 +69,7 @@ fn failure_code(failure: StateChangeFailure) -> i32 {
 fn changed_text(report: &StateChangeReport) -> String {
     let operation = match report.operation {
         StateChangeOperation::Delete => 1,
+        StateChangeOperation::Update => 2,
     };
     let mut text = format!(
         "changed {} {} {} {operation}\n",

@@ -237,13 +237,13 @@ Inherited transitions locate retained keys and materialized rows on demand by th
 origins and epochs. They retain holding units across subsequent topology changes and select the
 newest installed copy before reading or resuming a key.
 
-`DELETE ... STATE` changes a key once, in whichever partition holds its state when the statement
-reaches it. The statement asks the partitions that still hold moving keys first and the partitions
-the keys belong in after them, and waits for a key that is being handed over. Where a producer
-places the keys, two partitions can each keep rows of one key, and the statement changes both. [While
-The Partition Count Changes](state-inspection.md#while-the-partition-count-changes) describes the
-order. A statement that was already running when the partition count changes ends as cancelled
-instead.
+`DELETE ... STATE` and `UPDATE ... STATE` change a key once, in whichever partition holds its state
+when the statement reaches it. The statement asks the partitions that still hold moving keys first
+and the partitions the keys belong in after them, and waits for a key that is being handed over.
+Where a producer places the keys, two partitions can each keep rows of one key, and the statement
+changes both. [While The Partition Count
+Changes](state-inspection.md#while-the-partition-count-changes) describes the order. A statement that
+was already running when the partition count changes ends as cancelled instead.
 
 `SHOW DEDUPLICATOR ... STATE` and `SHOW WINDOW PROCESSOR ... STATE` list a moving key under
 exactly one partition: its holder until the claimant installs the key, and the claimant from then
@@ -551,6 +551,9 @@ Current semantics:
   branch's materialized entry and replicates that deletion
 - [`DELETE RELAY ... MATERIALIZED STATE record`](#delete-materialized-records) deletes entries while
   their branches live on, and the next record of a branch creates its entry again
+- [`UPDATE RELAY ... MATERIALIZED STATE record`](#correct-a-materialized-record) corrects fields of
+  entries in place, each of which keeps its timestamp and watermarks, so the next newer record
+  replaces it
 
 Because watermark and timestamp metadata travel alongside rows inside relay batches, batching does not change `LAST BY TIMESTAMP` semantics. Materialized state still compares records using the preserved runtime metadata for each row.
 
@@ -663,7 +666,8 @@ metrics as unavailable.
 ### Delete Materialized Records
 
 A wrong record stays the relay's newest record of its branch until the source sends a newer one.
-Delete it to take it away at once:
+Delete it to take it away at once, or [correct it](#correct-a-materialized-record) where only some of
+its values are wrong:
 
 ```plexus
 DELETE RELAY events MATERIALIZED STATE record WHERE branch.tenant = 'alpha';
@@ -692,6 +696,45 @@ before that. A [`SYNC`](domains-and-time.md#saving-a-domain-on-request) after th
 change at once. [Changing State](state-inspection.md#changing-state) describes this, alterations and
 moves that meet the statement, and the complete reply. The statement cannot be part of a `BEGIN ...
 COMMIT` transaction.
+
+### Correct A Materialized Record
+
+One wrong value does not have to cost the whole record. Say the newest profile of tenant `alpha` has
+`enabled = true` by mistake. Correct the field where it is:
+
+```plexus
+UPDATE RELAY profiles MATERIALIZED STATE record SET enabled = false WHERE branch.tenant = 'alpha';
+```
+
+Every graph node that reads the record sees `enabled = false` from its next batch on, and the other
+fields and the other branches stay as they are. The record keeps its timestamp and its ingestion
+watermarks, so the source stays the authority: its next newer record for `alpha` replaces the
+corrected one, and an older one does not.
+
+Nothing passes through the relay. Its consumers and subscriptions receive no message for the
+correction, and no message that waits for a record of the branch is released, because the branch had
+one already.
+
+A value may read the record's own fields as `state.<field>`, the branch key as `branch.<field>`, and
+constants. The assignments run in their written order, so `note` below names the doubled quota:
+
+```plexus
+UPDATE RELAY profiles MATERIALIZED STATE record
+  SET quota = state.quota * 2, note = concat(branch.tenant, ': ', CAST::<STRING>(state.quota))
+  WHERE state.quota < 100;
+```
+
+Types, `OPTIONAL` and `SENSITIVE` fields follow the rules of a route's `SET`, so a value read from a
+sensitive field needs `leak_sensitive(...)` to reach a field that is not. A field of the branch key
+and the watermarks cannot be set. All of this is checked before any record changes. If an expression
+fails on one record, such as a division by zero, that record stays as it is, the reply names its
+branch by fingerprint, and the other branches are corrected. [What A `SET` List
+Writes](state-inspection.md#what-a-set-list-writes) has the complete rules.
+
+In everything else the statement works as [`DELETE`](#delete-materialized-records) does: the
+condition, the reply with one line for each partition, the waits, the three ways to end it early, and
+no place in a transaction. A correction that was not saved yet goes with the node that ran the
+partition when that node is lost.
 
 ### Describe A Relay's State
 

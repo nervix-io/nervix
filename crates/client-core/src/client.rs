@@ -98,11 +98,12 @@ pub(crate) const LOCAL_STATEMENT_IN_TRANSACTION: &str =
 
 /// One prepared statement's identity and inputs. Keep this handle to retry a durable command
 /// after a cancelled waiter or an uncertain transport result: every attempt uses the same domain,
-/// transaction fence and durable execution reference. CREATE SUBSCRIPTION, DELETE SUBSCRIPTION,
-/// ATTACH DOMAIN CLOCK and DETACH DOMAIN CLOCK are session-local requests. Their reference is not
-/// a durable identity. Repeating any of these requests may be refused after the first succeeded;
-/// for example, a repeated DELETE fails when the subscription is already absent. Inspect the
-/// current session state to learn their effect.
+/// transaction fence and durable execution reference. DELETE ... STATE and UPDATE ... STATE are not
+/// durable: running their handle again changes the rows that match then. CREATE SUBSCRIPTION,
+/// DELETE SUBSCRIPTION, ATTACH DOMAIN CLOCK and DETACH DOMAIN CLOCK are session-local requests.
+/// Their reference is not a durable identity. Repeating any of these requests may be refused after
+/// the first succeeded; for example, a repeated DELETE fails when the subscription is already
+/// absent. Inspect the current session state to learn their effect.
 #[derive(Debug, Clone)]
 pub struct ExecutionHandle {
     query: String,
@@ -178,6 +179,7 @@ impl ExecutionHandle {
         matches!(
             self.route,
             StatementRoute::Command
+                | StatementRoute::UpdateState
                 | StatementRoute::ResolveOperation
                 | StatementRoute::Backup(_)
                 | StatementRoute::Restore(_)
@@ -217,6 +219,17 @@ impl CommandAttempts {
             }
             _ => {}
         }
+    }
+
+    /// Whether the latest attempt's result is the command's own, because another attempt could
+    /// repeat what an earlier one did: the observers of `execution` would be given the same records
+    /// again, or an `UPDATE ... STATE` that a server may have received would update its rows a
+    /// second time. Only the caller can tell whether such a command may run again.
+    fn forbid_another(&self, execution: &ExecutionHandle) -> bool {
+        if execution.observers.delivered_records() {
+            return true;
+        }
+        self.admission_possible && matches!(execution.route, StatementRoute::UpdateState)
     }
 }
 
@@ -268,6 +281,10 @@ enum StatementRoute {
     Refused(&'static str),
     /// Statements the server executes as one command.
     Command,
+    /// One `UPDATE ... STATE` alone, which the server executes as a command and keeps no outcome
+    /// of. A second run would compute its values from the ones the first one wrote, so the client
+    /// sends it again only while no earlier attempt can have reached a server.
+    UpdateState,
     /// One `CANCEL '<id>'` or `ENFORCE '<id>'` alone, which the server serves beside the commands
     /// the session waits for, so the client sends it beside its own commands too.
     ResolveOperation,
@@ -353,6 +370,9 @@ impl StatementRoute {
         let Some(parsed) = statements.into_iter().next() else {
             return Self::Command;
         };
+        if parsed.statement.updates_state_rows() {
+            return Self::UpdateState;
+        }
         let statement = parsed.source(query).to_string();
         let offset = parsed.span.start;
         match parsed.statement {
@@ -705,6 +725,13 @@ impl Client {
     /// recover its outcome under that identity; a session-local request may be refused after an
     /// earlier attempt succeeded.
     ///
+    /// The server keeps no outcome of a statement that changes state rows. When its session is
+    /// lost, a `DELETE ... STATE` is sent again and removes the rows that match then. An `UPDATE
+    /// ... STATE` that may have reached the server is not, because a second run would compute its
+    /// values from the ones the first one wrote: the call fails with
+    /// [`ClientError::UncertainCommand`]. An answer that leaves its outcome unknown is returned as
+    /// it is.
+    ///
     /// The call is the prepared execution itself rather than a future that awaits it, so a host
     /// blocking on it carries no extra frame on its thread's stack.
     pub fn execute_prepared(
@@ -723,12 +750,12 @@ impl Client {
     /// [`CancellationStage::BeforeAdmission`](nervix_client_wire::CancellationStage), and had no
     /// effect. One it had admitted keeps running, so the call fails with
     /// [`ClientError::UncertainCommand`] above the cancellation; a command that finished first
-    /// returns its outcome, and so does a `DELETE ... STATE` that had begun, which the cancellation
-    /// ends. Every other wait of the call stops at once: a call cancelled between
-    /// attempts, or while it opens a session or follows a redirect, sends nothing more and fails
-    /// with [`ClientError::CallCancelled`], beneath `UncertainCommand` for a command it may already
-    /// have sent. A statement the client serves itself or streams on a call of its own stops where
-    /// it waits, as when its caller drops the future: an upload fails with
+    /// returns its outcome, and so does a `DELETE ... STATE` or `UPDATE ... STATE` that had begun,
+    /// which the cancellation ends. Every other wait of the call stops at once: a call cancelled
+    /// between attempts, or while it opens a session or follows a redirect, sends nothing more and
+    /// fails with [`ClientError::CallCancelled`], beneath `UncertainCommand` for a command it may
+    /// already have sent. A statement the client serves itself or streams on a call of its own
+    /// stops where it waits, as when its caller drops the future: an upload fails with
     /// [`ClientError::UncertainUpload`] and a restore with `UncertainCommand` above
     /// `CallCancelled`. The archive download of a `BACKUP` that completed is not stopped.
     pub fn execute_prepared_with_cancellation(
@@ -1080,7 +1107,7 @@ impl Client {
             let mut leadership = self.observe_leader_retry().await;
             let result = self.execute_once(execution, deadline, cancellation).await;
             attempts.observe(&result);
-            if execution.observers.delivered_records() {
+            if attempts.forbid_another(execution) {
                 return result;
             }
             let outcome = match result {
@@ -1309,6 +1336,7 @@ impl Client {
                 cancellation.unless_requested(restoring).await?
             }
             StatementRoute::Command
+            | StatementRoute::UpdateState
             | StatementRoute::ResolveOperation
             | StatementRoute::Backup(_) => {
                 let request = ClientRequest::Command(CommandRequest {

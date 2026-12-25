@@ -36,9 +36,9 @@
  *   already admitted: a cancelled durable command keeps its execution reference, and executing
  *   the same `nx_execution` again recovers its outcome; a cancelled submission wait leaves the
  *   batch with its producer; a cancelled read leaves the read with its consumer; a cancelled
- *   settlement may still have settled its delivery. A DELETE ... STATE is no durable command: it
- *   goes on after a cancelled wait until it is done, its CANCEL AFTER passes or its session ends,
- *   and executing it again deletes again.
+ *   settlement may still have settled its delivery. A DELETE ... STATE or UPDATE ... STATE is no
+ *   durable command: it goes on after a cancelled wait until it is done, its CANCEL AFTER passes or
+ *   its session ends, and executing it again changes the matching rows again.
  *
  * Bulk data
  *   Row events keep the verified frame they were decoded from. `nx_event_frame` borrows those
@@ -631,7 +631,9 @@ typedef enum nx_stop_cut_reason {
 /* What a statement does with the rows it selects in a state table. */
 typedef enum nx_state_change_operation {
     /* DELETE: the rows go. */
-    NX_STATE_CHANGE_DELETE = 1
+    NX_STATE_CHANGE_DELETE = 1,
+    /* UPDATE: the rows stay, with the values the statement sets. */
+    NX_STATE_CHANGE_UPDATE = 2
 } nx_state_change_operation;
 
 /* How a statement's change of one partition ended. */
@@ -668,7 +670,10 @@ typedef enum nx_state_change_failure {
      * known. */
     NX_STATE_CHANGE_FAILURE_INTERRUPTED = 3,
     /* The node that runs the partition refused the change. */
-    NX_STATE_CHANGE_FAILURE_REFUSED = 4
+    NX_STATE_CHANGE_FAILURE_REFUSED = 4,
+    /* A value of the SET list could not be computed for the branch's row, so the row stays as it
+     * was. */
+    NX_STATE_CHANGE_FAILURE_ASSIGNMENT_FAILED = 5
 } nx_state_change_failure;
 
 /* The safety a SYNC asked for: where the state of every partition had to be. */
@@ -862,8 +867,9 @@ void nx_execution_free(nx_execution *execution);
    A repeated CREATE, DELETE or ATTACH may be refused after the first succeeded; for example a
    repeated DELETE fails when the subscription is already absent. None recovers the earlier
    outcome under the execution reference. Inspect the session or its events to establish current
-   state. DELETE ... STATE has no durable outcome either: running it again deletes the rows that
-   match then, and a SHOW with the same condition lists the rows that are left. */
+   state. DELETE ... STATE and UPDATE ... STATE have no durable outcome either: running one again
+   changes the rows that match then, and a SHOW with the same condition lists the rows that match
+   now. */
 nx_error *nx_session_execute(nx_session *session, const nx_execution *execution,
                              const nx_cancel *cancel, nx_outcome **out);
 
@@ -1013,9 +1019,9 @@ void nx_stop_report_free(nx_stop_report *report);
 
 /* ---- State change reports ----------------------------------------------------------------- */
 
-/* Retain what a statement that changes a state table changed, independently of outcome. A DELETE of
-   state rows that began reports it, also when it was cancelled or failed on part of the table.
-   Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with
+/* Retain what a statement that changes a state table changed, independently of outcome. A DELETE or
+   UPDATE of state rows that began reports it, also when it was cancelled or failed on part of the
+   table. Every other outcome fails with NX_ERROR_INVALID_ARGUMENT. Free with
    nx_state_change_report_free. */
 nx_error *nx_outcome_state_change(const nx_outcome *outcome, nx_state_change_report **out);
 /* The changed graph node: its kind as Plexus names it, such as DEDUPLICATOR, and its name. The bytes

@@ -269,14 +269,17 @@ correlator's `left` and `right` tables carry the key each record waits under as
 the CLI chapter for one-shot JSON output; programs consume `CommandOutcome.state` directly.
 
 To remove wrong rows from a running graph, use `DELETE DEDUPLICATOR <name> STATE keys [WHERE
-<condition>] [CANCEL AFTER <duration>];` or `DELETE RELAY <name> MATERIALIZED STATE record ...;`. Run
-the `SHOW` with the same condition first, because without `WHERE` every row of every branch goes. No
-other state table accepts a change. Send the statement outside a transaction. Read [Processors →
+<condition>] [CANCEL AFTER <duration>];` or `DELETE RELAY <name> MATERIALIZED STATE record ...;`. To
+correct a relay's record in place, use `UPDATE RELAY <name> MATERIALIZED STATE record SET <field> =
+<expression>[, ...] [WHERE <condition>] [CANCEL AFTER <duration>];`. Run the `SHOW` with the same
+condition first, because without `WHERE` the statement changes every row of every branch. No other
+state table accepts a change. Send the statement outside a transaction. Read [Processors →
 Delete Remembered Keys](../../../docs/src/processors.md#delete-remembered-keys), [Relay → Delete
-Materialized Records](../../../docs/src/relay.md#delete-materialized-records) and [State Inspection →
-Changing State](../../../docs/src/state-inspection.md#changing-state) for partial results, lost
-owners, alterations during the statement and what consumers do without a record. Programs read
-`CommandOutcome.state_change`, which is present on a failed command too.
+Materialized Records](../../../docs/src/relay.md#delete-materialized-records), [Relay → Correct A
+Materialized Record](../../../docs/src/relay.md#correct-a-materialized-record) and [State Inspection →
+Changing State](../../../docs/src/state-inspection.md#changing-state) for what a `SET` list reads and
+sets, partial results, lost owners, alterations during the statement and what consumers do without a
+record. Programs read `CommandOutcome.state_change`, which is present on a failed command too.
 
 For Model, domain, logical resource and user metadata, read [Entity Labels](../../../docs/src/entity-labels.md)
 for supported targets, limits, staged resource and Model reads, and administrative admission.
@@ -494,8 +497,8 @@ statement must select that same domain. Transactions and commit progress are rep
 resumable, but their content is deliberately limited to that domain's model mutations, domain
 configuration/lifecycle, `CREATE RESOURCE`, and `RESET WASM PROCESSOR ... STATE`. Keep
 `CREATE DOMAIN`, `CREATE USER`, other read-only statements, subscriptions, `USE`,
-`ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, resource uploads, backups, restores,
-and node administration outside the transaction. Plan restore capacity for independently admitted archive
+`ATTACH DOMAIN CLOCK`/`DETACH DOMAIN CLOCK`, `DELETE ... STATE`, `UPDATE ... STATE`, resource uploads,
+backups, restores, and node administration outside the transaction. Plan restore capacity for independently admitted archive
 metadata and streamed checkpoint I/O, following the backup guidance in `references/configuring-nervix.md`.
 Size node memory for every execution pool, including active snapshots and optional retained materialized-source reads;
 the default startup requirement is 2,787 MiB, including both database caches but not their memtables, which need
