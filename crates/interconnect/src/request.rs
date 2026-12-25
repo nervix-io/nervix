@@ -24,7 +24,7 @@ use ahash::HashMap;
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use futures_util::{Stream, StreamExt as _};
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{ChargedBytes, CpuSemaphore, Executor, Reservation};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeName, CoordinationIdentity, DomainClockAuthorityRevision,
@@ -32,7 +32,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption},
-    sync::{Arc, Notify, StdArc},
+    sync::{Arc, Notify, StdArc, watch},
     time::Instant,
 };
 use rkyv::{
@@ -897,6 +897,9 @@ pub(crate) struct RequestState {
     /// target counts as live so bootstrap discovery can reach its peers.
     live_nodes: ArcSwapOption<BTreeSet<ClusterNodeName>>,
     membership_changed: Notify,
+    /// Counts the live memberships that list a node the one before them did not. Discovery
+    /// publishes a membership with every round of its probes, and most of them bring nobody back.
+    member_returns: watch::Sender<u64>,
     /// The admission of the requests this node sends.
     outbound: Arc<RequestAdmissions>,
     /// The admission of the requests this node serves.
@@ -930,6 +933,7 @@ impl RequestState {
             handlers: ArcSwap::from_pointee(HandlerTable::default()),
             live_nodes: ArcSwapOption::empty(),
             membership_changed: Notify::new(),
+            member_returns: watch::channel(0).0,
             outbound: Arc::new(RequestAdmissions::new()),
             inbound: Arc::new(RequestAdmissions::new()),
             observations,
@@ -1526,7 +1530,23 @@ impl RequestState {
                 }
             }
         }
+        if !returned.is_empty() {
+            // The membership published above lists the nodes already, so whoever this wakes finds
+            // them live.
+            self.member_returns.send_modify(|returns| {
+                *returns = returns
+                    .checked_add(1)
+                    .assured("discovery publishes fewer than 2^64 live memberships");
+            });
+        }
         returned
+    }
+
+    /// Subscribes to the live memberships that list a node the one before them did not.
+    fn subscribe_member_returns(&self) -> MemberReturns {
+        MemberReturns {
+            subscription: self.member_returns.subscribe(),
+        }
     }
 
     pub(crate) async fn target_left(&self, node: &ClusterNodeName) {
@@ -1560,6 +1580,24 @@ impl RequestState {
     pub(crate) fn shutdown(&self) {
         self.release_handlers();
         self.membership_changed.notify_waiters();
+    }
+}
+
+/// A subscription to the members that return: it wakes when its transport is given a live
+/// membership that lists a node the one before it did not, a node that joins for the first time
+/// included. The first membership a transport is given returns nobody.
+pub struct MemberReturns {
+    subscription: watch::Receiver<u64>,
+}
+
+impl MemberReturns {
+    /// Resolves once a member returned after the subscription was taken or last resolved, and
+    /// never once the transport is gone. Returns that came together resolve it once, and membership
+    /// lists each of those members as live by then, unless it left again.
+    pub async fn returned(&mut self) {
+        if self.subscription.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -1756,6 +1794,12 @@ impl Transport {
     /// Resolves once membership lists `node` as live again, at once when it does now.
     pub async fn target_returned(&self, node: &ClusterNodeName) {
         self.inner.requests().target_returned(node).await;
+    }
+
+    /// Subscribes to the members that return, whichever they are. Subscribe before reading what a
+    /// return changes, so one that comes in between counts.
+    pub fn subscribe_member_returns(&self) -> MemberReturns {
+        self.inner.requests().subscribe_member_returns()
     }
 
     /// The process epoch of `node`'s run that this transport's relay protocol is bound to: the run
@@ -2519,6 +2563,44 @@ mod tests {
         assert!(
             !requests.target_is_live(&node_a),
             "a published empty membership has no live target"
+        );
+    }
+
+    #[test]
+    fn only_a_membership_that_lists_another_node_announces_a_return() {
+        use futures_util::FutureExt as _;
+
+        let requests = RequestState::new(Arc::new(TransportObservations::default()));
+        let node_a = ClusterNodeName::parse("node-a")
+            .assured("the test node name follows the public node-name grammar");
+        let node_b = ClusterNodeName::parse("node-b")
+            .assured("the test node name follows the public node-name grammar");
+        let both = BTreeSet::from([node_a.clone(), node_b.clone()]);
+        let without_b = BTreeSet::from([node_a]);
+        let mut returns = requests.subscribe_member_returns();
+
+        requests.replace_live_nodes(&both);
+        requests.replace_live_nodes(&both);
+        requests.replace_live_nodes(&without_b);
+        assert!(
+            returns.returned().now_or_never().is_none(),
+            "neither the first membership, one that repeats it nor one that lost a node returns \
+             anybody"
+        );
+
+        requests.replace_live_nodes(&both);
+        assert!(
+            requests.target_is_live(&node_b),
+            "the membership lists the returned node before it announces the return"
+        );
+        assert!(
+            returns.returned().now_or_never().is_some(),
+            "node-b is listed again"
+        );
+        requests.replace_live_nodes(&both);
+        assert!(
+            returns.returned().now_or_never().is_none(),
+            "one return is announced once"
         );
     }
 }

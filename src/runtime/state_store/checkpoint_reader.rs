@@ -189,9 +189,6 @@ impl RuntimeStateStore {
     /// The checkpoint `placement` selects now, described without reading a payload stored in
     /// pieces: its header carries their length and digest, and a payload stored whole is at most
     /// one chunk.
-    ///
-    /// Non-security BLAKE3: describes a node-owned checkpoint stored whole to the node that
-    /// receives it, which checks the bytes against it; the interconnect authenticates the peer.
     pub(in crate::runtime) fn selected_copy(
         &self,
         placement: &RuntimeStatePlacement,
@@ -210,12 +207,7 @@ impl RuntimeStateStore {
         };
         let checkpoint = StoredCheckpoint::decode(&raw)?;
         let metadata = match &checkpoint {
-            StoredCheckpoint::Inline(entry) => CheckpointMetadata {
-                lineage: entry.lineage,
-                lsm: entry.lsm,
-                length: u64::try_from(entry.payload.len()).verified("a payload length fits u64"),
-                digest: *blake3::hash(&entry.payload).as_bytes(),
-            },
+            StoredCheckpoint::Inline(entry) => CheckpointMetadata::of(entry),
             StoredCheckpoint::Segmented(metadata) => *metadata,
         };
         Ok(Some(SelectedCopy {

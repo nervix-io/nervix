@@ -286,6 +286,13 @@
           "run": ["observed-handoff", "--nodes", "3"]
         },
         {
+          "id": "returned-replica",
+          "shard": 18,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a node that takes a window over again and drops the rows of a branch that began while it was away",
+          "run": ["returned-replica"]
+        },
+        {
           "id": "moved-partition",
           "shard": 8,
           "budget_minutes": 12,

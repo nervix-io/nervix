@@ -7,8 +7,8 @@
 #                     The orders of both sources wait in the correlator for their payments.
 #   "payments"        one payment for every order, in the orders' order, and, ahead of the payment of
 #                     every $every-th order of a branch, a payment of zero units. Dividing its amount
-#                     by its units fails, so its CORRELATE WHERE cannot be computed against any
-#                     waiting order of its branch.
+#                     by its units fails, so the right side of CORRELATE BY cannot compute its key,
+#                     and the payment fails alone while every waiting order of its branch waits on.
 #
 # The orders of both order sources share one numbering of sequences from 0, and the payments have
 # their own. Event IDs name the run, the source and the sequence, so no two records share one.

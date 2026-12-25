@@ -257,10 +257,11 @@ For stateful processor tables (`keys`, `pending`, `left`/`right`, `rows`/`header
 `header`/`state`), read [Processors → Inspect Held Rows](../../../docs/src/processors.md#inspect-held-rows)
 and sibling inspection sections; all six non-WASM statements use `STATE <table> [WHERE <condition>]`
 and reject `FOR` clauses (only `SHOW WASM PROCESSOR` and `RESET WASM PROCESSOR` use `FOR`). A
-reorderer's `pending` table carries each row's key as `ordering_key.<field>` columns, under the key
-schema's exact field names, beside the row's own `state.<column>` columns even when the names
-coincide, and `WHERE` reads them the same way. Read the CLI chapter for one-shot JSON output;
-programs consume `CommandOutcome.state` directly.
+reorderer's `pending` table carries each row's key as `ordering_key.<field>` columns, and a
+correlator's `left` and `right` tables carry the key each record waits under as
+`correlation_key.<field>` columns, under the key schema's exact field names, beside the row's own
+`state.<column>` columns even when the names coincide, and `WHERE` reads them the same way. Read
+the CLI chapter for one-shot JSON output; programs consume `CommandOutcome.state` directly.
 
 To remove wrong rows from a running graph, use `DELETE DEDUPLICATOR <name> STATE keys [WHERE
 <condition>] [CANCEL AFTER <duration>];` or `DELETE RELAY <name> MATERIALIZED STATE record ...;`. Run
@@ -769,7 +770,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
     `CASE` without `ELSE`) reaches a required field only through `coalesce`;
   - every route whose functions can fail has an `ON EVALUATION ERROR` arm, or one that covers it,
     which also receives a failed ingestor `PARAMETRIZED BY ... SET`, and expressions that can fail
-    stay out of deduplication and reorderer keys, `CORRELATE WHERE`, inferencer `INPUTS`, and a
+    stay out of deduplication, reorderer and correlator keys, inferencer `INPUTS`, and a
     reingestor's `PARAMETRIZED BY ... SET`, which have no error route;
   - equality and membership return required `BOOL`. Two `NULL` values compare equal, a simple
     `CASE` can match `WHEN NULL`, and `IN` sets can contain `NULL` alongside constants of the
@@ -874,6 +875,15 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   whatever order the construction writes them in; nulls first, lists element by element with a
   proper prefix first, and equal keys in arrival order. A change to the key, including an edit of the
   key schema's fields, releases the held rows under the old key before the new one applies.
+- Pair correlator records by a key: `CORRELATE BY SCHEMA <schema> LEFT <construction> RIGHT
+  <construction>`, where each side writes `INHERIT`, ordered `SET` assignments, or both, from its
+  own record only. A left `SET` reads `left.field` and a right `SET` reads `right.field`; either
+  may read `output.field` it set earlier, and neither reads a bare name, `input` or the other side.
+  Put every rule that must hold between a pair, such as an equal amount, into the key as a field
+  both sides write; normalize references with functions on each side, such as `lower`. Two records
+  pair only when every key field is equal: two nulls are equal, lists compare element by element in
+  order. A key that cannot be computed fails only the arriving record. See [Processors →
+  Correlator](../../../docs/src/processors.md#correlator).
 - Treat JSON, CBOR, and AVRO wire schemas as distinct entity kinds. Their names may coincide, so
   creation, alteration and addressing must select the exact format. For codec reference syntax,
   follow `Schemas And Codecs` → `Codecs`; its head supplies the wire format.
@@ -1311,7 +1321,7 @@ literal HTTP polling headers, at model creation and when a later cap is lowered.
   `WASM Processor Guests` for the meaning of each revision.
 - Write error arms as `ON <class> ERROR [WHERE <condition>] <action> ... [RETHROW]` after a route's
   `FLUSH`, or an emitter's, or once before a node's first `TO` for the node's own failures before
-  any route (codec, `RATE LIMIT`, admission, `FILTER WHERE`, keys, `CORRELATE WHERE`, window
+  any route (codec, `RATE LIMIT`, admission, `FILTER WHERE`, keys, `CORRELATE BY` keys, window
   admission, WASM guest failures); a generator has no list of its own. The two lists are
   independent: what a route's arms rethrow or miss never reaches the node's arms. Always write the
   class: `ANY`, `REJECTED`, `FAILED` or one error
