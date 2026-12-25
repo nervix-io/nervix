@@ -797,7 +797,9 @@ command's replicated result carries, the stop report with one count of an entity
 node's teardown cut, the replicated command that calls off or forces through a waiting
 operation with the outcome its own record keeps, and the replicated commands that install and
 rotate the cluster's continuation secret, together with the `ROTATE CONTINUATION SECRET` statement
-the replicated command records keep.
+the replicated command records keep. The current fingerprint also covers the offer of a branch key by
+the unit that holds it outside its partition, and the time at which a holder releases a branch, which
+can be only while it is at rest.
 
 Emitter statements exchanged through the control plane use explicit `KEY` expressions and
 `PARTITION FROM BRANCH`, and SQS FIFO groups have one expression shape. The current
@@ -1019,6 +1021,13 @@ capacity for each subquota follows the peers it has, and a slow peer holds back 
 sent to it. Nothing bounds how many callers wait for slots: each waiter holds only its own message,
 as a job waiting for a worker of the executor does. Every admitted request is counted in flight by
 direction and subquota until it resolves.
+
+An [offer of a partition key](data-plane-concurrency.md#keys-whose-records-never-arrive) keeps its
+shared management slot until the receiving unit has installed the key or given it up. A node has one
+offer under way per domain, and the claim an offer starts uses the Commands and bulk pools, so held
+offers never take a slot their own claims need. No step of a claim waits for an offer, so an offer
+stands above every row of the Commands table and closes no circle. A key whose encoded offer exceeds
+the management payload bound is not offered. It moves with its next record.
 
 These reserved slots mean that ordinary management traffic cannot consume the capacity required to
 resolve already-started relay work or determine whether a peer is healthy.
