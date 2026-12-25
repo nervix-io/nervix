@@ -1016,6 +1016,13 @@
           "run": ["missed-move"]
         },
         {
+          "id": "grown-topic",
+          "shard": 10,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a node that deleted the state of branches which had moved, with their producer's records, to partitions it could not hear of yet",
+          "run": ["grown-topic"]
+        },
+        {
           "id": "replaced-state",
           "shard": 13,
           "budget_minutes": 12,

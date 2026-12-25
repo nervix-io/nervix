@@ -6149,6 +6149,12 @@ test-chaos-moved-branch:
 test-chaos-missed-move:
     exec bash scripts/chaos/tests/missed-move-self-test.sh
 
+# Run the grown-topic option checks, its record generator, when it takes a step for confirmed, the cuts
+# it makes and the order in which it ends them, its expected results and its strict verdict without the
+# other external harness checks.
+test-chaos-grown-topic:
+    exec bash scripts/chaos/tests/grown-topic-self-test.sh
+
 # Run the wasm-replica-loss option checks, its record generator, what it reads from a placement and
 # from its bursts, and its strict verdict without the other external harness checks.
 test-chaos-wasm-replica-loss:

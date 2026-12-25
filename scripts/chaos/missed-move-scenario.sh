@@ -102,7 +102,7 @@ missed_move_keep_on() {
     admitted="$(printf "'%s', " "$@")"
     branch_saves_cli "CREATE PLACEMENT ${rule} FOR ${nodes} REQUIRE NODES WHERE node.name IN (${admitted%, });" \
         >"${case_dir}/${rule}.txt" 2>&1 \
-        || recovery_fail product "the node rule ${rule} was refused; see missed-move/${rule}.txt"
+        || recovery_fail product "the node rule ${rule} was refused; see ${branch_saves_scenario}/${rule}.txt"
 }
 
 # Installs the graph on the former node, moves the window onto its own node, and has every graph node

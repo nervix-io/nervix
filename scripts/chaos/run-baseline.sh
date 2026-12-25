@@ -164,6 +164,7 @@ declare -A scenario_verdict_symptoms=(
     [moved-branch]='window-results readings-lost branches-returned change-unfinished'
     [replaced-owner]='window-results readings-lost'
     [missed-move]='window-results readings-lost change-unfinished'
+    [grown-topic]='window-results readings-lost note-results change-unfinished'
     [replaced-state]='window-results readings-lost deduplicator-results inferencer-results guest-results'
     [wasm-replica-loss]='guest-total-went-back records-missing-from-total records-counted-twice
         processing-paused duplicate-records missing-records changed-records unexpected-records
@@ -367,7 +368,7 @@ while [[ "$#" -gt 0 ]]; do
                 overall_timeout=1800
             elif [[ "${scenario}" == returning-branch || "${scenario}" == moved-branch \
                 || "${scenario}" == replaced-owner || "${scenario}" == missed-move \
-                || "${scenario}" == replaced-state \
+                || "${scenario}" == grown-topic || "${scenario}" == replaced-state \
                 || "${scenario}" == observed-handoff || "${scenario}" == moved-partition \
                 || "${scenario}" == traded-keys \
                 || "${scenario}" == new-keys || "${scenario}" == paused-endpoint \
@@ -700,7 +701,7 @@ case "${scenario}" in
     capability-roll | parameter-return | parameter-live | prerequisite-refusal | repartition | database-failure | credential-renewal) ;;
     slow-replica) ;;
     many-rows) ;;
-    held-rows | backup-moving-keys | missed-move) ;;
+    held-rows | backup-moving-keys | missed-move | grown-topic) ;;
     kept-connections | kept-records | node-file-failure) ;;
     *) setup_error "unknown scenario: ${scenario}" ;;
 esac
@@ -789,7 +790,7 @@ case "${scenario}" in
     repartition | database-failure | node-file-failure | credential-renewal) recovery_scenario=true ;;
     slow-replica) recovery_scenario=true ;;
     many-rows) recovery_scenario=true ;;
-    held-rows | missed-move) recovery_scenario=true ;;
+    held-rows | missed-move | grown-topic) recovery_scenario=true ;;
     kept-connections | kept-records) recovery_scenario=true ;;
 esac
 if [[ "${node_settings_scenario}" == true ]]; then
@@ -1214,7 +1215,7 @@ case "${scenario}" in
         # One record a second keeps the fixture flowing until the held notifications have left.
         load_interval_ms=1000
         ;;
-    missed-move)
+    missed-move | grown-topic)
         # One record a second keeps the fixture flowing until the partition change has finished.
         load_interval_ms=1000
         ;;
@@ -2324,16 +2325,16 @@ finish() {
         elif [[ "${scenario}" == graceful-stop || "${scenario}" == key-failures || "${scenario}" == observed-handoff \
             || "${scenario}" == moved-partition || "${scenario}" == replaced-owner \
             || "${scenario}" == replaced-state || "${scenario}" == missed-move \
-            || "${scenario}" == paused-subscriber \
+            || "${scenario}" == grown-topic || "${scenario}" == paused-subscriber \
             || "${scenario}" == state-defaults || "${scenario}" == slow-replica \
             || "${scenario}" == credential-renewal || "${scenario}" == crowded-relays \
             || "${scenario}" == many-rows \
             || "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss ]]; then
             # A graceful stop, the key failures, an observed handoff, a moved partition, a replaced
-            # owner, replaced states, a missed move, a paused subscriber, the state defaults, a slow
-            # replica, a credential renewal, the crowded relays, the many rows and the loss of a WASM
-            # replica or of a reset processor's owner run only on three nodes, and an expected failure
-            # is part of their run.
+            # owner, replaced states, a missed move, a grown topic, a paused subscriber, the state
+            # defaults, a slow replica, a credential renewal, the crowded relays, the many rows and the
+            # loss of a WASM replica or of a reset processor's owner run only on three nodes, and an
+            # expected failure is part of their run.
             reproducer="$(printf 'just chaos run %q --image %q --records %q' \
                 "${scenario}" "${reproducer_image}" "${record_count}")"
             if ((${#expected_failure_symptoms[@]} > 0)); then
@@ -2492,7 +2493,7 @@ finish() {
             local case_directory
             for case_directory in stale former-owner restart stateful stateful/database-failure repartition endpoints lifetimes domain-time mixed graceful-stop \
                 stopped-intake stopped-rate-limit stopped-poll alteration-handover key-failures correlator-comparison window-result window-terminal returning-branch moved-branch replaced-owner replaced-state observed-handoff moved-partition relocated-chain traded-keys new-keys backup-moving-keys paused-endpoint stopped-requests stopped-confirmations iceberg-commit-drop paused-subscriber inferencer-errors state-defaults slow-replica wasm-replica-loss wasm-reset-owner-loss crowded-relays capability-roll parameter-return \
-                many-rows missed-move missed-move/away \
+                many-rows missed-move missed-move/away grown-topic grown-topic/away \
                 parameter-live prerequisite-refusal credential-renewal kept-connections kept-records \
                 node-file-failure/upload node-file-failure/replica node-file-failure/restore; do
                 [[ -d "${artifact_dir}/${case_directory}" ]] || continue
@@ -3050,7 +3051,7 @@ fi
 if [[ "${scenario}" == lifetimes ]]; then
     resolve_tool_image postgres "${CHAOS_POSTGRES_IMAGE}"
 fi
-if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == relocated-chain || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == missed-move ]]; then
+if [[ "${scenario}" == partition-recovery || "${scenario}" == degraded-links || "${scenario}" == former-owner-restart || "${fault}" == *-partition || "${scenario}" == mixed-instability || "${scenario}" == backup-fault || "${scenario}" == restore-fault || "${scenario}" == graceful-stop || "${scenario}" == observed-handoff || "${scenario}" == moved-partition || "${scenario}" == relocated-chain || "${scenario}" == stopped-confirmations || "${scenario}" == hostname-handover || "${scenario}" == backup-moving-keys || "${scenario}" == kept-records || "${scenario}" == missed-move || "${scenario}" == grown-topic ]]; then
     resolve_tool_image nettools "${CHAOS_NETTOOLS_IMAGE}"
 fi
 # A recorded tool image is the one its recorded image ID names in a store of the recording kind, or
@@ -3230,7 +3231,7 @@ elif [[ "${scenario}" == stateful || "${scenario}" == repartition || "${scenario
     update_manifest '.fault = $fault | .deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval}' \
         --arg fault "${fault}" --arg replicas "${CHAOS_REPLICA_COUNT:-0}" \
         --arg interval "${CHAOS_STATE_SNAPSHOT_INTERVAL:-30s}"
-elif [[ "${scenario}" == held-rows || "${scenario}" == missed-move ]]; then
+elif [[ "${scenario}" == held-rows || "${scenario}" == missed-move || "${scenario}" == grown-topic ]]; then
     # The dollars in this jq filter are jq variables, not shell expansion.
     # shellcheck disable=SC2016
     update_manifest '.deployment = {replica_count: ($replicas | tonumber), state_snapshot_interval: $interval}' \
@@ -3416,6 +3417,10 @@ elif [[ "${scenario}" == replaced-owner ]]; then
     scenario_topics=(chaos_replaced_input chaos_replaced_totals)
 elif [[ "${scenario}" == missed-move ]]; then
     scenario_topics=(chaos_missed_input chaos_missed_totals)
+elif [[ "${scenario}" == grown-topic ]]; then
+    # The source's topic grows from these partitions to eight within the run.
+    scenario_topics=(chaos_grown_input chaos_grown_notes chaos_grown_totals)
+    scenario_topic_partitions[chaos_grown_input]=4
 elif [[ "${scenario}" == replaced-state ]]; then
     scenario_topics=(chaos_state_readings chaos_state_totals chaos_state_results)
 elif [[ "${scenario}" == wasm-replica-loss || "${scenario}" == wasm-reset-owner-loss ]]; then
@@ -3939,6 +3944,10 @@ if [[ "${scenario}" != "baseline" ]]; then
         # shellcheck source=missed-move-scenario.sh
         source "${script_dir}/missed-move-scenario.sh"
         run_missed_move
+    elif [[ "${scenario}" == grown-topic ]]; then
+        # shellcheck source=grown-topic-scenario.sh
+        source "${script_dir}/grown-topic-scenario.sh"
+        run_grown_topic
     elif [[ "${scenario}" == replaced-state ]]; then
         # shellcheck source=replaced-state-scenario.sh
         source "${script_dir}/replaced-state-scenario.sh"

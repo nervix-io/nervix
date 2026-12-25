@@ -1,0 +1,113 @@
+BEGIN;
+
+// The graph of the grown-topic scenario: a window that sums three readings per branch, under a
+// parametrizer whose branches lie where their producer writes them. The producer sends readings and
+// notes. A reading goes to the window. A note passes it by and leaves for a topic of its own, so it
+// moves a branch to its new partition without a word to the node that keeps the windows.
+
+CREATE SCHEMA grown_record (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  value I64
+);
+CREATE SCHEMA grown_key (
+  branch_name STRING
+);
+CREATE SCHEMA grown_total (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING,
+  samples I64,
+  total I64,
+  readings VEC<STRING>
+);
+
+CREATE WIRE JSON SCHEMA grown_record_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  value INTEGER
+);
+CREATE WIRE JSON SCHEMA grown_total_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING,
+  samples INTEGER,
+  total INTEGER,
+  readings ARRAY
+);
+CREATE WIRE JSON CODEC grown_record_json
+  FROM WIRE SCHEMA grown_record_wire
+  TO SCHEMA grown_record;
+CREATE WIRE JSON CODEC grown_total_json
+  FROM WIRE SCHEMA grown_total_wire
+  TO SCHEMA grown_total;
+
+CREATE PARAMETRIZER by_grown_key SCHEMA grown_key TTL 1h PARTITIONS INHERITED MAX BRANCHES 1024 EVICT LRU;
+CREATE RELAY grown_input SCHEMA grown_record PARAMETRIZED BY by_grown_key CAPACITY 16;
+CREATE RELAY grown_notes SCHEMA grown_record PARAMETRIZED BY by_grown_key CAPACITY 16;
+CREATE RELAY grown_totals SCHEMA grown_total PARAMETRIZED BY by_grown_key CAPACITY 16;
+
+CREATE KAFKA CLIENT grown_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT grown_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR grown_ack
+  FROM grown_source TOPIC 'chaos_grown_input' OFFSET BY CONSUMER GROUP 'chaos_grown' START AT EARLIEST MODE ACK PARALLEL MAX 16 BATCH TIMEOUT 100ms ACK TIMEOUT 1h RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING grown_record_json
+  TO grown_input
+    INHERIT ALL
+    WHERE message.content = 'reading'
+    PARAMETRIZED BY by_grown_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE
+  TO grown_notes
+    INHERIT ALL
+    WHERE message.content = 'note'
+    PARAMETRIZED BY by_grown_key SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE WINDOW PROCESSOR grown_window
+  FROM grown_input
+  ATTACHED
+  WIDTH 3 MESSAGES
+  STEP 3 MESSAGES
+  PARAMETRIZED BY by_grown_key
+  TO grown_totals
+    SET event_id = last(input.event_id),
+        branch_name = last(input.branch_name),
+        sequence = last(input.sequence),
+        content = first(input.event_id),
+        samples = count(input.value),
+        total = sum(input.value),
+        readings = collect_vec(input.event_id);
+
+CREATE KAFKA TOPIC EMITTER grown_totals_out
+  FROM grown_totals
+  ATTACHED
+  TO grown_destination TOPIC 'chaos_grown_totals'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING grown_total_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER grown_notes_out
+  FROM grown_notes
+  ATTACHED
+  TO grown_destination TOPIC 'chaos_grown_notes'
+    MODE ACK SEQUENTIAL ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING grown_record_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;
