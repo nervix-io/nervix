@@ -3525,6 +3525,21 @@ have entered the graph. The endpoint task waits for those acknowledgements along
 and handles a resolved acknowledgement first. A resolution for an ended attachment has no
 recipient.
 
+A client batch has one tracked acknowledgement root for its window slot and drain. Each graph
+message carries the share for its original row. Fan-out and merging extend or collect those
+shares, so a negative acknowledgement settles the affected row and the root still counts the
+other rows. A row's counter records its terminal result in the same atomic transition that
+closes the row. The batch's last share publishes completion after all its row results are visible.
+The completion path takes the existing root's terminal sender once under its blocking mutex.
+Parking and resuming a row's last active share update the root's ownership-handoff count.
+
+A single row uses the existing root state directly. A successful multi-row batch uses a compact
+per-row allocation and takes the compact completion reply after the root settles. When a stop,
+producer end or acknowledgement timeout ends the wait early, the endpoint reads the recorded
+terminal rows and reports the remaining rows as interrupted or timed out. Their graph shares
+still count until the graph resolves or discards them. The row protocol uses atomics and sends
+through the existing acknowledgement completion boundary.
+
 A producer's turn gives its next queued batch a slot of the window even while intake is busy.
 A local producer's batch is then ready for intake. A batch that another node forwards first joins
 the queue awaiting clearance while the endpoint asks the serving node over the producer's channel. The

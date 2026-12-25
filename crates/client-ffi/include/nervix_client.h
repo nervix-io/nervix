@@ -496,11 +496,10 @@ typedef enum nx_admission {
 typedef enum nx_submission_result {
     /* No row of the batch entered the graph. */
     NX_SUBMISSION_NOT_ADMITTED = 1,
-    /* The batch's source acknowledgement resolved successfully under the graph's policies. */
+    /* Every row completed under the graph's acknowledgement rules. */
     NX_SUBMISSION_COMPLETED = 2,
-    /* The batch was admitted and its acknowledgement failed; some of its effects may have
-       happened. */
-    NX_SUBMISSION_PROCESSING_FAILED = 3,
+    /* The batch was admitted and at least one row failed or was interrupted. */
+    NX_SUBMISSION_ROW_OUTCOMES = 3,
     /* The batch may have been admitted and processed; replaying it may duplicate its effects. */
     NX_SUBMISSION_OUTCOME_UNKNOWN = 4
 } nx_submission_result;
@@ -535,19 +534,18 @@ typedef enum nx_batch_defect {
     NX_DEFECT_INVALID_DATA = 8
 } nx_batch_defect;
 
-/* Why an admitted batch's acknowledgement failed. */
-typedef enum nx_processing_failure {
+/* What happened to an admitted row that did not complete. */
+typedef enum nx_submission_row_result {
     /* No progress within the ingestor's ACK TIMEOUT; the admitted work may still complete. */
-    NX_FAILURE_ACK_TIMED_OUT = 1,
-    /* A route, a policy, a downstream node or a consumer's rejection failed the batch. */
-    NX_FAILURE_REJECTED = 2
-} nx_processing_failure;
+    NX_SUBMISSION_ROW_ACK_TIMED_OUT = 1,
+    /* A route, a policy, a downstream node or a consumer's rejection failed the row. */
+    NX_SUBMISSION_ROW_REJECTED = 2,
+    /* The execution or producer ended before this row's acknowledgement was established. */
+    NX_SUBMISSION_ROW_INTERRUPTED = 3
+} nx_submission_row_result;
 
 /* Why no outcome could be established for a batch. */
 typedef enum nx_submission_uncertainty {
-    /* The ingestor's execution stopped, or the producer's attachment ended, while the batch was
-       unresolved. */
-    NX_UNCERTAINTY_INTERRUPTED = 1,
     /* The node executing the ingestor, or the connection to it, was lost. */
     NX_UNCERTAINTY_OWNER_LOST = 2,
     /* The session that carried the batch ended before its outcome arrived. */
@@ -1409,14 +1407,21 @@ nx_submission_result nx_submission_outcome_result(const nx_submission_outcome *o
 void nx_submission_outcome_message(const nx_submission_outcome *outcome, const uint8_t **message,
                                    size_t *message_len);
 /* The typed cause of an outcome. Each fails with NX_ERROR_TYPE for an outcome that does not carry
-   it: a refusal for NOT_ADMITTED, a defect for NX_REFUSAL_INVALID_BATCH, a failure for
-   PROCESSING_FAILED and an uncertainty for OUTCOME_UNKNOWN. */
+   it: a refusal for NOT_ADMITTED, a defect for NX_REFUSAL_INVALID_BATCH and an uncertainty for
+   OUTCOME_UNKNOWN. */
 nx_error *nx_submission_outcome_refusal(const nx_submission_outcome *outcome,
                                         nx_submission_refusal *refusal);
 nx_error *nx_submission_outcome_defect(const nx_submission_outcome *outcome,
                                        nx_batch_defect *defect);
-nx_error *nx_submission_outcome_failure(const nx_submission_outcome *outcome,
-                                        nx_processing_failure *failure);
+/* Row counts are present for ROW_OUTCOMES. Other outcomes return zero. Entries are ordered by
+   original row index, starting at zero. Every unlisted row of a ROW_OUTCOMES batch completed. */
+uint32_t nx_submission_outcome_row_count(const nx_submission_outcome *outcome);
+size_t nx_submission_outcome_incomplete_count(const nx_submission_outcome *outcome);
+/* Reads one entry by its position in the incomplete list. The diagnostic bytes are borrowed from
+   the outcome. A position outside the list fails with NX_ERROR_TYPE. */
+nx_error *nx_submission_outcome_row(const nx_submission_outcome *outcome, size_t position,
+                                    uint32_t *row, nx_submission_row_result *result,
+                                    const uint8_t **message, size_t *message_len);
 nx_error *nx_submission_outcome_uncertainty(const nx_submission_outcome *outcome,
                                             nx_submission_uncertainty *uncertainty);
 void nx_submission_outcome_free(nx_submission_outcome *outcome);

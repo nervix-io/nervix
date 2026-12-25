@@ -100,9 +100,6 @@ impl WireValues<'_> {
         for refusal in crate::producer::all_submission_refusals() {
             outcomes.push(ClientSubmissionOutcome::NotAdmitted(refusal));
         }
-        for &failure in crate::producer::ALL_PROCESSING_FAILURES {
-            outcomes.push(ClientSubmissionOutcome::ProcessingFailed(failure));
-        }
         for &cause in crate::producer::ALL_OUTCOME_UNCERTAINTIES {
             outcomes.push(ClientSubmissionOutcome::OutcomeUnknown(cause));
         }
@@ -111,6 +108,10 @@ impl WireValues<'_> {
                 outcome,
                 message: self.arbitrary.string(),
             }));
+        }
+        let rows = self.arbitrary.client_submission_rows();
+        for part in crate::SubmissionRowsParts::new(rows, crate::SessionLimits::DEFAULT).unwrap() {
+            bodies.push(ReplyBody::SubmissionRowsPart(Box::new(part)));
         }
         let mut dispositions = vec![ProducerCreditDisposition::Granted];
         for &refusal in crate::producer::ALL_PRODUCER_CREDIT_REFUSALS {

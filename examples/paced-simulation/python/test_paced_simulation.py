@@ -201,9 +201,6 @@ class OutcomeTests(unittest.TestCase):
             (SimpleNamespace(result=driver.nx.SubmissionResult.NOT_ADMITTED,
                              refusal=driver.nx.SubmissionRefusal.SUSPENDED),
              ("not_admitted", "suspended")),
-            (SimpleNamespace(result=driver.nx.SubmissionResult.PROCESSING_FAILED,
-                             failure=driver.nx.ProcessingFailure.ACK_TIMED_OUT),
-             ("processing_failed", "ack_timeout")),
             (SimpleNamespace(result=driver.nx.SubmissionResult.OUTCOME_UNKNOWN,
                              uncertainty=driver.nx.Uncertainty.OWNER_LOST),
              ("outcome_unknown", "owner_lost")),
@@ -211,6 +208,14 @@ class OutcomeTests(unittest.TestCase):
         for outcome, expected in cases:
             with self.subTest(outcome=outcome):
                 self.assertEqual(driver.outcome_of(outcome), expected)
+        self.assertEqual(
+            driver.row_outcome_of(SimpleNamespace(result=driver.nx.SubmissionRowResult.ACK_TIMED_OUT)),
+            ("processing_failed", "ack_timeout"),
+        )
+        self.assertEqual(
+            driver.row_outcome_of(SimpleNamespace(result=driver.nx.SubmissionRowResult.INTERRUPTED)),
+            ("outcome_unknown", "interrupted"),
+        )
 
     def test_an_outcome_releases_its_producers_credit_after_replacement(self):
         run = driver.Run(SimpleNamespace())

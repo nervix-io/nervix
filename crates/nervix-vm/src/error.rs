@@ -63,6 +63,11 @@ pub enum SideErrorReason {
     IntegerOverflow(IntegerOperation),
     #[error("integer {0} by zero")]
     DivisionByZero(DivisionOperation),
+    /// A decimal operation whose result has more digits than its type holds.
+    #[error("decimal {0} overflowed")]
+    DecimalOverflow(DecimalOperation),
+    #[error("decimal {0} by zero")]
+    DecimalDivisionByZero(DivisionOperation),
     #[error("integer {0} by a negative count")]
     NegativeShiftCount(ShiftOperation),
     #[error("{0} produced a non-finite result")]
@@ -169,6 +174,7 @@ impl SideErrorReason {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::IntegerOverflow(_)
+            | Self::DecimalOverflow(_)
             | Self::DatetimeOutOfRange(_)
             | Self::DateDiffOverflow
             | Self::DurationOutOfRange(_)
@@ -177,7 +183,7 @@ impl SideErrorReason {
             | Self::BytesTooLong(_)
             | Self::QueryValuesTooLong
             | Self::UuidTimeBeforeEpoch => ErrorCode::Overflow,
-            Self::DivisionByZero(_) => ErrorCode::DivisionByZero,
+            Self::DivisionByZero(_) | Self::DecimalDivisionByZero(_) => ErrorCode::DivisionByZero,
             Self::NegativeShiftCount(_)
             | Self::NonFiniteResult(_)
             | Self::NonFiniteListElement(_)
@@ -226,9 +232,34 @@ pub enum IntegerOperation {
     Dot,
     #[strum(to_string = "left shift")]
     LeftShift,
-    /// `round` with a negative number of digits, which rounds to a multiple of a power of ten.
+    /// `round` or `round_half_even` with a negative number of digits, which rounds to a multiple of
+    /// a power of ten.
     #[strum(to_string = "rounding")]
     Rounding,
+}
+
+/// A decimal operation whose result can have more digits than its type holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
+pub enum DecimalOperation {
+    #[strum(to_string = "addition")]
+    Addition,
+    #[strum(to_string = "subtraction")]
+    Subtraction,
+    #[strum(to_string = "multiplication")]
+    Multiplication,
+    #[strum(to_string = "division")]
+    Division,
+    #[strum(to_string = "ceil")]
+    Ceil,
+    #[strum(to_string = "floor")]
+    Floor,
+    #[strum(to_string = "round")]
+    Round,
+    #[strum(to_string = "round_half_even")]
+    RoundHalfEven,
+    /// The sign of a value other than zero whose digits all come after the point.
+    #[strum(to_string = "sign")]
+    Sign,
 }
 
 /// An integer operation that shifts a value's bits by a count.
@@ -240,7 +271,7 @@ pub enum ShiftOperation {
     RightShift,
 }
 
-/// An integer operation that divides.
+/// An integer or decimal operation that divides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, strum::Display)]
 pub enum DivisionOperation {
     #[strum(to_string = "division")]
@@ -404,6 +435,8 @@ pub enum FloatOperation {
     Floor,
     #[strum(to_string = "round")]
     Round,
+    #[strum(to_string = "round_half_even")]
+    RoundHalfEven,
     #[strum(to_string = "trunc")]
     Trunc,
     #[strum(to_string = "sign")]
@@ -848,8 +881,9 @@ pub enum CollectionLimit {
 #[cfg(test)]
 mod tests {
     use super::{
-        DatetimeOperation, DivisionOperation, DurationOperation, ErrorCode, FloatOperation,
-        IntegerOperation, RowErrors, ShiftOperation, SideError, SideErrorReason, TextOperation,
+        DatetimeOperation, DecimalOperation, DivisionOperation, DurationOperation, ErrorCode,
+        FloatOperation, IntegerOperation, RowErrors, ShiftOperation, SideError, SideErrorReason,
+        TextOperation,
     };
     use crate::ir::RegisterType;
 
@@ -918,6 +952,42 @@ mod tests {
             assert_eq!(reason.code(), ErrorCode::DivisionByZero);
         }
 
+        let decimal_overflows = [
+            (DecimalOperation::Addition, "decimal addition overflowed"),
+            (
+                DecimalOperation::Subtraction,
+                "decimal subtraction overflowed",
+            ),
+            (
+                DecimalOperation::Multiplication,
+                "decimal multiplication overflowed",
+            ),
+            (DecimalOperation::Division, "decimal division overflowed"),
+            (DecimalOperation::Ceil, "decimal ceil overflowed"),
+            (DecimalOperation::Floor, "decimal floor overflowed"),
+            (DecimalOperation::Round, "decimal round overflowed"),
+            (
+                DecimalOperation::RoundHalfEven,
+                "decimal round_half_even overflowed",
+            ),
+            (DecimalOperation::Sign, "decimal sign overflowed"),
+        ];
+        for (operation, message) in decimal_overflows {
+            let reason = SideErrorReason::DecimalOverflow(operation);
+            assert_eq!(reason.to_string(), message);
+            assert_eq!(reason.code(), ErrorCode::Overflow);
+        }
+
+        let decimal_divisions = [
+            (DivisionOperation::Division, "decimal division by zero"),
+            (DivisionOperation::Remainder, "decimal remainder by zero"),
+        ];
+        for (operation, message) in decimal_divisions {
+            let reason = SideErrorReason::DecimalDivisionByZero(operation);
+            assert_eq!(reason.to_string(), message);
+            assert_eq!(reason.code(), ErrorCode::DivisionByZero);
+        }
+
         let negative_shift_counts = [
             (
                 ShiftOperation::LeftShift,
@@ -959,6 +1029,10 @@ mod tests {
             (FloatOperation::Ceil, "ceil produced a non-finite result"),
             (FloatOperation::Floor, "floor produced a non-finite result"),
             (FloatOperation::Round, "round produced a non-finite result"),
+            (
+                FloatOperation::RoundHalfEven,
+                "round_half_even produced a non-finite result",
+            ),
             (FloatOperation::Trunc, "trunc produced a non-finite result"),
             (FloatOperation::Sign, "sign produced a non-finite result"),
             (FloatOperation::Acos, "acos produced a non-finite result"),

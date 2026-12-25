@@ -175,8 +175,8 @@ in total`.
   decimal. See [Decimal Wire Fields](#decimal-wire-fields). A value whose unscaled integer
   holds more digits than the precision is refused with the batch, before any row is read, wherever such
   a column enters a node: a client's batch, a peer's stream, a stored checkpoint or a restored
-  archive. A route copies, compares and selects decimals. Write an exact constant in an expression
-  as `PARSE::<DECIMAL<10, 2>>('19.99')`, including in a subscription's `WHERE` predicate.
+  archive. A route copies, compares, selects and calculates decimals. Write an exact constant in an
+  expression as `PARSE::<DECIMAL<10, 2>>('19.99')`, including in a subscription's `WHERE` predicate.
   [`DESCRIBE RELAY`](sessions.md) names the branch of a decimal key field with its text, read
   exactly as the field's digits hold it, `WHERE (price = '19.9')`, which names the same branch as
   `'19.90'`; text with more digits than the field holds is refused rather than rounded. A state
@@ -194,8 +194,15 @@ in total`.
 - **Converting.** `PARSE` reads decimal text exactly. `CAST` changes the scale and precision when
   the value fits exactly, and converts between decimals, integers and floats by the rules in
   [Conversions](filter-map-functions.md#conversions). The same rules apply to list elements.
-- **Arithmetic.** Statement validation refuses arithmetic operators, numeric functions, aggregates
-  and list arithmetic on decimals, with a diagnostic that names the type.
+- **Calculating.** `+`, `-`, `*`, `/` and `%` combine decimals of any digits into a decimal whose
+  digits follow from theirs. Every result is exact, except that `/` cuts the digits beyond its own.
+  Unary `-`, `abs`, `sign`, `floor`, `ceil`, `trunc`, `round` and `round_half_even` keep the type of
+  their argument. A result with more digits than its type holds fails its own message.
+  `SET tax = CAST(round(input.price * input.tax_rate, 2))` fills a `DECIMAL<10, 2>` field and says
+  how the digits beyond the cents are rounded. [Decimal
+  Arithmetic](filter-map-functions.md#decimal-arithmetic) gives the digits of every result.
+  Aggregates and list arithmetic functions refuse decimals when the statement is created, with a
+  diagnostic that names the type.
 - **Keys and state.** A decimal may be a branch key field, a deduplication or reordering key, a
   hash-map key or value, a value a correlator's condition compares, and an element of an `ARRAY`
   or `VEC`. A hash-map lookup for `19.9` finds the same key as `19.90`. One number of one
