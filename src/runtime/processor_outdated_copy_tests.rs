@@ -183,9 +183,9 @@ async fn a_claimed_copy_goes_on_while_only_its_former_partition_lists_it() {
     processor.stop().await;
 }
 
-/// A plan installs the partition anew and then waits until the unit has handed its branches over.
-/// The unit first takes the input it still has. Neither waits until the partition's owner confirmed
-/// its list, which may not happen before that plan is in place.
+/// A plan that installs the partition anew waits until the unit has handed its branches over, and may
+/// install the partition only after that. The unit first takes the input it still has. Neither waits
+/// until the partition's owner confirmed its list, which may not happen before that plan is in place.
 #[nervix_primitives::test]
 async fn a_claimed_copy_is_handed_over_before_its_list_is_confirmed() {
     let beta = tenant("beta");
