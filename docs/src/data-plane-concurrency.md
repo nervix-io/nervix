@@ -2438,6 +2438,23 @@ acknowledgement from the old history cannot confirm a new one. The state key sti
 placement. This lets an owner restore from its local save and publish a lower numbered checkpoint
 without waiting for its old local counter to pass a replica's copy from the previous run.
 
+The histories of two units say nothing about each other. A partition that a count change added has a
+later history than the partitions that were there before, and so has one whose owner restarted later.
+So when a partition takes a key's state over from another one, the copy changes to the history in
+which the new partition forms its state. Under the history of the partition it left, the copy could
+count as newer than everything the new partition saves of the key from then on. That partition's
+store would refuse those saves, and its replicas would never fetch them, so the key's next move, a
+restart or a failover would bring back the state it arrived with.
+
+The copy keeps the number it was released with, unless the partition still stores a state of the key
+with that number or a greater one in the same history. That is so when the key was there before and
+began anew in the meantime. The partition's replicas can still store that earlier state, and inside
+one history only the number tells them which of two is newer. The copy then takes the number after
+the stored one. The partition's own node knows the greatest number that any of its replicas can have
+in this history, because it stores each revision before it offers it. The registered [Kani
+proof](./kani-proofs.md), `just test-kani taken-over-revision`, checks this rule for every history
+and number.
+
 A node keeps two owner histories of each unit. One is the committed owner's, which assignments,
 replicas and reads name. The other is the history in which the node's own run of the unit forms its
 state, and everything the run saves is placed in it, a branch's state as well as the unit's
@@ -3709,8 +3726,9 @@ it in. Its key is `(domain, entity, epoch, branch key)`.
    the current capture. The holder refreshes the row's retention when it confirms the release.
    Stopping the state task or retiring its transition ends its outstanding encoding waits.
 3. A processor claimant fetches each checkpoint through `FetchStateCheckpoint` on the bulk pool,
-   writes it under its own placement as the placement's newest revision, and builds the branch as
-   a restored lifetime with the holder's incarnation. The build reopens the branch's retained state
+   writes it under its own placement as the placement's newest revision, in [the claimant's own
+   history](#checkpoint-replication), and builds the branch as a restored lifetime with the
+   holder's incarnation. The build reopens the branch's retained state
    through the node's bounded executor and memory classes, and when they are full it waits for a
    permit or for room rather than being refused and the claim tried again. It runs as an attempt: alone in
    the unit's supervisor while it makes progress, and once it waits, on a task of its own that

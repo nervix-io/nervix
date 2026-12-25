@@ -2363,7 +2363,7 @@ impl Runtime {
         })
     }
 
-    /// Installs `snapshot`, the released state of a claimed key, as the newest revision of
+    /// Installs `received`, the released state of a claimed key, as the newest revision of
     /// `placement`, this unit's placement of the key. A copy this node kept of the placement from
     /// an earlier lifetime of the key is dropped first, so the branch that resumes opens the
     /// installed state.

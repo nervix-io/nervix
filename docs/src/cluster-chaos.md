@@ -5299,6 +5299,12 @@ otherwise goes up by one:
 and on three. A few customers go on from their old count, more of them lose what was counted after the
 reset, and the source without acknowledgements loses readings.
 
+**Customers who come back.** Every other change adds partitions 4 and 5 anew, so they are younger than
+the partitions their customers return to. What a customer counts after its return has to go along when
+it leaves again. An image that keeps a returned state in [the history of the younger
+partition](./data-plane-concurrency.md#checkpoint-replication) stores nothing of it, and a later round
+ends with `lost-state`.
+
 `reset-moving-keys/` holds the record of each round in `rounds.ndjson`, every customer's counts around
 its reset in `judged-rounds.json`, what the reset and the parametrizer reported, the accepted and
 delivered records, and the counter evidence. `just test-chaos-reset-moving-keys` checks the option

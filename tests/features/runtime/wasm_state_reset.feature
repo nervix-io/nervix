@@ -1010,9 +1010,11 @@ Feature: Coordinated WASM processor state reset
   # partitions are one lifetime ahead of those that a later partition change adds. Eight partitions
   # move beta from partition 1 to the new partition 5, and four move it back. Gamma stays in 1. The
   # first record after the growth is each branch's second since the reset, and the first one after the
-  # shrink its fourth. So each note says that the guest went on with its count.
+  # shrink its fourth. So each note says that the guest went on with its count. The second growth moves
+  # beta with what it counted in partition 1 since it came back, so its next record is the fifth, which
+  # gets no note, and the one after that the sixth.
   @wasm_reset_then_partitions
-  Scenario Outline: A branch keeps its count since a WASM reset when the partition count grows and shrinks again
+  Scenario Outline: A branch keeps its count since a WASM reset when the partition count grows, shrinks and grows again
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
     And a <cluster_size> node nervix cluster is started
     And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
@@ -1077,6 +1079,33 @@ Feature: Coordinated WASM processor state reset
     And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"gamma","sequence":5}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When these Plexus commands are executed through the client on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":6}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":6}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":7}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":7}
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """

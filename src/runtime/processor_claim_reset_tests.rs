@@ -23,7 +23,7 @@ use nervix_branches::BranchRegistry;
 use nervix_execution::{ExecutionConfig, RuntimeThreadOverrides, RuntimeThreadSettings};
 use nervix_interconnect::{ReleasedBranch, ReleasedCheckpoint, ReleasedKey};
 use nervix_models::{
-    CoordinationIdentity, EntityGateTargets, ResourceName, WasmProcessorLimits,
+    CheckpointLineage, CoordinationIdentity, EntityGateTargets, ResourceName, WasmProcessorLimits,
     WasmRejectedStatePolicy, WasmStateGenerations, WasmStateReset,
 };
 
@@ -70,6 +70,9 @@ const COUNTING_GUEST: &str = r#"
 
 /// How many batches the unit's input relay keeps for it, which is how many a reset lets wait here.
 const INPUT_CAPACITY: usize = 4;
+
+/// The owner history in which both units form their state, unless a test names another one.
+const HISTORY: CheckpointLineage = CheckpointLineage::new(3);
 
 /// The counts of a holder that still has one key to give away.
 const ONE_HELD: UnitPartitionCounts = UnitPartitionCounts {
@@ -479,8 +482,19 @@ impl CountingUnit {
         key: &BranchKey,
         batches: u64,
     ) -> ReleasedCheckpoint {
+        self.released_from(HISTORY, generations, key, batches)
+    }
+
+    /// [`Self::released_in`] of a holder that forms its state in `history`.
+    fn released_from(
+        &self,
+        history: CheckpointLineage,
+        generations: &WasmStateGenerations,
+        key: &BranchKey,
+        batches: u64,
+    ) -> ReleasedCheckpoint {
         let unit = &self.unit;
-        publish_unit_generations(unit, HOLDER, generations);
+        publish_unit_generations(unit, HOLDER, history, generations);
         let placement = unit.guest_placement_in(HOLDER, key);
         unit.store_state(&placement, 1, &batches.to_le_bytes());
         let stored = unit
@@ -626,7 +640,7 @@ async fn own(partition: &TestBranchPartition, branches: &[(&str, u64)]) {
         Duration::from_secs(3_600),
         Vec::new(),
         registry,
-        nervix_models::CheckpointLineage::new(1).into(),
+        CheckpointLineage::new(1).into(),
     );
     *partition.service.owner.lock().await = Some(owner);
 }
@@ -635,7 +649,7 @@ async fn own(partition: &TestBranchPartition, branches: &[(&str, u64)]) {
 /// the node does first when it applies a schedule.
 fn publish_generations(unit: &RepartitionedUnit, generations: &GuestGenerations) {
     let own = unit.transition.unit;
-    publish_unit_generations(unit, own, generations.of(own));
+    publish_unit_generations(unit, own, HISTORY, generations.of(own));
 }
 
 /// Installs the revision whose schedule has the guest state in `generations` on the node of `unit`,
@@ -651,10 +665,11 @@ fn install_generations(unit: &RepartitionedUnit, generations: &GuestGenerations)
 }
 
 /// Publishes the state identity of `published`, a unit of the processor of `unit`, on this node,
-/// which owns its state in `generations`.
+/// which owns its state in `generations` and forms it in `history`.
 fn publish_unit_generations(
     unit: &RepartitionedUnit,
     published: Unit,
+    history: CheckpointLineage,
     generations: &WasmStateGenerations,
 ) {
     let local = named::<ClusterNodeName>("node-1");
@@ -672,7 +687,7 @@ fn publish_unit_generations(
                 executors: BTreeSet::from([local]),
                 replicas: BTreeSet::new(),
             }),
-            checkpoint_lineage: nervix_models::CheckpointLineage::new(0),
+            checkpoint_lineage: history,
         },
     );
 }
@@ -1353,3 +1368,10 @@ async fn a_claimed_branch_that_opened_replaced_state_is_built_again() {
     assert!(outcome.install.is_none());
     assert!(claims.instances.contains_key(&Some(beta)));
 }
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_claimed_history_tests.rs"]
+mod claimed_history;

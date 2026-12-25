@@ -523,6 +523,154 @@ Feature: Changing a running parametrizer's partition count
       | 1            |
       | 3            |
 
+  # Beta lies in partition 1 under four partitions and in the added partition 5 under eight. Gamma
+  # stays in partition 1. The guest answers every second record of its branch with a note. When beta
+  # comes back, its state was saved last by a partition that is newer than the one it comes back
+  # to. What beta counts there goes along when beta leaves once more, so its fourth record gets a
+  # note.
+  Scenario Outline: A branch keeps its count when the partition count grows, shrinks and grows again
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a state-counting WASM reset graph with 4 parametrizer partitions is running
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":1}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+    When these Plexus commands are executed through the client on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":2}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When these Plexus commands are executed through the client on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 4;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":3}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":3}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When these Plexus commands are executed through the client on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":4}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":4}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
+  # As above, beta comes back to partition 1 from a newer partition and counts its third record there.
+  # The restarted nodes go on from that count, not from the state beta came back with.
+  Scenario Outline: A branch that came back to its first partition keeps its count when the cluster restarts
+    Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
+    And a <cluster_size> node nervix cluster is started
+    And node "node-1" has state-counting WASM processor fixture resource directory "wasm_processor"
+    And a state-counting WASM reset graph with 4 parametrizer partitions is running
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":1}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+    When these Plexus commands are executed through the client on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 8;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":2}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
+      """
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When these Plexus commands are executed through the client on the leader node
+      """
+      ALTER PARAMETRIZER by_tenant SET PARTITIONS 4;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":3}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":3}
+      """
+    Then the relay subscription does not receive a payload within "1500ms"
+    And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
+    When the cluster is restarted
+    Then node "node-1" eventually observes a stable leader
+    When these Plexus commands are executed on the leader node
+      """
+      CREATE SUBSCRIPTION counted_events_subscription TO counted_events;
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":4}
+      """
+    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"gamma","sequence":4}
+      """
+    Then within "30s" the relay subscription receives exactly one payload for each fragment set
+      """
+      key={"tenant":"beta"} | "tenant":"beta" | "note":"even"
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
+      """
+
+    Examples:
+      | cluster_size | replica_count |
+      | 1            | 0             |
+      | 3            | 1             |
+
   # Neither count divides the other, so keys trade places between the same two partitions. Under four
   # partitions xi lies in partition 0 and tau in 2, and under six xi lies in 2 and tau in 0. Stark
   # and kappa trade partitions 1 and 3 the same way, and lambda stays in partition 2. Each partition

@@ -315,8 +315,9 @@ owner that crashed continues from an older copy and hands out the same numbers a
 therefore also carries the history it was made in: the committed schedule starts a later history
 whenever the owner changes or starts a new run, and a copy of a later history is newer whatever its
 revision. No two saves share a history and a revision, so a save needs to reach no disk before a
-replica may learn of it. See [Checkpoint
-Replication](./data-plane-concurrency.md#checkpoint-replication).
+replica may learn of it. A branch that moves to another partition takes its state into that
+partition's history, so what it saves there is always newer than the state it arrived with. See
+[Checkpoint Replication](./data-plane-concurrency.md#checkpoint-replication).
 
 An inspection reports three revisions of a branch. The *published* revision is that of the newest
 save in the owner's memory, which a recreated instance restores. The *persisted* revision is the one

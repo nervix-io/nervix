@@ -309,13 +309,7 @@ async fn a_fetch_of_replaced_guest_state_says_that_the_state_is_gone() {
     };
     let fetch_over_the_interconnect = async |descriptor: &StateSnapshotEnvelope| {
         let fetched = runtime
-            .receive_state_checkpoint_into(
-                &node,
-                &released,
-                &into,
-                descriptor,
-                StateCheckpointRead::Published,
-            )
+            .receive_state_checkpoint(&node, &released, descriptor, StateCheckpointRead::Published)
             .await;
         FetchEnd::of(fetched)
     };
