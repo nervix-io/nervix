@@ -1316,10 +1316,12 @@ impl Fixture {
             Check::ReplicaFreshness
                 | Check::RestartedOwnerHistory
                 | Check::FormerOwnerHistory
+                | Check::UnreplicatedState
                 | Check::WaitingRecords
         ) {
-            // Checkpoints are saved every second until the scenario stops them. A replica never
-            // asks its owner on its own, so it holds only what its owner offers.
+            // Each unit has one replica. Checkpoints are saved every second until the scenario
+            // stops them. A replica never asks its owner on its own, so it holds only what its
+            // owner offers.
             settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
                 .map_err(|report| io::Error::other(report.into_error()))?;
             settings.runtime = nervix_server::runtime::RuntimeSettings::resolve(
@@ -1352,11 +1354,6 @@ impl Fixture {
                 },
             )
             .map_err(|report| io::Error::other(report.into_error()))?;
-        }
-        if check == Check::UnreplicatedState {
-            // Each unit has one replica, so only a state no replica keeps is lost with its owner.
-            settings.scheduling = nervix_server::application::SchedulingSettings::resolve(Some(1))
-                .map_err(|report| io::Error::other(report.into_error()))?;
         }
         if check == Check::BranchFollowing {
             settings.runtime.data_plane = nervix_models::DataPlaneSettings::resolve(
@@ -3674,7 +3671,9 @@ async fn unreplicated_state_plan(
         "observer",
         format!("the reorderer and the correlator on {owner} hold the rows of acme and beta"),
     );
-    // A changed state reaches its replica once a second, so each replica holds the last copy.
+    // A changed state reaches its replica once a second, and so does each unit's list of branches.
+    // A junction's branches publish no state, so its list goes out with the lifecycle snapshot
+    // alone, and a unit that already ran on the owner moved nothing there either.
     sleep(Duration::from_secs(5)).await;
     request(faults, Fault::Crash(owner)).await?;
     trace.record("observer", format!("crashed {owner}"));
