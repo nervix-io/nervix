@@ -691,10 +691,10 @@ impl Drop for ForcedRecoveryPreparations<'_> {
                             {
                                 return true;
                             }
-                            nervix_primitives::expect_lint!(
-                                nervix::undeclared_timer,
-                                "Retries an uncertain forced-recovery proposal barrier until the leader changes or it settles. https://app.clickup.com/t/86bd9gtwp",
-                                sleep(retry_interval)
+                            nervix_primitives::declare_timer!(
+                                retry,
+                                "Retry an uncertain forced-recovery proposal barrier while this node leads",
+                                setting = "control-plane-entity-gate-release-retry-interval" => sleep(retry_interval)
                             )
                             .await;
                         }
