@@ -5863,6 +5863,41 @@ workloads = [
 ]
 
 [[owner]]
+path = "src/runtime/materialized_state/offers.rs"
+workloads = [
+  "scenario.runtime-settings-materialized-capacity",
+  "stress.runtime-settings-materialized-capacity",
+  "scenario.inherited-topology-restore",
+  "stress.inherited-topology-restore",
+
+  "scenario.relay-partition-state-failover",
+  "stress.relay-partition-state-failover",
+  "scenario.restore-publication-coordinator",
+  "stress.restore-publication-coordinator",
+  "owner.materialized-publications",
+  "owner.materialized-snapshot-precondition",
+  "owner.materialized-snapshot-precondition-cache",
+  "scenario.materialized-cut",
+  "scenario.materialized-read-reuse",
+  "scenario.materialized-bulk-generations",
+  "scenario.materialized-retention-activation",
+  "scenario.materialized-restart-retention",
+  "stress.materialized-cut",
+  "stress.materialized-read-reuse",
+  "stress.materialized-bulk-generations",
+  "stress.materialized-retention-activation",
+  "stress.materialized-restart-retention",
+  "scenario.backup-parked-wait-slow-reads",
+  "stress.backup-parked-wait-slow-reads",
+  "scenario.staging-room-larger-backup",
+  "stress.staging-room-larger-backup",
+  "scenario.staging-room-wait",
+  "stress.staging-room-wait",
+  "scenario.staging-room-last-save",
+  "stress.staging-room-last-save",
+]
+
+[[owner]]
 path = "src/runtime/message_error_delivery.rs"
 workloads = ["scenario.diagnostic-nodes", "stress.diagnostic-nodes"]
 
