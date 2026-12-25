@@ -2004,9 +2004,11 @@ impl ClientIntake {
             rows.reject_pending();
         }
         root.ack_success();
-        AdmissionResult::Decided(
-            rows.map_or(ClientSubmissionOutcome::Completed, |rows| rows.completed()),
-        )
+        let outcome = match rows {
+            Some(rows) => rows.completed(),
+            None => ClientSubmissionOutcome::Completed,
+        };
+        AdmissionResult::Decided(outcome)
     }
 
     /// What the producer of a batch this execution had not admitted when it stopped is told: what
@@ -2128,13 +2130,15 @@ impl ClientIntake {
         let row_count = u32::try_from(batch.batch().num_rows())
             .assured("the decoded batch fits the producer's row grant");
         let rows = NonZeroU32::new(row_count).map(|count| root.attach_client_batch(count));
+        let acks = match &rows {
+            Some(rows) => rows.row_sets(),
+            None => Vec::new(),
+        };
         let batch = ClientBatchDispatch {
             user: &job.user,
             batch,
             payload_bytes,
-            acks: rows
-                .as_ref()
-                .map_or_else(Vec::new, ClientBatchAcks::row_sets),
+            acks,
             ingested_at: actual_utc_now(),
         };
         let dispatch = self.request.dispatch_client_batch(&self.runtime, batch);
@@ -2143,9 +2147,10 @@ impl ClientIntake {
         // snapshot so a completed single row stays completed even when dispatch was cut.
         root.ack_success();
         let Some(dispatched) = dispatched else {
-            let outcome = rows.map_or(ClientSubmissionOutcome::Completed, |rows| {
-                rows.snapshot(UnresolvedClientRow::Interrupted)
-            });
+            let outcome = match rows {
+                Some(rows) => rows.snapshot(UnresolvedClientRow::Interrupted),
+                None => ClientSubmissionOutcome::Completed,
+            };
             return AdmissionResult::Decided(outcome);
         };
         // The batch's rows are in the graph, which counts them from here on.

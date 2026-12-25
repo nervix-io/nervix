@@ -413,10 +413,9 @@ fn incomplete_submission_rows<T>(
     let mut incomplete = results
         .enumerate()
         .filter_map(|(index, result)| {
-            result.map(|result| {
-                let row = u32::try_from(index).assured("the row index fits the producer's grant");
-                (row, result)
-            })
+            let result = result?;
+            let row = u32::try_from(index).assured("the row index fits the producer's grant");
+            Some((row, result))
         })
         .peekable();
     incomplete.peek()?;

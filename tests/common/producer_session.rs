@@ -111,13 +111,13 @@ impl Inbox {
                     if !rows.is_complete() {
                         return Ok(());
                     }
-                    let rows = filed
+                    let Some(rows) = filed
                         .submission_rows
                         .remove(&reply.request_id)
                         .and_then(SubmissionRowsAssembly::finish)
-                        .ok_or_else(|| {
-                            io::Error::other("the completed producer reply is missing")
-                        })?;
+                    else {
+                        return Err(io::Error::other("the completed producer reply is missing"));
+                    };
                     ReplyBody::Submission(SubmissionOutcome {
                         outcome: nervix_models::ClientSubmissionOutcome::Rows(Box::new(rows)),
                         message: String::new(),

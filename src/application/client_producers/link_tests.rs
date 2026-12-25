@@ -225,20 +225,24 @@ fn dense_forwarded_row_parts_fit_the_return_frames() {
     ) else {
         panic!("the batch has interrupted rows");
     };
-    let bound = NonZeroU64::new(1024).assured("one kibibyte holds an archive root");
-    let parts =
-        ForwardedProducerRowsPart::split(*rows, ClientProducerLinkEvent::row_payload_bytes(bound))
-            .collect::<Vec<_>>();
-    assert!(parts.len() > 1);
-    for part in parts {
-        let event = ClientProducerLinkEvent::Rows {
-            key: u64::MAX,
-            submission: NonZeroU64::MAX,
-            part,
-        };
-        let bytes =
-            rkyv::to_bytes::<rkyv::rancor::Error>(&event).assured("a result part is archivable");
-        assert!(u64::try_from(bytes.len()).assured("the archive length fits u64") <= bound.get());
+    for bytes in [ClientLinkBounds::smallest_bound().as_u64(), 1024] {
+        let bound = NonZeroU64::new(bytes).assured("the frame bound holds an archive root");
+        let parts = ForwardedProducerRowsPart::split(
+            (*rows).clone(),
+            ClientProducerLinkEvent::row_payload_bytes(bound),
+        )
+        .collect::<Vec<_>>();
+        assert!(parts.len() > 1);
+        for part in parts {
+            let event = ClientProducerLinkEvent::Rows {
+                key: u64::MAX,
+                submission: NonZeroU64::MAX,
+                part,
+            };
+            let archive = rkyv::to_bytes::<rkyv::rancor::Error>(&event)
+                .assured("a result part is archivable");
+            assert!(u64::try_from(archive.len()).assured("the archive length fits u64") <= bytes);
+        }
     }
 }
 

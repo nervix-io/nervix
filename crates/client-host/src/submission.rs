@@ -208,14 +208,15 @@ impl SubmissionOutcome {
 
     /// How many rows failed or were interrupted, in original row order.
     pub fn incomplete_count(&self) -> usize {
-        self.row_outcomes().map_or(0, |rows| rows.incomplete.len())
+        self.incomplete().len()
     }
 
     pub fn incomplete(&self) -> impl ExactSizeIterator<Item = SubmissionRow<'_>> {
-        self.row_outcomes()
-            .map_or(&[][..], |rows| rows.incomplete.as_slice())
-            .iter()
-            .map(SubmissionRow::from)
+        let rows = match self.row_outcomes() {
+            Some(rows) => rows.incomplete.as_slice(),
+            None => &[],
+        };
+        rows.iter().map(SubmissionRow::from)
     }
 
     pub fn row(&self, position: usize) -> Result<SubmissionRow<'_>, Failure> {

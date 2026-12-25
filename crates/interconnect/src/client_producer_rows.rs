@@ -101,11 +101,11 @@ impl ForwardedProducerRows {
 
     /// Accepts only contiguous parts that agree with the count and order already received.
     pub fn append(&mut self, part: ForwardedProducerRowsPart) -> bool {
-        let Some(end) = u32::try_from(part.rest.len())
-            .ok()
-            .and_then(|len| len.checked_add(1))
-            .and_then(|len| part.offset.checked_add(len))
-        else {
+        let Ok(extra_rows) = u32::try_from(part.rest.len()) else {
+            return false;
+        };
+        let last = part.offset.checked_add(extra_rows);
+        let Some(end) = last.and_then(|last| last.checked_add(1)) else {
             return false;
         };
         if part.row_count != self.row_count

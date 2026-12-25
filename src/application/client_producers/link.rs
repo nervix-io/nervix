@@ -249,9 +249,13 @@ impl ClientProducerLinkEvent {
         - 1;
 
     fn row_payload_bytes(frame_bytes: NonZeroU64) -> u64 {
-        frame_bytes
-            .get()
-            .saturating_sub(Self::ROWS_ENVELOPE_BYTES.arch_into())
+        nervix_primitives::expect_lint!(
+            nervix::clamped_arithmetic,
+            "a frame without spare space holds only its inline first row",
+            frame_bytes
+                .get()
+                .saturating_sub(Self::ROWS_ENVELOPE_BYTES.arch_into())
+        )
     }
 }
 
@@ -1137,6 +1141,15 @@ pub(super) fn serve_owner_links(
                         "node '{}' opened a client producer link for node '{}'",
                         context.peer_node_id(),
                         request.serving_node
+                    ))));
+                }
+                let smallest_frame = ClientLinkBounds::smallest_bound().as_u64();
+                let receive_bytes = request.receive_frame_bytes;
+                if receive_bytes.get() < smallest_frame {
+                    let peer = &request.serving_node;
+                    return Err(Report::new(StreamHandlerError::new(format!(
+                        "producer link from '{peer}' allows {receive_bytes} bytes, below \
+                         {smallest_frame}"
                     ))));
                 }
                 let (answers, answered) = owner_answer_channel(settings);
