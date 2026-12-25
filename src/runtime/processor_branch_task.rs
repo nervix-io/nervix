@@ -2152,7 +2152,7 @@ async fn run_processor_branch_task(
                         answer_branch_state(response, incarnation, events, held);
                     }
                     Some(ProcessorBranchCommand::HandOffAtRest(response)) => {
-                        let at_rest = input.is_empty()
+                        let at_rest = inputs.is_empty()
                             && quiesce_gauges.holds_nothing()
                             && !ownership_freeze.observe().is_frozen();
                         // Dropping the answer declines, and the branch goes on.
@@ -2484,6 +2484,12 @@ impl BranchInputs {
             Some(received) => NextBranchInput::Received(received),
             None => NextBranchInput::Ended,
         }
+    }
+
+    /// Whether the branch holds no input: none waits in its channel, and it holds no batch whose
+    /// activity report is still on its way.
+    fn is_empty(&self) -> bool {
+        self.owed.is_none() && self.channel.is_empty()
     }
 
     /// The next batch the branch still holds as its loop ends, in the order the unit handed them
