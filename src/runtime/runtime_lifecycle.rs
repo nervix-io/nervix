@@ -253,7 +253,7 @@ impl Runtime {
                 listener_accept_retry_delay,
                 vm_settings: settings.vm,
                 udf_settings: settings.udf,
-                inspection_instances: AtomicU64::new(0),
+                materialized_state_instances: AtomicU64::new(0),
                 inspection_settings: settings.inspection,
                 state_memory: super::state_memory::StateMemoryObservations::default(),
                 dns,
@@ -1146,6 +1146,7 @@ impl Runtime {
         if ending.asks_emitters {
             // Before any of them learns its deadline: an attempt the deadline ends fails no record.
             execution.keep_emitter_failures();
+            execution.freeze_reingestor_required_waits();
         }
         for emitter_task in execution.emitter_tasks.values() {
             emitter_task.finish_by(emitter_finish_deadline);
@@ -1456,6 +1457,7 @@ impl Runtime {
             // listed a second time by the emitter it reaches.
             if ending.asks_emitters {
                 execution.keep_emitter_failures();
+                execution.freeze_reingestor_required_waits();
             }
             let cuts = match stop {
                 ExecutionsStop::Save => self.cut_by_save(&domain),

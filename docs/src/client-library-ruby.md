@@ -238,7 +238,8 @@ For page results, `counts` cover the selected cut, units carry their own counts,
 replicas, captured origin, `InspectionUnitKind` and `index`, `InspectionStage` distinguishes live
 and stored state, and sections expose schemas, omitted rows and positional watermark columns.
 Resume an opaque `continuation` with `AFTER` and the same table and `WHERE` condition (or selector
-for WASM); `STALE_CONTINUATION` requires a new read.
+for WASM), and go on until it is `nil`: a reply can hold few rows, or none, and still carry one. A
+change of the state does not end a read; `STALE_CONTINUATION` requires a new one.
 
 Each `InspectionFrame` retains one verified Row frame and schema. Its `frame` is a read-only `IO::Buffer`. It and its derived slices keep the native frame alive after parent objects are closed or collected.
 These are exact session Row/Cell bytes, including types, nulls and redaction; they are not Arrow IPC.
@@ -396,8 +397,8 @@ one of the eleven [error classes](errors-and-diagnostics.md#the-message-error-re
 `'junction'` or `'emitter'`, and `error_node` that node's name. They are the values an error route
 reads as `error.class`, `error.node_kind` and `error.node`. All three are `nil` on every other
 notice, including a runtime notice about a connector failure. Here a junction's route divides by
-zero and writes no error arm: the row fails, so the submission settles as `PROCESSING_FAILED` with
-`REJECTED`, and every session of every node receives the error as a notice:
+zero and writes no error arm. The submission's result records that row as `REJECTED`. Every session
+on every node also receives the error as a notice.
 
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/notices_test.rb:runtime_notice}}
@@ -472,6 +473,11 @@ for and takes their outcome. A batch beyond the grant waits for credit, so suppl
 ```ruby
 {{#include ../../tests/client_conformance/ruby/suite/cluster/endpoints_test.rb:rejoin}}
 ```
+
+An outcome with result `ROW_OUTCOMES` gives the submitted `row_count` and the `incomplete` rows.
+Each entry carries a zero-based row index, a typed result and a message. Rows absent from the list
+completed. An interrupted row may have effects, so use the row results when deciding what to submit
+again.
 
 `release` gives up interest in a submission, returning an outcome only if it is already known.
 

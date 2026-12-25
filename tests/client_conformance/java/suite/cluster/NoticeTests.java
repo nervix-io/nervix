@@ -35,11 +35,13 @@ public final class NoticeTests {
             try (var producer = cluster.producer(session, ingestor); var schema = producer.schema();
                     var batch = build(schema, 1301); var cancel = deadline()) {
                 long submitted = producer.submit(batch, cancel);
-                // LOG also negatively acknowledges the row, so its batch fails processing as rejected.
+                // LOG also negatively acknowledges the row, so its result is rejected.
                 try (var result = producer.rejoin(submitted, cancel)) {
                     var info = result.info();
-                    assertEquals(Nervix.SubmissionResult.PROCESSING_FAILED, info.result(), info.message());
-                    assertEquals(Nervix.ProcessingFailure.REJECTED, info.failure());
+                    assertEquals(Nervix.SubmissionResult.ROW_OUTCOMES, info.result(), info.message());
+                    assertEquals(1, info.incomplete().size());
+                    assertEquals(0, info.incomplete().getFirst().row());
+                    assertEquals(Nervix.SubmissionRowResult.REJECTED, info.incomplete().getFirst().result());
                     assertNull(info.refusal());
                     assertNull(info.defect());
                     assertNull(info.uncertainty());
@@ -99,8 +101,10 @@ public final class NoticeTests {
                 long submitted = producer.submit(batch, cancel);
                 try (var result = producer.rejoin(submitted, cancel)) {
                     var info = result.info();
-                    assertEquals(Nervix.SubmissionResult.PROCESSING_FAILED, info.result(), info.message());
-                    assertEquals(Nervix.ProcessingFailure.REJECTED, info.failure());
+                    assertEquals(Nervix.SubmissionResult.ROW_OUTCOMES, info.result(), info.message());
+                    assertEquals(1, info.incomplete().size());
+                    assertEquals(0, info.incomplete().getFirst().row());
+                    assertEquals(Nervix.SubmissionRowResult.REJECTED, info.incomplete().getFirst().result());
                 }
                 producer.end(cancel);
             }

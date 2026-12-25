@@ -117,6 +117,7 @@ mod state_change;
 mod state_inspection;
 mod state_inspection_catalog;
 mod state_inspection_settings;
+mod state_table_position;
 mod statement;
 mod timestamp;
 mod udf;
@@ -147,8 +148,9 @@ pub use client_producer::{
     ClientAttachmentId, ClientBatchDefect, ClientEndpointContract, ClientOutcomeUncertainty,
     ClientProcessingFailure, ClientProducerAdmission, ClientProducerDescription,
     ClientProducerEndReason, ClientProducerGrant, ClientProducerLimits, ClientProducerPolicy,
-    ClientProducerRefusal, ClientSubmissionOutcome, ClientSubmissionRefusal,
-    MAX_CLIENT_PRODUCER_BATCHES, MAX_CLIENT_PRODUCERS_PER_SESSION,
+    ClientProducerRefusal, ClientRowOutcome, ClientRowResult, ClientSubmissionOutcome,
+    ClientSubmissionRefusal, ClientSubmissionRows, MAX_CLIENT_PRODUCER_BATCHES,
+    MAX_CLIENT_PRODUCERS_PER_SESSION, MAX_CLIENT_ROW_DETAIL_BYTES,
 };
 pub use cluster_node::{ClusterNodeIdentity, ClusterNodeIncarnation, CoordinationIdentity};
 pub use cluster_parameters::*;
@@ -267,7 +269,9 @@ pub use connector::{
     OtelTracesPublishingMode, OtelUnsupportedFeature, OtelValueField, OtelValueMapping,
     OtelValuePresence, OtelValueRule, OwnedQueryOption, POSTGRES_ADDRESS_KEY, POSTGRES_DRIVER_URL,
     POSTGRES_MESSAGE_SIZE_MAXIMUM, POSTGRES_SQLSTATE_CODES, POSTGRES_STORE_ENCODINGS,
-    PROMETHEUS_DEFAULT_MAX_BODY_SIZE, PROMETHEUS_VECTOR_RESULT, PULSAR_AUTHENTICATION_ERROR,
+    PROMETHEUS_DEFAULT_MAX_BODY_SIZE, PROMETHEUS_DOMAIN_LABEL, PROMETHEUS_EMITTER_LABEL,
+    PROMETHEUS_EXPOSITION_VALUE_FIELDS, PROMETHEUS_EXPOSITION_VALUE_TYPES,
+    PROMETHEUS_RESERVED_LABELS, PROMETHEUS_VECTOR_RESULT, PULSAR_AUTHENTICATION_ERROR,
     PULSAR_AUTHORIZATION_ERROR, PULSAR_DELIVERY_DELAY_REFUSAL, PULSAR_MAX_MESSAGE_SIZE_EXCEEDED,
     PULSAR_NOT_ALLOWED_ERROR, PULSAR_OUTBOUND_CAPACITY, PULSAR_SUBSCRIPTION_NOT_FOUND,
     PULSAR_TOPIC_EMITTER_CODES, PULSAR_TOPIC_NOT_FOUND, PULSAR_TOPIC_SIZE_REFUSAL,
@@ -276,15 +280,19 @@ pub use connector::{
     PostgresEmitterChange, PostgresEmitterEntity, PostgresSslMode, PostgresTableEmitter,
     PostgresTableEmitterChange, PostgresTableEmitterMode, PostgresTableName,
     PostgresTablePublishingMode, PostgresValueMapping, PrometheusApiRoot, PrometheusApiRootError,
-    PrometheusClientConfigError, PrometheusConfigEntry, PrometheusErrorType, PrometheusIngestMode,
-    PrometheusIngestor, PrometheusIngestorEntity, PrometheusNonFiniteValue,
-    PrometheusQueryIngestor, PrometheusQueryIngestorAlteration, PrometheusQueryIngestorChange,
-    PrometheusSample, PrometheusSampleValue, PrometheusSampleValueError,
-    PrometheusUnsupportedResult, PropertyDeclaration, PropertyType, PulsarConfigEntry,
-    PulsarEmitter, PulsarEmitterChange, PulsarEmitterEntity, PulsarIngestMode, PulsarIngestor,
-    PulsarIngestorEntity, PulsarSubscription, PulsarSubscriptionName, PulsarSubscriptionOwnership,
-    PulsarSubscriptionType, PulsarTopicEmitter, PulsarTopicEmitterChange, PulsarTopicEmitterMode,
-    PulsarTopicIngestor, PulsarTopicIngestorAlteration, PulsarTopicIngestorChange, PulsarTopicName,
+    PrometheusClientConfigError, PrometheusConfigEntry, PrometheusEmitter, PrometheusEmitterChange,
+    PrometheusEmitterEntity, PrometheusEmitterMode, PrometheusErrorType,
+    PrometheusExpositionEmitter, PrometheusExpositionEmitterChange, PrometheusExpositionMetric,
+    PrometheusExpositionPublishingMode, PrometheusIngestMode, PrometheusIngestor,
+    PrometheusIngestorEntity, PrometheusLabelName, PrometheusMetricKind, PrometheusMetricName,
+    PrometheusNonFiniteValue, PrometheusQueryIngestor, PrometheusQueryIngestorAlteration,
+    PrometheusQueryIngestorChange, PrometheusSample, PrometheusSampleValue,
+    PrometheusSampleValueError, PrometheusUnsupportedResult, PropertyDeclaration, PropertyType,
+    PulsarConfigEntry, PulsarEmitter, PulsarEmitterChange, PulsarEmitterEntity, PulsarIngestMode,
+    PulsarIngestor, PulsarIngestorEntity, PulsarSubscription, PulsarSubscriptionName,
+    PulsarSubscriptionOwnership, PulsarSubscriptionType, PulsarTopicEmitter,
+    PulsarTopicEmitterChange, PulsarTopicEmitterMode, PulsarTopicIngestor,
+    PulsarTopicIngestorAlteration, PulsarTopicIngestorChange, PulsarTopicName,
     PulsarTopicPublishingMode, QuiescedIntake, RABBITMQ_MAX_MESSAGE_SIZE,
     RABBITMQ_MESSAGE_SIZE_REFUSAL, RABBITMQ_NO_ACK_BUFFER_MESSAGES, RABBITMQ_REPLY_CODES,
     REDIS_PUBSUB_EXTERNAL_CODES, RabbitMqConfigEntry, RabbitMqEmitter, RabbitMqEmitterChange,
@@ -434,6 +442,7 @@ pub use parametrizer_partitions::{
 };
 pub use partition_epoch::{
     HolderStart, ParametrizerPartitionEpoch, PartitionEpochNumber, PartitionTransition,
+    StatePartitioning,
 };
 pub use partition_topology::{
     ExternalPartition, ExternalPartitionAssignment, ExternalPartitionRead, ExternalPartitionSet,
@@ -546,14 +555,19 @@ pub use state_change::{
 pub use state_inspection::{
     CORRELATION_KEY_SCOPE, ORDERING_KEY_SCOPE, PartitionTransitionTotals, ProcessorStateSection,
     ResidentStateMemory, RotateContinuationSecret, StateInspectionBranchSelection,
-    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
-    StateInspectionRefusal, StateInspectionRejection, StateInspectionStage, StateTableColumn,
-    StateTableColumnScope, StateTableKeyScope, UnitPartitionCounts,
+    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionRefusal,
+    StateInspectionRejection, StateInspectionStage, StateTableColumn, StateTableColumnScope,
+    StateTableKeyScope, StateTableRef, UnitPartitionCounts,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{
     StateInspectionMaxRows, StateInspectionMaxSections, StateInspectionReadTimeout,
     StateInspectionSettings, StateInspectionSettingsError,
+};
+pub use state_table_position::{
+    BranchKeyPosition, HeldRowPosition, SeenKeyDigest, SeenKeyPosition, StateTableBranchPosition,
+    StateTableBranchRows, StateTableLane, StateTablePosition, StateTableReach,
+    StateTableRowPosition, StateTableRowPositions,
 };
 pub use statement::{
     AckWindow, AlterGenerator, AlterGeneratorError, AlterGeneratorOperation, AlterIngestor,

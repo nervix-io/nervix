@@ -744,8 +744,9 @@ Feature: Cross-language client conformance
       ACK confirmed
       OUTCOME completed
       SUBMITTED second
+      ACK confirmed
       REJECT confirmed
-      OUTCOME processing_failed rejected
+      OUTCOME row_outcomes rows=2 1:rejected
       SUBMITTED third
       SUBMITTED fourth
       SUBMIT deadline

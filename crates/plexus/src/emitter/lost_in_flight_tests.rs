@@ -30,7 +30,7 @@ fn declared_action(source: &str) -> Option<LostInFlightAction> {
         .connector
         .publishing()
         .retry_policy()
-        .lost_in_flight
+        .and_then(|policy| policy.lost_in_flight)
 }
 
 #[test]

@@ -1,7 +1,7 @@
-//! Concrete key origins in one bounded processor inspection census.
+//! The keys one unit of a materialized relay names while the relay's partitions move.
 //!
 //! Layer: vocabulary.
-//! - **Owns.** Requested key membership and inherited origin witnesses for copy selection.
+//! - **Owns.** Key membership and the inherited origins that tell which copy of a key is newest.
 //! - **Depends on.** Opaque key fingerprints and committed inherited origins.
 //! - **Must not know.** Runtime actors, checkpoints, coordinator policy or transport.
 
@@ -19,20 +19,9 @@ use crate::{BranchKeyFingerprint, InheritedPartitionOrigin};
 
 /// Direct censuses keep their fields-only set. Only inherited keys require origin witnesses.
 #[derive(
-    Debug,
-    Clone,
-    Default,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub enum StateInspectionKeyCatalog {
-    #[default]
-    Unrequested,
     Direct(
         #[cfg_attr(
             nervix_lint,
@@ -55,18 +44,16 @@ pub enum StateInspectionKeyCatalog {
     ),
 }
 
-impl StateInspectionKeyCatalog {
-    pub fn requested() -> Self {
+impl Default for StateInspectionKeyCatalog {
+    /// The catalog of a unit that holds no key.
+    fn default() -> Self {
         Self::Direct(BTreeSet::new())
     }
+}
 
-    pub fn is_requested(&self) -> bool {
-        !matches!(self, Self::Unrequested)
-    }
-
+impl StateInspectionKeyCatalog {
     pub fn len(&self) -> usize {
         match self {
-            Self::Unrequested => 0,
             Self::Direct(keys) => keys.len(),
             Self::Inherited(keys) => keys.len(),
         }
@@ -78,10 +65,6 @@ impl StateInspectionKeyCatalog {
 
     pub fn insert(&mut self, key: BranchKeyFingerprint, origin: Option<InheritedPartitionOrigin>) {
         match self {
-            Self::Unrequested => {
-                *self = Self::requested();
-                self.insert(key, origin);
-            }
             Self::Direct(keys) if origin.is_none() => {
                 keys.insert(key);
             }
@@ -109,13 +92,24 @@ impl StateInspectionKeyCatalog {
     pub fn origin(&self, key: &BranchKeyFingerprint) -> Option<InheritedPartitionOrigin> {
         match self {
             Self::Inherited(keys) => keys.get(key).copied().flatten(),
-            Self::Unrequested | Self::Direct(_) => None,
+            Self::Direct(_) => None,
+        }
+    }
+
+    /// Whether the unit named `key` and admitted it under exactly `origin`.
+    pub fn names(
+        &self,
+        key: &BranchKeyFingerprint,
+        origin: Option<InheritedPartitionOrigin>,
+    ) -> bool {
+        match self {
+            Self::Direct(keys) => origin.is_none() && keys.contains(key),
+            Self::Inherited(keys) => keys.get(key) == Some(&origin),
         }
     }
 
     pub fn fingerprints(&self) -> StateInspectionFingerprints<'_> {
         match self {
-            Self::Unrequested => StateInspectionFingerprints::Unrequested,
             Self::Direct(keys) => StateInspectionFingerprints::Direct(keys.iter()),
             Self::Inherited(keys) => StateInspectionFingerprints::Inherited(keys.keys()),
         }
@@ -123,7 +117,6 @@ impl StateInspectionKeyCatalog {
 }
 
 pub enum StateInspectionFingerprints<'a> {
-    Unrequested,
     Direct(btree_set::Iter<'a, BranchKeyFingerprint>),
     Inherited(btree_map::Keys<'a, BranchKeyFingerprint, Option<InheritedPartitionOrigin>>),
 }
@@ -132,7 +125,6 @@ impl<'a> Iterator for StateInspectionFingerprints<'a> {
     type Item = &'a BranchKeyFingerprint;
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            Self::Unrequested => None,
             Self::Direct(keys) => keys.next(),
             Self::Inherited(keys) => keys.next(),
         }

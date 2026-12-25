@@ -187,7 +187,7 @@ use crate::{
         PulsarIngestorStartPlan, PulsarTopicIngestorStartPlan, RabbitMqIngestorStartPlan,
         RabbitMqQueueIngestorStartPlan, RedisIngestorStartPlan, RedisPubSubIngestorStartPlan,
         ReingestorInputPlan, ReingestorPlan, SqsIngestorStartPlan, SqsQueueIngestorStartPlan,
-        SwapStopOrder, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
+        SwapStopStage, SyslogIngestorStartPlan, SyslogListenerIngestorStartPlan,
         TransportInputPlan, WasmModulePlan, WebsocketsConnectionIngestorStartPlan,
         WebsocketsEndpointIngestorStartPlan, WebsocketsIngestorStartPlan, ZeroMqIngestorStartPlan,
         ZeroMqPullIngestorStartPlan,
@@ -217,10 +217,14 @@ mod branch_aggregated_state;
 mod branch_buffering;
 mod branch_checkpoint_catalog;
 mod branch_key;
+mod branch_key_order;
 mod branch_lifecycle_state;
 mod branch_listing;
 mod branch_lru_state;
 mod branch_runtime;
+#[cfg(feature = "benchmarks")]
+#[doc(hidden)]
+pub mod branch_table_benchmark;
 mod capacity_attempt;
 mod claimed_lifecycle;
 mod client_emitter;
@@ -384,6 +388,7 @@ mod relay_interaction;
 #[doc(hidden)]
 pub mod relay_interaction_benchmark;
 mod relay_memory_hold;
+mod relay_owner_order;
 mod relay_processor_node;
 mod relay_refusal;
 mod relay_repartition;
@@ -399,6 +404,7 @@ mod remote_unit_watch;
 mod reorderer;
 mod reorderer_state;
 mod replicated_branch_state;
+mod required_wait_queue;
 mod resources;
 #[cfg(feature = "testing")]
 #[doc(hidden)]
@@ -415,8 +421,10 @@ mod schedule_apply;
 mod snapshot_staging;
 pub(crate) mod state_inspection_exchange;
 mod state_inspection_read;
+mod state_left_behind;
 pub(crate) mod state_row_update;
 pub(crate) mod state_table_filter;
+pub(crate) mod state_table_read;
 mod swap_stops;
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
@@ -430,6 +438,7 @@ mod signaling_protocols;
 mod state_assignment;
 pub(crate) mod state_change;
 mod state_checkpoint_transfer;
+mod state_count;
 pub(crate) mod state_memory;
 mod state_replication;
 mod state_snapshot_exchange;
@@ -469,15 +478,16 @@ use branch_buffering::{
     RuntimeWake, wait_for_branch_buffer_deadlines,
 };
 pub(crate) use branch_key::BranchScope;
+pub(crate) use branch_key_order::BranchKeyOrder;
 use branch_lifecycle_state::{BranchLifecycleCheckpoint, ReplicatedBranchLifecycle};
 use branch_listing::{ContinuedCopy, ListConfirmation, ListedLifetime, UnitBranchLists};
 use branch_lru_state::{
     BranchLruSnapshotError, decode_branch_lru_snapshot, encode_branch_lru_snapshot,
 };
 use branch_runtime::{
-    BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedBatchWaitContext,
-    MaterializedDomainHandles, PendingMaterializedBatch, RouteStop, branch_lru_placement,
-    flush_branch_junction, persist_branch_lru_snapshot, publish_branch_lru_snapshot,
+    BranchRuntime, BranchRuntimeMetrics, IngestorRouteRuntime, MaterializedDomainHandles,
+    PendingMaterializedBatch, RouteStop, branch_lru_placement, flush_branch_junction,
+    persist_branch_lru_snapshot, publish_branch_lru_snapshot,
 };
 use capacity_attempt::AttemptProgress;
 #[cfg(test)]
@@ -637,8 +647,7 @@ pub(crate) use materialized_snapshot::{
     materialized_container_header, materialized_identity_section,
 };
 use materialized_snapshot::{
-    RelayContainerSource, RestoredMaterializedSnapshot, SealedContainerLayout, SealedGroupLayout,
-    SealedSource, empty_sealed_container, inspect_sealed_container,
+    RestoredMaterializedSnapshot, SealedSource, empty_sealed_container, inspect_sealed_container,
 };
 use materialized_state::{
     MaterializedRelaySnapshotInstaller, MaterializedRelayStateAssignment,
@@ -669,7 +678,7 @@ use planning::{
     materialize_ingestor_route_template, parse_branch_flush_policy, parse_input_collect_policy,
 };
 use processor_branch_restore::{
-    PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, report_lost_copies,
+    PendingProcessorBranchRestore, ProcessorBranchRestoreAttempt, UnitRestore, report_lost_copies,
 };
 use processor_branch_task::{
     PreparedProcessorBranch, ProcessorBranchCommand, ProcessorBranchHandoff,
@@ -689,13 +698,11 @@ use processor_output::{
 };
 use processor_partition_moves::{ProcessorBranchSlot, ProcessorBranches};
 pub(crate) use processor_state_inspection::{
-    BranchStateReadError, PageReply, ProcessorStatePageBounds, ProcessorStatePageError,
-    ProcessorStatePageMemory, ProcessorStatePageRead, ProcessorStateSectionColumns,
-    ProcessorStateSelection, ProcessorStateTableFilter, ReplyMemory,
+    BranchStateReadError, ProcessorStatePageError, ProcessorStateTableFilter,
 };
 use processor_state_inspection::{
-    BranchStateView, HandledEvents, HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView,
-    RouteFlush, SelectedStateBranches, answer_branch_state,
+    HeldCorrelatorRecord, HeldReordererBatch, HeldRowsView, RouteFlush, SelectedStateBranch,
+    answer_branch_state,
 };
 use processor_template::{
     MaterializedDependencyResolution, ProcessorInputFilterKind, ProcessorTemplateError,
@@ -735,12 +742,13 @@ use relay_interaction::{
     RelayInteraction, RelayInteractionCommand, RelayInteractionEvent, RelayInteractionFailure,
     RelayInteractionInput,
 };
+use relay_owner_order::{RelayOwnerHandOn, RelayOwnerOrder};
 use relay_processor_node::RelayProcessorError;
 pub(in crate::runtime) use relay_refusal::{RelayDispatchResult, RelayRefusal, RelayRejection};
 use relay_state_task::{RelayStateTask, RelayStateTaskSpec};
 use relay_transit::{
-    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayReceivedAdmission,
-    RelayTransit,
+    RelayAdmissions, RelayOwnerAdmission, RelayOwnerBatchCompletion, RelayOwnerSend,
+    RelayReceivedAdmission, RelayTransit,
 };
 use remote_ack_owner::RemoteDispatchRegistry;
 use remote_dispatch::{RemoteAckStorage, RemoteDispatcher, SharedRemoteAckTiming};
@@ -786,9 +794,9 @@ use test_fixtures::{
     named, nonzero_capacity, offloaded_route_program, offloaded_vm_settings, paced_domain_state,
     parametrized_by, parametrizer_model, planned_entrypoints_for_test, processor_parametrized_by,
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, receiving_relay,
-    row_value, runtime_with_dns, scheduled_model, scheduled_statement,
-    scheduled_unit_without_reads, single_unit_base, single_unit_target, string_branch_key,
-    tenant_parametrizer_schedule, test_correlation_key_plan, test_domain_clock,
+    row_value, runtime_with_dns, scheduled_model, scheduled_statement, scheduled_statements,
+    scheduled_unit_without_reads, single_unit_base, single_unit_target, staying_unit,
+    string_branch_key, tenant_parametrizer_schedule, test_correlation_key_plan, test_domain_clock,
     test_domain_clock_authority, test_event_relays, test_execution_revision,
     test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
     test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
@@ -805,7 +813,10 @@ use test_fixtures::{
 pub(crate) use test_fixtures::{FilledCpuPlace, RecordInMotion, single_worker_executor};
 #[cfg(all(test, feature = "shuttle"))]
 pub(crate) use test_fixtures::{RowHolder, let_the_raced_work_go_on, picked};
-pub(in crate::runtime) use unit_course::{BranchCourse, OwedResults, UnitCourse};
+pub(in crate::runtime) use unit_course::{
+    BranchCourse, OwedResults, ProvisionalCourse, UnitCourse,
+};
+use unit_tenure::UnitTenure;
 pub(in crate::runtime) use vm_compile::{
     CompiledEmitterFilterMapProgram, CompiledParametrizationProgram, EmitterHeaders, KeyPartErrors,
     KeyProjectionKind, MaterializedFieldInterest, MaterializedLookupKeyMode,
@@ -888,6 +899,7 @@ use crate::registry::{PlannedModel, parametrized_node_specs_from_models};
 )]
 pub(crate) mod report_observer;
 mod unit_course;
+mod unit_tenure;
 mod vm_compile;
 mod vm_input;
 mod wasm_checkpoint;
@@ -1176,11 +1188,7 @@ pub(crate) use remote_dispatch::trace_relay_admission_step;
 pub(crate) use runtime_settings::RuntimeEnvironment;
 pub use runtime_settings::{RestoreStagingMaxBytes, RuntimeSettings, StateSnapshotInterval};
 use state_assignment::{CheckpointOwners, ScheduledStateAssignment, SharedStateAssignment};
-pub(crate) use state_inspection_read::{
-    MaterializedInspectionPage, MaterializedPageBounds, MaterializedPageQuery,
-    MaterializedPageReply, MaterializedStateCapture, MaterializedStateTableFilter,
-    StatePageReadError,
-};
+pub(crate) use state_inspection_read::StateCountError;
 pub(crate) use state_replication::StateSyncAck;
 pub(crate) use state_snapshot_transfer::{DescribeStateSnapshot, FetchStateSnapshot};
 pub(crate) use state_store::{

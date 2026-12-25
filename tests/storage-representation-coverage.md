@@ -9,18 +9,22 @@ licensing refusals, and statement/archive/canonical domains include `DESCRIBE LI
 `client-state-inspection` and the shared host inspection property preserve cluster-license scope
 without manufacturing a domain or graph-node identity.
 
-Statement and consensus record domains include `SHOW RELAY ... MATERIALIZED STATE <table> [WHERE ...]`
-and `SHOW <DEDUPLICATOR|REORDERER|CORRELATOR|WINDOW PROCESSOR|INFERENCER> ... STATE <table> [WHERE ...]`
+Statement and consensus record domains include
+`SHOW RELAY ... MATERIALIZED STATE <table> [WHERE ...]` and
+`SHOW <DEDUPLICATOR|REORDERER|CORRELATOR|WINDOW PROCESSOR|INFERENCER> ... STATE <table> [WHERE ...]`
 with their required table name, optional structured `Expression` `WHERE` condition, page and format
 clauses (`SHOW WASM PROCESSOR ... STATE` keeps its `FOR` branch selector).
-`interconnect-materialized-state-inspection` and `interconnect-processor-state-inspection` preserve
-the optional `table`, `where_clause` (`Expression`), `examined_offsets`, partition catalog and
-indexed tensor sections, paired with malformed-input targets. `client-state-inspection` and
-`client-published-processor-sections` preserve `StateTablePage` (table name, `Partition`/`Branch`/`State`
-scoped columns, verified unparametrized frames, returned rows, optional continuation) alongside
-`StateInspectionPage` and `StateInspectionRefusal` (with optional detail) through the session codec,
-paired with malformed-input targets. These observations remain in memory; the current consensus
-namespace and encoding identify the statement layout before decoding.
+`interconnect-state-table-page` preserves the request for one page of any of these tables (table,
+unit, state identity, partition epoch and count, `where_clause` (`Expression`), the positions the
+page begins after and ends at, bounds) with its descriptor and refusals, and
+`interconnect-state-counts` the counts and key catalogs behind a `DESCRIBE`, each paired with a
+malformed-input target. `state-inspection-cursor` preserves the position a continuation names by its
+values. `client-state-inspection` and `client-published-processor-sections` preserve
+`StateTablePage` (table name, `Partition`/`Branch`/`State` scoped columns, verified unparametrized
+frames, returned rows, optional continuation) alongside `StateInspectionPage` and
+`StateInspectionRefusal` (with optional detail) through the session codec, paired with
+malformed-input targets. These observations remain in memory; the current consensus namespace and
+encoding identify the statement layout before decoding.
 
 Names drawn from `nervix-arbitrary` include current Plexus keyword spellings where their name
 kind and domain admit them. The [property register](../docs/src/property-testing-and-fuzzing.md)
@@ -79,10 +83,12 @@ assignments, each inferencer's state declaration, with its state schema, `INITIA
 values and `SAVE` outputs, and the `INPUTS` bindings that read a state field, each
 inferencer's required working memory, each WASM processor's required `MAX TABLE ELEMENTS`, and
 each emitter's `RETRY POLICY` with its optional `GIVE UP AFTER` and `ON LOST IN FLIGHT` action.
-The `raft_54b7b4c2bc1aa73c_` consensus namespace identifies the current Model layout before decoding.
-The endpoint generator covers HTTP, WebSockets with optional signaling, and Prometheus. The Model
-archive and canonical Plexus properties compare the complete kind and the endpoint's name, VHOST
-and path. The HTTP entity generator
+The `raft_811e0e51ed7ba3cd_` consensus namespace identifies the current Model layout before decoding.
+The endpoint generator covers HTTP, WebSockets with optional signaling, and Prometheus, and the
+emitter generator covers `PROMETHEUS EXPOSITION EMITTER` with `COUNTER` and `GAUGE` families,
+`LABELS` and `MAX SERIES`. The Model archive and canonical Plexus properties compare the complete
+kind, the endpoint's name, VHOST and path, and every Prometheus exposition emitter's endpoint,
+metric family, `MAX SERIES`, `VALUES` and `LABELS`. The HTTP entity generator
 writes ordered `ON RESPONSE` arms, with and without a body condition, a code program and the clauses
 that read a body, and the required `ANY` action. The expression generator
 draws each conversion function, and each `JSON_VALUE` and `TRY_JSON_VALUE` read, with and without
@@ -120,7 +126,7 @@ clauses and properties. `ALTER WINDOW PROCESSOR`, `ALTER CORRELATOR`, `ALTER INF
 `ALTER WASM PROCESSOR` generators draw the changes of the node's own error arms and of a route's.
 The
 Model/archive, consensus and canonical Plexus properties preserve the complete operations in order,
-and the `raft_54b7b4c2bc1aa73c_` consensus namespace identifies the
+and the `raft_811e0e51ed7ba3cd_` consensus namespace identifies the
 stored transaction statement layout before decoding.
 
 The complete cluster-parameter record uses each declaration's validated inline storage. Its
@@ -128,7 +134,7 @@ The complete cluster-parameter record uses each declaration's validated inline s
 entity-label limits retain their full 64-bit range. The direct parameter property compares complete
 archive and JSON round trips; consensus state and log properties recover every field through their
 production storage codecs. The
-`raft_54b7b4c2bc1aa73c_` namespace and `ClusterState` encoding 112
+`raft_811e0e51ed7ba3cd_` namespace and `ClusterState` encoding 113
 identify the current layout, which includes each domain's Models apart from the record of each of its
 units, what a change of a domain reads and writes, the verdicts that a recorded run is lost, the
 publication revision and effective targets of

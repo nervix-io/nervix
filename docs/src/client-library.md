@@ -638,7 +638,11 @@ let rows = RecordBatch::try_new(
 match producer.send(producer.batch(&rows)?).await? {
     ProducerOutcome::Completed => println!("delivered"),
     ProducerOutcome::NotAdmitted { refusal, .. } => println!("not admitted: {refusal:?}"),
-    ProducerOutcome::ProcessingFailed { failure, .. } => println!("failed: {failure:?}"),
+    ProducerOutcome::Rows(rows) => {
+        for row in &rows.incomplete {
+            println!("submitted row {}: {:?}", row.row, row.result);
+        }
+    }
     ProducerOutcome::OutcomeUnknown { cause, .. } => println!("replay decision: {cause:?}"),
 }
 producer.close().await?;
@@ -660,6 +664,13 @@ stops reading outcomes stops being granted room for new batches. Cancelling a `s
 future never loses the batch or its outcome: `pending_submissions()` lists every submission the
 producer holds with its outcome once it has one, `rejoin` resumes the wait without sending the batch
 again, and `release` lets go of a submission and its credit.
+
+When a submitted batch has both successes and failures, `ProducerOutcome::Rows` gives the original
+row count and an ordered list of the rows that failed or were interrupted. Indices start at zero.
+Every row absent from that list completed. If row 7 of a 20-row batch fails, the list has one entry
+with index 6. A failed row carries its typed cause and a bounded message. An interrupted row has
+an unknown outcome and may already have effects. An entirely successful batch returns
+`ProducerOutcome::Completed`.
 
 The producer keeps a batch until the server admits it. While admission is suspended the batch waits,
 and one the server refused as `Suspended`, `Busy` or `Draining` is sent again after the ingestor's
@@ -959,7 +970,8 @@ waits under), unparametrized `frames` matching `table.row_schema()`, returned `r
 `continuation`. Read a column by its scope: a key column may share its name with a `State` column.
 Typed cells
 preserve sensitivity, integer widths, float bits, datetime and duration nanoseconds, every
-digit of a decimal, and bytes.
+digit of a decimal, and bytes. Go on with `AFTER` until a reply has no continuation: one can hold
+few rows, or none, and still carry it.
 `state.to_json()` and `state.display_text()` render the same value. Unfiltered totals and resident
 memory remain in `DESCRIBE`. See [Runtime Nodes](processors.md#inspect-remembered-keys) and
 [State Inspection](state-inspection.md).

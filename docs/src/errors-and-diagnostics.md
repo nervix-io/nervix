@@ -2336,9 +2336,10 @@ without running the model again.
 
 Inference inspection uses the shared typed state-inspection refusals. A stateless inferencer is
 `NOT_MATERIALIZED`; missing installed state or an unavailable owner is refused rather than replaced
-with zeros. Native tensor access retains `InferencerError::StateTensor { index }` beneath the
-page's typed column error. Invalid positions and changed publication cuts refuse continuation;
-row, byte, descriptor and executor admission bounds keep their existing typed outcomes.
+with zeros. Native tensor access retains `InferencerError::StateTensor { index }` beneath the page's
+typed column error. A continuation whose position does not belong to the table is refused as stale,
+and a later publication never refuses one. A page that uses up its rows, bytes, memory or time ends
+with what it has.
 
 ### Client Inspection Admission
 
@@ -2927,9 +2928,8 @@ operation as fields. The payload is never presented again, whatever the arms do:
 acknowledgement root resolves with the rest of its batch once what the arms send is accepted, and
 `nervix_ingestor_rate_limit_rejected_total` or `nervix_ingestor_rate_limit_program_rejections_total`
 counts a permanent rejection; `nervix_ingestor_rate_limit_throttled_total` counts a throttle.
-A `CLIENT PRODUCER` batch rejected this way is answered `processing_failed` with cause
-`rejected` and the same record as its detail, while the ingestor's own arms run beside that answer
-with a null `error.payload`. A measure that could not run at all, as opposed to failing for one
+A `CLIENT PRODUCER` batch rejected this way records each row as `Rejected` in its outcome. The
+ingestor's own arms receive the rate limit error with a null `error.payload`. A measure that could not run at all, as opposed to failing for one
 payload, ends the intake of its batch as `IngestorIntakeError::RateLimit`, which the host reports as
 an ingestor error before the batch is presented again.
 
@@ -3701,14 +3701,21 @@ names no branch field value. Materialized-state inspection refuses a missing sch
 schema or resolved branch metadata as `not_ready`; it never substitutes an empty sensitivity set.
 Local and remote report failures retain their complete cause chain in that `debug` record.
 
-Processor state inspection reports `not_ready` when installation or forget changes a branch catalog
-between its partition census and owner page, or when two holders identify no installed claimant. It
-returns no partial page or inflated counts. A census that exceeds the session byte budget is
-`reply_too_large`. A full memory class holds an inspection back until it has room, within the read
-deadline, and is never a refusal. A page that runs short of the share of a read that keeps a census
-is reported at `debug` as `not_ready` and never reaches the reader: the whole read runs again within
-a larger share. Unavailable owners and expired read deadlines retain their existing typed outcomes.
-These refusals contain no branch field values.
+While a partition count changes, a table read reports `not_ready` when two copies of a branch count
+the same, so it never lists a branch twice. The description of a relay reports it when installation
+or forget changes a unit's keys between their census and their count, so it never prints inflated
+counts. A census that exceeds the session byte budget is `reply_too_large`. A full memory class
+holds an inspection back until it has room and is never a refusal: a table page that has looked at
+nothing when its time is up says so, and its reply ends with a continuation. A count that runs short
+of the share of a description that keeps a census is reported at `debug` as `not_ready` and never
+reaches the reader, because the description asks again within a larger share.
+
+An owner that refuses a page names the later committed state that explains it, when it has applied
+one. The coordinator then plans the rest of its reply by that state, and only the refusal of an
+unchanged schedule reaches the reader ([When the schedule changes during a
+reply](./state-inspection.md#when-the-schedule-changes-during-a-reply)). A table read reports
+`deadline` only when it could not even be planned in its time. Unavailable owners keep their typed
+outcome. These refusals contain no branch field values.
 
 ### State Changes
 
@@ -3933,17 +3940,16 @@ another kind, with outputs left untouched, and a non-null output pointer require
 A producer answers with typed values rather than command dispositions. A refused open carries a
 `ClientProducerRefusal`, every submitted batch one `ClientSubmissionOutcome`, and an ended producer
 one `ClientProducerEndReason`; see [Producers](./client-session-protocol.md#producers). The outcome
-classes are the failure classification for a batch, and a client decides from them alone:
-`NotAdmitted` guarantees that no row entered the graph, `ProcessingFailed` reports an admitted batch
-whose acknowledgement failed and may have had effects, and `OutcomeUnknown` reports a batch whose
-effects cannot be established. An invalid batch names one `ClientBatchDefect`; its message and the
-detail of a processing failure are bounded to 1 KiB, never quote a payload value, and are display
-text only. A temporary refusal, `Suspended` or `Busy`, is an ordinary outcome that a producer
+classes tell the application which results it can use. `NotAdmitted` guarantees that no row
+entered the graph. `Rows` names each admitted row that failed or was interrupted. A failed or
+interrupted row can still have effects. `OutcomeUnknown` describes a whole batch whose results
+could not be established. An invalid batch names one `ClientBatchDefect` and carries up to 1 KiB
+of display text. A row failure carries up to 256 bytes of display text. Both forms omit payload
+values. A temporary refusal, `Suspended` or `Busy`, is an ordinary outcome that a producer
 resends on its declared backoff, not a failure. A node with no room or data-path permit free to
 decode a batch holds the batch until they free; it answers `Busy` only while it stops and its executor
-admits no more work. A batch that fails after it was
-dispatched resolves its acknowledgement root negatively, which the producer receives as
-`ProcessingFailed` with `Rejected`.
+admits no more work. A negative acknowledgement after dispatch gives that row the `Rejected`
+result. The notice stream carries the graph node's diagnostic when its error policy publishes one.
 
 A consumer open is either `Opened` or a typed `EmitterOpenRefusal` for the domain, emitter kind,
 schema, execution availability or capacity. A settlement is an ordinary typed outcome:
@@ -4325,7 +4331,7 @@ the point where a value could otherwise enter a diagnostic:
 | A WASM guest's saved state and a checkpoint transfer | The revision, the lengths and the digest; never guest bytes |
 | A backup or a restore | The section path, the entity and the check that failed; never archive contents, password hashes, resource bytes, payload columns or branch field values |
 | Credentials that do not authenticate a call | The refusal alone, in the call's status |
-| A client batch's defect and the detail of a processing failure | Display text bounded to 1 KiB that quotes no payload value |
+| A client batch's defect or a row failure | Display text bounded to 1 KiB for a batch defect and 256 bytes for a row failure, without payload values |
 | A failure another node executed | That node's operator description, as opaque text beside an already typed class and subject |
 | A branch | The fingerprint of its key, as the next section describes |
 

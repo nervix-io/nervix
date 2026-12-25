@@ -1,10 +1,10 @@
-//! One inspection's authoritative branch copies while partition claims are in flight.
+//! Which copy of each branch a count includes while partition claims are in flight.
 //!
 //! Layer: control plane.
-//! - **Owns.** A bounded census of selected branch fingerprints, choosing the current partition's
-//!   installed copy or its holder, and fencing pages against changes to that census.
-//! - **Depends on.** Committed partition counts, process-targeted owner pages and the state-read
-//!   memory the whole read was admitted.
+//! - **Owns.** A bounded census of branch fingerprints, and choosing the current partition's
+//!   installed copy or its holder.
+//! - **Depends on.** Committed partition counts, the key catalogs of the units and the state-read
+//!   memory the whole count was admitted.
 //! - **Must not know.** Checkpoint transfer, branch tasks or how publications are mutated.
 
 #![cfg_attr(
@@ -14,10 +14,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use nervix_execution::{ADMISSION_TOKEN_BYTES, Executor, GrowingCharge, Reservation};
-use nervix_models::{ClusterNodeIncarnation, ClusterNodeName, ResolvedParametrizerPartitions};
+use nervix_execution::{ADMISSION_TOKEN_BYTES, GrowingCharge, Reservation};
+use nervix_models::{
+    BranchKeyFingerprint, ResolvedParametrizerPartitions, StateInspectionRejection, Unit,
+};
 
-use super::*;
+use crate::application::observation::inspection_pages::{
+    InspectionGrowth, grow_inspection, inspection_refusal,
+};
 
 pub(in crate::application::observation) struct PartitionInspection {
     partitions: ResolvedParametrizerPartitions,
@@ -72,6 +76,7 @@ impl PartitionInspection {
             excluded: self.exclusions(unit)?,
         })
     }
+
     fn reserve(&mut self, keys: usize) -> Result<InspectionGrowth, StateInspectionRejection> {
         // Charge catalog storage, the keyed owner index, the request's exclusion copy and tree
         // allocation overhead before retaining a catalog. Sparse trees can allocate a whole node
@@ -164,7 +169,7 @@ impl PartitionInspection {
         Ok(InspectionGrowth::Grown)
     }
 
-    pub(super) fn exclusions(
+    fn exclusions(
         &self,
         unit: Unit,
     ) -> Result<BTreeSet<BranchKeyFingerprint>, StateInspectionRejection> {
@@ -186,90 +191,6 @@ impl PartitionInspection {
             }
         }
         Ok(excluded)
-    }
-
-    pub(super) fn validate(
-        &self,
-        unit: Unit,
-        catalog: &nervix_models::StateInspectionKeyCatalog,
-    ) -> Result<(), StateInspectionRejection> {
-        if Some(catalog) != self.catalogs.get(&unit) {
-            return Err(StateInspectionRejection::NotReady);
-        }
-        Ok(())
-    }
-}
-
-impl SessionServiceImpl {
-    /// Which unit holds each key of a processor whose partitions are moving, grown from `memory`.
-    /// The pages it is built from on this node take their charges through `pages`.
-    pub(super) async fn capture_partition_inspection(
-        &self,
-        pages: &Executor,
-        memory: Option<Reservation>,
-        plan: &ProcessorInspectionPlan,
-        incarnations: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
-    ) -> Result<CensusCapture, StateInspectionRejection> {
-        let Some(partitions) = plan.layout.moving_partitions else {
-            return Ok(CensusCapture::Captured(None));
-        };
-        let Some(charge) = memory else {
-            return Ok(CensusCapture::NOT_ADMITTED);
-        };
-        let max_bytes =
-            u64::try_from(plan.limits.transfer_bytes()).assured("session byte limits fit u64");
-        let mut inspection = PartitionInspection::new(partitions, charge, max_bytes);
-        for unit in plan.layout.scheduled.placement.units.keys() {
-            nervix_primitives::task::consume_budget().await;
-            let owner = inspection_owner(
-                &plan.layout.scheduled,
-                *unit,
-                self.inner.consensus.local_node_id(),
-            )?;
-            let incarnation = incarnations
-                .get(&owner)
-                .copied()
-                .ok_or(StateInspectionRejection::OwnerUnavailable)?;
-            let page = self
-                .processor_unit_page(
-                    pages,
-                    ReadProcessorStatePage {
-                        domain: plan.domain.clone(),
-                        processor: plan.processor.clone(),
-                        unit: *unit,
-                        control_revision: plan.control_revision,
-                        schema: plan.layout.scheduled.node.schema_fingerprint,
-                        selection: plan.selection,
-                        table: None,
-                        where_clause: None,
-                        partition_exclusions: Some(BTreeSet::new()),
-                        after: None,
-                        max_rows: 0,
-                        max_bytes: 0,
-                        preferred_body_bytes: 0,
-                        remaining: None,
-                        target: ClusterNodeIdentity::new(owner, incarnation),
-                    },
-                    plan,
-                )
-                .await?;
-            let catalog = page.descriptor.partition_catalog;
-            if !catalog.is_requested() {
-                return Err(StateInspectionRejection::NotReady);
-            }
-            let count = u64::try_from(catalog.len()).assured("an admitted catalog fits u64");
-            if count != page.descriptor.counts.branches {
-                return Err(StateInspectionRejection::NotReady);
-            }
-            match inspection.recorded(*unit, catalog).await? {
-                RecordedCensus::Grown(grown) => inspection = grown,
-                RecordedCensus::Short { needed } => return Ok(CensusCapture::Short { needed }),
-            }
-        }
-        if inspection.owners.values().any(|owner| owner.ambiguous) {
-            return Err(StateInspectionRejection::NotReady);
-        }
-        Ok(CensusCapture::Captured(Some(inspection)))
     }
 }
 
@@ -313,6 +234,7 @@ impl PartitionInspection {
 mod tests {
     use std::num::NonZeroU16;
 
+    use meticulous::{OptionExt as _, ResultExt as _};
     use nervix_execution::{ADMISSION_TOKEN_BYTES, Executor, MemoryClass};
 
     use super::*;
@@ -406,48 +328,13 @@ mod tests {
                         inspection.owners.get(&moving).map(|holder| holder.unit),
                         Some(selected)
                     );
-                    let catalog = inspection
-                        .catalogs
-                        .get(&claimant)
-                        .assured("the claimant was sampled");
-                    inspection
-                        .validate(claimant, catalog)
-                        .assured("an unchanged catalog remains valid");
-                    assert_eq!(
-                        inspection.validate(
-                            claimant,
-                            &nervix_models::StateInspectionKeyCatalog::Unrequested
-                        ),
-                        Err(StateInspectionRejection::NotReady)
-                    );
-                    if !installed {
-                        assert_eq!(
-                            inspection.validate(
-                                claimant,
-                                &nervix_models::StateInspectionKeyCatalog::Direct(BTreeSet::from(
-                                    [moving]
-                                ))
-                            ),
-                            Err(StateInspectionRejection::NotReady),
-                            "installation racing the census refuses the page"
-                        );
-                    } else {
-                        assert_eq!(
-                            inspection.validate(
-                                holder,
-                                &nervix_models::StateInspectionKeyCatalog::Direct(BTreeSet::new())
-                            ),
-                            Err(StateInspectionRejection::NotReady),
-                            "forget racing the census refuses the page"
-                        );
-                    }
                 }
             }
         }
     }
 
     #[nervix_primitives::test]
-    async fn inherited_censuses_select_the_newest_origin_and_fence_witness_changes() {
+    async fn an_inherited_census_selects_the_copy_with_the_newest_origin() {
         let executor = Executor::default();
         let key = key(5);
         for order in [[0usize, 1, 2], [2, 1, 0], [1, 0, 2]] {
@@ -471,7 +358,7 @@ mod tests {
             });
             for index in order {
                 let origin = origins[index];
-                let mut catalog = nervix_models::StateInspectionKeyCatalog::requested();
+                let mut catalog = nervix_models::StateInspectionKeyCatalog::default();
                 catalog.insert(key, Some(origin));
                 inspection
                     .record(origin.unit, catalog)
@@ -488,25 +375,6 @@ mod tests {
                     excluded
                 );
             }
-            let selected = Unit::partition(2);
-            let mut changed = inspection
-                .filter(selected)
-                .assured("the newest copy is selected")
-                .catalog;
-            changed.insert(
-                key,
-                Some(nervix_models::InheritedPartitionOrigin {
-                    epoch: nervix_models::PartitionEpochNumber::new(
-                        std::num::NonZeroU64::new(4).assured("four is positive"),
-                    ),
-                    ..origins[2]
-                }),
-            );
-            assert_eq!(
-                inspection.validate(selected, &changed),
-                Err(StateInspectionRejection::NotReady),
-                "the same fingerprints with a new origin cannot reuse a captured census"
-            );
         }
     }
 

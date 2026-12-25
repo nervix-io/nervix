@@ -336,7 +336,9 @@ it would save is the state the reset discards.
 1. **Output.** The callback's output is validated as a whole and dispatched to its relays.
 2. **Authority.** Before the guest saves, the owner confirms that the placement is current and that
    the committed schedule still has this node execute the processor. A branch whose generation or
-   ownership has moved on is refused here, before anything is saved.
+   ownership has moved on is refused here, before anything is saved. So is the branch of a processor
+   that a [forced recovery took away](#forced-recovery) from this node, from the moment the node
+   starts to apply that schedule.
 3. **Save.** The guest saves with `nervix_dump_state`, and the bytes it returned become the branch's
    newest save under the next revision. The owner keeps that one buffer, and a new instance, the
    write to the disk, a description and a backup all read it where it is.
@@ -461,7 +463,7 @@ acknowledgement waits for its callbacks, although its guest state is saved the s
 
 | Stage | What failed |
 | --- | --- |
-| `state authority check` | The placement is no longer current on this node, or the schedule no longer has this node execute the processor. |
+| `state authority check` | The placement is no longer current on this node, or the schedule no longer has this node execute the processor. A schedule the node is still applying counts when a forced recovery took the processor away. |
 | `state snapshot` | `nervix_dump_state` returned a negative code, trapped, exhausted a limit, or exceeded the host's 64 MiB guest buffer. |
 
 Whatever the processor's error arms, the failure is reported as a runtime error at its stage. Every
@@ -568,6 +570,14 @@ continues each branch from the newest copy that reached a surviving node. What t
 after it is gone, although the inputs were acknowledged: normally about one publication interval of
 changes, as [What Survives A Failure](#what-survives-a-failure) says. See [When The Former Owner Is
 Gone](./shutdown.md#when-the-former-owner-is-gone).
+
+A former owner that was only out of reach still runs the guest when it learns of the recovery. From
+then on it saves the guest no more. What the guest makes of the input that is still on its way goes
+out, and the input itself is negatively acknowledged, so its ingestor sends it to the new owner.
+Where the new owner went on from a copy of the guest's state, the former one runs no timeout of the
+guest any more either. Should that node fail to apply the schedule, it saves the guest and runs its
+timeouts again until its next try. See [The holds of a schedule
+swap](./data-plane-concurrency.md#the-holds-of-a-schedule-swap).
 
 A leader that has just started reconciling, as the first leader after a whole-cluster restart is,
 makes no automatic scheduling decision for ten seconds while any voter is neither reported live nor
@@ -943,11 +953,18 @@ its disk, and what each replica reported. It takes no branch's execution lane, m
 has none offered or written, and it applies the selection, the entry limit and the description
 bounds before anything crosses the interconnect. Only saves of the generation the
 committed schedule names for their branch count, so a lagging owner or an in-flight rebind is fenced
-out of the read. A continuation names the processor, the selection and the committed control
-revision it was issued for; a resume after any later schedule change, such as a reset or a recovery
-that starts a new lifetime, is refused as `stale_continuation` rather than mixing lifetimes. Saves
-and copies inside the same lifetimes do not invalidate a continuation, because entries resume by
-branch fingerprint. A read over more entries than the node's `state-inspection-max-rows` capability, or
+out of the read.
+
+A continuation holds for the processor, the selection and the pinned module it was issued under, and
+names the last entry returned. The next read goes on with the entries after it, in the order of the
+units and of the branch fingerprints, whatever happened to the state in between: saves and their
+copies advance, branches begin and end, and a reset or a recovery starts a new lifetime. Each reply
+reads one committed schedule, so two replies can show different lifetimes, and every entry names its
+generation. A continuation is refused as `stale_continuation` once an alteration gave the
+processor's state another identity, a rebinding gave it another module, the partition count changed,
+or the [continuation secret](./state-inspection.md#sealing) was replaced.
+
+A read over more entries than the node's `state-inspection-max-rows` capability, or
 than one session reply can hold, is refused as `invalid_limit`; a read without `LIMIT` returns at
 most that many entries and a continuation.
 

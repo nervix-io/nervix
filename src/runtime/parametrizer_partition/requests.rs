@@ -76,8 +76,12 @@ impl Runtime {
             .ok()
             .flatten()
             .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
-        let mut owner = self.placing_owner(&service, &key, &source).await?;
-        if !owner.placing_takes_turn(&key) {
+        // The source may still run the schedule of another key schema.
+        let key = service
+            .ordered(key)
+            .ok_or_else(|| RemoteOperationFailure::rejected(subject_failure(&subject)))?;
+        let mut owner = self.placing_owner(&service, key.key(), &source).await?;
+        if !owner.placing_takes_turn(key.key()) {
             return self
                 .place_and_publish(&service, &mut owner, &subject, key, accepted_at)
                 .await;
@@ -98,7 +102,7 @@ impl Runtime {
             self.claim_partition_key(&service, &turn, &key, Some(accepted_at)),
         )
         .await?;
-        let mut owner = self.placing_owner(&service, &key, &source).await?;
+        let mut owner = self.placing_owner(&service, key.key(), &source).await?;
         let placed = self
             .place_and_publish(&service, &mut owner, &subject, key.clone(), accepted_at)
             .await?;
@@ -110,7 +114,7 @@ impl Runtime {
                 nervix::lifecycle_call,
                 "a claimed key is forgotten by its previous partition at most once per place \
                  request during the current repartition epoch",
-                self.forget_claimed_partition_key(&service, &turn, &key, former),
+                self.forget_claimed_partition_key(&service, &turn, key.key(), former),
             )
             .await
             .reported("have a claimed key's former partition forget it");
@@ -125,7 +129,7 @@ impl Runtime {
         service: &ParametrizerPartitionService,
         owner: &mut ParametrizerPartition,
         subject: &BranchPartitionSubject,
-        key: BranchKey,
+        key: OrderedBranchKey,
         accepted_at: Timestamp,
     ) -> Result<BranchOwnershipAnswer, RemoteOperationFailure> {
         let _backup_publication = self.backup_publication(&subject.domain);
@@ -360,21 +364,10 @@ impl Runtime {
             / std::mem::size_of::<BranchTableEntryWire>();
         let mut count = (view.branches.len() - start).min(max_entries.max(1));
         loop {
-            let entries = view
-                .branches
-                .iter()
-                .skip(start)
-                .take(count)
-                .map(|(key, entry)| BranchTableEntryWire {
-                    key: BranchKey::to_remote_key(&Some(key.clone())),
-                    incarnation: entry.incarnation,
-                    draining: entry.draining,
-                })
-                .collect();
             let answer = BranchOwnershipAnswer::Table {
                 version: view.version,
                 total,
-                entries,
+                entries: view.wire_entries(start, count),
             };
             let response = BranchOwnershipResponse {
                 result: Ok(answer.clone()),

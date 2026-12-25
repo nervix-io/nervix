@@ -23,6 +23,7 @@ pub enum MappedValueSection {
     Values,
     Attributes,
     Resource,
+    Labels,
 }
 
 /// One mapping together with its declared group, in statement order.
@@ -47,6 +48,8 @@ pub enum MappedValueType {
     Datetime,
     #[strum(serialize = "an integer-family value")]
     Integer,
+    #[strum(serialize = "an integer-family or F64 value")]
+    IntegerOrF64,
     #[strum(serialize = "an integer-family, F32, or F64 value")]
     Number,
     #[strum(serialize = "a U64 ARRAY or VEC")]
@@ -84,6 +87,7 @@ impl MappedValueType {
                     | DataType::UInt64
                     | DataType::Int64
             ),
+            Self::IntegerOrF64 => Self::Integer.admits(actual) || *actual == DataType::Float64,
             Self::Number => {
                 Self::Integer.admits(actual)
                     || matches!(actual, DataType::Float32 | DataType::Float64)
@@ -176,6 +180,11 @@ pub enum MappedValueTypes {
         attributes: MappedValueType,
         resource: MappedValueType,
     },
+    /// Prometheus exposition emitter: a closed `VALUES` table and `LABELS` expressions.
+    PrometheusExposition {
+        values: &'static [MappedValueField],
+        label: MappedValueType,
+    },
 }
 
 impl MappedValueTypes {
@@ -184,7 +193,9 @@ impl MappedValueTypes {
         match self {
             Self::Columns(_) => match section {
                 MappedValueSection::Values => Some(MappedValueType::Column),
-                MappedValueSection::Attributes | MappedValueSection::Resource => None,
+                MappedValueSection::Attributes
+                | MappedValueSection::Resource
+                | MappedValueSection::Labels => None,
             },
             Self::Fields {
                 values,
@@ -201,6 +212,15 @@ impl MappedValueTypes {
                 }
                 MappedValueSection::Attributes => Some(attributes),
                 MappedValueSection::Resource => Some(resource),
+                MappedValueSection::Labels => None,
+            },
+            Self::PrometheusExposition { values, label } => match section {
+                MappedValueSection::Values => values
+                    .iter()
+                    .find(|field| field.key == key)
+                    .map(|field| field.value_type),
+                MappedValueSection::Labels => Some(label),
+                MappedValueSection::Attributes | MappedValueSection::Resource => None,
             },
         }
     }

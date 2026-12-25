@@ -23,6 +23,7 @@
 )]
 
 use std::{
+    any::Any,
     future::{Future, Ready, ready},
     num::NonZeroUsize,
     path::PathBuf,
@@ -43,7 +44,7 @@ use nervix_models::{
     MessageErrorOperation, PropertyType, RaisedMessageError, RejectedErrorClass, Timestamp,
 };
 use nervix_primitives::{
-    sync::{Arc, CancellationToken},
+    sync::{Arc, CancellationToken, StdArc},
     time::{Instant, uuid_v7},
 };
 use nervix_tls::OutwardTlsPolicy;
@@ -765,6 +766,21 @@ impl<Id> RejectedEmitterMember<Id> {
             occurred_at,
             message,
             MessageErrorOperation::Encode,
+            std::iter::empty(),
+            None,
+        )
+    }
+
+    /// A record refused because it would exceed a declared connector limit while publishing, such
+    /// as an exposition emitter's `MAX SERIES` bound. It never reaches an outside system, so it
+    /// carries no external code.
+    pub fn limit(id: Id, occurred_at: Timestamp, message: String) -> Self {
+        Self::rejected(
+            id,
+            RejectedErrorClass::Limit,
+            occurred_at,
+            message,
+            MessageErrorOperation::Publish,
             std::iter::empty(),
             None,
         )
@@ -1739,6 +1755,8 @@ pub struct EmitterHost {
     /// client pools.
     pooled_client: Option<ErasedPooledClientLease>,
     client_places: Option<PooledClientLease<crate::ClientPlaces>>,
+    /// The exposition registry served by the endpoint this emitter exposes its metrics through.
+    exposition_registry: Option<StdArc<dyn Any + Send + Sync>>,
 }
 
 impl EmitterHost {
@@ -1749,6 +1767,7 @@ impl EmitterHost {
             }),
             pooled_client: None,
             client_places: None,
+            exposition_registry: None,
         }
     }
 
@@ -1771,6 +1790,7 @@ impl EmitterHost {
             }),
             pooled_client: Some(lease.erased()),
             client_places: None,
+            exposition_registry: None,
         }
     }
 
@@ -1788,6 +1808,25 @@ impl EmitterHost {
     ) -> Self {
         Self {
             client_places: Some(lease),
+            ..Self::new(services)
+        }
+    }
+
+    /// Installs the exposition registry served by the emitter's endpoint before the emitter opens.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "the host installs the endpoint's exposition registry when composing the \
+                      emitter"
+        )
+    )]
+    pub fn with_exposition_registry<R: Any + Send + Sync + 'static>(
+        services: impl EmitterHostServices,
+        registry: StdArc<R>,
+    ) -> Self {
+        Self {
+            exposition_registry: Some(StdArc::new(registry)),
             ..Self::new(services)
         }
     }
@@ -2014,6 +2053,35 @@ impl EmitterHost {
             Some(lease) => lease.typed(),
             None => Err(Report::new(HostServiceError::PooledClientNotLeased)),
         }
+    }
+
+    /// The exposition registry served by the endpoint this emitter exposes metrics through.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a connector takes its endpoint exposition registry once when it opens"
+        )
+    )]
+    #[cfg_attr(
+        nervix_lint,
+        nervix::host_service(
+            listener,
+            reason = "hands over the exposition registry served by the emitter's endpoint"
+        )
+    )]
+    pub fn exposition_registry<R: Any + Send + Sync + 'static>(
+        &self,
+    ) -> Result<StdArc<R>, Report<HostServiceError>> {
+        let Some(registry) = &self.exposition_registry else {
+            return Err(Report::new(
+                HostServiceError::ExpositionRegistryNotInstalled,
+            ));
+        };
+        registry
+            .downcast_ref::<StdArc<R>>()
+            .cloned()
+            .ok_or_else(|| Report::new(HostServiceError::ExpositionRegistryOfOtherConnector))
     }
 
     /// Reports a failure of `class` that this connector describes in `reason`, which no row is at

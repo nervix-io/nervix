@@ -23,7 +23,7 @@ use super::{
 
 /// The least a grant request grows with each row: its two watermarks and its acknowledgement
 /// registration.
-const DESCRIBED_ROW_BYTES: usize = 48;
+pub(super) const DESCRIBED_ROW_BYTES: usize = 48;
 
 /// Rows that take three times the 64 KiB a small node allows one message.
 const ROWS_TOO_MANY: usize = 4096;
@@ -35,7 +35,7 @@ const PART_ROWS: usize = 300;
 const HANG_GUARD: Duration = Duration::from_secs(30);
 
 /// The next delivery `incoming` hands to the application, by the rows it describes.
-async fn received_rows(incoming: &mut IncomingEnvelopes) -> usize {
+pub(super) async fn received_rows(incoming: &mut IncomingEnvelopes) -> usize {
     let received = timeout(HANG_GUARD, incoming.recv())
         .await
         .expect("the granted delivery should enter the application queue")
