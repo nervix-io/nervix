@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 
 use error_stack::Report;
 use meticulous::ResultExt as _;
+use nervix_consensus::LeadershipObservation;
 use nervix_interconnect::{
     EntityGatePurpose, EntityGateRequest as RemoteEntityGateRequest, RemoteOperationFailure,
     RemoteOperationSubject,
@@ -83,6 +84,29 @@ impl SessionServiceImpl {
                     RemoteOperationSubject::domain(domain),
                     "this node stopped observing the cluster leadership",
                 ));
+            }
+        }
+    }
+
+    /// Resolves with what this node observes of the leadership once `coordinator` can no longer be
+    /// answered as the leader: another node leads, or this node stopped observing. What only the
+    /// leader may ask waits at every other node from then on, so the operation that asks for it
+    /// takes its questions back. An election that nobody won yet decides nothing, because
+    /// `coordinator` can win it again.
+    pub(in crate::application) async fn wait_for_successor_of(
+        &self,
+        coordinator: &ClusterNodeName,
+    ) -> LeadershipObservation {
+        let mut topology = self.inner.consensus.subscribe_topology();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            if let Some(tenure) = topology.leader_tenure()
+                && tenure.leader_id() != coordinator
+            {
+                return LeadershipObservation::Leader(tenure.leader_id().clone());
+            }
+            if !topology.changed().await {
+                return LeadershipObservation::NoLeader;
             }
         }
     }

@@ -12,31 +12,31 @@ use nervix_models::{
     AlterRelayOperation, AlterReorderer, AlterReordererOperation, AlterSchema,
     AlterSchemaOperation, AlterTransportIngestorOperation, AlterWireSchema,
     AlterWireSchemaOperation, Backup, BackupCapture, BackupResources, BackupScope, BinaryOperator,
-    BuiltinFunctionName, ClientIngestorEntity, CordonNode, CreateDomain, CreateResource,
-    CreateStatement, CreateUser, DeleteState, DescribeClient, DescribeCluster, DescribeCorrelator,
-    DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint, DescribeIngestor,
-    DescribeJunction, DescribeLicense, DescribeLookup, DescribeParametrizer, DescribePlacement,
-    DescribeReingestor, DescribeRelay, DescribeReorderer, DescribeResource, DescribeTransaction,
-    DescribeUdf, DescribeWasmProcessor, DescribeWindowProcessor, DomainConfig, DomainPace,
-    DomainTimeRate, DrainNode, DropModel, DropNode, EmitterBatchLegality, EmitterBodyForm,
-    EmitterEntityCapabilities, EmitterEntityKind, EmitterEnvelopeAlteration, EmitterReferenceKind,
-    ExistingUserPolicy, Expression, FieldName, FieldReference, FieldScope, HttpIngestorEntity,
-    IngestorAlteration, IngestorEntityCapabilities, IngestorEntityKind, IngestorEntityModel,
-    IngestorReferenceKind, InspectionFormat, KafkaIngestorEntity, Literal, LookupQuery, ModelKind,
-    ModelName, MqttIngestorEntity, NODE_TAG_FUNCTION, NatsIngestorEntity, NodePolicy, NodeRef,
-    NodeSelectorField, OperationResolution, PlacementPolicy, PrometheusIngestorEntity,
-    PulsarIngestorEntity, RabbitMqIngestorEntity, RebindResource, RebindResourceMembers,
-    RebindResourceSelection, RedisIngestorEntity, RelayName, RelayParametrization, Relocation,
-    RelocationMember, RelocationPreferenceOverride, RelocationPreferenceStrategy,
-    RelocationSelection, ResetWasmState, ResolveOperation, Restore, RestoreLifecycle, RestoreMode,
-    RestoreScope, RestoreState, ShowClusterStatus, ShowCreate, ShowEmitters, ShowIngestors,
-    ShowNodes, ShowOperations, ShowPlacements, ShowProcessorState, ShowRelayMaterializedState,
-    ShowTransactions, ShowUdfs, ShowWasmProcessorState, SqsIngestorEntity, StartDomain,
-    StateBranchField, StateBranchSelection, StateInspectedProcessor, Statement, StopDomain,
-    SubscriptionBinding, SubscriptionLiteral, SyslogIngestorEntity, TransactionInspectionRequest,
-    TransactionInspectionTarget, TransactionOperationNumber, UncordonNode, UploadResource,
-    WaitLimit, WasmStateInspectionFormat, WebsocketsIngestorEntity, ZeroMqIngestorEntity,
-    defined_names,
+    BuiltinFunctionName, ChangeState, ClientIngestorEntity, CordonNode, CreateDomain,
+    CreateResource, CreateStatement, CreateUser, DescribeClient, DescribeCluster,
+    DescribeCorrelator, DescribeDeduplicator, DescribeDomain, DescribeEmitter, DescribeEndpoint,
+    DescribeIngestor, DescribeJunction, DescribeLicense, DescribeLookup, DescribeParametrizer,
+    DescribePlacement, DescribeReingestor, DescribeRelay, DescribeReorderer, DescribeResource,
+    DescribeTransaction, DescribeUdf, DescribeWasmProcessor, DescribeWindowProcessor, DomainConfig,
+    DomainPace, DomainTimeRate, DrainNode, DropModel, DropNode, EmitterBatchLegality,
+    EmitterBodyForm, EmitterEntityCapabilities, EmitterEntityKind, EmitterEnvelopeAlteration,
+    EmitterReferenceKind, ExistingUserPolicy, Expression, FieldName, FieldReference, FieldScope,
+    HttpIngestorEntity, IngestorAlteration, IngestorEntityCapabilities, IngestorEntityKind,
+    IngestorEntityModel, IngestorReferenceKind, InspectionFormat, KafkaIngestorEntity, Literal,
+    LookupQuery, ModelKind, ModelName, MqttIngestorEntity, NODE_TAG_FUNCTION, NatsIngestorEntity,
+    NodePolicy, NodeRef, NodeSelectorField, OperationResolution, PlacementPolicy,
+    PrometheusIngestorEntity, PulsarIngestorEntity, RabbitMqIngestorEntity, RebindResource,
+    RebindResourceMembers, RebindResourceSelection, RedisIngestorEntity, RelayName,
+    RelayParametrization, Relocation, RelocationMember, RelocationPreferenceOverride,
+    RelocationPreferenceStrategy, RelocationSelection, ResetWasmState, ResolveOperation, Restore,
+    RestoreLifecycle, RestoreMode, RestoreScope, RestoreState, ShowClusterStatus, ShowCreate,
+    ShowEmitters, ShowIngestors, ShowNodes, ShowOperations, ShowPlacements, ShowProcessorState,
+    ShowRelayMaterializedState, ShowTransactions, ShowUdfs, ShowWasmProcessorState,
+    SqsIngestorEntity, StartDomain, StateBranchField, StateBranchSelection,
+    StateInspectedProcessor, Statement, StopDomain, SubscriptionBinding, SubscriptionLiteral,
+    SyslogIngestorEntity, TransactionInspectionRequest, TransactionInspectionTarget,
+    TransactionOperationNumber, UncordonNode, UploadResource, WaitLimit, WasmStateInspectionFormat,
+    WebsocketsIngestorEntity, ZeroMqIngestorEntity, defined_names,
 };
 use strum::IntoEnumIterator as _;
 
@@ -193,7 +193,7 @@ pub enum StatementVariant {
     ShowOperations,
     AlterClient,
     RotateContinuationSecret,
-    DeleteState,
+    ChangeState,
 }
 
 impl StatementVariant {
@@ -271,7 +271,7 @@ impl StatementVariant {
             Statement::ShowRelayMaterializedState(_) => Self::ShowRelayMaterializedState,
             Statement::ShowProcessorState(_) => Self::ShowProcessorState,
             Statement::ShowWasmProcessorState(_) => Self::ShowWasmProcessorState,
-            Statement::DeleteState(_) => Self::DeleteState,
+            Statement::ChangeState(_) => Self::ChangeState,
             Statement::ShowClusterStatus(_) => Self::ShowClusterStatus,
             Statement::ShowNodes(_) => Self::ShowNodes,
             Statement::ShowTransactions(_) => Self::ShowTransactions,
@@ -917,12 +917,13 @@ impl Arbitrary<'_> {
                     },
                 })
             }
-            StatementVariant::DeleteState => {
+            StatementVariant::ChangeState => {
                 let target = self.state_table_target();
                 let table = self.state_table_name(target.model_kind());
-                Statement::DeleteState(DeleteState {
+                Statement::ChangeState(ChangeState {
                     target,
                     table,
+                    change: self.state_row_change(),
                     where_clause: self.entropy.flag().then(|| self.state_table_condition()),
                     cancel_after: self.wait_limit().map(WaitLimit::after),
                 })
@@ -1067,7 +1068,7 @@ impl Arbitrary<'_> {
                 .assured("offered state table names are valid");
         }
         let candidate: FieldName = self.name();
-        if ["for", "where", "limit", "after", "format", "cancel"]
+        if ["for", "where", "limit", "after", "format", "cancel", "set"]
             .iter()
             .any(|reserved| candidate.as_str().eq_ignore_ascii_case(reserved))
         {

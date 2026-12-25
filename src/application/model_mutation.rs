@@ -1172,9 +1172,9 @@ impl SessionServiceImpl {
                 .filter(|change| change.level.requires_entity_pause())
                 .map(|change| change.node.clone())
                 .collect::<Vec<_>>();
-            // The reorderers whose ordering key the change replaces release what they hold during
-            // its domain pause's drain, while the rest of the domain still carries it on.
-            let ending_orderings = planned.quiesce().ending_orderings();
+            // The processors whose state the change ends send what is left in them during its domain
+            // pause's drain, while the rest of the domain still carries it on.
+            let ending_processors = planned.ending_processors();
             let is_noop = planned.is_noop();
             let changes_vhosts = planned.changes_vhosts();
             let mut cluster_entity_gate = None;
@@ -1402,7 +1402,7 @@ impl SessionServiceImpl {
                     &domain,
                     domain_mutation.as_ref(),
                     transaction_step.as_ref().map(|step| step.actual),
-                    &ending_orderings,
+                    &ending_processors,
                 ))
                 .await;
                 let attempt = match pause {
@@ -1433,8 +1433,14 @@ impl SessionServiceImpl {
                 && requires_domain_pause
                 && adopted_domain_pause
                 && let Err(error) =
-                    Box::pin(self.drain_adopted_domain_pause(&domain, &ending_orderings)).await
+                    Box::pin(self.drain_adopted_domain_pause(&domain, &ending_processors)).await
             {
+                // The node that leads now runs the step, so nothing of it is recorded here.
+                if let Some(ConsensusError::LeadershipLost { observed }) =
+                    error.downcast_ref::<ConsensusError>()
+                {
+                    return Box::pin(self.not_leader_response(query, observed.clone())).await;
+                }
                 // The step records this failure, and its application completion releases the
                 // adopted pause under the transaction's lease before the outcome is recorded.
                 if let Some(step) = transaction_step.as_ref()
@@ -1875,11 +1881,18 @@ impl SessionServiceImpl {
                             );
                         }
                         if transaction_step.is_some() {
-                            transaction_application_failure = Some(format!(
-                                "committed transaction model step in domain '{}' failed to drain \
-                                 its pause: {error:#}",
-                                domain.as_str()
-                            ));
+                            // The node that leads now drains and releases the pause, so the step
+                            // has not failed when this node lost its leadership.
+                            if !matches!(
+                                error.downcast_ref::<ConsensusError>(),
+                                Some(ConsensusError::LeadershipLost { .. })
+                            ) {
+                                transaction_application_failure = Some(format!(
+                                    "committed transaction model step in domain '{}' failed to \
+                                     drain its pause: {error:#}",
+                                    domain.as_str()
+                                ));
+                            }
                             self.broadcast_error(format!(
                                 "committed transaction model step in domain '{}' is waiting for \
                                  quiescence recovery: {error:#}",
@@ -2263,11 +2276,11 @@ impl SessionServiceImpl {
                  restore stream beside the session"
                     .to_string(),
             ),
-            Statement::DeleteState(delete) => {
+            Statement::ChangeState(change) => {
                 let domain = domain
                     .as_ref()
                     .verified("this statement requires a request domain, which was resolved above");
-                Box::pin(self.delete_state(domain, delete, calling_off)).await
+                Box::pin(self.change_state(domain, change, calling_off)).await
             }
             Statement::StartDomain(_) => command_error(
                 "START runs only as an admitted command under its execution reference".to_string(),
