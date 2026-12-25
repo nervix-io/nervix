@@ -1217,7 +1217,9 @@ The reasons, protocol by protocol:
 - **Duplex streams.** One codec encodes and decodes every frame, the opening included, and every
   frame waits, in both directions. A frame reader gives back what it holds before it waits to grow,
   and hands each frame over with its bytes out of its charge, so the frame's decoding never waits
-  for room behind the reader. A client consumer
+  for room behind the reader. A receive its caller abandons during either wait leaves the wait to
+  the next receive, with its bytes and its place in the class's queue, so no frame is lost while the
+  stream lives. A client consumer
   stream's serving node sends heartbeats and a close besides its settlements, and a producer
   link's serving node sends clearances, which answer the owning node's admission, besides
   heartbeats, closes and detaches. A refused heartbeat or clearance would end the stream and every
@@ -1288,11 +1290,16 @@ operation's domain semantics.
    answers it is awaiting, as Raft does for its append stream. The initiator's sender reports when the peer's flow control last accepted its
    bytes, so that protocol can tell a slow answer from a peer that accepts nothing. Receiving is
    cancel-safe on both ends. A frame is written as the receiver's flow-control grants admit it, and
-   a receiver that grants nothing holds the frame back for as long as the connection lives. A frame
-   is decoded under the pool's memory
-   admission, inline or behind the data-path semaphore, after it leaves the stream, and a receive its caller abandons, because a timer or command it selects
-   against won, leaves that decoding to the next receive, which finishes the frame before it reads
-   another. No abandoned receive loses a frame or reorders one. A stream has one codec, fixed by
+   a receiver that grants nothing holds the frame back for as long as the connection lives. A receive
+   can wait twice after it took bytes off the stream, each time under the pool's memory admission.
+   It waits for room for the chunk they came in, whose bytes go back to the stream's flow control
+   only once they are charged. And it waits for the decoding of the frame they complete, which runs
+   inline or behind the data-path semaphore. A receive its caller abandons, because a timer or
+   command it selects against won, leaves either wait to the next receive, with its bytes and its
+   place in the queue of its memory class, and the next receive finishes it before it reads on.
+   However full the class is, an abandoned receive loses no frame and no part of one, and reorders none.
+   What a kept wait is granted stays granted to it, so a caller goes back to its receive, or drops
+   its receiving half, before it waits for room in the same class itself. A stream has one codec, fixed by
    its operation's pool class: the opening message, the initiator's frames and the responder's
    answers are all encoded and decoded through it, under that class's memory admission and
    within its payload limit, so what one end encodes is exactly what the other decodes. A frame
