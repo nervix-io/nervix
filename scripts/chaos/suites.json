@@ -793,6 +793,13 @@
           "run": ["repartition", "--partitioning", "inherited-group", "--growth", "sequential", "--fault", "holder-crash"]
         },
         {
+          "id": "moved-rows",
+          "shard": 14,
+          "budget_minutes": 12,
+          "note": "rows that move to new partitions while a drain moves those partitions; budget estimated before the first CI measurement",
+          "run": ["moved-rows"]
+        },
+        {
           "id": "credential-renewal",
           "shard": 14,
           "budget_minutes": 8,
@@ -982,7 +989,7 @@
         },
         {
           "id": "crowded-sender",
-          "shard": 14,
+          "shard": 15,
           "budget_minutes": 15,
           "note": "the chaos reproduction of Node Memory 37; budget estimated before the first CI measurement",
           "run": ["crowded-sender"]

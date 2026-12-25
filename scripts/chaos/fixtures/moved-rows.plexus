@@ -1,0 +1,83 @@
+BEGIN;
+
+// The graph of the moved-rows scenario: what a materialized relay remembers about each customer while
+// its rows move between the partitions of a parametrizer. One Kafka source feeds the orders. The first
+// order of a customer is that customer's row in the materialized relay rows_first_orders. The second
+// one leaves with the name of the first, read from that row.
+
+CREATE SCHEMA rows_order (
+  event_id STRING,
+  branch_name STRING,
+  sequence I64,
+  content STRING
+);
+CREATE SCHEMA rows_customer (
+  branch_name STRING
+);
+
+CREATE WIRE JSON SCHEMA rows_order_wire MODE STRICT (
+  event_id STRING,
+  branch_name STRING,
+  sequence INTEGER,
+  content STRING
+);
+CREATE WIRE JSON CODEC rows_order_json
+  FROM WIRE SCHEMA rows_order_wire
+  TO SCHEMA rows_order;
+
+CREATE PARAMETRIZER by_rows_customer SCHEMA rows_customer TTL 1h PARTITIONS 4 MAX BRANCHES 65536 EVICT LRU;
+// A partition of this relay takes over as many rows at once as the capacity says. One at a time over a
+// slow link, the rows keep moving for longer than the partitions do.
+CREATE RELAY rows_first_orders SCHEMA rows_order PARAMETRIZED BY by_rows_customer CAPACITY 1 WITH MATERIALIZED STATE LAST BY TIMESTAMP;
+CREATE RELAY rows_orders SCHEMA rows_order PARAMETRIZED BY by_rows_customer CAPACITY 1;
+CREATE RELAY rows_recalled SCHEMA rows_order PARAMETRIZED BY by_rows_customer CAPACITY 1;
+
+CREATE KAFKA CLIENT rows_source
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+CREATE KAFKA CLIENT rows_destination
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092',
+    'enable.idempotence' = 'true'
+  };
+
+CREATE KAFKA TOPIC INGESTOR rows_in
+  FROM rows_source TOPIC 'chaos_rows_input' OFFSET BY CONSUMER GROUP 'chaos_rows' START AT EARLIEST MODE ACK PARALLEL MAX 1024 BATCH TIMEOUT 100ms ACK TIMEOUT 10m RETRY POLICY BACKOFF 200ms MAX 1s ON QUIESCE SUSPEND
+  DECODE USING rows_order_json
+  TO rows_first_orders
+    INHERIT ALL
+    WHERE message.sequence = 0
+    PARAMETRIZED BY by_rows_customer SET branch_name = message.branch_name
+    FLUSH IMMEDIATE
+  TO rows_orders
+    INHERIT ALL
+    WHERE message.sequence = 1
+    PARAMETRIZED BY by_rows_customer SET branch_name = message.branch_name
+    FLUSH IMMEDIATE;
+
+CREATE JUNCTION rows_recall
+  FROM rows_orders
+  ATTACHED
+  PARAMETRIZED BY by_rows_customer
+  USING MATERIALIZED STATE rows_first_orders DEFAULT { event_id = 'forgotten', branch_name = 'forgotten', sequence = 0, content = 'forgotten' }
+  TO rows_recalled
+    INHERIT event_id, branch_name, sequence
+    SET content = relay_state.rows_first_orders.event_id
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER rows_out
+  FROM rows_recalled
+  ATTACHED
+  TO rows_destination TOPIC 'chaos_rows_output'
+    MODE ACK PARALLEL MAX 1024 ACK TIMEOUT 1m RETRY POLICY BACKOFF 200ms MAX 1s
+    ENCODE USING rows_order_json
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+// Everything runs on one node, the worker, except the relay whose rows move. The scenario writes the
+// worker's name in, and cordons the node that may not take a partition of that relay.
+CREATE PLACEMENT rows_stay DOMAIN WIDE PREFER NODES WHERE node.name = '@WORKER@' RANK 2;
+CREATE PLACEMENT rows_move FOR rows_first_orders PREFER NODES WHERE node.name != '@WORKER@' RANK 1;
+
+COMMIT;
