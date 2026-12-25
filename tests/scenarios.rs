@@ -44644,6 +44644,34 @@ async fn then_observed_broker_receives_cbor_bytes(
     assert!(extra.is_none(), "CBOR emitter published an extra message");
 }
 
+#[then(expr = "within {string} the observed broker receives one CBOR value matching these bytes")]
+async fn then_observed_broker_receives_cbor_value(
+    world: &mut ScenarioWorld,
+    duration: String,
+    #[step] step: &Step,
+) {
+    use ciborium::value::Value;
+
+    let duration = parse_duration_text(&duration).assured("the scenario declares a valid duration");
+    let expectation = decode_hex_payload(docstring(step));
+    let expected: Value = ciborium::from_reader(expectation.as_slice())
+        .assured("the expected payload is a CBOR value");
+    let message = world
+        .broker_observer
+        .as_mut()
+        .assured("the scenario already started the broker observer")
+        .try_next_message(duration)
+        .await
+        .assured("the broker observer can read messages")
+        .assured("the broker received the CBOR message before the deadline");
+    let actual: Value =
+        ciborium::from_reader(message.bytes.as_slice()).assured("the broker payload is CBOR");
+    assert_eq!(
+        actual, expected,
+        "the external reader sees the same CBOR value"
+    );
+}
+
 #[then(expr = "within {string} the observed broker receives one CBOR event with NaN float")]
 async fn then_observed_broker_receives_cbor_nan(world: &mut ScenarioWorld, duration: String) {
     use ciborium::value::Value as CborValue;

@@ -229,10 +229,12 @@ async fn a_fetch_of_replaced_guest_state_says_that_the_state_is_gone() {
         .clone();
     transport.register_outbound_target(node.clone(), NodeEndpoint::from(transport.local_addr()));
     let holder = runtime.clone();
+    let requester = node.clone();
     transport
         .register_stream_handler::<FetchStateCheckpoint, _, _>(move |_context, request| {
             let holder = holder.clone();
-            async move { holder.stream_state_checkpoint(request).await }
+            let requester = requester.clone();
+            async move { holder.stream_state_checkpoint(&requester, request).await }
         })
         .assured("the fixture registers no handler for a checkpoint's stream");
 

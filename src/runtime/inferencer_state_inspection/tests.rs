@@ -1097,7 +1097,7 @@ async fn a_state_condition_returns_the_records_it_read() {
                 parametrized: true,
                 branch: &[tenant],
                 state: &fields,
-                ordering_key: &[],
+                key: None,
             },
             None,
         )

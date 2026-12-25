@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of an offered claim from the offer to the answer that lets the holder forget
-//!   the key, of a record that arrives at each point of it, and of everything that ends it early.
+//!   the key, of a record that arrives at each point of it, of a planned move of the claimant that
+//!   meets it, and of everything that ends it early.
 //! - **Depends on.** The driven claims and the repartitioned unit of the claim settlement tests.
 //! - **Must not know.** When a holder offers a key, or how an offer travels between nodes.
 
@@ -51,6 +52,19 @@ async fn end_of(offer: OfferEnd) -> PartitionKeyOfferEnd {
         .await
         .expect("the offer ends")
         .expect("the unit answers the offer it took")
+}
+
+impl RepartitionedUnit {
+    /// Offers the unit, which `processor` runs, `key` as the key's holder does.
+    async fn offer(&self, processor: &RunningProcessor, key: &BranchKey) -> OfferEnd {
+        let (offered, ended) = offer_in(self.transition.epoch, key);
+        processor
+            .commands
+            .send(ProcessorNodeCommand::PartitionOffer(offered))
+            .await
+            .expect("the unit takes the command");
+        ended
+    }
 }
 
 impl DrivenClaims<'_> {
@@ -470,6 +484,61 @@ async fn an_offer_that_needs_no_claim_starts_none() {
     );
 }
 
+/// A planned move waits for an offered claim as it does for one that input waits for, so what it
+/// captures has every key an offer brought.
+#[nervix_primitives::test]
+async fn a_planned_move_waits_until_an_offered_claim_has_ended() {
+    let beta = tenant("beta");
+    let (unit, _partition) = unit_using(&[&beta]);
+    let mut claims = DrivenClaims::begin(&unit, ProcessorBranches::new());
+    let offer = claims.offer(&beta);
+    assert!(
+        unit.begin_planned_move().is_none(),
+        "the unit claims the key"
+    );
+
+    claims.install_offered().await;
+    assert_eq!(end_of(offer).await, PartitionKeyOfferEnd::Keep);
+    let planned_move = unit
+        .begin_planned_move()
+        .expect("nothing is left to wait for once the claim has ended");
+    assert!(
+        claims.instances.contains_key(&Some(beta)),
+        "the move captures the unit with the key"
+    );
+    planned_move.give_up();
+}
+
+/// The unit's task takes no key while a planned move holds the unit frozen, and takes it once the
+/// move is given up.
+#[nervix_primitives::test]
+async fn a_unit_frozen_by_a_planned_move_takes_no_offered_key() {
+    let beta = tenant("beta");
+    let unit = RepartitionedUnit::new(SNAPSHOTS_LATER);
+    let input = RelayBroadcast::with_capacity(nonzero_ext::nonzero!(4usize));
+    let processor = unit.start(&input).await;
+    let planned_move = unit
+        .begin_planned_move()
+        .expect("an idle unit has no work its move waits for");
+    let ended = unit.offer(&processor, &beta).await;
+    assert!(
+        timeout(WAIT, ended)
+            .await
+            .expect("the unit answers")
+            .is_err(),
+        "a frozen unit takes no key"
+    );
+
+    planned_move.give_up();
+    let ended = unit.offer(&processor, &beta).await;
+    assert_eq!(
+        end_of(ended).await,
+        PartitionKeyOfferEnd::Keep,
+        "the unit took the key up, and its claim failed without a holder"
+    );
+    drop_unit(processor).await;
+}
+
 /// The unit's task takes no key while its domain is paused, and takes it once the domain runs.
 #[nervix_primitives::test]
 async fn a_unit_of_a_paused_domain_takes_no_offered_key() {
@@ -488,12 +557,7 @@ async fn a_unit_of_a_paused_domain_takes_no_offered_key() {
             .sync_domains(&BTreeMap::from([(unit.domain.clone(), state)]));
     };
     set_status(nervix_models::DomainStatus::Paused);
-    let (offered, ended) = offer_in(unit.transition.epoch, &beta);
-    processor
-        .commands
-        .send(ProcessorNodeCommand::PartitionOffer(offered))
-        .await
-        .expect("the unit takes the command");
+    let ended = unit.offer(&processor, &beta).await;
     assert!(
         timeout(WAIT, ended)
             .await
@@ -502,12 +566,7 @@ async fn a_unit_of_a_paused_domain_takes_no_offered_key() {
         "a paused unit takes no key"
     );
     set_status(nervix_models::DomainStatus::Running);
-    let (offered, ended) = offer_in(unit.transition.epoch, &beta);
-    processor
-        .commands
-        .send(ProcessorNodeCommand::PartitionOffer(offered))
-        .await
-        .expect("the unit takes the command");
+    let ended = unit.offer(&processor, &beta).await;
     assert_eq!(
         end_of(ended).await,
         PartitionKeyOfferEnd::Keep,
