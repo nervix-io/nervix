@@ -1050,12 +1050,10 @@ impl Runtime {
                 fan_in,
             });
         }
-        let endpoint_routes = self
-            .inner
-            .executions
-            .get(restore.domain)
-            .map(|execution| execution.endpoint_routes.clone())
-            .unwrap_or_default();
+        let endpoint_routes = match self.inner.executions.get(restore.domain) {
+            Some(execution) => execution.endpoint_routes.clone(),
+            None => Default::default(),
+        };
         let spawned = self.spawn_emitter_task(
             EmitterTaskBuildDeps {
                 domain: restore.domain,

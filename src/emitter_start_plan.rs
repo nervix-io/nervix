@@ -864,14 +864,7 @@ impl EmitterStartPlan<DeclaredClientConfig> {
                 }));
             };
             let mut label_names = Vec::with_capacity(exposition.labels.len());
-            let mut combined = Vec::with_capacity(
-                exposition
-                    .labels
-                    .len()
-                    .checked_add(1)
-                    .verified("label count plus one value column fits in usize"),
-            );
-            combined.push(value_mapping.clone());
+            let mut combined = vec![value_mapping.clone()];
             for label_mapping in &exposition.labels {
                 let parsed = nervix_models::PrometheusLabelName::parse(&label_mapping.column)
                     .change_context(EmitterStartPlanError::InvalidValues {
