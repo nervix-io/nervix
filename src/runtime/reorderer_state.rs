@@ -66,7 +66,7 @@ use crate::{registry::ProcessorKeyPlan, runtime_schema::CompiledSchema};
 pub(super) type ReplicatedReordererState = ReplicatedBranchState<ReordererSnapshotCodec>;
 
 /// The held rows' published views and their bounded encoding.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct ReordererSnapshotCodec;
 
 /// The section of a reorderer copy an operation worked on.

@@ -190,6 +190,7 @@ impl TestDependencies {
         start_clickhouse => "clickhouse",
         start_postgres => "postgres",
         start_mysql => "mysql",
+        start_mariadb => "mariadb",
         start_mongodb => "mongodb",
         start_mongodb_mutual_tls => "mongodb-mutual-tls",
         start_mongodb_replica_set => "mongodb-replica-set",

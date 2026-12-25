@@ -161,19 +161,19 @@ impl GuestContext<'_> {
     /// The host schedules the replacement for after this callback returns and never calls back
     /// into the guest to perform it. The request is terminal for everything this callback has not
     /// committed: output queued with [`GuestContext::emit`] is discarded, the input the branch
-    /// still holds is left unacknowledged for its source to redeliver, no checkpoint is taken, and
-    /// this instance is dropped with its pending timeouts. Effects earlier callbacks already
-    /// published stand, because their checkpoints completed.
+    /// still holds is left unacknowledged for its source to redeliver, nothing is saved, and this
+    /// instance is dropped with its pending timeouts. Effects earlier callbacks already published
+    /// stand.
     ///
     /// Requesting the replacement repeatedly, in one callback or across the callbacks of one state
     /// lifetime, replaces that lifetime once. The returned answer says only that the host took the
-    /// request; the guest learns the new lifetime is durable by being created and initialized
+    /// request; the guest learns that the new lifetime began by being created and initialized
     /// again. A `GuestContext` exists only inside the callbacks the host accepts requests from, so
     /// the answer a processor sees here is [`StateResetRequestAnswer::Accepted`] unless the host it
     /// runs on disagrees about which operation is in progress.
     ///
     /// Clearing the processor's own fields is an ordinary application-state mutation that the next
-    /// checkpoint saves, and needs none of this.
+    /// save records, and needs none of this.
     #[must_use]
     pub fn request_state_reset(&mut self) -> StateResetRequestAnswer {
         let code = abi::host_request_state_reset();
@@ -192,9 +192,13 @@ impl GuestContext<'_> {
     }
 
     /// Reports a global processor error while letting the current callback
-    /// succeed. The host offers the failure to the processor's own error arms, once for each input
-    /// the branch holds, and the guest latches into error state. The error state belongs to this instance and is never saved, so an instance
-    /// recreated from saved state starts without it.
+    /// succeed. The host treats the callback as failed: it dispatches none of its output, offers
+    /// the failure to the processor's own error arms, once for each input the branch holds, and
+    /// discards this instance. The next instance is restored from the state saved last, without
+    /// anything this callback changed.
+    ///
+    /// The guest latches into error state, so whatever is still called on this instance reports
+    /// the same failure. The error state belongs to this instance and is never saved.
     pub fn report_global_error(&mut self, reason: impl Into<String>) {
         let reason = reason.into();
         self.global_error.clear();

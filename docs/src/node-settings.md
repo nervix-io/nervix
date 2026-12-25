@@ -325,7 +325,7 @@ without adding a prerequisite or changing graph acceptance.
 | `--interconnect-stream-receive-window` | 64 KiB | Advertised HTTP/2 receive credit per non-bulk stream |
 | `--interconnect-connection-receive-window` | 256 KiB | Advertised HTTP/2 receive credit per non-bulk connection, at least 65,535 bytes |
 | `--interconnect-connection-setup-timeout` | 5s | One DNS, TCP, TLS and binding budget |
-| `--interconnect-reconnect-backoff` | 200ms | First pause of every retry towards another node: a redial, a request sent again and a relay cancellation asked again; also the least spacing between two dials of one pool slot |
+| `--interconnect-reconnect-backoff` | 200ms | First pause of every retry towards another node: a redial, a request sent again and a relay cancellation asked again; also the least spacing between two dials of one pool slot by its peer's name, and between two to one address the peer announced |
 | `--interconnect-max-reconnect-backoff` | 5s | Longest pause of a retry towards another node, at least the first pause |
 | `--interconnect-reconnect-jitter-permille` | 0 | Downward jitter of each retry pause in thousandths, from 0 through 1,000 |
 | `--dns-cache-entries` | 4,096 | Cached name/type answers |
@@ -1275,14 +1275,13 @@ environment variable, formed by uppercasing the option and replacing hyphens wit
 
 Each recheck, retry delay and interval is positive and at most `u32::MAX` seconds. The relay hold
 checks at the earlier of its next recheck and the delivery's admission deadline. A checkpoint offer
-is sent once to each replica that takes offers, and a replica report or a changed assignment wakes
-a waiting WASM checkpoint or reset. The publication interval is a declared pacing: after a change,
-a branch's next publication, an entity's next offer of its changed branches, a processor's or
-parametrizer partition's next offer of the lifecycle that names its new branches and the next offer
-of a node's changed metric totals follow no sooner than one interval after the previous one, and a
-state that is not changing holds no timer. A message that `REQUIRED WAIT` holds is released when
-the row it waits for arrives, and a branch restore or a partition claim step that failed waits for
-what ends its failure; none of them takes a cadence from the node's settings
+is sent once to each replica that takes offers. The publication interval is a declared pacing: after
+a change, a branch's next publication, an entity's next offer of its changed branches, a processor's
+or parametrizer partition's next offer of the lifecycle that names its new branches and the next
+offer of a node's changed metric totals follow no sooner than one interval after the previous one,
+and a state that is not changing holds no timer. A message that `REQUIRED WAIT` holds is released
+when the row it waits for arrives, and a branch restore or a partition claim step that failed waits
+for what ends its failure; none of them takes a cadence from the node's settings
 ([Materialized relay entries](data-plane-concurrency.md#materialized-relay-entries)).
 
 Counts are positive and fit the unsigned 32-bit collection bound. Byte capacities are positive

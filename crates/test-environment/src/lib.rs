@@ -233,6 +233,7 @@ pub const POSTGRES_ADDR: &str = "postgres_addr";
 pub const POSTGRES_TLS_ADDR: &str = "postgres_tls_addr";
 pub const MYSQL_ADDR: &str = "mysql_addr";
 pub const MYSQL_TLS_ADDR: &str = "mysql_tls_addr";
+pub const MARIADB_ADDR: &str = "mariadb_addr";
 pub const MONGODB_ADDR: &str = "mongodb_addr";
 pub const MONGODB_TLS_ADDR: &str = "mongodb_tls_addr";
 pub const MONGODB_MTLS_ADDR: &str = "mongodb_mtls_addr";
@@ -934,6 +935,31 @@ exec /pulsar/bin/pulsar standalone --no-functions-worker --no-stream-storage -c 
         self.endpoints.insert(
             MYSQL_TLS_ADDR,
             format!("mysql://nervix:nervix@127.0.0.1:{port}/nervix?require_ssl=true"),
+        );
+        self.containers.push(RunningContainer::Generic(container));
+        Ok(())
+    }
+
+    pub async fn start_mariadb(&mut self) -> io::Result<()> {
+        if !self.mark_starting("mariadb").await? {
+            return Ok(());
+        }
+        let container = self
+            .start_container("mariadb", 3306.tcp(), "MariaDB", || {
+                GenericImage::new("mariadb", "11.8")
+                    .with_exposed_port(3306.tcp())
+                    .with_wait_for(WaitFor::message_on_either_std("port: 3306"))
+                    .with_env_var("MARIADB_ROOT_PASSWORD", "nervix")
+                    .with_env_var("MARIADB_DATABASE", "nervix")
+                    .with_env_var("MARIADB_USER", "nervix")
+                    .with_env_var("MARIADB_PASSWORD", "nervix")
+                    .with_startup_timeout(STARTUP_TIMEOUT)
+            })
+            .await?;
+        let port = mapped_port(&container, 3306, "MariaDB").await?;
+        self.endpoints.insert(
+            MARIADB_ADDR,
+            format!("mysql://nervix:nervix@127.0.0.1:{port}/nervix"),
         );
         self.containers.push(RunningContainer::Generic(container));
         Ok(())

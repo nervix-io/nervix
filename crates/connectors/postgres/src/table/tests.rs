@@ -938,6 +938,7 @@ fn emitter_without_connections() -> PostgresTableEmitter {
         connections: Box::new(NoConnections),
         table: events(),
         columns: vec!["seq".to_string()],
+        decimals: Vec::new(),
         column_types: Some(mapped_types(&["bigint"])),
         conflict_action: PostgresConflictAction::None,
         limits: RowRequestLimits::from(EmitterBatchPolicy {
@@ -1065,6 +1066,7 @@ fn table_config() -> PostgresTableEmitterConfig {
     PostgresTableEmitterConfig {
         table: events(),
         columns: vec!["seq".to_string()],
+        decimals: Vec::new(),
         conflict_action: PostgresConflictAction::None,
         batch: EmitterBatchPolicy {
             max_messages: nervix_models::BatchMessageLimit::try_from(3_u32)

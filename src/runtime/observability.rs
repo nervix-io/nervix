@@ -619,19 +619,18 @@ impl Runtime {
     pub(crate) fn wasm_unit_guests_for(
         &self,
         domain: &DomainName,
-        processor: impl Into<ModelName>,
-    ) -> Vec<nervix_models::WasmUnitGuests> {
-        let processor = processor.into();
+        processor: &ModelName,
+    ) -> std::collections::BTreeMap<Unit, nervix_models::WasmUnitGuests> {
+        let mut figures = std::collections::BTreeMap::new();
         let Some(execution) = self.inner.executions.get(domain) else {
-            return Vec::new();
+            return figures;
         };
         let entity = NodeRef::new(ModelKind::WasmProcessor, processor.clone());
         let Some(scheduled) = execution.revision.nodes.get(&entity) else {
-            return Vec::new();
+            return figures;
         };
         let dispatcher = self.inner.remote_dispatcher.load_full();
         let local = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
-        let mut figures = Vec::new();
         for unit in scheduled.units.keys().copied() {
             if !Self::scheduled_unit_executes_locally(scheduled, unit, local) {
                 continue;
@@ -645,53 +644,37 @@ impl Runtime {
                 Some(tally) => (tally.value().guests(), tally.value().bytes()),
                 None => (0, 0),
             };
-            figures.push(nervix_models::WasmUnitGuests {
-                unit,
-                guests,
-                bytes,
-            });
+            figures.insert(unit, nervix_models::WasmUnitGuests { guests, bytes });
         }
         figures
     }
 
-    /// Read the current generation's checkpoints without taking ownership or advancing their
-    /// durability boundary. A prior generation still held during reset or handoff is excluded.
-    pub(crate) fn inspect_wasm_processor_state_for(
-        &self,
-        domain: &DomainName,
-        processor: impl Into<ModelName>,
-    ) -> Vec<WasmCheckpointInspection> {
-        let processor = processor.into();
-        let mut checkpoints = Vec::new();
-        self.visit_wasm_processor_checkpoints(domain, &processor, |_, state| {
-            checkpoints.push(state.inspection())
-        });
-        checkpoints.sort_by_key(|checkpoint| checkpoint.branch);
-        checkpoints
-    }
-
-    pub(crate) fn inspect_inherited_wasm_processor_state_for(
+    /// The checkpoints of the current lifetimes of `processor`'s branches on this node, by the unit
+    /// that holds each. It takes no ownership and starts no copy, and a lifetime still held during
+    /// a reset or a handoff is left out.
+    pub(crate) fn wasm_checkpoints_by_unit(
         &self,
         domain: &DomainName,
         processor: &ModelName,
     ) -> std::collections::BTreeMap<Unit, Vec<WasmCheckpointInspection>> {
         let mut units = std::collections::BTreeMap::<Unit, Vec<WasmCheckpointInspection>>::new();
-        self.visit_wasm_processor_checkpoints(domain, processor, |unit, state| {
-            units.entry(unit).or_default().push(state.inspection());
+        self.visit_wasm_processor_checkpoints(domain, processor, |placement, observed| {
+            units
+                .entry(placement.unit)
+                .or_default()
+                .push(observed.checkpoint);
         });
-        for checkpoints in units.values_mut() {
-            checkpoints.sort_by_key(|checkpoint| checkpoint.branch);
-        }
         units
     }
 
-    /// Visits the replicated state of every current-lifetime checkpoint of `processor`'s branches
-    /// whose unit executes on this node, with the unit its placement names.
+    /// Visits every current-lifetime checkpoint of `processor`'s branches whose unit executes on
+    /// this node, with its placement. A branch that left its unit has no checkpoint to visit: its
+    /// newest save is on the disk alone.
     pub(super) fn visit_wasm_processor_checkpoints(
         &self,
         domain: &DomainName,
         processor: &ModelName,
-        mut visit: impl FnMut(Unit, &ReplicatedWasmProcessorState),
+        mut visit: impl FnMut(&RuntimeStatePlacement, ObservedGuestState),
     ) {
         let Some(execution) = self.inner.executions.get(domain) else {
             return;
@@ -703,7 +686,7 @@ impl Runtime {
         let dispatcher = self.inner.remote_dispatcher.load_full();
         let local = dispatcher.as_deref().map(RemoteDispatcher::local_node_id);
         for state in self.inner.replicated_wasm_processor_states.iter() {
-            let placement = &state.placement;
+            let placement = state.placement();
             if &placement.domain != domain
                 || placement.kind != ModelKind::WasmProcessor
                 || &placement.identifier != processor
@@ -713,17 +696,19 @@ impl Runtime {
                 continue;
             }
             let branch = placement.branch_key.as_ref().map(BranchKey::fingerprint);
-            let Some(generations) = scheduled
-                .units
-                .get(&placement.unit)
-                .and_then(|unit| unit.wasm_state_generations.as_ref())
-            else {
+            let Some(unit) = scheduled.units.get(&placement.unit) else {
+                continue;
+            };
+            let Some(generations) = unit.wasm_state_generations.as_ref() else {
                 continue;
             };
             if generations.of_branch(branch.as_ref()) != state.generation() {
                 continue;
             }
-            visit(placement.unit, &state);
+            let Some(observed) = state.observe(&unit.replica_nodes()) else {
+                continue;
+            };
+            visit(placement, observed);
         }
     }
 

@@ -10,7 +10,9 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
-use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_simd_kernels::{
     CheckedLanes, ConstantDivision, DivisionLane, FlagPacker, SignedDivisor, UnsignedDivisor,

@@ -58,8 +58,8 @@ pub(crate) enum OwnershipHandoffError {
     ScheduleInstallationDeadline { domain: DomainName, node: NodeRef },
     #[error("ownership handoff WASM restore failed for wasm processor '{}'", .processor.as_str())]
     WasmRestore { processor: ModelName },
-    #[error("ownership handoff checkpoint failed for wasm processor '{}'", .processor.as_str())]
-    WasmCheckpoint { processor: ModelName },
+    #[error("ownership handoff could not save the guest state of wasm processor '{}'", .processor.as_str())]
+    WasmSave { processor: ModelName },
     #[error(
         "ownership handoff cannot place the runtime state of {} '{}'",
         .kind.as_str(),

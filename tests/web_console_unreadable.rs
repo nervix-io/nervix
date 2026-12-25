@@ -89,9 +89,9 @@ async fn arm(world: &mut ScenarioWorld, query: String, kind: String) {
         .browser_page
         .as_ref()
         .assured("the console is open")
-        .evaluate::<_, ()>(
+        .evaluate::<()>(
             "([query, kind]) => window.__nervixUnreadableReply.arm(query, kind)",
-            Some(&[query, kind]),
+            [query, kind],
         )
         .await
         .assured("the one-shot fixture arms");
@@ -117,10 +117,7 @@ async fn observed(world: &mut ScenarioWorld, attempts: usize) {
         loop {
             nervix_primitives::task::consume_budget().await;
             let observed = page
-                .evaluate::<(), Observed>(
-                    "() => window.__nervixUnreadableReply.observed()",
-                    None::<&()>,
-                )
+                .evaluate::<Observed>("() => window.__nervixUnreadableReply.observed()", ())
                 .await
                 .assured("the fixture retains its bounded observations");
             if observed.injected == 1

@@ -6,7 +6,9 @@
 //! the VM, which it does for unsigned sums. Both run in the same process on the same operands, so a
 //! round compares them under the same conditions.
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::ResultExt as _;
 use nervix_simd_kernels::{
     CheckedArithmetic, CheckedLane, CheckedLanes, FlagPacker, LaneOperands, WidenedLane,

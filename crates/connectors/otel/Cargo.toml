@@ -39,7 +39,7 @@ opentelemetry-proto = { workspace = true, features = [
   "metrics",
   "trace",
 ] }
-otel-prost = { workspace = true }
+prost = { workspace = true }
 reqwest = { workspace = true, features = [
   "brotli",
   "deflate",

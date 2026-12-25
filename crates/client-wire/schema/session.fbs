@@ -1758,8 +1758,6 @@ table StatementOutcome {
 
 /// The pinned module a WASM processor's guest state belongs to.
 table WasmStateBinding { resource: string (required); version: ulong; file: string (required); }
-/// The progress of a branch's latest checkpoint through its durability boundary.
-enum WasmCheckpointStage : ubyte { Empty, Captured, LocallyDurable, ReplicaConfirmed, Failed }
 enum WasmResetPhase : ubyte { Publishing, Ready }
 /// The operation that requested a coordinated guest-state lifetime change.
 enum WasmResetReason : ubyte { Operator, Transaction, Guest, RejectedSnapshot }
@@ -1776,13 +1774,22 @@ table WasmAllBranchesScope {}
 union WasmStateScope { WasmUnparametrizedScope, WasmBranchScope, WasmAllBranchesScope }
 /// The latest coordinated reset, the generation it published for its scope and its readiness.
 table WasmResetFacts { request: string (required); scope: WasmStateScope (required); phase: WasmResetPhase = null; reason: WasmResetReason = null; generation: ulong; readiness: WasmResetReadiness = null; }
-/// Every selected checkpoint of the current lifetimes by stage, including those beyond the page.
-table WasmCheckpointCounts { total: ulong; empty: ulong; captured: ulong; locally_durable: ulong; awaiting_replicas: ulong; replica_confirmed: ulong; failed: ulong; }
+/// Every selected branch's save in the current lifetimes, including those beyond the page: all of
+/// them, those that saved nothing yet, those whose newest save is not on the owner's disk or not on
+/// every replica yet, and those whose guest could not save after its last callback. One branch may
+/// count under several.
+table WasmCheckpointCounts { total: ulong; empty: ulong; awaiting_storage: ulong; awaiting_replicas: ulong; failed: ulong; }
+/// One scheduled replica of a WASM processor's unit and the newest revision it reported on its disk.
+table WasmReplicaFacts { node: string (required); replicated_revision: ulong = null; }
+/// The newest revisions among one unit's selected branches. Every branch counts its saves on its
+/// own, so each figure is a maximum over them.
+table WasmProgressFacts { published_revision: ulong = null; persisted_revision: ulong = null; replicas: [WasmReplicaFacts] (required); }
 /// Every selected rejected-state recovery by what its attempt achieved.
 table WasmRecoveryCounts { attempted: ulong; recovered: ulong; failed: ulong; }
-/// A branch's checkpoint in its current lifetime. Revisions are absent until the guest saved one,
-/// and replica counts until the checkpoint names its durability boundary.
-table WasmCheckpointFacts { generation: ulong; committed_revision: ulong = null; latest_revision: ulong = null; stage: WasmCheckpointStage = null; required_replicas: uint = null; confirmed_replicas: uint = null; }
+/// A branch's newest save in its current lifetime: its revision in the owner's memory, on the owner's
+/// disk and on each scheduled replica, each absent until one is held there. `latest_save_failed`
+/// says that the guest could not save after its last callback.
+table WasmCheckpointFacts { generation: ulong; published_revision: ulong = null; persisted_revision: ulong = null; replicas: [WasmReplicaFacts] (required); latest_save_failed: bool; }
 /// The recovery recorded for a branch's refused lifetime.
 table WasmRecoveryFacts { generation: ulong; rejection: WasmSavedStateRejection = null; request: string (required); outcome: WasmRecoveryOutcome = null; }
 /// One section a guest described of its state: its name, its fields with their types and
@@ -1791,20 +1798,20 @@ table WasmRecoveryFacts { generation: ulong; rejection: WasmSavedStateRejection 
 table WasmGuestStateSection { name: string (required); fields: [RowField] (required); rows: ulong; }
 /// The sections a guest described, in its order; none when it describes no state.
 table WasmGuestStateSections { sections: [WasmGuestStateSection] (required); }
-/// The lifecycle stage of the scratch instance at which a render of a committed checkpoint failed.
+/// The lifecycle stage of the scratch instance at which a render of a branch's newest save failed.
 enum WasmGuestStateRenderStage : ubyte { ModuleCompilation, Instantiation, Initialization, SnapshotEnvelopeDecoding, ApplicationStateRestoration, StateRestore, StateDescription }
 /// A render that failed at `stage`, with its complete diagnostic.
 table WasmGuestStateRenderFailure { stage: WasmGuestStateRenderStage = null; diagnostic: string (required); }
-/// What rendering a committed checkpoint on a scratch instance produced.
+/// What rendering a branch's newest save on a scratch instance produced.
 union WasmGuestStateRender { WasmGuestStateSections, WasmGuestStateRenderFailure }
-/// What a guest described of a branch's committed checkpoint, with the lifetime and the committed
-/// revision its render restored; the revision is absent while the lifetime has committed nothing.
+/// What a guest described of a branch's newest save, with the lifetime and the revision its render
+/// restored; the revision is absent while the lifetime has saved nothing.
 table WasmGuestStateDescription { generation: ulong; revision: ulong = null; render: WasmGuestStateRender (required); }
 /// One selected branch, absent for the unparametrized execution, with at least one of its facts. Only
 /// an entry with a checkpoint carries a guest-state description.
 table WasmBranchStateFacts { branch: Fingerprint; checkpoint: WasmCheckpointFacts; recovery: WasmRecoveryFacts; description: WasmGuestStateDescription; }
 /// One unit's guest-state lifetimes and complete counts over the selection.
-table WasmUnitStateFacts { default_generation: ulong; reset: WasmResetFacts; entries: ulong; checkpoints: WasmCheckpointCounts (required); recoveries: WasmRecoveryCounts (required); }
+table WasmUnitStateFacts { default_generation: ulong; reset: WasmResetFacts; entries: ulong; checkpoints: WasmCheckpointCounts (required); progress: WasmProgressFacts (required); recoveries: WasmRecoveryCounts (required); }
 /// The captured state a read was served from.
 enum StateInspectionStage : ubyte { Live, Stored }
 enum StateInspectionRejection : ubyte { UnknownEntity, NotMaterialized, InvalidSelection, InvalidLimit, StaleContinuation, OwnerUnavailable, NotReady, Deadline, ReplyTooLarge, UnknownTable, UnknownColumn, InvalidCondition }

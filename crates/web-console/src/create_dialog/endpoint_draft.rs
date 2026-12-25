@@ -1,4 +1,4 @@
-//! Browser draft for HTTP and WebSocket endpoint bindings.
+//! Browser draft for endpoint declarations.
 //!
 //! Layer: edges.
 //!
@@ -54,6 +54,10 @@ impl EndpointDraft {
 
     pub(super) fn select_http(&mut self) {
         self.kind = Some(EndpointKind::Http);
+    }
+
+    pub(super) fn select_prometheus(&mut self) {
+        self.kind = Some(EndpointKind::Prometheus);
     }
 
     pub(super) fn select_websockets(&mut self) {
@@ -125,6 +129,7 @@ impl EndpointDraft {
             .ok_or_else(|| Report::new(EndpointDraftError::KindRequired))?;
         let kind = match selected_kind {
             EndpointKind::Http => EndpointKind::Http,
+            EndpointKind::Prometheus => EndpointKind::Prometheus,
             EndpointKind::Websockets { signaling_protocol } => {
                 let signaling_protocol = match signaling_protocol {
                     None => None,
@@ -229,6 +234,15 @@ mod tests {
             .build()
             .assured("HTTP endpoint does not need signaling");
         assert_eq!(http.kind, EndpointKind::Http);
+        draft.select_prometheus();
+        let prometheus = draft
+            .build()
+            .assured("Prometheus kept the selected VHOST and path");
+        assert_eq!(prometheus.kind, EndpointKind::Prometheus);
+        assert_eq!(
+            prometheus.to_canonical_plexus().assured("endpoint renders"),
+            "CREATE PROMETHEUS ENDPOINT socket ON edge PATH '/ws';"
+        );
         draft.path = "relative".to_string();
         assert_eq!(
             draft
@@ -296,6 +310,7 @@ mod tests {
                 );
                 let kind = match &endpoint.kind {
                     EndpointKind::Http => EndpointKind::Http,
+                    EndpointKind::Prometheus => EndpointKind::Prometheus,
                     EndpointKind::Websockets { signaling_protocol } => {
                         let signaling_protocol = signaling_protocol
                             .as_ref()

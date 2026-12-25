@@ -271,7 +271,9 @@ fixed arrays; each fixed array needs a positive length. Choosing `DECIMAL` asks 
 scale, and the form is refused until both are within
 [their bounds](schemas-and-codecs.md#decimals). Optional and sensitive flags are separate
 controls. Wire fields select the types of their chosen format and an explicit `STRICT` or `LOOSE`
-mode. JSON offers `string`, `number`, `integer`, `boolean`, and `array`. CBOR offers `integer`,
+mode. JSON offers `string`, `number`, `integer`, `boolean`, and `array`. Choose `number` for
+a decimal field and `array` for a list of decimals. The internal field sets the precision and
+scale. CBOR offers `integer`,
 `float`, `boolean`, `text`, `bytes`, `decimal`, and `array`. Its `decimal` choice uses the native
 decimal fraction. AVRO offers the item types `boolean`, `int`, `long`, `float`, `double`,
 `string`, `bytes`, and `decimal`. AVRO decimal fields take precision and scale in the same bounds
@@ -412,11 +414,11 @@ ordered name/value rows. An `HTTP REQUEST` edits its request headers as ordered 
 holds a literal value, or, with **Client secret** checked, the client key it reads, and the preview
 shows `CLIENT SECRET '<key>'`. A RabbitMQ queue offers its declared `NO ACK`, `ACK SEQUENTIAL` and
 `ACK PARALLEL` modes; the parallel window, batch timeout and retry settings are retained in the
-preview and submitted command. An entity that holds its source back in some delivery mode edits
+preview and submitted command. An entity that supports rate limits in some delivery mode edits
 its [`RATE LIMIT`](./ingestors.md#rate-limits) clauses as ordered rows of a count, an optional
-`OF` measure expression, a `PER` period and a `BURST`, each kept as typed. A row can be added only
-while the chosen mode holds the source back, and a form whose mode cannot, such as `RABBITMQ QUEUE`
-or `MQTT TOPIC` under `NO ACK`, refuses its rows with the reason the entity declares. The draft
+`OF` measure expression, a `PER` period and a `BURST`, each kept as typed. The chosen delivery mode
+determines whether a row can be added. If the mode refuses rate limits, the form shows the reason
+from the entity's declaration. The draft
 names the clause and the part a row is missing, and the preview writes the clauses after the mode
 in row order. A topic,
 queue, subject, channel, consumer group, queue group or subscription keeps its text exactly as

@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** A transport identity advertising `localhost` with the join terms every test transport
-//!   shares, and a resolver that answers it without a name server.
+//!   shares, a resolver that answers it without a name server, and resolvers over other hosts files
+//!   and name servers.
 //! - **Depends on.** `nervix-dns` in production builds and the simulated resolver in the Turmoil
 //!   build.
 //! - **Must not know.** What the tests that use them check.
@@ -13,6 +14,8 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+#[cfg(not(feature = "turmoil"))]
+use std::net::SocketAddr;
 use std::time::Duration;
 
 #[cfg(not(feature = "turmoil"))]
@@ -48,18 +51,28 @@ pub(crate) fn test_join_terms() -> JoinTerms {
 /// A resolver that answers `localhost` from its own hosts file and asks no name server.
 #[cfg(not(feature = "turmoil"))]
 pub(crate) async fn test_resolver() -> PeerResolver {
+    resolver_over(
+        "127.0.0.1 localhost\n",
+        SocketAddr::from(([192, 0, 2, 53], 53)),
+    )
+    .await
+}
+
+/// A resolver that answers every name of the hosts file `hosts` itself and asks `name_server` for
+/// any other.
+#[cfg(not(feature = "turmoil"))]
+pub(crate) async fn resolver_over(hosts: &str, name_server: SocketAddr) -> PeerResolver {
     let files = tempdir().assured("a temporary directory can be created");
     let resolver_configuration = files.path().join("resolv.conf");
     let hosts_file = files.path().join("hosts");
     std::fs::write(&resolver_configuration, "nameserver 192.0.2.53\n")
         .assured("the test resolver configuration can be written");
-    std::fs::write(&hosts_file, "127.0.0.1 localhost\n")
-        .assured("the test hosts file can be written");
+    std::fs::write(&hosts_file, hosts).assured("the test hosts file can be written");
     let dns = nervix_dns::DnsResolver::load(
         nervix_dns::DnsConfiguration {
             resolver_configuration,
             hosts_file,
-            name_servers: nervix_dns::NameServers::ResolverConfiguration,
+            name_servers: nervix_dns::NameServers::Explicit(vec![name_server]),
         },
         nervix_dns::DnsSettings::default(),
     )

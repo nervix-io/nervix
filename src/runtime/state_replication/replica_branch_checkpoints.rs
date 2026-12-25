@@ -1,11 +1,12 @@
 //! Layer: data plane.
 //! Owns: what the replica task of one branch-keyed entity knows of the branch checkpoints it keeps
 //! current: the owner's catalog as far as the task read it, what this node holds of each branch,
-//! and the branches the task still has to fetch or acknowledge.
+//! the branches the task still has to fetch or acknowledge, and whether one of them waits for this
+//! node's next schedule.
 //! May depend on: catalog pages, the owner's announcements, the branches a lifecycle names, and
 //! typed branch keys.
 //! Must not know: how a page, an announcement or a checkpoint travels, how a checkpoint is
-//! installed or stored, schedules, or Plexus.
+//! installed or stored, what a schedule says, or Plexus.
 
 #![cfg_attr(
     nervix_lint,
@@ -62,6 +63,9 @@ pub(super) struct ReplicaBranchCheckpoints {
         )
     )]
     pending: HashMap<Option<BranchKey>, PendingBranch>,
+    /// Whether this node's schedule did not name the state of a step of the last round, either when
+    /// the step began or when it installed what it had fetched. Its branch has waited since.
+    awaits_schedule: bool,
 }
 
 /// The newest checkpoint the owner catalogued for one branch.
@@ -120,10 +124,20 @@ pub(super) struct BranchStep {
 pub(super) enum StepOutcome {
     /// The step completed, and this node holds this of the state it names afterwards.
     Settled(Held),
-    /// The state the step names is not the one this node's schedule names for the branch, such as
-    /// guest state of a replaced generation. The step is dropped: a checkpoint of the state the
-    /// schedule names brings the branch back when the owner catalogues or announces it.
-    Stale,
+    /// This node's schedule names another state for the branch than the step does, such as guest
+    /// state of another generation, so the step changed nothing. The next schedule may name the
+    /// step's state: each node installs a schedule on its own, so an owner can start a new state,
+    /// and catalogue its checkpoint once, before this node knows it. So the branch waits for that
+    /// schedule.
+    Unscheduled,
+    /// This node installed another schedule while the step ran, so it refused the checkpoint the
+    /// step had fetched. It was found to hold this before.
+    ///
+    /// A later schedule may name the state again: an entity swap that fails puts the preceding
+    /// schedule back, and the swap is repeated. The owner has nothing more to offer for the branch
+    /// then. So the branch is looked at again like one whose step failed, and it waits for the next
+    /// schedule too.
+    Overtaken(Held),
     /// The step failed before it completed. The branch is looked at again in the next round, with
     /// what this node was found to hold, when the step got that far.
     Failed(Option<Held>),
@@ -151,6 +165,12 @@ impl ReplicaBranchCheckpoints {
     /// Where the task stands in the owner's catalog.
     pub(super) fn cursor(&self) -> Option<BranchCheckpointCursor> {
         self.cursor
+    }
+
+    /// Whether a branch waits for the next schedule this node installs, which may name the state
+    /// the owner has for it. The owner has nothing more to offer for such a branch.
+    pub(super) fn awaits_schedule(&self) -> bool {
+        self.awaits_schedule
     }
 
     /// Forget what the task read of the owner's catalog, because the owner holds no branch state
@@ -259,7 +279,14 @@ impl ReplicaBranchCheckpoints {
     /// the lifecycle does not name is dropped: a checkpoint of it would be refused, and the
     /// lifecycle that names it brings it back. A step for a state this node has recorded nothing of
     /// reads its own copy first, whatever it holds of the branch's state before that one.
+    ///
+    /// The steps are in the order of the branches' keys, unparametrized work first. The round asks
+    /// the owner for their checkpoints in that order, so its requests never follow the order of
+    /// the maps above, which every process draws anew.
     pub(super) fn plan(&mut self, named: &NamedBranches) -> Vec<BranchStep> {
+        // Every waiting branch is looked at again, so the steps planned here say anew whether one
+        // of them waits for a schedule.
+        self.awaits_schedule = false;
         let mut steps = Vec::new();
         for (branch, pending) in self.pending.drain() {
             if !Self::may_install(named, branch.as_ref()) {
@@ -300,14 +327,30 @@ impl ReplicaBranchCheckpoints {
                 acknowledge,
             });
         }
+        steps.sort_unstable_by(|left, right| {
+            BranchKey::canonical_order(&left.branch, &right.branch)
+        });
         steps
     }
 
-    /// Record what happened to `step`. A failed step is looked at again in the next round.
+    /// Record what happened to `step`. The branch of a step that failed, or whose state this node's
+    /// schedule does not name, is looked at again in the next round.
     pub(super) fn settle(&mut self, step: BranchStep, outcome: StepOutcome) {
-        let (held, failed) = match outcome {
+        let (held, looked_at_again) = match outcome {
             StepOutcome::Settled(held) => (Some(held), false),
-            StepOutcome::Stale => (None, false),
+            StepOutcome::Unscheduled => {
+                // An announcement does not wait with its branch. This node took it while its
+                // schedule named the announced state, so that state has ended.
+                if self.owner.contains_key(&step.branch) {
+                    self.waiting(step.branch);
+                    self.awaits_schedule = true;
+                }
+                return;
+            }
+            StepOutcome::Overtaken(held) => {
+                self.awaits_schedule = true;
+                (Some(held), true)
+            }
             StepOutcome::Failed(held) => (held, true),
         };
         if let Some(held) = held {
@@ -315,7 +358,7 @@ impl ReplicaBranchCheckpoints {
             self.held
                 .insert(step.branch.clone(), HeldCheckpoint { state, held });
         }
-        if !failed {
+        if !looked_at_again {
             return;
         }
         let acknowledge = step.acknowledge;

@@ -6,9 +6,9 @@
 //! - **Depends on.** The production window admission fixture, Criterion and the primitive runtime.
 //! - **Must not know.** Model lowering, placement, transport or emission.
 
-use std::num::NonZeroUsize;
+use std::{hint::black_box, num::NonZeroUsize};
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_server::runtime::window_row_admission_benchmark::WindowRowAdmissionBenchmark;
 

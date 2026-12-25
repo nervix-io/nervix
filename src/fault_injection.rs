@@ -19,7 +19,7 @@
 )]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -327,6 +327,9 @@ struct FaultInjectionState {
     wasm_reset_publication_authority_losses:
         DashMap<DomainName, WasmResetPublicationAuthorityLoss, RandomState>,
     failed_wasm_reset_publications: DashMap<DomainName, WasmResetPublicationFailure, RandomState>,
+    /// One-shot, domain-scoped failures of the next publication that makes a committed WASM reset
+    /// ready.
+    failed_wasm_reset_readiness_publications: DashMap<DomainName, (), RandomState>,
     /// One-shot, domain-scoped rejections consumed before any entity gate engages.
     failed_entity_gate_engagements: DashMap<DomainName, (), RandomState>,
     /// One-shot, domain-scoped transport failures of the next ownership-handoff gate engagement
@@ -434,9 +437,9 @@ struct FaultInjectionState {
     failed_health_links: DashMap<HealthResponsePauseKey, (), RandomState>,
     /// A blocked peer answers and sends no gossip request until the scenario restores its links.
     blocked_gossip_nodes: DashMap<ClusterNodeName, Duration, RandomState>,
-    /// Published whenever a gossip link may have become open, which an exchange held by a blocked
-    /// one waits for.
-    gossip_links: watch::Sender<()>,
+    /// The one-way gossip links a scenario blocks. Published whenever any gossip link may have
+    /// become open, which an exchange held by a blocked one waits for.
+    gossip_links: watch::Sender<BTreeSet<GossipLink>>,
     /// The nodes whose gossip state another task holds in turns, as a slow gossip round does.
     gossip_state_turns:
         watch::Sender<BTreeMap<ClusterNodeName, gossip_state_turns::GossipStateTurns>>,
@@ -555,9 +558,6 @@ struct FaultInjectionState {
     domain_clock_authority_proposal_rejections: DashMap<ClusterNodeName, (), RandomState>,
     clock_authority_proposal_probes:
         DashMap<ClusterNodeName, Arc<ClockAuthorityProposalProbe>, RandomState>,
-    /// A WASM processor branch holds its next guest-state checkpoint at one window, so a scenario
-    /// can end the node while the checkpoint is exactly that far.
-    wasm_checkpoint_pauses: DashMap<WasmCheckpointPausePoint, Arc<TestPause>, RandomState>,
     /// Wall time already elapsed when the next newly supplied mapping for a domain starts.
     domain_clock_initial_elapsed: DashMap<DomainName, Duration, RandomState>,
     /// While set, every replica task that starts waits for its owner's first offer instead of
@@ -567,8 +567,8 @@ struct FaultInjectionState {
     /// either is set, every node answers every checkpoint offer it receives that it is not ready
     /// for it, and once both are cleared it tells each owner it declined that it is ready again.
     state_replica_refusals: watch::Sender<StateReplicaRefusals>,
-    /// While set, every node's WASM guest-state checkpoint fails to reach its stable storage.
-    wasm_checkpoint_storage_failing: AtomicBool,
+    /// While set, every write of a branch-local state snapshot waits, on every node.
+    branch_state_writes_held: watch::Sender<bool>,
     /// While set, every coordinated WASM reset fails while building its fresh guest instance.
     wasm_state_reset_fresh_initialization_failing: AtomicBool,
     /// While set, every node keeps the lists of branches it replicates of parametrizer partitions.
@@ -653,6 +653,13 @@ struct HealthResponsePauseKey {
     responding_node: ClusterNodeName,
 }
 
+/// The direction one node's gossip exchanges travel to another node.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct GossipLink {
+    sending_node: ClusterNodeName,
+    receiving_node: ClusterNodeName,
+}
+
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct EntityGateResponsePauseKey {
     node: ClusterNodeName,
@@ -680,33 +687,6 @@ enum RemoteAcknowledgementLoss {
 enum HandoffEngagementTransportFailure {
     Armed,
     Delivered,
-}
-
-/// How far one WASM guest-state checkpoint has come when a scenario holds it.
-///
-/// Every window lies after the callback's output was dispatched and before the success
-/// acknowledgements the callback decided are released, so each names one crash window of the
-/// checkpoint's completion boundary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, strum::EnumString, strum::AsRefStr)]
-#[strum(serialize_all = "snake_case")]
-pub enum WasmCheckpointWindow {
-    /// The callback's output is dispatched and the guest has not saved its state yet.
-    BeforeCapture,
-    /// The guest saved its state and the checkpoint has its revision, but none of it is on stable
-    /// storage.
-    AfterCapture,
-    /// The checkpoint is on this node's stable storage and its replicas have not confirmed it.
-    AfterLocalDurability,
-    /// The checkpoint reached its whole boundary, and is neither committed nor has it released the
-    /// acknowledgements it holds.
-    BeforeAcknowledgement,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct WasmCheckpointPausePoint {
-    domain: DomainName,
-    processor: ModelName,
-    window: WasmCheckpointWindow,
 }
 
 #[derive(Clone, Debug)]
@@ -746,6 +726,7 @@ impl Default for FaultInjection {
                 refused_clock_attachments: DashMap::default(),
                 wasm_reset_publication_authority_losses: DashMap::default(),
                 failed_wasm_reset_publications: DashMap::default(),
+                failed_wasm_reset_readiness_publications: DashMap::default(),
                 failed_entity_gate_engagements: DashMap::default(),
                 handoff_engagement_transport_failures: DashMap::default(),
                 lost_handoff_gate_engagements: DashMap::default(),
@@ -787,7 +768,7 @@ impl Default for FaultInjection {
                 failed_health_responders: DashMap::default(),
                 failed_health_links: DashMap::default(),
                 blocked_gossip_nodes: DashMap::default(),
-                gossip_links: watch::channel(()).0,
+                gossip_links: watch::channel(BTreeSet::new()).0,
                 gossip_state_turns: watch::channel(BTreeMap::new()).0,
                 relayed_voter_gossip: DashMap::default(),
                 restarted_voter_judgement,
@@ -832,11 +813,10 @@ impl Default for FaultInjection {
                 domain_clock_hooks: Default::default(),
                 domain_clock_authority_proposal_rejections: DashMap::default(),
                 clock_authority_proposal_probes: DashMap::default(),
-                wasm_checkpoint_pauses: DashMap::default(),
                 domain_clock_initial_elapsed: DashMap::default(),
                 state_replicas_skip_first_synchronization: AtomicBool::new(false),
                 state_replica_refusals: watch::Sender::new(StateReplicaRefusals::default()),
-                wasm_checkpoint_storage_failing: AtomicBool::new(false),
+                branch_state_writes_held: watch::Sender::new(false),
                 wasm_state_reset_fresh_initialization_failing: AtomicBool::new(false),
                 replicated_branch_lists_kept: AtomicBool::new(false),
                 shutdown_drain_skipped: AtomicBool::new(false),
@@ -1494,8 +1474,8 @@ impl FaultInjection {
 
     /// Makes every snapshot task that writes the state of `node` wait `delay` before the last
     /// write it makes as that state stops, as storage slow to take a large checkpoint would: the
-    /// snapshot task of every branch of a deduplicator or window processor, after its branch
-    /// stopped, and the checkpoint writer of the state `node`'s placement keeps, such as a
+    /// snapshot task of every branch of a deduplicator, window processor or WASM processor, after its
+    /// branch stopped, and the checkpoint writer of the state `node`'s placement keeps, such as a
     /// materialized relay's records, on each cluster node that keeps it, after its domain's stop
     /// told it to write. A branch that stops gracefully waits for that write; an enforced stop
     /// leaves it running after the task that owned the state was ended.
@@ -2092,60 +2072,17 @@ impl FaultInjection {
         pause.release();
     }
 
-    /// Hold the next guest-state checkpoint of `processor` at `window`, on whichever node and branch
-    /// reaches it first. The pause is one-shot: every later checkpoint passes the window, including
-    /// the checkpoints of a node that restarted while the first one was held.
-    pub fn pause_wasm_checkpoint(
-        &self,
-        domain: DomainName,
-        processor: ModelName,
-        window: WasmCheckpointWindow,
-    ) {
-        self.inner.wasm_checkpoint_pauses.insert(
-            WasmCheckpointPausePoint {
-                domain,
-                processor,
-                window,
-            },
-            Arc::new(TestPause::default()),
-        );
+    /// Hold every write of branch-local state back on every node, as a disk does that takes no
+    /// writes for a while without failing one, until [`Self::release_branch_state_writes`]: the
+    /// periodic and the last write of each branch, and the write that stores what a replica asks
+    /// for.
+    pub fn hold_branch_state_writes(&self) {
+        self.inner.branch_state_writes_held.send_replace(true);
     }
 
-    pub async fn wait_for_wasm_checkpoint_pause(
-        &self,
-        domain: DomainName,
-        processor: ModelName,
-        window: WasmCheckpointWindow,
-    ) {
-        let point = WasmCheckpointPausePoint {
-            domain,
-            processor,
-            window,
-        };
-        let pause = self.wasm_checkpoint_pause(&point);
-        pause.wait_until_reached().await;
-    }
-
-    /// Release every held WASM guest-state checkpoint, so a checkpoint whose node still runs
-    /// continues from its window.
-    pub fn release_all_wasm_checkpoint_pauses(&self) {
-        for pause in self.inner.wasm_checkpoint_pauses.iter() {
-            pause.value().release();
-        }
-    }
-
-    /// Make every node's WASM guest-state checkpoint fail to reach its stable storage, as a failing
-    /// disk would, until [`Self::restore_wasm_checkpoint_storage`].
-    pub fn fail_wasm_checkpoint_storage(&self) {
-        self.inner
-            .wasm_checkpoint_storage_failing
-            .store(true, Ordering::Release);
-    }
-
-    pub fn restore_wasm_checkpoint_storage(&self) {
-        self.inner
-            .wasm_checkpoint_storage_failing
-            .store(false, Ordering::Release);
+    /// Let every write [`Self::hold_branch_state_writes`] holds back go on.
+    pub fn release_branch_state_writes(&self) {
+        self.inner.branch_state_writes_held.send_replace(false);
     }
 
     /// Make fresh guest construction fail before a reset publishes its new generation.
@@ -2571,43 +2508,6 @@ impl FaultInjection {
         self.inner.remote_relay_admission_pauses.remove(&key);
     }
 
-    /// Hold a guest-state checkpoint of `processor` at `window` when a scenario armed that window
-    /// and no other checkpoint has claimed it.
-    #[cfg_attr(
-        nervix_lint,
-        nervix::context(
-            bounded,
-            reason = "one scenario-owned guest checkpoint window is claimed once",
-            key = "one test domain, processor and checkpoint window",
-            bound = "one keyed read; its guard ends before the test-controlled wait"
-        )
-    )]
-    pub(crate) async fn pause_wasm_checkpoint_if_armed(
-        &self,
-        domain: &DomainName,
-        processor: &ModelName,
-        window: WasmCheckpointWindow,
-    ) {
-        let point = WasmCheckpointPausePoint {
-            domain: domain.clone(),
-            processor: processor.clone(),
-            window,
-        };
-        let Some(pause) = self
-            .inner
-            .wasm_checkpoint_pauses
-            .get(&point)
-            .map(|pause| pause.value().clone())
-        else {
-            return;
-        };
-        if pause.claimed.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        pause.reach();
-        pause.wait_until_released().await;
-    }
-
     /// Whether the terminal record acknowledgement `resolver` is about to return to `registrar` is
     /// lost on the way. Only the first acknowledgement on an armed link is lost.
     #[cfg_attr(
@@ -2789,10 +2689,14 @@ impl FaultInjection {
         configured
     }
 
-    pub(crate) fn wasm_checkpoint_storage_fails(&self) -> bool {
+    /// Waits while a scenario holds back the writes of branch-local state.
+    pub(crate) async fn wait_for_held_branch_state_writes(&self) {
         self.inner
-            .wasm_checkpoint_storage_failing
-            .load(Ordering::Acquire)
+            .branch_state_writes_held
+            .subscribe()
+            .wait_for(|held| !held)
+            .await
+            .assured("the switch's sender lives as long as this handle");
     }
 
     pub(crate) fn wasm_state_reset_fresh_initialization_fails(&self) -> bool {
@@ -2961,13 +2865,6 @@ impl FaultInjection {
             .get(key)
         else {
             panic!("ownership handoff prepare response pause for domain '{key}' is not armed");
-        };
-        pause.value().clone()
-    }
-
-    fn wasm_checkpoint_pause(&self, point: &WasmCheckpointPausePoint) -> Arc<TestPause> {
-        let Some(pause) = self.inner.wasm_checkpoint_pauses.get(point) else {
-            panic!("WASM checkpoint pause at {point:?} is not armed");
         };
         pause.value().clone()
     }

@@ -334,7 +334,7 @@ fn a_download_goes_on_at_the_leader_the_session_names_without_a_pause() {
     let browser = InMemoryBrowser::with_scripts([no_leader, holder, interrupted, whole_archive()])
         .holding_timers();
     let session = LeaderWatch::new(Some(CONSOLE.to_string()));
-    let mut running = Box::pin(download_of_session(session).run(&browser, |_| ()));
+    let mut running = std::pin::pin!(download_of_session(session).run(&browser, |_| ()));
     assert!(running.as_mut().now_or_never().is_none());
     session.no_leader_known();
     assert!(running.as_mut().now_or_never().is_none());

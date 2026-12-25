@@ -1,6 +1,8 @@
 //! Layer: data plane.
-//! Owns: sending a replica's request to its state's owner again until the owner answers it.
-//! May depend on: the interconnect dispatcher's retry of one request kind to one member.
+//! Owns: sending a replica's request to its state's owner again until the owner answers it, over
+//! the time the owner is away from the cluster, or until the replica's task is told to stop.
+//! May depend on: the interconnect dispatcher's retry of one request kind to one member, and its
+//! wait for that member's return.
 //! Must not know: what the request asks for, how a checkpoint is fetched or installed, or the
 //! readiness protocol.
 
@@ -11,14 +13,21 @@
 
 use std::future::Future;
 
+use nervix_interconnect::RetryEnd;
+
 use super::*;
 
 impl Runtime {
-    /// Send `attempt`, this replica's request to `owner`, until the owner
-    /// answers it. A request that fails on the way is sent again at once when a new connection to
-    /// the owner exists, with no timer while none does, and after the interconnect's shared back-off
-    /// while the connection that carried the failure stays. The owner leaving or its run ending,
-    /// and a failure no later send avoids, such as a damaged transfer, end the retries.
+    /// Send `attempt`, a request this node's replica task makes to `owner`, until the owner answers
+    /// it. A request that fails on the way is sent again at once when a new connection to the owner
+    /// exists, with no timer while none does, and after the interconnect's shared back-off while the
+    /// connection that carried the failure stays.
+    ///
+    /// Membership can drop the owner for a moment and list it again while it stays the owner, and an
+    /// owner that offered nothing meanwhile has no reason to offer its state again. So a request
+    /// whose owner left is sent again once the owner is back. `stop` tells the task to stop, and
+    /// ends that wait with the request's failure; an assignment that names another owner cancels
+    /// the task. A failure no later send avoids, such as a damaged transfer, is returned at once.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -30,6 +39,7 @@ impl Runtime {
     pub(in crate::runtime) async fn until_owner_answers<M, T, C, F, Fut>(
         &self,
         owner: &ClusterNodeName,
+        stop: &watch::Receiver<bool>,
         mut attempt: F,
     ) -> error_stack::Result<T, C>
     where
@@ -43,6 +53,28 @@ impl Runtime {
         let Some(dispatcher) = self.inner.remote_dispatcher.load_full() else {
             return attempt().await;
         };
-        dispatcher.retry::<M>(owner).until_answered(attempt).await
+        // The task waits on its own receiver for the stop it has not seen yet, so this wait reads
+        // a copy and leaves that stop for the task to see.
+        let mut stop = stop.clone();
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let answer = dispatcher
+                .retry::<M>(owner)
+                .until_answered(&mut attempt)
+                .await;
+            let error = match answer {
+                Ok(answer) => return Ok(answer),
+                Err(error) => error,
+            };
+            if RetryEnd::of(&error) != Some(RetryEnd::MemberLeft) {
+                return Err(error);
+            }
+            nervix_primitives::select! {
+                biased;
+                // A task whose stop can no longer be announced has no owner left, so it stops too.
+                _ = stop.wait_for(|stopping| *stopping) => return Err(error),
+                () = dispatcher.target_returned(owner) => {}
+            }
+        }
     }
 }

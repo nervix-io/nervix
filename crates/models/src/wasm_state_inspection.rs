@@ -2,11 +2,11 @@
 //!
 //! Layer: vocabulary.
 //! - **Owns.** The typed checkpoint, reset and recovery facts an operator may inspect, the
-//!   structure of what a guest describes of a committed checkpoint (section names, fields and row
-//!   counts, never a value), their complete counts over a branch selection and the ordered branch
-//!   entries a bounded read pages.
-//! - **Depends on.** WASM state lifetimes, resource bindings, inspection selectors, schema field
-//!   names and types, and opaque branch fingerprints.
+//!   structure of what a guest describes of its newest save (section names, fields and row counts,
+//!   never a value), their complete counts over a branch selection and the ordered branch entries a
+//!   bounded read pages.
+//! - **Depends on.** WASM state lifetimes, resource bindings, inspection selectors, cluster node
+//!   names, schema field names and types, and opaque branch fingerprints.
 //! - **Must not know.** Guest bytes, checkpoint storage, synchronization, owner routing, guest
 //!   execution or presentation.
 
@@ -22,71 +22,70 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    BranchKeyFingerprint, CommandExecutionReference, FieldName, ParseAsType, ResourceName,
-    ScheduledNode, ScheduledUnit, StateInspectionBranchSelection, Unit, WasmSavedStateRejection,
-    WasmStateGeneration, WasmStateRecoveryOutcome, WasmStateReset, WasmStateResetPhase,
-    WasmStateResetScope,
+    BranchKeyFingerprint, ClusterNodeName, CommandExecutionReference, FieldName, ParseAsType,
+    ResourceName, ScheduledNode, ScheduledUnit, StateInspectionBranchSelection, Unit,
+    WasmSavedStateRejection, WasmStateGeneration, WasmStateRecoveryOutcome, WasmStateReset,
+    WasmStateResetPhase, WasmStateResetScope,
 };
 
-/// The latest checkpoint's progress through its durability boundary.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
-    strum::AsRefStr,
-)]
-#[strum(serialize_all = "SCREAMING_SNAKE_CASE")]
-pub enum WasmCheckpointStage {
-    /// This branch has not captured guest state in its current lifetime.
-    Empty,
-    Captured,
-    LocallyDurable,
-    ReplicaConfirmed,
-    Failed,
-}
-
-/// One branch's checkpoint progress in its current lifetime. Revisions are absent until the guest
-/// has saved a checkpoint, and replica counts until the checkpoint names its durability boundary.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvSerialize,
-    RkyvDeserialize,
-)]
-pub struct WasmCheckpointState {
-    pub generation: WasmStateGeneration,
-    pub committed_revision: Option<NonZeroU64>,
-    pub latest_revision: Option<NonZeroU64>,
-    pub stage: WasmCheckpointStage,
-    pub required_replicas: Option<u32>,
-    pub confirmed_replicas: Option<u32>,
-}
-
-/// One branch's checkpoint progress as its owning runtime samples it. A fingerprint is a
-/// fixed-size opaque identity, never a branch value; `None` is the unparametrized execution.
+/// How far one assigned replica has copied guest state, as the owner knows it from what the replica
+/// reported.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
+pub struct WasmReplicaProgress {
+    pub node: ClusterNodeName,
+    /// The newest revision the replica reported on its disk; absent until it reported one.
+    pub replicated_revision: Option<NonZeroU64>,
+}
+
+/// One branch's newest save in its current lifetime, and how far its copies have come.
+///
+/// A guest's state is saved in its owner's memory after every callback, and written to the owner's
+/// disk and copied to the replicas afterwards, so a revision that is behind the published one names
+/// a copy that is still on its way. A revision is absent while nothing of the lifetime is held
+/// there.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct WasmCheckpointState {
+    pub generation: WasmStateGeneration,
+    /// The newest save in the owner's memory, which the branch's next guest instance starts from.
+    pub published_revision: Option<NonZeroU64>,
+    /// The newest save on the owner's disk.
+    pub persisted_revision: Option<NonZeroU64>,
+    /// In the schedule's replica order, including a replica that has not reported progress.
+    pub replicas: Vec<WasmReplicaProgress>,
+    /// Whether the guest's state could not be saved after its last callback, which refused that
+    /// callback's inputs and left the published save where it was.
+    pub latest_save_failed: bool,
+}
+
+impl WasmCheckpointState {
+    /// Whether the newest save is not on the owner's disk yet.
+    fn awaits_storage(&self) -> bool {
+        self.persisted_revision < self.published_revision
+    }
+
+    /// Whether an assigned replica does not hold the newest save yet.
+    fn awaits_replicas(&self) -> bool {
+        self.replicas
+            .iter()
+            .any(|replica| replica.replicated_revision < self.published_revision)
+    }
+}
+
+/// One branch's checkpoint progress as its owning runtime samples it. A fingerprint is a
+/// fixed-size opaque identity, never a branch value; `None` is the unparametrized execution. The
+/// sample stays on its owner, which pages or counts it there.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WasmCheckpointInspection {
     pub branch: Option<BranchKeyFingerprint>,
     pub state: WasmCheckpointState,
 }
 
 /// Counts every selected checkpoint of the current lifetimes, including those beyond the returned
-/// page of branch entries.
+/// page of branch entries. One branch may count under several of these facts.
 #[derive(
     Debug,
     Clone,
@@ -103,16 +102,16 @@ pub struct WasmCheckpointInspection {
 pub struct WasmCheckpointCounts {
     #[rkyv(with = crate::CountAsU64)]
     pub total: usize,
+    /// The branches whose guest has saved nothing in the current lifetime.
     #[rkyv(with = crate::CountAsU64)]
     pub empty: usize,
+    /// The branches whose newest save is not on the owner's disk yet.
     #[rkyv(with = crate::CountAsU64)]
-    pub captured: usize,
-    #[rkyv(with = crate::CountAsU64)]
-    pub locally_durable: usize,
+    pub awaiting_storage: usize,
+    /// The branches whose newest save an assigned replica does not hold yet.
     #[rkyv(with = crate::CountAsU64)]
     pub awaiting_replicas: usize,
-    #[rkyv(with = crate::CountAsU64)]
-    pub replica_confirmed: usize,
+    /// The branches whose guest could not save its state after its last callback.
     #[rkyv(with = crate::CountAsU64)]
     pub failed: usize,
 }
@@ -126,21 +125,71 @@ fn tally(count: &mut usize) {
 impl WasmCheckpointCounts {
     fn count(&mut self, checkpoint: &WasmCheckpointState) {
         tally(&mut self.total);
-        match checkpoint.stage {
-            WasmCheckpointStage::Empty => tally(&mut self.empty),
-            WasmCheckpointStage::Captured => tally(&mut self.captured),
-            WasmCheckpointStage::LocallyDurable => {
-                tally(&mut self.locally_durable);
-                if let (Some(required), Some(confirmed)) =
-                    (checkpoint.required_replicas, checkpoint.confirmed_replicas)
-                    && confirmed < required
-                {
-                    tally(&mut self.awaiting_replicas);
+        if checkpoint.published_revision.is_none() {
+            tally(&mut self.empty);
+        }
+        if checkpoint.awaits_storage() {
+            tally(&mut self.awaiting_storage);
+        }
+        if checkpoint.awaits_replicas() {
+            tally(&mut self.awaiting_replicas);
+        }
+        if checkpoint.latest_save_failed {
+            tally(&mut self.failed);
+        }
+    }
+}
+
+/// The newest revisions among a selection of one unit's branches.
+///
+/// Every branch counts its saves on its own, so each figure is a maximum over branch-local
+/// revisions and never a revision the whole unit stands at.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct WasmStateProgress {
+    pub published_revision: Option<NonZeroU64>,
+    pub persisted_revision: Option<NonZeroU64>,
+    /// In the schedule's replica order, including a replica that has not reported progress.
+    pub replicas: Vec<WasmReplicaProgress>,
+}
+
+impl WasmStateProgress {
+    /// The progress of a unit `scheduled` gives its replicas, before any branch is counted.
+    fn of_unit(scheduled: &ScheduledUnit) -> Self {
+        Self {
+            published_revision: None,
+            persisted_revision: None,
+            replicas: WasmReplicaProgress::unreported(scheduled),
+        }
+    }
+
+    fn include(&mut self, checkpoint: &WasmCheckpointState) {
+        self.published_revision = self.published_revision.max(checkpoint.published_revision);
+        self.persisted_revision = self.persisted_revision.max(checkpoint.persisted_revision);
+        for replica in &mut self.replicas {
+            for reported in &checkpoint.replicas {
+                if reported.node == replica.node {
+                    replica.replicated_revision = replica
+                        .replicated_revision
+                        .max(reported.replicated_revision);
                 }
             }
-            WasmCheckpointStage::ReplicaConfirmed => tally(&mut self.replica_confirmed),
-            WasmCheckpointStage::Failed => tally(&mut self.failed),
         }
+    }
+}
+
+impl WasmReplicaProgress {
+    /// The replicas `scheduled` assigns to its unit, none of which has reported anything.
+    pub fn unreported(scheduled: &ScheduledUnit) -> Vec<Self> {
+        let mut replicas = Vec::new();
+        for node in scheduled.replica_nodes() {
+            replicas.push(Self {
+                node: node.clone(),
+                replicated_revision: None,
+            });
+        }
+        replicas
     }
 }
 
@@ -272,9 +321,9 @@ pub struct WasmGuestStateSection {
     pub rows: usize,
 }
 
-/// The lifecycle stage of the scratch instance at which a render of a committed checkpoint
-/// failed: everything before the guest's initialization is its instantiation, and a description
-/// the host refuses, or a render the read's deadline ended, is its state description.
+/// The lifecycle stage of the scratch instance at which a render of a branch's newest save failed:
+/// everything before the guest's initialization is its instantiation, and a description the host
+/// refuses, or a render the read's deadline ended, is its state description.
 #[derive(
     Debug,
     Clone,
@@ -299,7 +348,7 @@ pub enum WasmGuestStateRenderStage {
     StateDescription,
 }
 
-/// What rendering one branch's committed checkpoint on a scratch instance produced.
+/// What rendering one branch's newest save on a scratch instance produced.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -316,23 +365,23 @@ pub enum WasmGuestStateRender {
     },
 }
 
-/// The guest's own description of one branch's committed checkpoint, rendered on a scratch
-/// instance restored from it, with the lifetime and revision the render restored.
+/// The guest's own description of one branch's newest save, rendered on a scratch instance restored
+/// from it, with the lifetime and revision the render restored.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
 pub struct WasmGuestStateDescription {
     pub generation: WasmStateGeneration,
-    /// The committed revision the render restored; absent while the lifetime has committed
-    /// nothing, when the render starts from an initialized instance.
+    /// The revision the render restored; absent while the lifetime has saved nothing, when the
+    /// render starts from an initialized instance.
     pub revision: Option<NonZeroU64>,
     pub render: WasmGuestStateRender,
 }
 
 /// One selected branch's guest-state facts: its checkpoint in the current lifetime, the recovery
-/// recorded for a refused lifetime, and what its guest described of the committed checkpoint. A
-/// branch is listed when it has a checkpoint or a recovery, and only an entry with a checkpoint
-/// carries a description.
+/// recorded for a refused lifetime, and what its guest described of its newest save. A branch is
+/// listed when it has a checkpoint or a recovery, and only an entry with a checkpoint carries a
+/// description.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
 )]
@@ -363,10 +412,19 @@ impl WasmBranchStateInspection {
 /// What the live guests of one execution unit's branches hold on the unit's owner: how many guests,
 /// and the bytes their linear memory and tables are charged together.
 #[derive(
-    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvSerialize,
+    RkyvDeserialize,
 )]
 pub struct WasmUnitGuests {
-    pub unit: Unit,
     pub guests: u64,
     pub bytes: u64,
 }
@@ -383,8 +441,21 @@ pub struct WasmUnitStateInspection {
     #[rkyv(with = crate::CountAsU64)]
     pub entries: usize,
     pub checkpoints: WasmCheckpointCounts,
+    pub progress: WasmStateProgress,
     pub recoveries: WasmRecoveryCounts,
     pub branches: Vec<WasmBranchStateInspection>,
+}
+
+/// What the description of a WASM processor prints of one execution unit, as the unit's owner
+/// reports it.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvSerialize, RkyvDeserialize,
+)]
+pub struct WasmUnitDescription {
+    pub unit: Unit,
+    /// The unit's lifetimes and its counts over all of its branches, without branch entries.
+    pub state: WasmUnitStateInspection,
+    pub guests: WasmUnitGuests,
 }
 
 /// One unit's page and whether selected entries remain after its last entry.
@@ -444,6 +515,7 @@ pub struct WasmUnitStateSelection {
     default_generation: WasmStateGeneration,
     reset: Option<WasmStateResetInspection>,
     checkpoints: WasmCheckpointCounts,
+    progress: WasmStateProgress,
     recoveries: WasmRecoveryCounts,
     entries: Vec<WasmBranchStateInspection>,
 }
@@ -477,22 +549,24 @@ impl WasmUnitStateSelection {
         )]
         let mut entries = BTreeMap::<WasmStateEntryKey, WasmBranchStateInspection>::new();
         let mut checkpoint_counts = WasmCheckpointCounts::default();
-        let mut reset_checkpoint_confirmed = false;
+        let mut progress = WasmStateProgress::of_unit(scheduled);
+        let mut reset_scope_saved = false;
         for checkpoint in checkpoints {
             let branch = checkpoint.branch.as_ref();
             if generations.of_branch(branch) != checkpoint.state.generation {
                 continue;
             }
             if let (Some(reset), Some(generation)) = (reset, reset_generation) {
-                reset_checkpoint_confirmed |= reset.scope() != &WasmStateResetScope::AllBranches
+                reset_scope_saved |= reset.scope() != &WasmStateResetScope::AllBranches
                     && reset.scope().contains(branch)
                     && checkpoint.state.generation == generation
-                    && checkpoint.state.stage == WasmCheckpointStage::ReplicaConfirmed;
+                    && checkpoint.state.published_revision.is_some();
             }
             if !selection.admits(checkpoint.branch.as_ref()) {
                 continue;
             }
             checkpoint_counts.count(&checkpoint.state);
+            progress.include(&checkpoint.state);
             entries.insert(
                 WasmStateEntryKey(checkpoint.branch),
                 WasmBranchStateInspection {
@@ -537,7 +611,7 @@ impl WasmUnitStateSelection {
             (Some(reset), Some(generation)) => {
                 let readiness = match reset.phase() {
                     WasmStateResetPhase::Ready => WasmStateResetReadiness::Ready,
-                    WasmStateResetPhase::Publishing if reset_checkpoint_confirmed => {
+                    WasmStateResetPhase::Publishing if reset_scope_saved => {
                         WasmStateResetReadiness::AwaitingUsableExecution
                     }
                     WasmStateResetPhase::Publishing => WasmStateResetReadiness::Resetting,
@@ -554,6 +628,7 @@ impl WasmUnitStateSelection {
             default_generation: generations.default_generation(),
             reset,
             checkpoints: checkpoint_counts,
+            progress,
             recoveries: recovery_counts,
             entries: entries.into_values().collect(),
         })
@@ -592,6 +667,7 @@ impl WasmUnitStateSelection {
                 reset: self.reset,
                 entries: total,
                 checkpoints: self.checkpoints,
+                progress: self.progress,
                 recoveries: self.recoveries,
                 branches: tail,
             },

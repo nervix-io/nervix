@@ -127,7 +127,7 @@ mod tests {
             // The sign-in this connection was opened with is still announced when it starts to
             // wait.
             credentials.sign_in("operator".to_string());
-            let mut waiting = Box::pin(follower.replaced("operator"));
+            let mut waiting = std::pin::pin!(follower.replaced("operator"));
             assert!(waiting.as_mut().now_or_never().is_none());
             credentials.sign_in("operator".to_string());
             assert!(waiting.as_mut().now_or_never().is_none());

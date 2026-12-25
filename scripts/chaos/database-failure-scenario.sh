@@ -15,7 +15,7 @@
 #
 # --fault node-volume fills the volume of the node database, where the state owner writes its
 # checkpoints, and observes durable progress through the stateful source's committed offset and the
-# WASM processor's committed checkpoint revisions. --fault consensus-volume fills the volume of the
+# WASM processor's persisted checkpoint revisions. --fault consensus-volume fills the volume of the
 # consensus database instead, commits control-plane changes so the node must append to its Raft
 # log, and observes durable progress through the node's own Raft log and applied indexes.
 
@@ -98,9 +98,10 @@ database_failure_container_ended() {
 
 # One observation of the stateful work's durable progress, read through HOST into PREFIX.*: the
 # stateful source's end, the stateful group's committed offset, the WASM processor's owner from the
-# schedule, and every branch checkpoint's committed and latest revision and stage. The owner answers
-# the checkpoint read itself, and an owner whose runtime no longer answers leaves the checkpoints
-# unknown rather than the observation missing. PREFIX.json holds the observation.
+# schedule, and the revision of every branch's newest save in the owner's memory and of the newest
+# one on its disk. The owner answers the checkpoint read itself, and an owner whose runtime no
+# longer answers leaves the checkpoints unknown rather than the observation missing. PREFIX.json
+# holds the observation.
 database_failure_node_progress() {
     local host="$1"
     local prefix="$2"
@@ -127,13 +128,14 @@ database_failure_node_progress() {
         --slurpfile wasm "${prefix}-wasm.json" --slurpfile owner "${prefix}-owner.json" '
         {observed_ms: $observed_ms, source_end: $source, committed_offset: $committed,
          owner: $owner[0].owner,
-         failed_checkpoints: (if $wasm[0] == null then null
-                              else [$wasm[0].units[].wasm.checkpoints.failed // 0 | tonumber] | add // 0 end),
+         checkpoints_awaiting_storage: (if $wasm[0] == null then null
+                                        else [$wasm[0].units[].wasm.checkpoints.awaiting_storage // 0 | tonumber]
+                                             | add // 0 end),
          checkpoints: (if $wasm[0] == null then null
                        else [$wasm[0].units[] | .wasm.branches[]
-                             | {branch: (.branch // null | tostring), stage: (.checkpoint.stage // null),
-                                committed_revision: (.checkpoint.committed_revision // null),
-                                latest_revision: (.checkpoint.latest_revision // null)}] end)}' >"${prefix}.json"
+                             | {branch: (.branch // null | tostring),
+                                published_revision: (.checkpoint.published_revision // null),
+                                persisted_revision: (.checkpoint.persisted_revision // null)}] end)}' >"${prefix}.json"
 }
 
 # One observation of Raft progress, read into PREFIX.*: the fault node's own log and applied

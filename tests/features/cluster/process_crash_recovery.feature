@@ -83,6 +83,108 @@ Feature: Real process crash recovery
     When the server process receives SIGTERM
     Then the server process exits with status 0
 
+  # The guest counts the batches of its branch and answers only the even-numbered ones. The third
+  # message of each branch is on disk long before the crash, so the fourth one is answered only by a
+  # branch that continues from it. Without a replica, the periodic write is all a crash leaves.
+  Scenario: SIGKILL continues each WASM branch from its last periodic write
+    Given Postgres is running
+    And a nervix-server process is started with state snapshot interval "50ms"
+    And a state-counting WASM processor fixture resource directory "wasm_processor" exists
+    And Postgres table "process_guest_{{test_id}}" exists
+    When these Plexus commands are executed on the server process
+      """
+      CREATE UNPACED DOMAIN {{domain}};
+      CREATE RESOURCE counting_guest;
+      UPLOAD RESOURCE counting_guest VERSION '{{wasm_processor}}';
+      CREATE SCHEMA counted_input_event ( tenant STRING, sequence I64 );
+      CREATE SCHEMA counted_output_event ( tenant STRING OPTIONAL, note STRING OPTIONAL );
+      CREATE WIRE JSON SCHEMA counted_input_wire MODE STRICT ( tenant string, sequence integer );
+      CREATE WIRE JSON CODEC counted_input_codec FROM WIRE SCHEMA counted_input_wire TO SCHEMA counted_input_event;
+      CREATE SCHEMA counted_tenant ( tenant STRING );
+      CREATE PARAMETRIZER by_counted_tenant SCHEMA counted_tenant TTL 5m MAX BRANCHES 1024 EVICT LRU;
+      CREATE RELAY counted_input_events SCHEMA counted_input_event PARAMETRIZED BY by_counted_tenant;
+      CREATE RELAY counted_events SCHEMA counted_output_event PARAMETRIZED BY by_counted_tenant;
+      CREATE VHOST counted_edge guest-crash-{{test_id}}.example.com;
+      CREATE HTTP ENDPOINT counted_ingress ON counted_edge PATH '/events';
+      CREATE HTTP ENDPOINT INGESTOR counted_source
+        FROM counted_ingress MODE NO ACK
+        ON QUIESCE BUFFER MAX SIZE 1MiB RESPOND IMMEDIATE DECODE USING counted_input_codec
+        TO counted_input_events INHERIT ALL PARAMETRIZED BY by_counted_tenant
+        SET tenant = message.tenant
+        FLUSH IMMEDIATE;
+      CREATE WASM PROCESSOR counting_guest FROM counted_input_events
+        USING RESOURCE counting_guest VERSION 1
+        FILE 'processors/filter_even.wasm'
+        MAX FUEL 1000000000
+        MAX MEMORY 64MiB
+        MAX TABLE ELEMENTS 4096
+        PARAMETRIZED BY by_counted_tenant
+        TO counted_events
+        SET tenant = branch.tenant,
+            note = coalesce(note, "even");
+      CREATE POSTGRES CLIENT counted_postgres
+        POOL SIZE MIN 1 MAX 4
+        CONFIG {
+          'addr' = '{{postgres_addr}}'
+        };
+      CREATE POSTGRES TABLE EMITTER counted_output FROM counted_events
+        TO counted_postgres TABLE 'process_guest_{{test_id}}'
+        MODE ACK RETRY POLICY BACKOFF 100ms MAX 5s VALUES {
+          "postgres_user_id" = 1,
+          "postgres_now" = CAST::< STRING >(NOW()),
+          "postgres_action" = concat(input.tenant, ':', input.note)
+        } BATCH MAX MESSAGES 64 MAX SIZE 1MiB
+        FLUSH IMMEDIATE;
+      START;
+      """
+    And http payload is posted to the server process with host "guest-crash-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":1}
+      """
+    And http payload is posted to the server process with host "guest-crash-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":1}
+      """
+    And http payload is posted to the server process with host "guest-crash-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":2}
+      """
+    And http payload is posted to the server process with host "guest-crash-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":2}
+      """
+    Then the Postgres table eventually contains a row
+      """
+      {"postgres_user_id":1,"postgres_action":"alpha:even"}
+      """
+    And the Postgres table eventually contains a row
+      """
+      {"postgres_user_id":1,"postgres_action":"beta:even"}
+      """
+    When http payload is posted to the server process with host "guest-crash-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":3}
+      """
+    And http payload is posted to the server process with host "guest-crash-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":3}
+      """
+    And physical time passes for "3s"
+    And the server process receives SIGKILL
+    Then the server process is terminated by SIGKILL within "10s" of the last signal
+    When the server process is restarted from its existing database
+    And the server process eventually accepts http payload with host "guest-crash-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"alpha","sequence":4}
+      """
+    And http payload is posted to the server process with host "guest-crash-{{test_id}}.example.com" path "/events"
+      """
+      {"tenant":"beta","sequence":4}
+      """
+    Then the Postgres table eventually contains exactly 4 rows
+    When the server process receives SIGTERM
+    Then the server process exits with status 0
+
   Scenario: SIGKILL restores every open window of a window processor that restarts beside other processors
     Given Postgres is running
     And a nervix-server process is started with state snapshot interval "50ms"

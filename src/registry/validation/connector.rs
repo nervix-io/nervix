@@ -23,8 +23,8 @@ use nervix_models::{
     CreateEmitter, CreateIngestor, CreateSchema, CreateSignalingProtocol, DomainName,
     EmitterEntity, EmitterEntityModel, EmitterEnvelope, EndpointName, EnvelopeClauseForm,
     EnvelopeClauseKind, EnvelopeValueType, Expression, FieldName, FieldScope,
-    HTTP_BODY_CODE_CLAUSE, HTTP_BODY_CONDITION_CLAUSE, HttpBodyMode, HttpEmitter, HttpMethod,
-    HttpOrigin, HttpRequestIngestor, HttpResponseReader, HttpResponseRules,
+    HTTP_BODY_CODE_CLAUSE, HTTP_BODY_CONDITION_CLAUSE, HostnameOwners, HttpBodyMode, HttpEmitter,
+    HttpMethod, HttpOrigin, HttpRequestIngestor, HttpResponseReader, HttpResponseRules,
     IcebergCatalogProperties, IcebergStorageBackend, IcebergTableEmitter, IngestTimestampSource,
     IngestorEntity, IngestorInput, IngestorMetadataType, LiteralHeaderWrite, Model, ModelIndex,
     ModelKind, ModelName, NodeRef, OtelEmitter, OtelMappings, OtelMetricKind, OtelMetricsEmitter,
@@ -2250,6 +2250,32 @@ pub(in crate::registry) fn validate_vhost_hostnames(
     }
 
     Ok(())
+}
+
+/// Refuses a vhost of `domain` that claims a hostname a vhost of another domain serves, in any
+/// letter case. A hostname the domain served in `before` is no claim, so a change that leaves a
+/// hostname where it was keeps it. The first claim is reported: the vhosts in name order, and each
+/// one's hostnames as it writes them.
+pub(in crate::registry) fn validate_vhost_hostname_claims(
+    domain: &DomainName,
+    before: &ModelIndex,
+    after: &ModelIndex,
+    owners: &HostnameOwners,
+) -> Result<(), Report<RegistryError>> {
+    let claim = owners.first_claim(
+        nervix_models::vhosts_among(before.models()),
+        nervix_models::vhosts_among(after.models()),
+    );
+    let Some(claim) = claim else {
+        return Ok(());
+    };
+    Err(Report::new(RegistryError::HostnameServedByAnotherDomain {
+        domain: domain.clone(),
+        vhost: claim.vhost,
+        hostname: claim.hostname,
+        owner_domain: claim.owner.domain,
+        owner_vhost: claim.owner.vhost,
+    }))
 }
 
 pub(in crate::registry) fn validate_endpoint_paths(

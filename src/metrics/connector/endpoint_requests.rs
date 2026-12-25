@@ -497,7 +497,7 @@ mod tests {
             "an ingestor that reads no endpoint describes no request lines"
         );
 
-        metrics.remove_ingestor_metrics(&domain, &http, Some(&node));
+        metrics.remove_ingestor_metrics(&domain, &http, Some(&node), &BTreeMap::new());
         let children = gathered(&metrics);
         assert_eq!(
             children.len(),

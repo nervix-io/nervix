@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //! - **Owns.** The shared domain text a feature saves once, the instants a scenario measures
 //!   deduplicator expiry from, the posts that wait for a restored endpoint or a key's expiry, and
-//!   the slow storage a scenario gives a window's branches or a materialized relay as they stop.
+//!   the slow storage a scenario gives a window's or a guest's branches or a materialized relay as
+//!   they stop.
 //! - **Depends on.** The scenario world's placeholders, the cluster's HTTP publishing, and the
 //!   active session's relay subscriptions.
 //! - **Must not know.** How the server archives, installs or restores branch-local state.
@@ -43,18 +44,47 @@ fn given_stopping_window_branches_write_slowly(
     processor: String,
     delay: String,
 ) {
-    let delay = parse_duration_text(&delay).expect("step duration must be a valid duration");
-    let processor = expand_placeholders(world, &processor);
+    delay_stopped_branch_writes(
+        world,
+        nervix_models::ModelKind::WindowProcessor,
+        &processor,
+        &delay,
+    );
+}
+
+/// Each branch of the WASM processor writes its guest's newest save only once this long after its
+/// branch stopped, as storage slow to take a large save would.
+#[given(
+    expr = "every branch of WASM processor {string} takes {string} to write its state as it stops"
+)]
+fn given_stopping_wasm_branches_write_slowly(
+    world: &mut ScenarioWorld,
+    processor: String,
+    delay: String,
+) {
+    delay_stopped_branch_writes(
+        world,
+        nervix_models::ModelKind::WasmProcessor,
+        &processor,
+        &delay,
+    );
+}
+
+/// Holds back the last write every branch of `processor` makes as it stops for `delay`.
+fn delay_stopped_branch_writes(
+    world: &ScenarioWorld,
+    kind: nervix_models::ModelKind,
+    processor: &str,
+    delay: &str,
+) {
+    let delay = parse_duration_text(delay).expect("step duration must be a valid duration");
+    let processor = expand_placeholders(world, processor);
     let domain = nervix_models::DomainName::try_from(world.domain.as_str())
         .assured("the scenario domain is an identifier-shaped name");
     let processor = nervix_models::ModelName::try_from(processor.as_str())
-        .assured("the window processor is an identifier-shaped name");
+        .assured("the processor is an identifier-shaped name");
     world.fault_injection.delay_stopped_state_writes(
-        nervix_models::DomainNodeRef::node_in(
-            domain,
-            nervix_models::ModelKind::WindowProcessor,
-            processor,
-        ),
+        nervix_models::DomainNodeRef::node_in(domain, kind, processor),
         delay,
     );
 }

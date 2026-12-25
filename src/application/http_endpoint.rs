@@ -22,7 +22,7 @@ use hyper::{
     Method, Request as HyperRequest, Response as HyperResponse, StatusCode,
     body::{Bytes, Incoming as HyperIncoming},
     header::{
-        CONNECTION, HOST, RETRY_AFTER, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY,
+        ALLOW, CONNECTION, HOST, RETRY_AFTER, SEC_WEBSOCKET_ACCEPT, SEC_WEBSOCKET_KEY,
         SEC_WEBSOCKET_VERSION, UPGRADE,
     },
     upgrade,
@@ -158,6 +158,34 @@ pub(in crate::application) fn text_response(
     body: impl Into<Bytes>,
 ) -> HyperResponse<Full<Bytes>> {
     response_with_bytes(status, body, "text/plain; charset=utf-8")
+}
+
+fn prometheus_exposition_response(
+    method: &Method,
+    registry: &prometheus::Registry,
+) -> HyperResponse<EndpointResponseBody> {
+    if method != Method::GET {
+        let mut response = response_with_status(StatusCode::METHOD_NOT_ALLOWED);
+        response
+            .headers_mut()
+            .insert(ALLOW, hyper::header::HeaderValue::from_static("GET"));
+        return response.map(Either::Left);
+    }
+
+    let families = registry.gather();
+    let body = match prometheus::TextEncoder::new().encode_to_string(&families) {
+        Ok(body) => body,
+        Err(error) => {
+            warn!(%error, "failed to encode Prometheus endpoint exposition");
+            return response_with_status(StatusCode::INTERNAL_SERVER_ERROR).map(Either::Left);
+        }
+    };
+    response_with_bytes(
+        StatusCode::OK,
+        body,
+        "text/plain; version=0.0.4; charset=utf-8",
+    )
+    .map(Either::Right)
 }
 
 fn header_contains_token(value: &hyper::header::HeaderValue, expected: &str) -> bool {
@@ -650,7 +678,8 @@ async fn dispatch_http_request(
             return Ok(endpoint_rejection_response(None).map(Either::Left));
         }
     };
-    if route.endpoint_type() == EndpointType::Websockets {
+    let endpoint_type = route.endpoint_type();
+    if endpoint_type == EndpointType::Websockets {
         if !is_websocket_upgrade_request(&request) {
             return Ok(response_with_status(StatusCode::UPGRADE_REQUIRED).map(Either::Left));
         }
@@ -704,7 +733,7 @@ async fn dispatch_http_request(
         return Ok(response.map(Either::Left));
     }
 
-    if route.endpoint_type() == EndpointType::Http {
+    if endpoint_type == EndpointType::Http {
         if request.method() != Method::POST {
             return Ok(response_with_status(StatusCode::METHOD_NOT_ALLOWED).map(Either::Left));
         }
@@ -765,6 +794,10 @@ async fn dispatch_http_request(
         ));
         let outcome = answers.owe_until_ready(dispatch).await;
         return Ok(endpoint_dispatch_response(outcome));
+    }
+
+    if let Some(registry) = route.prometheus_registry() {
+        return Ok(prometheus_exposition_response(request.method(), registry));
     }
 
     Ok(response_with_status(StatusCode::NOT_FOUND).map(Either::Left))

@@ -1,39 +1,39 @@
 #!/usr/bin/env bash
 # Sourced by run-baseline.sh after the external cluster and the baseline graph are ready. Owns the
-# slow-replica scenario: a WASM guest keeps a row it has not decided about while the checkpoint that
-# ends its callback waits for a replica that cannot store it. The baseline path keeps its own
-# traffic and exact ledger in its domain.
+# slow-replica scenario: a WASM guest keeps a row it has not decided about and lets it go while the
+# replica of its state cannot store a copy. The baseline path keeps its own traffic and exact ledger
+# in its domain.
 #
 # The domain chaos_slow_replica installs fixtures/slow-replica.plexus: an acknowledged Kafka source
 # with an ACK TIMEOUT of 15 seconds, a relay, a WASM processor and an acknowledged Kafka emitter. Its
 # placement rules put every part on node-1 and the one replica of the processor's state on node-3.
 # The guest (fixtures/wasm/processors/row-holder.wat) decides nothing about a row in the callback
 # that hands it the row. It keeps the row and lets it go in a timeout callback 200 milliseconds
-# later, and that callback runs only once the checkpoint of the first one is complete.
+# later. Each of the two callbacks ends with a save of the guest, and none waits for a copy of it.
 #
 # Every node's database, where a replica stores the checkpoints it receives, lies on a filesystem of
 # its own (compose.slow-replica.yaml). Once each of the two branches delivered its first row, the run
 # freezes node-3's (storage-faults.sh). The process of node-3 is not touched: it stays a member of
 # the cluster and answers every request, but nothing it receives reaches its database. Each branch's
-# second row then waits in the guest, for three times the source's ACK TIMEOUT, until the run thaws
-# the database and sends the rest. The run sends one row for each branch while the database is
-# frozen, so every row that waits is one the guest holds.
+# second row must then arrive like the first. The database stays frozen for three times the source's
+# ACK TIMEOUT. The run then thaws it and sends the rest. It sends one row for each branch while the
+# database is frozen, so a guest holds every row it could wait for.
 #
 # node-3 only keeps copies: before the freeze the run moves the baseline's emitter off it. A node
 # saves the state of what it runs from the threads that serve its network, so one that runs a part
 # of a graph falls silent while its database hangs, and the cluster loses it. That is another defect
 # than the one this scenario judges: https://app.clickup.com/t/1k5v1m7989v
 #
-# A replica that is slow to store costs time only. An image that reports only the rows a guest has
-# decided about leaves the held ones silent: the source takes them for lost and sends them again,
-# and the guest counts and delivers each row once for every time it was sent.
+# A replica that is slow to store costs nothing but the age of its copy. A processor that waited for
+# it would keep its guest from letting the held rows go: they would not arrive during the freeze, and
+# a source nobody tells about them would send them again.
 #
 # The verdict is strict (verify-strict-delivery.sh) over the one result each accepted record makes
 # (slow-replica-expected.jq): each result exactly once with its row's place in its branch, no
 # duplicate of any kind, no missing, changed or other record and no increase of a negative-outcome
 # counter. A failing verdict names its symptoms in results/symptoms.json, which an expected failure
-# (--expect-failure) matches. A run judges nothing unless both checkpoints waited for the frozen
-# replica for the whole hold and every node stayed a member meanwhile.
+# (--expect-failure) matches. A run judges nothing unless the replica took no copy during the whole
+# hold, both branches were ahead of it, and every node stayed a member meanwhile.
 
 # shellcheck source=recovery-scenario.sh
 source "${script_dir}/recovery-scenario.sh"
@@ -60,11 +60,11 @@ slow_replica_records=24
 slow_replica_branches=2
 slow_replica_warm_records=2
 slow_replica_held_records=2
-# The source's ACK TIMEOUT and how long the checkpoints wait, in seconds.
+# The source's ACK TIMEOUT and how long the replica's database stays frozen, in seconds.
 slow_replica_ack_timeout=15
 slow_replica_hold=45
-# How long, in seconds, a row may take to arrive while nothing is frozen, a checkpoint to show the
-# state the run waits for, and the source and the output to settle after the thaw.
+# How long, in seconds, a row may take to arrive, a checkpoint to show the state the run waits for,
+# and the source and the output to settle after the thaw.
 slow_replica_delivery_bound=90
 slow_replica_checkpoint_bound=60
 slow_replica_settle_bound=180
@@ -174,9 +174,9 @@ slow_replica_delivered() {
     ((end >= count))
 }
 
-# Reads what the processor's owner says about the checkpoint of every branch into PREFIX.json, as
-# [{stage, latest_revision, committed_revision, required_replicas, confirmed_replicas}]. Fails unless
-# the answer lists every branch.
+# Reads what the processor's owner says about the saves of every branch into PREFIX.json, as
+# [{published, replicated}]: the revision of the branch's newest save and the one its replica holds,
+# null for none. Fails unless the answer lists every branch with its one replica.
 slow_replica_checkpoints() {
     local prefix="$1"
     slow_replica_cli "SHOW WASM PROCESSOR ${slow_replica_processor} STATE FORMAT JSONL;" "${prefix}.stderr" \
@@ -185,52 +185,47 @@ slow_replica_checkpoints() {
         | jq -cs -L "${script_dir}" 'include "wasm-state-records"; wasm_state_page' >"${prefix}-page.json" \
         || return 1
     jq -e '.outcome == "page" and .continuation == null' "${prefix}-page.json" >/dev/null || return 1
-    jq -c '[.units[].wasm.branches[].checkpoint | select(. != null)
-            | {stage, latest_revision, committed_revision, required_replicas, confirmed_replicas}]' \
+    jq -c '[.units[].wasm.branches[].checkpoint | select(. != null and (.replicas | length) == 1)
+            | {published: .published_revision, replicated: .replicas[0].replicated_revision}]' \
         "${prefix}-page.json" >"${prefix}.json"
     jq -e --argjson branches "${slow_replica_branches}" 'length == $branches' "${prefix}.json" >/dev/null
 }
 
-# True when the checkpoints in FILE are all complete: each branch's latest is stored by its replica.
+# True when the replica holds the newest save of every branch in FILE.
 slow_replica_complete() {
-    jq -e 'length > 0 and all(.[]; .stage == "replica_confirmed" and .committed_revision == .latest_revision
-                                   and .required_replicas == 1 and .confirmed_replicas == 1)' \
-        "$1" >/dev/null
+    jq -e 'length > 0 and all(.[]; .published != null and .replicated == .published)' "$1" >/dev/null
 }
 
-# True when the checkpoints in FILE all wait for the replica: the owner stored each, and the replica
-# has not confirmed it.
-slow_replica_waiting() {
-    jq -e 'length > 0 and all(.[]; .stage == "locally_durable" and .latest_revision > (.committed_revision // 0)
-                                   and .required_replicas == 1 and (.confirmed_replicas // 0) == 0)' \
-        "$1" >/dev/null
+# True when every branch in FILE is ahead of its replica.
+slow_replica_behind() {
+    jq -e 'length > 0 and all(.[]; .published != null and (.replicated // 0) < .published)' "$1" >/dev/null
 }
 
 slow_replica_checkpoints_complete() {
     slow_replica_checkpoints "$1" && slow_replica_complete "$1.json"
 }
 
-slow_replica_checkpoints_waiting() {
-    slow_replica_checkpoints "$1" && slow_replica_waiting "$1.json"
+slow_replica_checkpoints_behind() {
+    slow_replica_checkpoints "$1" && slow_replica_behind "$1.json"
 }
 
-# Appends one look at the hold to CASE_DIR/held.ndjson: whether both checkpoints wait for the
-# replica and at which revisions, how many records the output holds, and which offset the source
-# confirmed.
+# Appends one look at the hold to CASE_DIR/held.ndjson: whether both branches are ahead of the
+# replica and which revisions it holds, how many records the output holds, and which offset the
+# source confirmed.
 slow_replica_observe_hold() {
     local case_dir="$1"
-    local waiting=false
+    local behind=false
     local output committed
     slow_replica_checkpoints "${case_dir}/checkpoints-held" || return 1
-    if slow_replica_waiting "${case_dir}/checkpoints-held.json"; then
-        waiting=true
+    if slow_replica_behind "${case_dir}/checkpoints-held.json"; then
+        behind=true
     fi
     output="$(topic_end_offset "${slow_replica_output}")" || return 1
     committed="$(burst_load_committed "${slow_replica_group}" "${slow_replica_input}")" || return 1
-    jq -c --argjson at_ms "$(epoch_ms)" --argjson waiting "${waiting}" --argjson output "${output}" \
+    jq -c --argjson at_ms "$(epoch_ms)" --argjson behind "${behind}" --argjson output "${output}" \
         --argjson committed "${committed}" \
-        '{at_ms: $at_ms, waiting: $waiting, revisions: map(.latest_revision), output_end: $output,
-          committed: $committed}' \
+        '{at_ms: $at_ms, behind: $behind, published: map(.published), replicated: map(.replicated),
+          output_end: $output, committed: $committed}' \
         "${case_dir}/checkpoints-held.json" >>"${case_dir}/held.ndjson"
 }
 
@@ -287,30 +282,30 @@ slow_replica_settled() {
 }
 
 # Summarizes in CASE_DIR/exercise.json what the run did to the replica: the placement before and
-# after, how long every look at the hold found both checkpoints waiting at the same revisions with
-# nothing delivered, and whether every node stayed a member.
+# after, how long every look at the hold found both branches ahead of a replica that took no copy, and
+# whether every node stayed a member.
 slow_replica_exercise() {
     local case_dir="$1"
     local members_proven="$2"
     jq -s --slurpfile before "${case_dir}/placement-before.json" \
         --slurpfile after "${case_dir}/placement-after.json" \
         --argjson ack_timeout "${slow_replica_ack_timeout}" --argjson hold "${slow_replica_hold}" \
-        --argjson warm "${slow_replica_warm_records}" --argjson members "${members_proven}" '
+        --argjson members "${members_proven}" '
         {owner: $before[0].owners[0], replica: $before[0].replica,
          placement_unchanged: ($before[0].owners == $after[0].owners and $before[0].replica == $after[0].replica),
          ack_timeout_seconds: $ack_timeout, required_hold_seconds: $hold,
          looks: length, held_ms: (if length > 1 then .[-1].at_ms - .[0].at_ms else 0 end),
-         always_waiting: (length > 0 and all(.[]; .waiting)),
-         same_revisions: ((map(.revisions) | unique | length) == 1),
-         nothing_delivered: (length > 0 and all(.[]; .output_end == $warm)),
+         always_behind: (length > 0 and all(.[]; .behind)),
+         replica_stood_still: ((map(.replicated) | unique | length) == 1),
          all_nodes_stayed_members: $members}' \
         "${case_dir}/held.ndjson" >"${case_dir}/exercise.json"
 }
 
-# True when the run held both checkpoints as long as it means to, with every node a member and
-# nothing moved. An unproven freeze or thaw has ended the run before this.
+# True when the replica took no copy for as long as the run means to keep it from one, with both
+# branches ahead of it, every node a member and nothing moved. An unproven freeze or thaw has ended the
+# run before this.
 slow_replica_exercised() {
-    jq -e '.placement_unchanged and .always_waiting and .same_revisions and .nothing_delivered
+    jq -e '.placement_unchanged and .always_behind and .replica_stood_still
            and .held_ms >= .required_hold_seconds * 1000
            and .required_hold_seconds > .ack_timeout_seconds
            and .all_nodes_stayed_members' \
@@ -378,9 +373,9 @@ run_slow_replica() {
     wait_for "the whole graph on ${slow_replica_owner} and its replica on ${slow_replica_keeper}" 60 \
         slow_replica_placed "${case_dir}" before \
         || recovery_fail product 'the graph or its replica is not where its placement rules put it; see slow-replica/placement-before.json'
-    wait_for 'every checkpoint complete' "${slow_replica_checkpoint_bound}" \
+    wait_for 'a copy of every newest save on the replica' "${slow_replica_checkpoint_bound}" \
         slow_replica_checkpoints_complete "${case_dir}/checkpoints-before" \
-        || recovery_fail product 'the checkpoints did not complete before the freeze; see slow-replica/checkpoints-before-page.json'
+        || recovery_fail product 'the replica did not hold the newest saves before the freeze; see slow-replica/checkpoints-before-page.json'
     local keeper_host="nervix-${slow_replica_keeper##*-}"
     slow_replica_counters "${case_dir}" before
 
@@ -389,18 +384,23 @@ run_slow_replica() {
     slow_replica_storage "${case_dir}" freeze "${keeper_host}" \
         || recovery_fail injection "the database of ${slow_replica_keeper} was not proven frozen; see slow-replica/storage-freeze.txt"
 
-    phase 'slow replica: one row of each branch waits in the guest'
+    phase 'slow replica: one row of each branch while its replica stores nothing'
     slow_replica_produce $((slow_replica_warm_records + 1)) $((slow_replica_warm_records + slow_replica_held_records))
-    wait_for 'both checkpoints waiting for the replica' "${slow_replica_checkpoint_bound}" \
-        slow_replica_checkpoints_waiting "${case_dir}/checkpoints-first" \
-        || recovery_fail injection "the checkpoints did not wait for the frozen ${slow_replica_keeper}; see slow-replica/checkpoints-first-page.json"
+    failure_category=product
+    wait_for 'the held row of each branch delivered' "${slow_replica_delivery_bound}" \
+        slow_replica_delivered $((slow_replica_warm_records + slow_replica_held_records)) \
+        || recovery_fail product "the held rows did not arrive within ${slow_replica_delivery_bound}s while ${slow_replica_keeper} stored nothing"
+    failure_category=injection
+    wait_for 'both branches ahead of the replica' "${slow_replica_checkpoint_bound}" \
+        slow_replica_checkpoints_behind "${case_dir}/checkpoints-first" \
+        || recovery_fail injection "the frozen ${slow_replica_keeper} still took copies; see slow-replica/checkpoints-first-page.json"
     failure_category=observation
     : >"${case_dir}/held.ndjson"
     local held_ms=0
     while ((held_ms < slow_replica_hold * 1000)); do
         ((held_ms == 0)) || sleep 5
-        wait_for 'a look at the held checkpoints' 30 slow_replica_observe_hold "${case_dir}" \
-            || recovery_fail observation 'the held checkpoints could not be read'
+        wait_for 'a look at the branches and their replica' 30 slow_replica_observe_hold "${case_dir}" \
+            || recovery_fail observation 'the saves of the branches could not be read'
         held_ms="$(jq -s '.[-1].at_ms - .[0].at_ms' "${case_dir}/held.ndjson")"
     done
     local members_proven=false
@@ -427,7 +427,7 @@ run_slow_replica() {
     check_support_containers
     slow_replica_exercise "${case_dir}" "${members_proven}"
     slow_replica_exercised "${case_dir}" \
-        || recovery_fail observation 'the run did not hold both checkpoints as it means to, so it judges nothing; see slow-replica/exercise.json'
+        || recovery_fail observation 'the run did not keep the replica from its copies as it means to, so it judges nothing; see slow-replica/exercise.json'
 
     failure_category=product
     slow_replica_verify "${case_dir}"

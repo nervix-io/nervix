@@ -214,7 +214,20 @@ state, its inferencer's declared state and its materialized row. A direct materi
 claims every row the partitions of the previous count hold for it as soon as it starts, since a row
 is read far more often than it is written. A record that a `REQUIRED WAIT` dependency held in the old partition
 when the key moved is refused, and its source sends it again to the key's new partition. A key that
-never reappears expires by the branch's TTL, and everything a partition holds for it leaves with it. A materialized read of a
+never reappears expires by the branch's TTL, and everything a partition holds for it leaves with it.
+
+A key can stay in use although none of its records reaches one of its processors, for example
+because a filter in front of that processor drops them all. Such a key does not expire, so its old
+partition hands it over without waiting for a record. It does so once the keys nobody uses had the
+time to expire: one `TTL` after the change plus up to two branch expiration scans. Say `by_tenant`
+goes from 4 to 8 partitions with `TTL 10s`, and `acme` sends only records the filter drops. About
+ten seconds later `acme`'s deduplicator keys move to its new partition, and the change can end. The
+next `acme` record that passes the filter finds them there. The old partitions on one node hand over
+one key of the domain at a time, and a key whose record already waits does not queue behind them.
+With an inherited count nobody knows a key's new partition before a record shows it, so there the
+key is handed over from the first scan after such a record on, without the wait for the `TTL`.
+
+A materialized read of a
 key that may still lie in its old partition reads the old partition when the new one has no row, so
 `REQUIRED SKIP` and defaults apply only to a row that exists in neither. The rows a reorderer holds
 do not move with their key: the change cuts them, as [Held Rows When A Node Is
@@ -311,8 +324,10 @@ parametrizer 'by_tenant' in domain 'payments' is still moving keys placed under 
 Each node also reports its own part: `nervix_parametrizer_partition_epoch`,
 `nervix_parametrizer_partition_keys_pending` and `nervix_parametrizer_partition_keys_claimed_total`,
 described in [Metrics And Observability](metrics-and-observability.md). A backup cut while keys move
-restores every key into the partition the restored count places it in, and the restored parametrizer
-begins its first partition epoch with no keys pending.
+restores every key it holds into the partition the restored count places it in, and the restored
+parametrizer begins its first partition epoch with no keys pending. Such a backup taken `WITHOUT
+PAUSE` [can miss a key](backup-and-restore-architecture.md#guarantees-and-limits) that is on its way
+between two nodes.
 
 The parametrizer's own partitions hold the lifetime of every branch, which moves with its key, so
 every count change begins a transition. When none of its entities keeps state per key, no

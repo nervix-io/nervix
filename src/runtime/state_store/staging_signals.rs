@@ -2,8 +2,8 @@
 //!
 //! Layer: engines and infrastructure.
 //! - **Owns.** The announcement that something in the store may have become reclaimable, the
-//!   chunk sets whose last hold was released since the maintenance last took them, and whether a
-//!   whole sweep is owed.
+//!   chunk sets whose last hold was released or whose header was purged since the maintenance last
+//!   took them, and whether a whole sweep is owed.
 //! - **Depends on.** Governed watch channels and thread-blocking locks.
 //! - **Must not know.** Consensus retention, memory admission or how the maintenance waits.
 
@@ -25,7 +25,8 @@ use nervix_primitives::sync::{blocking::Mutex, watch};
 pub(crate) struct RestoreStagingWork {
     /// A restore staged or published state since the last round, so a whole sweep is owed.
     pub(crate) sweep: bool,
-    /// The chunk sets whose last hold was released since the last round.
+    /// The chunk sets whose last hold was released, whose write was cut short or whose header a
+    /// purge removed, since the last round.
     pub(crate) released: BTreeSet<Vec<u8>>,
 }
 
@@ -37,11 +38,12 @@ pub(crate) struct RestoreStagingWork {
     nervix_lint,
     nervix::context(
         bounded,
-        reason = "a restore publication or staging, a released copy hold and a header switch \
-                  record what they made reclaimable, and the maintenance round takes it",
+        reason = "a restore publication or staging, a released copy hold, a purge and a header \
+                  switch record what they made reclaimable, and the maintenance round takes it",
         key = "one node's state store",
         bound = "one guard for one record or take; the released set holds at most the chunk sets \
-                 whose holds were released between two rounds, each of which a hold registered"
+                 whose holds were released, whose writes were cut short or whose headers a purge \
+                 removed between two rounds"
     )
 )]
 pub(in crate::runtime) struct RestoreStagingSignals {
@@ -70,10 +72,20 @@ impl RestoreStagingSignals {
         self.announce();
     }
 
-    /// The last hold on the chunk set at `address` was released: unless a header selects it, it
-    /// is reclaimable.
+    /// The last hold on the chunk set at `address` was released, or its write was cut short:
+    /// unless a header selects it, it is reclaimable.
     pub(in crate::runtime) fn copy_released(&self, address: Vec<u8>) {
         self.recorded.lock().released.insert(address);
+        self.announce();
+    }
+
+    /// A purge removed the headers that selected the chunk sets at `addresses`: unless something
+    /// still holds one, it is reclaimable.
+    pub(in crate::runtime) fn headers_purged(&self, addresses: Vec<Vec<u8>>) {
+        if addresses.is_empty() {
+            return;
+        }
+        self.recorded.lock().released.extend(addresses);
         self.announce();
     }
 

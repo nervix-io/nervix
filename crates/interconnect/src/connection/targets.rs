@@ -1,9 +1,9 @@
 //! Outbound peer target registration and exact retirement.
 //!
 //! Layer: engines and infrastructure.
-//! - **Owns.** Endpoint selection, the target of every peer the transport dials, the nodes whose
-//!   target is kept although membership does not hold them live, and retirement of target-owned pool
-//!   slots.
+//! - **Owns.** Endpoint selection, the target of every peer the transport dials and the address
+//!   announced for it, the nodes whose target is kept although membership does not hold them live,
+//!   and retirement of target-owned pool slots.
 //! - **Depends on.** The transport owner, vocabulary identities and primitive publications.
 //! - **Must not know.** Runtime graphs, scheduling or connector behavior.
 
@@ -14,6 +14,8 @@
         reason = "owns the engines and infrastructure boundary declared above"
     )
 )]
+
+use nervix_models::ClusterNodeIdentity;
 
 use super::*;
 use crate::Transport;
@@ -171,6 +173,35 @@ impl TransportState {
             // The node is heard from again, so a delay its silence stretched is not waited out.
             outbound.redial();
         }
+    }
+
+    /// Takes `target`'s address as the one `node_id` announced for itself.
+    pub(crate) fn note_announced_address(&self, node_id: &ClusterNodeName, target: &PeerTarget) {
+        if let Some(registered) = self.registered_at(node_id, &target.endpoint()) {
+            registered.pool.announcement.announce(target.addr);
+        }
+    }
+
+    /// Takes `target`'s address as the one gossip lists `run` at.
+    pub(crate) fn note_reported_address(&self, run: &ClusterNodeIdentity, target: &PeerTarget) {
+        if let Some(registered) = self.registered_at(run.node_id(), &target.endpoint()) {
+            registered
+                .pool
+                .announcement
+                .report(run.incarnation(), target.addr);
+        }
+    }
+
+    /// The registration of `node_id`, when it is reached at `endpoint`. An address of another
+    /// endpoint says nothing about where this one leads.
+    fn registered_at(
+        &self,
+        node_id: &ClusterNodeName,
+        endpoint: &NodeEndpoint,
+    ) -> Option<Arc<OutboundTarget>> {
+        let targets = self.targets.load();
+        let registered = targets.get(node_id)?;
+        (registered.endpoint == *endpoint).then(|| registered.clone())
     }
 
     /// Make `endpoint` the endpoint `node_id` is reached at only when the node has none, and

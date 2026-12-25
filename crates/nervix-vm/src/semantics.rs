@@ -922,13 +922,17 @@ pub const fn binary_arm_execution(op: BinaryOp) -> ArmExecution {
     }
 }
 
-/// How a conditional arm executes a cast: a cast that reads or writes text parses or formats
-/// every row, while every other cast is a vectorized conversion.
+/// How a conditional arm executes a cast. Conversions that format or read decimal digits run
+/// only for selected rows.
 pub const fn cast_arm_execution(input: RegisterType, target: RegisterType) -> ArmExecution {
-    if matches!(input, RegisterType::Utf8) || matches!(target, RegisterType::Utf8) {
-        ArmExecution::SelectedRows
-    } else {
-        ArmExecution::WholeBatch
+    match (input, target) {
+        (RegisterType::Utf8, _)
+        | (_, RegisterType::Utf8)
+        | (RegisterType::Decimal(_), RegisterType::Float32 | RegisterType::Float64)
+        | (RegisterType::Float32 | RegisterType::Float64, RegisterType::Decimal(_)) => {
+            ArmExecution::SelectedRows
+        }
+        _ => ArmExecution::WholeBatch,
     }
 }
 

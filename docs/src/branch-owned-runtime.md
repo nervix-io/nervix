@@ -16,7 +16,8 @@ how each partition runs.
 
 A change of a direct parametrizer's partition count keeps one partition holding each branch at
 every moment while keys move. A key the new count places elsewhere stays with the unit that held it
-until the unit of its new partition claims it, and the parametrizer's epoch keeps its transition
+until the unit of its new partition claims it, which a record of the key or an offer of the holding
+unit starts, and the parametrizer's epoch keeps its transition
 while any unit still holds, claims or parks a key outside its partition. The leader retires the
 transition as soon as the nodes that run the parametrizer's keyed units answer that none does, as
 [Changing The Partition Count](relay.md#changing-the-partition-count) describes. The owner of each
@@ -30,6 +31,14 @@ news, because it was out of reach, it restarted or the request ended too early, 
 table of branches as soon as the owner can reach it. So no node goes on with a branch the partition
 removed. [Parametrizer Partition Decisions](interconnect.md#parametrizer-partition-decisions)
 describes how the news travels.
+
+A planned move gives a partition to another cluster node, as when a node is drained. The next owner
+starts from a copy of the partition's registry. From that copy to the end of the move the owner
+decides about no branch, so the next owner misses no decision. A key that first appears meanwhile
+waits with its record where the record came in. Its branch begins at the next owner, or at the same
+owner when the move is given up. Records of the partition's known keys wait as well. [Moving a
+parametrizer partition](data-plane-concurrency.md#moving-a-parametrizer-partition) describes who
+waits and what ends the wait.
 
 A replica promoted in place of a partition's owner keeps only the branches its copy of the
 partition's registry names, and the parts of every other branch end with their state. So the owner
@@ -60,12 +69,25 @@ teardown. [Saving What The Node Holds](shutdown.md#saving-what-the-node-holds) t
 such a record.
 
 The routes of an ingestor end while the plan is still there. Such a route still asks the owner, but
-no more than once for each record: when that question fails, the table decides as well.
+it does not go on asking: when its question fails, or the owner rests for a planned move, the table
+decides as well.
 
-A route that ends in a change of a running domain keeps asking, since such a change refuses nothing
-the domain accepted. It turns to the table only when the owner's node has left the cluster or [runs
-no graph](control-plane.md#a-node-that-runs-no-graph), or its own node's transport has stopped: no
-answer can come then, and the change that waits for the route is what installs the owner's successor.
+A route that ends in a change of a running domain keeps asking, and waits for a planned move of the
+partition to end, since such a change refuses nothing the domain accepted. It turns to the table
+only when the owner's node has left the cluster or [runs no
+graph](control-plane.md#a-node-that-runs-no-graph), or its own node's transport has stopped: no
+answer can come then, and the change that waits for the route is what installs the owner's
+successor. That is also true when a move of the partition was committed after the change that ends
+the route, but then the former owner still answers, with a refusal, and the route goes on asking it
+until its node leaves the cluster. [Let a server finish dropping an ingestor after a partition moved
+meanwhile](https://app.clickup.com/t/1k5v1m797r2) closes this gap.
+
+A processor unit that hands its work over to another node, or whose processor is dropped, keeps
+asking as well. But it waits for no planned move, because its node may install the partition's next
+owner only once the unit has ended. If the owner refuses the unit's report, because it rests or
+another owner took its place, or if the owner's node has left the cluster or runs no graph, the
+record runs in the branch the table names, and the branch's idle time runs on from the activity the
+owner recorded last.
 
 The
 [repository rule](https://github.com/nervix-io/nervix/blob/main/AGENTS.md#a-branch-owns-its-runtime)

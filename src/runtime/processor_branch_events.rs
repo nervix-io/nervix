@@ -2,10 +2,10 @@
 //!
 //! Layer: data plane.
 //! - **Owns.** The commands a branch task answers beside the event it is running — an inspection,
-//!   from what the branch held as the event began, and a checkpoint its processor needs no live
-//!   state for — the commands and the statement's change it keeps for the event's end, the drop that
-//!   ends the event where it waits, and taking the branch's one processor out for each event and
-//!   back.
+//!   from what the branch held as the event began, a checkpoint its processor needs no live state
+//!   for, and a handoff at rest, which it declines — the commands and the statement's change it
+//!   keeps for the event's end, the drop that ends the event where it waits, and taking the branch's
+//!   one processor out for each event and back.
 //! - **Depends on.** The branch task's command channel, the branch's runtime and the held-rows view
 //!   of its processor.
 //! - **Must not know.** What an event does, a processor's live state or the unit that sends the
@@ -80,7 +80,8 @@ impl CheckpointsWithoutLiveState {
                 backup_cut: false,
                 ownership_handoff: false,
             },
-            // A checkpoint after a WASM callback already holds its guest state.
+            // A WASM guest saves after every callback, so the newest save holds what each finished
+            // callback did.
             ModelKind::WasmProcessor => Self {
                 backup_cut: true,
                 ownership_handoff: false,
@@ -190,11 +191,11 @@ pub(super) enum EventEnd<T> {
 /// Runs `event` to its end while answering the branch's commands beside it.
 ///
 /// An inspection is answered at once from what the branch held as the event began, and a
-/// checkpoint its processor needs no live state for is answered at once. Every other checkpoint,
-/// every other stop and the end of the channel are kept for the event's end, in the order they
-/// arrived: a planned stop still lets the event finish the work in hand. The drop that destroys the
-/// processor waits for nothing: the event is dropped where it waits, and what it was doing is
-/// thrown away.
+/// checkpoint its processor needs no live state for is answered at once. A handoff at rest is
+/// declined at once, because the branch is at work. Every other checkpoint, every other stop and the
+/// end of the channel are kept for the event's end, in the order they arrived: a planned stop still
+/// lets the event finish the work in hand. The drop that destroys the processor waits for nothing:
+/// the event is dropped where it waits, and what it was doing is thrown away.
 #[cfg_attr(
     nervix_lint,
     nervix::context(
@@ -237,6 +238,8 @@ pub(super) async fn run_beside_commands<F: Future>(
                     deferred.keep(DeferredCommand::Checkpoint { purpose, response });
                 }
             }
+            // The branch runs this event, so it is not at rest: dropping the answer declines.
+            Some(ProcessorBranchCommand::HandOffAtRest(declined)) => drop(declined),
             Some(ProcessorBranchCommand::ChangeState(change)) => deferred.keep_change(change),
             Some(ProcessorBranchCommand::Stop(ProcessorBranchStopMode::Discard(response))) => {
                 return EventEnd::Dropped(response);
@@ -461,10 +464,11 @@ impl BranchCommands {
         }
     }
 
-    /// How the branch stops once it takes `mode`. A handoff captures the domain time it finalizes
-    /// at now, and a branch that lost its clock detaches instead of handing off.
+    /// How the branch stops once it takes `mode`. A branch that hands over, to a reset too,
+    /// captures the domain time it finalizes at now, and one that lost its clock detaches instead.
     pub(super) fn stop(&self, branch: &BranchRuntime, mode: ProcessorBranchStopMode) -> BranchStop {
-        let ProcessorBranchStopMode::Handoff(_) = &mode else {
+        let (ProcessorBranchStopMode::Handoff(_) | ProcessorBranchStopMode::Reset(_)) = &mode
+        else {
             return BranchStop::ending(mode);
         };
         match branch.domain_clock.snapshot() {

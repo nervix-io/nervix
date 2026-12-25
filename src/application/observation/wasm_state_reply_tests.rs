@@ -13,8 +13,8 @@
 use std::{num::NonZeroU64, time::Duration};
 
 use nervix_models::{
-    BranchKeyFingerprint, WasmCheckpointStage, WasmCheckpointState, WasmGuestStateDescription,
-    WasmGuestStateRender, WasmGuestStateRenderStage, WasmStateGeneration,
+    BranchKeyFingerprint, WasmCheckpointState, WasmGuestStateDescription, WasmGuestStateRender,
+    WasmGuestStateRenderStage, WasmStateGeneration,
 };
 
 use super::*;
@@ -33,7 +33,7 @@ fn wasm_processor() -> WasmProcessorName {
         .assured("a literal processor name follows the name rules")
 }
 
-/// The entry of branch `branch` with a committed checkpoint, and with a failed render whose
+/// The entry of branch `branch` with its first save and no replica, and with a failed render whose
 /// diagnostic is `diagnostic_bytes` bytes when `diagnostic_bytes` is `Some`, so that the entry takes
 /// about that much of a reply.
 fn entry(branch: u8, diagnostic_bytes: Option<usize>) -> WasmBranchStateInspection {
@@ -53,11 +53,10 @@ fn entry(branch: u8, diagnostic_bytes: Option<usize>) -> WasmBranchStateInspecti
         branch: Some(BranchKeyFingerprint::new([branch; 32])),
         checkpoint: Some(WasmCheckpointState {
             generation: WasmStateGeneration::FIRST,
-            committed_revision: revision,
-            latest_revision: revision,
-            stage: WasmCheckpointStage::LocallyDurable,
-            required_replicas: None,
-            confirmed_replicas: None,
+            published_revision: revision,
+            persisted_revision: None,
+            replicas: Vec::new(),
+            latest_save_failed: false,
         }),
         recovery: None,
         description,
@@ -68,8 +67,9 @@ fn records(
     service: SessionServiceImpl,
     entries: Vec<WasmBranchStateInspection>,
 ) -> WasmOwnerRecords {
-    let read = service.wasm_description_read_size(&SessionLimits::DEFAULT);
-    let archived_bytes = ReadWasmStatePage::entry_room(service.inner.runtime.inspection_executor());
+    let read = service.wasm_description_read_size(&SessionLimits::DEFAULT, 0);
+    let archived_bytes =
+        ReadWasmStatePage::entry_room(service.inner.runtime.inspection_executor(), 0);
     let budget = || WasmPageRoom {
         sections: read.sections,
         session_bytes: read.bytes,
@@ -99,6 +99,7 @@ async fn an_owner_streams_the_prefix_that_fits_its_page() {
     } = build_test_service(false).await;
     let room = usize::try_from(ReadWasmStatePage::entry_room(
         service.inner.runtime.inspection_executor(),
+        0,
     ))
     .assured("an encoded entry limit fits usize");
     let share = room / 5 * 2;

@@ -1,14 +1,13 @@
-//! A WASM processor guest's description of one branch's committed checkpoint.
+//! A WASM processor guest's description of one branch's newest save.
 //!
 //! Layer: data plane.
-//! - **Owns.** The scratch render of a committed checkpoint for a state inspection: instantiating
-//!   the pinned module, initializing it with the branch's configuration, restoring the committed
-//!   checkpoint, calling `nervix_describe_state`, validating the sections the guest returns and
-//!   discarding the instance, behind the node's data-path semaphore under the processor's execution
-//!   limits and the read's deadline, and the lifecycle diagnostic of every render that fails.
-//! - **Depends on.** Compiled WASM processors, the committed checkpoints this node holds, the
-//!   processor's execution plan and relay schemas, the domain clock, the Arrow IPC scanner and the
-//!   bounded executor.
+//! - **Owns.** The scratch render of a branch's newest save for a state inspection: instantiating
+//!   the pinned module, initializing it with the branch's configuration, restoring the save, calling
+//!   `nervix_describe_state`, validating the sections the guest returns and discarding the instance,
+//!   behind the node's data-path semaphore under the processor's execution limits and the read's
+//!   deadline, and the lifecycle diagnostic of every render that fails.
+//! - **Depends on.** Compiled WASM processors, the saves this node holds, the processor's execution
+//!   plan and relay schemas, the domain clock, the Arrow IPC scanner and the bounded executor.
 //! - **Must not know.** Session encoding, owner routing, inspection paging or presentation, and
 //!   the instance that processes the branch's input, which a render never touches.
 
@@ -20,8 +19,8 @@
     nervix_lint,
     nervix::context(
         observer,
-        reason = "a state inspection renders committed checkpoints on scratch instances for \
-                  operator reports"
+        reason = "a state inspection renders saved guest state on scratch instances for operator \
+                  reports"
     )
 )]
 
@@ -117,7 +116,7 @@ pub(crate) enum WasmStateDescriptionError {
 }
 
 /// One branch's checkpoint as this node holds it, sampled for a state inspection, with what a
-/// render of its committed checkpoint needs.
+/// render of its newest save needs.
 pub(crate) struct WasmCheckpointSample {
     /// The unit whose placement holds the checkpoint on this node.
     pub(crate) unit: Unit,
@@ -125,26 +124,26 @@ pub(crate) struct WasmCheckpointSample {
     pub(crate) source: WasmDescriptionSource,
 }
 
-/// The committed checkpoint of one branch, captured when its read sampled the branch: what a
-/// render initializes and restores a scratch instance with.
+/// The newest save of one branch, captured when its read sampled the branch: what a render
+/// initializes and restores a scratch instance with.
 pub(crate) struct WasmDescriptionSource {
     fingerprint: Option<BranchKeyFingerprint>,
     branch: Option<BranchKey>,
     generation: WasmStateGeneration,
-    committed: StdArc<WasmGuestState>,
+    /// Absent while the guest has saved nothing in this lifetime.
+    save: Option<GuestSave>,
 }
 
 impl WasmCheckpointSample {
-    fn of(unit: Unit, state: &ReplicatedWasmProcessorState) -> Self {
-        let committed = state.restore_guest_state();
-        let checkpoint = state.inspection();
+    fn of(unit: Unit, branch: Option<BranchKey>, observed: ObservedGuestState) -> Self {
+        let ObservedGuestState { checkpoint, newest } = observed;
         Self {
             unit,
             source: WasmDescriptionSource {
                 fingerprint: checkpoint.branch,
-                branch: state.placement.branch_key.clone(),
-                generation: state.generation(),
-                committed,
+                branch,
+                generation: checkpoint.state.generation,
+                save: newest,
             },
             checkpoint,
         }
@@ -157,18 +156,15 @@ impl WasmDescriptionSource {
         WasmStateEntryKey(self.fingerprint)
     }
 
-    /// The committed revision a render restores; absent while the lifetime has committed nothing.
-    fn revision(&self) -> Option<u64> {
-        match self.committed.revision() {
-            0 => None,
-            revision => Some(revision),
-        }
+    /// The revision a render restores; absent while the guest has saved nothing in this lifetime.
+    fn revision(&self) -> Option<NonZeroU64> {
+        self.save.as_ref().map(GuestSave::revision)
     }
 
     fn description(&self, render: WasmGuestStateRender) -> WasmGuestStateDescription {
         WasmGuestStateDescription {
             generation: self.generation,
-            revision: self.revision().and_then(NonZeroU64::new),
+            revision: self.revision(),
             render,
         }
     }
@@ -190,7 +186,7 @@ impl WasmDescriptionSource {
         let failure = plan.module(self).render_failure(
             refusal,
             WasmGuestOperation::StateDescription,
-            self.revision(),
+            self.revision().map(NonZeroU64::get),
         );
         self.description(WasmGuestStateRender::Failed {
             stage: WasmGuestStateRenderStage::StateDescription,
@@ -266,26 +262,25 @@ struct WasmRenderJob {
     limits: nervix_models::WasmProcessorLimits,
     init: nervix_wasm::WasmBranchInit,
     execution_now: Timestamp,
-    committed: StdArc<WasmGuestState>,
+    save: Option<GuestSave>,
     module: WasmBranchModule,
     revision: Option<u64>,
     deadline: Instant,
 }
 
-/// The state-read memory one scratch render is admitted with: the committed checkpoint it copies
-/// into its guest, and the share of the class it starts with, which also holds the guest's memory.
+/// The state-read memory one scratch render is admitted with: the save it copies into its guest, and
+/// the share of the class it starts with, which also holds the guest's memory.
 struct WasmRenderShare {
     restored_bytes: u64,
     first_share: u64,
 }
 
 impl WasmRenderShare {
-    /// The share a render of a `compiled` guest that restores a checkpoint of `restored_bytes`
-    /// starts with. It holds the checkpoint the render keeps, the module's initial memory and
-    /// table, and the checkpoint again in the guest's own memory, which receives it whole through
-    /// its buffer before it restores it.
+    /// The share a render of a `compiled` guest that restores a save of `restored_bytes` starts with.
+    /// It holds the save the render keeps, the module's initial memory and table, and the save again
+    /// in the guest's own memory, which receives it whole through its buffer before it restores it.
     fn of(compiled: &CompiledWasmProcessor, restored_bytes: u64) -> Self {
-        let checkpoint_twice = nervix_primitives::expect_lint!(
+        let save_twice = nervix_primitives::expect_lint!(
             nervix::clamped_arithmetic,
             "a share past a u64 byte count is as impossible to reserve as u64::MAX bytes",
             restored_bytes.saturating_add(restored_bytes)
@@ -293,7 +288,7 @@ impl WasmRenderShare {
         let first_share = nervix_primitives::expect_lint!(
             nervix::clamped_arithmetic,
             "a share past a u64 byte count is as impossible to reserve as u64::MAX bytes",
-            checkpoint_twice.saturating_add(compiled.initial_guest_bytes())
+            save_twice.saturating_add(compiled.initial_guest_bytes())
         );
         Self {
             restored_bytes,
@@ -304,7 +299,7 @@ impl WasmRenderShare {
 
 impl WasmRenderJob {
     /// Runs the render `job` makes behind the node's data-path semaphore, within an allowance of
-    /// `executor`'s state-read memory that holds the checkpoint and the scratch guest's memory.
+    /// `executor`'s state-read memory that holds the save and the scratch guest's memory.
     ///
     /// The allowance is admitted while the render holds nothing, before it takes its permit, so a
     /// permit never idles while a guest waits for room. A guest that grows past the share is refused
@@ -411,7 +406,10 @@ impl WasmRenderJob {
         cancellation: &Cancellation,
     ) -> Result<Vec<WasmGuestStateSection>, WasmRenderFailure> {
         let context = WasmExecutionContext::new(self.execution_now);
-        let restored = self.committed.restorable();
+        let restored = match &self.save {
+            Some(save) => save.restorable(),
+            None => None,
+        };
         let mut restored_revision = None;
         if let Some(restored) = &restored {
             restored_revision = Some(restored.revision);
@@ -598,15 +596,19 @@ fn section_rows(
 
 impl Runtime {
     /// The checkpoints of the current lifetimes of a WASM processor's branches on this node, in
-    /// branch order, each with what a render of its committed checkpoint needs.
+    /// branch order, each with what a render of its newest save needs.
     pub(crate) fn sample_wasm_processor_checkpoints(
         &self,
         domain: &DomainName,
         processor: &ModelName,
     ) -> Vec<WasmCheckpointSample> {
         let mut samples = Vec::new();
-        self.visit_wasm_processor_checkpoints(domain, processor, |unit, state| {
-            samples.push(WasmCheckpointSample::of(unit, state));
+        self.visit_wasm_processor_checkpoints(domain, processor, |placement, observed| {
+            samples.push(WasmCheckpointSample::of(
+                placement.unit,
+                placement.branch_key.clone(),
+                observed,
+            ));
         });
         samples.sort_by_key(|sample| sample.checkpoint.branch);
         samples
@@ -654,10 +656,10 @@ impl Runtime {
         })
     }
 
-    /// The guest's description of `source`'s committed checkpoint, rendered on a scratch instance
-    /// before the read's deadline and discarded. A render that fails reports its stage and diagnostic in the
-    /// description and changes nothing else: the live instance, its checkpoints and the
-    /// processor's error policy never see it.
+    /// The guest's description of `source`'s save, rendered on a scratch instance before the read's
+    /// deadline and discarded. A render that fails reports its stage and diagnostic in the description
+    /// and changes nothing else: the live instance, its saves and the processor's error policy never
+    /// see it.
     pub(crate) async fn render_wasm_state_description(
         &self,
         plan: &WasmDescriptionPlan,
@@ -693,8 +695,15 @@ impl Runtime {
     ) -> Result<Vec<WasmGuestStateSection>, WasmRenderFailure> {
         let module = plan.module(source);
         let mut restored_revision = None;
-        if let Some(restored) = source.committed.restorable() {
+        // The render copies the save into the scratch instance, which is the data it processes, so
+        // the save's size is what it charges, and at least one byte.
+        let mut restored_bytes = 1;
+        if let Some(save) = &source.save
+            && let Some(restored) = save.restorable()
+        {
             restored_revision = Some(restored.revision);
+            restored_bytes = u64::try_from(restored.bytes.len())
+                .assured("a save held in memory has a length that fits u64");
         }
         let instantiation_failure = |report: Report<WasmInstanceError>| WasmRenderFailure {
             stage: WasmGuestStateRenderStage::Instantiation,
@@ -731,11 +740,6 @@ impl Runtime {
             }
         };
         let compiled = compiled.compiled;
-        // The render copies the committed checkpoint into the scratch instance, which is the data
-        // it processes, so the checkpoint's size is what it charges, and at least one byte.
-        let restored_bytes = u64::try_from(source.committed.bytes().len())
-            .assured("a checkpoint held in memory has a length that fits u64")
-            .max(1);
         let admission_failure = |error: Report<AdmissionError>| {
             instantiation_failure(module.render_failure(
                 error.change_context(WasmStateDescriptionError::Execution),
@@ -756,9 +760,9 @@ impl Runtime {
             limits: plan.limits,
             init: init.clone(),
             execution_now,
-            committed: source.committed.clone(),
+            save: source.save.clone(),
             module: module.clone(),
-            revision: source.revision(),
+            revision: source.revision().map(NonZeroU64::get),
             deadline,
         };
         WasmRenderJob::run_within_allowance(
@@ -1141,15 +1145,15 @@ mod tests {
     }
 
     /// Renders `wat`'s guest behind the executor's data-path semaphore, as a read does, restoring
-    /// `committed` when it holds saved state, within `budget`.
+    /// `save` when the guest saved one, within `budget`.
     async fn render(
         wat: String,
-        committed: Option<(u64, Vec<u8>)>,
+        save: Option<GuestSave>,
         budget: Duration,
     ) -> Result<Vec<WasmGuestStateSection>, WasmRenderFailure> {
         let executor = nervix_execution::Executor::default();
         let attempts = AtomicU64::new(0);
-        render_counting_attempts(&executor, wat, committed, budget, &attempts).await
+        render_counting_attempts(&executor, wat, save, budget, &attempts).await
     }
 
     /// Renders as [`render`] does, through `executor`, and counts in `attempts` how often the render
@@ -1157,7 +1161,7 @@ mod tests {
     async fn render_counting_attempts(
         executor: &nervix_execution::Executor,
         wat: String,
-        committed: Option<(u64, Vec<u8>)>,
+        save: Option<GuestSave>,
         budget: Duration,
         attempts: &AtomicU64,
     ) -> Result<Vec<WasmGuestStateSection>, WasmRenderFailure> {
@@ -1168,21 +1172,17 @@ mod tests {
             .await
             .assured("the fixture module compiles");
         let compiled = Arc::new(compiled);
-        let mut state = WasmGuestState::saved_at(0, Vec::new());
-        let mut revision = None;
-        if let Some((saved_revision, bytes)) = committed {
-            state = WasmGuestState::saved_at(saved_revision, bytes);
-            revision = Some(saved_revision);
+        let mut restored_bytes = 1;
+        if let Some(save) = &save {
+            restored_bytes = u64::try_from(save.bytes().len())
+                .assured("a fixture save's length fits u64")
+                .max(1);
         }
-        let state = StdArc::new(state);
-        let restored_bytes = u64::try_from(state.bytes().len())
-            .assured("a fixture checkpoint's length fits u64")
-            .max(1);
         let share = WasmRenderShare::of(&compiled, restored_bytes);
         let deadline = Instant::now() + budget;
         let job = |allowance: nervix_execution::Executor| {
             attempts.fetch_add(1, Ordering::Relaxed);
-            render_job(&compiled, allowance, &state, revision, deadline)
+            render_job(&compiled, allowance, save.clone(), deadline)
         };
         WasmRenderJob::run_within_allowance(
             executor,
@@ -1198,8 +1198,7 @@ mod tests {
     fn render_job(
         compiled: &Arc<CompiledWasmProcessor>,
         allowance: nervix_execution::Executor,
-        state: &StdArc<WasmGuestState>,
-        revision: Option<u64>,
+        save: Option<GuestSave>,
         deadline: Instant,
     ) -> WasmRenderJob {
         WasmRenderJob {
@@ -1222,9 +1221,9 @@ mod tests {
                 output_schemas: Vec::new(),
             },
             execution_now: Timestamp::from_unix_nanos(0),
-            committed: StdArc::clone(state),
+            revision: save.as_ref().map(|save| save.revision().get()),
+            save,
             module: counting_module(),
-            revision,
             deadline,
         }
     }
@@ -1252,21 +1251,24 @@ mod tests {
         }
     }
 
-    /// The failure of a render whose guest restores the committed checkpoint at revision 3 by
-    /// running `load`.
+    /// The guest's third save.
+    fn third_save() -> GuestSave {
+        GuestSave::saved_at(nonzero_ext::nonzero!(3_u64), b"saved".to_vec())
+    }
+
+    /// The failure of a render whose guest restores the save at revision 3 by running `load`.
     async fn restore_failure(load: &str) -> WasmRenderFailure {
-        let saved = Some((3, b"saved".to_vec()));
         failed(
             render(
                 guest("i32.const 0", load, Some("i32.const 0"), &[]),
-                saved,
+                Some(third_save()),
                 BUDGET,
             )
             .await,
         )
     }
 
-    /// The first share of a render holds the checkpoint and the guest's initial page, so a guest
+    /// The first share of a render holds the save and the guest's initial page, so a guest
     /// that grows while it describes itself outgrows it: the render gives everything back, runs
     /// again within the share it found missing, and leaves nothing charged once it ends.
     #[nervix_primitives::test]
@@ -1296,13 +1298,12 @@ mod tests {
     }
 
     #[nervix_primitives::test]
-    async fn a_render_restores_the_committed_checkpoint_before_the_guest_describes_it() {
+    async fn a_render_restores_the_newest_save_before_the_guest_describes_it() {
         let nothing_saved = guest("i32.const 0", "call $refuse", Some("i32.const 0"), &[]);
         assert!(described(render(nothing_saved, None, BUDGET).await).is_empty());
 
         let restoring = guest("i32.const 0", "i32.const 0", Some("i32.const 0"), &[]);
-        let saved = Some((3, b"saved".to_vec()));
-        assert!(described(render(restoring, saved, BUDGET).await).is_empty());
+        assert!(described(render(restoring, Some(third_save()), BUDGET).await).is_empty());
     }
 
     #[nervix_primitives::test]

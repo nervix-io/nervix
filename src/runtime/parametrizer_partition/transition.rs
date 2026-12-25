@@ -6,9 +6,10 @@
 //!   both counts place a key, the keys the owner holds outside their partition and publishes for
 //!   claimants, whether they may leave once they are idle, and whether it took over every key its
 //!   claim catalog named. How the partition services of a node leave a retired transition, and
-//!   whether an owner left the one a claimant still asks it about.
-//! - **Depends on.** The installed partition services, the transition a unit's plan carries and the
-//!   holdings a unit publishes.
+//!   whether an owner left the one a claimant still asks it about. Which partition of the current
+//!   count has a key in use, for a unit that holds the key's state elsewhere.
+//! - **Depends on.** The installed partition services and the tables they show, the transition a
+//!   unit's plan carries and the holdings a unit publishes.
 //! - **Must not know.** How the leader finds a transition settled, how a claimed key's lifetime moves
 //!   between partitions, or Plexus text.
 
@@ -32,6 +33,12 @@ pub(super) struct OwnerTransition {
     first_scan: Option<Timestamp>,
     /// Whether a claimant took a key over from this partition since its last expiry scan.
     gave_since_scan: bool,
+}
+
+/// A key that a partition's table names, and the unit it belongs to.
+pub(in crate::runtime) struct KeyInUse {
+    pub(in crate::runtime) unit: Unit,
+    pub(in crate::runtime) key: BranchKey,
 }
 
 impl OwnerTransition {
@@ -127,6 +134,58 @@ impl OwnerTransition {
 }
 
 impl Runtime {
+    /// The partition of the current count whose table names `key`, with the key as that table keeps
+    /// it, for a unit that holds the key's state outside its partition.
+    ///
+    /// Under an inherited count the key keeps the origin it was last seen with, and only an origin
+    /// of the current epoch says where it belongs now. A table this node does not know, and a
+    /// branch that drains, name nothing.
+    pub(in crate::runtime) fn partition_using_key(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+        key: &BranchKey,
+    ) -> Option<KeyInUse> {
+        let inherited = transition.current.is_inherited();
+        let units = if inherited {
+            transition.current.units()
+        } else {
+            vec![transition.current.unit_of(&Some(key.clone())).ok()?]
+        };
+        for unit in units {
+            let subject = BranchPartitionSubject {
+                domain: domain.clone(),
+                parametrizer: transition.parametrizer.clone(),
+                unit,
+                epoch: transition.epoch,
+            };
+            let Ok(service) = self.branch_partition_service(&subject) else {
+                continue;
+            };
+            let view = service.view.load();
+            if view.owner.as_ref() != Some(&service.scheduled_owner) {
+                continue;
+            }
+            let Some((stored, entry)) = view.branches.get_key_value(key) else {
+                continue;
+            };
+            if entry.draining {
+                continue;
+            }
+            let current = match stored.inherited_origin() {
+                Some(origin) => origin.epoch == transition.epoch,
+                None => !inherited,
+            };
+            if current {
+                return Some(KeyInUse {
+                    unit,
+                    key: stored.clone(),
+                });
+            }
+        }
+        None
+    }
+
     /// Takes the partitions of `parametrizer` out of its retired transition on this node, where
     /// `kept` are the partitions the retired schedule still holds.
     ///
@@ -135,6 +194,9 @@ impl Runtime {
     /// maintenance as an owner that never was in one. A partition only the previous count had
     /// leaves the installed services, and answers the nodes that have yet to retire the transition
     /// until the cluster activates the revision.
+    ///
+    /// A key can be waiting for the planned move of a partition that may hold it. It asks again once
+    /// the owners kept here left the transition, because its own partition then needs no other one.
     ///
     /// Repeating a retirement changes nothing: a kept owner has no transition left to end, and a
     /// dropped partition is no longer installed.
@@ -158,15 +220,21 @@ impl Runtime {
                 installed.insert(service.key().unit, service.value().clone());
             }
         }
+        let mut left_transition = false;
         for (unit, service) in installed {
             nervix_primitives::task::consume_budget().await;
             if !kept.contains(&unit) {
                 self.set_partition_service_aside(&partition_key(&service.subject));
                 continue;
             }
-            if let Some(owner) = service.owner.lock().await.as_mut() {
-                owner.transition = None;
+            if let Some(owner) = service.owner.lock().await.as_mut()
+                && owner.transition.take().is_some()
+            {
+                left_transition = true;
             }
+        }
+        if left_transition {
+            self.announce_partition_services();
         }
     }
 
@@ -192,7 +260,7 @@ impl Runtime {
         self.inner
             .previous_parametrizer_partitions
             .insert((partition.clone(), service.subject.epoch), service);
-        self.inner.parametrizer_partitions.remove(partition);
+        self.withdraw_partition_service(partition);
     }
 
     /// Whether the partition `claim` asks is owned here and already left the transition of the
@@ -209,14 +277,8 @@ impl Runtime {
         &self,
         claim: &PartitionClaimSubject,
     ) -> bool {
-        if claim.entity.kind != ModelKind::Parametrizer {
+        let Some(partition) = claim.held_partition() else {
             return false;
-        }
-        let partition = BranchPartitionSubject {
-            domain: claim.domain.clone(),
-            parametrizer: ParametrizerName::from(&claim.entity.identifier),
-            unit: claim.holder,
-            epoch: claim.epoch,
         };
         let Ok(service) = self.branch_partition_service(&partition) else {
             return false;

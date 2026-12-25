@@ -141,7 +141,13 @@ Feature: Bounded complete restore generations
     When the CLI backs up "domain {{domain}} --timeout 120s" from node "{{leader}}" into "restored-state.nvxb" reporting JSON
     Then the CLI backup succeeded with a JSON report naming domain "{{domain}}"
     And backup archives "stateful.nvxb" and "restored-state.nvxb" keep all <branches> WASM processor branch incarnations
-    And at least <reclaimed_mib> MiB of replaced restore chunks are reclaimed
+    # The branches' newest saves are in memory only. An orderly stop writes them, and each write
+    # replaces the copy the restore installed.
+    When these Plexus commands are executed through the client on the leader node
+      """
+      STOP;
+      """
+    Then at least <reclaimed_mib> MiB of replaced restore chunks are reclaimed
     Given the cluster's reclaimed restore bytes are saved
     When the CLI restores "domain {{source_domain}} --as {{source_domain}}_purged" from "stateful.nvxb" on node "{{leader}}" reporting JSON
     Then the CLI restore succeeded, restoring domain "{{source_domain}}_purged" with 1 resource versions and 11 models

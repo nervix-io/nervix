@@ -17,9 +17,9 @@
 //! - **Must not know.** Programs, instructions, registers, spans, or what a caller does with a
 //!   value that does not convert.
 //!
-//! A value converts only when nothing is lost. A float is the one place a close value is
-//! accepted: a number converted to `F32` or `F64` becomes the closest value that type holds, as
-//! PostgreSQL does, and fails only outside the type's range. Every kernel checks a value before
+//! A conversion is exact except where a number becomes a float or a float is rounded to a decimal.
+//! A conversion into a float takes the closest value the type holds and checks its range.
+//! Every kernel checks a value before
 //! its column is built: a row whose value does not convert is null, holds the default value of
 //! its type beneath the null, and is returned among the rows that failed. No reason is built while
 //! a column converts. [`failure`] builds one only for a row the kernel reported, by reading that
@@ -33,19 +33,22 @@
     )
 )]
 
-use std::{fmt, num::NonZeroUsize};
+use std::{borrow::Cow, convert::identity, fmt, num::NonZeroUsize};
 
 use arrow_array::{ArrowPrimitiveType, PrimitiveArray};
 use arrow_buffer::BooleanBuffer;
 use error_stack::Report;
 use meticulous::{OptionExt as _, ResultExt as _};
+use nervix_models::{DecimalTextRefusal, DecimalType, i256};
 
 use self::numbers::SourceFloat;
+pub(crate) use self::{decimal::literal as decimal_literal, text::read_decimal};
 use crate::{
     batch::TypedArray, cast::ConversionKind, error::RuntimeError, ir::RegisterType,
     numeric::Checked,
 };
 
+mod decimal;
 mod numbers;
 mod text;
 
@@ -129,6 +132,8 @@ enum ConversionDefect {
     NumberDoesNotFit { number: Option<ShownNumber> },
     /// A finite number with a fraction, where the target holds whole numbers only.
     NotWholeNumber { number: Option<ShownNumber> },
+    /// A nonzero digit after the target decimal's last fractional place.
+    FractionalDigitWouldBeLost { number: Option<ShownNumber> },
     /// An instant the target cannot hold.
     InstantDoesNotFit { instant: Option<ShownInstant> },
 }
@@ -138,6 +143,7 @@ enum ConversionDefect {
 enum TextReader {
     Integer,
     Float,
+    Decimal,
     Boolean,
     Instant,
 }
@@ -148,6 +154,7 @@ impl TextReader {
         match self {
             Self::Integer => "an integer",
             Self::Float => "a number",
+            Self::Decimal => "a decimal number",
             Self::Boolean => "true or false",
             Self::Instant => "an RFC 3339 date and time",
         }
@@ -166,7 +173,7 @@ enum ShownNumber {
     /// A float operand, with the fewest digits that read back as the same value.
     Float32(f32),
     Float64(f64),
-    /// A number read from text, shown as the text writes it.
+    /// A number read from text or a decimal operand in its canonical form.
     Written(ShownText),
 }
 
@@ -295,6 +302,20 @@ impl ShownText {
 }
 
 impl ConversionFailure {
+    pub(crate) fn decimal_text(
+        value: &str,
+        target: DecimalType,
+        refusal: DecimalTextRefusal,
+        disclosure: Disclosure,
+    ) -> Self {
+        Self {
+            operation: ConversionKind::Parse,
+            place: ConversionPlace::Value,
+            defect: text::decimal_defect(value, refusal, disclosure),
+            target: RegisterType::Decimal(target),
+        }
+    }
+
     /// The same failure, of one element of a list whose conversion it fails.
     pub(crate) fn in_list(self) -> Self {
         Self {
@@ -311,7 +332,10 @@ impl fmt::Display for ConversionFailure {
             ConversionPlace::Value => {}
             ConversionPlace::ListElement => formatter.write_str(" list element:")?,
         }
-        let target = self.target.plexus_name();
+        let target = match self.target {
+            RegisterType::Decimal(decimal) => Cow::Owned(decimal.to_string()),
+            other => Cow::Borrowed(other.plexus_name()),
+        };
         match &self.defect {
             ConversionDefect::UnreadableText { reader, text } => {
                 formatter.write_str(" text")?;
@@ -334,6 +358,13 @@ impl fmt::Display for ConversionFailure {
                     write!(formatter, " {number}")?;
                 }
                 write!(formatter, " is not a whole number for {target}")
+            }
+            ConversionDefect::FractionalDigitWouldBeLost { number } => {
+                formatter.write_str(" number")?;
+                if let Some(number) = number {
+                    write!(formatter, " {number}")?;
+                }
+                write!(formatter, " would lose a fractional digit for {target}")
             }
             ConversionDefect::InstantDoesNotFit { instant } => {
                 formatter.write_str(" instant")?;
@@ -407,10 +438,14 @@ pub(crate) fn convert(
         TypedArray::Boolean(values) => numbers::from_boolean(values, target, rows_per_value),
         TypedArray::Datetime(values) => numbers::from_instant(values, target, rows_per_value),
         TypedArray::Utf8(values) => text::read(values, target),
+        TypedArray::Decimal128(values) => {
+            decimal::cast_from(values, i256::from_i128, target, rows_per_value)
+        }
+        TypedArray::Decimal256(values) => {
+            decimal::cast_from(values, identity, target, rows_per_value)
+        }
         TypedArray::Binary(_)
         | TypedArray::Duration(_)
-        | TypedArray::Decimal128(_)
-        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => Err(unsupported(input.data_type(), target)),
     }
@@ -438,11 +473,15 @@ pub(crate) fn failure(
         TypedArray::Float64(values) => numbers::float_defect(values.value(row), target, disclosure),
         TypedArray::Datetime(values) => numbers::instant_defect(values.value(row), disclosure),
         TypedArray::Utf8(values) => text::defect(values.value(row), target, disclosure)?,
+        TypedArray::Decimal128(values) => {
+            decimal::defect(values, i256::from_i128, target, row, disclosure)
+        }
+        TypedArray::Decimal256(values) => {
+            decimal::defect(values, identity, target, row, disclosure)
+        }
         TypedArray::Boolean(_)
         | TypedArray::Binary(_)
         | TypedArray::Duration(_)
-        | TypedArray::Decimal128(_)
-        | TypedArray::Decimal256(_)
         | TypedArray::Generic(_)
         | TypedArray::Uninitialized { .. } => return None,
     };

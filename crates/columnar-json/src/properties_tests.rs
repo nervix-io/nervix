@@ -62,6 +62,8 @@ enum ScalarKind {
     Bytes,
     Timestamp,
     Duration(FormCase),
+    Decimal128(u8),
+    Decimal256(u8),
 }
 
 /// The form a codec rule gives a duration column: ISO 8601 text, or a number of a unit as an
@@ -194,6 +196,18 @@ impl Scalar {
 
     fn text(&self) -> String {
         text(&self.text)
+    }
+
+    fn wide_coefficient(&self) -> arrow_buffer::i256 {
+        let major = arrow_buffer::i256::from_i128(i128::from(self.raw.cast_signed()));
+        let factor = arrow_buffer::i256::from_i128(10_i128.pow(30));
+        let minor = arrow_buffer::i256::from_i128(i128::from(self.narrow_bits()));
+        let scaled = major
+            .checked_mul(factor)
+            .assured("the wide coefficient fits");
+        scaled
+            .checked_add(minor)
+            .assured("the wide coefficient fits")
     }
 
     /// The duration this value is in a column of `form`, drawn where the forms part. A 32-bit count
@@ -449,6 +463,29 @@ impl ScalarKind {
                 values,
                 |value| value.nanoseconds(form),
             )),
+            Self::Decimal128(scale) => {
+                let scale = i8::try_from(scale % 39).assured("the scale is at most the precision");
+                let values = typed_column::<_, arrow_array::Decimal128Array>(values, |value| {
+                    i128::from(value.raw.cast_signed())
+                });
+                StdArc::new(
+                    values
+                        .with_precision_and_scale(38, scale)
+                        .assured("valid digits"),
+                )
+            }
+            Self::Decimal256(scale) => {
+                let scale = i8::try_from(scale % 77).assured("the scale is at most the precision");
+                let values = typed_column::<_, arrow_array::Decimal256Array>(
+                    values,
+                    Scalar::wide_coefficient,
+                );
+                StdArc::new(
+                    values
+                        .with_precision_and_scale(76, scale)
+                        .assured("valid digits"),
+                )
+            }
         }
     }
 
@@ -522,9 +559,32 @@ impl ScalarKind {
                 DurationReference::Whole(whole) => rendering.bytes(whole.to_string().as_bytes()),
                 DurationReference::Float(float) => rendering.wide(float),
             },
+            Self::Decimal128(scale) => {
+                let coefficient = value.raw.cast_signed().to_string();
+                rendering
+                    .bytes(decimal_reference(&coefficient, usize::from(scale % 39)).as_bytes());
+            }
+            Self::Decimal256(scale) => {
+                let coefficient = value.wide_coefficient().to_string();
+                rendering
+                    .bytes(decimal_reference(&coefficient, usize::from(scale % 77)).as_bytes());
+            }
         }
         Ok(())
     }
+}
+
+fn decimal_reference(coefficient: &str, scale: usize) -> String {
+    if scale == 0 {
+        return coefficient.to_string();
+    }
+    let (sign, magnitude) = match coefficient.strip_prefix('-') {
+        Some(magnitude) => ("-", magnitude),
+        None => ("", coefficient),
+    };
+    let padded = format!("{magnitude:0>width$}", width = scale + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - scale);
+    format!("{sign}{whole}.{fraction}")
 }
 
 /// A duration as an independent reading of its form writes it.

@@ -1,0 +1,90 @@
+# The overlay of the kept-records scenario: the MQTT broker its ingestor subscribes to, the load that
+# publishes to it, and an observer that writes down when each record reached the broker. All three run
+# the pinned Mosquitto image.
+x-run-labels: &run-labels
+  io.nervix.chaos.run: ${CHAOS_RUN_ID:?CHAOS_RUN_ID is required}
+
+services:
+  mqtt:
+    image: ${CHAOS_MOSQUITTO_IMAGE:?CHAOS_MOSQUITTO_IMAGE is required}
+    profiles:
+      - kept-records
+    hostname: mqtt
+    restart: "no"
+    command:
+      - /usr/sbin/mosquitto
+      - -c
+      - /opt/chaos/mosquitto.conf
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: broker
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/fixtures/mosquitto.conf:/opt/chaos/mosquitto.conf:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 8m
+    networks:
+      - chaos
+
+  # Publishes one record after another until its stop file appears, and logs how many it published.
+  kept-records-load:
+    image: ${CHAOS_MOSQUITTO_IMAGE:?CHAOS_MOSQUITTO_IMAGE is required}
+    profiles:
+      - kept-records
+    restart: "no"
+    entrypoint:
+      - /bin/sh
+      - /opt/chaos/mqtt-load.sh
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: load
+    environment:
+      CHAOS_MQTT_TOPIC: chaos/kept-records
+      CHAOS_MQTT_LOAD_INTERVAL_MS: ${CHAOS_KEPT_RECORDS_LOAD_INTERVAL_MS:?CHAOS_KEPT_RECORDS_LOAD_INTERVAL_MS is required}
+      CHAOS_MQTT_LOAD_STOP_FILE: stop-kept-records
+    volumes:
+      - ${CHAOS_SCRIPT_DIR:?CHAOS_SCRIPT_DIR is required}/mqtt-load.sh:/opt/chaos/mqtt-load.sh:ro
+      - ${CHAOS_KEPT_RECORDS_LOAD_FILE:?CHAOS_KEPT_RECORDS_LOAD_FILE is required}:/opt/chaos/input.ndjson:ro
+      - ${CHAOS_TRAFFIC_DIR:?CHAOS_TRAFFIC_DIR is required}:/opt/chaos/traffic:ro
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 2m
+    networks:
+      - chaos
+
+  # Writes one line for every record the broker took, with the moment it arrived in seconds of the
+  # epoch. Its log keeps every line of a run.
+  kept-records-observer:
+    image: ${CHAOS_MOSQUITTO_IMAGE:?CHAOS_MOSQUITTO_IMAGE is required}
+    profiles:
+      - kept-records
+    restart: "no"
+    entrypoint:
+      - mosquitto_sub
+    command:
+      - -h
+      - mqtt
+      - -V
+      - "5"
+      - -i
+      - kept-records-observer
+      - -q
+      - "1"
+      - -t
+      - chaos/kept-records
+      - -F
+      - '{"arrived_s":%U,"record":%p}'
+    labels:
+      <<: *run-labels
+      io.nervix.chaos.role: observer
+    logging:
+      driver: local
+      options:
+        max-file: "2"
+        max-size: 64m
+    networks:
+      - chaos

@@ -104,7 +104,7 @@ async fn checkpoint_writer(
         let mut changed = pin!(state.generations.changed().notified());
         changed.as_mut().enable();
         state
-            .request_publication(&requests)
+            .request_publication(Some(&requests))
             .await
             .discarded("a branch that stops takes no request and publishes its last state itself");
         if state.generations.holds_unsaved_publication() {
@@ -304,7 +304,7 @@ fn a_graceful_end_racing_the_checkpoint_writer() {
                 task: Some(writer),
                 requests: Some(served),
             };
-            stop_processor_snapshot_task(&mut branch.branch, &by_rank(), &mut snapshot).await;
+            stop_processor_snapshot_task(&mut branch.branch, &by_rank(), &mut snapshot, None).await;
             // The rows the branch still holds are refused as the branch is dropped.
         });
         let at_refusal = source.await.assured(MODEL_TASK_JOINS);

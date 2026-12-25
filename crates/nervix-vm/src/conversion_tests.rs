@@ -32,6 +32,9 @@ use super::{
 };
 use crate::{batch::TypedArray, error::RuntimeError, ir::RegisterType};
 
+#[path = "conversion_decimal_tests.rs"]
+mod decimal;
+
 /// One converted column: its values, and the message of each row that failed, with the value shown.
 struct Outcome {
     column: TypedArray,

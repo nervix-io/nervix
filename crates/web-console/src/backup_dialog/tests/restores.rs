@@ -367,7 +367,7 @@ fn a_restore_goes_on_at_the_leader_the_session_names_without_a_pause() {
         .holding_timers();
         let session = LeaderWatch::new(Some(CONSOLE.to_string()));
         let upload = upload_of_session(session, archive_bytes());
-        let mut running = Box::pin(upload.run(&browser, |_, _| ()));
+        let mut running = std::pin::pin!(upload.run(&browser, |_, _| ()));
         assert!(running.as_mut().now_or_never().is_none());
         session.no_leader_known();
         assert!(running.as_mut().now_or_never().is_none());

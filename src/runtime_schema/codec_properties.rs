@@ -20,8 +20,12 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use apache_avro::reader::datum::GenericDatumReader;
 use arrow_array::{ArrayRef, Decimal128Array, Decimal256Array, RecordBatch};
-use bigdecimal::num_bigint::{BigInt, Sign};
+use bigdecimal::{
+    BigDecimal,
+    num_bigint::{BigInt, Sign},
+};
 use ciborium::{
     tag::{Captured, Required},
     value::Value as CborValue,
@@ -394,6 +398,7 @@ fn assert_typed_decode_failure(refused: &error_stack::Report<CodecError>) {
         matches!(
             refused.current_context(),
             CodecError::JsonDecode { .. }
+                | CodecError::JsonSyntax { .. }
                 | CodecError::CborDecode { .. }
                 | CodecError::CborHeaderScan { .. }
                 | CodecError::AvroDecode { .. }
@@ -434,13 +439,12 @@ fn json_wire_type(ty: &ParseAsType, duration_as_text: bool) -> JsonType {
         | ParseAsType::I32
         | ParseAsType::U64
         | ParseAsType::I64 => JsonType::Integer,
-        ParseAsType::F32 | ParseAsType::F64 => JsonType::Number,
+        ParseAsType::F32 | ParseAsType::F64 | ParseAsType::Decimal(_) => JsonType::Number,
         ParseAsType::Datetime | ParseAsType::String | ParseAsType::Bytes => JsonType::String,
         ParseAsType::Bool => JsonType::Boolean,
         ParseAsType::Array { .. } | ParseAsType::Vec { .. } => JsonType::Array,
         ParseAsType::Duration if duration_as_text => JsonType::String,
         ParseAsType::Duration => JsonType::Integer,
-        ParseAsType::Decimal(_) => unreachable!("the JSON codec domain draws no DECIMAL"),
     }
 }
 
@@ -602,7 +606,10 @@ fn assert_native_decimal(
             }))
             .assured("the independent Avro schema is valid");
             let mut input = payload;
-            let value = apache_avro::from_avro_datum(&schema, &mut input, None)
+            let value = GenericDatumReader::builder(&schema)
+                .build()
+                .assured("the independent Avro schema resolves")
+                .read_value(&mut input)
                 .assured("Avro reads its native decimal record");
             let apache_avro::types::Value::Record(fields) = value else {
                 panic!("expected an Avro record");
@@ -646,7 +653,17 @@ fn assert_native_decimal(
             };
             assert_eq!(actual, expected);
         }
-        SchemafulFormat::Json => unreachable!("JSON has no native decimal wire type"),
+        SchemafulFormat::Json => {
+            #[derive(Deserialize)]
+            struct Record<'a> {
+                #[serde(borrow)]
+                amount: &'a serde_json::value::RawValue,
+            }
+            let record: Record<'_> =
+                serde_json::from_slice(payload).assured("JSON reads one decimal amount");
+            let reference = bigdecimal::BigDecimal::new(expected, i64::from(digits.scale()));
+            assert_eq!(record.amount.get(), reference.to_plain_string());
+        }
     }
 }
 
@@ -675,18 +692,53 @@ fn check_native_decimal(arbitrary: &mut Arbitrary<'_>, digits: DecimalType, valu
     let rows = RecordBatch::try_new(schema.compiled.arrow_schema(), vec![column])
         .assured("the decimal column has the schema's type");
     let batch = schema.runtime_batch(rows.clone());
-    for format in [SchemafulFormat::Avro, SchemafulFormat::Cbor] {
+    for format in [
+        SchemafulFormat::Avro,
+        SchemafulFormat::Cbor,
+        SchemafulFormat::Json,
+    ] {
         let case = CodecCase::with_schema(arbitrary, format, schema.clone());
         let mut payloads = case.encode(&batch);
         let payload = payloads.pop().assured("the encoder wrote one row");
         let expected = BigInt::from_signed_bytes_be(&value.unscaled().to_be_bytes());
-        assert_native_decimal(format, digits, expected, &payload);
+        assert_native_decimal(format, digits, expected.clone(), &payload);
         let mut truncated = payload.clone();
         truncated.pop().assured("the encoded record has bytes");
         let decoded = case.decode_group(&[truncated, payload]);
         assert_eq!(decoded.accepted, [false, true]);
         assert_schemaful_batch(decoded.batch.batch(), &rows, format);
+        if format == SchemafulFormat::Json {
+            check_json_decimal_spellings(&case, digits, &expected, &rows);
+        }
     }
+}
+
+/// The reference reads a number with unbounded precision before testing the declared digits.
+fn check_json_decimal_spellings(
+    case: &CodecCase,
+    digits: DecimalType,
+    coefficient: &BigInt,
+    rows: &RecordBatch,
+) {
+    let places = i64::from(digits.scale());
+    let expected = BigDecimal::new(coefficient.clone(), places);
+    let exact = format!("{coefficient}e-{places}");
+    let extra_digit = format!("{}1e-{}", coefficient, places + 1);
+    let too_large = format!("1e{}", i64::from(digits.precision()) - places);
+    let spellings = [extra_digit.as_str(), &too_large, "1e-", &exact];
+    let accepted = spellings.map(|text| {
+        let Ok(value) = text.parse::<BigDecimal>() else {
+            return false;
+        };
+        let scaled = value.with_scale(places);
+        value == scaled && scaled.digits() <= u64::from(digits.precision())
+    });
+    assert_eq!(accepted, [false, false, false, true]);
+    assert_eq!(exact.parse::<BigDecimal>().ok().as_ref(), Some(&expected));
+    let payloads = spellings.map(|text| format!(r#"{{"amount":{text}}}"#).into_bytes());
+    let decoded = case.decode_group(&payloads);
+    assert_eq!(decoded.accepted, accepted);
+    assert_schemaful_batch(decoded.batch.batch(), rows, SchemafulFormat::Json);
 }
 
 #[test]
@@ -1111,7 +1163,10 @@ fn foreign_payload(case: &CodecCase, value: &JsonValue) -> Vec<u8> {
                     .assured("every field of the wire schema is in the value");
                 ordered.push(fields.swap_remove(position));
             }
-            apache_avro::to_avro_datum(&wire.schema, apache_avro::types::Value::Record(ordered))
+            apache_avro::writer::datum::GenericDatumWriter::builder(&wire.schema)
+                .build()
+                .assured("the generated wire schema resolves")
+                .write_value_to_vec(apache_avro::types::Value::Record(ordered))
                 .assured("the value matches the codec's Avro schema")
         }
     }

@@ -946,6 +946,7 @@ mod tests {
             &fixture.ingestor,
             Unit::SINGLE,
             Some(&fixture.node),
+            None,
         );
 
         for family in [

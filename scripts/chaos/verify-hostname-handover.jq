@@ -8,8 +8,8 @@
 #
 # $plan[0]        {held, survivors, hostnames: [{name, hosts, giver, taker}],
 #                  paths: {shared, given, claimed}}
-# $statements     the release and the claim of every hostname, with when each was requested and
-#                 answered and its exit status
+# $statements     the release, the taker's declarations and the claim of every hostname, with when
+#                 each was requested and answered and its exit status
 # $posts          the client's ledger lines of kind "post"
 # $delivered      one {sequence, domain} for every output record
 # $strict[0]      the strict delivery verdict over all outputs and the records answered 200

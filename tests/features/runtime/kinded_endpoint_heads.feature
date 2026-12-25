@@ -32,8 +32,10 @@ Feature: Endpoint kinds select their Plexus heads and bodies
       | 3            | HTTP       |
       | 1            | WEBSOCKETS |
       | 3            | WEBSOCKETS |
+      | 1            | PROMETHEUS |
+      | 3            | PROMETHEUS |
 
-  Scenario Outline: An HTTP endpoint body has no signaling protocol clause
+  Scenario Outline: A <kind> endpoint body has no signaling protocol clause
     Given a <cluster_size> node nervix cluster is started
     And the active domain is "{{domain}}"
     And the leader node is configured with these Plexus statements
@@ -43,7 +45,7 @@ Feature: Endpoint kinds select their Plexus heads and bodies
       """
     When these Plexus statements fail
       """
-      CREATE HTTP ENDPOINT intake ON edge PATH '/events' WITH SIGNALING PROTOCOL handshake;
+      CREATE <kind> ENDPOINT intake ON edge PATH '/events' WITH SIGNALING PROTOCOL handshake;
       """
     Then the last command error contains
       """
@@ -51,9 +53,11 @@ Feature: Endpoint kinds select their Plexus heads and bodies
       """
 
     Examples:
-      | cluster_size |
-      | 1            |
-      | 3            |
+      | cluster_size | kind       |
+      | 1            | HTTP       |
+      | 3            | HTTP       |
+      | 1            | PROMETHEUS |
+      | 3            | PROMETHEUS |
 
   Scenario Outline: An ingestor reference must have its declared endpoint kind
     Given a <cluster_size> node nervix cluster is started
@@ -90,3 +94,7 @@ Feature: Endpoint kinds select their Plexus heads and bodies
       | 3            | HTTP          | WEBSOCKETS    |
       | 1            | WEBSOCKETS    | HTTP          |
       | 3            | WEBSOCKETS    | HTTP          |
+      | 1            | PROMETHEUS    | HTTP          |
+      | 3            | PROMETHEUS    | HTTP          |
+      | 1            | PROMETHEUS    | WEBSOCKETS    |
+      | 3            | PROMETHEUS    | WEBSOCKETS    |

@@ -552,6 +552,9 @@ impl RuntimeStateStore {
         Ok(largest)
     }
 
+    /// The current checkpoints of `domain` that hold state of one of `kinds`, in key order, read
+    /// from the keys of those kinds alone.
+    ///
     /// The active pointer, checkpoint headers and every listed checkpoint's chunks share this one
     /// view.
     pub(in crate::runtime) fn snapshot_backup_domain(
@@ -561,40 +564,43 @@ impl RuntimeStateStore {
     ) -> error_stack::Result<BackupCheckpointView, RuntimePersistenceError> {
         let view = self.db.snapshot();
         let namespace = self.active_namespace(&view, domain)?;
+        // One kind's keys lie together, and the kinds follow each other in the order of their
+        // stored tags.
+        let mut selected = kinds.to_vec();
+        selected.sort_unstable_by_key(|kind| u8::from(*kind));
+        selected.dedup();
         let mut checkpoints = Vec::new();
-        let prefix = namespace.prefix(domain);
-        // Both iterators traverse the same immutable view in key order. The first requests only
-        // keys, and the second requests each stored size without requesting its value.
-        for (key_item, size_item) in view
-            .prefix(&self.latest, &prefix)
-            .zip(view.prefix(&self.latest, &prefix))
-        {
-            let key = key_item
-                .key()
-                .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
-                .map_err(|cause| {
-                    Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-                })?;
-            let (_, stored) = physical_placement(&key)?;
-            // The runtime supplies the fixed backup selection of at most six kinds.
-            if !kinds.contains(&stored.state.kind()) {
-                continue;
+        for kind in selected {
+            let prefix = namespace.kind_prefix(domain, kind);
+            // Both iterators traverse the same immutable view in key order. The first requests
+            // only keys, and the second requests each stored size without requesting its value.
+            for (key_item, size_item) in view
+                .prefix(&self.latest, &prefix)
+                .zip(view.prefix(&self.latest, &prefix))
+            {
+                let key = key_item
+                    .key()
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
+                    .map_err(|cause| {
+                        Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+                    })?;
+                let (_, stored) = physical_placement(&key)?;
+                let raw_bytes = size_item
+                    .size()
+                    .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
+                    .map_err(|cause| {
+                        Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
+                    })?;
+                checkpoints.push(checkpoint_reader::ListedCheckpoint::new(
+                    stored,
+                    view.clone(),
+                    self.latest.clone(),
+                    self.checkpoint_chunks.clone(),
+                    key.to_vec(),
+                    raw_bytes,
+                    self.failures.clone(),
+                ));
             }
-            let raw_bytes = size_item
-                .size()
-                .stop_on_failure(&self.failures, LocalDatabaseOperation::Iterate)
-                .map_err(|cause| {
-                    Report::new(cause).change_context(RuntimePersistenceError::ReadValue)
-                })?;
-            checkpoints.push(checkpoint_reader::ListedCheckpoint::new(
-                stored,
-                view.clone(),
-                self.latest.clone(),
-                self.checkpoint_chunks.clone(),
-                key.to_vec(),
-                raw_bytes,
-                self.failures.clone(),
-            ));
         }
         Ok(BackupCheckpointView { checkpoints })
     }

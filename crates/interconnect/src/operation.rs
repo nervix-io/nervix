@@ -16,7 +16,10 @@
 
 use std::fmt;
 
-use nervix_models::{ClusterNodeIdentity, DomainName, ModelKind, ModelName, NodeRef, RelayName};
+use nervix_models::{
+    ClusterNodeIdentity, ClusterNodeName, DomainName, ModelKind, ModelName, NodeRef, NodeUnitRef,
+    RelayName,
+};
 use rkyv::{Archive, Deserialize, Serialize};
 use thiserror::Error;
 
@@ -45,6 +48,17 @@ pub enum RemoteOperationSubject {
         domain: DomainName,
         relay: RelayName,
         subscriber: ClusterNodeIdentity,
+    },
+    /// One unit of a domain's execution graph that a planned move is taking away from `node`. Its
+    /// state was copied for its next owner, so it takes nothing in until that move ends.
+    MovingUnit {
+        domain: DomainName,
+        unit: NodeUnitRef,
+        node: ClusterNodeName,
+        /// The node that answers with this, when it was asked about another unit, which has to take
+        /// a key over from the moving one. It goes on once it knows the moving unit's next owner,
+        /// which can be before or after the node that asked it does.
+        claimant: Option<ClusterNodeName>,
     },
 }
 
@@ -85,6 +99,17 @@ impl RemoteOperationSubject {
             subscriber: subscriber.clone(),
         }
     }
+
+    /// The unit `unit` of `domain`, which was asked itself, and which a planned move is taking away
+    /// from `node`.
+    pub fn moving_unit(domain: &DomainName, unit: NodeUnitRef, node: &ClusterNodeName) -> Self {
+        Self::MovingUnit {
+            domain: domain.clone(),
+            unit,
+            node: node.clone(),
+            claimant: None,
+        }
+    }
 }
 
 impl fmt::Display for RemoteOperationSubject {
@@ -116,6 +141,18 @@ impl fmt::Display for RemoteOperationSubject {
                 formatter,
                 "subscription interest of node '{subscriber}' in relay '{relay}' in domain \
                  '{domain}'"
+            ),
+            Self::MovingUnit {
+                domain,
+                unit,
+                node,
+                claimant: _,
+            } => write!(
+                formatter,
+                "{} '{}'{} in domain '{domain}', which is moving away from node '{node}',",
+                unit.node.kind.as_str(),
+                unit.node.identifier.as_str(),
+                unit.unit.label_suffix(),
             ),
         }
     }

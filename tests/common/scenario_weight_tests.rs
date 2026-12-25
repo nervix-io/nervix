@@ -188,7 +188,7 @@ async fn scenario_weight_holds_its_slots_through_the_admissions_lifetime() {
                 .await,
         );
     }
-    let mut next = Box::pin(slots.admit_with(
+    let mut next = std::pin::pin!(slots.admit_with(
         FeatureLimit::Unlimited,
         ScenarioLength::Ordinary,
         weight(&["slots_4"]),
@@ -223,7 +223,7 @@ async fn scenario_weight_gathers_free_slots_before_smaller_first_attempts() {
                 .await,
         );
     }
-    let mut weighted = Box::pin(slots.admit_with(
+    let mut weighted = std::pin::pin!(slots.admit_with(
         FeatureLimit::Unlimited,
         ScenarioLength::Ordinary,
         weight(&["slots_2"]),
@@ -232,7 +232,7 @@ async fn scenario_weight_gathers_free_slots_before_smaller_first_attempts() {
         |_| {},
     ));
     assert!(futures_util::poll!(weighted.as_mut()).is_pending());
-    let mut behind = Box::pin(slots.admit_with(
+    let mut behind = std::pin::pin!(slots.admit_with(
         FeatureLimit::Unlimited,
         ScenarioLength::Ordinary,
         ScenarioWeight::ONE,
@@ -273,7 +273,7 @@ async fn scenario_weight_still_gives_retries_priority_and_respects_feature_limit
                 .await,
         );
     }
-    let mut first = Box::pin(slots.admit_with(
+    let mut first = std::pin::pin!(slots.admit_with(
         FeatureLimit::WasmStateReset,
         ScenarioLength::LongRunning,
         weight(&["slots_4"]),
@@ -282,7 +282,7 @@ async fn scenario_weight_still_gives_retries_priority_and_respects_feature_limit
         |_| {},
     ));
     assert!(futures_util::poll!(first.as_mut()).is_pending());
-    let mut retry = Box::pin(slots.admit_with(
+    let mut retry = std::pin::pin!(slots.admit_with(
         FeatureLimit::Unlimited,
         ScenarioLength::Ordinary,
         ScenarioWeight::ONE,
@@ -309,7 +309,7 @@ async fn scenario_weight_still_gives_retries_priority_and_respects_feature_limit
     for _ in 0..4 {
         drop(running.pop());
     }
-    let mut same_feature = Box::pin(slots.admit_with(
+    let mut same_feature = std::pin::pin!(slots.admit_with(
         FeatureLimit::WasmStateReset,
         ScenarioLength::Ordinary,
         weight(&["slots_4"]),

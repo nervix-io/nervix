@@ -336,6 +336,7 @@ fn claim_of_acme(entity: ModelKind, name: &str) -> PartitionTransitionRequest {
             claimant: Unit::partition(5),
         },
         key: acme(),
+        time: PartitionReleaseTime::WorkFinished,
     }
 }
 

@@ -253,10 +253,7 @@ pub(super) async fn run_paced_ingestor<C, H, D>(
         }
 
         match host.replay_buffered().await {
-            Ok(true) => {
-                flush_paced_ingestor(&mut host).await;
-                continue;
-            }
+            Ok(true) => continue,
             Ok(false) => {}
             // An enforced stop, or the end of the node's executor, cut the delivery, which is no
             // failure, and it ends the loop.

@@ -168,6 +168,50 @@ class OnnxRuntimeDownloadTests(unittest.TestCase):
             self.work / ".nervix-deps/onnxruntime" / package / "lib/libonnxruntime.so",
         )
 
+    def run_scenario_recipe(
+        self, recipe: str, build: str, packaged_runtime: str = "",
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                "just", "--no-deps", "--justfile", str(REPOSITORY / "justfile"),
+                "--working-directory", str(self.work), recipe, build,
+            ],
+            cwd=REPOSITORY,
+            env=self.environment | {"NERVIX_TEST_PACKAGED_ONNX_RUNTIME": packaged_runtime},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_scenario_recipes_select_the_runtime_and_stop_if_setup_fails(self) -> None:
+        scripts = self.work / "scripts"
+        scripts.mkdir()
+        (scripts / "download_onnxruntime.sh").symlink_to(DOWNLOADER)
+        (scripts / "require_packaged_onnxruntime.sh").write_text(
+            'printf "%s\\n" "${NERVIX_TEST_PACKAGED_ONNX_RUNTIME:?packaged ONNX Runtime is missing}"\n'
+        )
+        (self.work / "rust-toolchain.toml").symlink_to(REPOSITORY / "rust-toolchain.toml")
+        self.fake_executable("cargo", "print(os.environ['ORT_DYLIB_PATH'])\n")
+        development = self.run_download("--print-path")
+        self.assertEqual(development.returncode, 0, development.stderr)
+        packaged_runtime = "/usr/local/lib/libonnxruntime.so"
+
+        for recipe in ("test-kafka-sign-in", "test-password-scenarios", "test-interconnect-scenarios"):
+            with self.subTest(recipe=recipe):
+                ordinary = self.run_scenario_recipe(recipe, "ordinary")
+                self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+                self.assertEqual(ordinary.stdout, development.stdout)
+
+                fips = self.run_scenario_recipe(recipe, "fips", packaged_runtime)
+                self.assertEqual(fips.returncode, 0, fips.stderr)
+                self.assertEqual(fips.stdout.strip(), packaged_runtime)
+
+                self.calls.unlink()
+                missing = self.run_scenario_recipe(recipe, "fips")
+                self.assertNotEqual(missing.returncode, 0)
+                self.assertIn("packaged ONNX Runtime is missing", missing.stderr)
+                self.assertFalse(self.calls.exists(), "Cargo ran despite the setup failure")
+
     def test_image_recipes_select_the_target_and_build_options(self) -> None:
         self.fake_executable("docker")
         environment = self.environment | {

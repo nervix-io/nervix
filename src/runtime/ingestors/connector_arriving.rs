@@ -71,10 +71,10 @@ enum ArrivalWait {
 }
 
 impl RuntimeIngestorHost {
-    /// Takes in an answer whose body arrives as it is read, which `in_hand` counts, under the
-    /// quiesce decision in effect before any of its body is read. Each run of its messages is taken
-    /// in at the instant it is accepted, as the answer arrives, and an answer read whole at the
-    /// instant it was read.
+    /// Takes in an answer whose body arrives as it is read, which `in_hand` counts, behind
+    /// everything the quiesce still retains and under the quiesce decision in effect before any of
+    /// its body is read. Each run of its messages is taken in at the instant it is accepted, as the
+    /// answer arrives, and an answer read whole at the instant it was read.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -87,7 +87,9 @@ impl RuntimeIngestorHost {
         answer: ArrivingPollMessage,
         in_hand: NodeQuiesceWorkGuard,
     ) -> IngestorIntakeResult<ArrivingIntake> {
-        match self.quiesce.arriving_intake() {
+        // A paced ingestor's transport needs no service between polls.
+        let decided = self.decide_behind_retained(None).await?;
+        match self.quiesce.arriving_intake(&decided) {
             ArrivingQuiesceIntake::Stream => {
                 let taken = self.stream_arriving(answer).await;
                 self.collector.count_until_flushed(in_hand);

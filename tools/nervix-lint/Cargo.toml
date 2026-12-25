@@ -11,8 +11,8 @@ version = "0.1.0"
 [workspace.dependencies]
 ahash = "0.8"
 anyhow = "1"
-bolero = "=0.13.4"
-error-stack = "0.6"
+bolero = "0.13.4"
+error-stack = "0.8.0"
 indexmap = "2"
 meticulous = "0.2.0-pre.2"
 nervix-primitives = { path = "../../crates/primitives", features = ["native"] }

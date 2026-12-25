@@ -219,7 +219,7 @@ async fn a_run_asks_the_owner_only_after_its_scenarios_waited_a_whole_period_and
     let grown = RefCell::new(Vec::new());
     let growth = RunSlotGrowth::after_start(ScenarioSuite::Scenarios, count(3), count(8))
         .expect("three slots are fewer than the 24 of eight CPUs");
-    let mut growing = Box::pin(grow_while_scenarios_wait(
+    let mut growing = std::pin::pin!(grow_while_scenarios_wait(
         growth,
         &pool,
         || owner.ask(),
@@ -237,7 +237,7 @@ async fn a_run_asks_the_owner_only_after_its_scenarios_waited_a_whole_period_and
         "a full pool with no waiting scenario asks nothing"
     );
 
-    let mut waiting = Box::pin(admit(&pool, "waiting scenario"));
+    let mut waiting = std::pin::pin!(admit(&pool, "waiting scenario"));
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     assert!(futures_util::poll!(growing.as_mut()).is_pending());
     nervix_primitives::time::advance(RUN_SLOT_GROWTH_PERIOD - Duration::from_secs(1)).await;
@@ -272,13 +272,13 @@ async fn a_slot_that_frees_up_within_the_period_spares_the_question() {
     let owner = ScriptedOwner::answering([]);
     let growth = RunSlotGrowth::after_start(ScenarioSuite::Scenarios, count(1), count(8))
         .expect("one slot is fewer than the 24 of eight CPUs");
-    let mut growing = Box::pin(grow_while_scenarios_wait(
+    let mut growing = std::pin::pin!(grow_while_scenarios_wait(
         growth,
         &pool,
         || owner.ask(),
         |growth| panic!("the run grew without waiting: {growth:?}"),
     ));
-    let mut waiting = Box::pin(admit(&pool, "waiting scenario"));
+    let mut waiting = std::pin::pin!(admit(&pool, "waiting scenario"));
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     assert!(futures_util::poll!(growing.as_mut()).is_pending());
 
@@ -298,13 +298,13 @@ async fn a_run_the_owner_finds_no_room_for_asks_again_after_another_period() {
     let grown = RefCell::new(Vec::new());
     let growth = RunSlotGrowth::after_start(ScenarioSuite::Scenarios, count(1), count(8))
         .expect("one slot is fewer than the 24 of eight CPUs");
-    let mut growing = Box::pin(grow_while_scenarios_wait(
+    let mut growing = std::pin::pin!(grow_while_scenarios_wait(
         growth,
         &pool,
         || owner.ask(),
         |growth| grown.borrow_mut().push(growth),
     ));
-    let mut waiting = Box::pin(admit(&pool, "waiting scenario"));
+    let mut waiting = std::pin::pin!(admit(&pool, "waiting scenario"));
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     assert!(futures_util::poll!(growing.as_mut()).is_pending());
 
@@ -344,7 +344,7 @@ async fn a_run_stops_growing_once_it_holds_the_slots_of_every_usable_cpu() {
     let owner = ScriptedOwner::answering([Ok(5)]);
     let growth = RunSlotGrowth::after_start(ScenarioSuite::Scenarios, count(3), count(2))
         .expect("three slots are fewer than the six of two CPUs");
-    let mut growing = Box::pin(grow_while_scenarios_wait(
+    let mut growing = std::pin::pin!(grow_while_scenarios_wait(
         growth,
         &pool,
         || owner.ask(),
@@ -384,13 +384,13 @@ async fn an_owner_that_fails_ends_growth_with_its_report() {
     }))]);
     let growth = RunSlotGrowth::after_start(ScenarioSuite::Scenarios, count(1), count(8))
         .expect("one slot is fewer than the 24 of eight CPUs");
-    let mut growing = Box::pin(grow_while_scenarios_wait(
+    let mut growing = std::pin::pin!(grow_while_scenarios_wait(
         growth,
         &pool,
         || owner.ask(),
         |growth| panic!("a failed question grows nothing: {growth:?}"),
     ));
-    let mut waiting = Box::pin(admit(&pool, "waiting scenario"));
+    let mut waiting = std::pin::pin!(admit(&pool, "waiting scenario"));
     assert!(futures_util::poll!(waiting.as_mut()).is_pending());
     assert!(futures_util::poll!(growing.as_mut()).is_pending());
 

@@ -17,8 +17,10 @@ def branch_name:
     if type == "array" and length > 0 then (.[0] | cell_value) else null end;
 def checkpoint_facts:
     {branch: (.branch // null), generation: (.checkpoint.generation // null),
-     committed_revision: (.checkpoint.committed_revision // null),
-     latest_revision: (.checkpoint.latest_revision // null), stage: (.checkpoint.stage // null)};
+     published_revision: (.checkpoint.published_revision // null),
+     persisted_revision: (.checkpoint.persisted_revision // null),
+     replicas: (.checkpoint.replicas // null),
+     latest_save_failed: .checkpoint.latest_save_failed};
 def unit_observation:
     {unit: (.unit | unit_label), owner, replicas,
      origin: {node: .origin.node.node_id, incarnation: .origin.node.incarnation,

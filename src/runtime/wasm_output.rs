@@ -739,17 +739,27 @@ impl WasmOutputValidator<'_> {
     }
 }
 
+/// What became of the output one guest callback emitted.
+#[derive(Debug)]
+pub(super) enum WasmOutputDispatch {
+    /// All of it left for its routes, and the inputs the callback decided are held back.
+    Dispatched,
+    /// The guest emitted output it is not allowed to produce. None of it left, and the callback
+    /// decided no input.
+    Refused(Report<WasmInstanceError>),
+    /// A part of valid output could not be built. The parts before it may have left, and every
+    /// input the callback decided is held back.
+    CutShort(Report<WasmInstanceError>),
+}
+
 /// Dispatch the output one guest callback emitted, and hold back the success of every input the
-/// callback decided until the checkpoint that completes the callback reaches its boundary.
-///
-/// Output that fails validation decides nothing the guest reported: every input the branch holds
-/// goes to the processor's own error arms instead, and nothing is dispatched.
+/// callback decided until the guest's state is saved after it.
 pub(super) async fn dispatch_wasm_output_envelopes(
     context: WasmOutputContext<'_>,
     outputs: Vec<WasmEnvelope>,
     ack_map: &mut WasmAckMap,
-    holds: &mut WasmCheckpointHolds,
-) -> error_stack::Result<(), WasmInstanceError> {
+    holds: &mut WasmCallbackHolds,
+) -> WasmOutputDispatch {
     let WasmOutputContext {
         branch,
         node_kind,
@@ -772,23 +782,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
     .validate(outputs)
     {
         Ok(outputs) => outputs,
-        Err(error) => {
-            let failure = module.emission_failure(error);
-            let reporting = WasmCallbackReporting {
-                runtime: &branch.runtime,
-                domain: &branch.domain,
-                node_kind,
-                processor,
-                routing: branch.routing_snapshot.as_deref(),
-                key: &branch.key,
-                execution_now,
-            };
-            // Output the guest is not allowed to produce is the guest breaking its contract.
-            reporting
-                .fail_held_inputs(ack_map, holds, MessageErrorClass::INTERNAL, &failure)
-                .await;
-            return Ok(());
-        }
+        Err(error) => return WasmOutputDispatch::Refused(module.emission_failure(error)),
     };
     for token in wasm_callback_decided_tokens(&validated_outputs) {
         let context = ack_map.get(&token).verified(
@@ -813,7 +807,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
         )
         .await;
         let output_route = &mut output_routes.routes[output.output_route_index];
-        let output_batch = relay_batch_from_wasm_output(
+        let built = relay_batch_from_wasm_output(
             key,
             output.schema,
             output.batch,
@@ -825,8 +819,11 @@ pub(super) async fn dispatch_wasm_output_envelopes(
                 result_roots,
                 execution_now,
             },
-        )
-        .map_err(|error| module.emission_failure(error))?;
+        );
+        let output_batch = match built {
+            Ok(output_batch) => output_batch,
+            Err(error) => return WasmOutputDispatch::CutShort(module.emission_failure(error)),
+        };
         if output_batch.batch.message_count() == 0 {
             continue;
         }
@@ -857,7 +854,7 @@ pub(super) async fn dispatch_wasm_output_envelopes(
             );
         }
     }
-    Ok(())
+    WasmOutputDispatch::Dispatched
 }
 
 pub(super) struct WasmRouteDispatchContext<'a> {
@@ -2196,9 +2193,9 @@ mod tests {
             .snapshot()
             .assured("the installed unpaced domain has a running clock")
             .now();
-        let mut holds = WasmCheckpointHolds::default();
+        let mut holds = WasmCallbackHolds::default();
         let result_roots = detached_result_roots();
-        dispatch_wasm_output_envelopes(
+        let dispatched = dispatch_wasm_output_envelopes(
             WasmOutputContext {
                 branch: &mut branch,
                 node_kind: ModelKind::WasmProcessor,
@@ -2216,8 +2213,11 @@ mod tests {
             &mut ack_map,
             &mut holds,
         )
-        .await
-        .assured("the callback reports a relay refusal as a row failure");
+        .await;
+        assert!(
+            matches!(dispatched, WasmOutputDispatch::Dispatched),
+            "the callback reports a relay refusal as a row failure: {dispatched:?}"
+        );
 
         assert!(matches!(sent_completion.wait().await, AckOutcome::NoAck(_)));
         let deferred_task = nervix_primitives::task::spawn(deferred_completion.wait());

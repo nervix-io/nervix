@@ -120,14 +120,14 @@ impl SavedStateRejection {
 /// return code. An accepted request is scheduled for after the callback returns and is scoped to
 /// the calling branch and the state generation it runs in; a guest cannot name another processor,
 /// domain, branch, or generation. Acceptance says the host took the request, never that the new
-/// lifetime is durable: the guest learns that only by being asked to initialize again.
+/// lifetime began: the guest learns that only by being asked to initialize again.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StateResetRequestAnswer {
     /// The host took the request and replaces the lifetime once the callback returns.
     Accepted,
     /// The guest operation in progress cannot carry a request, so nothing was scheduled. Only the
-    /// callbacks that the host completes with a checkpoint — processing a batch, a timeout, and a
-    /// quiesce flush — have uncommitted effects a reset can discard.
+    /// callbacks that the host completes by saving the guest's state — processing a batch, a
+    /// timeout, and a quiesce flush — have uncommitted effects a reset can discard.
     Refused,
 }
 

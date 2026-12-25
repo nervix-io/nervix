@@ -1,4 +1,4 @@
-//! Public checks of large guest save capture, interruption, and resumed restore bytes.
+//! Public checks of guest save capture, interruption, and resumed restore bytes.
 //!
 //! Layer: test harness.
 //! - **Owns.** Arming a guest-section interruption and comparing the raw guest blobs of two
@@ -27,8 +27,15 @@ fn given_guest_save_capture_is_interrupted(
         .interrupt_guest_save_capture(domain, entity, chunks);
 }
 
-/// The guest saves an archive holds, keyed by processor and branch fingerprint.
-fn archived_guest_saves(path: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
+/// The least each compared save holds: any state at all.
+const ANY_GUEST_SAVE_BYTES: usize = 1;
+
+/// The least each compared save holds: more than the default bulk budget.
+const LARGE_GUEST_SAVE_BYTES: usize = 32 * 1024 * 1024 + 1;
+
+/// The guest saves an archive holds, keyed by processor and branch fingerprint. Each holds at
+/// least `smallest` bytes.
+fn archived_guest_saves(path: &std::path::Path, smallest: usize) -> BTreeMap<String, Vec<u8>> {
     let copy = copy_of_archive(path);
     let mut saves = BTreeMap::new();
     for (section, bytes) in copy.sections {
@@ -43,8 +50,9 @@ fn archived_guest_saves(path: &std::path::Path) -> BTreeMap<String, Vec<u8>> {
     assert_eq!(saves.len(), 2, "both guest branches have archived saves");
     for (entry, bytes) in &saves {
         assert!(
-            bytes.len() > 32 * 1024 * 1024,
-            "the saved guest {entry} exceeds the default bulk budget"
+            bytes.len() >= smallest,
+            "the saved guest {entry} holds {} bytes, fewer than {smallest}",
+            bytes.len()
         );
     }
     saves
@@ -72,58 +80,52 @@ impl GuestSaveSummary {
 /// are: a 40 MiB save printed whole buries the difference in hundreds of megabytes of output.
 struct GuestSaveDifference {
     entry: String,
-    source: Option<GuestSaveSummary>,
-    restored: Option<GuestSaveSummary>,
+    first: Option<GuestSaveSummary>,
+    second: Option<GuestSaveSummary>,
     first_differing_offset: Option<usize>,
-    source_bytes_at_offset: Vec<u8>,
-    restored_bytes_at_offset: Vec<u8>,
+    first_bytes_at_offset: Vec<u8>,
+    second_bytes_at_offset: Vec<u8>,
 }
 
 impl GuestSaveDifference {
-    fn between(
-        source: &BTreeMap<String, Vec<u8>>,
-        restored: &BTreeMap<String, Vec<u8>>,
-    ) -> Vec<Self> {
-        let entries = source
-            .keys()
-            .chain(restored.keys())
-            .collect::<BTreeSet<_>>();
+    fn between(first: &BTreeMap<String, Vec<u8>>, second: &BTreeMap<String, Vec<u8>>) -> Vec<Self> {
+        let entries = first.keys().chain(second.keys()).collect::<BTreeSet<_>>();
         let mut differences = Vec::new();
         for entry in entries {
-            let source_bytes = source.get(entry);
-            let restored_bytes = restored.get(entry);
-            if source_bytes == restored_bytes {
+            let first_bytes = first.get(entry);
+            let second_bytes = second.get(entry);
+            if first_bytes == second_bytes {
                 continue;
             }
-            differences.push(Self::of(entry, source_bytes, restored_bytes));
+            differences.push(Self::of(entry, first_bytes, second_bytes));
         }
         differences
     }
 
-    fn of(entry: &str, source: Option<&Vec<u8>>, restored: Option<&Vec<u8>>) -> Self {
+    fn of(entry: &str, first: Option<&Vec<u8>>, second: Option<&Vec<u8>>) -> Self {
         let mut difference = Self {
             entry: entry.to_string(),
-            source: source.map(|bytes| GuestSaveSummary::of(bytes)),
-            restored: restored.map(|bytes| GuestSaveSummary::of(bytes)),
+            first: first.map(|bytes| GuestSaveSummary::of(bytes)),
+            second: second.map(|bytes| GuestSaveSummary::of(bytes)),
             first_differing_offset: None,
-            source_bytes_at_offset: Vec::new(),
-            restored_bytes_at_offset: Vec::new(),
+            first_bytes_at_offset: Vec::new(),
+            second_bytes_at_offset: Vec::new(),
         };
-        let (Some(source), Some(restored)) = (source, restored) else {
+        let (Some(first), Some(second)) = (first, second) else {
             return difference;
         };
-        let mismatch = source
+        let mismatch = first
             .iter()
-            .zip(restored.iter())
-            .position(|(source_byte, restored_byte)| source_byte != restored_byte);
+            .zip(second.iter())
+            .position(|(first_byte, second_byte)| first_byte != second_byte);
         // Saves that agree on their common prefix differ first where the shorter one ends.
         let offset = match mismatch {
             Some(offset) => offset,
-            None => source.len().min(restored.len()),
+            None => first.len().min(second.len()),
         };
         difference.first_differing_offset = Some(offset);
-        difference.source_bytes_at_offset = Self::window(source, offset);
-        difference.restored_bytes_at_offset = Self::window(restored, offset);
+        difference.first_bytes_at_offset = Self::window(first, offset);
+        difference.second_bytes_at_offset = Self::window(second, offset);
         difference
     }
 
@@ -145,7 +147,7 @@ impl GuestSaveDifference {
         let last_offset = changed
             .len()
             .checked_sub(1)
-            .verified("archived_guest_saves asserted that every save exceeds 32 MiB");
+            .verified("archived_guest_saves asserted that every save holds some bytes");
         let original_byte = changed[last_offset];
         changed[last_offset] = !original_byte;
         altered.remove(&removed_entry);
@@ -156,22 +158,22 @@ impl GuestSaveDifference {
         assert_eq!(changed_difference.entry, changed_entry);
         assert_eq!(changed_difference.first_differing_offset, Some(last_offset));
         assert_eq!(
-            changed_difference.source_bytes_at_offset,
+            changed_difference.first_bytes_at_offset,
             vec![original_byte]
         );
         assert_eq!(
-            changed_difference.restored_bytes_at_offset,
+            changed_difference.second_bytes_at_offset,
             vec![!original_byte]
         );
         let removed_difference = &differences[1];
         assert_eq!(removed_difference.entry, removed_entry);
         assert!(
-            removed_difference.restored.is_none(),
+            removed_difference.second.is_none(),
             "the removed save is reported absent"
         );
         let described = removed_difference.to_string();
         assert!(
-            described.ends_with(", restored absent"),
+            described.ends_with(", second absent"),
             "the absent save is described as absent: {described}"
         );
         let described = changed_difference.to_string();
@@ -198,54 +200,81 @@ impl std::fmt::Display for GuestSaveSummary {
 
 impl std::fmt::Display for GuestSaveDifference {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}: source ", self.entry)?;
-        match &self.source {
+        write!(formatter, "{}: first ", self.entry)?;
+        match &self.first {
             Some(summary) => write!(formatter, "{summary}")?,
             None => write!(formatter, "absent")?,
         }
-        write!(formatter, ", restored ")?;
-        match &self.restored {
+        write!(formatter, ", second ")?;
+        match &self.second {
             Some(summary) => write!(formatter, "{summary}")?,
             None => write!(formatter, "absent")?,
         }
         if let Some(offset) = self.first_differing_offset {
             write!(
                 formatter,
-                ", first differing offset {offset}: source {:02x?}, restored {:02x?}",
-                self.source_bytes_at_offset, self.restored_bytes_at_offset
+                ", first differing offset {offset}: first {:02x?}, second {:02x?}",
+                self.first_bytes_at_offset, self.second_bytes_at_offset
             )?;
         }
         Ok(())
     }
 }
 
-#[then(expr = "backup archives {string} and {string} have identical guest saves above 32 MiB")]
-async fn then_large_guest_saves_match(world: &mut ScenarioWorld, source: String, restored: String) {
-    let source_path = archive_path(world, &source);
-    let restored_path = archive_path(world, &restored);
-    // Each archive holds two guest saves above 32 MiB, so both are read, digested and compared on
-    // a blocking task.
-    off_the_runner(move || {
-        assert_same_guest_saves(&source_path, &restored_path, &source, &restored);
-    })
-    .await;
+#[then(expr = "backup archives {string} and {string} have identical guest saves")]
+async fn then_guest_saves_match(world: &mut ScenarioWorld, first: String, second: String) {
+    let comparison = GuestSaveComparison::of(world, first, second, ANY_GUEST_SAVE_BYTES);
+    comparison.assert_identical().await;
 }
 
-/// Asserts that the archives at `source_path` and `restored_path`, which the scenario calls
-/// `source` and `restored`, hold byte-for-byte identical guest saves above 32 MiB.
-fn assert_same_guest_saves(source_path: &Path, restored_path: &Path, source: &str, restored: &str) {
-    let source_saves = archived_guest_saves(source_path);
-    let restored_saves = archived_guest_saves(restored_path);
-    GuestSaveDifference::qualify(&source_saves);
-    let differences = GuestSaveDifference::between(&source_saves, &restored_saves);
-    let described = differences
-        .iter()
-        .map(GuestSaveDifference::to_string)
-        .collect::<Vec<_>>();
-    assert!(
-        differences.is_empty(),
-        "the restored guest saves are byte-for-byte identical; {source} and {restored} differ in: \
-         {}",
-        described.join("; ")
-    );
+#[then(expr = "backup archives {string} and {string} have identical guest saves above 32 MiB")]
+async fn then_large_guest_saves_match(world: &mut ScenarioWorld, first: String, second: String) {
+    let comparison = GuestSaveComparison::of(world, first, second, LARGE_GUEST_SAVE_BYTES);
+    comparison.assert_identical().await;
+}
+
+/// Two archives whose guest saves a scenario compares, by the names it calls them.
+struct GuestSaveComparison {
+    first: String,
+    first_path: PathBuf,
+    second: String,
+    second_path: PathBuf,
+    smallest: usize,
+}
+
+impl GuestSaveComparison {
+    fn of(world: &mut ScenarioWorld, first: String, second: String, smallest: usize) -> Self {
+        let first_path = archive_path(world, &first);
+        let second_path = archive_path(world, &second);
+        Self {
+            first,
+            first_path,
+            second,
+            second_path,
+            smallest,
+        }
+    }
+
+    /// Asserts that both archives hold byte-for-byte identical guest saves. Large saves take a
+    /// while to read, digest and compare, so a blocking task does it.
+    async fn assert_identical(self) {
+        off_the_runner(move || {
+            let first_saves = archived_guest_saves(&self.first_path, self.smallest);
+            let second_saves = archived_guest_saves(&self.second_path, self.smallest);
+            GuestSaveDifference::qualify(&first_saves);
+            let differences = GuestSaveDifference::between(&first_saves, &second_saves);
+            let described = differences
+                .iter()
+                .map(GuestSaveDifference::to_string)
+                .collect::<Vec<_>>();
+            assert!(
+                differences.is_empty(),
+                "the guest saves are byte-for-byte identical; {} and {} differ in: {}",
+                self.first,
+                self.second,
+                described.join("; ")
+            );
+        })
+        .await;
+    }
 }

@@ -27,10 +27,16 @@
 use std::{
     error::Error,
     fmt,
+    fs::Metadata,
+    future::Future,
     io::{self, Read, Seek, SeekFrom, Write},
 };
 
 use nervix_primitives::sync::StdArc;
+use tokio::{
+    fs::File,
+    io::{AsyncReadExt as _, AsyncSeekExt as _},
+};
 
 /// Which of the node's own files an operation touched. It names a family, never a path, so a
 /// report of the fault reveals no resource, domain or file name.
@@ -132,7 +138,7 @@ const STORAGE_FAULTS: &[i32] = &[
                   source accessor only borrows its wrapped cause"
     )
 )]
-fn storage_fault_code(error: &io::Error) -> Option<i32> {
+fn storage_fault_code(error: &(dyn Error + 'static)) -> Option<i32> {
     let mut next: Option<&(dyn Error + 'static)> = Some(error);
     while let Some(current) = next {
         if let Some(io_error) = current.downcast_ref::<io::Error>() {
@@ -194,6 +200,16 @@ impl NodeFiles {
 
     /// Run one storage `operation` on a node-owned `file`. A storage fault reaches the owner
     /// before the error returns to the caller.
+    pub fn attempt<T>(
+        &self,
+        file: NodeFile,
+        operation: NodeFileOperation,
+        call: impl FnOnce() -> io::Result<T>,
+    ) -> io::Result<T> {
+        self.attempt_with_error(file, operation, call)
+    }
+
+    /// A library's storage call may return its own error around the underlying I/O error.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(
@@ -201,16 +217,26 @@ impl NodeFiles {
                       job or reader, exactly once"
         )
     )]
-    pub fn attempt<T>(
+    pub fn attempt_with_error<T, E: Error + From<io::Error> + 'static>(
         &self,
         file: NodeFile,
         operation: NodeFileOperation,
-        call: impl FnOnce() -> io::Result<T>,
+        call: impl FnOnce() -> Result<T, E>,
+    ) -> Result<T, E> {
+        self.check_injected(file, operation)?;
+        call().inspect_err(|error| self.report_fault(file, operation, error))
+    }
+
+    /// Run one asynchronous storage operation with the same failure handling as [`Self::attempt`].
+    pub async fn attempt_async<T>(
+        &self,
+        file: NodeFile,
+        operation: NodeFileOperation,
+        call: impl Future<Output = io::Result<T>>,
     ) -> io::Result<T> {
-        if let Some(error) = self.injected.take(file, operation) {
-            return Err(self.observe(file, operation, error));
-        }
-        call().map_err(|error| self.observe(file, operation, error))
+        self.check_injected(file, operation)?;
+        call.await
+            .inspect_err(|error| self.report_fault(file, operation, error))
     }
 
     /// A reader of a node-owned `file` whose failed reads and seeks are attempted operations.
@@ -231,14 +257,27 @@ impl NodeFiles {
         }
     }
 
+    fn check_injected(&self, file: NodeFile, operation: NodeFileOperation) -> io::Result<()> {
+        if let Some(error) = self.injected.take(file, operation) {
+            self.report_fault(file, operation, &error);
+            return Err(error);
+        }
+        Ok(())
+    }
+
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "hands a storage fault to the node's fatal decision, which \
                                    records it and may never return; ordinary errors call nothing")
     )]
-    fn observe(&self, file: NodeFile, operation: NodeFileOperation, error: io::Error) -> io::Error {
-        if let Some(code) = storage_fault_code(&error)
-            && let Some(owner) = &self.owner
+    fn report_fault(
+        &self,
+        file: NodeFile,
+        operation: NodeFileOperation,
+        error: &(dyn Error + 'static),
+    ) {
+        if let Some(owner) = &self.owner
+            && let Some(code) = storage_fault_code(error)
         {
             owner(NodeFileFault {
                 file,
@@ -246,7 +285,6 @@ impl NodeFiles {
                 code,
             });
         }
-        error
     }
 }
 
@@ -276,6 +314,40 @@ impl<R: Seek> Seek for NodeFileReader<R> {
         let inner = &mut self.inner;
         self.files
             .attempt(self.file, NodeFileOperation::Seek, || inner.seek(position))
+    }
+}
+
+impl NodeFileReader<File> {
+    pub async fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.files
+            .attempt_async(self.file, NodeFileOperation::Read, self.inner.read(buffer))
+            .await
+    }
+
+    pub async fn read_exact(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.files
+            .attempt_async(
+                self.file,
+                NodeFileOperation::Read,
+                self.inner.read_exact(buffer),
+            )
+            .await
+    }
+
+    pub async fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.files
+            .attempt_async(
+                self.file,
+                NodeFileOperation::Seek,
+                self.inner.seek(position),
+            )
+            .await
+    }
+
+    pub async fn metadata(&self) -> io::Result<Metadata> {
+        self.files
+            .attempt_async(self.file, NodeFileOperation::Inspect, self.inner.metadata())
+            .await
     }
 }
 

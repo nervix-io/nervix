@@ -74,10 +74,7 @@ fn page(world: &ScenarioWorld) -> &playwright_rs::Page {
 
 async fn record(world: &ScenarioWorld) -> Vec<ObservedFrame> {
     page(world)
-        .evaluate::<(), Vec<ObservedFrame>>(
-            "() => window.__nervixRequestWindow.record()",
-            None::<&()>,
-        )
+        .evaluate::<Vec<ObservedFrame>>("() => window.__nervixRequestWindow.record()", ())
         .await
         .assured("the bounded frame observer retained the whole observation")
 }
@@ -175,7 +172,7 @@ async fn commands_replied(world: &mut ScenarioWorld, minimum: usize) {
 #[when("the web console finishes its scheduled input callbacks")]
 async fn finish_callbacks(world: &mut ScenarioWorld) {
     page(world)
-        .evaluate::<(), ()>("() => window.__nervixRequestWindow.settle()", None::<&()>)
+        .evaluate::<()>("() => window.__nervixRequestWindow.settle()", ())
         .await
         .assured("the input's scheduled callbacks and their continuations completed");
 }

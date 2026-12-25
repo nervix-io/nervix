@@ -386,15 +386,51 @@ expect_pass 'guest counts after a fault' "${state}" counter --input "${input}" \
     --output "${tmp_dir}/counted.ndjson" --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/counter.json"
 jq -c 'if .branch_name == "alpha" and .sequence >= 60 then .branch_count = .branch_index - 30 else . end' \
     "${tmp_dir}/counted.ndjson" >"${tmp_dir}/counter-reset.ndjson"
-expect_failure 'guest state reset after the fault' 'acknowledged input was lost from guest state' \
+expect_failure 'guest state reset after the fault' 'state durable at the milestone was lost' \
     "${tmp_dir}/counter.json" "${state}" counter --input "${input}" --output "${tmp_dir}/counter-reset.ndjson" \
+    --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/counter.json"
+jq -e '.state_loss == {reported: [], silent: ["alpha"]}' "${tmp_dir}/counter.json" >/dev/null \
+    || fail 'the guest verdict did not call an unreported loss silent'
+# The restored copy holds the 26 records of each branch before the milestone and none of the four
+# after it, so the first record after recovery, a branch's index 31, counts 27.
+jq -c 'if .sequence >= 60 then .branch_count = .branch_index - 4 else . end' "${tmp_dir}/counted.ndjson" \
+    >"${tmp_dir}/counter-older-copy.ndjson"
+expect_pass 'guest continued from the copy made at the milestone' "${state}" counter --input "${input}" \
+    --output "${tmp_dir}/counter-older-copy.ndjson" --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/counter.json"
+jq -e '.count_excess_after_recovery == {alpha: -4, beta: -4} and .state_loss == {reported: [], silent: []}
+       and .durability.milestone_records == {alpha: 26, beta: 26}' "${tmp_dir}/counter.json" >/dev/null \
+    || fail 'the guest verdict did not report the changes a copy skipped apart from lost state'
+expect_failure 'guest continued from an older copy without a fault' 'differed from the branch index while no fault' \
+    "${tmp_dir}/counter.json" "${state}" counter --input "${input}" --output "${tmp_dir}/counter-older-copy.ndjson" \
+    --boundaries "${tmp_dir}/none.json" --result "${tmp_dir}/counter.json"
+# One count less in one branch means its copy missed a record from before the milestone.
+jq -c 'if .sequence >= 60 then .branch_count = .branch_index - (if .branch_name == "beta" then 5 else 4 end)
+       else . end' "${tmp_dir}/counted.ndjson" >"${tmp_dir}/counter-stale-copy.ndjson"
+expect_failure 'guest continued from a copy older than the milestone' 'state durable at the milestone was lost' \
+    "${tmp_dir}/counter.json" "${state}" counter --input "${input}" --output "${tmp_dir}/counter-stale-copy.ndjson" \
+    --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/counter.json"
+jq -e '.state_loss == {reported: [], silent: ["beta"]}' "${tmp_dir}/counter.json" >/dev/null \
+    || fail 'the guest verdict did not name the one branch whose copy missed a durable record'
+# A replayed volatile record counts at least one above the milestone.
+jq -c 'if .sequence >= 56 and .sequence < 60 then .branch_count = 26
+       elif .sequence >= 60 then .branch_count = .branch_index - 4 else . end' "${tmp_dir}/counted.ndjson" \
+    >"${tmp_dir}/counter-uncounted-replay.ndjson"
+expect_failure 'guest emitted a replayed record without counting it' 'state durable at the milestone was lost' \
+    "${tmp_dir}/counter.json" "${state}" counter --input "${input}" --output "${tmp_dir}/counter-uncounted-replay.ndjson" \
+    --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/counter.json"
+# A record after recovery that never reached the state leaves every later count one short.
+jq -c 'if .branch_name == "alpha" and .sequence >= 60 then .branch_count = .branch_index - 4
+       else . end | if .branch_name == "alpha" and .sequence >= 80 then .branch_count -= 1 else . end' \
+    "${tmp_dir}/counted.ndjson" >"${tmp_dir}/counter-later-loss.ndjson"
+expect_failure 'guest lost a record produced after recovery' 'did not advance by one per record' \
+    "${tmp_dir}/counter.json" "${state}" counter --input "${input}" --output "${tmp_dir}/counter-later-loss.ndjson" \
     --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/counter.json"
 jq -c 'if .sequence >= 56 then .branch_count = .branch_index + 2 else . end' "${tmp_dir}/counted.ndjson" \
     >"${tmp_dir}/counter-replayed.ndjson"
 expect_pass 'guest counted replayed volatile input again' "${state}" counter --input "${input}" \
     --output "${tmp_dir}/counter-replayed.ndjson" --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/counter.json"
-jq -e '.replay_excess_after_recovery.alpha == 2' "${tmp_dir}/counter.json" >/dev/null \
-    || fail 'the guest verdict did not report the replay excess after recovery'
+jq -e '.count_excess_after_recovery.alpha == 2' "${tmp_dir}/counter.json" >/dev/null \
+    || fail 'the guest verdict did not report the replays counted again after recovery'
 # Each of the two volatile inputs is applied three times, then each recovered input once.
 # The complete output exposes every callback here; both branches continue two counts ahead.
 jq '.recovered_records = 54 | .pre_fault_outputs.chaos_counted_output = 52' \
@@ -409,19 +445,19 @@ expect_pass 'guest applied each volatile input three times' "${state}" counter -
     --output "${tmp_dir}/counter-repeated.ndjson" --boundaries "${tmp_dir}/counter-repeated-boundaries.json" \
     --result "${tmp_dir}/counter.json"
 jq -e '.replay_duplicates == {records: 4, events: 2}
-       and .replay_excess_after_recovery == {alpha: 2, beta: 2}' "${tmp_dir}/counter.json" >/dev/null \
+       and .count_excess_after_recovery == {alpha: 2, beta: 2}' "${tmp_dir}/counter.json" >/dev/null \
     || fail 'the guest verdict did not retain every repeated input and its count excess'
-# A checkpoint can retain callbacks whose outputs were not observed before the fault.
+# A copy can hold callbacks whose outputs were not observed before the fault.
 jq -c 'if .sequence >= 56 then .branch_count = .branch_index + 5 else . end' "${tmp_dir}/counted.ndjson" \
-    >"${tmp_dir}/counter-checkpoint.ndjson"
-expect_pass 'guest checkpoint retained repeated callbacks without observed outputs' "${state}" counter \
-    --input "${input}" --output "${tmp_dir}/counter-checkpoint.ndjson" \
+    >"${tmp_dir}/counter-unobserved.ndjson"
+expect_pass 'guest copy held repeated callbacks without observed outputs' "${state}" counter \
+    --input "${input}" --output "${tmp_dir}/counter-unobserved.ndjson" \
     --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/counter.json"
 jq -e '.replay_duplicates == {records: 0, events: 0}
-       and .replay_excess_after_recovery == {alpha: 5, beta: 5}' "${tmp_dir}/counter.json" >/dev/null \
-    || fail 'the guest verdict confused observed replays with checkpoint count excess'
+       and .count_excess_after_recovery == {alpha: 5, beta: 5}' "${tmp_dir}/counter.json" >/dev/null \
+    || fail 'the guest verdict confused observed replays with the count excess of a copy'
 expect_failure 'guest count changed without a fault' 'differed from the branch index while no fault' \
-    "${tmp_dir}/counter.json" "${state}" counter --input "${input}" --output "${tmp_dir}/counter-checkpoint.ndjson" \
+    "${tmp_dir}/counter.json" "${state}" counter --input "${input}" --output "${tmp_dir}/counter-unobserved.ndjson" \
     --boundaries "${tmp_dir}/none.json" --result "${tmp_dir}/counter.json"
 jq -c 'if .sequence == 100 then .branch_count += 1 else . end' "${tmp_dir}/counter-repeated.ndjson" \
     >"${tmp_dir}/counter-repeated-unsteady.ndjson"
@@ -729,7 +765,7 @@ reset_boundaries "${tmp_dir}/crash.json" '{"wasm_processor":["alpha"]}' "${tmp_d
 expect_pass 'guest counted again from one after a reported reset' "${state}" counter --input "${input}" \
     --output "${tmp_dir}/counter-reset.ndjson" --boundaries "${tmp_dir}/reset-counter.json" --result "${tmp_dir}/counter.json"
 expect_reset_loss 'guest reset' wasm_processor "${tmp_dir}/counter.json"
-expect_failure 'guest state reset without a reported reset' 'acknowledged input was lost from guest state' \
+expect_failure 'guest state reset without a reported reset' 'state durable at the milestone was lost' \
     "${tmp_dir}/counter.json" "${state}" counter --input "${input}" --output "${tmp_dir}/counter-reset.ndjson" \
     --boundaries "${tmp_dir}/crash.json" --result "${tmp_dir}/counter.json"
 reset_boundaries "${tmp_dir}/crash.json" '{"wasm_processor":["alpha","beta"]}' "${tmp_dir}/reset-counter-both.json"
@@ -1232,29 +1268,40 @@ CHAOS_REPLICA_COUNT=1
 jq -n '{outcome: "page", continuation: null, units: [range(0;4) | . as $unit | {wasm: {
     checkpoints: {total: (if . == 0 or . == 2 then 1 else 0 end), failed: 0},
     branches: (if . == 0 or . == 2 then [{branch: ($unit | tostring), recovery: null,
-        checkpoint: {stage: "replica_confirmed", committed_revision: 7, latest_revision: 7, required_replicas: 1, confirmed_replicas: 1}}] else [] end)}}]}' \
-    >"${tmp_dir}/checkpoints-confirmed.json"
-cp "${tmp_dir}/checkpoints-confirmed.json" "${tmp_dir}/checkpoints-current.json"
+        checkpoint: {generation: 1, published_revision: 7, persisted_revision: 7,
+                     replicas: [{node: "node-2", replicated_revision: 7}], latest_save_failed: false}}] else [] end)}}]}' \
+    >"${tmp_dir}/saves-copied.json"
+cp "${tmp_dir}/saves-copied.json" "${tmp_dir}/saves-current.json"
 domain_cli_command() {
     [[ "$1" == 'SHOW WASM PROCESSOR chaos_counter STATE FORMAT JSONL;' \
-        && "${2:-}" == "${tmp_dir}/checkpoint-evidence.stderr" ]] || return 1
-    jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" "${tmp_dir}/checkpoints-current.json"
+        && "${2:-}" == "${tmp_dir}/saves-evidence.stderr" ]] || return 1
+    jq -c -f "${chaos_dir}/tests/wasm-state-record-fixture.jq" "${tmp_dir}/saves-current.json"
 }
-stateful_checkpoints_committed nervix-1 "${tmp_dir}/checkpoint-evidence.json" \
-    || fail 'the partition milestone refused two confirmed active units'
-jq '.units[2].wasm.branches[0].checkpoint.confirmed_replicas = 0' "${tmp_dir}/checkpoints-confirmed.json" \
-    >"${tmp_dir}/checkpoints-current.json"
-if stateful_checkpoints_committed nervix-1 "${tmp_dir}/checkpoint-evidence.json"; then
-    fail 'the milestone accepted an unconfirmed sibling checkpoint'
-fi
-jq '.continuation = "unread-entries"' "${tmp_dir}/checkpoints-confirmed.json" \
-    >"${tmp_dir}/checkpoints-current.json"
-if stateful_checkpoints_committed nervix-1 "${tmp_dir}/checkpoint-evidence.json"; then
-    fail 'the milestone accepted a page that left branch entries unread'
-fi
-jq '{entity: .entity, outcome: "rejected", rejection: "owner_unavailable"}' "${tmp_dir}/checkpoints-confirmed.json" \
-    >"${tmp_dir}/checkpoints-current.json"
-if stateful_checkpoints_committed nervix-1 "${tmp_dir}/checkpoint-evidence.json"; then
-    fail 'the milestone accepted a refused state read'
-fi
+stateful_guest_saves_copied nervix-1 "${tmp_dir}/saves-evidence.json" \
+    || fail 'the partition milestone refused two active units whose saves were copied'
+# Requires the milestone to refuse the copied saves changed by FILTER.
+expect_saves_not_copied() {
+    local case_name="$1"
+    local filter="$2"
+    jq "${filter}" "${tmp_dir}/saves-copied.json" >"${tmp_dir}/saves-current.json"
+    if stateful_guest_saves_copied nervix-1 "${tmp_dir}/saves-evidence.json"; then
+        fail "the milestone accepted ${case_name}"
+    fi
+}
+expect_saves_not_copied "a sibling save its replica does not hold yet" \
+    '.units[2].wasm.branches[0].checkpoint.replicas[0].replicated_revision = 6'
+expect_saves_not_copied 'a replica that has reported no copy' \
+    '.units[2].wasm.branches[0].checkpoint.replicas[0].replicated_revision = null'
+expect_saves_not_copied 'a save without its assigned replica' \
+    '.units[2].wasm.branches[0].checkpoint.replicas = []'
+expect_saves_not_copied "a save its owner's disk does not hold yet" \
+    '.units[0].wasm.branches[0].checkpoint.persisted_revision = 6'
+expect_saves_not_copied 'a branch that saved nothing' \
+    '.units[0].wasm.branches[0].checkpoint |= (.published_revision = null | .persisted_revision = null
+        | .replicas[0].replicated_revision = null)'
+expect_saves_not_copied 'a guest whose latest save failed' \
+    '.units[0].wasm.branches[0].checkpoint.latest_save_failed = true'
+expect_saves_not_copied 'a page that left branch entries unread' '.continuation = "unread-entries"'
+expect_saves_not_copied 'a refused state read' \
+    '{entity: .entity, outcome: "rejected", rejection: "owner_unavailable"}'
 printf 'stateful and domain-time self-test passed\n'

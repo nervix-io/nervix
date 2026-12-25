@@ -97,7 +97,7 @@ async fn a_parked_reader_is_woken_for_publication_and_closing() {
     drop(receiving);
     assert_eq!(channel.charged(), 0);
 
-    let mut ending = Box::pin(reader.read());
+    let mut ending = std::pin::pin!(reader.read());
     assert!(ending.as_mut().poll(&mut context).is_pending());
     channel.close();
     assert_eq!(wake_count.0.load(Ordering::Relaxed), 2);
@@ -112,7 +112,7 @@ async fn a_parked_reader_follows_a_membership_change_and_waits_in_the_new_log() 
     let wake_count = StdArc::new(WakeCount(AtomicUsize::new(0)));
     let waker = Waker::from(wake_count.clone());
     let mut context = Context::from_waker(&waker);
-    let mut receiving = Box::pin(first.read());
+    let mut receiving = std::pin::pin!(first.read());
     assert!(receiving.as_mut().poll(&mut context).is_pending());
     let mut second = attached(channel.subscribe("second"));
     assert_eq!(wake_count.0.load(Ordering::Relaxed), 1);
@@ -151,7 +151,7 @@ async fn dropping_the_channel_ends_sends_and_delivers_the_items_it_already_holds
     let mut sender = channel.sender();
     let mut waiting = channel.sender();
     assert_eq!(sender.send(1, weight(3)).await, Send::Published);
-    let mut pending = Box::pin(waiting.send(2, weight(2)));
+    let mut pending = std::pin::pin!(waiting.send(2, weight(2)));
     assert!(poll_now(pending.as_mut()).await.is_pending());
     drop(channel);
     assert_eq!(
@@ -180,9 +180,9 @@ async fn fifo_reserves_the_request_in_full_and_rejects_impossible_weights() {
             limit: weight(10)
         }
     );
-    let mut first_send = Box::pin(older.send(2, weight(4)));
+    let mut first_send = std::pin::pin!(older.send(2, weight(4)));
     assert!(poll_now(first_send.as_mut()).await.is_pending());
-    let mut last_send = Box::pin(younger.send(3, weight(2)));
+    let mut last_send = std::pin::pin!(younger.send(3, weight(2)));
     assert!(poll_now(last_send.as_mut()).await.is_pending());
     assert_eq!(channel.charged(), 8);
 
@@ -220,7 +220,7 @@ async fn a_grant_survives_shrink_but_a_new_request_uses_the_lower_limit() {
             limit: weight(6)
         }
     );
-    let mut second = Box::pin(later_sender.send("second", weight(2)));
+    let mut second = std::pin::pin!(later_sender.send("second", weight(2)));
     assert!(poll_now(second.as_mut()).await.is_pending());
     assert_eq!(reservation.publish("first"), Send::Published);
     assert!(poll_now(second.as_mut()).await.is_pending());
@@ -243,7 +243,7 @@ async fn cancellation_returns_a_grant_before_the_next_waiter_uses_its_bytes() {
     assert_eq!(first_sender.send(0, weight(10)).await, Send::Published);
     let mut first = Box::pin(older.send(1, weight(9)));
     assert!(poll_now(first.as_mut()).await.is_pending());
-    let mut next = Box::pin(younger.send(2, weight(2)));
+    let mut next = std::pin::pin!(younger.send(2, weight(2)));
     assert!(poll_now(next.as_mut()).await.is_pending());
     assert_eq!(reader.try_read(), crate::Read::Item(0));
     assert_eq!(channel.charged(), 9);
@@ -403,7 +403,7 @@ async fn shrinking_rejects_an_ungranted_item_and_absent_readers_return_it() {
     assert_eq!(sender.send(0, weight(1)).await, Send::NoReaders(0));
     let mut reader = attached(channel.subscribe("reader"));
     assert_eq!(sender.send(1, weight(8)).await, Send::Published);
-    let mut too_large = Box::pin(sender.send(2, weight(7)));
+    let mut too_large = std::pin::pin!(sender.send(2, weight(7)));
     assert!(poll_now(too_large.as_mut()).await.is_pending());
     channel.resize(weight(4));
     assert_eq!(
@@ -425,7 +425,7 @@ async fn removing_the_last_reader_returns_an_ungranted_batch() {
     let reader = attached(channel.subscribe("last"));
     let mut sender = channel.sender();
     assert_eq!(sender.send(1, weight(1)).await, Send::Published);
-    let mut pending = Box::pin(sender.send(2, weight(1)));
+    let mut pending = std::pin::pin!(sender.send(2, weight(1)));
     assert!(poll_now(pending.as_mut()).await.is_pending());
     drop(reader);
     assert_eq!(channel.unsubscribe(&"last").await, Leave::Left);
@@ -445,7 +445,7 @@ async fn shrink_rejects_a_follower_that_can_never_fit_while_the_head_still_waits
     let mut follower = channel.sender();
     assert_eq!(source.send(1, weight(10)).await, Send::Published);
     let mut first = Box::pin(head.send(2, weight(1)));
-    let mut second = Box::pin(follower.send(3, weight(8)));
+    let mut second = std::pin::pin!(follower.send(3, weight(8)));
     assert!(poll_now(first.as_mut()).await.is_pending());
     assert!(poll_now(second.as_mut()).await.is_pending());
     channel.resize(weight(5));

@@ -1,5 +1,6 @@
 //! Layer: test harness.
-//! Owns: replica checkpoint and catalog response deadlines over a real loopback transport.
+//! Owns: replica checkpoint and catalog response deadlines over a real loopback transport, and what
+//! a replica's request does while membership does not list its owner.
 //! May depend on: the runtime's remote owner, typed interconnect requests and runtime test fixtures.
 //! Must not know: production scheduling or control-plane orchestration.
 
@@ -8,10 +9,13 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use std::collections::BTreeSet;
+
+use futures_util::FutureExt as _;
 use nervix_interconnect::{
-    BranchCheckpointListing, BranchCheckpointListingResponse, FetchStateCheckpoint,
+    BranchCheckpointListing, BranchCheckpointListingResponse, FetchStateCheckpoint, RequestError,
     StateCheckpointRead, StateSnapshotEnvelope, StateSyncRequest, StateSyncResponse,
-    StreamHandlerError, StreamingResponse,
+    StreamHandlerError, StreamingResponse, Transport,
 };
 use nervix_models::NodeEndpoint;
 use nervix_primitives::{
@@ -149,8 +153,140 @@ async fn observed_remote_owner(
             None,
         )
         .expect("the published identity places the branch lifecycle");
-    let owner = RemoteStateOwner::new(runtime, node, Arc::default());
+    let (_, never_stops) = watch::channel(false);
+    let owner = RemoteStateOwner::new(runtime, node, Arc::default(), never_stops);
     (owner, placement, directory)
+}
+
+/// An owner that a replica task asks, whose membership and whose task's stop a test decides.
+struct AskedOwner {
+    owner: RemoteStateOwner,
+    placement: RuntimeStatePlacement,
+    transport: Transport,
+    /// Tells the replica task to stop.
+    stop: watch::Sender<bool>,
+    _directory: tempfile::TempDir,
+}
+
+impl AskedOwner {
+    async fn start() -> Self {
+        let (owner, placement, directory) =
+            remote_owner(Duration::ZERO, CheckpointStreamCase::Complete).await;
+        let transport = owner
+            .runtime
+            .inner
+            .remote_dispatcher
+            .load_full()
+            .expect("joining the loopback cluster attached the dispatcher")
+            .interconnect
+            .clone();
+        let (stop, stopping) = watch::channel(false);
+        Self {
+            owner: RemoteStateOwner::new(
+                owner.runtime.clone(),
+                owner.node.clone(),
+                owner.lifecycle.clone(),
+                stopping,
+            ),
+            placement,
+            transport,
+            stop,
+            _directory: directory,
+        }
+    }
+
+    /// Takes the owner out of the live set, as membership does with a node it no longer hears.
+    fn leaves(&self) {
+        self.transport.replace_live_nodes(&BTreeSet::new());
+    }
+
+    /// Hears the owner again at the address it advertises, and lists it as live.
+    fn returns(&self) {
+        self.transport.register_outbound_target(
+            self.owner.node.clone(),
+            NodeEndpoint::from(self.transport.local_addr()),
+        );
+        self.transport
+            .replace_live_nodes(&BTreeSet::from([self.owner.node.clone()]));
+    }
+
+    async fn shut_down(self) {
+        self.transport
+            .shutdown(crate::application::test_fixtures::test_teardown_ceiling())
+            .await;
+    }
+}
+
+/// An owner that comes back has offered nothing meanwhile, so nothing else would have the replica
+/// ask for the checkpoint, the lifecycle or the catalog it was asking for when the owner left.
+#[nervix_primitives::test]
+async fn requests_to_an_owner_that_left_are_answered_once_it_is_back() {
+    let asked = AskedOwner::start().await;
+    asked.leaves();
+    let mut checkpoint = Box::pin(asked.owner.checkpoint_after(&asked.placement, Some(rev(6))));
+    let mut lifecycle = Box::pin(asked.owner.lifecycle_after(&asked.placement, Some(rev(6))));
+    let mut listing = Box::pin(asked.owner.checkpoint_listing(&asked.placement, None));
+    assert!(
+        checkpoint.as_mut().now_or_never().is_none(),
+        "a checkpoint's fetch waits for the owner that left"
+    );
+    assert!(
+        lifecycle.as_mut().now_or_never().is_none(),
+        "a lifecycle's fetch waits for the owner that left"
+    );
+    assert!(
+        listing.as_mut().now_or_never().is_none(),
+        "a catalog's read waits for the owner that left"
+    );
+
+    asked.returns();
+
+    let checkpoint = timeout(Duration::from_secs(30), checkpoint)
+        .await
+        .expect("the checkpoint's fetch goes on once the owner is back")
+        .expect("the owner answers")
+        .expect("the owner holds a newer checkpoint");
+    assert_eq!(checkpoint.metadata().lsm, 7);
+    let (lifecycle, _charge) = timeout(Duration::from_secs(30), lifecycle)
+        .await
+        .expect("the lifecycle's fetch goes on once the owner is back")
+        .expect("the owner answers")
+        .expect("the owner holds a newer lifecycle");
+    assert_eq!(lifecycle.payload, [1, 2, 3]);
+    let listing = timeout(Duration::from_secs(30), listing)
+        .await
+        .expect("the catalog's read goes on once the owner is back")
+        .expect("the owner answers");
+    assert_eq!(listing, OwnerCheckpointListing::Absent);
+    asked.shut_down().await;
+}
+
+/// A node or domain that stops waits for its replica tasks, and an owner that is gone for good never
+/// comes back to end their requests.
+#[nervix_primitives::test]
+async fn a_request_to_an_owner_that_left_ends_when_its_task_is_told_to_stop() {
+    let asked = AskedOwner::start().await;
+    asked.leaves();
+    let mut fetch = Box::pin(asked.owner.checkpoint_after(&asked.placement, Some(rev(6))));
+    assert!(
+        fetch.as_mut().now_or_never().is_none(),
+        "a checkpoint's fetch waits for the owner that left"
+    );
+
+    asked.stop.send_replace(true);
+
+    let failure = timeout(Duration::from_secs(30), fetch)
+        .await
+        .expect("the stop ends the wait for the owner")
+        .expect_err("nothing was fetched from an owner that left");
+    assert!(
+        matches!(
+            failure.downcast_ref::<RequestError>(),
+            Some(RequestError::TargetLeft { .. })
+        ),
+        "{failure:#}"
+    );
+    asked.shut_down().await;
 }
 
 #[nervix_primitives::test]

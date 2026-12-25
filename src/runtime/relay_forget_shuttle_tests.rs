@@ -25,7 +25,8 @@ use std::collections::BTreeSet;
 
 use nervix_execution::Executor;
 use nervix_interconnect::{
-    PartitionCatalogKey, PartitionTransitionAnswer, PartitionTransitionRequest,
+    PartitionCatalogKey, PartitionReleaseTime, PartitionTransitionAnswer,
+    PartitionTransitionRequest,
 };
 use nervix_model_harness::shuttle::check_interleavings;
 use nervix_models::{BranchKeyFingerprint, CheckpointRevision};
@@ -242,6 +243,7 @@ impl RunningHolder {
         let absent = PartitionTransitionRequest::Release {
             subject: subject.clone(),
             key: BranchKey::to_remote_key(&Some(tenant("lambda"))),
+            time: PartitionReleaseTime::WorkFinished,
         };
         assert_eq!(
             runtime.answer_partition_transition(absent).await,

@@ -22,7 +22,7 @@ use error_stack::Report;
 use futures_util::FutureExt as _;
 use nervix_branches::{ClaimOrigin, KeyHold, StateOrigin};
 use nervix_interconnect::{
-    PartitionClaimOutcome, RemoteOperationFailure,
+    PartitionClaimOutcome, PartitionReleaseTime, RemoteOperationFailure,
     state_change::{HolderVisit, VisitedKey},
 };
 use nervix_models::{
@@ -103,6 +103,7 @@ fn installed_claim(key: &BranchKey, incarnation: u64) -> ClaimProgress {
             incarnation,
             last_activity: Timestamp::from_unix_nanos(1_000),
         }),
+        offer: None,
     }
 }
 
@@ -1391,7 +1392,10 @@ async fn a_frozen_holder_gives_a_key_away_and_forgets_it_only_once_its_freeze_en
     );
 
     let released = unit
-        .answer_claimant(&processor, &beta, HolderStep::Release)
+        .answer_claimant(&processor, &beta, |reply| HolderStep::Release {
+            time: PartitionReleaseTime::WorkFinished,
+            reply,
+        })
         .await;
     assert!(
         matches!(released, Ok(PartitionClaimOutcome::Released { .. })),
@@ -1497,6 +1501,7 @@ async fn a_branch_is_the_units_own_once_a_record_of_its_inherited_key_arrived() 
     let located = claims.progress(ClaimProgress::Located {
         key: beta.clone(),
         result: Ok(None),
+        offer: None,
     });
     assert_eq!(located.released.len(), 1);
     assert_eq!(claims.origin_of(&beta), Some(StateOrigin::Own));
@@ -2090,3 +2095,10 @@ async fn a_dropped_unit_releases_the_input_of_a_claim_that_waits_for_its_lifecyc
     );
     assert_eq!(unit.stored(), None, "a dropped unit stores nothing");
 }
+
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "processor_key_offer_tests.rs"]
+mod key_offers;

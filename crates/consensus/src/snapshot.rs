@@ -252,41 +252,6 @@ fn section_encoded_bytes_bound(payload_bytes: u64, record_count: usize) -> io::R
         .ok_or_else(|| io::Error::other(StorageFailure::Capacity))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn section_writer_accounts_for_every_archived_record_envelope()
-    -> Result<(), Box<dyn std::error::Error>> {
-        const LIMIT: u64 = 512;
-        let mut writer = SectionWriter::new(LIMIT);
-        let mut accepted = 0_usize;
-        for index in 0_u16..1024 {
-            let key = index.to_be_bytes();
-            if !writer.try_push(&key, b"v")? {
-                break;
-            }
-            accepted = accepted
-                .checked_add(1)
-                .ok_or("the test accepted more records than usize can count")?;
-        }
-        assert!(
-            accepted > 1,
-            "the fixture must put several records in one section"
-        );
-        assert!(
-            accepted < 170,
-            "archive envelopes, rather than raw key and value bytes, must close the section"
-        );
-        let encoded = writer.finish()?.ok_or("the section must not be empty")?;
-        assert!(u64::try_from(encoded.len())? <= LIMIT);
-        let section: SnapshotSection = crate::storage_decode(&encoded)?;
-        assert_eq!(section.records.len(), accepted);
-        Ok(())
-    }
-}
-
 /// The snapshot generations node-owned storage retains, and who is still reading them.
 ///
 /// The newest published generation is always retained. One older generation stays only while an
@@ -516,5 +481,40 @@ impl SealedSnapshot {
 impl Drop for SealedSnapshot {
     fn drop(&mut self) {
         self.store.snapshots.release(self.manifest.generation);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn section_writer_accounts_for_every_archived_record_envelope()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const LIMIT: u64 = 512;
+        let mut writer = SectionWriter::new(LIMIT);
+        let mut accepted = 0_usize;
+        for index in 0_u16..1024 {
+            let key = index.to_be_bytes();
+            if !writer.try_push(&key, b"v")? {
+                break;
+            }
+            accepted = accepted
+                .checked_add(1)
+                .ok_or("the test accepted more records than usize can count")?;
+        }
+        assert!(
+            accepted > 1,
+            "the fixture must put several records in one section"
+        );
+        assert!(
+            accepted < 170,
+            "archive envelopes, rather than raw key and value bytes, must close the section"
+        );
+        let encoded = writer.finish()?.ok_or("the section must not be empty")?;
+        assert!(u64::try_from(encoded.len())? <= LIMIT);
+        let section: SnapshotSection = crate::storage_decode(&encoded)?;
+        assert_eq!(section.records.len(), accepted);
+        Ok(())
     }
 }

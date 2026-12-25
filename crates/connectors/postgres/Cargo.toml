@@ -21,6 +21,7 @@ shuttle = [
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 async-trait = { workspace = true }
+bigdecimal = { workspace = true }
 chrono = { workspace = true }
 error-stack = { workspace = true }
 meticulous = { workspace = true }
@@ -29,7 +30,7 @@ nervix-execution = { workspace = true }
 nervix-models = { workspace = true }
 nervix-primitives = { workspace = true, features = ["native"] }
 rustls-pki-types = { workspace = true }
-sqlx = { workspace = true, features = ["chrono"] }
+sqlx = { workspace = true, features = ["bigdecimal", "chrono"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 url = { workspace = true }

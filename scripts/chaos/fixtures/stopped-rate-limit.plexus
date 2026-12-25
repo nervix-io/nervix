@@ -1,0 +1,38 @@
+BEGIN;
+
+CREATE SCHEMA order_row (
+  seq I64,
+  padding STRING
+);
+CREATE WIRE JSON SCHEMA order_wire MODE STRICT (
+  seq INTEGER,
+  padding STRING
+);
+CREATE WIRE JSON CODEC order_codec
+  FROM WIRE SCHEMA order_wire
+  TO SCHEMA order_row;
+CREATE RELAY orders SCHEMA order_row UNPARAMETRIZED CAPACITY 1;
+
+CREATE KAFKA CLIENT order_broker
+  CONFIG {
+    'bootstrap.servers' = 'broker:9092'
+  };
+
+CREATE KAFKA TOPIC INGESTOR limited
+  FROM order_broker TOPIC 'chaos_rate_input' OFFSET BY CONSUMER GROUP 'chaos_rate' START AT EARLIEST MODE NO ACK RATE LIMIT 1 OF payload.bytes PER 1h BURST 1000 ON QUIESCE SUSPEND
+  DECODE USING order_codec
+  TO orders
+    INHERIT ALL
+    UNPARAMETRIZED
+    FLUSH IMMEDIATE;
+
+CREATE KAFKA TOPIC EMITTER published
+  FROM orders
+  ATTACHED
+  TO order_broker TOPIC 'chaos_rate_output'
+    MODE ACK PARALLEL MAX 16 ACK TIMEOUT 30s RETRY POLICY BACKOFF 100ms MAX 1s
+    ENCODE USING order_codec
+  INHERIT ALL
+  FLUSH IMMEDIATE;
+
+COMMIT;

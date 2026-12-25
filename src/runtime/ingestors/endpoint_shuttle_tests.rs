@@ -108,9 +108,7 @@ impl RoutedIngestor {
             host: HOST.to_string(),
             path: PATH.to_string(),
         };
-        let endpoint = RoutedEndpoint {
-            kind: nervix_models::EndpointKind::Http,
-        };
+        let endpoint = RoutedEndpoint::Http;
         let mut published = RevisionRoutes::default();
         published.domains.insert(
             node.domain.clone(),

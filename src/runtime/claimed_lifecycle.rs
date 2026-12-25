@@ -58,10 +58,15 @@ mod tests;
 /// it is forgotten: until a stored one leaves it out, a crash brings the unit back with the key, and
 /// the claimant has to ask again. So a claim settles, and a forget is confirmed, only once the
 /// lifecycle that holds the change is stored. Any save of the lifecycle does that, whether made for
-/// them, by the unit's periodic snapshot, by an offer to its replicas or by a reset's commit.
+/// them, by the unit's periodic snapshot or by an offer to its replicas.
 ///
 /// The unit starts one save for each of them, shared with every one that came before it started. A
 /// save that fails is not repeated: they wait for whichever of the other saves comes next.
+///
+/// The claim of a key that no input waits for starts no save of its own. A unit can install many
+/// such keys one after another, and its lifecycle grows with each, so a save for each would write
+/// the square of what they need. They all settle together with the first save that names the newest
+/// of them.
 ///
 /// Its replicas go on from a save that a claim waits for: they take the claimed key's state only
 /// once a lifecycle names the key. They do not go on from one that only forgets wait for. It would
@@ -74,6 +79,9 @@ pub(super) struct ClaimedLifecycle {
     save_due: bool,
     /// The newest revision a claim waits for, until a stored lifecycle covers it.
     claimed: Option<u64>,
+    /// The revision that names the newest installed key no input waits for, until a stored one
+    /// covers it.
+    unawaited: Option<u64>,
 }
 
 impl ClaimedLifecycle {
@@ -83,6 +91,7 @@ impl ClaimedLifecycle {
             stored: StoredRevisions::new(),
             save_due: false,
             claimed: None,
+            unawaited: None,
         }
     }
 
@@ -95,6 +104,22 @@ impl ClaimedLifecycle {
         };
         self.claimed = Some(newest);
         self.await_stored(revision)
+    }
+
+    /// Notes a claim whose key no input waits for, and whose branch the unit's lifecycle names since
+    /// `revision`. It asks for no save.
+    pub(super) fn note_unawaited(&mut self, revision: u64) {
+        let newest = match self.unawaited {
+            Some(noted) => noted.max(revision),
+            None => revision,
+        };
+        self.unawaited = Some(newest);
+    }
+
+    /// Whether claims that no input waits for were noted and the stored lifecycle of `revision`
+    /// names the keys of all of them, reported once.
+    pub(super) fn take_unawaited_covered_by(&mut self, revision: u64) -> bool {
+        self.unawaited.take_if(|noted| *noted <= revision).is_some()
     }
 
     /// Makes a forget, whose key the unit's lifecycle no longer names since `revision`, wait until a
@@ -253,10 +278,10 @@ impl ClaimedLifecycleSave {
 /// lifecycle the node holds.
 ///
 /// The write takes no part in a backup's publication fence. The cut of a quiesced domain waits for
-/// the input a claim holds back until this save ends, and every cut reads all lifecycles and
-/// checkpoints from one view of the store. In that view a claimed key's checkpoint is stored before
-/// a lifecycle names the key, and the claimant's lifecycle names a key before the holder is asked to
-/// leave it out of its own.
+/// the claims this save settles, with the input they hold back, and every cut reads all lifecycles
+/// and checkpoints from one view of the store. In that view a claimed key's checkpoint is stored
+/// before a lifecycle names the key, and the claimant's lifecycle names a key before the holder is
+/// asked to leave it out of its own.
 ///
 /// The save can wait for its place while its unit's owner history goes on, so the lifecycle takes
 /// the history the unit is in once it is encoded, and not the one the save began in. The history can

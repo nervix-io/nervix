@@ -71,7 +71,7 @@ fn browser_page(world: &ScenarioWorld) -> &playwright_rs::Page {
 }
 
 async fn read_record(page: &playwright_rs::Page) -> RestoreFaultRecord {
-    page.evaluate::<(), RestoreFaultRecord>(READ_RECORD, None::<&()>)
+    page.evaluate::<RestoreFaultRecord>(READ_RECORD, ())
         .await
         .assured("the scenario installed the restore fault before reading its record")
 }
@@ -91,7 +91,7 @@ async fn install_fault(world: &ScenarioWorld, later_failure: &str) {
         "replyFrameBytes": SessionLimits::DEFAULT.frame_bytes(),
     });
     let installed = browser_page(world)
-        .evaluate::<_, bool>(LOSE_RESTORE_REPLY, Some(&configuration))
+        .evaluate::<bool>(LOSE_RESTORE_REPLY, configuration)
         .await
         .assured("the console page runs the restore fault");
     assert!(installed, "the restore fault reports its installation");

@@ -382,6 +382,11 @@ interoperability oracle and scenario fixture, outside the release product graph.
 adds no non-AWS-LC cryptography edge. Seed decoding clears both its intermediate record and its
 returned bytes; neither the codec nor credentials parser includes secret values in refusals.
 
+Review codec updates in the organization's NKey fork and merge them into `nervix-integration`.
+When updating the upstream version, merge the chosen release into that branch. Run the
+format-only and default/XKey test suites, then update the immutable Nervix pin and lockfile
+together. [Maintained NKey branch](https://github.com/nervix-io/nkeys/tree/nervix-integration)
+
 The signing operation lives in `nervix_crypto::ed25519`.
 `crates/connectors/nats/src/client/authentication.rs` owns wire decoding and maps the boundary's
 typed errors into the driver's authentication callback. The
@@ -1216,3 +1221,7 @@ Its evidence:
 
 These are algorithm, representation and behavior checks. None of them qualifies a FIPS build; the
 migration's qualification runs them on the FIPS module.
+
+The FIPS forms of the Kafka, password and interconnect scenario recipes require the packaged ONNX
+Runtime in the test environment. [FIPS Authentication Scenarios](developing-nervix.md#fips-authentication-scenarios)
+describes the required library and how to run the tests.

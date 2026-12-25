@@ -17,7 +17,8 @@
 use std::str::FromStr as _;
 
 use arrow_array::{Array, Int64Array, TimestampNanosecondArray, UInt64Array};
-use jiff::{Span, Timestamp, Unit, Zoned, civil::DateTime, tz::TimeZone};
+use jiff::{Span, Timestamp, Unit, ZonedDateTime, civil::DateTime, tz::TimeZone};
+use meticulous::ResultExt as _;
 use nervix_models::Timestamp as NervixTimestamp;
 
 use super::local_unit_start;
@@ -114,14 +115,14 @@ fn reference_local(instant: i128, rules: &TimeZone) -> DateTime {
 
 /// A jiff zoned datetime at `instant`, for jiff's calendar arithmetic. Its offset is exact only for
 /// an instant that is a whole second or not before the epoch, which is all this is used for.
-fn reference_zoned(instant: i64, rules: &TimeZone) -> Zoned {
+fn reference_zoned(instant: i64, rules: &TimeZone) -> ZonedDateTime {
     assert!(
         instant >= 0 || instant % 1_000_000_000 == 0,
         "jiff's zoned offsets are exact for whole seconds or instants after the epoch"
     );
-    Timestamp::from_nanosecond(i128::from(instant))
-        .expect("in jiff's range")
-        .to_zoned(rules.clone())
+    let timestamp = Timestamp::from_nanosecond(i128::from(instant))
+        .assured("jiff timestamps cover the full i64 nanosecond range");
+    ZonedDateTime::new(timestamp, rules.clone())
 }
 
 /// The instants of `instants` at which a jiff zoned datetime has its exact offset.
@@ -716,7 +717,7 @@ fn calendar_addition_outside_the_range_fails_only_its_lane() {
     );
 }
 
-fn reference_count(unit: DatetimeUnit, start: &Zoned, end: &Zoned) -> i64 {
+fn reference_count(unit: DatetimeUnit, start: &ZonedDateTime, end: &ZonedDateTime) -> i64 {
     let largest = match unit {
         DatetimeUnit::Fixed(FixedTimeUnit::Day) => Unit::Day,
         DatetimeUnit::Fixed(FixedTimeUnit::Week) => Unit::Week,

@@ -298,8 +298,10 @@ impl WebsocketConnection {
                 name.as_str().as_bytes(),
             )
             .verified("the validated application header name is an HTTP field name");
-            let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(value.as_str())
-                .verified("the validated application header value is an HTTP field value");
+            let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_bytes(
+                value.as_str().as_bytes(),
+            )
+            .verified("the validated application header value is an HTTP field value");
             request.headers_mut().insert(name, value);
         }
     }

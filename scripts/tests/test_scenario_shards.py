@@ -34,9 +34,8 @@ UNFINGERPRINTED_UNIT = shards.COVERAGE_DEBUG / "build" / "nervix-cli" / "2b3c4d5
 SCENARIOS_UNIT = shards.COVERAGE_DEBUG / "build" / "nervix-scenarios" / "4d0e03c611a711f3"
 FFI_UNIT = shards.COVERAGE_DEBUG / "build" / "nervix-client-ffi" / "7c1d2e3f4a5b6c7d"
 SERDE_UNIT = shards.COVERAGE_DEBUG / "build" / "serde_derive" / "1a2b3c4d5e6f7a8b"
-PLAYWRIGHT_RUN_UNIT = shards.COVERAGE_DEBUG / "build" / "playwright-rs" / "5e6f7a8b9c0d1e2f"
 SCENARIO_EXECUTABLE = SCENARIOS_UNIT / "out" / "scenarios-4d0e03c611a711f3"
-PLAYWRIGHT_DRIVER = PLAYWRIGHT_RUN_UNIT / "out" / "playwright-driver" / "playwright-1.62.1-linux"
+PLAYWRIGHT_DRIVER = shards.PLAYWRIGHT_DRIVER_ROOT / "playwright-1.65.2-linux-node26.13.1"
 
 
 # What a stand-in object's debug information holds, which no stripped copy of it may.
@@ -90,7 +89,7 @@ class Checkout:
         os.link(cli / "nervix-cli", debug / "nervix-cli")
         driver = root / PLAYWRIGHT_DRIVER
         # The scenario executable holds the driver's path from compile time.
-        executable = b"scenarios " + str(driver / "node").encode() + b" " + str(driver / "package/cli.js").encode()
+        executable = b"scenarios " + os.fsencode(driver)
         scenarios = unit(root, SCENARIOS_UNIT)
         elf(root / SCENARIO_EXECUTABLE, executable)
         write(scenarios / "scenarios-4d0e03c611a711f3.d", b"dependencies")
@@ -106,7 +105,6 @@ class Checkout:
         # neither is the output of a directory that keeps no fingerprint.
         write(unit(root, CLI_SCRIPT_RUN_UNIT, ran_build_script=True) / "nervix-cli", b"\x7fELF output", executable=True)
         write(root / UNFINGERPRINTED_UNIT / "out" / "nervix-cli", b"\x7fELF unknown", executable=True)
-        unit(root, PLAYWRIGHT_RUN_UNIT, ran_build_script=True)
         write(driver / "node", b"\x7fELF node", executable=True)
         write(driver / "package" / "cli.js", b"cli")
         write(root / shards.ONNX_FIXTURES / "simple_score.onnx", b"model")
@@ -318,7 +316,7 @@ class ArchiveTests(unittest.TestCase):
             self.assertTrue(os.access(root / path, os.X_OK), path)
         # What the scenario executable names stays in it.
         executable = (root / SCENARIO_EXECUTABLE).read_bytes()
-        self.assertIn(b"/out/playwright-driver/playwright-1.62.1-linux/node", executable)
+        self.assertIn(os.fsencode(root / PLAYWRIGHT_DRIVER), executable)
         self.assertFalse((source / shards.STRIPPED).exists(), "the stripped copies are gone once packed")
 
     def test_an_object_objcopy_cannot_read_fails_the_pack(self) -> None:
@@ -350,15 +348,14 @@ class ArchiveTests(unittest.TestCase):
 
     def test_the_pack_holds_only_the_drivers_the_executable_names(self) -> None:
         checkout = Checkout(self.base / "build")
-        stale_unit = PLAYWRIGHT_RUN_UNIT.parent / "0000000000000000"
-        stale = unit(checkout.root, stale_unit, ran_build_script=True) / "playwright-driver" / "playwright-1.61.0-linux"
+        stale = checkout.root / PLAYWRIGHT_DRIVER.with_name("playwright-1.63.0-linux-node26.12.0")
         write(stale / "node", b"\x7fELF old node", executable=True)
         drivers = shards.playwright_drivers(checkout.root, SCENARIO_EXECUTABLE)
         self.assertEqual(drivers, [PLAYWRIGHT_DRIVER])
 
     def test_an_executable_naming_a_driver_the_build_did_not_leave_fails_the_pack(self) -> None:
         checkout = Checkout(self.base / "build")
-        shutil.rmtree(checkout.root / PLAYWRIGHT_RUN_UNIT)
+        shutil.rmtree(checkout.root / PLAYWRIGHT_DRIVER)
         with self.assertRaisesRegex(shards.ShardError, "names a Playwright driver"):
             checkout.pack(self.archive)
 

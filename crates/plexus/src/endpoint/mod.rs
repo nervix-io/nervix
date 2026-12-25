@@ -76,6 +76,9 @@ pub fn create_endpoint_parser<'src>()
         let http = kw_phrase2(Identifier::Http, Identifier::Endpoint)
             .ignore_then(properties.clone())
             .map(|properties| properties.into_endpoint(EndpointKind::Http));
+        let prometheus = kw_phrase2(Identifier::Prometheus, Identifier::Endpoint)
+            .ignore_then(properties.clone())
+            .map(|properties| properties.into_endpoint(EndpointKind::Prometheus));
         let websockets = kw_phrase2(Identifier::Websockets, Identifier::Endpoint)
             .ignore_then(properties)
             .then(signaling_protocol_clause().or_not())
@@ -84,7 +87,7 @@ pub fn create_endpoint_parser<'src>()
             });
         kw(Identifier::Create)
             .ignore_then(if_not_exists_clause())
-            .then(choice((http, websockets)))
+            .then(choice((http, websockets, prometheus)))
             .map(|(if_not_exists, endpoint)| CreateStatement::new(endpoint, if_not_exists))
     })
 }
@@ -204,6 +207,7 @@ mod tests {
             "CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/events';",
             "CREATE IF NOT EXISTS WEBSOCKETS ENDPOINT intake ON edge PATH '/events' WITH \
              SIGNALING PROTOCOL handshake;",
+            "CREATE IF NOT EXISTS PROMETHEUS ENDPOINT readings ON edge PATH '/metrics';",
         ] {
             parse_create_endpoint(source).assured("the kinded endpoint head selects its body");
         }
@@ -211,6 +215,8 @@ mod tests {
             "CREATE HTTP ENDPOINT intake ON edge PATH '/events' WITH SIGNALING PROTOCOL handshake;",
             "CREATE HTTP ENDPOINT intake FROM upstream;",
             "CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/events' MODE NO ACK;",
+            "CREATE PROMETHEUS ENDPOINT readings ON edge PATH '/metrics' WITH SIGNALING PROTOCOL \
+             handshake;",
         ] {
             assert!(parse_create_endpoint(source).is_err(), "{source}");
         }
@@ -228,6 +234,10 @@ mod tests {
         );
         assert!(
             suggestions.contains(&"WEBSOCKETS ENDPOINT".to_string()),
+            "{suggestions:?}"
+        );
+        assert!(
+            suggestions.contains(&"PROMETHEUS ENDPOINT".to_string()),
             "{suggestions:?}"
         );
         for kind in ["HTTP", "WEBSOCKETS"] {
@@ -251,6 +261,11 @@ mod tests {
         }
         let http = "CREATE HTTP ENDPOINT intake ON edge PATH '/events' ";
         assert_eq!(suggest_client_statement(http, http.len()), [";", "LABELS"]);
+        let prometheus = "CREATE PROMETHEUS ENDPOINT readings ON edge PATH '/metrics' ";
+        assert_eq!(
+            suggest_client_statement(prometheus, prometheus.len()),
+            [";", "LABELS"]
+        );
         let websocket = concat!(
             "CREATE WEBSOCKETS ENDPOINT intake ON edge PATH '/events' ",
             "WITH SIGNALING PROTOCOL "

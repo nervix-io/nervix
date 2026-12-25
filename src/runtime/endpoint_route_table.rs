@@ -10,11 +10,13 @@
 //! - **Must not know.** Decoding, request transport, graph planning, or ingestor task scheduling.
 //!
 //! What a route publishes and which ingestors it reaches are two facts. A domain's execution declares
-//! the routes, and a revision publishes the declarations of every domain at once. An ingestor takes
-//! its seats when its first source binds, and gives them up when it ends. The table keeps every seat
-//! an ingestor goes on with, on a published route or not, and derives from both what a request
-//! reaches. No route therefore keeps a seat its declaration no longer names, and no teardown, retry
-//! or called-off stop brings a declaration back that the installed revision does not make.
+//! the routes, and a revision publishes the declarations of every domain at once. Each route belongs
+//! to the one domain that declares it, since a hostname belongs to the one domain whose VHOST serves
+//! it, and reaches only that domain's ingestors. An ingestor takes its seats when its first source
+//! binds, and gives them up when it ends. The table keeps every seat an ingestor goes on with, on a
+//! published route or not, and derives from both what a request reaches. No route therefore keeps a
+//! seat its declaration no longer names, and no teardown, retry or called-off stop brings a
+//! declaration back that the installed revision does not make.
 
 #![cfg_attr(
     nervix_lint,
@@ -23,7 +25,7 @@
 
 use std::{
     cmp::Ordering as Comparison,
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, hash_map::Entry},
 };
 
 use ahash::{HashMap, HashMapExt as _};
@@ -170,9 +172,8 @@ impl<T> SeatOccupancy<T> {
             ) => SeatAdmission::Through(binding),
             (Self::Reseated { .. }, EndpointType::Websockets) => SeatAdmission::Reseated,
             (Self::Departed { .. }, EndpointType::Websockets)
-            | (Self::Vacated, EndpointType::Http | EndpointType::Websockets) => {
-                SeatAdmission::Ended
-            }
+            | (Self::Vacated, EndpointType::Http | EndpointType::Websockets)
+            | (_, EndpointType::Prometheus) => SeatAdmission::Ended,
         }
     }
 }
@@ -395,10 +396,10 @@ impl<T> LeftSeat<T> {
     }
 }
 
-/// One immutable resolved route, retained by a request or an entire WebSocket connection.
+/// One immutable resolved route, retained by a request or an entire WebSocket connection. It
+/// belongs to the domain that declares it, and only the seats of that domain's ingestors are on it.
 pub(crate) struct EndpointIntakeRoute<T> {
-    definitions: BTreeMap<DomainName, RoutedEndpoint>,
-    selected: RoutedEndpoint,
+    declaration: RouteDeclaration,
     /// In the order the route table created them.
     seats: SortedVec<EndpointSeat<T>>,
 }
@@ -406,8 +407,7 @@ pub(crate) struct EndpointIntakeRoute<T> {
 impl<T> Clone for EndpointIntakeRoute<T> {
     fn clone(&self) -> Self {
         Self {
-            definitions: self.definitions.clone(),
-            selected: self.selected.clone(),
+            declaration: self.declaration.clone(),
             seats: self.seats.clone(),
         }
     }
@@ -415,12 +415,25 @@ impl<T> Clone for EndpointIntakeRoute<T> {
 
 impl<T> EndpointIntakeRoute<T> {
     pub(crate) fn endpoint_type(&self) -> EndpointType {
-        self.selected.kind.endpoint_type()
+        self.declaration.definition.endpoint_type()
     }
 
     pub(crate) fn signaling_protocol(&self) -> Option<&Arc<CompiledSignalingProtocol>> {
-        let installed = self.selected.kind.signaling_protocol()?;
+        let installed = self.declaration.definition.signaling_protocol()?;
         Some(installed.compiled())
+    }
+
+    /// The domain's measurements are served from the registry retained by the resolved route.
+    pub(crate) fn prometheus_registry(&self) -> Option<&prometheus::Registry> {
+        self.declaration
+            .definition
+            .prometheus_registry()
+            .map(StdArc::as_ref)
+    }
+
+    /// The domain that declares this route.
+    fn owner(&self) -> &DomainName {
+        &self.declaration.domain
     }
 
     pub(super) fn seats(&self) -> &[EndpointSeat<T>] {
@@ -452,28 +465,24 @@ impl<T> EndpointIntakeRoute<T> {
         match client {
             EndpointType::Websockets if answers_ended && !answers_remain => Vec::new(),
             EndpointType::Websockets | EndpointType::Http => handoffs,
+            EndpointType::Prometheus => Vec::new(),
         }
     }
 
-    /// The route `definitions` declare, which reaches no ingestor yet. None when nothing declares
-    /// it.
-    fn declared(definitions: BTreeMap<DomainName, RoutedEndpoint>) -> Option<Self> {
-        // WebSocket routing takes precedence when domains publish both transport kinds. Among
-        // definitions of that kind, domain order makes signaling selection deterministic.
-        let mut websockets = definitions
-            .values()
-            .filter(|definition| definition.kind.endpoint_type() == EndpointType::Websockets);
-        let selected = match websockets.next() {
-            Some(definition) => definition,
-            None => definitions.values().next()?,
-        };
-        let selected = selected.clone();
-        Some(Self {
-            definitions,
-            selected,
+    /// The route `declaration` declares, which reaches no ingestor yet.
+    fn declared(declaration: RouteDeclaration) -> Self {
+        Self {
+            declaration,
             seats: SortedVec::new(),
-        })
+        }
     }
+}
+
+/// What one domain declares for one host and path.
+#[derive(Clone)]
+struct RouteDeclaration {
+    domain: DomainName,
+    definition: RoutedEndpoint,
 }
 
 /// What a request finds for its host and path in the node's current route publication.
@@ -508,37 +517,59 @@ enum RouteTableInstallation {
     Installed,
 }
 
-/// What the domains of one revision declare for one hostname: for each path, the definition of every
-/// domain that declares it.
+/// What the domains of one revision declare for one hostname: for each path, the domain that
+/// declares it and its definition.
 #[derive(Clone, Default)]
 struct HostDefinitions {
-    paths: HashMap<String, BTreeMap<DomainName, RoutedEndpoint>>,
+    paths: HashMap<String, RouteDeclaration>,
 }
 
 impl HostDefinitions {
     fn declare(&mut self, path: &str, domain: &DomainName, definition: &RoutedEndpoint) {
-        self.paths
-            .entry(path.to_owned())
-            .or_default()
-            .insert(domain.clone(), definition.clone());
+        self.add(
+            path.to_owned(),
+            RouteDeclaration {
+                domain: domain.clone(),
+                definition: definition.clone(),
+            },
+        );
     }
 
-    fn definition(&self, path: &str, domain: &DomainName) -> Option<&RoutedEndpoint> {
-        self.paths.get(path)?.get(domain)
-    }
-
-    /// Takes away every definition of the domains that `leaving` selects.
-    fn withdraw(&mut self, leaving: impl Fn(&DomainName) -> bool) {
-        self.paths.retain(|_, definitions| {
-            definitions.retain(|domain, _| !leaving(domain));
-            !definitions.is_empty()
-        });
-    }
-
-    fn extend(&mut self, other: Self) {
-        for (path, definitions) in other.paths {
-            self.paths.entry(path).or_default().extend(definitions);
+    /// Gives the route of `path` to `declaration`. Two domains declare one host and path only in
+    /// state from before a hostname belonged to one domain, and the first of them in name order
+    /// keeps the route then, as the registry names that one as the hostname's owner.
+    fn add(&mut self, path: String, declaration: RouteDeclaration) {
+        match self.paths.entry(path) {
+            Entry::Vacant(vacant) => {
+                vacant.insert(declaration);
+            }
+            Entry::Occupied(mut occupied) => {
+                if declaration.domain <= occupied.get().domain {
+                    occupied.insert(declaration);
+                }
+            }
         }
+    }
+
+    /// What `domain` declares for `path`, if the route is its.
+    fn definition(&self, path: &str, domain: &DomainName) -> Option<&RoutedEndpoint> {
+        let declaration = self.paths.get(path)?;
+        if declaration.domain != *domain {
+            return None;
+        }
+        Some(&declaration.definition)
+    }
+
+    /// Takes away every route of the domains that `leaving` selects.
+    fn withdraw(&mut self, leaving: impl Fn(&DomainName) -> bool) {
+        self.paths
+            .retain(|_, declaration| !leaving(&declaration.domain));
+    }
+
+    /// Puts the routes in `staying` in place of whatever is declared for their paths, since a route
+    /// that stays as it was keeps its owner.
+    fn keep(&mut self, staying: Self) {
+        self.paths.extend(staying.paths);
     }
 }
 
@@ -572,19 +603,21 @@ impl<T> PublishedHosts<T> {
         self.hosts.get_mut(&key.host)?.get_mut(&key.path)
     }
 
-    /// What `domain` declares on the published route of `key`.
+    /// What `domain` declares on the published route of `key`, if the route is its.
     fn definition(&self, key: &HttpRouteKey, domain: &DomainName) -> Option<&RoutedEndpoint> {
-        self.route(&key.host, &key.path)?.definitions.get(domain)
+        let route = self.route(&key.host, &key.path)?;
+        if route.owner() != domain {
+            return None;
+        }
+        Some(&route.declaration.definition)
     }
 
     /// Publishes `definitions` as the whole route set of `host`, which reaches no ingestor yet. A
     /// host without a definition is not published.
     fn declare(&mut self, host: &str, definitions: HostDefinitions) {
         let mut paths = HashMap::with_capacity(definitions.paths.len());
-        for (path, definitions) in definitions.paths {
-            if let Some(route) = EndpointIntakeRoute::declared(definitions) {
-                paths.insert(path, Arc::new(route));
-            }
+        for (path, declaration) in definitions.paths {
+            paths.insert(path, Arc::new(EndpointIntakeRoute::declared(declaration)));
         }
         if paths.is_empty() {
             self.hosts.remove(host);
@@ -609,22 +642,11 @@ impl<T> PublishedHosts<T> {
         }
     }
 
-    /// Takes every definition of `domain` off the routes. The seats of its ingestors ended already.
+    /// Takes every route of `domain` away. The seats of its ingestors ended already, and no other
+    /// domain's ingestor has a seat on its routes.
     fn withdraw(&mut self, domain: &DomainName) {
         self.hosts.retain(|_, paths| {
-            paths.retain(|_, route| {
-                if !route.definitions.contains_key(domain) {
-                    return true;
-                }
-                let mut definitions = route.definitions.clone();
-                definitions.remove(domain);
-                let Some(mut remaining) = EndpointIntakeRoute::declared(definitions) else {
-                    return false;
-                };
-                remaining.seats = route.seats.clone();
-                *route = Arc::new(remaining);
-                true
-            });
+            paths.retain(|_, route| route.owner() != domain);
             !paths.is_empty()
         });
     }
@@ -902,9 +924,10 @@ impl<T> EndpointRouteTable<T> {
     }
 
     /// Leaves the routes that stay on `host` as they are: puts them into `definitions`, which hold
-    /// what `revision` declares there, in place of everything it declares for their domains. A
-    /// domain whose route the revision declares too serves it as the revision does, since its
-    /// ingestor may start again before the hostname passes on.
+    /// what `revision` declares there, in place of everything it declares for their domains and of
+    /// whatever another domain declares on their paths. A domain whose route the revision declares
+    /// too serves it as the revision does, since its ingestor may start again before the hostname
+    /// passes on.
     ///
     /// The routes go on reaching the ingestors they reached, the ones that answered when the
     /// revision was planned and start again since included, and none that the revision brings to the
@@ -920,16 +943,11 @@ impl<T> EndpointRouteTable<T> {
         let mut staying = HostDefinitions::default();
         if let Some(paths) = self.published.hosts.get(host) {
             for (path, route) in paths {
-                for (domain, previous) in &route.definitions {
-                    if !revision.keeps(host, domain) {
-                        continue;
-                    }
+                let domain = route.owner();
+                if revision.keeps(host, domain) {
+                    let previous = &route.declaration.definition;
                     let definition = match definitions.definition(path, domain) {
-                        Some(next)
-                            if next.kind.endpoint_type() == previous.kind.endpoint_type() =>
-                        {
-                            next
-                        }
+                        Some(next) if next.endpoint_type() == previous.endpoint_type() => next,
                         Some(_) | None => previous,
                     };
                     staying.declare(path, domain, definition);
@@ -941,7 +959,7 @@ impl<T> EndpointRouteTable<T> {
             }
         }
         definitions.withdraw(|domain| revision.keeps(host, domain));
-        definitions.extend(staying);
+        definitions.keep(staying);
         if let Some(hostname) = revision.held.get(host) {
             for ingestor in &hostname.awaited {
                 if !hostname.serving.contains(ingestor) && !answering.contains(ingestor) {
@@ -976,6 +994,7 @@ impl<T> EndpointRouteTable<T> {
         let mut left = None;
         if self.held.admits(&listed.key.host, listed.seat.identity())
             && let Some(definition) = self.published.definition(&listed.key, listed.domain())
+            && definition.endpoint_type() != EndpointType::Prometheus
         {
             let definition = definition.clone();
             if let Some(opened_with) = &listed.opened_with
@@ -1205,7 +1224,7 @@ impl<T> EndpointIntakeRoutes<T> {
         for (host, paths) in &current.published.hosts {
             let mut domains = BTreeSet::new();
             for route in paths.values() {
-                domains.extend(route.definitions.keys().cloned());
+                domains.insert(route.owner().clone());
             }
             publishing.insert(host.clone(), domains);
         }
@@ -1303,8 +1322,10 @@ impl<T> EndpointIntakeRoutes<T> {
 
     /// Binds `intake`, a new source of `identity` that replies to frames as `replies` says, and
     /// that reads from every route of `keys`: from each its domain publishes now, and from each a
-    /// later publication brings. A hostname that is held for its next owners reaches a source of
-    /// one of them only once it switches.
+    /// later publication brings. A route of `keys` that another domain publishes takes no seat of
+    /// the source; the table keeps the seat until a publication gives that route to the source's
+    /// domain. So a hostname that is held for its next owners reaches a source of one of them only
+    /// once it switches.
     ///
     /// The source takes the seat of its ingestor's stand-in, with the requests and connections that
     /// hold it, unless it replies to frames otherwise than the source before it: then it takes a

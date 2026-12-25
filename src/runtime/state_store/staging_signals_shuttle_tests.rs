@@ -2,7 +2,8 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** That a maintenance round which subscribed before it took the recorded work never
-//!   misses work announced between its take and its wait, and takes each released chunk set once.
+//!   misses work announced between its take and its wait, and takes each released or purged chunk
+//!   set once.
 //! - **Depends on.** The production staging signals and the server's Shuttle runner.
 //! - **Must not know.** Database keys, reclamation or the maintenance loop's other inputs.
 
@@ -27,17 +28,17 @@ fn shuttle_a_release_between_the_take_and_the_wait_ends_the_wait() {
             let releasing = Arc::clone(&signals);
             let releaser = nervix_primitives::task::spawn(async move {
                 releasing.copy_released(vec![1]);
-                releasing.copy_released(vec![2]);
+                releasing.headers_purged(vec![vec![2], vec![3]]);
             });
             let mut taken = Vec::new();
             loop {
                 let work = signals.take();
                 taken.extend(work.released);
-                if taken.len() == 2 {
+                if taken.len() == 3 {
                     break;
                 }
-                // A release after the take above changed the watch after it recorded its chunk
-                // set, so this wait ends and the next take finds it.
+                // A release or a purge after the take above changed the watch after it recorded
+                // its chunk sets, so this wait ends and the next take finds them.
                 changes
                     .changed()
                     .await
@@ -47,12 +48,12 @@ fn shuttle_a_release_between_the_take_and_the_wait_ends_the_wait() {
             let distinct: BTreeSet<_> = taken.iter().cloned().collect();
             assert_eq!(
                 distinct.len(),
-                2,
-                "each released chunk set is taken exactly once"
+                3,
+                "each released or purged chunk set is taken exactly once"
             );
             assert!(
                 signals.take().released.is_empty(),
-                "nothing released stays behind after both were taken"
+                "nothing released or purged stays behind after all were taken"
             );
         });
     });

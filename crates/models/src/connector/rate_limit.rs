@@ -188,12 +188,12 @@ impl From<Vec<RateLimit>> for RateLimits {
     }
 }
 
-/// What an ingestor does when a payload cannot pay for every `RATE LIMIT` clause now.
+/// Whether an ingestor limits reads before judging each payload against its `RATE LIMIT` clauses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RateLimitHandling {
-    /// Its source keeps payloads while the unit waits for room.
+    /// The unit limits its reads while its source keeps unread payloads.
     Hold,
-    /// The unit consumes the payload as a `THROTTLED` message error.
+    /// The unit reads within its ordinary window and consumes excess as `THROTTLED` errors.
     Throttle,
 }
 

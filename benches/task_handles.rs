@@ -26,6 +26,10 @@ fn main() {
     };
     let mut fixture = TaskHandleBenchmark::new();
     let allocated = thread::allocatedp::read().assured("the server benchmark uses jemalloc");
+    let allocated_bytes = || {
+        // SAFETY: The benchmark's main thread acquires and reads the counter before thread cleanup.
+        unsafe { allocated.get() }
+    };
     let mut report = BTreeMap::new();
     for path in TASK_HANDLE_PATHS {
         for _ in 0..100 {
@@ -33,14 +37,13 @@ fn main() {
         }
         let mut samples = Vec::with_capacity(100);
         for _ in 0..100 {
-            let before = allocated.get();
+            let before = allocated_bytes();
             let started = Instant::now();
             for _ in 0..1_000 {
                 fixture.run(path);
             }
             let elapsed = started.elapsed();
-            let bytes = allocated
-                .get()
+            let bytes = allocated_bytes()
                 .checked_sub(before)
                 .assured("the allocation counter does not wrap during a sample");
             samples.push(Sample {

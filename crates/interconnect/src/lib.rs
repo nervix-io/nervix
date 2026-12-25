@@ -55,6 +55,7 @@ pub use relay_message_span::{RelayMessagePosition, RelayMessageSpan};
 pub use remote_ack_watch_charge::RemoteAckWatchCharge;
 mod connection;
 mod entropy;
+mod handoff_releases;
 mod health;
 mod held_memory;
 mod identity;
@@ -101,6 +102,9 @@ pub use connection::{
     RelayAdmission, RelayCancellationGuard, RelaySendProgress,
 };
 pub use entropy::TransportEntropy;
+pub use handoff_releases::{
+    HandoffRelease, HandoffReleaseCount, HandoffReleasesAnswer, HandoffReleasesRequest,
+};
 pub use health::{
     HealthProbeAnswer, LossRuling, ProbeEvidence, ProbeFinding, ProbeHistory, ProbeStanding,
     RunProbes, RunStanding,
@@ -126,10 +130,11 @@ pub use partition_transition::{
     AwaitedUnitHoldings, BranchClaimRequest, ChangedUnitHoldings, PartitionCatalogKey,
     PartitionCatalogShard, PartitionClaimOutcome, PartitionClaimSubject,
     PartitionHoldingsAwaitedRequest, PartitionHoldingsAwaitedResponse, PartitionHoldingsRequest,
-    PartitionHoldingsResponse, PartitionKeyLocation, PartitionTransitionAnswer,
-    PartitionTransitionDrainRequest, PartitionTransitionDrainStatus, PartitionTransitionRequest,
-    PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint, ReleasedKey, ReleasedRow,
-    StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
+    PartitionHoldingsResponse, PartitionKeyLocation, PartitionKeyOfferEnd,
+    PartitionKeyOfferRequest, PartitionKeyOfferResponse, PartitionReleaseTime,
+    PartitionTransitionAnswer, PartitionTransitionDrainRequest, PartitionTransitionDrainStatus,
+    PartitionTransitionRequest, PartitionTransitionResponse, ReleasedBranch, ReleasedCheckpoint,
+    ReleasedKey, ReleasedRow, StateClaimRequest, UnitHoldingsRevision, UnitPartitionHoldings,
 };
 pub use peer_resolver::PeerResolver;
 pub use peer_target::PeerTarget;
@@ -172,7 +177,6 @@ pub use settings::{
 };
 pub use wasm_state::{
     CoordinateWasmStateResetRequest, CoordinateWasmStateResetResponse,
-    DescribeInheritedWasmStateRequest, DescribeInheritedWasmStateResponse,
     RecoverWasmProcessorStateRequest, RecoverWasmProcessorStateResponse,
     WasmStateResetRuntimeAction, WasmStateResetRuntimeRequest, WasmStateResetRuntimeResponse,
     WasmStateResetTarget,
@@ -1178,15 +1182,7 @@ pub struct DescribeMetricsRequest {
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DescribeMetricsResponse {
-    pub result: Result<DescribeMetricsEnvelope, RemoteOperationFailure>,
-}
-
-#[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DescribeMetricsEnvelope {
-    pub metrics: Vec<String>,
-    pub checkpoints: Vec<nervix_models::WasmCheckpointInspection>,
-    /// What the guests of each unit the answering node executes hold, for a WASM processor.
-    pub guests: Vec<nervix_models::WasmUnitGuests>,
+    pub result: Result<Vec<String>, RemoteOperationFailure>,
 }
 
 #[derive(Debug, Clone, Archive, Serialize, Deserialize, PartialEq, Eq)]
@@ -1647,6 +1643,25 @@ impl Transport {
     /// usable. No count limits the peers a transport dials, so registering always succeeds.
     pub fn register_outbound_target(&self, node_id: ClusterNodeName, endpoint: NodeEndpoint) {
         self.inner.register_outbound_target(node_id, endpoint);
+    }
+
+    /// Take `target`'s address as the one `node_id` announced for itself in an exchange that
+    /// authenticated it.
+    ///
+    /// While membership holds the node live and dialling its registered endpoint does not lead to
+    /// it, its pool dials this address too, and authenticates the node there against the same
+    /// endpoint. An address announced for an endpoint the node is not registered at changes
+    /// nothing.
+    pub fn note_announced_address(&self, node_id: &ClusterNodeName, target: &PeerTarget) {
+        self.inner.note_announced_address(node_id, target);
+    }
+
+    /// Take `target`'s address as the one gossip lists `run` at. The pool uses it as
+    /// [`Self::note_announced_address`] describes, unless it already knows where the node's present
+    /// run is reached: an earlier run than the one it knows of changes nothing, and neither does any
+    /// run while gossip does not list the address the node announced itself.
+    pub fn note_reported_address(&self, run: &ClusterNodeIdentity, target: &PeerTarget) {
+        self.inner.note_reported_address(run, target);
     }
 
     /// Add `node_id`'s pool target at `endpoint` only when the node has no target, and return the
@@ -2167,4 +2182,7 @@ pub use state_inspection::{
 };
 
 mod wasm_state_inspection;
-pub use wasm_state_inspection::{ReadWasmStatePage, WasmStatePageFrame};
+pub use wasm_state_inspection::{
+    DescribeWasmProcessorUnits, ReadWasmStatePage, WasmProcessorDescriptionFrame,
+    WasmStatePageFrame,
+};

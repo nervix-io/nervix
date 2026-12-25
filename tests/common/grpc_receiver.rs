@@ -778,7 +778,7 @@ impl GrpcCall {
         use opentelemetry_proto::tonic::collector::logs::v1::{
             ExportLogsPartialSuccess, ExportLogsServiceResponse,
         };
-        use otel_prost::Message as _;
+        use prost::Message as _;
 
         let response = ExportLogsServiceResponse {
             partial_success: Some(ExportLogsPartialSuccess {
