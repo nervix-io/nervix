@@ -14,8 +14,9 @@
 
 use std::{collections::BTreeSet, time::Duration};
 
+use nervix_connector::DomainOffsetPosition;
 use nervix_interconnect::Transport;
-use nervix_models::{DomainNodeRef, DomainOffsetPosition, ModelKind, ModelName, SchemaFingerprint};
+use nervix_models::{DomainNodeRef, ModelKind, ModelName, SchemaFingerprint};
 use nervix_primitives::{sync::watch, task::JoinHandle, time::timeout};
 
 use super::*;

@@ -14,7 +14,7 @@ use nervix_models::{
     SchemaFingerprint, SchemaName, SettingDefinition as _, Timestamp,
 };
 
-use super::*;
+use super::{offers::OwnedRows, *};
 use crate::{
     runtime::{
         CopySelection, PersistedRuntimeStateEntry, RestoreStagingMaxBytes, RetainedStateOpening,

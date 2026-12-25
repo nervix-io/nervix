@@ -40,6 +40,7 @@ use crate::runtime::{
         StagedSnapshotWriter, StagingReservation,
     },
 };
+
 /// The generation of one unit that was saved or described last, for the next node that needs it.
 #[derive(Debug)]
 pub(super) struct OfferedGeneration {
@@ -87,9 +88,9 @@ enum PreparedSave {
 
 /// Captured rows as one save of them is written, for as long as the assignment they were captured
 /// under holds.
-struct OwnedRows<'s> {
-    relay: &'s MaterializedRelayStateRead,
-    rows: &'s LaidOutGeneration,
+pub(super) struct OwnedRows<'s> {
+    pub(super) relay: &'s MaterializedRelayStateRead,
+    pub(super) rows: &'s LaidOutGeneration,
 }
 
 /// The bytes of one described generation, for the node that takes them.
