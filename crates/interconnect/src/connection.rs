@@ -57,7 +57,7 @@ use nervix_primitives::{
     time::{Instant, sleep, sleep_until, timeout},
 };
 use strum::EnumCount as _;
-use tracing::{Instrument as _, debug, warn};
+use tracing::{debug, warn};
 
 pub(crate) use self::control::PeerProcessFence;
 use self::{
@@ -100,7 +100,9 @@ mod inbound_control;
 mod inbound_slots;
 mod incoming;
 mod join;
+mod joint;
 mod links;
+mod outbound_end;
 mod published_tls;
 mod reach;
 mod receive_window;
@@ -127,11 +129,13 @@ pub use duplex::{
     DuplexSender, EncodedMessage,
 };
 pub use incoming::{IncomingEnvelopes, IncomingQueue};
+use joint::JointStreams;
 #[cfg(feature = "testing")]
 pub(crate) use links::ACKNOWLEDGEMENT_LINK_BREAK;
 pub use links::MemberLink;
 #[cfg(all(test, not(any(feature = "shuttle", feature = "turmoil"))))]
 pub(crate) use links::MemberLinks;
+use outbound_end::wait_for_outbound_connection_end;
 pub use relay::RelaySendProgress;
 use relay_owner::{
     PeerRuns, RelayControl, RelayGrantPosition, RelayOwnersPublication, RelayPeerOwner,
@@ -181,6 +185,14 @@ const WAITING_STREAM_PATH: &str = "/v1/stream/wait";
     )
 )]
 const DUPLEX_PATH: &str = "/v1/duplex";
+#[cfg_attr(
+    nervix_lint,
+    nervix::constant(
+        fixed,
+        reason = "this path selects a message of the current interconnect wire contract"
+    )
+)]
+const JOINT_PATH: &str = "/v1/joint";
 #[cfg_attr(
     nervix_lint,
     nervix::constant(
@@ -541,31 +553,12 @@ struct ClientConnection {
     relay_owner: Option<StdArc<RelayPeerOwner>>,
     /// A relay lease signals this when the retained binding can no longer take a delivery.
     relay_rebind: CancellationToken,
+    /// The first request the peer took no stream for signals this. The peer still finishes the
+    /// streams the connection carries.
+    refused: CancellationToken,
     retiring: CancellationToken,
     cancel: CancellationToken,
     closed: CancellationToken,
-}
-
-/// A kept connection still carries health probes. Refresh its relay binding once a delivery
-/// needs it and membership lists the peer again.
-async fn wait_for_outbound_connection_end(
-    relay_rebind: &CancellationToken,
-    peer_returned: impl Future<Output = ()>,
-    slot_retired: &CancellationToken,
-    admission_closed: &CancellationToken,
-    connection_closed: &CancellationToken,
-) {
-    let relay_binding_ended = async {
-        relay_rebind.cancelled().await;
-        peer_returned.await;
-    };
-    nervix_primitives::select! {
-        biased;
-        () = relay_binding_ended => {}
-        _ = slot_retired.cancelled() => {}
-        _ = admission_closed.cancelled() => {}
-        _ = connection_closed.cancelled() => {}
-    }
 }
 
 /// Add one bounded count to a running total of connections, streams or slots. Every operand is
@@ -1209,6 +1202,7 @@ pub(crate) struct TransportStateInner {
     handshake_permits: StdArc<Semaphore>,
     incoming: IncomingQueue,
     requests: super::RequestState,
+    joint_streams: JointStreams,
     /// Immutable routing only. Connections and attempts retain their peer owner before recurring
     /// protocol work, and only peer installation and withdrawal replace this publication.
     relay_owners: ArcSwap<RelayOwnersPublication>,
@@ -1287,12 +1281,19 @@ impl TransportState {
             IncomingQueue::with_capacity(options.incoming_queue_capacity);
         let process_epoch = options.entropy.next_u64();
         let observations = Arc::new(TransportObservations::default());
+        let admission_closed = CancellationToken::new();
+        let tasks = TaskTracker::new();
         let state = Self {
             inner: Arc::new(TransportStateInner {
                 peer_receive,
                 held_deliveries: executor
                     .held_memory()
                     .line(nervix_models::HeldMemoryHolder::Deliveries),
+                joint_streams: JointStreams::new(
+                    executor.clone(),
+                    tasks.clone(),
+                    admission_closed.clone(),
+                ),
                 executor,
                 cluster_id,
                 node_id,
@@ -1325,9 +1326,9 @@ impl TransportState {
                 relay_retention_changed: Notify::new(),
                 relay_items: StdArc::new(Semaphore::new(options.incoming_queue_capacity)),
                 terminal_outcomes: StdArc::new(Semaphore::new(options.incoming_queue_capacity)),
-                admission_closed: CancellationToken::new(),
+                admission_closed,
                 force_close: CancellationToken::new(),
-                tasks: TaskTracker::new(),
+                tasks,
                 observations: Arc::clone(&observations),
                 liveness: watch::channel(crate::InterconnectLiveness::default()).0,
                 options,
@@ -1633,20 +1634,20 @@ impl TransportState {
                 Ok(()) => {
                     self.observations.connection_established(key.class);
                     self.note_joined(&key.node_id);
-                    wait_for_outbound_connection_end(
+                    let end = wait_for_outbound_connection_end(
                         &connection.relay_rebind,
                         self.requests().target_returned(&key.node_id),
                         &slot_cancel,
                         &self.admission_closed,
                         &connection.closed,
+                        &connection.refused,
                     )
                     .await;
                     self.observations
                         .connection_failed(key.class, ConnectionFailureReason::Closed);
                     slot.connection.store(None);
                     self.unregister_connection(&key, &connection);
-                    self.drain_outbound_connection(&connection).await;
-                    connection.cancel.cancel();
+                    self.finish_outbound_connection(connection, end).await;
                 }
                 Err(error) => {
                     self.observations
@@ -1800,27 +1801,6 @@ impl TransportState {
         self.connection_changed.notify_waiters();
     }
 
-    /// Wait until every stream a retired connection still carries has ended: its retirement, a
-    /// rotation or a departure, costs those streams nothing. Only a forced close, at the end of
-    /// the shutdown budget, cuts them.
-    async fn drain_outbound_connection(&self, connection: &ClientConnection) {
-        if connection.closed.is_cancelled() {
-            return;
-        }
-        let drain_span = tracing::debug_span!(
-            "interconnect_connection_drain",
-            node = %connection.key.node_id,
-            class = ?connection.key.class,
-            slot = connection.key.slot,
-        );
-        let drained = connection.stream_slots.drain().instrument(drain_span);
-        nervix_primitives::select! {
-            _ = self.force_close.cancelled() => {}
-            _ = connection.closed.cancelled() => {}
-            _ = drained => {}
-        }
-    }
-
     fn allocate_binding_sequence(&self) -> u64 {
         loop {
             let current = self.next_binding_sequence.load(Ordering::Relaxed);
@@ -1906,6 +1886,7 @@ impl TransportState {
                 peer_epoch: 0,
                 relay_owner: None,
                 relay_rebind: CancellationToken::new(),
+                refused: CancellationToken::new(),
                 retiring: slot_cancel.clone(),
                 cancel,
                 closed,
@@ -1978,6 +1959,7 @@ impl TransportState {
                     binding_sequence,
                 )?),
                 relay_rebind: connection.relay_rebind.clone(),
+                refused: connection.refused.clone(),
                 retiring: connection.retiring.clone(),
                 cancel: connection.cancel.clone(),
                 closed: connection.closed.clone(),
@@ -2128,7 +2110,10 @@ impl TransportState {
             let Some(permit) = connection.stream_slots.try_lease(subquota) else {
                 continue;
             };
-            if connection.closed.is_cancelled() || connection.retiring.is_cancelled() {
+            if connection.closed.is_cancelled()
+                || connection.retiring.is_cancelled()
+                || connection.refused.is_cancelled()
+            {
                 continue;
             }
             if requires_relay_owner
@@ -2717,6 +2702,11 @@ impl TransportState {
             )
             .await?;
             return Ok(());
+        }
+        if path == JOINT_PATH {
+            return self
+                .handle_joint_requests(peer, request.into_body(), respond)
+                .await;
         }
         if path == CONTROL_PATH {
             self.handle_control(peer, request, respond).await?;
