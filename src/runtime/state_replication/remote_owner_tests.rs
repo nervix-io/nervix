@@ -97,8 +97,10 @@ async fn observed_remote_owner(
             async move {
                 sleep(answer_delay).await;
                 if matches!(stream_case, CheckpointStreamCase::ChangeLocalOnDescription) {
+                    let placement = RuntimeStatePlacement::from_remote(request.placement.clone())
+                        .expect("the loopback placement decodes locally");
                     state_store
-                        .persist_latest_snapshot(&request.placement, 8, &[4, 5, 6])
+                        .persist_latest_snapshot(&placement, 8, &[4, 5, 6])
                         .expect("a newer local copy replaces the described one");
                 }
                 StateSyncResponse {
