@@ -34,6 +34,7 @@ use crate::{
         CancelOutcome, InspectionOutcome, RequestCancelled, RequestRejected, SubscribeOutcome,
         SuggestOutcome, UnsubscribeOutcome,
     },
+    submission_rows::SubmissionRowsPart,
     subscription::{
         SubscriptionDeliveryLost, SubscriptionEnded, SubscriptionRows, SubscriptionRowsSkipped,
     },
@@ -69,6 +70,7 @@ pub enum ReplyBody {
     OpenIngestor(OpenIngestorOutcome),
     ProducerCredit(ProducerCreditOutcome),
     Submission(SubmissionOutcome),
+    SubmissionRowsPart(Box<SubmissionRowsPart>),
     CloseIngestor(CloseIngestorOutcome),
     OpenEmitter(OpenEmitterOutcome),
     ReadEmitterBatch(ReadEmitterBatchOutcome),
@@ -96,7 +98,12 @@ impl Reply {
     /// A reply larger than the session transfer limit is refused; the server answers the request
     /// with a rejection instead of truncating it.
     pub fn encode(&self, limits: &SessionLimits) -> Result<ReplyDelivery, Report<WireEncodeError>> {
-        let mut encoder = Encoder::new(limits.transfer_bytes(), limits);
+        let maximum = if matches!(self.body, ReplyBody::SubmissionRowsPart(_)) {
+            limits.frame_bytes()
+        } else {
+            limits.transfer_bytes()
+        };
+        let mut encoder = Encoder::new(maximum, limits);
         let body = match &self.body {
             ReplyBody::Command(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::WasmStateRecord(record) => record.encode_body(&mut encoder)?,
@@ -117,6 +124,7 @@ impl Reply {
             ReplyBody::OpenIngestor(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::ProducerCredit(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::Submission(outcome) => outcome.encode_body(&mut encoder)?,
+            ReplyBody::SubmissionRowsPart(part) => part.encode_body(&mut encoder)?,
             ReplyBody::CloseIngestor(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::OpenEmitter(outcome) => outcome.encode_body(&mut encoder)?,
             ReplyBody::ReadEmitterBatch(outcome) => outcome.encode_body(&mut encoder)?,
@@ -247,6 +255,12 @@ impl Reply {
                 decoder,
                 reply_member(reply.body_as_submission_outcome()),
             )?),
+            wire::ReplyBody::SubmissionRowsPart => {
+                ReplyBody::SubmissionRowsPart(Box::new(SubmissionRowsPart::decode(
+                    decoder,
+                    reply_member(reply.body_as_submission_rows_part()),
+                )?))
+            }
             wire::ReplyBody::CloseIngestorOutcome => {
                 ReplyBody::CloseIngestor(CloseIngestorOutcome::decode(
                     decoder,

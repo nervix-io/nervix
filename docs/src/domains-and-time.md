@@ -174,12 +174,14 @@ A `STOP` is graceful and has no time limit of its own. It runs in this order:
    stop gets its real answer. The domain shows `status: stopping`.
 2. **Messages in motion finish.** The domain's graph keeps running, and so does its clock. Every
    collector, route buffer and emitter buffer is flushed whatever its cadence, and a publish attempt
-   already on the wire runs to its outcome. An emitter that retries a record leaves its further
-   input in its relays while the domain runs. While the domain stops it takes that input too, so a
-   destination that is down holds nothing back: the records behind the retried one, in the relay, in
-   a route before it or in a request that waits for room, all move on, and every other consumer of
-   the relay gets its share of them. Only an emitter with a `REQUIRED WAIT` dependency still leaves
-   its input there, and the stop waits for its destination.
+   already on the wire runs to its outcome. While the domain runs, an emitter retrying a record or
+   an emitter or reingestor waiting on `REQUIRED WAIT` leaves its further input in its relays so
+   later batches stay in arrival order behind the blocked one. While the domain stops on every node,
+   it takes that queued input too, so neither a destination that is down nor missing required state
+   holds the stop open: the records behind the retried or waiting one, in the relay, in a route
+   before it or in a request that waits for room, all move on into the emitter or reingestor in
+   arrival order, and every other consumer of those relays gets its share of them. If missing state
+   arrives while the stop drains, the waiting records resume in arrival order before the stop rests.
 
    The stop waits, with no limit, until nothing is in motion: no ingestor still finishing a read, no
    admitted request or client batch still on its way to a relay, no step in hand, no batch in a

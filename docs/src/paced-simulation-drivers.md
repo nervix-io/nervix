@@ -219,7 +219,7 @@ lines for the same run. Errors go to standard error, prefixed with `error:`.
 | `WAITING credit outstanding_batches=… outstanding_bytes=…` | The next batch waits for the producer's credit |
 | `SKIPPED tick=… reason=behind_admission_window` | The window no longer retains a tick center the run fell behind |
 | `SUBMITTED tick=… readings=… bytes=…` | The producer holds the batch |
-| `OUTCOME tick=… readings=… completed\|not_admitted\|processing_failed\|outcome_unknown [cause]` | The batch's terminal outcome |
+| `OUTCOME tick=… readings=… completed\|not_admitted\|processing_failed\|outcome_unknown [cause] [row=…]` | The terminal result, with the original zero-based index when the batch supplies individual row results |
 | `PROCESSING`, `DELIVERY … applied=… duplicates=…`, `ACK … confirmed` | A consumer handled a delivery |
 | `REJECTED reading_id=… occurred_at=… error_code=… error_message=…` | A rejection notice arrived |
 | `INTERRUPTED consumer=…`, `CONSUMER reopen_required\|reopened\|left\|unavailable …` | A consumer's attachment changed |

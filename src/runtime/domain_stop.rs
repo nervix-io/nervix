@@ -662,8 +662,11 @@ impl Runtime {
             if !teardown.enforced
                 && let Some(execution) = self.inner.executions.get(domain)
             {
-                // The list below leaves the emitters out, so from here on each keeps what fails.
+                // The list below leaves the emitters out, so from here on each keeps what fails,
+                // and reingestors stop resuming parked `REQUIRED WAIT` batches before the list
+                // reads their parked counts.
                 execution.keep_emitter_failures();
+                execution.freeze_reingestor_required_waits();
             }
             self.record_stop_cuts(domain, teardown);
         }
