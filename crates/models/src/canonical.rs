@@ -371,6 +371,7 @@ pub fn expression_to_plexus(
                 FieldScope::Node => Some(crate::NODE_SCOPE.to_string()),
                 FieldScope::State => Some("state".to_string()),
                 FieldScope::OrderingKey => Some(crate::ORDERING_KEY_SCOPE.to_string()),
+                FieldScope::CorrelationKey => Some(crate::CORRELATION_KEY_SCOPE.to_string()),
             };
             let field = reference.field.as_str();
             Ok(match prefix {
@@ -2513,6 +2514,33 @@ impl crate::ProcessorKey {
     }
 }
 
+impl crate::CorrelationKey {
+    /// The key on one line, as `CORRELATE BY` writes it after its keywords.
+    pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
+        let name = NamePosition::Bare.spell(self.schema.as_str());
+        let left = route_construction_to_plexus(&self.left.construction())?;
+        let right = route_construction_to_plexus(&self.right.construction())?;
+        Ok(format!("SCHEMA {name} LEFT {left} RIGHT {right}"))
+    }
+
+    /// The `CORRELATE BY` clause, with each side's construction on its own line.
+    fn clause(&self) -> error_stack::Result<Clause, CanonicalPlexusError> {
+        let mut sides = Vec::with_capacity(crate::CorrelatorSide::BOTH.len());
+        for side in crate::CorrelatorSide::BOTH {
+            let construction =
+                route_construction_to_plexus(&self.construction(side).construction())?;
+            sides.push(Clause::line(format!("{side} {construction}")));
+        }
+        Ok(Clause::group(
+            format!(
+                "CORRELATE BY SCHEMA {}",
+                NamePosition::Bare.spell(self.schema.as_str())
+            ),
+            sides,
+        ))
+    }
+}
+
 impl CreateDeduplicator {
     pub fn to_canonical_plexus(&self) -> error_stack::Result<String, CanonicalPlexusError> {
         Ok(entity_labels::append_labels(
@@ -2563,10 +2591,7 @@ impl CreateCorrelator {
             Clause::line(prefixed_processor_inputs_to_plexus("LEFT", &self.left)?),
             Clause::line(prefixed_processor_inputs_to_plexus("RIGHT", &self.right)?),
             Clause::line(self.mode.as_ref()),
-            Clause::line(format!(
-                "CORRELATE WHERE {}",
-                expression_to_plexus(&self.correlate_where)?
-            )),
+            self.correlate_by.clause()?,
             Clause::line(format!("MATCH {}", self.match_policy.as_ref())),
             Clause::line(format!("MAX TIME {}", self.max_time)),
             Clause::line(format!(
@@ -5148,10 +5173,27 @@ mod tests {
                 )),
             )]),
             parametrized_by: processor_parametrized_by("tenant_branch"),
-            correlate_where: equals(
-                scoped_field(FieldScope::Left, "id"),
-                scoped_field(FieldScope::Right, "id"),
-            ),
+            correlate_by: crate::CorrelationKey {
+                schema: named("order_key"),
+                left: crate::KeyConstruction {
+                    inherit: Some(crate::Inheritance::Fields(vec![crate::InheritedField {
+                        field: named("id"),
+                        leak_sensitive: false,
+                    }])),
+                    assignments: Vec::new(),
+                },
+                right: crate::KeyConstruction {
+                    inherit: None,
+                    assignments: vec![crate::Assignment {
+                        target: crate::AssignmentTarget::bare(named("id")),
+                        value: Expression::Call {
+                            function: named("lower"),
+                            arguments: vec![scoped_field(FieldScope::Right, "order_ref")],
+                            result_type: None,
+                        },
+                    }],
+                },
+            },
             match_policy: CorrelatorMatchPolicy::Earliest,
             max_time: "5s".to_string(),
             timeout_policy: CorrelationTimeoutPolicy {
@@ -5167,9 +5209,10 @@ mod tests {
             correlator.to_canonical_plexus().expect("must render"),
             "CREATE CORRELATOR orders_correlator\n  LEFT FROM orders_left, orders_left_archive \
              COLLECT FOR 10ms\n  RIGHT FROM orders_right COLLECT FOR 20ms MAX BATCH SIZE 1MiB\n  \
-             ATTACHED\n  CORRELATE WHERE left.id = right.id\n  MATCH EARLIEST\n  MAX TIME 5s\n  \
-             ON CORRELATION TIMEOUT DROP, DROP\n  PARAMETRIZED BY by_tenant_branch\n  TO \
-             orders_matched\n    SET id = left.id\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
+             ATTACHED\n  CORRELATE BY SCHEMA order_key\n    LEFT INHERIT id\n    RIGHT SET id = \
+             lower(right.order_ref)\n  MATCH EARLIEST\n  MAX TIME 5s\n  ON CORRELATION TIMEOUT \
+             DROP, DROP\n  PARAMETRIZED BY by_tenant_branch\n  TO orders_matched\n    SET id = \
+             left.id\n    FLUSH EACH 100ms MAX BATCH SIZE 1MiB;"
         );
 
         let window_processor = CreateWindowProcessor {

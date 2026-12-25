@@ -583,6 +583,9 @@ pub enum FieldScope {
     /// The ordering key of a row a reorderer holds, as a `WHERE` on its `pending` state table reads
     /// it: `ordering_key.<field>` names a field of the reorderer's key schema.
     OrderingKey,
+    /// The key a record a correlator holds waits under, as a `WHERE` on its `left` or `right` state
+    /// table reads it: `correlation_key.<field>` names a field of the correlator's key schema.
+    CorrelationKey,
 }
 
 #[derive(

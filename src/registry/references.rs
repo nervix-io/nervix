@@ -219,13 +219,15 @@ impl ConfigurationReferences {
             Model::Deduplicator(deduplicator) => {
                 self.name(ModelKind::Schema, &deduplicator.deduplicate_on.schema);
             }
+            Model::Correlator(correlator) => {
+                self.name(ModelKind::Schema, &correlator.correlate_by.schema);
+            }
             Model::Reorderer(reorderer) => {
                 self.name(ModelKind::Schema, &reorderer.order_by.schema);
             }
             Model::Emitter(emitter) => self.name_emitter_destination(emitter),
             Model::Placement(placement) => self.name_placement_members(&placement.rule),
             Model::Generator(_)
-            | Model::Correlator(_)
             | Model::Inferencer(_)
             | Model::WasmProcessor(_)
             | Model::Junction(_)

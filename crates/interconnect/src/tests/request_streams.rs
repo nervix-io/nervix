@@ -386,12 +386,33 @@ async fn an_owners_key_claim_advances_with_every_shared_command_stream_occupied(
 }
 
 /// A processor answers a claim after the batch it runs, and that batch may be waiting for a shared
-/// stream to report its activity, so claims on processors have streams of their own too.
+/// stream to report its activity, so the claims on processors share a stream no report can hold.
 #[nervix_primitives::test]
 async fn a_claim_on_a_processors_state_advances_with_every_shared_command_stream_occupied() {
-    a_claim_is_answered_beside_occupied_streams(StateClaimRequest(claim_of_acme(
+    a_claim_is_answered_beside_occupied_streams(ProcessorClaimRequest(claim_of_acme(
         ModelKind::WindowProcessor,
         "sums",
+    )))
+    .await;
+}
+
+/// The unit that forgets a key answers after the batch it runs too, so the forgets share a stream
+/// that no report can hold.
+#[nervix_primitives::test]
+async fn a_processors_forget_advances_with_every_shared_command_stream_occupied() {
+    a_claim_is_answered_beside_occupied_streams(ProcessorForgetRequest(claim_of_acme(
+        ModelKind::WindowProcessor,
+        "sums",
+    )))
+    .await;
+}
+
+/// A claim on a relay's row has a stream that neither a placement nor a report can hold.
+#[nervix_primitives::test]
+async fn a_claim_on_a_relays_row_advances_with_every_shared_command_stream_occupied() {
+    a_claim_is_answered_beside_occupied_streams(StateClaimRequest(claim_of_acme(
+        ModelKind::Relay,
+        "profiles",
     )))
     .await;
 }

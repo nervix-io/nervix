@@ -15,13 +15,16 @@
     )
 )]
 
-use std::{collections::BTreeSet, future::Future, marker::PhantomData, pin::Pin, time::Duration};
+use std::{
+    collections::BTreeSet, future::Future, marker::PhantomData, num::NonZeroUsize, pin::Pin,
+    time::Duration,
+};
 
 use ahash::HashMap;
 use arch_into::ArchInto as _;
 use error_stack::Report;
 use futures_util::{Stream, StreamExt as _};
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{ChargedBytes, CpuSemaphore, Executor, Reservation};
 use nervix_models::{
     ClusterNodeIdentity, ClusterNodeName, CoordinationIdentity, DomainClockAuthorityRevision,
@@ -29,7 +32,7 @@ use nervix_models::{
 };
 use nervix_primitives::{
     publication::{ArcSwap, ArcSwapOption},
-    sync::{Arc, Notify, StdArc},
+    sync::{Arc, Notify, StdArc, watch},
     time::Instant,
 };
 use rkyv::{
@@ -209,6 +212,13 @@ impl RequestContext {
 
 /// A value that the transport can validate and encode as bounded rkyv. A small message is encoded or
 /// decoded inline, a larger one behind the data-path semaphore.
+#[cfg_attr(
+    nervix_lint,
+    nervix::context(
+        recurring,
+        reason = "every request and every answer between nodes is encoded once and decoded once"
+    )
+)]
 #[doc(hidden)]
 pub trait RkyvMessage: Archive + Sized + Send + 'static {
     fn encode_rkyv(
@@ -412,6 +422,31 @@ impl RequestFitError {
     }
 }
 
+/// Which stream of its peer's connection carries a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestStream {
+    /// One of its own, which the request keeps until it is answered. As many requests of a kind wait
+    /// for an answer as its subquota has streams, and the next one waits for a stream.
+    Own,
+    /// The one that all of this node's requests of the kind to the peer share. It is for a kind whose
+    /// answers wait for something that needs a stream too: on streams of their own, the waiting
+    /// requests could hold every one of them. One task answers the requests of a stream, so a handler
+    /// of such a kind waits for its work rather than doing it.
+    Joint(UnansweredRequests),
+}
+
+/// How many requests of a kind may wait for their answers on the stream they share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnansweredRequests {
+    /// As many as callers ask. It is for a kind whose answer can wait for the answer to another
+    /// request of the kind, which must then reach the peer whatever waits there before it. The peer
+    /// holds a handler for each, so the kind says what bounds its callers.
+    AsManyAsAsked,
+    /// At most this many, and the next caller waits on its own node until one of them is answered.
+    /// It is for a kind for whose answer no other request waits.
+    AtMost(NonZeroUsize),
+}
+
 /// One typed request message and the response type its handler produces.
 pub trait InterconnectRequest: RkyvMessage {
     type Response: RkyvMessage;
@@ -429,6 +464,9 @@ pub trait InterconnectRequest: RkyvMessage {
     /// When the receiving node answers: at once, or once what it would answer changes. A request
     /// whose answer may be held counts apart from the latency of the requests answered at once.
     const ANSWER: RequestAnswer = RequestAnswer::Immediate;
+
+    /// Whether a request has a stream of its own or shares one with the others of its kind.
+    const STREAM: RequestStream = RequestStream::Own;
 
     /// Coordination requests name their issuer so the transport can bind the identity to the
     /// authenticated connection before application code sees the request.
@@ -857,6 +895,9 @@ pub(crate) struct RequestState {
     /// target counts as live so bootstrap discovery can reach its peers.
     live_nodes: ArcSwapOption<BTreeSet<ClusterNodeName>>,
     membership_changed: Notify,
+    /// Counts the live memberships that list a node the one before them did not. Discovery
+    /// publishes a membership with every round of its probes, and most of them bring nobody back.
+    member_returns: watch::Sender<u64>,
     /// The admission of the requests this node sends.
     outbound: Arc<RequestAdmissions>,
     /// The admission of the requests this node serves.
@@ -890,6 +931,7 @@ impl RequestState {
             handlers: ArcSwap::from_pointee(HandlerTable::default()),
             live_nodes: ArcSwapOption::empty(),
             membership_changed: Notify::new(),
+            member_returns: watch::channel(0).0,
             outbound: Arc::new(RequestAdmissions::new()),
             inbound: Arc::new(RequestAdmissions::new()),
             observations,
@@ -1486,7 +1528,23 @@ impl RequestState {
                 }
             }
         }
+        if !returned.is_empty() {
+            // The membership published above lists the nodes already, so whoever this wakes finds
+            // them live.
+            self.member_returns.send_modify(|returns| {
+                *returns = returns
+                    .checked_add(1)
+                    .assured("discovery publishes fewer than 2^64 live memberships");
+            });
+        }
         returned
+    }
+
+    /// Subscribes to the live memberships that list a node the one before them did not.
+    fn subscribe_member_returns(&self) -> MemberReturns {
+        MemberReturns {
+            subscription: self.member_returns.subscribe(),
+        }
     }
 
     pub(crate) async fn target_left(&self, node: &ClusterNodeName) {
@@ -1520,6 +1578,24 @@ impl RequestState {
     pub(crate) fn shutdown(&self) {
         self.release_handlers();
         self.membership_changed.notify_waiters();
+    }
+}
+
+/// A subscription to the members that return: it wakes when its transport is given a live
+/// membership that lists a node the one before it did not, a node that joins for the first time
+/// included. The first membership a transport is given returns nobody.
+pub struct MemberReturns {
+    subscription: watch::Receiver<u64>,
+}
+
+impl MemberReturns {
+    /// Resolves once a member returned after the subscription was taken or last resolved, and
+    /// never once the transport is gone. Returns that came together resolve it once, and membership
+    /// lists each of those members as live by then, unless it left again.
+    pub async fn returned(&mut self) {
+        if self.subscription.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -1718,6 +1794,12 @@ impl Transport {
         self.inner.requests().target_returned(node).await;
     }
 
+    /// Subscribes to the members that return, whichever they are. Subscribe before reading what a
+    /// return changes, so one that comes in between counts.
+    pub fn subscribe_member_returns(&self) -> MemberReturns {
+        self.inner.requests().subscribe_member_returns()
+    }
+
     /// The process epoch of `node`'s run that this transport's relay protocol is bound to: the run
     /// its latest connection with the node authenticated. `None` before any connection bound one,
     /// and once membership removed the node.
@@ -1773,6 +1855,12 @@ impl Transport {
         M: InterconnectRequest
             + for<'a> Serialize<HighSerializer<AlignedVec, ArenaHandle<'a>, RkyvError>>,
     {
+        const {
+            assert!(
+                matches!(M::STREAM, RequestStream::Own),
+                "this measures the body of a stream that carries one request"
+            );
+        }
         let executor = self.inner.executor();
         let payload = rkyv::to_bytes::<RkyvError>(message)
             .map_err(|error| RequestFitError::archive(error, M::NAME))?
@@ -1969,6 +2057,14 @@ impl Transport {
         M: InterconnectRequest,
         F: PeerProcessFence,
     {
+        const {
+            assert!(
+                matches!(M::STREAM, RequestStream::Own)
+                    || !(M::CAPACITY_NOTICE || F::NAMES_PROCESS),
+                "a joint stream holds no capacity refusal open and outlives any one request, so \
+                 it is not bound to the process a single request names"
+            );
+        }
         if self.inner.is_shutting_down() {
             return Err(Report::new(RequestError::ShuttingDown {
                 node: node.clone(),
@@ -1984,6 +2080,9 @@ impl Transport {
         let operation = async {
             // Counted in flight until the request resolves.
             let _admission = self.inner.requests().admit_outbound(M::SUBQUOTA);
+            if let RequestStream::Joint(unanswered) = M::STREAM {
+                return self.inner.request_jointly(node, message, unanswered).await;
+            }
             // The payload's copy goes uncharged while the envelope's encoding waits for room, and so
             // does the answer's payload while its typed decoding waits. The request therefore
             // leases its stream before it encodes its payload and keeps it until its answer is
@@ -2462,6 +2561,44 @@ mod tests {
         assert!(
             !requests.target_is_live(&node_a),
             "a published empty membership has no live target"
+        );
+    }
+
+    #[test]
+    fn only_a_membership_that_lists_another_node_announces_a_return() {
+        use futures_util::FutureExt as _;
+
+        let requests = RequestState::new(Arc::new(TransportObservations::default()));
+        let node_a = ClusterNodeName::parse("node-a")
+            .assured("the test node name follows the public node-name grammar");
+        let node_b = ClusterNodeName::parse("node-b")
+            .assured("the test node name follows the public node-name grammar");
+        let both = BTreeSet::from([node_a.clone(), node_b.clone()]);
+        let without_b = BTreeSet::from([node_a]);
+        let mut returns = requests.subscribe_member_returns();
+
+        requests.replace_live_nodes(&both);
+        requests.replace_live_nodes(&both);
+        requests.replace_live_nodes(&without_b);
+        assert!(
+            returns.returned().now_or_never().is_none(),
+            "neither the first membership, one that repeats it nor one that lost a node returns \
+             anybody"
+        );
+
+        requests.replace_live_nodes(&both);
+        assert!(
+            requests.target_is_live(&node_b),
+            "the membership lists the returned node before it announces the return"
+        );
+        assert!(
+            returns.returned().now_or_never().is_some(),
+            "node-b is listed again"
+        );
+        requests.replace_live_nodes(&both);
+        assert!(
+            returns.returned().now_or_never().is_none(),
+            "one return is announced once"
         );
     }
 }
