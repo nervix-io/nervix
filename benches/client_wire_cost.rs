@@ -73,8 +73,13 @@ fn measure(mut operation: impl FnMut()) -> Stage {
     let mut allocated_bytes_samples = Vec::with_capacity(SAMPLES);
     let allocated =
         thread::allocatedp::read().assured("the benchmark uses jemalloc as its global allocator");
+    let allocated_bytes = || {
+        // SAFETY: The counter is acquired and read within this synchronous measurement on one
+        // live thread, before thread cleanup.
+        unsafe { allocated.get() }
+    };
     for _ in 0..SAMPLES {
-        let allocated_before = allocated.get();
+        let allocated_before = allocated_bytes();
         let start = Instant::now();
         operation();
         samples.push(
@@ -82,8 +87,7 @@ fn measure(mut operation: impl FnMut()) -> Stage {
                 .assured("a benchmark iteration is shorter than 584 years"),
         );
         allocated_bytes_samples.push(
-            allocated
-                .get()
+            allocated_bytes()
                 .checked_sub(allocated_before)
                 .assured("the jemalloc thread allocation counter does not wrap during one sample"),
         );

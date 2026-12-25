@@ -1189,7 +1189,8 @@ the loop:
 
 - a checkpoint's visit of every branch;
 - a WASM reset's preparation, which stops each branch the reset selects and builds its fresh guest;
-- a claimant's release of a key, which stops the key's branch, and its forget of a key whose branch
+- a claimant's release of a key, which stops the key's branch (a release at rest has a lane of its
+  own, so it never holds back another step), and its forget of a key whose branch
   runs here again ([Partition transitions and key claims](#partition-transitions-and-key-claims));
 - the save of the unit's lifecycle that installed claims and forgets wait for ([Settling an
   installed claim](#settling-an-installed-claim), [Confirming a forget](#confirming-a-forget));
@@ -3743,6 +3744,50 @@ A materialized read of a key whose row may still lie in its holder reads the key
 current count, then the holder, then the current unit again. The holder's row is the value that was
 current before the claim, so the read is ordered before the claim's first write; `REQUIRED SKIP`
 and defaults apply only once all three reads miss.
+
+#### Keys whose records never arrive
+
+A record starts a processor's claim. A key whose records all stop before the processor, at a filter
+for example, would neither be claimed nor expire. The unit that holds such a key offers it to the
+unit the current count places it in:
+
+1. **When a key is offered.** The holder offers a key only while the partition table of the current
+   count names it, which means it is in use. A key nobody uses leaves the table by `TTL` and expires
+   in its holder without moving. So the holder waits for one `TTL` of domain time since its first
+   expiry scan, plus one more scan, and then offers after each scan. Under an inherited count a
+   table that names the key with an origin of the current epoch proves that a record showed its
+   partition, and the holder offers from its first scan on. The holder itself can be that partition:
+   the offer then makes it confirm the key and tell older copies to forget it.
+2. **One at a time.** The units of one node and domain share one turn, held from before an offer is
+   sent until it ends. The claims that offers start are bounded by the nodes that hold keys. The
+   offers walk the holder's published holdings in fingerprint order.
+3. **What the claimant does.** It takes an offer as its own work, counted before it reads whether it
+   is frozen, paused, gated or in a WASM state reset. In each of those it declines. A drain
+   or a backup's cut therefore either waits for an offered claim or keeps it from starting. The claim
+   takes the ordinary steps, except that it asks for a release *at rest*. The holder refuses that
+   release at once while the branch has work or another step holds it, so nothing waits for it. The
+   claimed branch's build never holds the unit's input either.
+4. **When a record arrives meanwhile.** It parks behind the claim in flight, as behind any other. If
+   the offered claim fails, the parked record starts an ordinary claim at once. A step of an offered
+   claim is taken once and never waits for what could end its failure, so an unready holder holds up
+   neither the other offers nor a drain.
+   Without a record the claimant drops the claim, and the holder offers the key after a later scan.
+5. **Forgetting.** The claimant answers that the holder keeps its copy. A round that kept a key is
+   followed by one more round at once. The first repeated offer makes the claimant store its
+   lifecycle, once for every key it took over, and it answers *forget* only when a stored lifecycle
+   names the key. While the claimant's node copies a paused domain for a backup, that answer waits
+   for the end of the pause, as the forget of every other claim does. A claimant that ends during
+   the wait answers nothing, and the holder keeps the key. At the end of the round the holder
+   forgets every key it was told to, with as few requests as their size allows, because each request
+   has it store its lifecycle once ([Confirming a forget](#confirming-a-forget)). A crash before that
+   brings the keys back, and the holder offers them again.
+
+A WASM state reset gives up the offered claims in flight when it prepares or publishes: none of them
+installs state that the reset would miss. A released key whose guest state belongs to a replaced
+generation is handed over without that state, and its guest begins afresh.
+
+`shuttle_an_offered_keys_holder_forgets_it_only_after_a_stored_lifecycle_names_it` races a repeated
+offer with a record of the key and the save of the unit's lifecycle.
 
 A key that never reappears expires by TTL, and its state leaves the unit that holds it. The
 parametrizer's partition that still holds the key's lifetime receives none of the key's new records,

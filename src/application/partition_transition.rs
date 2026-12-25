@@ -33,8 +33,9 @@ use futures_util::{StreamExt as _, stream::FuturesUnordered};
 use meticulous::OptionExt as _;
 use nervix_interconnect::{
     BranchClaimRequest, PartitionHoldingsAwaitedRequest, PartitionHoldingsRequest,
-    PartitionHoldingsResponse, PartitionTransitionRequest, PartitionTransitionResponse,
-    StateClaimRequest, UnitPartitionHoldings,
+    PartitionHoldingsResponse, PartitionKeyOfferRequest, PartitionKeyOfferResponse,
+    PartitionTransitionRequest, PartitionTransitionResponse, StateClaimRequest,
+    UnitPartitionHoldings,
 };
 use nervix_models::{
     BranchShares, ClusterNodeName, CreateParametrizer, DescribeParametrizer, DomainName,
@@ -526,9 +527,10 @@ impl SessionServiceImpl {
 impl SessionServiceImpl {
     /// Answers a peer's partition-transition requests from this node's runtime: a holder's
     /// release or forget of one key and a catalog page of the keys one unit holds for a claimant,
-    /// both for a parametrizer's keys and for the state processors and relays keep for them, and
-    /// the holdings of every unit of a parametrizer this node owns. A peer's held question about
-    /// the holdings of units this node owns is answered once one of them changes.
+    /// both for a parametrizer's keys and for the state processors and relays keep for them, the
+    /// holdings of every unit of a parametrizer this node owns, and a key a holder offers a unit of
+    /// this node. A peer's held question about the holdings of units this node owns is answered once
+    /// one of them changes.
     pub(super) fn register_partition_transition_handler(
         &self,
     ) -> error_stack::Result<(), AppError> {
@@ -560,6 +562,22 @@ impl SessionServiceImpl {
                             &request.parametrizer,
                             request.epoch,
                         ),
+                    }
+                }
+            })
+            .change_context(AppError::RegisterInterconnectRequestHandler)?;
+        let service = self.clone();
+        self.inner
+            .interconnect
+            .register_handler::<PartitionKeyOfferRequest, _, _>(move |_context, request| {
+                let service = service.clone();
+                async move {
+                    PartitionKeyOfferResponse {
+                        result: service
+                            .inner
+                            .runtime
+                            .answer_partition_key_offer(request)
+                            .await,
                     }
                 }
             })
