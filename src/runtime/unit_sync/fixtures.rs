@@ -25,10 +25,10 @@ use nervix_connector::DomainOffsetPosition;
 use nervix_execution::Executor;
 use nervix_interconnect::Transport;
 use nervix_models::{
-    CheckpointLineage, CheckpointRevision, ClusterNodeName, DataPlaneSettingOverrides,
-    DataPlaneSettings, DomainName, DomainNodeUnitRef, DomainState, Model, ModelKind, ModelName,
-    NodeRef, NodeUnitRef, ParseAsType, RelayName, ScheduledDomain, Statement, StopEnding,
-    StopRequestId,
+    CheckpointLineage, CheckpointRevision, ClusterNodeName, ClusterSchedule,
+    DataPlaneSettingOverrides, DataPlaneSettings, DomainName, DomainNodeUnitRef, DomainState,
+    Model, ModelKind, ModelName, NodeRef, NodeUnitRef, ParseAsType, RelayName, ScheduledDomain,
+    Statement, StopEnding, StopRequestId,
 };
 use nervix_primitives::{
     sync::StdArc,
@@ -38,6 +38,7 @@ use tempfile::TempDir;
 
 use crate::{
     application::test_fixtures::TestCertificateAuthority,
+    registry::PlannedClusterRevision,
     runtime::{
         AckOutcome, AckSet, OwnerEntry, RelayRecordBatch, ReplicatedKafkaOffsetState,
         ReplicatedMaterializedRelayState, Runtime, RuntimeEnvironment, RuntimeSettings,
@@ -268,6 +269,21 @@ impl SyncedServer {
             transport,
             authority,
         }
+    }
+
+    /// Learn that the committed schedule has this server run `unit` in `history`, which a server
+    /// does before it installs a schedule. A unit without a committed history is in whatever one
+    /// its assignment names.
+    pub(super) fn follow_history(&self, unit: &NodeUnitRef, history: CheckpointLineage) {
+        let scheduled = DomainNodeUnitRef::new(unit.node.in_domain(&self.domain), unit.unit);
+        let schedule = ClusterSchedule::from_iter([graph(&self.domain, &[])]);
+        let plan = PlannedClusterRevision::of(&schedule)
+            .assured("the fixture schedules a complete domain");
+        self.runtime.install_checkpoint_lineages(
+            &BTreeMap::from([(scheduled, history)]),
+            &plan,
+            &self.local,
+        );
     }
 
     /// Install the graph, whose units `replicas` keep copies of, in place of what runs. No ingestor

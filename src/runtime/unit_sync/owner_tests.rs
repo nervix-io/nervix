@@ -360,15 +360,11 @@ async fn an_ingestor_that_has_not_started_yet_is_waited_for() {
 #[nervix_primitives::test]
 async fn a_unit_the_server_owns_otherwise_is_not_saved_for_the_sync() {
     let server = SyncedServer::start(OWNER).await;
+    let latest = unit(ModelKind::Relay, "latest");
+    server.follow_history(&latest, CheckpointLineage::new(1));
     server.install(&[]).await;
     server.work().await;
-    let latest = unit(ModelKind::Relay, "latest");
-    let CheckpointLineage(installed) = server.lineage(&latest);
-    let lineage = CheckpointLineage::new(
-        installed
-            .checked_add(1)
-            .assured("a test's history is far from the last one"),
-    );
+    let lineage = CheckpointLineage::new(2);
     let later = PartitionOwnership::OneServer { lineage };
     server.assert_waits_for_owner(&latest, later).await;
     // A graph node can also have been replaced by one of the same name that every server runs.
