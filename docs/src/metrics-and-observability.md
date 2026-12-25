@@ -1043,10 +1043,10 @@ stand.
 
 `DESCRIBE` commands include metric summaries for the described target when metrics exist. For a
 scheduled target, the request is answered from its owner. An ingestor that runs on every live node,
-such as an `HTTP ENDPOINT` ingestor, has no single owner, so the node that receives
-`DESCRIBE INGESTOR` answers for its own instance. The `source:` and `destination:` sections report
-[connector interactions](#connector-interaction-metrics). Node traffic is grouped under
-`incoming_edges` and `outgoing_edges`. Relay descriptions keep owner-buffer utilization under
+such as an `HTTP ENDPOINT` ingestor, has no single owner, so the node that receives `DESCRIBE
+INGESTOR` answers for its own instance. The `source:` and `destination:` sections report [connector
+interactions](#connector-interaction-metrics). Node traffic is grouped under `incoming_edges` and
+`outgoing_edges`. Relay descriptions keep how full the places of the relay's branches are under
 `relay_buffers` rather than mixing relay traffic into the relay node:
 
 ```plexus

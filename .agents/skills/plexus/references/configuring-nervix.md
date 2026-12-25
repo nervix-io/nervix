@@ -327,22 +327,23 @@ connection, retry and deadline limits.
   `Ingestor` for transport metadata and when a TLS connection exposes a verified client subject.
   Check its `Quiesce` section before promising retention and its `Emitter` section before sizing
   the complete codec payload or interpreting a local write as delivery.
-- Every relay declares a schema and explicit parametrization. Its `CAPACITY` is the cluster-wide
-  owner-buffer bound, once per partition when its parametrizer declares `PARTITIONS <n>`, not a
-  per-branch or per-consumer bound; nonowner producer and remote consumer nodes each have one
-  additional fixed dispatch slot. `ALTER PARAMETRIZER <parametrizer> SET PARTITIONS <n>` changes the count on a
-  running domain and moves each key's state to its new partition; confirm with `DESCRIBE PARAMETRIZER`
-  that no previous count is still moving before changing it again; read `Streams And State` →
-  `Changing the partition count`. `MAX BRANCHES` is the parametrizer's total, which its partitions
-  share, so it must be at least the partition count; `ALTER PARAMETRIZER <parametrizer> SET MAX
-  BRANCHES <n>` changes it, and `DESCRIBE PARAMETRIZER` shows each partition's share; read `Streams
-  And State` → `The Branch Maximum`.
-  For automatic or grouped transport partition inheritance, source agreement and Kafka/Pulsar
-  reader placement, read `Partitioned Branches` → `Inherited Partitions` before choosing a
-  declaration. Do not invent a count while discovery is pending or choose a transport partition
-  with a branch key expression.
-  On native 64-bit targets, its positive integer range ends at `18446744073709551615`, and stored,
-  replicated, and restarted definitions retain the exact accepted capacity.
+- Every relay declares a schema and explicit parametrization. Its `CAPACITY` is the number of
+  batches one branch can hold in the relay, one when it is left out, and not a bound for the whole
+  relay, a partition or a reader; each other node that runs a reader of the relay holds as many of
+  the branch again. A branch with a slow reader holds back its own producers only, but an ingestor
+  or reingestor whose input mixes it with other branches moves at its pace. `ALTER PARAMETRIZER
+  <parametrizer> SET PARTITIONS <n>` changes the count on a running domain and moves each key's
+  state to its new partition; confirm with `DESCRIBE PARAMETRIZER` that no previous count is still
+  moving before changing it again; read `Streams And State` → `Changing the partition count`. `MAX
+  BRANCHES` is the parametrizer's total, which its partitions share, so it must be at least the
+  partition count; `ALTER PARAMETRIZER <parametrizer> SET MAX BRANCHES <n>` changes it, and
+  `DESCRIBE PARAMETRIZER` shows each partition's share; read `Streams And State` → `The Branch
+  Maximum`. For automatic or grouped transport partition inheritance, source agreement and
+  Kafka/Pulsar reader placement, read `Partitioned Branches` → `Inherited Partitions` before
+  choosing a declaration. Do not invent a count while discovery is pending or choose a transport
+  partition with a branch key expression. On native 64-bit targets, its positive integer range ends
+  at `18446744073709551615`, and stored, replicated, and restarted definitions retain the exact
+  accepted capacity.
 - Every ordinary processor input/output uses the same parametrizer, or all are unparametrized.
 - Every multi-input emitter relay declares the same payload schema. Its inputs may use different
   parametrizers, but each input retains its own branch through collection and external publish;
