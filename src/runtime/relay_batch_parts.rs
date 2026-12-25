@@ -110,6 +110,14 @@ impl PartsOut {
         self.before.deliveries.extend(before.deliveries);
     }
 
+    /// How many answers the parts still wait for.
+    fn answers_out(&self) -> usize {
+        [&self.before, &self.last]
+            .into_iter()
+            .map(SentPart::answers_out)
+            .sum()
+    }
+
     /// Waits until the rows after these parts may go: until at most one of the parts still waits
     /// for answers, whichever of them that is.
     ///
