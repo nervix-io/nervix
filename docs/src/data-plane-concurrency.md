@@ -3288,18 +3288,18 @@ pending count, and each completion resolves one share with a compare-and-swap. A
 encodes either a typed tracking state with its active-share count or the completed state; its
 reserved raw representation stays inside the encoding's owner. That state records whether shares
 still count against ownership handoff; a message parked on materialized `REQUIRED WAIT` does not
-keep a handoff blocked. The domain's root tracker also counts the parked shares, for the readings of
-a [domain at rest](#a-paused-domain-at-rest). Its processor holds one park guard per retained
-message and drops it before it acknowledges, so the acknowledgement removes the share the holder
-owns. A processor keeps a parked message in its queue, with its guard, while it reads the message's
-dependencies again, and takes it out only once they decided what becomes of it. A message whose
-dependency is still absent never left its park, so the re-evaluation publishes no progress and makes
-no share active, and whatever ends the read early finds the message where it waited. A window holds
-no share to park: it completes each row's acknowledgement as it admits the row, and each window
-result starts a new root on the domain's root tracker, as a generator's row does, which nothing
-waits on and which a drain counts only while it is in motion. A WASM guest's output row that carries
-no input starts its root the same way, from the tracker its branch resolved once when it was
-created.
+keep a handoff blocked. Its processor holds one park guard per retained message and drops it before
+it acknowledges, so the acknowledgement removes the share the holder owns. For as long as the message
+waits, the domain's root tracker counts its parked shares, which the readings of a [domain at
+rest](#a-paused-domain-at-rest) look for. A processor keeps a parked message in its queue, with its
+guard, while it reads the message's dependencies again, and takes it out only once they decided what
+becomes of it. A message whose dependency is still absent never left its park, so the re-evaluation
+publishes no progress and makes no share active, and whatever ends the read early finds the message
+where it waited. A window holds no share to park: it completes each row's acknowledgement as it
+admits the row, and each window result starts a new root on the domain's root tracker, as a
+generator's row does, which nothing waits on and which a drain counts only while it is in motion. A
+WASM guest's output row that carries no input starts its root the same way, from the tracker its
+branch resolved once when it was created.
 Remote ACK progress publishes a monotonic sequence with the root's parked handoff state. An
 upstream remote share follows that state, and its root publishes the resulting transition farther
 upstream. A delayed progress event cannot reactivate a newer parked state. Terminal ACK resolution
