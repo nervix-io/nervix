@@ -22,6 +22,13 @@ impl Runtime {
     /// the replicas can have taken any that it stored. They take only a later one, so this owner
     /// goes on with a revision that neither of the two has used. It stores that one right away: no
     /// stored registry names the branches that began here while the other owner was in its place.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "schedule rollback puts each replaced partition owner back once"
+        )
+    )]
     async fn return_partition_registry(
         &self,
         service: &ParametrizerPartitionService,

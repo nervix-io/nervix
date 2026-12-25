@@ -2752,8 +2752,12 @@ change for them:
   to the next partition epoch, the owner of the epoch before decides for the nodes that have yet to
   switch, and the next one goes on from the same registry and counts on from the same number. Only
   the next one stores and offers the registry then. The other one tells its followers what it
-  decides and settles no claim. If the switch fails, the node puts the former owner back, which
-  stores its registry at once, under a number after every one that the other owner used.
+  decides and settles no claim. The next one does not learn of these decisions. So a branch that
+  begins at a node that has yet to switch, or that only records at such a node keep in use, can lose
+  its state once that node switches, as [Branch Ownership
+  32](https://app.clickup.com/t/1k5v1m79cyn) describes. If the switch fails, the node puts the former
+  owner back, which stores its registry at once, under a number after every one that the other owner
+  used.
 
 Branch-aggregate byte capture keeps the narrow `lifecycle_call` expectation for scanning the
 metrics inventory at an explicit snapshot boundary. Each placement retains one encoded snapshot
