@@ -52,9 +52,10 @@ use nervix_client_wire::{
     SubmissionOutcome as WireSubmissionOutcome, SubmitBatchRequest,
 };
 use nervix_models::{
-    ClientBatchDefect, ClientOutcomeUncertainty, ClientProcessingFailure, ClientProducerAdmission,
+    ClientBatchDefect, ClientOutcomeUncertainty, ClientProducerAdmission,
     ClientProducerDescription, ClientProducerEndReason, ClientProducerLimits,
-    ClientSubmissionOutcome, ClientSubmissionRefusal, DomainName, IngestorName, SchemaField,
+    ClientSubmissionOutcome, ClientSubmissionRefusal, ClientSubmissionRows, DomainName,
+    IngestorName, SchemaField,
 };
 use nervix_primitives::sync::{Arc, StdArc, StdWeak, blocking::Mutex as SyncMutex, oneshot, watch};
 use nervix_recovery::Discarded as _;
@@ -98,9 +99,6 @@ impl fmt::Display for SubmissionId {
 /// Why no terminal result could be established for a submitted batch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SubmissionUncertainty {
-    /// The server reports that the ingestor's execution stopped, or the producer ended, while the
-    /// batch's acknowledgement was unresolved.
-    Interrupted,
     /// The server reports that the node executing the ingestor, or the connection to it, was lost.
     OwnerLost,
     /// The session that carried the batch ended before its outcome arrived.
@@ -110,7 +108,6 @@ pub enum SubmissionUncertainty {
 impl From<ClientOutcomeUncertainty> for SubmissionUncertainty {
     fn from(uncertainty: ClientOutcomeUncertainty) -> Self {
         match uncertainty {
-            ClientOutcomeUncertainty::Interrupted => Self::Interrupted,
             ClientOutcomeUncertainty::OwnerLost => Self::OwnerLost,
         }
     }
@@ -131,14 +128,10 @@ pub enum ProducerOutcome {
         refusal: ClientSubmissionRefusal,
         message: String,
     },
-    /// The batch's source acknowledgement resolved successfully under the graph's policies.
+    /// Every row completed under the graph's acknowledgement rules.
     Completed,
-    /// The batch was admitted and its source acknowledgement failed. Some of its effects may have
-    /// happened; replaying it is the application's choice.
-    ProcessingFailed {
-        failure: ClientProcessingFailure,
-        message: String,
-    },
+    /// At least one admitted row failed or was interrupted. Rows absent from the list completed.
+    Rows(Box<ClientSubmissionRows>),
     /// The batch may have been admitted and processed. Replaying it may duplicate its effects.
     OutcomeUnknown {
         cause: SubmissionUncertainty,
@@ -152,9 +145,7 @@ impl ProducerOutcome {
         match outcome {
             ClientSubmissionOutcome::NotAdmitted(refusal) => Self::NotAdmitted { refusal, message },
             ClientSubmissionOutcome::Completed => Self::Completed,
-            ClientSubmissionOutcome::ProcessingFailed(failure) => {
-                Self::ProcessingFailed { failure, message }
-            }
+            ClientSubmissionOutcome::Rows(rows) => Self::Rows(rows),
             ClientSubmissionOutcome::OutcomeUnknown(cause) => Self::OutcomeUnknown {
                 cause: cause.into(),
                 message,
@@ -1373,7 +1364,10 @@ impl ProducerAttachment {
             credit,
             batch: batch.clone(),
         });
-        let Some(mut registered) = self.exchange.register_for(&request) else {
+        let Some(mut registered) = self
+            .exchange
+            .register_submission(&request, self.description.grant.max_batch_rows)
+        else {
             self.exchange_stopped();
             return Attempt::Ending;
         };

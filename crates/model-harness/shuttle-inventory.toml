@@ -329,6 +329,7 @@ checks = [
   "runtime::client_ingestor::shuttle_tests::shuttle_a_batch_racing_the_stop_is_either_counted_by_its_drain_or_refused_undispatched",
   "runtime::client_ingestor::shuttle_tests::shuttle_a_closing_producer_answers_every_admitted_batch_once_before_its_release",
   "runtime::client_ingestor::shuttle_tests::shuttle_a_detach_racing_a_clearance_admits_only_a_cleared_batch_and_returns_its_slot",
+  "runtime::client_ingestor::shuttle_tests::shuttle_a_quiesced_producer_replies_once_with_its_rows_when_closed_or_cut",
   "runtime::client_ingestor::shuttle_tests::shuttle_a_stop_counts_an_admitted_batch_until_its_rows_are_in_the_graph",
   "runtime::client_ingestor::shuttle_tests::shuttle_an_end_racing_clearances_reports_a_batch_not_admitted_exactly_when_the_worker_never_took_it",
   "runtime::client_ingestor::shuttle_tests::shuttle_an_ending_endpoint_answers_every_batch_once_and_ends_its_producer_last",

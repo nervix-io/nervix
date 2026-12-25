@@ -383,7 +383,7 @@ a runtime failure that is not a classified error of a graph node. Select errors 
 
 The suite creates a junction whose division always fails. Its route writes no error arm, so each
 failure is published as a runtime notice to every session on every node, and also negatively
-acknowledges the failed row, so the producer's submission fails processing as `REJECTED`:
+acknowledges the failed row. The submission's result records that row as `REJECTED`.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/NoticeTests.java:logged_error}}
@@ -444,10 +444,12 @@ produced by other Arrow tooling.
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:submit}}
 ```
 
-`rejoin` waits for the retained result and returns credit. Branch on `SubmissionInfo.result()`:
-`COMPLETED`, `NOT_ADMITTED` with its refusal and optional defect, `PROCESSING_FAILED` with its failure,
-or `OUTCOME_UNKNOWN` with its uncertainty. A failure or unknown outcome can already have effects.
-Java represents causes absent from that outcome class as `null`.
+`rejoin` waits for the retained result and returns credit. `SubmissionInfo.result()` gives
+`COMPLETED`, `NOT_ADMITTED` with its refusal and optional defect, `ROW_OUTCOMES` with typed row
+results, or `OUTCOME_UNKNOWN` with its uncertainty. For `ROW_OUTCOMES`, `rowCount()` gives the
+submitted count and `incomplete()` gives the indexed rows that failed or were interrupted. Indices
+start at zero. Rows absent from that list completed. A failure or unknown outcome can already have
+effects. Java represents causes absent from an outcome class as `null`.
 
 ```java
 {{#include ../../tests/client_conformance/java/suite/cluster/ClusterTests.java:rejoin}}

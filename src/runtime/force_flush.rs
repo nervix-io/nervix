@@ -650,8 +650,8 @@ impl IngestorAckRootTrackers {
         AckSet::confirmed_roots(self.counts())
     }
 
-    /// Trackers of one ingestor that no runtime shares, for a check that drives its roots alone.
-    #[cfg(test)]
+    /// Trackers of one ingestor that no runtime shares, for tests and benchmarks of its roots.
+    #[cfg(any(test, feature = "benchmarks"))]
     pub(in crate::runtime) fn detached() -> Self {
         Self::new(
             Arc::new(AckRootTracker::default()),

@@ -22,8 +22,8 @@ use std::{
 use nervix_model_harness::shuttle::{check_interleavings, check_random_and_pct};
 use nervix_models::{
     AckWindow, ClientEndpointContract, ClientProcessingFailure, ClientProducerEndReason,
-    ClientProducerLimits, ClientProducerPolicy, ClientSubmissionOutcome, FieldName,
-    IngestQuiesceMode, ParseAsType, SchemaField, StopEnding, StopRequestId,
+    ClientProducerLimits, ClientProducerPolicy, ClientRowResult, ClientSubmissionOutcome,
+    FieldName, IngestQuiesceMode, ParseAsType, SchemaField, StopEnding, StopRequestId,
 };
 use nervix_primitives::sync::{StdArc, mpsc, oneshot};
 // Real atomics are not Shuttle scheduling points, so each record below changes in the same
@@ -33,7 +33,7 @@ use nervix_primitives::unmodeled::sync::atomic::{
 };
 
 use super::*;
-use crate::runtime::test_fixtures::let_the_raced_work_go_on;
+use crate::{runtime::test_fixtures::let_the_raced_work_go_on, runtime_ack::AckRootTracker};
 
 const CHECK_TASK_JOINS: &str =
     "a check task that panics fails the execution before its join returns";
@@ -325,7 +325,7 @@ fn a_stop_meets_a_batch_on_its_way_into_the_graph() {
                 assert_eq!(refusal, ClientSubmissionRefusal::Suspended);
                 false
             }
-            AdmissionResult::Interrupted => {
+            AdmissionResult::Decided(_) => {
                 panic!("only an enforced stop cuts a batch on its way into the graph")
             }
         };
@@ -435,14 +435,29 @@ fn an_enforced_stop_meets_a_worker_with_batches() {
                 AdmissionResult::Refused { refusal, .. } => {
                     assert_eq!(refusal, ClientSubmissionRefusal::Suspended);
                 }
-                AdmissionResult::Interrupted => {}
+                AdmissionResult::Decided(outcome) => {
+                    assert_eq!(
+                        outcome,
+                        ClientSubmissionOutcome::from_row_results(std::iter::once(Some(
+                            ClientRowResult::Interrupted,
+                        )))
+                    );
+                }
                 // The ending stops the domain's clock ahead of the teardown, and a batch that
                 // reads it in between fails.
-                AdmissionResult::Admitted { completion, .. } => {
-                    let outcome = completion.wait().await;
-                    assert!(
-                        matches!(outcome, AckOutcome::NoAck(_)),
-                        "a batch that never entered the graph was completed: {outcome:?}"
+                AdmissionResult::Admitted {
+                    completion, rows, ..
+                } => {
+                    completion
+                        .wait()
+                        .await
+                        .discarded("the rows identify the failed dispatch");
+                    let rows = rows.assured("the admitted batch has one row");
+                    assert_eq!(
+                        rows.completed(),
+                        ClientSubmissionOutcome::from_row_results(std::iter::once(Some(
+                            ClientRowResult::failed(ClientProcessingFailure::Rejected),
+                        )))
                     );
                 }
             }
@@ -613,19 +628,35 @@ impl EndpointModel {
 /// Reports one batch admitted under a fresh root, which the returned set resolves. An endpoint
 /// that already ended takes no report, as the worker of an ended execution finds.
 fn admitted(commands: &mpsc::UnboundedSender<EndpointCommand>, job: &AdmissionJob) -> AckSet {
-    let (root, completion) = AckSet::root();
+    admitted_rows(commands, job, NonZeroU32::MIN, CancellationToken::new())
+        .pop()
+        .assured("the fixture admits exactly one row")
+}
+
+fn admitted_rows(
+    commands: &mpsc::UnboundedSender<EndpointCommand>,
+    job: &AdmissionJob,
+    count: NonZeroU32,
+    cut: CancellationToken,
+) -> Vec<AckSet> {
+    let (root, completion) = AckSet::tracked_root(Arc::new(AckRootTracker::default()));
+    let rows = root.attach_client_batch(count);
+    let row_sets = rows.row_sets();
+    root.ack_success();
     let report = EndpointCommand::Admission(AdmissionReport {
         attachment: job.attachment,
         submission: job.submission,
         result: AdmissionResult::Admitted {
             completion,
             ack_timeout: Duration::from_secs(3_600),
+            rows: Some(rows),
+            cut,
         },
     });
     commands
         .send(report)
         .discarded("an endpoint that ended already answered every batch it held");
-    root
+    row_sets
 }
 
 /// Ends the producer the way `ending` names, while the batches' acknowledgements resolve.
@@ -730,9 +761,9 @@ fn an_ending_producer_answers_every_batch_once(ending: ProducerEnding) {
                 );
                 assert_eq!(
                     answered.outcomes.get(&2),
-                    Some(&ClientSubmissionOutcome::ProcessingFailed(
-                        ClientProcessingFailure::Rejected
-                    )),
+                    Some(&ClientSubmissionOutcome::from_row_results(std::iter::once(
+                        Some(ClientRowResult::failed(ClientProcessingFailure::Rejected))
+                    ))),
                     "a close waits for the acknowledgement of every admitted batch"
                 );
             }
@@ -767,6 +798,88 @@ fn shuttle_an_ending_endpoint_answers_every_batch_once_and_ends_its_producer_las
     check_interleavings(|| {
         an_ending_producer_answers_every_batch_once(ProducerEnding::EndpointEnd)
     });
+}
+
+/// Closing and quiescing an intake must preserve fixed row results. An enforced cut can interrupt
+/// the remaining row while its acknowledgement is racing the endpoint.
+fn row_results_racing_the_end_of_intake(interrupt: bool) {
+    shuttle::future::block_on(async move {
+        let StartedEndpoint {
+            commands,
+            endpoint,
+            mut jobs,
+        } = start_endpoint(1);
+        let (handle, mut events) = attach_producer(&commands, ProducerServing::Local).await;
+        handle.submit(submission(1), Bytes::from_static(b"three rows"));
+        let job = jobs
+            .recv()
+            .await
+            .assured("the worker admits the submitted batch");
+        let cut = CancellationToken::new();
+        let [accepted, rejected, last]: [AckSet; 3] = admitted_rows(
+            &commands,
+            &job,
+            NonZeroU32::new(3).assured("three rows"),
+            cut.clone(),
+        )
+        .try_into()
+        .assured("the dispatcher holds one ACK set per original row");
+        accepted.ack_success();
+        rejected.no_ack("a route rejected one row");
+
+        commands
+            .send(EndpointCommand::Intake(ClientIntakeState::Suspended))
+            .assured("the quiesce reaches the producer endpoint");
+        events
+            .admission
+            .changed()
+            .await
+            .assured("the producer learns about the quiesce");
+        assert!(
+            events.outcomes.try_recv().is_err(),
+            "a quiesce or rejection must not return an early batch reply"
+        );
+
+        let ack = nervix_primitives::task::spawn(async move {
+            last.ack_success();
+        });
+        let close = nervix_primitives::task::spawn(async move {
+            if interrupt {
+                cut.cancel();
+            }
+            handle.close();
+        });
+        let answered = read_every_event(events).await;
+        ack.await.assured(CHECK_TASK_JOINS);
+        close.await.assured(CHECK_TASK_JOINS);
+        drop(commands);
+        endpoint.await.assured(CHECK_TASK_JOINS);
+
+        assert_eq!(answered.ended, None);
+        assert_eq!(answered.outcomes.len(), 1);
+        let rejected = ClientRowResult::failed(ClientProcessingFailure::Rejected);
+        let expected = |last| {
+            ClientSubmissionOutcome::from_row_results(
+                [None, Some(rejected.clone()), last].into_iter(),
+            )
+        };
+        let actual = answered
+            .outcomes
+            .get(&1)
+            .assured("the closing producer received its batch reply");
+        assert!(
+            actual == &expected(None)
+                || (interrupt && actual == &expected(Some(ClientRowResult::Interrupted))),
+            "the batch must preserve each known row result: {actual:?}"
+        );
+    });
+}
+
+#[test]
+fn shuttle_a_quiesced_producer_replies_once_with_its_rows_when_closed_or_cut() {
+    for interrupt in [false, true] {
+        check_interleavings(move || row_results_racing_the_end_of_intake(interrupt));
+    }
 }
 
 /// Attaches a producer that another node forwards, with the requests the endpoint sends that node
@@ -939,7 +1052,7 @@ fn an_end_racing_clearances_reports_a_batch_not_admitted_exactly_when_the_worker
                 .get(&id)
                 .assured("an ending endpoint answers every batch its producer submitted");
             let expected = if taken.contains(&id) {
-                ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::Interrupted)
+                ClientSubmissionOutcome::OutcomeUnknown(ClientOutcomeUncertainty::OwnerLost)
             } else {
                 ClientSubmissionOutcome::NotAdmitted(ClientSubmissionRefusal::ProducerEnded)
             };

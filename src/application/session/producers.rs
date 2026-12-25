@@ -49,18 +49,19 @@ use nervix_client_wire::{
     OpenIngestorOutcome, OpenIngestorRequest, ProducerAdmissionChanged, ProducerCreditDisposition,
     ProducerCreditId, ProducerCreditOutcome, ProducerCreditRefusal, ProducerCreditRequest,
     ProducerEnded, ProducerId, ProducerOpened, ProgressInterval, RefusedOpenAvailable,
-    RefusedOpenKind, ReplyBody, RequestId, SubmissionOutcome, SubmitBatchRequest,
+    RefusedOpenKind, Reply, ReplyBody, ReplyDelivery, RequestId, SubmissionOutcome,
+    SubmissionRowsParts, SubmitBatchRequest,
 };
 use nervix_execution::{Executor, HeldLine, MemoryClass, Reservation};
 use nervix_interconnect::{ClientEndpoint, ClientEndpointEntity};
 use nervix_models::{
     ClientOutcomeUncertainty, ClientProducerEndReason, ClientProducerGrant, ClientProducerRefusal,
-    ClientSubmissionOutcome, ClientSubmissionRefusal, ClusterNodeName, DomainStatus,
-    HeldMemoryHolder, IngestorInput, MAX_CLIENT_PRODUCERS_PER_SESSION, UserName,
+    ClientSubmissionOutcome, ClientSubmissionRefusal, ClientSubmissionRows, ClusterNodeName,
+    DomainStatus, HeldMemoryHolder, IngestorInput, MAX_CLIENT_PRODUCERS_PER_SESSION, UserName,
 };
 use nervix_primitives::sync::{Arc, CancellationToken, blocking::Mutex, mpsc, watch};
 use nervix_recovery::{Discarded as _, NoReceiver as _};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::{
     InFlightKind, QueuedReply, SessionShared,
@@ -892,6 +893,37 @@ impl SessionProducers {
 }
 
 impl SessionShared {
+    async fn finish_submission_rows(&self, request_id: RequestId, rows: ClientSubmissionRows) {
+        if !self.finish(request_id) {
+            return;
+        }
+        let parts = match SubmissionRowsParts::new(rows, *self.limits()) {
+            Ok(parts) => parts,
+            Err(error) => {
+                warn!(%request_id, %error, "invalid producer row outcomes");
+                self.delivery.outbound.end(None);
+                return;
+            }
+        };
+        for part in parts {
+            nervix_primitives::task::consume_budget().await;
+            let reply = Reply {
+                request_id,
+                body: ReplyBody::SubmissionRowsPart(Box::new(part)),
+            };
+            let Ok(ReplyDelivery::Frame(frame)) = reply.encode(self.limits()) else {
+                warn!(%request_id, "a producer row outcome part did not fit one session frame");
+                self.delivery.outbound.end(None);
+                return;
+            };
+            if self.send_frame(frame).await.is_err() {
+                return;
+            }
+        }
+        self.traffic()
+            .reply(self.transport, super::ReplyEnding::Served);
+    }
+
     /// Takes one batch from the client. It never waits for the batch's outcome, which the
     /// producer's pump sends.
     pub(super) async fn submit_batch(
@@ -1196,6 +1228,10 @@ impl ProducerPump {
         };
         self.credit.release(granted.share);
         drop(granted);
+        if let ClientSubmissionOutcome::Rows(rows) = outcome {
+            self.shared.finish_submission_rows(submission, *rows).await;
+            return;
+        }
         let outcome = SubmissionOutcome {
             outcome,
             message: detail.unwrap_or_default(),
@@ -1269,27 +1305,15 @@ impl ProducerPump {
             self.not_granted(request).await;
         }
         self.credit.release_unused();
-        let (reason, cause) = match end {
-            PumpEnd::Ended(reason) => {
-                let cause = match reason {
-                    ClientProducerEndReason::OwnerLost => ClientOutcomeUncertainty::OwnerLost,
-                    _ => ClientOutcomeUncertainty::Interrupted,
-                };
-                (Some(reason), cause)
-            }
-            PumpEnd::Released if self.violated => (
-                Some(ClientProducerEndReason::ProtocolViolated),
-                ClientOutcomeUncertainty::Interrupted,
-            ),
+        let reason = match end {
+            PumpEnd::Ended(reason) => Some(reason),
+            PumpEnd::Released if self.violated => Some(ClientProducerEndReason::ProtocolViolated),
             PumpEnd::Released if self.closers.is_empty() => {
                 // The endpoint let the producer go without a close or an end, which only a lost
                 // owner does.
-                (
-                    Some(ClientProducerEndReason::OwnerLost),
-                    ClientOutcomeUncertainty::OwnerLost,
-                )
+                Some(ClientProducerEndReason::OwnerLost)
             }
-            PumpEnd::Released => (None, ClientOutcomeUncertainty::Interrupted),
+            PumpEnd::Released => None,
         };
         let outstanding = std::mem::take(&mut self.outstanding);
         for (submission, granted) in outstanding {
@@ -1297,7 +1321,9 @@ impl ProducerPump {
             self.credit.release(granted.share);
             drop(granted);
             let outcome = SubmissionOutcome {
-                outcome: ClientSubmissionOutcome::OutcomeUnknown(cause),
+                outcome: ClientSubmissionOutcome::OutcomeUnknown(
+                    ClientOutcomeUncertainty::OwnerLost,
+                ),
                 message: format!(
                     "producer {} ended before the batch's outcome was established",
                     self.producer

@@ -404,7 +404,7 @@ host_enum! {
     SubmissionResult from SubmissionResult {
         NotAdmitted = 1 as "NOT_ADMITTED",
         Completed = 2 as "COMPLETED",
-        ProcessingFailed = 3 as "PROCESSING_FAILED",
+        RowOutcomes = 3 as "ROW_OUTCOMES",
         OutcomeUnknown = 4 as "OUTCOME_UNKNOWN",
     }
 }
@@ -436,17 +436,17 @@ host_enum! {
 }
 
 host_enum! {
-    /// Why an admitted batch's acknowledgement failed.
-    ProcessingFailure from ProcessingFailure {
+    /// The result of an admitted row that did not complete.
+    SubmissionRowResult from SubmissionRowResult {
         AckTimedOut = 1 as "ACK_TIMED_OUT",
         Rejected = 2 as "REJECTED",
+        Interrupted = 3 as "INTERRUPTED",
     }
 }
 
 host_enum! {
     /// Why no terminal result could be established for a batch.
     Uncertainty from Uncertainty {
-        Interrupted = 1 as "INTERRUPTED",
         OwnerLost = 2 as "OWNER_LOST",
         SessionLost = 3 as "SESSION_LOST",
     }
@@ -521,7 +521,7 @@ fn register_producer_enums(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<SubmissionResult>()?;
     module.add_class::<SubmissionRefusal>()?;
     module.add_class::<BatchDefect>()?;
-    module.add_class::<ProcessingFailure>()?;
+    module.add_class::<SubmissionRowResult>()?;
     module.add_class::<Uncertainty>()?;
     Ok(())
 }

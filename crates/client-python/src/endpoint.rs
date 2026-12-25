@@ -35,8 +35,8 @@ use crate::{
     arrow,
     batch::Batch,
     enums::{
-        Admission, BatchDefect, EndpointState, OpenRefusal, ProcessingFailure, ReopenReason,
-        Settlement, SubmissionRefusal, SubmissionResult, Uncertainty, WindowKind,
+        Admission, BatchDefect, EndpointState, OpenRefusal, ReopenReason, Settlement,
+        SubmissionRefusal, SubmissionResult, SubmissionRowResult, Uncertainty, WindowKind,
     },
     errors,
     schema::{Fields, Schema},
@@ -204,6 +204,32 @@ pub(crate) struct SubmissionOutcome {
     outcome: host::SubmissionOutcome,
 }
 
+/// An admitted row that failed or was interrupted, indexed from zero.
+#[pyclass(frozen, module = "nervix_client")]
+pub(crate) struct SubmissionRow {
+    row: u32,
+    result: SubmissionRowResult,
+    message: String,
+}
+
+#[pymethods]
+impl SubmissionRow {
+    #[getter]
+    fn row(&self) -> PyResult<u32> {
+        crate::errors::guarded_value(None, || self.row)
+    }
+
+    #[getter]
+    fn result(&self) -> PyResult<SubmissionRowResult> {
+        crate::errors::guarded_value(None, || self.result)
+    }
+
+    #[getter]
+    fn message(&self) -> PyResult<String> {
+        crate::errors::guarded_value(None, || self.message.clone())
+    }
+}
+
 #[pymethods]
 impl SubmissionOutcome {
     #[getter]
@@ -235,12 +261,23 @@ impl SubmissionOutcome {
         })
     }
 
-    /// Why an admitted batch's acknowledgement failed.
     #[getter]
-    fn failure(&self, py: Python<'_>) -> PyResult<ProcessingFailure> {
-        crate::errors::guarded(None, || match self.outcome.failure() {
-            Ok(failure) => Ok(ProcessingFailure::from(failure)),
-            Err(failure) => Err(errors::raise(py, failure)),
+    fn row_count(&self) -> PyResult<Option<u32>> {
+        crate::errors::guarded_value(None, || self.outcome.row_count())
+    }
+
+    /// The rows that failed or were interrupted, in submission order.
+    #[getter]
+    fn incomplete(&self) -> PyResult<Vec<SubmissionRow>> {
+        crate::errors::guarded_value(None, || {
+            self.outcome
+                .incomplete()
+                .map(|entry| SubmissionRow {
+                    row: entry.row,
+                    result: SubmissionRowResult::from(entry.result),
+                    message: entry.message.to_owned(),
+                })
+                .collect()
         })
     }
 
@@ -962,6 +999,7 @@ pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Consumer>()?;
     module.add_class::<Delivery>()?;
     module.add_class::<SubmissionOutcome>()?;
+    module.add_class::<SubmissionRow>()?;
     module.add_class::<Grant>()?;
     module.add_class::<Policy>()?;
     module.add_class::<Reopen>()?;

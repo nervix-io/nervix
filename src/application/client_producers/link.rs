@@ -41,7 +41,11 @@
     nervix::layer(edge, reason = "owns the edges boundary declared above")
 )]
 
-use std::{collections::BTreeMap, num::NonZeroU64, time::Duration};
+use std::{
+    collections::BTreeMap,
+    num::{NonZeroU32, NonZeroU64},
+    time::Duration,
+};
 
 use ahash::{HashMap, RandomState};
 use arch_into::ArchInto as _;
@@ -51,8 +55,9 @@ use futures_util::StreamExt as _;
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::{Executor, HeldLine, MemoryClass, Reservation};
 use nervix_interconnect::{
-    ChargedItem, DuplexItems, DuplexResponses, DuplexSender, HandlerRegistrationError,
-    InterconnectDuplexRequest, PoolClass, RequestSubquota, StreamHandlerError, Transport,
+    ChargedItem, DuplexItems, DuplexResponses, DuplexSender, ForwardedProducerRows,
+    ForwardedProducerRowsPart, HandlerRegistrationError, InterconnectDuplexRequest, PoolClass,
+    RequestSubquota, StreamHandlerError, Transport,
 };
 use nervix_models::{
     AnnouncedLinkHeartbeat, ClientBatchDefect, ClientLinkCapabilities, ClientProducerAdmission,
@@ -76,7 +81,7 @@ use tracing::debug;
 
 use super::{OpenedRoute, ProducerOpen, ProducerOpenFailure, ProducerRoute, RouteEnded};
 use crate::{
-    application::client_endpoint_availability::LinkSince,
+    application::{client_endpoint_availability::LinkSince, client_link_bounds::ClientLinkBounds},
     runtime::{
         ClientProducerEvent, ClientProducerEvents, ClientProducerHandle, ClientProducerOpenRequest,
         ClientProducerRetention, ClientSubmissionId, OpenedClientProducer, Runtime,
@@ -90,6 +95,7 @@ pub(super) struct OpenClientProducerLink {
     /// authenticated.
     serving_node: ClusterNodeName,
     heartbeat: AnnouncedLinkHeartbeat,
+    receive_frame_bytes: NonZeroU64,
 }
 
 impl InterconnectDuplexRequest for OpenClientProducerLink {
@@ -214,6 +220,11 @@ pub(super) enum ClientProducerLinkEvent {
         outcome: ClientSubmissionOutcome,
         detail: Option<String>,
     },
+    Rows {
+        key: u64,
+        submission: NonZeroU64,
+        part: ForwardedProducerRowsPart,
+    },
     Admission {
         key: u64,
         admission: ClientProducerAdmission,
@@ -230,6 +241,20 @@ pub(super) enum ClientProducerLinkEvent {
     Heartbeat,
 }
 
+impl ClientProducerLinkEvent {
+    /// The root holds a part's first row. Reserve its maximum alignment padding before placing
+    /// any further archived rows in the frame.
+    const ROWS_ENVELOPE_BYTES: usize = size_of::<ArchivedClientProducerLinkEvent>()
+        + align_of::<ArchivedClientProducerLinkEvent>()
+        - 1;
+
+    fn row_payload_bytes(frame_bytes: NonZeroU64) -> u64 {
+        frame_bytes
+            .get()
+            .saturating_sub(Self::ROWS_ENVELOPE_BYTES.arch_into())
+    }
+}
+
 /// The links this node keeps to the owning nodes of the producers it forwards. Cloning it shares
 /// them.
 #[derive(Clone)]
@@ -243,6 +268,7 @@ struct LinksInner {
     local_node: ClusterNodeName,
     /// The largest batch a `Submit` frame within this node's relay encoded limit carries.
     largest_batch: NonZeroU64,
+    receive_frame_bytes: NonZeroU64,
     links: DashMap<ClusterNodeName, LinkHandle, RandomState>,
     /// The key the next forwarded producer takes. Keys are never reused within the process, so a
     /// late frame about a producer can never reach a later one.
@@ -402,6 +428,7 @@ impl ProducerLinks {
         local_node: ClusterNodeName,
         settings: ClientLinkCapabilities,
         largest_batch: NonZeroU64,
+        receive_frame_bytes: NonZeroU64,
     ) -> Self {
         Self {
             inner: Arc::new(LinksInner {
@@ -409,6 +436,7 @@ impl ProducerLinks {
                 interconnect,
                 local_node,
                 largest_batch,
+                receive_frame_bytes,
                 links: DashMap::with_hasher(RandomState::default()),
                 next_key: AtomicU64::new(1),
             }),
@@ -521,9 +549,49 @@ struct ForwardedRoute {
     /// The largest batch the owning node granted, which one frame within both nodes' relay bounds
     /// carries.
     largest_batch: NonZeroU64,
+    max_rows: NonZeroU32,
+    row_results: BTreeMap<NonZeroU64, ForwardedProducerRows>,
 }
 
 impl ForwardedRoute {
+    fn receive_rows(&mut self, submission: NonZeroU64, part: ForwardedProducerRowsPart) -> bool {
+        if self.submissions.submissions.get(&submission) != Some(&Clearance::Cleared) {
+            return false;
+        }
+        let rows = match self.row_results.entry(submission) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let Some(rows) = ForwardedProducerRows::start(part, self.max_rows) else {
+                    return false;
+                };
+                entry.insert(rows)
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                let rows = entry.into_mut();
+                if !rows.append(part) {
+                    return false;
+                }
+                rows
+            }
+        };
+        if !rows.is_complete() {
+            return true;
+        }
+        let rows = self
+            .row_results
+            .remove(&submission)
+            .and_then(ForwardedProducerRows::finish)
+            .verified("the complete row results are held under their submission");
+        self.submissions.answered(submission);
+        self.events
+            .send(ClientProducerEvent::Outcome {
+                submission: ClientSubmissionId::new(submission),
+                outcome: ClientSubmissionOutcome::Rows(Box::new(rows)),
+                detail: None,
+            })
+            .means_peer_left("forwarded producer");
+        true
+    }
+
     /// Takes one batch for the link and returns the bytes its `Submit` frame carries, recording the
     /// batch as handed to the link. A batch above the grant stays on this node and is answered at
     /// once as not admitted, as the owning node answers a batch above a grant it receives: its frame
@@ -653,6 +721,7 @@ impl ServingLink {
                     OpenClientProducerLink {
                         serving_node: self.links.inner.local_node.clone(),
                         heartbeat: self.links.inner.settings.announced_heartbeat(),
+                        receive_frame_bytes: self.links.inner.receive_frame_bytes,
                     },
                 ),
             )
@@ -698,7 +767,10 @@ impl ServingLink {
                     Ok(Some(ClientProducerLinkEvent::LinkOpened { .. })) => break,
                     Ok(Some(event)) => {
                         last_heard = Instant::now();
-                        self.deliver(event, &items);
+                        if !self.deliver(event, &items) {
+                            debug!(owner = %self.owner, "a client producer link returned invalid row results");
+                            break;
+                        }
                     }
                     Ok(None) => {
                         debug!(owner = %self.owner, "the owning node closed a client producer link");
@@ -873,16 +945,17 @@ impl ServingLink {
         &mut self,
         event: ClientProducerLinkEvent,
         items: &mpsc::UnboundedSender<ClientProducerLinkItem>,
-    ) {
+    ) -> bool {
         match event {
             ClientProducerLinkEvent::LinkOpened { .. } => unreachable!(
                 "the ordered link opening is consumed once before routing producer events"
             ),
             ClientProducerLinkEvent::Opened { key, description } => {
                 let Some(reply) = self.pending.remove(&key) else {
-                    return;
+                    return true;
                 };
                 let largest_batch = description.grant.max_batch_bytes;
+                let max_rows = description.grant.max_batch_rows;
                 let (events, outcomes) = mpsc::unbounded_channel();
                 let (admission, admission_receiver) = watch::channel(description.admission);
                 let forwarded = ForwardedProducer {
@@ -902,7 +975,7 @@ impl ServingLink {
                 // An opener that left before the answer drops the route with the answer, which
                 // detaches the producer.
                 if reply.send(Ok(opened)).is_err() {
-                    return;
+                    return true;
                 }
                 let route = ForwardedRoute {
                     events,
@@ -910,12 +983,14 @@ impl ServingLink {
                     submissions: ForwardedSubmissions::default(),
                     shares: HashMap::default(),
                     largest_batch,
+                    max_rows,
+                    row_results: BTreeMap::new(),
                 };
                 self.routes.insert(key, route);
             }
             ClientProducerLinkEvent::Refused { key, refusal } => {
                 let Some(reply) = self.pending.remove(&key) else {
-                    return;
+                    return true;
                 };
                 reply
                     .send(Err(refusal))
@@ -929,12 +1004,12 @@ impl ServingLink {
             }
             ClientProducerLinkEvent::Admitting { key, submission } => {
                 let Some(route) = self.routes.get_mut(&key) else {
-                    return;
+                    return true;
                 };
                 // Recorded before the answer leaves, so from the moment the owning node may admit
                 // the batch, a lost link reports it as possibly admitted.
                 if !route.submissions.clear(submission) {
-                    return;
+                    return true;
                 }
                 items
                     .send(ClientProducerLinkItem::Clear { key, submission })
@@ -947,8 +1022,13 @@ impl ServingLink {
                 detail,
             } => {
                 let Some(route) = self.routes.get_mut(&key) else {
-                    return;
+                    return true;
                 };
+                if matches!(outcome, ClientSubmissionOutcome::Rows(_))
+                    || route.row_results.contains_key(&submission)
+                {
+                    return false;
+                }
                 route.submissions.answered(submission);
                 let event = ClientProducerEvent::Outcome {
                     submission: ClientSubmissionId::new(submission),
@@ -960,14 +1040,30 @@ impl ServingLink {
                     .send(event)
                     .means_peer_left("forwarded producer");
             }
+            ClientProducerLinkEvent::Rows {
+                key,
+                submission,
+                part,
+            } => {
+                if let Some(route) = self.routes.get_mut(&key) {
+                    return route.receive_rows(submission, part);
+                }
+            }
             ClientProducerLinkEvent::Admission { key, admission } => {
                 if let Some(route) = self.routes.get(&key) {
                     route.admission.send_replace(admission);
                 }
             }
             ClientProducerLinkEvent::Ended { key, reason } => {
+                if self
+                    .routes
+                    .get(&key)
+                    .is_some_and(|route| !route.row_results.is_empty())
+                {
+                    return false;
+                }
                 let Some(route) = self.routes.remove(&key) else {
-                    return;
+                    return true;
                 };
                 route
                     .events
@@ -975,11 +1071,19 @@ impl ServingLink {
                     .means_peer_left("forwarded producer");
             }
             ClientProducerLinkEvent::Closed { key } => {
+                if self
+                    .routes
+                    .get(&key)
+                    .is_some_and(|route| !route.row_results.is_empty())
+                {
+                    return false;
+                }
                 // Dropping the route closes the producer's events behind its last outcome.
                 self.routes.remove(&key);
             }
             ClientProducerLinkEvent::Heartbeat => {}
         }
+        true
     }
 }
 
@@ -1022,7 +1126,7 @@ pub(super) fn serve_owner_links(
     interconnect: &Transport,
     runtime: Runtime,
     settings: ClientLinkCapabilities,
-    largest_batch: NonZeroU64,
+    bounds: ClientLinkBounds,
 ) -> error_stack::Result<(), HandlerRegistrationError> {
     interconnect.register_duplex_handler::<OpenClientProducerLink, _, _>(
         move |context, request, items| {
@@ -1050,7 +1154,10 @@ pub(super) fn serve_owner_links(
                     producers: HashMap::default(),
                     held,
                     ingest,
-                    largest_batch,
+                    largest_batch: bounds.largest_received_batch(),
+                    row_payload_bytes: ClientProducerLinkEvent::row_payload_bytes(
+                        bounds.sent_frame_bytes().min(request.receive_frame_bytes),
+                    ),
                 };
                 nervix_primitives::task::spawn(link.run(items, held_shares));
                 Ok(DuplexResponses::new(ReceiverStream::new(answered).map(Ok)))
@@ -1093,6 +1200,7 @@ struct OwnerLink {
     ingest: HeldLine,
     /// The largest batch a `Submit` frame within this node's committed relay batch bound carries.
     largest_batch: NonZeroU64,
+    row_payload_bytes: u64,
 }
 
 /// One producer the owning side attached for the serving node, with the memory it holds for the
@@ -1306,6 +1414,7 @@ impl OwnerLink {
                     clearances,
                     submitted,
                     self.answers.clone(),
+                    self.row_payload_bytes,
                 ));
                 let producer = OwnerProducer {
                     handle,
@@ -1426,6 +1535,7 @@ async fn forward_events(
     mut clearances: mpsc::UnboundedReceiver<ClientSubmissionId>,
     mut submitted: mpsc::UnboundedReceiver<SubmittedShare>,
     answers: mpsc::Sender<ClientProducerLinkEvent>,
+    row_payload_bytes: u64,
 ) {
     let ClientProducerEvents {
         mut outcomes,
@@ -1453,6 +1563,19 @@ async fn forward_events(
                     }
                     // Released with the outcome, as the serving node releases its own share.
                     charges.remove(&submission);
+                    if let ClientSubmissionOutcome::Rows(rows) = outcome {
+                        for part in ForwardedProducerRowsPart::split(*rows, row_payload_bytes) {
+                            nervix_primitives::task::consume_budget().await;
+                            if answers.send(ClientProducerLinkEvent::Rows {
+                                key,
+                                submission: submission.get(),
+                                part,
+                            }).await.is_err() {
+                                return;
+                            }
+                        }
+                        continue;
+                    }
                     ClientProducerLinkEvent::Outcome {
                         key,
                         submission: submission.get(),

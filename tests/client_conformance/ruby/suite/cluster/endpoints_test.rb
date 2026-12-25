@@ -146,8 +146,14 @@ module RubySuite
       assert_equal NX::Settlement::CONFIRMED, delivery.reject('the application refused this row', cancel: RubySuite.deadline)
       outcome = writing.rejoin(rejected, cancel: RubySuite.deadline)
       assert_instance_of NX::SubmissionOutcome, outcome
-      assert_equal NX::SubmissionResult::PROCESSING_FAILED, outcome.result
-      assert_equal NX::ProcessingFailure::REJECTED, outcome.failure
+      assert_equal NX::SubmissionResult::ROW_OUTCOMES, outcome.result
+      assert_equal 1, outcome.row_count
+      assert_equal 1, outcome.incomplete.length
+      row = outcome.incomplete.fetch(0)
+      assert_instance_of NX::SubmissionRow, row
+      assert_equal 0, row.row
+      assert_equal NX::SubmissionRowResult::REJECTED, row.result
+      refute_empty row.message
       # ANCHOR_END: reject
       assert_raises(NX::TypeMismatchError) { outcome.refusal }
       assert_raises(NX::TypeMismatchError) { outcome.uncertainty }

@@ -785,8 +785,10 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   larger than its credit; the server answers the credit request `ProducerCreditNotGranted` with
   `ProducerEnded`, or refuses the batch as `CreditExceeded`, and ends the producer as
   `ProtocolViolated`.
-- **P-5.** A client MUST expect exactly one `SubmissionOutcome` per batch and MUST NOT report
-  completion before `Completed` arrives; transport receipt is not an outcome. It MAY send a batch
+- **P-5.** A client MUST expect exactly one terminal outcome per batch. It MUST assemble all
+  bounded row-result parts for that submission before delivering the outcome. In a complete row
+  table, a row whose zero-based index is absent completed. A client MUST NOT infer completion from
+  a transport receipt, part of a row table, or an interrupted exchange. It MAY send a batch
   again only when its outcome is `NotAdmitted` with `Suspended`, `Busy`, `Draining` or
   `ProducerEnded`, which refuse the batch for the attachment's sake and not for its own. After
   `Suspended`, `Busy` or `Draining` it sends the batch again on the same attachment only while
@@ -794,7 +796,7 @@ remain the schema the ingestor declares; a payload field cannot replace the auth
   and doubles up to `retry_max_backoff`. After `ProducerEnded`, and whenever the attachment ends
   first, it sends the batch only on the producer's next attachment (P-8). The refusal released the
   batch's credit, so a client MUST ask for credit again before it sends the batch again. It MUST NOT
-  send again, by itself, a batch whose outcome is `ProcessingFailed` or `OutcomeUnknown`, or one
+  send again, by itself, a batch carrying failed or interrupted row results or `OutcomeUnknown`, or one
   refused as `InvalidBatch` or `CreditExceeded`. A batch sent again follows every batch sent since,
   so a client that needs submission order MUST NOT have more than one batch outstanding.
 - **P-6.** A client MUST stop sending new batches while the newest `ProducerAdmissionChanged` says
@@ -1179,8 +1181,8 @@ examples, including explicit C cleanup and C++ custom-deleter ownership:
   `nx_producer_submit` that ends with `NX_ERROR_CANCELLED` or `NX_ERROR_DEADLINE` submitted
   nothing, and the host MAY submit the batch again. A `nx_producer_rejoin` that ends either way
   leaves the submission with the producer, and the host MUST NOT submit its batch again. It MUST
-  NOT treat `NX_SUBMISSION_PROCESSING_FAILED` or `NX_SUBMISSION_OUTCOME_UNKNOWN` as proof that the
-  batch had no effect, and replays such a batch only when its effects are idempotent.
+  NOT infer that a row with a failure or unknown outcome had no effect. It replays such rows only
+  when their effects are idempotent.
 - **B-15.** A host MUST settle a delivery with `nx_delivery_ack`, `nx_delivery_retry`, or
   `nx_delivery_reject`; releasing a delivery never acknowledges it. It MUST key its effects by the
   delivery's identity, since a retried, timed-out, or revoked attempt comes again with a new

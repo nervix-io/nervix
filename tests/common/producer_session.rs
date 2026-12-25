@@ -15,13 +15,18 @@
 //! The reader runs for as long as the session lives, so the instant a reply is filed with is the
 //! instant it arrived, whatever step happens to ask for it later.
 
-use std::{collections::BTreeMap, io, num::NonZeroU64, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io,
+    num::{NonZeroU32, NonZeroU64},
+    time::Duration,
+};
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use nervix_client_wire::{
     ClientFrame, ClientMessage, ClientRequest, EncodedFrame, ProducerAdmissionChanged,
     ProducerEnded, ProducerId, ReplyBody, RequestId, ServerEvent, ServerFrame, ServerMessage,
-    SessionLimits, TransferAssembly, VerifiedFrame,
+    SessionLimits, SubmissionOutcome, SubmissionRowsAssembly, TransferAssembly, VerifiedFrame,
 };
 use nervix_primitives::{
     sync::{Arc, Notify, blocking::Mutex, mpsc},
@@ -69,6 +74,7 @@ pub(crate) struct FoundProducerFrame {
 struct Filed {
     replies: BTreeMap<RequestId, TimedReply>,
     transfers: BTreeMap<RequestId, TransferAssembly>,
+    submission_rows: BTreeMap<RequestId, SubmissionRowsAssembly>,
     /// Frames about producers, in the order they arrived.
     producer_frames: Vec<ProducerFrame>,
     ended: Option<String>,
@@ -89,13 +95,44 @@ impl Inbox {
         let mut filed = self.filed.lock();
         match message {
             ServerMessage::Reply(reply) => {
-                filed.replies.insert(
-                    reply.request_id,
-                    TimedReply {
-                        body: reply.body,
-                        arrived_at,
-                    },
-                );
+                let body = if let ReplyBody::SubmissionRowsPart(part) = reply.body {
+                    use std::collections::btree_map::Entry;
+                    let rows = match filed.submission_rows.entry(reply.request_id) {
+                        Entry::Occupied(entry) => {
+                            let rows = entry.into_mut();
+                            rows.append(*part).map_err(io::Error::other)?;
+                            rows
+                        }
+                        Entry::Vacant(entry) => entry.insert(
+                            SubmissionRowsAssembly::start(*part, NonZeroU32::MAX)
+                                .map_err(io::Error::other)?,
+                        ),
+                    };
+                    if !rows.is_complete() {
+                        return Ok(());
+                    }
+                    let rows = filed
+                        .submission_rows
+                        .remove(&reply.request_id)
+                        .and_then(SubmissionRowsAssembly::finish)
+                        .ok_or_else(|| {
+                            io::Error::other("the completed producer reply is missing")
+                        })?;
+                    ReplyBody::Submission(SubmissionOutcome {
+                        outcome: nervix_models::ClientSubmissionOutcome::Rows(Box::new(rows)),
+                        message: String::new(),
+                    })
+                } else {
+                    if filed.submission_rows.contains_key(&reply.request_id) {
+                        return Err(io::Error::other(
+                            "the reply ended before all row results arrived",
+                        ));
+                    }
+                    reply.body
+                };
+                filed
+                    .replies
+                    .insert(reply.request_id, TimedReply { body, arrived_at });
             }
             ServerMessage::TransferPart(part) => {
                 let request_id = part.request_id();

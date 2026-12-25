@@ -99,6 +99,7 @@ struct ScenarioSubmission {
     producer: String,
     /// The exact IPC body handed to the transport, before any server-side decoding.
     bytes: usize,
+    rows: Option<usize>,
     state: SubmissionState,
 }
 
@@ -156,63 +157,57 @@ struct ObservedOutcome {
     class: &'static str,
     cause: String,
     message: String,
+    rows: Option<Box<nervix_models::ClientSubmissionRows>>,
 }
 
 impl ObservedOutcome {
+    fn summary(class: &'static str, cause: String, message: String) -> Self {
+        Self {
+            class,
+            cause,
+            message,
+            rows: None,
+        }
+    }
+
+    fn row_outcomes(rows: Box<nervix_models::ClientSubmissionRows>) -> Self {
+        Self {
+            class: "row outcomes",
+            cause: String::new(),
+            message: String::new(),
+            rows: Some(rows),
+        }
+    }
+
     fn from_native(outcome: ProducerOutcome) -> Self {
         match outcome {
-            ProducerOutcome::Completed => Self {
-                class: "completed",
-                cause: String::new(),
-                message: String::new(),
-            },
-            ProducerOutcome::NotAdmitted { refusal, message } => Self {
-                class: "not admitted",
-                cause: refusal_label(refusal),
-                message,
-            },
-            ProducerOutcome::ProcessingFailed { failure, message } => Self {
-                class: "processing failed",
-                cause: failure.as_ref().to_string(),
-                message,
-            },
+            ProducerOutcome::Completed => Self::summary("completed", String::new(), String::new()),
+            ProducerOutcome::NotAdmitted { refusal, message } => {
+                Self::summary("not admitted", refusal_label(refusal), message)
+            }
+            ProducerOutcome::Rows(rows) => Self::row_outcomes(rows),
             ProducerOutcome::OutcomeUnknown { cause, message } => {
                 let cause = match cause {
-                    SubmissionUncertainty::Interrupted => "interrupted",
                     SubmissionUncertainty::OwnerLost => "owner_lost",
                     SubmissionUncertainty::SessionLost => "session_lost",
                 };
-                Self {
-                    class: "unknown outcome",
-                    cause: cause.to_string(),
-                    message,
-                }
+                Self::summary("unknown outcome", cause.to_string(), message)
             }
         }
     }
 
     fn from_wire(outcome: ClientSubmissionOutcome, message: String) -> Self {
         match outcome {
-            ClientSubmissionOutcome::Completed => Self {
-                class: "completed",
-                cause: String::new(),
-                message,
-            },
-            ClientSubmissionOutcome::NotAdmitted(refusal) => Self {
-                class: "not admitted",
-                cause: refusal_label(refusal),
-                message,
-            },
-            ClientSubmissionOutcome::ProcessingFailed(failure) => Self {
-                class: "processing failed",
-                cause: failure.as_ref().to_string(),
-                message,
-            },
-            ClientSubmissionOutcome::OutcomeUnknown(cause) => Self {
-                class: "unknown outcome",
-                cause: cause.as_ref().to_string(),
-                message,
-            },
+            ClientSubmissionOutcome::Completed => {
+                Self::summary("completed", String::new(), message)
+            }
+            ClientSubmissionOutcome::NotAdmitted(refusal) => {
+                Self::summary("not admitted", refusal_label(refusal), message)
+            }
+            ClientSubmissionOutcome::Rows(rows) => Self::row_outcomes(rows),
+            ClientSubmissionOutcome::OutcomeUnknown(cause) => {
+                Self::summary("unknown outcome", cause.as_ref().to_string(), message)
+            }
         }
     }
 }
@@ -982,6 +977,10 @@ async fn submit(
     body: SubmittedBody,
     credit_use: CreditUse,
 ) {
+    let rows = match &body {
+        SubmittedBody::Rows(batch) => Some(batch.num_rows()),
+        SubmittedBody::Written(_) => None,
+    };
     let (submission, bytes) = match world.scenario_producer(&producer) {
         ScenarioProducer::Native(native) => {
             assert_eq!(
@@ -1038,6 +1037,7 @@ async fn submit(
     let submission = ScenarioSubmission {
         producer,
         bytes,
+        rows,
         state: submission,
     };
     assert!(
@@ -1464,14 +1464,58 @@ async fn then_batch_completes(world: &mut ScenarioWorld, batch: String) {
     assert_outcome(world, batch, "completed", "").await;
 }
 
+#[then(expr = "batch {string} reports only row {int} rejected")]
+async fn then_batch_reports_rejected_row(world: &mut ScenarioWorld, batch: String, row: usize) {
+    assert_row_outcomes(world, batch, &row.to_string(), "rejected").await;
+}
+
+#[then(expr = "batch {string} reports only rows {string} rejected")]
+async fn then_batch_reports_rejected_rows(world: &mut ScenarioWorld, batch: String, rows: String) {
+    assert_row_outcomes(world, batch, &rows, "rejected").await;
+}
+
+#[then(expr = "batch {string} reports only row {int} interrupted")]
+async fn then_batch_reports_interrupted_row(world: &mut ScenarioWorld, batch: String, row: usize) {
+    assert_row_outcomes(world, batch, &row.to_string(), "interrupted").await;
+}
+
+async fn assert_row_outcomes(world: &mut ScenarioWorld, batch: String, rows: &str, cause: &str) {
+    let batch = expand_placeholders(world, &batch);
+    let answered = answered(world, &batch).await;
+    let outcomes = answered.outcome.rows.as_ref().unwrap_or_else(|| {
+        panic!(
+            "batch '{batch}' did not report row outcomes: {:?}",
+            answered.outcome
+        )
+    });
+    if let Some(submitted) = world.producers.submissions[&batch].rows {
+        assert_eq!(
+            usize::try_from(outcomes.row_count.get()).expect("the row count fits the host"),
+            submitted,
+            "batch '{batch}' row count"
+        );
+    }
+    let actual = outcomes
+        .incomplete
+        .iter()
+        .map(|row| {
+            let cause = match &row.result {
+                nervix_models::ClientRowResult::Failed { failure, .. } => failure.as_ref(),
+                nervix_models::ClientRowResult::Interrupted => "interrupted",
+            };
+            (u64::from(row.row) + 1, cause)
+        })
+        .collect::<Vec<_>>();
+    let expected = rows
+        .split(',')
+        .map(|row| (row.trim().parse::<u64>().unwrap(), cause))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected, "batch '{batch}' noncompleted rows");
+}
+
 #[then(expr = "batch {string} is not admitted because {string}")]
 async fn then_batch_is_not_admitted(world: &mut ScenarioWorld, batch: String, cause: String) {
     assert_outcome(world, batch, "not admitted", &cause).await;
-}
-
-#[then(expr = "batch {string} fails processing because {string}")]
-async fn then_batch_fails_processing(world: &mut ScenarioWorld, batch: String, cause: String) {
-    assert_outcome(world, batch, "processing failed", &cause).await;
 }
 
 #[then(expr = "batch {string} has an unknown outcome because {string}")]

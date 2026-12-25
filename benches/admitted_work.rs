@@ -9,8 +9,8 @@ use std::hint::black_box;
 use arch_into::ArchInto as _;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use nervix_server::runtime::admitted_work_benchmark::{
-    JaqDecodingBenchmark, JaqPayloadShape, JsonNumberDecodingBenchmark, ParametrizedInputBenchmark,
-    TransformedEncodingBenchmark,
+    ClientProducerAcknowledgementBenchmark, JaqDecodingBenchmark, JaqPayloadShape,
+    JsonNumberDecodingBenchmark, ParametrizedInputBenchmark, TransformedEncodingBenchmark,
 };
 
 /// Rows of one input, and how many branch keys they are spread over.
@@ -80,6 +80,16 @@ fn admitted_work_benches(criterion: &mut Criterion) {
         });
     }
     numbers.finish();
+
+    let producer = ClientProducerAcknowledgementBenchmark::default();
+    let mut acknowledgements = criterion.benchmark_group("admitted_work/client_producer_ack");
+    for rows in [1, 64, 1_024] {
+        acknowledgements.throughput(Throughput::Elements(rows.arch_into()));
+        acknowledgements.bench_function(format!("{rows}_rows"), |bencher| {
+            bencher.iter(|| producer.complete(black_box(rows)));
+        });
+    }
+    acknowledgements.finish();
 }
 
 criterion_group!(benches, admitted_work_benches);

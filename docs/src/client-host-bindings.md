@@ -377,8 +377,11 @@ with the Rust client's production owners. Deloxide does not observe the separate
 server diagnostic-image evidence concerns the server processes, not host memory ownership.
 
 Applications observe dispositions, execution references, typed failures, interruption/restoration
-events, overflow, endpoint state, credit and submission outcomes. Conformance probes print the
-common report oracle and finish with `PASS` after their required cleanup. Host suite results are
+events, overflow, endpoint state, credit and submission outcomes. The SDKs carry the row count and
+each typed noncompleted row from the same assembled Rust outcome. The endpoint conformance probe
+submits two rows to different branches, acknowledges one delivery, rejects the other, and checks
+that the reported row index identifies only the rejection on one and three nodes. Conformance
+probes print the common report and finish with `PASS` after their required cleanup. Host suite results are
 emitted after teardown and checked against exact inventory identities. Server metrics and logs
 remain server observations; the bindings add no independent
 retry counters or outcome inference. Logs, measurements and qualification reports are recorded

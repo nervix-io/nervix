@@ -127,7 +127,9 @@ async fn codec_request(runtime: &Runtime, binding: &EndpointIngestBinding) -> Ac
         match decoding.next(runtime, &mut collector).await {
             Ok(DecodeEvent::Run { messages, .. }) => runs.push(IngestRun {
                 metadata,
-                acks: root.attached(),
+                acks: root
+                    .attach_client_batch(std::num::NonZeroU32::MIN)
+                    .row_sets(),
                 messages,
             }),
             Ok(DecodeEvent::Ended { .. }) => {}

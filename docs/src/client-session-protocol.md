@@ -2094,29 +2094,38 @@ every batch has its outcome, or `NotOpen` when the session holds no producer by 
 
 ### Outcomes, Admission, And Ends
 
-`SubmissionOutcome` carries one terminal `ClientSubmissionOutcome` and a bounded, non-sensitive
-message. The four outcomes keep the boundary's four facts apart:
+Every submitted batch has one terminal outcome. When any row has a result other than completed,
+the outcome lists those rows in submission order. Row indexes start at zero.
 
 - **`NotAdmitted`.** No row entered the graph. The cause is an `InvalidBatch` defect, `Suspended`,
   `Busy`, `Draining`, `ProducerEnded`, or `CreditExceeded`. `InvalidBatch` and `CreditExceeded` are
   final for the batch. The others refuse it for the attachment's sake: after `Suspended`, `Busy` or
   `Draining` the same batch can be admitted there once admission is open, and after any of them on
   the producer's next attachment.
-- **`Completed`.** The batch's ingestor acknowledgement root resolved successfully.
-- **`ProcessingFailed`.** The batch was admitted and its acknowledgement failed, with `AckTimedOut`
-  or `Rejected`. Some effects may have happened.
-- **`OutcomeUnknown`.** The batch may have been admitted, and no terminal result can be established:
-  `Interrupted` when the ingestor's execution stopped or the producer ended with the batch
-  unresolved, `OwnerLost` when the node that executes it, or the connection to that node, was lost.
+- **`Completed`.** Every row completed under the graph's acknowledgement rules. This reply
+  carries no row table.
+- **Row results.** The typed table names each row whose acknowledgement failed or remained
+  unresolved. A failure is `AckTimedOut` or `Rejected` and carries a bounded, non-sensitive
+  message. `Interrupted` names a row still unresolved when execution stopped or the producer
+  ended. The acknowledged rows complete even when other rows in the same batch fail or are
+  interrupted.
+- **`OutcomeUnknown`.** `OwnerLost` means the node executing the ingestor, or the connection to
+  it, was lost before the serving node could establish the batch's results.
 
-A transport receipt is never an outcome, and a reply is never sent before the outcome is decided.
-`Rejected` can be decided when one branch's acknowledgement fails, while another branch of the
-same submission still holds buffered work. It is not a flush or drain barrier. Later submissions
-follow the configured route buffering too, so their rows can share a branch buffer with those
-remaining rows.
+A row table can be larger than the connection's reply byte or collection limits. The server sends
+`SubmissionRowsPart` frames with the submission request ID after every row has a result. Each part
+carries the original row count, the total number of noncompleted rows and the offset of its first
+entry in that ordered list. Its entries carry the original row index, a typed result and up to
+256 bytes of diagnostic text. The frame's negotiated string limit may shorten that text.
+The client verifies the counts, order and original row indices across parts. It returns one batch
+outcome only after the complete table arrives.
+
+An individual row can be rejected when one of its routes fails, even if another route has already
+produced an effect. Later submissions follow the configured route buffering, so their rows can
+share a branch buffer with earlier rows.
 The session never replays a batch: the client decides. A batch that was not admitted left nothing in
-the graph, so sending it again unchanged repeats nothing; one that failed or whose outcome is unknown
-may already have had effects.
+the graph, so sending it again unchanged repeats nothing. A row that failed or whose outcome is
+unknown may already have had effects.
 
 `ProducerAdmissionChanged` tells the client that admission is `Suspended` or `Open` again. Changes
 are coalesced, so a client that reads late receives the newest state. `ProducerEnded` carries a
@@ -2919,9 +2928,8 @@ The protocol guarantees:
   after its refusal, as soon as its cause passes while the session lives, a cause that passed while
   the open was judged included; a session that reads late still receives it, and an ended session
   is told nothing.
-- **One outcome per batch.** Every submitted batch receives exactly one terminal outcome, never
-  completed before its acknowledgement root resolved, and a producer's end follows every outcome it
-  owed.
+- **One outcome per batch.** Every submitted batch receives exactly one terminal outcome after
+  its row results are decided. A producer's end follows every outcome it owed.
 - **Verifiable archives.** A backup's archive arrives with the size and digest its recorded outcome
   names, and a download that ends early leaves it retained for another attempt.
 

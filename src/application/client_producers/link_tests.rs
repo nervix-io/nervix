@@ -16,8 +16,8 @@ use std::num::NonZeroU64;
 use bytes::Bytes;
 use nervix_execution::HeldMemory;
 use nervix_models::{
-    ClientBatchDefect, ClientProducerAdmission, ClientProducerEndReason, ClientSubmissionOutcome,
-    ClientSubmissionRefusal,
+    ClientBatchDefect, ClientProducerAdmission, ClientProducerEndReason, ClientRowResult,
+    ClientSubmissionOutcome, ClientSubmissionRefusal,
 };
 use nervix_primitives::sync::{mpsc, watch};
 
@@ -40,6 +40,8 @@ fn route_granted(
         submissions: ForwardedSubmissions::default(),
         shares: ahash::HashMap::default(),
         largest_batch: NonZeroU64::new(largest_batch).assured("a literal non-zero grant"),
+        max_rows: NonZeroU32::new(1024).assured("a literal non-zero row grant"),
+        row_results: BTreeMap::new(),
     };
     (route, outcomes)
 }
@@ -160,6 +162,86 @@ fn a_lost_owner_leaves_only_the_batches_it_never_cleared_not_admitted() {
     );
 }
 
+#[test]
+fn a_forwarded_reply_only_establishes_rows_after_its_last_part() {
+    let ClientSubmissionOutcome::Rows(rows) = ClientSubmissionOutcome::from_row_results(
+        [
+            Some(ClientRowResult::Interrupted),
+            None,
+            Some(ClientRowResult::Interrupted),
+        ]
+        .into_iter(),
+    ) else {
+        panic!("the batch has two interrupted rows");
+    };
+    for lost in [false, true] {
+        let (mut route, mut outcomes) = route_granted(1024);
+        let id = submission(1);
+        route.submissions.track(id);
+        assert!(route.submissions.clear(id));
+        let mut parts = ForwardedProducerRowsPart::split((*rows).clone(), 0);
+        let first = parts
+            .next()
+            .assured("one entry fits in the root of the first result frame");
+        assert!(route.receive_rows(id, first));
+        assert!(
+            outcomes.try_recv().is_err(),
+            "a partial answer cannot establish the batch"
+        );
+        if lost {
+            route.end_with_lost_owner();
+            assert!(matches!(
+                outcomes.try_recv(),
+                Ok(ClientProducerEvent::Ended(
+                    ClientProducerEndReason::OwnerLost
+                ))
+            ));
+        } else {
+            let last = parts
+                .next()
+                .assured("the other entry requires its own frame");
+            assert!(route.receive_rows(id, last));
+            let ClientProducerEvent::Outcome {
+                submission,
+                outcome,
+                ..
+            } = outcomes
+                .try_recv()
+                .assured("a complete answer is forwarded")
+            else {
+                panic!("the producer receives the submission outcome");
+            };
+            assert_eq!(submission.get(), id);
+            assert_eq!(outcome, ClientSubmissionOutcome::Rows(rows.clone()));
+        }
+        assert!(outcomes.try_recv().is_err());
+    }
+}
+
+#[test]
+fn dense_forwarded_row_parts_fit_the_return_frames() {
+    let ClientSubmissionOutcome::Rows(rows) = ClientSubmissionOutcome::from_row_results(
+        std::iter::repeat_n(Some(ClientRowResult::Interrupted), 1024),
+    ) else {
+        panic!("the batch has interrupted rows");
+    };
+    let bound = NonZeroU64::new(1024).assured("one kibibyte holds an archive root");
+    let parts =
+        ForwardedProducerRowsPart::split(*rows, ClientProducerLinkEvent::row_payload_bytes(bound))
+            .collect::<Vec<_>>();
+    assert!(parts.len() > 1);
+    for part in parts {
+        let event = ClientProducerLinkEvent::Rows {
+            key: u64::MAX,
+            submission: NonZeroU64::MAX,
+            part,
+        };
+        let bytes =
+            rkyv::to_bytes::<rkyv::rancor::Error>(&event).assured("a result part is archivable");
+        assert!(u64::try_from(bytes.len()).assured("the archive length fits u64") <= bound.get());
+    }
+}
+
 /// The bytes of the share the owning-node test reserves.
 const SHARE_BYTES: u64 = 4_096;
 
@@ -218,6 +300,7 @@ async fn an_owning_nodes_share_shows_in_its_ingest_line_until_its_batch_has_an_o
         clearances,
         submitted,
         answers,
+        1024,
     ));
     let batch = ClientSubmissionId::new(submission(7));
     charges

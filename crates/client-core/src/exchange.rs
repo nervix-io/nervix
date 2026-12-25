@@ -21,7 +21,12 @@
     nervix::layer(edge, reason = "owns the edges boundary declared above")
 )]
 
-use std::{collections::VecDeque, fmt::Display, num::NonZeroU64, time::Duration};
+use std::{
+    collections::VecDeque,
+    fmt::Display,
+    num::{NonZeroU32, NonZeroU64},
+    time::Duration,
+};
 
 use ahash::{HashMap, HashSet};
 use error_stack::Report;
@@ -31,11 +36,14 @@ use nervix_client_wire::{
     ClientMessage, ClientRequest, ClientRequestKind, DescribeRecord, DomainInfo, EncodedFrame,
     Leadership, OpenIngestorDisposition, ProducerId, RefusedOpenAvailable, RefusedOpenKind, Reply,
     ReplyBody, ReplyBodyKind, RequestId, RowSchema, ServerFrame, ServerMessage, SessionLimits,
-    SubscribeDisposition, SubscriptionHandle, SubscriptionOpened, TransferAssembly, TransferPart,
-    UnsubscribeDisposition, VerifiedFrame, WaitingOperation, WasmStateReadSequence,
-    WasmStateRecord, grpc::EXCHANGE_PATH,
+    SubmissionRowsAssembly, SubmissionRowsPart, SubscribeDisposition, SubscriptionHandle,
+    SubscriptionOpened, TransferAssembly, TransferPart, UnsubscribeDisposition, VerifiedFrame,
+    WaitingOperation, WasmStateReadSequence, WasmStateRecord, grpc::EXCHANGE_PATH,
 };
-use nervix_models::{CommandExecutionReference, RelayName, TransactionStatus};
+use nervix_models::{
+    ClientSubmissionOutcome, ClientSubmissionRows, CommandExecutionReference, RelayName,
+    TransactionStatus,
+};
 use nervix_primitives::{
     stream::{Stream, StreamExt as _, wrappers::ReceiverStream},
     sync::{
@@ -607,8 +615,26 @@ impl ExchangeRequests {
         request: &ClientRequest,
         observers: RequestObservers,
     ) -> Option<PendingRequest> {
+        self.register_expected(ExpectedReply::of(request), observers)
+    }
+
+    pub(crate) fn register_submission(
+        &self,
+        request: &ClientRequest,
+        max_rows: NonZeroU32,
+    ) -> Option<PendingRequest> {
+        let mut expected = ExpectedReply::of(request);
+        expected.submission_rows = Some(max_rows);
+        self.register_expected(expected, RequestObservers::default())
+    }
+
+    fn register_expected(
+        &self,
+        expected: ExpectedReply,
+        observers: RequestObservers,
+    ) -> Option<PendingRequest> {
         let mut pending = self.pending.lock();
-        let registered = pending.register(ExpectedReply::of(request))?;
+        let registered = pending.register(expected)?;
         if let PendingReplies::Open { waiters, .. } = &mut *pending
             && let Some(waiter) = waiters.get_mut(&registered.request_id)
         {
@@ -1079,6 +1105,7 @@ pub(crate) struct ExpectedReply {
     request: ClientRequestKind,
     /// The execution a command's outcome must name; `None` for every other request.
     execution_reference: Option<CommandExecutionReference>,
+    submission_rows: Option<NonZeroU32>,
 }
 
 impl ExpectedReply {
@@ -1090,6 +1117,7 @@ impl ExpectedReply {
         Self {
             request: ClientRequestKind::from(request),
             execution_reference,
+            submission_rows: None,
         }
     }
 
@@ -1434,6 +1462,7 @@ pub(crate) struct ExchangeReader {
     transfers: HashMap<RequestId, TransferAssembly>,
     wasm_reads: HashMap<RequestId, BufferedWasmStateRead>,
     wasm_sequences: HashMap<RequestId, WasmStateReadSequence>,
+    submission_rows: HashMap<RequestId, SubmissionRowsAssembly>,
     failure: Option<Status>,
 }
 
@@ -1461,6 +1490,7 @@ impl ExchangeReader {
             transfers: HashMap::default(),
             wasm_reads: HashMap::default(),
             wasm_sequences: HashMap::default(),
+            submission_rows: HashMap::default(),
             failure: None,
         }
     }
@@ -1538,6 +1568,25 @@ impl ExchangeReader {
     /// anything it carries is applied. A reply no request waits for completes nothing, and what it
     /// opens is still followed.
     async fn deliver(&mut self, mut reply: Reply) -> ReaderFlow {
+        if let ReplyBody::SubmissionRowsPart(part) = reply.body {
+            match self.submission_part(reply.request_id, *part) {
+                Ok(Some(rows)) => {
+                    reply.body = ReplyBody::Submission(wire::SubmissionOutcome {
+                        outcome: ClientSubmissionOutcome::Rows(Box::new(rows)),
+                        message: String::new(),
+                    });
+                }
+                Ok(None) => return ReaderFlow::Continue,
+                Err(error) => return Self::violated(error, "assembling a submission outcome"),
+            }
+        } else if !self.submission_rows.is_empty()
+            && self.submission_rows.remove(&reply.request_id).is_some()
+        {
+            return Self::violated(
+                "the server ended a submission before delivering all of its row results",
+                "assembling a submission outcome",
+            );
+        }
         if let ReplyBody::WasmStateRecord(record) = reply.body {
             return self.wasm_record(reply.request_id, *record);
         }
@@ -1610,6 +1659,50 @@ impl ExchangeReader {
             .send(reply.body)
             .means_peer_left("session request waiter");
         ReaderFlow::Continue
+    }
+
+    fn submission_part(
+        &mut self,
+        request_id: RequestId,
+        part: SubmissionRowsPart,
+    ) -> Result<Option<ClientSubmissionRows>, wire::WireDecodeError> {
+        let pending = self.pending.lock();
+        let PendingReplies::Open { waiters, .. } = &*pending else {
+            return Ok(None);
+        };
+        // Remove incomplete results for cancelled requests before opening any more results.
+        if self.submission_rows.len() >= waiters.len() {
+            self.submission_rows
+                .retain(|id, _| waiters.contains_key(id));
+        }
+        let Some(waiter) = waiters.get(&request_id) else {
+            self.submission_rows.remove(&request_id);
+            return Ok(None);
+        };
+        let Some(max_rows) = waiter.expected.submission_rows else {
+            return Err(wire::WireDecodeError::InvalidValue {
+                field: "SubmissionRowsPart",
+                kind: "reply to a submitted producer batch",
+            });
+        };
+        waiter.progress.send_replace(());
+        drop(pending);
+        if let Some(assembly) = self.submission_rows.get_mut(&request_id) {
+            assembly.append(part)?;
+            if !assembly.is_complete() {
+                return Ok(None);
+            }
+            return Ok(self
+                .submission_rows
+                .remove(&request_id)
+                .and_then(SubmissionRowsAssembly::finish));
+        }
+        let assembly = SubmissionRowsAssembly::start(part, max_rows)?;
+        if assembly.is_complete() {
+            return Ok(assembly.finish());
+        }
+        self.submission_rows.insert(request_id, assembly);
+        Ok(None)
     }
 
     fn wasm_record(&mut self, request_id: RequestId, record: WasmStateRecord) -> ReaderFlow {
