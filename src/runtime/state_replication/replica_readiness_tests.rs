@@ -660,11 +660,23 @@ impl OwnerAndReplica {
         run: ClusterNodeIncarnation,
         counter: u64,
     ) {
+        self.owner_hears(placement, ReplicaReadiness::NotReady, run, counter);
+    }
+
+    /// The owner hears whether the run `run` of its replica's node takes the copies of the state
+    /// `placement` names, which that run says as its `counter`th word.
+    fn owner_hears(
+        &self,
+        placement: &RuntimeStatePlacement,
+        readiness: ReplicaReadiness,
+        run: ClusterNodeIncarnation,
+        counter: u64,
+    ) {
         self.runtime.handle_state_replica_readiness(
             &self.replica,
             StateReplicaReadiness {
                 placement: placement.to_remote(),
-                readiness: ReplicaReadiness::NotReady,
+                readiness,
                 incarnation: run,
                 counter,
             },
@@ -800,6 +812,60 @@ async fn a_refusal_of_a_relays_former_copies_does_not_stop_the_offers_of_its_pre
     assert_eq!(
         rows.replication().ready_replicas(&replicas),
         BTreeSet::new()
+    );
+    nodes.shut_down().await;
+}
+
+/// One replica keeps the rows of all branches of a relay, so it answers once for all of them. When
+/// it takes their copies again, the owner offers it the newest copy of every branch's rows.
+#[nervix_primitives::test]
+async fn an_owner_offers_the_rows_of_every_branch_once_the_relays_replica_takes_them_again() {
+    let mut nodes = OwnerAndReplica::connected().await;
+    let schema = SchemaFingerprint::from_digest([1; 32]);
+    let relay = placement(
+        RuntimeState::MaterializedRelay { schema },
+        ModelKind::Relay,
+        "latest_orders",
+    );
+    publish_assignment(
+        &nodes.runtime,
+        &relay,
+        identity_of(schema),
+        &nodes.owner,
+        &nodes.replica,
+    );
+    let branches = ["acme", "beta"].map(|tenant| {
+        let rows = RuntimeStatePlacement {
+            branch_key: string_branch_key("tenant", tenant),
+            ..relay.clone()
+        };
+        nodes.runtime.replicated_materialized_stream_state(
+            rows,
+            StdArc::new(arrow_schema::Schema::empty()),
+            Some(nodes.owner.clone()),
+            vec![nodes.replica.clone()],
+            Some(&nodes.owner),
+        )
+    });
+    let run = nodes.run.member.local_incarnation();
+    nodes.owner_hears_a_refusal(&relay, run, 1);
+    let mut missed = Vec::new();
+    for (lsm, branch) in (1..).zip(&branches) {
+        let rows = branch.persistence.read();
+        nodes
+            .runtime
+            .announce_checkpoint(rows.placement(), rows.replication(), lsm);
+        missed.push(Some(rev(lsm)));
+    }
+    // The owner has time to find that nobody takes these copies now.
+    sleep(Duration::from_millis(200)).await;
+
+    nodes.owner_hears(&relay, ReplicaReadiness::Ready, run, 2);
+    let mut offered = vec![nodes.next_offer().await, nodes.next_offer().await];
+    offered.sort_unstable();
+    assert_eq!(
+        offered, missed,
+        "the replica takes the relay's copies again, and its owner does not offer it all of them"
     );
     nodes.shut_down().await;
 }
