@@ -420,7 +420,7 @@ impl Runtime {
             let mut next_snapshot = Instant::now() + snapshot_interval;
             let mut next_tick = None::<Instant>;
             loop {
-                if *node_save.borrow() == NodeSave::Saving {
+                if node_save.borrow().is_saving() {
                     break;
                 }
                 nervix_primitives::task::consume_budget().await;
@@ -440,7 +440,7 @@ impl Runtime {
                     () = finished.notified() => MaintenanceWake::BranchFinished,
                     _ = capture_ends.changed() => MaintenanceWake::CaptureEnded,
                 };
-                if *node_save.borrow() == NodeSave::Saving {
+                if node_save.borrow().is_saving() {
                     break;
                 }
                 let Ok(service) = runtime.branch_partition_service(&subject) else {

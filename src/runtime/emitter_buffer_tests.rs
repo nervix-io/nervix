@@ -985,6 +985,37 @@ fn a_row_staged_from_a_batch_a_retry_holds_is_counted_once() {
     assert_counts(&held_messages, 2, 2);
 }
 
+/// Giving batches up may wait between them. A task that ends at such a wait drops the call, and
+/// the buffer still holds and counts every batch, so the emitter's answer names them.
+#[nervix_primitives::test]
+async fn a_give_up_cut_at_a_wait_leaves_every_batch_in_the_buffer() {
+    /// More batches than one task's cooperative budget covers.
+    const BATCHES: usize = 512;
+    let (mut buffer, held_messages) = buffer_holding(&[1]);
+    for _ in 1..BATCHES {
+        retain(&mut buffer, &[1]);
+    }
+    for batch in &mut buffer.host.pending {
+        batch.give_up_now();
+    }
+    let given_up = {
+        let mut giving_up = std::pin::pin!(buffer.take_given_up(GiveUpClock::now()));
+        match futures_util::poll!(giving_up.as_mut()) {
+            std::task::Poll::Ready(given_up) => given_up.len(),
+            std::task::Poll::Pending => 0,
+        }
+    };
+    assert_counts(
+        &held_messages,
+        BATCHES
+            .checked_sub(given_up)
+            .expect("no batch is given up twice"),
+        BATCHES
+            .checked_sub(given_up)
+            .expect("no batch is given up twice"),
+    );
+}
+
 /// A batch that leaves the buffer takes with it only the rows still counted, and what happens to
 /// its rows afterwards counts nowhere. Nor does what happens to a copy of a buffered batch.
 #[nervix_primitives::test]

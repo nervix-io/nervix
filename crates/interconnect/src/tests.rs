@@ -720,8 +720,10 @@ async fn rejected_tls_replacement_keeps_the_previous_identity_usable() {
 
 mod bootstrap;
 mod coordination;
+mod joint_requests;
 mod one_way_control;
 mod peer_retry;
+mod peer_rotation;
 mod relay_body_queue;
 mod relay_grant_capacity;
 mod relay_owners;

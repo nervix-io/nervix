@@ -493,6 +493,17 @@ impl RelayInteractionSource {
 }
 
 impl<C: RelayInteractionCommand> RelayInteraction<C> {
+    /// How many batches this interaction took from its relays and still collects.
+    pub(super) fn collected_batches(&self) -> usize {
+        let mut batches = 0_usize;
+        for source in &self.inputs.sources {
+            batches = batches
+                .checked_add(source.collection.pending_batches)
+                .assured("the pending batches counted here are already held in memory");
+        }
+        batches
+    }
+
     /// Leaves every relay this interaction reads and releases as done every batch it took from
     /// them and has not handed on, as the drop that destroys its owner does, counting their rows
     /// as `kind`.

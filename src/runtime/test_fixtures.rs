@@ -86,6 +86,7 @@ pub(super) fn scheduled_unit_without_reads(
         commands,
         reads,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
+        claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
         held_rows,
         restore,
         task,
@@ -1899,6 +1900,37 @@ pub(super) fn install_test_domain_revision(
     revision: Arc<ExecutionRevision>,
     routing: DomainRoutingSnapshot,
 ) {
+    install_test_execution(
+        runtime,
+        domain,
+        revision,
+        routing,
+        test_domain_clock(domain),
+    );
+}
+
+/// Installs `revision` as [`install_test_domain_revision`] does, on the clock of the domain
+/// `runtime` committed, so what the execution runs hears a later commit of the domain and the save
+/// of its node.
+pub(super) fn install_committed_test_domain_revision(
+    runtime: &Runtime,
+    domain: &DomainName,
+    revision: Arc<ExecutionRevision>,
+    routing: DomainRoutingSnapshot,
+) {
+    let clock = runtime
+        .bind_domain_clock(domain)
+        .assured("the test committed the domain it installs");
+    install_test_execution(runtime, domain, revision, routing, clock);
+}
+
+fn install_test_execution(
+    runtime: &Runtime,
+    domain: &DomainName,
+    revision: Arc<ExecutionRevision>,
+    routing: DomainRoutingSnapshot,
+    domain_clock: super::DomainClock,
+) {
     let (shutdown, _) = watch::channel(false);
     runtime.install_domain_execution(
         domain,
@@ -1906,7 +1938,7 @@ pub(super) fn install_test_domain_revision(
             mqtt_ingestor_clients: HashMap::default(),
             revision,
             start_version: 0,
-            domain_clock: test_domain_clock(domain),
+            domain_clock,
             shutdown,
             routing: runtime.stage_domain_routing(domain, routing),
 
@@ -2421,6 +2453,7 @@ pub(super) fn emitter_context() -> EmitterConnectorContext {
         remote_ack_timing: runtime.remote_ack_timing().clone(),
         task_end: nervix_primitives::sync::CancellationToken::new(),
         client_stop: nervix_connector::ClientReceiveStop::default(),
+        cut_report: Arc::default(),
         lost_in_flight: None,
         runtime,
         clock: test_domain_clock(&domain),
