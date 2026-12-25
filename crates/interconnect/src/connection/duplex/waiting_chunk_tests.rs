@@ -2,8 +2,9 @@
 //!
 //! Layer: test harness.
 //! - **Owns.** The checks that a chunk which waits for memory is charged once, kept once and given
-//!   back to its stream's flow control once, however many receives are dropped while it waits, and
-//!   that a reader which is dropped itself leaves nothing of its class behind.
+//!   back to its stream's flow control once, however many receives are dropped while it waits, that
+//!   a reader which is dropped itself leaves nothing of its class behind, and that a chunk its class
+//!   could never hold does not wait at all.
 //! - **Depends on.** The frame reader and writer, execution reservations, HTTP/2 and permitted
 //!   in-memory I/O.
 //! - **Must not know.** What the frames carry, or why a receive is dropped.
@@ -12,13 +13,14 @@ use std::{fmt::Debug, pin::pin};
 
 use h2::{client, server};
 use http::Request;
-use nervix_execution::{Executor, MemoryClass};
+use nervix_execution::{ExecutionConfig, Executor, MemoryBudgets, MemoryClass};
 use nervix_primitives::{
     sync::oneshot,
     task::{spawn, yield_now},
     time::timeout,
 };
 use nervix_recovery::Discarded as _;
+use ubyte::ByteUnit;
 
 use super::*;
 
@@ -271,4 +273,42 @@ async fn a_reader_dropped_while_its_chunk_waits_for_memory_gives_up_its_place() 
     );
     drop(held);
     assert_eq!(executor.memory(CLASS).reserved_bytes, 0);
+}
+
+/// A class smaller than the frame could never hold it. The receive says so at once, and neither
+/// waits for room that cannot come nor leaves a wait behind.
+#[nervix_primitives::test]
+async fn a_chunk_its_class_could_never_hold_fails_instead_of_waiting() {
+    let defaults = ExecutionConfig::default();
+    let executor = Executor::new(ExecutionConfig {
+        budgets: MemoryBudgets {
+            intake: ByteUnit::Kibibyte(32),
+            ..defaults.budgets
+        },
+        ..defaults
+    })
+    .expect("the intake class may be smaller than a frame");
+    let (mut writer, reader) = connected(&executor).await;
+    let mut reader = FrameReader::open(&executor, MemoryClass::Intake, FRAME_LIMIT, reader.body)
+        .await
+        .expect("the class has room for what a reader opens with");
+    write(&mut writer, FRAME_BYTES, true).await;
+
+    let refusal = timeout(TEST_DEADLINE, reader.next_frame())
+        .await
+        .expect("the receive ends before the test deadline")
+        .expect_err("the frame is larger than its whole class");
+
+    assert!(
+        matches!(
+            refusal.downcast_ref::<AdmissionError>(),
+            Some(AdmissionError::ExceedsBudget { .. })
+        ),
+        "the refusal says that the class is too small: {refusal:#}"
+    );
+    assert_ne!(
+        executor.memory(MemoryClass::Intake).available_bytes(),
+        0,
+        "nobody waits in the queue of the class"
+    );
 }
