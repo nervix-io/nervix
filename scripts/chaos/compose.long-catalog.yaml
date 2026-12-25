@@ -1,0 +1,12 @@
+# Added to the deployment of the long-catalog scenario. Each node visits one catalog page per
+# catch-up round and spaces branch expiration scans an hour apart so no periodic scan or snapshot
+# wakes a replica while the graph node is quiet.
+x-long-catalog: &long-catalog
+  environment:
+    NERVIX_STATE_REPLICA_CATCH_UP_PAGES_PER_PASS: "1"
+    NERVIX_RUNTIME_BRANCH_EXPIRATION_SCAN: 1h
+
+services:
+  nervix-1: *long-catalog
+  nervix-2: *long-catalog
+  nervix-3: *long-catalog

@@ -3157,8 +3157,12 @@ A round reads at most as many pages of the catalog as the node's
 [`--state-replica-catch-up-pages-per-pass`](./node-settings.md) says. The owner offers only what
 changes later, so when a round leaves more to read, the next one follows at once and goes on where
 that one stopped. In between, the task looks for its stop, for a newer offer and for a schedule that
-a branch waits for. So a replica copies every branch of an entity without input, however many there
-are.
+a branch waits for; an offer whose cursor reaches no further than the page just read does not hide
+the unread pages that follow it. So a replica copies every branch of an entity without input,
+however many there are. The scenario `A replacement replica copies every branch of a quiet
+deduplicator at one catalog page per pass` and the external chaos scenario
+[long-catalog](./cluster-chaos.md#long-catalog) replace the replica of a quiet, multi-page
+deduplicator at one page per pass and then lose its owner.
 
 Each node installs a schedule on its own, so an owner can start the state of a reset while a replica's
 node is still busy with an earlier schedule, or is cut off. The replica can therefore read of that

@@ -1458,3 +1458,97 @@ async fn a_replica_task_told_to_stop_leaves_the_rest_of_a_long_catalog_unread() 
         "the task read more of the catalog after it was told to stop"
     );
 }
+
+/// While a round fetches the branches of one catalog page, an earlier offer from the owner can
+/// still arrive naming the cursor that page reached. The replica already knows the catalog has
+/// further pages after that cursor, so that offer must not keep it from reading the rest.
+#[nervix_primitives::test]
+async fn an_offer_that_reached_no_further_than_the_last_page_does_not_stop_a_long_catalog() {
+    let directory = tempfile::tempdir().expect("the replica state directory opens");
+    let replica = node_reading_a_page_a_round(&directory);
+    publish_state_identity(
+        &replica,
+        &domain("default"),
+        ModelKind::Deduplicator,
+        named::<ModelName>(DEDUPLICATOR),
+    );
+    let mut tenants = Vec::new();
+    for index in 0..20 {
+        tenants.push(string_branch_key("tenant", &format!("tenant-{index}")));
+    }
+    let list = deduplicator_placement(&replica, RuntimeStateKind::BranchLru, None);
+    let lifecycle = replica.replicated_branch_lifecycle(&list);
+    replica
+        .install_replica_branch_lru_snapshot(
+            &list,
+            &lifecycle,
+            branch_lifecycle_snapshot(LIFECYCLE, &tenants),
+        )
+        .expect("the branch lifecycle installs");
+    let catalog = BranchCheckpointCatalog::with_epoch(1);
+    let mut states = Vec::new();
+    for tenant in &tenants {
+        let state = RuntimeState::Deduplicator {
+            schema: SchemaFingerprint::from_digest([7; 32]),
+        };
+        states.push(catalog.register(tenant.clone(), state, 5));
+    }
+    let first_page_cursor = match catalog.changes_after(None, nonzero_ext::nonzero!(8_usize)) {
+        crate::runtime::branch_checkpoint_catalog::CheckpointListing::Restarted(page)
+        | crate::runtime::branch_checkpoint_catalog::CheckpointListing::Continued(page) => {
+            assert!(page.more, "the first page leaves further pages unread");
+            page.cursor
+        }
+    };
+    let owner = SlowOwner {
+        node: named("node-1"),
+        catalog,
+        slow: tenants[0].clone(),
+        released: watch::Sender::new(false),
+        requests: watch::Sender::new(Vec::new()),
+    };
+    let mut asked = owner.requests.subscribe();
+    let (stop, stopping) = watch::channel(false);
+    let task = replica.follow_branch_state_owner(
+        &owner,
+        &list,
+        &lifecycle,
+        Some(RuntimeStateKind::Deduplicator),
+        AssignmentWatch::new(
+            replica.state_assignment_for_unit(&list.unit_ref()),
+            replica.state_assignment_publications(),
+        ),
+        stopping,
+    );
+    let driver = async {
+        let first_branch = OwnerRequest::Checkpoint {
+            branch: tenants[0].clone(),
+            after_lsm: None,
+        };
+        asked
+            .wait_for(|requests| requests.contains(&first_branch))
+            .await
+            .expect("the owner keeps recording");
+        // An offer that reached only the end of page 1 arrives while page 1 is being fetched.
+        lifecycle.announce_branches_changed(Some(rev(LIFECYCLE)), first_page_cursor);
+        owner.released.send_replace(true);
+        let last_branch = OwnerRequest::Checkpoint {
+            branch: tenants[19].clone(),
+            after_lsm: None,
+        };
+        asked
+            .wait_for(|requests| requests.contains(&last_branch))
+            .await
+            .expect("the owner keeps recording");
+        stop.send_replace(true);
+    };
+    timeout(PATIENCE, futures_util::future::join(task, driver))
+        .await
+        .expect("an offer at page 1's cursor must not keep the replica from reading pages 2 and 3");
+
+    assert_eq!(
+        pages_read(&owner.requests),
+        3,
+        "the replica read all three pages despite the offer at page 1's cursor"
+    );
+}

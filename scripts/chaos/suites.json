@@ -685,6 +685,13 @@
           "run": ["interrupted-copy"]
         },
         {
+          "id": "long-catalog",
+          "shard": 12,
+          "budget_minutes": 10,
+          "note": "the chaos reproduction of a replacement replica stopping after one catalog page on a quiet graph node; budget estimated before the first CI measurement",
+          "run": ["long-catalog"]
+        },
+        {
           "id": "database-failure-node-volume",
           "shard": 5,
           "budget_minutes": 20,
