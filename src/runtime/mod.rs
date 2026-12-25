@@ -231,6 +231,7 @@ mod correlator;
 mod correlator_state;
 mod deduplicator;
 mod deduplicator_archive;
+mod described_copies;
 mod domain_clock;
 mod domain_drain;
 mod domain_execution;

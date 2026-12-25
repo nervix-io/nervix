@@ -1,5 +1,6 @@
 //! Test harness for snapshot receive admission through authenticated public interconnect APIs.
-//! Owns: the probe transport, complete checkpoint oracle and scenario-owned memory hold.
+//! Owns: the probe transport, complete checkpoint oracle, the count of the copies replicas take and
+//! the scenario-owned memory hold.
 //! Depends on: cluster credentials, typed snapshot operations, execution faults and public metrics.
 //! Must not know: runtime maps, native checkpoint layouts or state installation.
 
@@ -9,10 +10,11 @@
 )]
 
 use nervix_interconnect::{
-    BranchCheckpointRevision, FetchStateCheckpoint, InterconnectRequest, RequestError,
-    RuntimeStateKind, StateCheckpointRead, StatePlacementEnvelope, StateSnapshotEnvelope,
-    StateSyncRequest, TransportError,
+    BranchCheckpointListing, BranchCheckpointListingRequest, BranchCheckpointRevision,
+    FetchStateCheckpoint, InterconnectRequest, RequestError, RuntimeStateKind, StateCheckpointRead,
+    StatePlacementEnvelope, StateSnapshotEnvelope, StateSyncRequest, TransportError,
 };
+use nervix_models::CheckpointRevision;
 use nervix_primitives::{sync::oneshot, task::JoinHandle};
 use nervix_recovery::Discarded as _;
 
@@ -51,6 +53,29 @@ struct StoredBranchCheckpoint {
 /// How long a probe waits for one thing a running node does, so a node that never does it fails the
 /// scenario with what it did not do.
 const PROBE_WAIT: Duration = Duration::from_secs(90);
+
+/// How often a probe looks at the copies it follows: far more often than a replica takes one.
+const FOLLOW_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The copy one replica stores of one branch, while a probe follows it.
+struct FollowedCopy<'a> {
+    replica: &'a str,
+    branch: StatePlacementEnvelope,
+    /// The revision the replica stored when it was asked last.
+    held: Option<CheckpointRevision>,
+    /// The copies the replica took since it was asked first, each newer than the one before.
+    taken: usize,
+}
+
+impl fmt::Display for FollowedCopy<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} took {} newer copies of {:?} and holds {:?}",
+            self.replica, self.taken, self.branch.branch_key, self.held
+        )
+    }
+}
 
 struct SnapshotProbe {
     transport: Transport,
@@ -269,7 +294,7 @@ impl SnapshotProbe {
             let page = self
                 .ask(
                     owner,
-                    nervix_interconnect::BranchCheckpointListingRequest {
+                    BranchCheckpointListingRequest {
                         lifecycle: expected.lifecycle.clone(),
                         after: None,
                     },
@@ -278,9 +303,9 @@ impl SnapshotProbe {
                 .result
                 .map_err(io::Error::other)?;
             let page = match page {
-                nervix_interconnect::BranchCheckpointListing::Restarted(page)
-                | nervix_interconnect::BranchCheckpointListing::Continued(page) => page,
-                nervix_interconnect::BranchCheckpointListing::Absent => {
+                BranchCheckpointListing::Restarted(page)
+                | BranchCheckpointListing::Continued(page) => page,
+                BranchCheckpointListing::Absent => {
                     return Err(io::Error::other(
                         "the populated owner has no branch catalog",
                     ));
@@ -361,6 +386,36 @@ impl SnapshotProbe {
             ))
         })?
         .map_err(io::Error::other)
+    }
+
+    /// Ask the replica of `copy` which copy of the branch it stores now, and count it when it is
+    /// newer than the one it stored before.
+    async fn look_at(&self, copy: &mut FollowedCopy<'_>) -> io::Result<()> {
+        let answer = self
+            .ask(
+                copy.replica,
+                StateSyncRequest {
+                    placement: copy.branch.clone(),
+                    after: None,
+                },
+            )
+            .await?;
+        // A node that does not replicate the branch refuses the question, and one that does may
+        // not have stored a copy yet.
+        let Ok(Some(stored)) = answer.result else {
+            return Ok(());
+        };
+        let revision = stored.revision();
+        if let Some(held) = copy.held
+            && revision > held
+        {
+            copy.taken = copy
+                .taken
+                .checked_add(1)
+                .assured("a scenario ends long before it counts this many copies");
+        }
+        copy.held = Some(revision);
+        Ok(())
     }
 
     /// One transfer of the checkpoint `request` names, from its opening to its last chunk.
@@ -681,5 +736,64 @@ impl Cluster {
         });
         probe.shutdown().await;
         result?
+    }
+
+    /// Follow the copies each of `replicas` stores of the branches `expected` describes, while the
+    /// branches go on on `owner`, until every replica took `copies` newer ones of each branch, one
+    /// after another.
+    pub(crate) async fn wait_for_newer_replica_copies(
+        &self,
+        owner: &str,
+        replicas: &[String],
+        expected: ExpectedBranchCheckpoints,
+        copies: usize,
+        within: Duration,
+    ) -> io::Result<()> {
+        let probe = self.probe_beside(owner).await?;
+        let mut followed = Vec::new();
+        let result = nervix_primitives::time::timeout(within, async {
+            let branches = probe.listed_branch_checkpoints(owner, &expected).await?;
+            for replica in replicas {
+                for branch in &branches {
+                    followed.push(FollowedCopy {
+                        replica,
+                        branch: StatePlacementEnvelope {
+                            state: branch.state,
+                            branch_key: branch.branch_key.clone(),
+                            ..expected.lifecycle.clone()
+                        },
+                        held: None,
+                        taken: 0,
+                    });
+                }
+            }
+            loop {
+                nervix_primitives::task::consume_budget().await;
+                for copy in &mut followed {
+                    nervix_primitives::task::consume_budget().await;
+                    probe.look_at(copy).await?;
+                }
+                if followed.iter().all(|copy| copy.taken >= copies) {
+                    return Ok(());
+                }
+                nervix_primitives::time::sleep(FOLLOW_INTERVAL).await;
+            }
+        })
+        .await;
+        probe.shutdown().await;
+        match result {
+            Ok(result) => result,
+            Err(_) => {
+                let found = followed
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                Err(io::Error::other(format!(
+                    "not every replica took {copies} newer copies of each branch within \
+                     {within:?}: {found}"
+                )))
+            }
+        }
     }
 }
