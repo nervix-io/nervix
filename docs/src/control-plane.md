@@ -1126,7 +1126,7 @@ way, which is what lets it stay open. The backlog of another reader of one of th
 count, because that reader stays where it is. A slow emitter beside a moved window holds the move up
 only when its own queue is full, so that the relay cannot hand on what the window still needs. A relay
 that moves itself is no exception: a reader's queue stays on the reader's node, and what the relay's
-next owner sends there joins it behind what the reader has not taken yet.
+next owner sends there joins it behind what is already in it.
 
 When one cluster node runs every moved unit, every fenced relay and everything that writes into one,
 no row can arrive from elsewhere, so the coordinator asks the second question alone. The wait for the
