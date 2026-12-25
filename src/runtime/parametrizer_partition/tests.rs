@@ -46,9 +46,8 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
         incarnation,
         draining: false,
     };
-    let old =
-        BranchTableView::replace_from_wire(lost_owner, 100, vec![entry(tenant("old"), 100)])
-            .expect("valid old owner's table");
+    let old = BranchTableView::replace_from_wire(lost_owner, 100, vec![entry(tenant("old"), 100)])
+        .expect("valid old owner's table");
     follower.replace_view(old);
 
     let recovered = BranchTableView::replace_from_wire(
@@ -64,12 +63,9 @@ fn promoted_owner_replaces_a_followers_newer_but_obsolete_table() {
     assert!(follower.view.load().entry(&tenant("recovered")).is_some());
 
     // A delayed query from that same owner must not roll back its newer publication.
-    let delayed = BranchTableView::replace_from_wire(
-        promoted_owner,
-        79,
-        vec![entry(tenant("obsolete"), 79)],
-    )
-    .expect("valid delayed table");
+    let delayed =
+        BranchTableView::replace_from_wire(promoted_owner, 79, vec![entry(tenant("obsolete"), 79)])
+            .expect("valid delayed table");
     follower.replace_view(delayed);
     assert!(follower.view.load().entry(&tenant("recovered")).is_some());
     assert!(follower.view.load().entry(&tenant("obsolete")).is_none());
@@ -223,9 +219,7 @@ fn an_inherited_key_keeps_its_lifetime_when_its_external_shard_changes() {
 
     let origin = |partition, epoch| InheritedPartitionOrigin {
         partition: ExternalPartition::new(partition),
-        epoch: PartitionEpochNumber::new(
-            std::num::NonZeroU64::new(epoch).expect("positive epoch"),
-        ),
+        epoch: PartitionEpochNumber::new(std::num::NonZeroU64::new(epoch).expect("positive epoch")),
         unit: Unit::SINGLE,
     };
     let key = |partition, epoch| {
