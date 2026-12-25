@@ -51,8 +51,8 @@ use super::{
     materialized_state::{PublishedMaterializedRow, RecordMove, SaveProgress},
     parametrizer_partition::{PartitionClaimStep, copy_home::HeldCopy},
     partition_claims::{
-        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetPage, ForgetPages,
-        PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
+        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetAwaitedBy, ForgetPage,
+        ForgetPages, PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
     partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker, ask_holder},
     partition_key_handover::{DemandedKey, KeyHandovers},
@@ -574,13 +574,15 @@ impl MaterializedPartitionMoves {
         });
     }
 
-    fn spawn_forget(&self, runtime: &Runtime, page: ForgetPage) {
+    /// Has the holder of `page` forget the rows of its keys, which this unit has taken over.
+    fn spawn_forget(&self, runtime: &Runtime, page: ForgetPage, awaited_by: ForgetAwaitedBy) {
         let runtime = runtime.clone();
         let subject = self.subject(page.holder);
         let commands = self.commands.clone();
         let ended = self.releases.clone();
         nervix_primitives::task::spawn(async move {
-            let Some(result) = runtime.forget_claimed_keys(&subject, &page, &ended).await else {
+            let forgotten = runtime.forget_claimed_keys(&subject, &page, awaited_by, &ended);
+            let Some(result) = forgotten.await else {
                 return;
             };
             commands
@@ -734,8 +736,9 @@ impl MaterializedPartitionMoves {
             nervix_primitives::task::consume_budget().await;
             pages.add(&claim.key, claim.holder);
         }
+        let awaited_by = ForgetAwaitedBy::after_claim(self.holder_waits);
         for page in pages.into_pages() {
-            self.spawn_forget(runtime, page);
+            self.spawn_forget(runtime, page, awaited_by);
         }
         if self.unoffered.is_empty()
             && self.claimant.claiming() == 0

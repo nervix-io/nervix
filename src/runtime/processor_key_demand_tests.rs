@@ -7,9 +7,10 @@
 //! Layer: test harness.
 //!
 //! - **Owns.** Tests of what a demand does at the unit it reaches: when the key is not there yet,
-//!   when the unit restored it, claims it already for a record or an offer, or has settled it.
-//! - **Depends on.** The driven claims and the repartitioned unit of the claim settlement tests, and
-//!   the offers of the key offer tests.
+//!   when the unit restored it, claims it already for a record or an offer, or has settled it; and
+//!   of the request that then has the holder forget the key.
+//! - **Depends on.** The driven claims and the repartitioned unit of the claim settlement tests, the
+//!   offers of the key offer tests, and a second node that runs the holder.
 //! - **Must not know.** When a holder demands a key, or how a demand travels between nodes.
 
 #![cfg_attr(
@@ -17,10 +18,19 @@
     nervix::layer(harness, reason = "owns the test harness boundary declared above")
 )]
 
+use nervix_interconnect::{
+    InterconnectRequest, PartitionTransitionAnswer, PartitionTransitionRequest,
+    PartitionTransitionResponse, ProcessorClaimRequest, ProcessorForgetRequest, Transport,
+};
+
 use super::*;
-use crate::runtime::{
-    partition_key_handover::DemandedKey, processor_partition_moves::TakenOffer,
-    test_fixtures::inherited_tenant_key,
+use crate::{
+    application::test_fixtures::TestCertificateAuthority,
+    runtime::{
+        partition_key_handover::DemandedKey,
+        processor_partition_moves::TakenOffer,
+        test_fixtures::{attach_loopback_cluster_over, inherited_tenant_key},
+    },
 };
 
 /// A key that settled here.
@@ -53,6 +63,76 @@ impl NewUnit {
 
     fn claims(&self) -> DrivenClaims<'_> {
         DrivenClaims::begin(&self.unit, ProcessorBranches::new())
+    }
+}
+
+/// The node beside the claimant's, which runs the holder. It forgets every key it is asked to
+/// forget, and has nothing to release.
+struct HolderBeside {
+    /// The name of each request that asked for a forget, in the order they arrived.
+    forgets: mpsc::UnboundedReceiver<&'static str>,
+    /// Kept so that the node's listener stays up as long as the test runs.
+    _transport: Transport,
+}
+
+impl HolderBeside {
+    /// Moves the holder of the keys `unit` claims to a node beside the unit's own.
+    async fn of(unit: &RepartitionedUnit) -> Self {
+        let authority = TestCertificateAuthority::generate();
+        let here = named::<ClusterNodeName>("node-1");
+        let beside = named::<ClusterNodeName>("node-2");
+        let transport = authority.interconnect("test", &beside).await;
+        let (names, forgets) = mpsc::unbounded_channel();
+        Self::answer(&transport, &names, |ProcessorClaimRequest(step)| step);
+        Self::answer(&transport, &names, |ProcessorForgetRequest(step)| step);
+        let interconnect = authority.interconnect("test", &here).await;
+        interconnect.register_outbound_target(beside.clone(), transport.local_addr().into());
+        attach_loopback_cluster_over(&unit.runtime, &here, interconnect).await;
+        let mut revision = test_execution_revision(&unit.domain, Vec::new());
+        let entity = &unit.fixture.template.owner.node;
+        place_test_units(&mut revision, entity, [HOLDER], &beside);
+        install_test_domain_revision(
+            &unit.runtime,
+            &unit.domain,
+            revision,
+            DomainRoutingSnapshot::default(),
+        );
+        Self {
+            forgets,
+            _transport: transport,
+        }
+    }
+
+    /// Has the node answer requests of type `M`, whose claim step `step_of` takes out, and send the
+    /// name of each that asks for a forget to `names`.
+    fn answer<M>(
+        transport: &Transport,
+        names: &mpsc::UnboundedSender<&'static str>,
+        step_of: fn(M) -> PartitionTransitionRequest,
+    ) where
+        M: InterconnectRequest<Response = PartitionTransitionResponse>,
+    {
+        let names = names.clone();
+        transport
+            .register_handler::<M, _, _>(move |_context, request| {
+                let answer = match step_of(request) {
+                    PartitionTransitionRequest::Forget { .. } => {
+                        names
+                            .send(M::NAME)
+                            .assured("the test reads the names as long as the node runs");
+                        PartitionTransitionAnswer::Forgotten
+                    }
+                    PartitionTransitionRequest::Release { .. } => {
+                        PartitionTransitionAnswer::Claim(PartitionClaimOutcome::NotHeld)
+                    }
+                    PartitionTransitionRequest::Locate { .. }
+                    | PartitionTransitionRequest::CatalogShard { .. } => {
+                        panic!("a unit asks which keys another one holds in a request of its own")
+                    }
+                };
+                std::future::ready(PartitionTransitionResponse { result: Ok(answer) })
+            })
+            .assured("the fixture registers each handler once");
     }
 }
 
@@ -97,6 +177,34 @@ impl DrivenClaims<'_> {
             panic!("the unit looks an offered key up before it claims it");
         };
         self.find(&key, HOLDER, offer);
+    }
+
+    /// Takes the branch of `key`, whose lookup is under way, over from the holder, up to the point
+    /// where the holder is asked to forget it. Returns the rows of the key that waited here.
+    async fn take_over(&mut self, key: &BranchKey) -> Vec<i64> {
+        self.find(key, HOLDER, None);
+        self.install(key, INCARNATION).await;
+        self.store_owed();
+        self.saved().await;
+        self.settle(key).await
+    }
+
+    /// Waits until `holder` has forgotten `key` alone, and returns the name of the request that
+    /// asked for it.
+    async fn forgotten_by(&mut self, holder: &mut HolderBeside, key: &BranchKey) -> &'static str {
+        let forgotten = self.next_settlement().await;
+        assert!(
+            matches!(
+                &forgotten,
+                ClaimProgress::Forgotten { page, result: Ok(()) }
+                    if *page == ForgetPage::of(key, HOLDER)
+            ),
+            "the key's holder is asked to forget it alone"
+        );
+        holder
+            .forgets
+            .try_recv()
+            .expect("the holder takes a request before it answers it")
     }
 }
 
@@ -263,4 +371,59 @@ async fn a_demand_of_another_epoch_starts_nothing() {
     claims.demand_in(new.unit.transition.epoch.next(), &new.beta);
     assert_eq!(new.unit.counts(), Some(NOTHING));
     claims.assert_unsettled().await;
+}
+
+/// The holder's records run once it has forgotten the key, and until then its unit may take no other
+/// input. So this forget must not wait behind the ones nothing waits for, and travels with the
+/// releases, whether the holder's records came before, during or after the claim.
+#[nervix_primitives::test]
+async fn the_forget_that_a_holders_records_wait_for_travels_with_the_releases() {
+    let new = NewUnit::new();
+    let [alpha, gamma, delta] = ["alpha", "gamma", "delta"]
+        .map(|name| inherited_tenant_key(name, 5, new.unit.transition.epoch));
+    let keys = [&alpha, &new.beta, &gamma, &delta];
+    new.partition
+        .replace(2, keys.map(|key| (key.clone(), INCARNATION)));
+    let mut holder = HolderBeside::of(&new.unit).await;
+    let mut claims = new.claims();
+
+    assert!(claims.admit(&alpha, 10).is_none());
+    assert_eq!(claims.take_over(&alpha).await, vec![10]);
+    assert_eq!(
+        claims.forgotten_by(&mut holder, &alpha).await,
+        ProcessorForgetRequest::NAME,
+        "only the end of the change waits for this one"
+    );
+
+    claims.demand(&new.beta);
+    assert_eq!(claims.take_over(&new.beta).await, Vec::<i64>::new());
+    assert_eq!(
+        claims.forgotten_by(&mut holder, &new.beta).await,
+        ProcessorClaimRequest::NAME,
+        "the holder's records came before the claim"
+    );
+
+    assert!(claims.admit(&gamma, 30).is_none());
+    claims.demand(&gamma);
+    assert_eq!(claims.take_over(&gamma).await, vec![30]);
+    assert_eq!(
+        claims.forgotten_by(&mut holder, &gamma).await,
+        ProcessorClaimRequest::NAME,
+        "the holder's records came while a record of this unit waited for the claim"
+    );
+
+    claims.demand(&alpha);
+    assert_eq!(
+        claims.forgotten_by(&mut holder, &alpha).await,
+        ProcessorClaimRequest::NAME,
+        "the holder's records came after the claim"
+    );
+
+    assert!(claims.admit(&delta, 40).is_none());
+    assert_eq!(claims.take_over(&delta).await, vec![40]);
+    assert_eq!(
+        claims.forgotten_by(&mut holder, &delta).await,
+        ProcessorForgetRequest::NAME,
+        "no record waits in the holder any more"
+    );
 }

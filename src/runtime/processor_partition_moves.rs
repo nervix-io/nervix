@@ -59,8 +59,8 @@ use super::{
     claimed_lifecycle::{ClaimedLifecycle, ClaimedLifecycleSave, LifecycleSaveEnd},
     parametrizer_partition::{PartitionClaimStep, copy_home::HeldCopy},
     partition_claims::{
-        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetPage, ForgetPages,
-        PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
+        CatalogResolution, CatalogedKey, ClaimAdmission, ClaimStart, ForgetAwaitedBy, ForgetPage,
+        ForgetPages, PartitionClaimError, PartitionClaimant, ReadCatalog, UnitPartitionTransition,
     },
     partition_holdings::{ForgetAdmission, HolderReply, HoldingsTracker},
     partition_key_handover::KeyHandovers,
@@ -308,6 +308,10 @@ pub(super) struct ProcessorPartitionMoves {
     may_owe_forgets: bool,
     /// The claims this unit began because a key's holder offered it.
     offers: OfferedClaims,
+    /// Whether the holder of a key this unit takes over keeps input of the key waiting. Until no
+    /// claim is awaited any more, the forgets that follow a claim then travel as ones that input
+    /// waits for.
+    holder_waits: bool,
     /// What the waits for keys whose branches go on in other units share.
     handovers: Arc<KeyHandovers>,
     /// The parent of every install that waits beside the unit's commands, for capacity or for the
@@ -377,6 +381,7 @@ impl ProcessorPartitionMoves {
             lifecycle: ClaimedLifecycle::new(),
             may_owe_forgets,
             offers: OfferedClaims::default(),
+            holder_waits: false,
             handovers,
             builds,
             _builds_end: builds_end,
@@ -850,7 +855,14 @@ impl ProcessorPartitionMoves {
                     nervix::lifecycle_call,
                     "a restored claimant tells each holder that still names some of its keys to \
                      forget them, once",
-                    runtime.forget_claimed_keys(&subject, &page, &ended)
+                    // A holder keeps input waiting only for a key of inherited partitions, and
+                    // a unit of these owes no forget.
+                    runtime.forget_claimed_keys(
+                        &subject,
+                        &page,
+                        ForgetAwaitedBy::Transition,
+                        &ended
+                    )
                 )
                 .await
                 else {
@@ -871,7 +883,14 @@ impl ProcessorPartitionMoves {
         });
     }
 
-    fn spawn_forget(&self, runtime: &Runtime, domain: &DomainName, page: ForgetPage) {
+    /// Has the holder of `page` forget its keys, which this unit has taken over.
+    fn spawn_forget(
+        &self,
+        runtime: &Runtime,
+        domain: &DomainName,
+        page: ForgetPage,
+        awaited_by: ForgetAwaitedBy,
+    ) {
         let runtime = runtime.clone();
         let subject = self.claim_from(domain, page.holder);
         let commands = self.commands.clone();
@@ -885,7 +904,7 @@ impl ProcessorPartitionMoves {
             let Some(result) = nervix_primitives::expect_lint!(
                 nervix::lifecycle_call,
                 "a holder forgets one claimed key once a stored lifecycle of its claimant names it",
-                runtime.forget_claimed_keys(&subject, &page, &ended)
+                runtime.forget_claimed_keys(&subject, &page, awaited_by, &ended)
             )
             .await
             else {
@@ -1115,7 +1134,11 @@ impl ProcessorPartitionMoves {
         let inputs = self.claimant.installed_claim_settled(&key);
         self.holdings.claimed_one();
         self.publish();
-        self.spawn_forget(runtime, domain, ForgetPage::of(&key, holder));
+        let awaited_by = ForgetAwaitedBy::after_claim(self.holder_waits);
+        self.spawn_forget(runtime, domain, ForgetPage::of(&key, holder), awaited_by);
+        if self.claimant.waiting() == 0 {
+            self.holder_waits = false;
+        }
         inputs
     }
 

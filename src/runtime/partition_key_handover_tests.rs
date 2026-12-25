@@ -31,6 +31,7 @@ use crate::{
         DomainRoutingSnapshot, RelayPartitioning,
         parametrizer_partition::TestBranchPartition,
         partition_holdings::HoldingsTracker,
+        relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
         test_fixtures::{
             attach_loopback_cluster_over, domain, inherited_tenant_key,
             install_test_domain_revision, install_unpaced_test_domain, named, place_test_units,
@@ -208,7 +209,7 @@ impl GrownTopic {
 
     /// Schedules the claimant's unit on this node, and returns what it is told.
     fn schedule_claimant(&self) -> mpsc::Receiver<ProcessorNodeCommand> {
-        let (commands, received) = mpsc::channel(4);
+        let (commands, received) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
         let task = spawn(std::future::pending::<()>());
         self.runtime
             .inner
@@ -347,6 +348,62 @@ async fn a_held_key_is_demanded_from_the_unit_it_belongs_to_until_the_key_left()
         received.try_recv().is_err(),
         "the claimant was asked only once"
     );
+}
+
+/// Any number of holders can wait for one unit to take their keys over. Only one of their demands at
+/// a time waits among the unit's commands, so a command that comes after all of them is taken third
+/// at the latest. The unit still gets every demand.
+#[nervix_primitives::test]
+async fn a_command_goes_before_all_but_two_of_the_demands_that_wait_for_a_unit() {
+    const DEMANDS: usize = 8;
+    let topic = GrownTopic::new().await;
+    let mut received = topic.schedule_claimant();
+    let _claimant = topic.begin_claimant();
+    let request = PartitionKeyDemandRequest {
+        subject: topic.claim(),
+        key: BranchKey::to_remote_key(&Some(topic.newer_beta())),
+    };
+    for _ in 0..DEMANDS {
+        topic
+            .runtime
+            .answer_partition_key_demand(request.clone())
+            .expect("the unit takes part in the change");
+    }
+    // Every demand waits on a task of its own, which this lets run up to its wait.
+    nervix_primitives::task::yield_now().await;
+    let commands = topic
+        .runtime
+        .processor_unit_commands(&request.subject, CLAIMANT)
+        .expect("the fixture scheduled the unit");
+    let mut retiring = Box::pin(commands.send(ProcessorNodeCommand::PartitionTransitionRetired));
+    assert!(futures_util::poll!(retiring.as_mut()).is_pending());
+
+    let taking = async {
+        let mut demands_before_command = None;
+        let mut demands = 0_usize;
+        while demands < DEMANDS || demands_before_command.is_none() {
+            nervix_primitives::task::consume_budget().await;
+            let command = received.recv().await;
+            match command.assured("the test holds a sender of the unit's commands") {
+                ProcessorNodeCommand::PartitionDemand(_) => {
+                    demands = demands
+                        .checked_add(1)
+                        .assured("the test makes only a few demands");
+                }
+                ProcessorNodeCommand::PartitionTransitionRetired => {
+                    demands_before_command = Some(demands);
+                }
+                _ => panic!("the test sends the unit no other command"),
+            }
+        }
+        demands_before_command
+    };
+    let (retired, demands_before_command) =
+        timeout(AT_ONCE, async { futures_util::join!(retiring, taking) })
+            .await
+            .expect("the unit gets every command that was sent");
+    retired.means_shutdown("the unit of the test");
+    assert_eq!(demands_before_command, Some(2));
 }
 
 /// The partition that took the branch over can end it before its unit has it. Then nothing is left

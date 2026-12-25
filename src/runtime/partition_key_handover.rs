@@ -378,8 +378,9 @@ impl Runtime {
             key,
             holder: subject.holder,
         };
-        // Each command waits for its place on a task of its own, so that the answer waits for none.
-        // A holder has one demand outstanding for each key whose input it parks, which bounds them.
+        // The demand waits for its place among the unit's commands on a task of its own, so that the
+        // answer waits for none. A holder has one demand outstanding for each key whose input it
+        // parks, which bounds them.
         if subject.entity.kind == ModelKind::Relay {
             let commands = self.materialized_unit_commands(&subject, subject.claimant)?;
             nervix_primitives::task::spawn(async move {
@@ -389,12 +390,11 @@ impl Runtime {
                     .means_shutdown("relay unit whose key another unit holds");
             });
         } else {
-            let commands = self.processor_unit_commands(&subject, subject.claimant)?;
+            let claimant = self.asked_processor(&subject, subject.claimant)?;
             nervix_primitives::task::spawn(async move {
-                commands
-                    .send(ProcessorNodeCommand::PartitionDemand(demanded))
-                    .await
-                    .means_shutdown("processor unit whose key another unit holds");
+                claimant
+                    .hand(ProcessorNodeCommand::PartitionDemand(demanded))
+                    .await;
             });
         }
         Ok(())

@@ -31,7 +31,7 @@ use super::{
     super::{
         BranchKey, BranchTemplate, ProcessorNodeCommand, ProcessorRuntimeContext,
         parametrizer_partition::copy_home::HeldCopy,
-        partition_claims::ForgetPage,
+        partition_claims::{ForgetAwaitedBy, ForgetPage},
         partition_key_handover::{DemandedKey, KeyHandover},
     },
     ClaimProgress, ProcessorBranches, ProcessorPartitionMoves, TakenOffer,
@@ -99,7 +99,8 @@ impl ProcessorPartitionMoves {
     }
 
     /// Takes over a key whose holder keeps the key's further input waiting until this unit has the
-    /// branch. The claim is one that input waits for, so it goes on until it settles.
+    /// branch and the holder has forgotten its copy. The claim is one that input waits for, so it
+    /// goes on until it settles, and the forget that follows it is one that input waits for too.
     pub(in crate::runtime) fn take_demand(
         &mut self,
         context: &ProcessorRuntimeContext,
@@ -108,30 +109,38 @@ impl ProcessorPartitionMoves {
         demanded: DemandedKey,
     ) {
         let DemandedKey { epoch, key, holder } = demanded;
-        // A claim that input or a statement waits for is under way already.
-        if epoch != self.transition.epoch || self.claimant.is_parked(&key) {
+        if epoch != self.transition.epoch {
             return;
         }
         let runtime = &context.runtime_handle;
         let domain = &context.domain;
+        if self.claimant.is_parked(&key) {
+            // A claim that input or a statement waits for is under way already.
+            self.holder_waits = true;
+            return;
+        }
         if !self.has_installed(instances, &key) {
+            self.holder_waits = true;
             self.demand(runtime, domain, template, &key);
             return;
         }
         if let Some(claimed_from) = self.claimant.claim_holder(&key) {
             // The holder's offer brought the branch, and nothing here waited for it since. The
             // holder forgets its copy once a stored lifecycle names the key.
+            self.holder_waits = true;
             self.claimant.await_claim(key.clone());
             self.spawn_recorded(instances.version(), key, claimed_from);
             self.publish();
             return;
         }
-        // The branch settled here, and its holder missed that or restored an earlier copy since.
+        // The branch settled here, and its holder missed that or restored an earlier copy since, or
+        // it has yet to take up the forget, which can wait behind others that no input waits for.
         let outdated = holder != self.transition.unit
             && !self.may_owe_forgets
             && self.runs_here(runtime, domain, instances, &key);
         if outdated {
-            self.spawn_forget(runtime, domain, ForgetPage::of(&key, holder));
+            let page = ForgetPage::of(&key, holder);
+            self.spawn_forget(runtime, domain, page, ForgetAwaitedBy::HolderInput);
         }
     }
 }
