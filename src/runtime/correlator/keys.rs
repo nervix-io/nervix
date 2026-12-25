@@ -2,17 +2,19 @@
 //! arrive on it.
 //!
 //! Layer: data plane.
-//! - **Owns.** A record's correlation key value, its equality, hash and charge, the compilation of
-//!   each side's key program from the typed plan, and computing every key of an arriving batch at
-//!   once.
+//! - **Owns.** A record's correlation key value, its equality and hash, the charge of its shared
+//!   allocation, the compilation of each side's key program from the typed plan, and computing
+//!   every key of an arriving batch at once.
 //! - **Depends on.** The typed correlation key plan, the shared named-key projection, Arrow
-//!   batches and the bounded executor.
+//!   batches, the node's held-memory line and the bounded executor.
 //! - **Must not know.** Plexus parsing, registry validation or how waiting records are indexed.
 
 #![cfg_attr(
     nervix_lint,
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
+
+use nervix_primitives::sync::blocking::OnceLock;
 
 use super::*;
 use crate::{
@@ -24,11 +26,28 @@ use crate::{
 /// declaration order, as its side computed them. Two keys are equal when every field is: two nulls
 /// are equal, and lists are equal element by element in order. Copies share one allocation.
 #[derive(Debug, Clone)]
-pub(in crate::runtime) struct CorrelationKeyValue(Arc<Vec<ReorderKeyPart>>);
+pub(in crate::runtime) struct CorrelationKeyValue(Arc<SharedKey>);
+
+/// The one allocation every copy of a key shares.
+#[derive(Debug)]
+struct SharedKey {
+    parts: Vec<ReorderKeyPart>,
+    /// What the allocation is charged with once a record waits under the key. The charge ends with
+    /// the allocation, so a copy a publication or an inspection still reads stays counted after the
+    /// last record under the key left.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::state(
+            installed,
+            reason = "the branch that lets the first record wait under the key charges it once"
+        )
+    )]
+    charge: OnceLock<nervix_execution::HeldBytes>,
+}
 
 impl PartialEq for CorrelationKeyValue {
     fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
+        self.0.parts == other.0.parts
     }
 }
 
@@ -36,33 +55,52 @@ impl Eq for CorrelationKeyValue {}
 
 impl std::hash::Hash for CorrelationKeyValue {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.hash(state);
+        self.0.parts.hash(state);
     }
 }
 
 impl CorrelationKeyValue {
     pub(in crate::runtime) fn new(parts: Vec<ReorderKeyPart>) -> Self {
-        Self(Arc::new(parts))
+        Self(Arc::new(SharedKey {
+            parts,
+            charge: OnceLock::new(),
+        }))
     }
 
     /// The key's fields, in key schema order.
     pub(in crate::runtime) fn parts(&self) -> &[ReorderKeyPart] {
-        &self.0
+        &self.0.parts
     }
 
     /// What the key occupies: its shared allocation and every part it owns on the heap.
     pub(in crate::runtime) fn state_allocation_bytes(&self) -> u64 {
-        let header = std_collection_memory::shared_allocation_bytes::<Vec<ReorderKeyPart>>()
+        let header = std_collection_memory::shared_allocation_bytes::<SharedKey>()
             .assured("a shared key header fits in memory");
         let parts = self
             .0
+            .parts
             .iter()
             .map(ReorderKeyPart::private_heap_bytes)
-            .try_fold(slots::<ReorderKeyPart>(self.0.capacity()), u64::checked_add)
+            .try_fold(
+                slots::<ReorderKeyPart>(self.0.parts.capacity()),
+                u64::checked_add,
+            )
             .assured("the key owns only addressable allocations");
         slots::<u8>(header)
             .checked_add(parts)
             .assured("the shared allocation and parts reside in addressable memory")
+    }
+
+    /// Charges the key's allocation to `line` until its last copy is dropped, unless it is charged
+    /// already, as the key of a published record is when a replacement task waits on it again.
+    pub(super) fn charge(&self, line: &nervix_execution::HeldLine) {
+        if self.0.charge.get().is_some() {
+            return;
+        }
+        self.0
+            .charge
+            .set(line.hold(self.state_allocation_bytes()))
+            .discarded("a copy charged in between already counts the one allocation");
     }
 }
 

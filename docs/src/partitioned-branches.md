@@ -334,7 +334,9 @@ restoring under a different group count uses it.
 `ALTER PARAMETRIZER ... SET PARTITIONS INHERITED` and
 `ALTER PARAMETRIZER ... SET PARTITIONS n INHERITED` select automatic or grouped inheritance. As with
 a direct recount, an operator must let an ongoing key transition settle before changing the
-declaration again. Topology observations can advance while idle keys remain retained; their holding
+declaration again. A key whose records show its new partition but never reach one of its processors
+is [handed over without a record](relay.md#changing-the-partition-count), so it does not hold the
+transition open. Topology observations can advance while idle keys remain retained; their holding
 units remain scheduled until those keys are claimed or expire.
 
 Backups capture the observed topology, current and retained partition epochs, holding units and
@@ -612,9 +614,10 @@ Keys then move one at a time, when they are needed:
   topology changes, and a claim takes the newest copy of the key.
 
 What moves with a key is its branch's lifetime, its deduplicator keys, its window, its WASM guest
-state, the declared state of its inferencer and its materialized row. The parametrizer's own
-partitions hold the lifetimes, so every count change begins a transition, even when no graph node
-keeps state per key.
+state, the declared state of its inferencer and its materialized row. The records a correlator holds
+never move: the change first waits until each of them has paired or timed out, so a key starts in
+its new partition with none waiting. The parametrizer's own partitions hold the lifetimes, so every
+count change begins a transition, even when no graph node keeps state per key.
 
 Once no unit holds or claims a key outside its partition, the leader retires the transition: the
 holding units end and `previous partitions` disappears from `DESCRIBE PARAMETRIZER`. Every partition

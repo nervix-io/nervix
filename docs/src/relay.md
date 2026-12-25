@@ -210,11 +210,25 @@ A key whose partition changes keeps its state. The partition the new count place
 it the first time it receives one of the key's records: that record and the key's later records
 wait while the partition that held the key drains the key's pending work, checkpoints its state and
 hands it over, and then the key continues with its deduplicator keys, its window, its WASM guest
-state, its inferencer's declared state and its materialized row. A direct materialized relay's partition does not wait for a record: it
+state, its inferencer's declared state and its materialized row. The change itself waits until every
+record a correlator holds has paired or timed out, so none of those has to move. A direct materialized relay's partition does not wait for a record: it
 claims every row the partitions of the previous count hold for it as soon as it starts, since a row
 is read far more often than it is written. A record that a `REQUIRED WAIT` dependency held in the old partition
 when the key moved is refused, and its source sends it again to the key's new partition. A key that
-never reappears expires by the branch's TTL, and everything a partition holds for it leaves with it. A materialized read of a
+never reappears expires by the branch's TTL, and everything a partition holds for it leaves with it.
+
+A key can stay in use although none of its records reaches one of its processors, for example
+because a filter in front of that processor drops them all. Such a key does not expire, so its old
+partition hands it over without waiting for a record. It does so once the keys nobody uses had the
+time to expire: one `TTL` after the change plus up to two branch expiration scans. Say `by_tenant`
+goes from 4 to 8 partitions with `TTL 10s`, and `acme` sends only records the filter drops. About
+ten seconds later `acme`'s deduplicator keys move to its new partition, and the change can end. The
+next `acme` record that passes the filter finds them there. The old partitions on one node hand over
+one key of the domain at a time, and a key whose record already waits does not queue behind them.
+With an inherited count nobody knows a key's new partition before a record shows it, so there the
+key is handed over from the first scan after such a record on, without the wait for the `TTL`.
+
+A materialized read of a
 key that may still lie in its old partition reads the old partition when the new one has no row, so
 `REQUIRED SKIP` and defaults apply only to a row that exists in neither. The rows a reorderer holds
 do not move with their key: the change cuts them, as [Held Rows When A Node Is

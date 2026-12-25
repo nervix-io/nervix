@@ -469,10 +469,11 @@ impl RelayProcessorNode {
 
     /// Begin the state of a branch the unit has just created for its key, as
     /// [`BranchLifetime::beginning`] decides: a deduplicator's keys, a window's rows, an
-    /// inferencer's tensors or a reorderer's held rows that another lifetime of the key published
-    /// are withdrawn, a higher number included, and the branch keeps what its own lifetime
-    /// published. A unit restored from a list of branches older than the key's present branch
-    /// creates that branch again, and the branch continues from the state it saved.
+    /// inferencer's tensors, a reorderer's held rows or a correlator's waiting records that another
+    /// lifetime of the key published are withdrawn, a higher number included, and the branch keeps
+    /// what its own lifetime published. A unit restored from a list of branches older than the
+    /// key's present branch creates that branch again, and the branch continues from the state it
+    /// saved.
     pub(super) fn begin_branch_state(
         &mut self,
         executor: &Executor,
@@ -502,8 +503,8 @@ impl RelayProcessorNode {
                 }
             }
             RelayProcessorOperationNode::Reorderer { held_copy, .. } => held_copy.begin(),
+            RelayProcessorOperationNode::Correlator { publisher, .. } => publisher.begin(),
             RelayProcessorOperationNode::Junction { .. }
-            | RelayProcessorOperationNode::Correlator { .. }
             | RelayProcessorOperationNode::WasmProcessor { .. } => {}
         }
         Ok(())
@@ -582,16 +583,31 @@ impl RelayProcessorNode {
         }
     }
 
-    /// The branch's unit is not frozen for a planned move, so a reorderer's branch that handed its
-    /// held rows over for one keeps them and publishes them again.
-    pub(super) fn take_back_held_rows(&mut self) {
-        if let RelayProcessorOperationNode::Reorderer { held_copy, .. } = &mut self.operation {
-            held_copy.take_back();
+    /// End the waiting records of a correlator branch the partition removed, as
+    /// [`Self::evict_reorderer_state`] ends a reorderer's rows, so a key that returns never finds
+    /// the records of the branch it replaces.
+    pub(super) fn evict_correlator_state(&mut self) {
+        if let RelayProcessorOperationNode::Correlator { publisher, .. } = &mut self.operation {
+            publisher.end();
         }
     }
 
-    /// Withdraw the replication route of an inferencer's or a reorderer's branch the partition
-    /// removed, once its last checkpoint is written.
+    /// The branch's unit is not frozen for a planned move, so a reorderer's or a correlator's
+    /// branch that handed over what it holds for one keeps it and publishes it again.
+    pub(super) fn take_back_held_rows(&mut self) {
+        match &mut self.operation {
+            RelayProcessorOperationNode::Reorderer { held_copy, .. } => held_copy.take_back(),
+            RelayProcessorOperationNode::Correlator { publisher, .. } => publisher.take_back(),
+            RelayProcessorOperationNode::Deduplicator { .. }
+            | RelayProcessorOperationNode::WindowProcessor { .. }
+            | RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::Inferencer { .. }
+            | RelayProcessorOperationNode::WasmProcessor { .. } => {}
+        }
+    }
+
+    /// Withdraw the replication route of an inferencer's, a reorderer's or a correlator's branch
+    /// the partition removed, once its last checkpoint is written.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -610,23 +626,26 @@ impl RelayProcessorNode {
             RelayProcessorOperationNode::Reorderer { held_copy, .. } => {
                 routes.retire_reorderer(held_copy.publication());
             }
+            RelayProcessorOperationNode::Correlator { publisher, .. } => {
+                routes.retire_correlator(publisher.publication());
+            }
             RelayProcessorOperationNode::Deduplicator { .. }
             | RelayProcessorOperationNode::WindowProcessor { .. }
             | RelayProcessorOperationNode::Junction { .. }
-            | RelayProcessorOperationNode::Correlator { .. }
             | RelayProcessorOperationNode::WasmProcessor { .. } => {}
         }
     }
 
     /// Whether this processor may pass on the rows it holds. Only a reorderer's branch that
-    /// continued with the rows of a copy may not, until its partition is known to list the branch.
+    /// continued with the rows of a copy may not, and a correlator's that continued with waiting
+    /// records, until its partition is known to list the branch.
     pub(super) fn may_release_held_rows(&self) -> bool {
         match &self.operation {
             RelayProcessorOperationNode::Reorderer { held_copy, .. } => held_copy.may_release(),
+            RelayProcessorOperationNode::Correlator { publisher, .. } => publisher.may_release(),
             RelayProcessorOperationNode::Deduplicator { .. }
             | RelayProcessorOperationNode::WindowProcessor { .. }
             | RelayProcessorOperationNode::Junction { .. }
-            | RelayProcessorOperationNode::Correlator { .. }
             | RelayProcessorOperationNode::Inferencer { .. }
             | RelayProcessorOperationNode::WasmProcessor { .. } => true,
         }
@@ -634,16 +653,29 @@ impl RelayProcessorNode {
 
     /// The signal that lets this processor pass on the rows it holds, while it waits for it.
     pub(super) fn awaited_listing(&self) -> Option<super::branch_listing::BranchListing> {
-        let RelayProcessorOperationNode::Reorderer { held_copy, .. } = &self.operation else {
-            return None;
-        };
-        held_copy.awaited_listing()
+        match &self.operation {
+            RelayProcessorOperationNode::Reorderer { held_copy, .. } => held_copy.awaited_listing(),
+            RelayProcessorOperationNode::Correlator { publisher, .. } => {
+                publisher.awaited_listing()
+            }
+            RelayProcessorOperationNode::Deduplicator { .. }
+            | RelayProcessorOperationNode::WindowProcessor { .. }
+            | RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::Inferencer { .. }
+            | RelayProcessorOperationNode::WasmProcessor { .. } => None,
+        }
     }
 
     /// The branch's partition lists the branch: this processor may pass on the rows it holds.
     pub(super) fn open_held_rows(&mut self) {
-        if let RelayProcessorOperationNode::Reorderer { held_copy, .. } = &mut self.operation {
-            held_copy.listed();
+        match &mut self.operation {
+            RelayProcessorOperationNode::Reorderer { held_copy, .. } => held_copy.listed(),
+            RelayProcessorOperationNode::Correlator { publisher, .. } => publisher.listed(),
+            RelayProcessorOperationNode::Deduplicator { .. }
+            | RelayProcessorOperationNode::WindowProcessor { .. }
+            | RelayProcessorOperationNode::Junction { .. }
+            | RelayProcessorOperationNode::Inferencer { .. }
+            | RelayProcessorOperationNode::WasmProcessor { .. } => {}
         }
     }
 
@@ -1518,7 +1550,10 @@ impl RelayProcessorNode {
                     compiled_key_programs,
                     compiled_output_programs,
                     state,
+                    publisher,
                 } => {
+                    // A record reaches a branch only through the list that names the branch.
+                    publisher.listed();
                     let side = if left_relays.contains(incoming_relay) {
                         CorrelatorSide::Left
                     } else if right_relays.contains(incoming_relay) {
@@ -1634,6 +1669,8 @@ impl RelayProcessorNode {
                     let mut correlations =
                         Vec::<(CorrelatorPendingMessage, CorrelatorPendingMessage)>::new();
                     let materialized_state = state.side_inputs(materialized_values);
+                    // Every record with a key starts to wait or takes its partner away.
+                    publisher.changed();
                     for (message, key) in messages.into_iter().zip(keys) {
                         nervix_primitives::task::consume_budget().await;
                         // A record whose key failed left the batch with its acknowledgement, as
@@ -2024,8 +2061,12 @@ impl RelayProcessorNode {
                     max_time,
                     timeout_policy,
                     state,
+                    publisher,
                     ..
                 } => {
+                    if !publisher.may_release() {
+                        return;
+                    }
                     let timed_out = state
                         .take_timed_out(*max_time, now)
                         .into_iter()
@@ -2034,6 +2075,9 @@ impl RelayProcessorNode {
                             CorrelatorSide::Right => (timeout_policy.right.clone(), message),
                         })
                         .collect::<Vec<_>>();
+                    if !timed_out.is_empty() {
+                        publisher.changed();
+                    }
                     for (action, message) in timed_out {
                         handle_correlator_timeout_action(
                             CorrelatorTimeoutContext {
@@ -2304,9 +2348,9 @@ impl RelayProcessorNode {
     }
 
     /// Publish the live state this branch task owns as the last state before the branch stops,
-    /// so a window's copy says it confirmed nothing after it, and a reorderer's that it holds
-    /// nothing: the rows it still holds are cut as the branch ends. After an enforced stop a
-    /// reorderer keeps the copy it published last, whose rows continue once the domain starts.
+    /// so a window's copy says it confirmed nothing after it, and a reorderer's or a correlator's
+    /// that it holds nothing: what it still holds is cut as the branch ends. After an enforced stop
+    /// both keep the copy they published last, whose rows continue once the domain starts.
     pub(super) fn publish_final_live_state(
         &mut self,
         branch: &mut BranchRuntime,
@@ -2415,8 +2459,28 @@ impl RelayProcessorNode {
                 }
                 Ok(())
             }
+            RelayProcessorOperationNode::Correlator {
+                state, publisher, ..
+            } => {
+                match publication {
+                    LiveStatePublication::Final => {
+                        let stop_enforced = nervix_primitives::expect_lint!(
+                            nervix::lifecycle_call,
+                            "a branch reads how its domain's stop ended as it publishes its last \
+                             state",
+                            branch.runtime.stop_was_enforced(&branch.domain)
+                        );
+                        if stop_enforced {
+                            publisher.leave();
+                        } else {
+                            publisher.end();
+                        }
+                    }
+                    LiveStatePublication::Running => publisher.publish(state),
+                }
+                Ok(())
+            }
             RelayProcessorOperationNode::Junction { .. }
-            | RelayProcessorOperationNode::Correlator { .. }
             | RelayProcessorOperationNode::Inferencer { .. }
             | RelayProcessorOperationNode::WasmProcessor { .. } => Ok(()),
         }
@@ -2501,8 +2565,17 @@ impl RelayProcessorNode {
                 }
                 Ok(())
             }
-            RelayProcessorOperationNode::Junction { .. }
-            | RelayProcessorOperationNode::Correlator { .. } => Ok(()),
+            RelayProcessorOperationNode::Correlator {
+                state, publisher, ..
+            } => {
+                match purpose {
+                    // An archive leaves out the records a correlator keeps waiting.
+                    ProcessorCheckpointPurpose::BackupCut => {}
+                    ProcessorCheckpointPurpose::OwnershipHandoff => publisher.hand_over(state),
+                }
+                Ok(())
+            }
+            RelayProcessorOperationNode::Junction { .. } => Ok(()),
         }
     }
 
@@ -2566,8 +2639,10 @@ impl RelayProcessorNode {
             RelayProcessorOperationNode::Reorderer { held_copy, .. } => {
                 PublishedBranchState::Reorderer(held_copy.publication().clone())
             }
-            RelayProcessorOperationNode::Junction { .. }
-            | RelayProcessorOperationNode::Correlator { .. } => {
+            RelayProcessorOperationNode::Correlator { publisher, .. } => {
+                PublishedBranchState::Correlator(publisher.publication().clone())
+            }
+            RelayProcessorOperationNode::Junction { .. } => {
                 return SpawnedSnapshotTask {
                     task: None,
                     requests: None,
@@ -2621,8 +2696,16 @@ impl RelayProcessorNode {
                     .min()
             }
             RelayProcessorOperationNode::Correlator {
-                max_time, state, ..
-            } => state.next_timeout(*max_time),
+                max_time,
+                state,
+                publisher,
+                ..
+            } => {
+                if !publisher.may_release() {
+                    return None;
+                }
+                state.next_timeout(*max_time)
+            }
             RelayProcessorOperationNode::Inferencer { .. } => None,
             RelayProcessorOperationNode::WasmProcessor { instance, .. } => {
                 wasm_instance_next_deadline(instance.as_deref())

@@ -1862,10 +1862,11 @@ mod tests {
         assert_eq!(EmitterInstanceStatus::Stopped.to_string(), "stopped");
     }
 
-    /// A snapshot persists the rows a reorderer holds and its replicas copy them, while a
-    /// correlator's held records live only in its running branch tasks. Each description says so.
+    /// A reorderer's branch saves the rows it holds and a correlator's the records it keeps waiting,
+    /// on their own node and on their replicas. Each description says so, so an operator can count on
+    /// them after a server is lost.
     #[test]
-    fn only_a_reorderer_describes_what_it_holds_as_persisted_and_replicated() {
+    fn a_reorderer_and_a_correlator_describe_what_they_hold_as_persisted_and_replicated() {
         let entropy = [0_u8; 256];
         let mut arbitrary =
             nervix_arbitrary::Arbitrary::new(&entropy, nervix_arbitrary::Domain::Plexus);
@@ -1874,11 +1875,14 @@ mod tests {
             format_reorderer_describe_output(name.clone(), &arbitrary.create_reorderer(), None);
         let correlator =
             format_correlator_describe_output(name, &arbitrary.create_correlator(), None);
-        for (description, kept) in [(reorderer, true), (correlator, false)] {
+        for description in [reorderer, correlator] {
             let description = description.assured("a generated model renders as canonical Plexus");
-            let expected =
-                format!("branch-local: true\npersistent state: {kept}\nreplicated state: {kept}\n");
-            assert!(description.contains(&expected), "{description}");
+            assert!(
+                description.contains(
+                    "branch-local: true\npersistent state: true\nreplicated state: true\n"
+                ),
+                "{description}"
+            );
         }
     }
 

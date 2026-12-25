@@ -18,6 +18,9 @@
     nervix::layer(data_plane, reason = "owns the data plane boundary declared above")
 )]
 
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;
+
 use super::{partition_claims::UnitPartitionTransition, *};
 
 /// Tells one branch, once, that its partition's list of branches names it. Its clones share the one
@@ -96,7 +99,7 @@ pub(super) enum ContinuedCopy {
     /// A window's running copy, one the branch had published while it kept running. The window goes
     /// on without waiting for the list.
     Window,
-    /// The rows a reorderer held, which wait for the list.
+    /// The rows a reorderer held or the records a correlator kept waiting, which wait for the list.
     HeldRows(BranchListing),
 }
 

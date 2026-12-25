@@ -211,6 +211,8 @@ use crate::{
 #[cfg(feature = "benchmarks")]
 #[doc(hidden)]
 pub mod admitted_work_benchmark;
+#[cfg(test)]
+mod arrow_column_cases;
 mod backup_capture_fence;
 mod backup_state;
 mod branch_aggregated_state;
@@ -226,6 +228,7 @@ mod claimed_lifecycle;
 mod client_emitter;
 mod client_ingestor;
 mod correlator;
+mod correlator_state;
 mod deduplicator;
 mod deduplicator_archive;
 mod domain_clock;
@@ -350,6 +353,7 @@ mod ownership_handoff_error;
 mod parametrizer_partition;
 mod partition_claims;
 mod partition_holdings;
+mod partition_key_offers;
 mod partition_retirement;
 mod planning;
 mod pooled_emitter_clients;
@@ -488,9 +492,12 @@ pub(crate) use client_ingestor::{
 use correlator::{
     ArrivingKeys, CorrelationKeyValue, CorrelatorBranchState, CorrelatorError,
     CorrelatorMatchedBatch, CorrelatorOutputCompileContext, CorrelatorOutputContext,
-    CorrelatorPendingMessage, CorrelatorSide, CorrelatorTimeoutContext,
+    CorrelatorPendingMessage, CorrelatorSide, CorrelatorSideInputs, CorrelatorTimeoutContext,
     compile_correlator_key_programs, correlator_arriving_keys, enqueue_correlator_output,
     evaluate_correlator_output_batch, handle_correlator_timeout_action,
+};
+use correlator_state::{
+    CorrelatorStateLayout, ObservedRelay, ReplicatedCorrelatorState, WaitingRecordsPublisher,
 };
 use deduplicator::{
     AdmittedKey, CompiledDeduplicatorKeyProgram, DeduplicatorKey, DeduplicatorKeyspace,

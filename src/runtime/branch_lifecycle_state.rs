@@ -330,12 +330,12 @@ impl RuntimeStatePlacement {
     pub(super) fn branch_lifecycle(&self) -> Option<Self> {
         let schema = match self.state {
             RuntimeState::Inferencer { schema, .. }
+            | RuntimeState::Correlator { schema }
             | RuntimeState::Deduplicator { schema }
             | RuntimeState::Reorderer { schema }
             | RuntimeState::WindowProcessor { schema }
             | RuntimeState::WasmProcessor { schema, .. } => schema,
             RuntimeState::BranchAggregated
-            | RuntimeState::Correlator { .. }
             | RuntimeState::KafkaOffset
             | RuntimeState::MaterializedRelay { .. }
             | RuntimeState::BranchLru { .. } => return None,

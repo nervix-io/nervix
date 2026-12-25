@@ -440,7 +440,10 @@ impl PlannedProcessor {
                 },
             )),
         );
-        if matches!(kind, ModelKind::Deduplicator | ModelKind::Reorderer) {
+        if matches!(
+            kind,
+            ModelKind::Deduplicator | ModelKind::Reorderer | ModelKind::Correlator
+        ) {
             // Schedule application publishes the identity a stateful branch's replicated state is
             // keyed by before any branch binds it; a fixture branch needs the same. A build outside
             // the tests refuses a state whose owner run no schedule committed, so the run is not 0.
@@ -759,6 +762,8 @@ pub struct ReadyCopyBenchmark {
     records: Vec<super::RuntimeRow>,
     /// The key every waiting record of the side shares, as the records of one key group do.
     key: super::CorrelationKeyValue,
+    /// The materialized values the records observed, which records that arrived together share.
+    inputs: Arc<super::CorrelatorSideInputs>,
     /// Where the side lists each waiting record, as each record keeps its own place.
     waiting: Vec<super::HeldEntry>,
 }
@@ -811,6 +816,7 @@ impl ReadyCopyBenchmark {
             side: super::HeldRowsJournal::default(),
             records,
             key: super::CorrelationKeyValue::new(vec![super::ReorderKeyPart::Int64(0)]),
+            inputs: super::CorrelatorBranchState::default().side_inputs(HashMap::default()),
             waiting: Vec::with_capacity(rows),
         }
     }
@@ -843,6 +849,7 @@ impl ReadyCopyBenchmark {
                     row: record.clone(),
                     received_at: nervix_models::Timestamp::from_unix_nanos(0),
                     key: self.key.clone(),
+                    materialized_state: self.inputs.clone(),
                 }));
         }
         let pairing = std::hint::black_box(self.side.snapshot());

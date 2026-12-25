@@ -838,8 +838,8 @@ impl Runtime {
     }
 
     /// Spawn the replica task that keeps one branch-keyed entity current on this node: the
-    /// entity's branch lifecycle and, for a deduplicator, window, reorderer or WASM processor or
-    /// an inferencer that declares state, the state of each of its branches.
+    /// entity's branch lifecycle and, for a deduplicator, window, reorderer, correlator or WASM
+    /// processor or an inferencer that declares state, the state of each of its branches.
     ///
     /// The task retains the entity's lifecycle handle. [`Self::follow_branch_state_owner`] says
     /// when it asks the owner, and for what.

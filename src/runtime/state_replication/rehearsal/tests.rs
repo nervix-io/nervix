@@ -3,7 +3,8 @@
 //! Layer: test harness.
 //! - **Owns.** Coverage of what a copy and a read of one share take, of how many reads go on at the
 //!   same time, of how often a copy and a unit taken over wait for stable storage, of what they leave
-//!   in the store, of units that have nothing to copy, and of the rows a reorderer branch saved.
+//!   in the store, of units that have nothing to copy, and of the rows a reorderer or correlator branch
+//!   saved.
 //! - **Depends on.** The running reader of the suspended ingestor tests, the reorderer branch of the
 //!   held-rows handoff tests, and their state stores.
 //! - **Must not know.** The leader that asks for a copy, or the interconnect.
@@ -14,6 +15,7 @@ use nervix_models::Unit;
 use super::{
     super::{
         held_rows_handoff_tests::KeepingNode, suspended_ingestor_tests::SuspendedReaderDomain,
+        tests::unchanged_schema_fingerprint,
     },
     *,
 };
@@ -381,6 +383,23 @@ fn save_rows(node: &KeepingNode) {
     node.runtime.take_restore_staging_work();
 }
 
+/// A node that runs one branch of a correlator, which has published nothing yet.
+fn running_correlator() -> KeepingNode {
+    let mut node = KeepingNode::new();
+    node.placement.kind = ModelKind::Correlator;
+    node.placement.state = RuntimeState::Correlator {
+        schema: unchanged_schema_fingerprint(),
+    };
+    let state =
+        ReplicatedCorrelatorState::new(node.placement.clone(), None, node.runtime.executor(), None)
+            .assured("a branch that never saved a copy starts empty");
+    node.runtime.publish_state_replication_route(
+        &node.placement,
+        ReplicatedState::Correlator(Arc::new(state)),
+    );
+    node
+}
+
 /// Copies what `node` saved of its branch, as a rehearsal copies it for the node that takes over.
 async fn copy_branch(node: &KeepingNode) {
     let store = node.runtime.inner.state_store.as_ref();
@@ -395,18 +414,21 @@ async fn copy_branch(node: &KeepingNode) {
         .assured("the test store takes the copy");
 }
 
-/// A reorderer branch gives its rows back to their sources before it is handed over, and hands over
-/// that it holds none, whether or not it ever saved any. A rehearsal that copied the saved rows
+/// A reorderer or correlator branch gives its rows back to their sources before it is handed over,
+/// and hands over that it holds none, whether or not it ever saved any. A rehearsal that copied the saved rows
 /// would find a handoff long that is short. This test leaves enough memory free for an empty copy
 /// and too little for a chunk of the rows. The paused clock reaches the limit as soon as nothing can
 /// go on.
 #[nervix_primitives::test(start_paused = true)]
-async fn a_copy_leaves_the_rows_of_a_running_reorderer_branch_alone() {
+async fn a_copy_leaves_the_rows_a_running_branch_holds_alone() {
     let never_saved = KeepingNode::running();
     let saved = KeepingNode::running();
     save_rows(&saved);
+    let never_saved_records = running_correlator();
+    let saved_records = running_correlator();
+    save_rows(&saved_records);
 
-    for node in [never_saved, saved] {
+    for node in [never_saved, saved, never_saved_records, saved_records] {
         let before = synchronizations(&node.runtime);
         let copy = async {
             let executor = &node.runtime.inner.executor;

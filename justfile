@@ -34,6 +34,7 @@ export NERVIX_CLIENT_C_TEST_ARTIFACTS := cargo_target_dir + "/client-conformance
 export NERVIX_CLIENT_CONFORMANCE_DIR := env("NERVIX_CLIENT_CONFORMANCE_DIR", cargo_target_dir + "/client-conformance")
 turmoil_failures := cargo_target_dir + "/turmoil-failures"
 coverage_tools_dir := cargo_target_dir + "/llvm-cov-tools"
+scenario_playwright_driver_dir := cargo_target_dir + "/llvm-cov-target/playwright-driver"
 explicit_recipe_jobs := num_jobs() || ""
 build_parallelism := quote(env("NERVIX_PARALLELISM_PYTHON", "python3")) + " " + quote(justfile_directory() / "scripts/build_parallelism.py")
 validation_step := build_parallelism + " step"
@@ -490,6 +491,11 @@ test-window-collection-recovery *args: build-deps build-plexus-format build-test
 # Measure the same focused recovery paths without building unrelated host bindings.
 coverage-window-collection-recovery output *args: build-deps build-plexus-format build-test-cli build-deadlock-report
     ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo llvm-cov --package nervix-scenarios --test scenarios --no-default-ignore-filename-regex --lcov --output-path {{ quote(output) }} -- --input {{ quote(justfile_directory() / "tests/features/cluster/window_collection_recovery{,}.feature") }} {{ quote(args) }}
+
+# Exercise the records a correlator holds through owner loss, a crash restart and planned changes.
+test-correlator-recovery *args: build-deps build-plexus-format build-test-cli build-deadlock-report
+    ORT_DYLIB_PATH="$(bash scripts/download_onnxruntime.sh --print-path)" cargo test --package nervix-scenarios --test scenarios -- --input {{ quote(justfile_directory() / "tests/features/cluster/correlator_{copy_recovery,restart}.feature") }} {{ quote(args) }}
+
 # Native panics in real server processes: a panic in a detached task, a CPU or blocking job, the
 # main thread or an ordinary stop ends the process with one record and a failure status.
 test-native-panic *args: build-deps build-test-cli
@@ -3415,6 +3421,7 @@ test-scenarios-coverage-binaries: test-scenarios-coverage-suite build-plexus-for
 test-scenarios-coverage-suite:
     eval "$(cargo llvm-cov show-env --sh 2>/dev/null)" && \
         CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/llvm-cov-target") }} \
+        PLAYWRIGHT_DRIVER_CACHE_DIR={{ quote(scenario_playwright_driver_dir) }} \
         cargo test --no-run --package nervix-scenarios --test scenarios
 
 # Run the scenario suite from the binaries `test-scenarios-coverage-build` left, and write the
@@ -3429,6 +3436,7 @@ test-scenarios-coverage-run: install-paced-simulation-python (install-client-pyt
     export NERVIX_PACED_SIMULATION_PYTHON={{ quote(cargo_target_dir + "/paced-simulation/python/bin/python") }}
     export NERVIX_CLIENT_LIBRARY={{ quote(cargo_target_dir + "/llvm-cov-target/debug/libnervix_client_ffi.so") }}
     export NERVIX_CLIENT_CONFORMANCE_DIR={{ quote(cargo_target_dir + "/client-conformance") }}
+    export PLAYWRIGHT_DRIVER_CACHE_DIR={{ quote(scenario_playwright_driver_dir) }}
     source <(CARGO_TARGET_DIR={{ quote(cargo_target_dir + "/llvm-cov-target") }} cargo llvm-cov show-env --sh 2>/dev/null)
     just cargo_target_dir={{ quote(cargo_target_dir) }} test-client-python-api-run
     collection_dir="$(mktemp -d {{ quote(cargo_target_dir + "/paced-simulation-coverage.XXXXXX") }})"
@@ -5079,7 +5087,7 @@ test-ratchet-audit *args:
 typed-ratchet-source-build:
     #!/usr/bin/env bash
     set -euo pipefail
-    source_toolchain="1.100"
+    source_toolchain={{ quote(rust_toolchain_version) }}
     if [[ -n "${NERVIX_NATIVE_COVERAGE_ATTEMPT:-}" ]]; then
         source_toolchain={{ quote(nightly_toolchain) }}
         export RUSTFLAGS={{ quote(nightly_rustflags) }}
@@ -5182,12 +5190,12 @@ test-typed-ratchet-docs:
 
 # Current API examples compile alongside their compile_fail counterparts on the product toolchain.
 test-typed-ratchet-product-docs:
-    cargo +1.100 test --package nervix-models --doc SettingDefinition
-    cargo +1.100 test --package nervix-primitives --doc expect_lint
-    cargo +1.100 test --package nervix-vm --doc FunctionInjector
-    cargo +1.100 test --package nervix-dns --doc DnsLookupReport
-    cargo +1.100 test --package nervix-recovery --doc Discarded
-    RUSTUP_TOOLCHAIN=1.100 just test-runtime-state-capabilities
+    cargo +{{ rust_toolchain_version }} test --package nervix-models --doc SettingDefinition
+    cargo +{{ rust_toolchain_version }} test --package nervix-primitives --doc expect_lint
+    cargo +{{ rust_toolchain_version }} test --package nervix-vm --doc FunctionInjector
+    cargo +{{ rust_toolchain_version }} test --package nervix-dns --doc DnsLookupReport
+    cargo +{{ rust_toolchain_version }} test --package nervix-recovery --doc Discarded
+    RUSTUP_TOOLCHAIN={{ rust_toolchain_version }} just test-runtime-state-capabilities
 
 qualify-typed-ratchet-cache: typed-ratchet-build
     #!/usr/bin/env bash
@@ -5212,12 +5220,12 @@ test-ratchet-runner *args:
 
 # Focused local tooling counters for patch review; the existing native producer collects CI.
 coverage-ratchet-runner *args:
-    CARGO_TARGET_DIR={{ cargo_target_dir }}/typed-ratchet/coverage cargo +1.100 llvm-cov test --manifest-path tools/nervix-lint/Cargo.toml --package nervix-ratchet --lib --test wrapper --test audit --test applicability --no-report -- {{ args }}
+    CARGO_TARGET_DIR={{ cargo_target_dir }}/typed-ratchet/coverage cargo +{{ rust_toolchain_version }} llvm-cov test --manifest-path tools/nervix-lint/Cargo.toml --package nervix-ratchet --lib --test wrapper --test audit --test applicability --no-report -- {{ args }}
     just coverage-ratchet-report-owner
 
 [private]
 coverage-ratchet-report-owner:
-    CARGO_TARGET_DIR={{ cargo_target_dir }}/typed-ratchet/coverage cargo +1.100 llvm-cov test --manifest-path tools/nervix-lint/Cargo.toml --package nervix-lint-report --lib --no-clean --no-default-ignore-filename-regex --lcov --output-path lcov-workspace.info
+    CARGO_TARGET_DIR={{ cargo_target_dir }}/typed-ratchet/coverage cargo +{{ rust_toolchain_version }} llvm-cov test --manifest-path tools/nervix-lint/Cargo.toml --package nervix-lint-report --lib --no-clean --no-default-ignore-filename-regex --lcov --output-path lcov-workspace.info
     # Cached objects name the isolated tooling workspace by its compiler source root.
     sed -i {{ quote("s|^SF:/src/|SF:" + justfile_directory() + "/tools/nervix-lint/|") }} lcov-workspace.info
     pwd -P > coverage-source-root.txt
@@ -5226,7 +5234,7 @@ coverage-ratchet-report-owner:
 ratchet-tests selection *args:
     #!/usr/bin/env bash
     set -euo pipefail
-    runner_toolchain="1.100"
+    runner_toolchain={{ quote(rust_toolchain_version) }}
     if [[ -n "${NERVIX_NATIVE_COVERAGE_ATTEMPT:-}" ]]; then
         runner_toolchain={{ quote(nightly_toolchain) }}
         export RUSTFLAGS={{ quote(nightly_rustflags) }}
@@ -5252,7 +5260,7 @@ prepare-ratchet-contracts mode="ordinary": typed-ratchet-build
 build-ratchet-runner:
     #!/usr/bin/env bash
     set -euo pipefail
-    runner_toolchain="1.100"
+    runner_toolchain={{ quote(rust_toolchain_version) }}
     if [[ -n "${NERVIX_NATIVE_COVERAGE_ATTEMPT:-}" ]]; then
         runner_toolchain={{ quote(nightly_toolchain) }}
         export RUSTFLAGS={{ quote(nightly_rustflags) }}
@@ -6058,7 +6066,7 @@ coverage-chaos-binding:
     #!/usr/bin/env bash
     set -euo pipefail
     mkdir -p "{{ cargo_target_dir }}/chaos-binding-coverage"
-    PYTHONDONTWRITEBYTECODE=1 uvx --from coverage==7.11.0 coverage run --data-file "{{ cargo_target_dir }}/chaos-binding-coverage/python.coverage" --branch --source=scripts.chaos.binding_client,scripts.chaos.binding_evidence,scripts.chaos.install_binding -m unittest scripts.chaos.tests.test_binding
+    PYTHONDONTWRITEBYTECODE=1 uvx --from coverage==7.11.0 coverage run --data-file "{{ cargo_target_dir }}/chaos-binding-coverage/python.coverage" --branch --source=scripts.chaos.binding_client,scripts.chaos.binding_evidence,scripts.chaos.install_binding,scripts.chaos.crowded_links_client -m unittest scripts.chaos.tests.test_binding scripts.chaos.tests.test_crowded_links
     uvx --from coverage==7.11.0 coverage lcov --data-file "{{ cargo_target_dir }}/chaos-binding-coverage/python.coverage" -o "{{ cargo_target_dir }}/chaos-binding-coverage/python.lcov"
 
 # Build the binding tool image before an experiment, so a chaos run compiles nothing: a debug wheel
@@ -6116,6 +6124,11 @@ test-chaos-acknowledgements:
 test-chaos-correlator-comparison:
     exec bash scripts/chaos/tests/correlator-comparison-self-test.sh
 
+# Run the correlator-takeover option checks, its fixture generator and its strict verdict over the
+# records a killed node's correlators held, without the other external harness checks.
+test-chaos-correlator-takeover:
+    exec bash scripts/chaos/tests/correlator-takeover-self-test.sh
+
 # Run the graceful-stop option checks, its fixture generator and its STOP answer verdict without the
 # other external harness checks.
 test-chaos-graceful-stop:
@@ -6147,10 +6160,15 @@ test-chaos-returning-branch:
     exec bash scripts/chaos/tests/returning-branch-self-test.sh
 
 # Run the moved-branch option checks, its record generator, its placement, its expected results, the
-# readings it names as lost, the moves it waits for, the branches it names as having come back and
-# its strict verdict without the other external harness checks.
+# readings it names as lost, the moves it waits for, the branches it names as having come back, the
+# losses it counts and its strict verdict without the other external harness checks.
 test-chaos-moved-branch:
     exec bash scripts/chaos/tests/moved-branch-self-test.sh
+
+# Run the controls of a run's own name server, its overlay, its answers, the questions read in its
+# log and the start in which the last node comes late, without the other external harness checks.
+test-chaos-name-server:
+    exec bash scripts/chaos/tests/name-server-self-test.sh
 
 # Run the wasm-replica-loss option checks, its record generator, what it reads from a placement and
 # from its bursts, and its strict verdict without the other external harness checks.
@@ -6284,6 +6302,12 @@ test-chaos-crowded-relays:
 # batch was too long to describe at once and its verdict without the other external harness checks.
 test-chaos-many-rows:
     exec bash scripts/chaos/tests/many-rows-self-test.sh
+
+# Run the crowded-links option checks, its graph and placement, its verdict and the controls of its
+# client program without the other external harness checks.
+test-chaos-crowded-links:
+    PYTHONDONTWRITEBYTECODE=1 python3 -m unittest scripts.chaos.tests.test_crowded_links
+    bash scripts/chaos/tests/crowded-links-self-test.sh
 
 # Run the hostname-handover option checks, its record generator, its client's routes mode and its
 # verdict without the other external harness checks.

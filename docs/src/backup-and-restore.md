@@ -122,6 +122,12 @@ node's bulk memory budget is archived within it. [The Quiesced
 Cut](./backup-and-restore-architecture.md#the-quiesced-cut) and [Capture On The
 Owners](./backup-and-restore-architecture.md#capture-on-the-owners) describe each step.
 
+The archive leaves out the records a correlator holds. A backup that pauses the domain waits until
+each of them has paired or timed out, so none is left to capture, and a `WITHOUT PAUSE` capture skips
+the copies their branches saved. A captured record would come back beside the one its source sends
+again after a restore. [Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22) adds these
+records to the archive.
+
 The rows a reorderer holds back are not in the archive yet, although its node and replicas save
 them. A quiesced cut waits until the reorderer has released them, as it waits for every message in
 motion, or fails at its `TIMEOUT`. An archive taken `WITHOUT PAUSE` lacks the rows held at that

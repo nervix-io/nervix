@@ -242,6 +242,13 @@
           "run": ["cluster-restart", "--nodes", "3"]
         },
         {
+          "id": "correlator-takeover",
+          "shard": 1,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of State Replication 04",
+          "run": ["correlator-takeover", "--nodes", "3"]
+        },
+        {
           "id": "mixed-seed-45",
           "shard": 2,
           "budget_minutes": 60,
@@ -966,6 +973,13 @@
           "budget_minutes": 12,
           "note": "the chaos reproduction of Node Memory 38",
           "run": ["many-rows"]
+        },
+        {
+          "id": "crowded-links",
+          "shard": 10,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of a client's confirmations and batches that a server forgot while it waited for memory; budget estimated before the first CI measurement",
+          "run": ["crowded-links"]
         },
         {
           "id": "inferencer-errors",

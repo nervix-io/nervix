@@ -1471,6 +1471,77 @@ records that arrive after it. The failure comes before any route, so it goes to 
 only the arriving record's side set; a failure they do not handle is reported and the record is not
 acknowledged.
 
+### Held Records And Recovery
+
+A correlator saves copies of the records it holds, so a pair can still form after the loss of the
+server that held one of its records. For example, an order of `acme` and an order of `beta` wait for
+their payments when their server is lost. With `RUNTIME_STATE_REPLICA_COUNT` of at least 1, another
+server has a copy and continues with both orders. Each payment pairs with its order when it arrives,
+and an order whose payment never comes gets its `ON CORRELATION TIMEOUT` action. The default is no
+replica: another server that takes over then starts without the orders, while a single server that
+crashed and runs again continues from the copy on its own disk.
+
+Each branch saves its own copy, and only when what it holds changed. A replica is at most about one
+[`--runtime-state-publication-interval`](node-settings.md#data-plane-runtime-policy-and-capacity)
+behind, one second by default. The server that runs the branch writes the copy to its own disk
+before a replica takes it, and otherwise once every
+[`RUNTIME_STATE_SNAPSHOT_INTERVAL`](sizing.md#membership-and-replication). A copy holds every
+waiting record of both sides, its place in the arrival order, the time it arrived, its key and the
+materialized values it read on arrival. `MATCH EARLIEST` and `MATCH LATEST` therefore choose the
+partner they would have chosen, `MAX TIME` still counts from the original arrival, and a pair's
+output reads the values the record saw then. A record whose time ran out while no server ran its
+branch gets its timeout action as soon as the branch continues. A domain can start again at an
+earlier time than the one it stopped at. A record that arrived later than that counts as arrived at
+the start, so it never waits longer than `MAX TIME` from there.
+
+What becomes of the records depends on how their branch stopped running:
+
+| What happens | The records the correlator holds |
+| --- | --- |
+| The server is lost and a replica takes over | Continue from the newest copy that survives |
+| The server is lost and no other server has a copy | Are lost unless their source sends them again. `SHOW CLUSTER STATUS` names the reset, as [When The Former Owner Is Gone](shutdown.md#when-the-former-owner-is-gone) describes |
+| The server crashes and runs the correlator again | Continue from the newest copy on its disk |
+| `STOP ENFORCE AFTER` ends the domain at once, and `START` follows | Continue from the last copy taken before the stop, although the stop reported them as cut |
+| `STOP`, an orderly restart, `RELOCATE`, `DRAIN NODE`, or an `ALTER` that replaces the correlator | Are cut. Their source learns that they were not processed and sends them again; a `MODE NO ACK` source loses them. The copy is emptied too, so no record comes back beside the one its source sends again |
+| `ALTER PARAMETRIZER ... SET PARTITIONS`, or a backup that pauses the domain | Hold the operation up until each has paired or timed out. An operation that reaches its own limit first fails, and the records keep waiting |
+| The branch expires or is evicted | End with the branch, and the copy with them |
+
+[Graceful Lifecycle 06](https://app.clickup.com/t/86bd1jt22) will let a planned operation and a
+backup carry the held records instead of cutting them or waiting for them.
+
+A branch continues only while it still exists. Its parametrizer's partition keeps the list of
+branches, and that list reaches a replica apart from the copies of their records. A branch that
+continues from a copy therefore delivers nothing, neither a pair nor a timed-out record, until its
+server has found it in that list. A branch the list does not name [has ended](#deduplicator), and
+the records in its copy are dropped. For example, `beta` was evicted just before its server was
+lost, and a replica still holds a copy with an order of `beta`. That order gets no timeout action,
+and the next record of `beta` starts a new branch that holds nothing.
+
+A restore that continues any branch with waiting records reports it once at `info`:
+`correlator branches continued with the waiting records of their last copies; a record a branch took in after its copy is lost unless its source sends it again`,
+with the `domain`, the `correlator` and the number of `branches`. Branches that ended because the
+list does not name them are reported the same way:
+`correlator branches ended because their parametrizer's list of branches does not name them; every waiting record their copies held is lost`.
+No branch key appears.
+
+A copy describes the moment it was taken, and a lost server cannot say what it did afterwards:
+
+- A record that arrived after the copy is lost, unless its source sends it again.
+- A record that the copy holds and that its source also sends again waits twice, so it can match
+  twice.
+- A pair that formed after the copy can form again, when its other record is sent again. Otherwise
+  the record the copy still holds waits on and gets its timeout action, although it was paired.
+- A timeout action that ran after the copy runs again.
+
+A copy is written in sections of at most 8 MiB, and the row, the key and the observed materialized
+values of one record must each fit a section. While a branch holds a record that does not fit, the
+branch keeps working, its older copy stays as it is, and the server warns that it could not save the
+branch.
+
+The [correlator state qualification
+ledger](https://github.com/nervix-io/nervix/blob/main/tests/correlator-state-qualification-ledger.md)
+names the executable evidence for each of these guarantees.
+
 ### Inspect Pending Records
 
 ```plexus
@@ -1497,11 +1568,10 @@ alive, so the byte count is the logical Arrow bytes of the batches the held reco
 batch counted once however many of its records are pending.
 
 `DESCRIBE CORRELATOR` reports the same `branches:`, `rows:` and `state bytes:` lines as
-`DESCRIBE REORDERER`, counting the records of both sides. It also reports `persistent state: false`
-and `replicated state: false`: the records a correlator holds live only in its running branch tasks.
-No snapshot saves them and no replica copies them, so they are lost with their owner node, and a
-node's shutdown cuts them, as [Saving What The Node
-Holds](shutdown.md#saving-what-the-node-holds) describes.
+`DESCRIBE REORDERER`, counting the records of both sides. It reports `persistent state: true` and
+`replicated state: true`, because [each branch saves a copy of the records it
+holds](#held-records-and-recovery). Both statements read the running branch tasks and never a copy,
+so a stopped correlator reports every count as unavailable, as a stopped reorderer does.
 
 ## Reingestor
 

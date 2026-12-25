@@ -142,14 +142,17 @@ fn executor(relay: ByteUnit, piece: ByteUnit, chunk: ByteUnit) -> Executor {
 /// A lookup file, removed with the test.
 struct LookupFile {
     directory: TempDir,
-    path: PathBuf,
+    content: ResourceContentFile,
 }
 
 fn lookup_file(contents: &[u8]) -> LookupFile {
     let directory = tempdir().expect("a temporary directory for the lookup file");
     let path = directory.path().join("zip_codes");
     std::fs::write(&path, contents).expect("the lookup file is written");
-    LookupFile { directory, path }
+    LookupFile {
+        directory,
+        content: ResourceContentFile::unowned(path),
+    }
 }
 
 /// What reading a lookup file produced: its entries' cities by zip, in key order.
@@ -167,12 +170,16 @@ async fn load(
     let reading = LookupFileReading {
         executor,
         lookup: &lookup,
-        path: &file.path,
+        content: &file.content,
         codec,
         set_messages,
         chunk_bytes: executor.limits().bulk_chunk_bytes.as_u64().arch_into(),
     };
-    let opened = File::open(&file.path).await.expect("the lookup file opens");
+    let opened = file
+        .content
+        .open_async()
+        .await
+        .expect("the lookup file opens");
     let entries = match codec.piece_format() {
         Some(format) => reading.read_values(opened, format).await?,
         None => reading.read_lines(opened).await?,
@@ -595,7 +602,7 @@ async fn a_long_lookup_line_counts_its_reservation_until_it_is_released() {
     let reading = LookupFileReading {
         executor: &executor,
         lookup: &lookup,
-        path: &file.path,
+        content: &file.content,
         codec: &codec,
         set_messages: 1,
         chunk_bytes: 256,
@@ -835,12 +842,16 @@ async fn read_raw_lines(executor: &Executor, file: &LookupFile) -> Vec<Vec<u8>> 
     let reading = LookupFileReading {
         executor,
         lookup: &lookup,
-        path: &file.path,
+        content: &file.content,
         codec: &codec,
         set_messages: 1024,
         chunk_bytes,
     };
-    let opened = File::open(&file.path).await.expect("the lookup file opens");
+    let opened = file
+        .content
+        .open_async()
+        .await
+        .expect("the lookup file opens");
     let mut lines = LookupLines::new(opened, chunk_bytes);
     let mut read = Vec::new();
     loop {

@@ -71,6 +71,7 @@ fn every_kind_keeps_exactly_its_replicated_states() {
                 BTreeSet::from([OwnershipStateComponent::WindowProcessor])
             }
             ModelKind::Inferencer => BTreeSet::from([OwnershipStateComponent::Inferencer]),
+            ModelKind::Correlator => BTreeSet::from([OwnershipStateComponent::CorrelatorRecords]),
             ModelKind::Reorderer => BTreeSet::from([OwnershipStateComponent::ReordererRows]),
             ModelKind::Relay => BTreeSet::from([OwnershipStateComponent::MaterializedRelay]),
             ModelKind::Ingestor => BTreeSet::from([OwnershipStateComponent::KafkaOffsets]),
@@ -88,7 +89,6 @@ fn every_kind_keeps_exactly_its_replicated_states() {
             | ModelKind::Reingestor
             | ModelKind::Lookup
             | ModelKind::Junction
-            | ModelKind::Correlator
             | ModelKind::Emitter
             | ModelKind::Placement
             | ModelKind::Udf => BTreeSet::new(),
@@ -111,10 +111,6 @@ fn the_states_held_without_a_replica_are_exactly_the_known_gaps() {
         gaps,
         [
             (
-                OwnershipStateComponent::CorrelatorRecords,
-                "https://app.clickup.com/t/1k5v1m77hfz"
-            ),
-            (
                 OwnershipStateComponent::RequiredWaitMessages,
                 "https://app.clickup.com/t/86bd1jt5r"
             ),
@@ -134,8 +130,11 @@ fn the_states_held_without_a_replica_are_exactly_the_known_gaps() {
     );
 }
 
-/// Branch metrics start afresh in a restored entity, and a reorderer's rows are left out until
-/// Graceful Lifecycle 05 archives them with their acknowledgements.
+/// Every state replicas keep has its archive section, but three: branch metrics, which a restored
+/// entity starts afresh, and the rows a reorderer holds and the records a correlator holds, which
+/// Graceful Lifecycle 05 (<https://app.clickup.com/t/86bd1jrzn>) and 06
+/// (<https://app.clickup.com/t/86bd1jt22>) archive with their acknowledgements. A replicated state
+/// added without its section fails here.
 #[test]
 fn a_backup_archives_every_replicated_state_but_branch_metrics_and_held_rows() {
     let mut archived = BTreeSet::new();

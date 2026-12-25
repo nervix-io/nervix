@@ -255,8 +255,9 @@ A stopped domain keeps its placement but runs no unit. A materialized relay read
 reads the stored state without starting the domain, and its origin reports the `stored` stage. The
 rows a reorderer or correlator holds are read only from their running branch tasks, so a read of a
 stopped one is refused as `owner_unavailable`, and its `DESCRIBE` reports every count of every unit
-as unavailable for the same reason. That includes a reorderer whose stop was enforced: the rows of
-its last snapshot show again once `START` runs its branches.
+as unavailable for the same reason. That includes a reorderer or correlator whose stop was enforced:
+what its last snapshot holds shows again once `START` runs its branches. No read opens the copies
+those branches save for a recovery.
 
 ## The Envelope
 

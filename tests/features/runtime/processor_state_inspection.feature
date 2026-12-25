@@ -456,10 +456,12 @@ Feature: Bounded typed reorderer and correlator state inspection
       """
       DESCRIBE CORRELATOR settle_notifications;
       """
+    # Its branches save copies of the records they hold, for a recovery. The counts are still those
+    # of the running branches, which a stopped domain has none of.
     Then the last command output contains
       """
-      persistent state: false
-      replicated state: false
+      persistent state: true
+      replicated state: true
       error arms: none
       outputs: 1
       output 0: into=settled construction=present parametrized_by=NODE-WIDE flush=IMMEDIATE

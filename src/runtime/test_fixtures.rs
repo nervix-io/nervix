@@ -901,6 +901,19 @@ pub(super) fn unpaced_domain_state(raw: &str) -> DomainState {
     }
 }
 
+/// The clock of a running domain no runtime knows, held at `now`.
+pub(super) fn held_domain_clock(now: Timestamp) -> super::DomainClock {
+    let clock = super::domain_clock::DomainClockLifecycle::new(domain("held_clock"));
+    clock.synchronize(
+        &unpaced_domain_state("held_clock"),
+        &super::test_domain_clock_authority(),
+    );
+    clock.hold(now);
+    clock
+        .bind()
+        .assured("the clock was installed for a running domain")
+}
+
 pub(super) fn install_unpaced_test_domain(runtime: &super::Runtime, domain: &DomainName) {
     runtime.sync_domains(&BTreeMap::from([(
         domain.clone(),
@@ -1981,6 +1994,29 @@ pub(super) fn test_event_relays(relays: &[&str]) -> Vec<NodeSchedule> {
     nodes
 }
 
+/// The parametrizer `by_tenant` with the schema of its one text field, as a schedule carries them.
+pub(super) fn tenant_parametrizer() -> Vec<NodeSchedule> {
+    let key_schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
+        labels: Default::default(),
+        name: named("tenant_key"),
+        fields: vec![nervix_models::SchemaField {
+            name: named("tenant"),
+            ty: ParseAsType::String,
+            optional: false,
+            sensitive: false,
+        }],
+    });
+    let parametrizer = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
+        labels: Default::default(),
+        name: named("by_tenant"),
+        schema: named("tenant_key"),
+        ttl: "5m".to_string(),
+        partitions: nervix_models::ParametrizerPartitions::ONE,
+        max_branches: nonzero_ext::nonzero!(1024u64),
+    });
+    vec![scheduled_model(key_schema), scheduled_model(parametrizer)]
+}
+
 pub(super) fn install_test_domain_execution(
     runtime: &Runtime,
     domain: &DomainName,
@@ -2126,28 +2162,10 @@ impl FreezingMove {
 /// Schedules the parametrizer `by_tenant` in `domain`, through which a node finds the partition
 /// that decides about a key's branch.
 pub(super) fn schedule_parametrizer(runtime: &Runtime, domain: &DomainName) {
-    let key_schema = nervix_models::Model::Schema(nervix_models::CreateSchema {
-        labels: Default::default(),
-        name: named("tenant_key"),
-        fields: vec![nervix_models::SchemaField {
-            name: named("tenant"),
-            ty: ParseAsType::String,
-            optional: false,
-            sensitive: false,
-        }],
-    });
-    let parametrizer = nervix_models::Model::Parametrizer(nervix_models::CreateParametrizer {
-        labels: Default::default(),
-        name: named("by_tenant"),
-        schema: named("tenant_key"),
-        ttl: "5m".to_string(),
-        partitions: nervix_models::ParametrizerPartitions::ONE,
-        max_branches: nonzero_ext::nonzero!(1024u64),
-    });
     install_test_domain_execution(
         runtime,
         domain,
-        vec![scheduled_model(key_schema), scheduled_model(parametrizer)],
+        tenant_parametrizer(),
         DomainRoutingSnapshot::default(),
     );
 }

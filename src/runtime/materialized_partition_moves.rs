@@ -32,8 +32,8 @@ use meticulous::ResultExt as _;
 use nervix_branches::ClaimOrigin;
 use nervix_execution::MemoryClass;
 use nervix_interconnect::{
-    PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, ReleasedKey, ReleasedRow,
-    RemoteOperationFailure, RemoteOperationSubject,
+    PartitionCatalogKey, PartitionClaimOutcome, PartitionClaimSubject, PartitionReleaseTime,
+    ReleasedKey, ReleasedRow, RemoteOperationFailure, RemoteOperationSubject,
 };
 use nervix_models::{
     DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, NodeRef, PartitionEpochNumber, Unit,
@@ -1197,7 +1197,10 @@ impl Runtime {
             .fault_injection
             .hold_partition_takeover_if_armed(&subject.domain, &subject.entity)
             .await;
-        let (released, start) = match self.request_partition_release(subject, key).await? {
+        let (released, start) = match self
+            .request_partition_release(subject, key, PartitionReleaseTime::WorkFinished)
+            .await?
+        {
             PartitionClaimOutcome::NotHeld => return Ok(None),
             PartitionClaimOutcome::Released {
                 key: ReleasedKey::Row(released),

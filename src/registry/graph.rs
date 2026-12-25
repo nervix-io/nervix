@@ -25,15 +25,16 @@ use nervix_dataflow_graph::{
 #[cfg(test)]
 use nervix_models::NodeSchedule;
 use nervix_models::{
-    BranchCoverage, ConnectorKind, CreateSchema, DomainName, DomainSchedule, ImpactEdgeKind,
-    ImpactNodeCoverage, IngestorInput, Model, ModelIndex, ModelKind, ModelName, NodeRef,
-    ParametrizerName, ParseAsType, RelayName, ResolvedParametrization, ScheduledDomain,
-    SchemaField, SchemaFingerprint,
+    BranchCoverage, ConnectorKind, CorrelationKey, CorrelatorMatchPolicy, CreateSchema, DomainName,
+    DomainSchedule, ImpactEdgeKind, ImpactNodeCoverage, IngestorInput, Model, ModelIndex,
+    ModelKind, ModelName, NodeRef, ParametrizerName, ParseAsType, RelayName,
+    ResolvedParametrization, ScheduledDomain, SchemaField, SchemaFingerprint,
 };
 use nervix_primitives::sync::Arc;
 use petgraph::{
     Direction, algo::is_cyclic_directed, graph::DiGraph, prelude::NodeIndex, visit::EdgeRef,
 };
+use serde::Serialize;
 
 use crate::registry::{
     domain_state::DomainState,
@@ -143,7 +144,8 @@ impl ActiveGraph {
     /// The parametrizers at least one of whose entities keeps durable state per key: a
     /// deduplicator, window or WASM processor or an inferencer that declares state under it, or a
     /// materialized relay it parametrizes. Only such a parametrizer has keys to move between units
-    /// when its partition count changes.
+    /// when its partition count changes. A correlator is none of them: a count change waits until
+    /// it holds no record.
     pub(in crate::registry) fn parametrizers_with_keyed_state(
         &self,
     ) -> std::collections::BTreeSet<ParametrizerName> {
@@ -448,6 +450,19 @@ impl ActiveGraph {
             encoded: Vec<u8>,
         }
 
+        /// What gives a correlator's waiting records their meaning: the side each of them waits
+        /// on, the key it waits under, how it is chosen, and the materialized relays whose values
+        /// it observed when it arrived. The maximum time and the timeout actions apply to a record
+        /// whenever its time is up, so a saved record keeps its meaning under others.
+        #[derive(Serialize)]
+        struct WaitingRecords<'a> {
+            left: &'a [RelayName],
+            right: &'a [RelayName],
+            key: &'a CorrelationKey,
+            match_policy: CorrelatorMatchPolicy,
+            observed: Vec<&'a RelayName>,
+        }
+
         let model = self
             .graph
             .node_weight(index)
@@ -463,6 +478,24 @@ impl ActiveGraph {
                 serde_json::to_vec(&deduplicator.deduplicate_on)
                     .assured("processor keys are plain serde structures with string keys"),
             )),
+            Some(Model::Correlator(correlator)) => {
+                let records = WaitingRecords {
+                    left: &correlator.left.from,
+                    right: &correlator.right.from,
+                    key: &correlator.correlate_by,
+                    match_policy: correlator.match_policy,
+                    observed: correlator
+                        .materialized_state
+                        .iter()
+                        .map(|dependency| &dependency.relay)
+                        .collect(),
+                };
+                Some((
+                    b"nervix/correlator-state/records".as_slice(),
+                    serde_json::to_vec(&records)
+                        .assured("correlator keys are plain serde structures with string keys"),
+                ))
+            }
             Some(Model::Reorderer(reorderer)) => Some((
                 b"nervix/reorderer-state/order".as_slice(),
                 serde_json::to_vec(&reorderer.order_by)
@@ -1459,6 +1492,93 @@ mod tests {
         }
 
         assert_ne!(fingerprint(10), fingerprint(12));
+    }
+
+    /// A record a correlator saved keeps its meaning only while its side, its key, the way it is
+    /// chosen and the materialized relays it observed stay what they were. Both sides here read one
+    /// schema, so nothing but the definition tells one side's records from the other's.
+    #[test]
+    fn a_correlators_state_fingerprint_binds_what_gives_its_waiting_records_their_meaning() {
+        fn fingerprint(
+            change: impl FnOnce(&mut nervix_models::CreateCorrelator),
+        ) -> SchemaFingerprint {
+            let registry = Registry::new();
+            let domain = DomainName::parse("default").expect("valid domain");
+            let Model::Correlator(mut correlator) = unparametrized_correlator(
+                "match_events",
+                "left_events",
+                "right_events",
+                "matched_events",
+            ) else {
+                unreachable!("the fixture constructs a correlator");
+            };
+            change(&mut correlator);
+            registry
+                .apply_batch(
+                    &domain,
+                    vec![
+                        schema("event_schema"),
+                        explicitly_unparametrized_relay("left_events", "event_schema"),
+                        explicitly_unparametrized_relay("right_events", "event_schema"),
+                        explicitly_unparametrized_relay("matched_events", "event_schema"),
+                        observed_relay("profiles"),
+                        observed_relay("discounts"),
+                        Model::Correlator(correlator),
+                    ],
+                )
+                .expect("correlator graph should validate");
+            let graph = registry.active_graph(&domain).expect("graph should exist");
+            let node = NodeRef::new(ModelKind::Correlator, named::<ModelName>("match_events"));
+            let index = graph.indices[&node];
+            graph.schema_fingerprint_for_index(index)
+        }
+        fn observed_relay(name: &str) -> Model {
+            let Model::Relay(mut relay) = explicitly_unparametrized_relay(name, "event_schema")
+            else {
+                unreachable!("the relay fixture constructs a relay");
+            };
+            relay.materialized_state = Some(MaterializedRelayState::LastByTimestamp);
+            Model::Relay(relay)
+        }
+        fn observes(relay: &str) -> Vec<MaterializedStateDependency> {
+            vec![MaterializedStateDependency {
+                relay: named(relay),
+                policy: MaterializedStatePolicy::RequiredSkip,
+            }]
+        }
+
+        let declared = fingerprint(|_| {});
+        let redefined = [
+            fingerprint(|correlator| std::mem::swap(&mut correlator.left, &mut correlator.right)),
+            fingerprint(|correlator| {
+                let lowered =
+                    nervix_plexus::parse_route_construction("SET value = lower(left.value)")
+                        .expect("the key construction must parse");
+                correlator.correlate_by.left.inherit = None;
+                correlator.correlate_by.left.assignments = lowered.assignments;
+            }),
+            fingerprint(|correlator| {
+                correlator.match_policy = CorrelatorMatchPolicy::Latest;
+            }),
+            fingerprint(|correlator| correlator.materialized_state = observes("profiles")),
+            fingerprint(|correlator| correlator.materialized_state = observes("discounts")),
+        ];
+        let distinct = redefined.iter().copied().collect::<HashSet<_>>();
+        assert_eq!(distinct.len(), redefined.len());
+        assert!(!distinct.contains(&declared));
+
+        // A record's time and what happens once it is up are read when they apply, so a saved
+        // record keeps its meaning under others.
+        assert_eq!(
+            declared,
+            fingerprint(|correlator| {
+                correlator.max_time = "1h".to_string();
+                correlator.timeout_policy = CorrelationTimeoutPolicy {
+                    left: CorrelationTimeoutAction::Drop,
+                    right: CorrelationTimeoutAction::Drop,
+                };
+            })
+        );
     }
 
     /// The rows a reorderer saved carry the keys its ordering gave them, so another construction of

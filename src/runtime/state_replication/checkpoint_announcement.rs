@@ -310,7 +310,8 @@ impl Runtime {
                 }
                 None => false,
             },
-            RuntimeStateKind::Deduplicator
+            RuntimeStateKind::Correlator
+            | RuntimeStateKind::Deduplicator
             | RuntimeStateKind::WasmProcessor
             | RuntimeStateKind::WindowProcessor
             | RuntimeStateKind::Inferencer
@@ -335,9 +336,7 @@ impl Runtime {
             RuntimeStateKind::BranchAggregated => {
                 self.take_branch_aggregated_offer(&placement, offered)
             }
-            RuntimeStateKind::Correlator
-            | RuntimeStateKind::KafkaOffset
-            | RuntimeStateKind::MaterializedRelay => {
+            RuntimeStateKind::KafkaOffset | RuntimeStateKind::MaterializedRelay => {
                 let mut taken = false;
                 self.with_placement_replication(&placement, |replication| {
                     replication.announced();

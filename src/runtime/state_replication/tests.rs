@@ -2256,11 +2256,16 @@ async fn forced_recovery_reads_a_durable_lifecycle_before_the_replica_task_loads
 /// The owner lists the branch checkpoints of the branch states it owns for an entity, and answers
 /// that it holds none for an entity whose branch state it never held.
 #[rstest::rstest]
+#[case::correlator(ModelKind::Correlator)]
 #[case::deduplicator(ModelKind::Deduplicator)]
 #[case::window(ModelKind::WindowProcessor)]
-fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: ModelKind) {
+#[nervix_primitives::test]
+async fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: ModelKind) {
     let runtime = Runtime::default();
     let state_kind = match kind {
+        ModelKind::Correlator => RuntimeState::Correlator {
+            schema: unchanged_schema_fingerprint(),
+        },
         ModelKind::Deduplicator => RuntimeState::Deduplicator {
             schema: unchanged_schema_fingerprint(),
         },
@@ -2285,6 +2290,13 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
     let acme = string_branch_key("tenant", "acme");
     let placement = owned_placement(state_kind, kind, "orders", acme.clone());
     let state = match kind {
+        ModelKind::Correlator => PublishedBranchState::Correlator(
+            runtime
+                .replicated_correlator_state(placement)
+                .await
+                .expect("correlator state should initialize")
+                .state,
+        ),
         ModelKind::Deduplicator => PublishedBranchState::Deduplicator(
             runtime
                 .replicated_deduplicator_state(placement)
@@ -2316,7 +2328,11 @@ fn an_owner_lists_the_branch_checkpoints_of_the_states_it_owns(#[case] kind: Mod
         PublishedBranchState::Inferencer(_)
         | PublishedBranchState::Reorderer(_)
         | PublishedBranchState::WasmProcessor(_) => {
-            unreachable!("this fixture constructs deduplicator and window publications")
+            unreachable!("no case of this test selects an inferencer, a reorderer or a guest")
+        }
+        PublishedBranchState::Correlator(state) => {
+            state.publish(None);
+            state.generations.load().revision
         }
         PublishedBranchState::Deduplicator(state) => {
             let mut keyspace = ReplicatedDeduplicatorState::keyspace(state, 1);

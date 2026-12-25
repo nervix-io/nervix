@@ -900,6 +900,8 @@ pub(crate) enum RuntimePersistenceError {
     WindowSnapshot,
     #[error("failed to seal or restore an inferencer snapshot")]
     InferencerSnapshot,
+    #[error("failed to seal or restore a correlator's waiting records")]
+    CorrelatorSnapshot,
     #[error("failed to seal or restore the rows a reorderer holds")]
     ReordererSnapshot,
     #[error("deduplicator snapshot has an invalid format header")]

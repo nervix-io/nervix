@@ -5,16 +5,17 @@
 //! - **Owns.** The reads and the writes that stand in for a handoff of one unit's state, which
 //!   placements they cover, and the writes that stand in for a unit this node would take over.
 //! - **Depends on.** The placements a handoff of the unit carries, the checkpoints this node's store
-//!   selects for them, and which reorderer branches it runs.
+//!   selects for them, and which reorderer and correlator branches it
+//!   runs.
 //! - **Must not know.** Who asks, how long the writes may take, or what follows from them.
 //!
 //! A handoff captures a paused unit and copies what it captured. A running unit has no such capture,
 //! so this copies the checkpoints the unit saved last. They cost what the captured ones would: the
 //! same placements, read from the same store and written to one like it.
 //!
-//! A reorderer is the exception. A branch of it gives the rows it holds back to their sources as the
-//! handoff pauses it, and hands over that it holds none. So a copy writes that for each such branch
-//! this node runs, and leaves the rows the branch saved alone.
+//! A reorderer and a correlator are the exception. A branch of them gives the rows it holds back to
+//! their sources as the handoff pauses it, and hands over that it holds none. So a copy writes that
+//! for each such branch this node runs, and leaves the rows the branch saved alone.
 //!
 //! What a handoff takes on a slow disk is mostly the number of its writes, because it waits until
 //! each one is on stable storage. It writes a share of every checkpoint for every unit that takes
@@ -274,8 +275,8 @@ impl Runtime {
     /// Reads the checkpoints this node's store selects for `placements`, one after another, and
     /// writes `share` of each. State of the whole unit that was never saved is handed over as empty
     /// state, so it is written as that. State of a branch that was never saved costs only the look:
-    /// there is no such state without its branch. A reorderer branch this node runs hands over that
-    /// it holds no rows, whatever it saved, so that is written for it.
+    /// there is no such state without its branch. A reorderer or correlator branch this node
+    /// runs hands over that it holds no rows, whatever it saved, so that is written for it.
     async fn copy_checkpoints(
         &self,
         store: &Arc<RuntimeStateStore>,
@@ -288,11 +289,11 @@ impl Runtime {
                 .fault_injection
                 .delay_ownership_handoff_checkpoint_read_if_armed(&placement.domain)
                 .await;
-            if self.routed_reorderer_state(placement).is_some() {
-                let no_rows =
-                    ReplicatedReordererState::empty_snapshot(placement, &self.inner.executor)
-                        .await
-                        .change_context(OwnershipHandoffError::Persistence)?;
+            if let Some(held) = self.routed_held_rows(placement) {
+                let no_rows = held
+                    .empty_checkpoint(&self.inner.executor)
+                    .await
+                    .change_context(OwnershipHandoffError::Persistence)?;
                 self.write_and_let_go(store, placement, no_rows).await?;
                 continue;
             }

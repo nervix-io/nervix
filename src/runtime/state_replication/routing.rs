@@ -313,6 +313,7 @@ pub(in crate::runtime) struct StateReplicationRoute {
 pub(in crate::runtime) enum ReplicatedState {
     BranchAggregated(Arc<ReplicatedBranchAggregatedState>),
     BranchLru(Arc<ReplicatedBranchLifecycle>),
+    Correlator(Arc<ReplicatedCorrelatorState>),
     Deduplicator(Arc<ReplicatedDeduplicatorState>),
     Inferencer(Arc<ReplicatedInferencerState>),
     KafkaOffset(Arc<ReplicatedKafkaOffsetState>),
@@ -327,6 +328,7 @@ impl ReplicatedState {
         match self {
             Self::BranchAggregated(state) => state.replication(),
             Self::BranchLru(state) => state.replication(),
+            Self::Correlator(state) => state.replication(),
             Self::Deduplicator(state) => state.replication(),
             Self::Inferencer(state) => state.replication(),
             Self::KafkaOffset(state) => state.replication(),
@@ -571,6 +573,19 @@ impl StateReplicationRouting {
         let current = route.current_state()?;
         match current.as_ref() {
             ReplicatedState::Inferencer(state) => Some(Arc::clone(state)),
+            _ => None,
+        }
+    }
+
+    /// The waiting records `placement` names while its route currently holds them.
+    pub(in crate::runtime) fn correlator(
+        &self,
+        placement: &RuntimeStatePlacement,
+    ) -> Option<Arc<ReplicatedCorrelatorState>> {
+        let route = self.resolve(placement)?;
+        let current = route.current_state()?;
+        match current.as_ref() {
+            ReplicatedState::Correlator(state) => Some(Arc::clone(state)),
             _ => None,
         }
     }
@@ -862,7 +877,8 @@ impl StateReplicationRouting {
                 &placement.domain == domain
                     && matches!(
                         placement.state,
-                        RuntimeState::Deduplicator { .. }
+                        RuntimeState::Correlator { .. }
+                            | RuntimeState::Deduplicator { .. }
                             | RuntimeState::Inferencer { .. }
                             | RuntimeState::MaterializedRelay { .. }
                             | RuntimeState::Reorderer { .. }
@@ -921,6 +937,20 @@ impl StateReplicationRouting {
     pub(in crate::runtime) fn retire_inferencer(&self, expected: &Arc<ReplicatedInferencerState>) {
         self.retire_exact(&expected.placement, |state| {
             matches!(state, ReplicatedState::Inferencer(current) if Arc::ptr_eq(current, expected))
+        });
+    }
+
+    /// As [`Self::retire_inferencer`], for a correlator branch's waiting records.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "exact branch eviction ends only its retained waiting records"
+        )
+    )]
+    pub(in crate::runtime) fn retire_correlator(&self, expected: &Arc<ReplicatedCorrelatorState>) {
+        self.retire_exact(&expected.placement, |state| {
+            matches!(state, ReplicatedState::Correlator(current) if Arc::ptr_eq(current, expected))
         });
     }
 

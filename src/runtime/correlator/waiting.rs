@@ -20,13 +20,12 @@ use std::collections::hash_map::Entry;
 use super::*;
 use crate::{runtime::state_memory::slots, std_collection_memory};
 
-/// The records waiting on one side of a branch under one key, in the order they arrived, and the
-/// charge of that key while they wait.
+/// The records waiting on one side of a branch under one key, in the order they arrived, and what
+/// that key occupies.
 #[derive(Debug)]
 struct KeyGroup {
     records: Vec<CorrelatorPendingMessage>,
     key_bytes: u64,
-    _memory: Option<nervix_execution::HeldBytes>,
 }
 
 /// The records waiting on one side of a correlator branch, by the key each waits under. The
@@ -38,7 +37,7 @@ pub(super) struct WaitingSide {
     records: usize,
     /// The slots of every group's list, which the side's storage measure counts.
     record_slots: usize,
-    /// The bytes the keys of this side's groups are charged with.
+    /// The bytes the keys of this side's groups occupy.
     key_bytes: u64,
     /// The arrival number the next record to wait takes.
     next_arrival: u64,
@@ -65,7 +64,7 @@ impl WaitingSide {
         self.key_bytes = self
             .key_bytes
             .checked_sub(group.key_bytes)
-            .verified("a side counts the charge of every key it holds");
+            .verified("a side counts the bytes of every key it holds");
     }
 
     /// Every waiting record, in the order they arrived.
@@ -124,6 +123,36 @@ impl WaitingSide {
         self.record_slots = 0;
         self.key_bytes = 0;
         records
+    }
+}
+
+impl CorrelatorSideInputs {
+    /// What the captured values occupy, however many records share them.
+    pub(in crate::runtime) fn allocation_bytes(&self) -> u64 {
+        Self::shared_bytes(&self.values)
+    }
+
+    /// What `values` occupy once shared: the shared header, the table, and every name and value on
+    /// the heap.
+    fn shared_bytes(values: &HashMap<String, RuntimeValue>) -> u64 {
+        let header = std_collection_memory::shared_allocation_bytes::<Self>()
+            .assured("an arrival's shared input header fits in memory");
+        let table =
+            std_collection_memory::hash_set_bytes::<(String, RuntimeValue)>(values.capacity())
+                .assured("an arrival's materialized field table fits in memory");
+        let mut bytes = slots::<u8>(header)
+            .checked_add(table)
+            .assured("an arrival's materialized field table fits in memory");
+        for (name, value) in values {
+            let value_bytes = value
+                .heap_bytes()
+                .assured("a materialized field value fits in memory");
+            bytes = bytes
+                .checked_add(slots::<u8>(name.capacity()))
+                .and_then(|bytes| bytes.checked_add(value_bytes))
+                .assured("the values an arrival observed fit in memory");
+        }
+        bytes
     }
 }
 
@@ -194,7 +223,7 @@ impl CorrelatorBranchState {
         self.waiting_input_bytes
     }
 
-    /// The bytes of the keys the waiting records wait under, each distinct key counted once.
+    /// The bytes of the keys the waiting records wait under, each side's distinct keys counted once.
     pub(in crate::runtime) fn retained_key_bytes(&self) -> u64 {
         self.left
             .key_bytes
@@ -211,25 +240,18 @@ impl CorrelatorBranchState {
         let memory = if let Some(line) = &self.line
             && values.capacity() != 0
         {
-            let header = std_collection_memory::shared_allocation_bytes::<CorrelatorSideInputs>()
-                .assured("an arrival's shared input header fits in memory");
-            let table =
-                std_collection_memory::hash_set_bytes::<(String, RuntimeValue)>(values.capacity())
-                    .assured("an arrival's materialized field table fits in memory");
-            let bytes = values
-                .iter()
-                .fold(slots::<u8>(header) + table, |bytes, (name, value)| {
-                    bytes
-                        + slots::<u8>(name.capacity())
-                        + value
-                            .heap_bytes()
-                            .assured("a materialized field value fits in memory")
-                });
-            Some(line.hold(bytes))
+            Some(line.hold(CorrelatorSideInputs::shared_bytes(&values)))
         } else {
             None
         };
         Arc::new(CorrelatorSideInputs { values, memory })
+    }
+
+    /// Counts `key`, read from a saved copy, in this state's memory before its record waits.
+    pub(in crate::runtime) fn count_restored_key(&self, key: &CorrelationKeyValue) {
+        if let Some(line) = &self.line {
+            key.charge(line);
+        }
     }
 
     fn hold_inputs(&mut self, inputs: &Arc<CorrelatorSideInputs>) {
@@ -372,6 +394,7 @@ impl CorrelatorBranchState {
             row: pending.message.record.clone(),
             received_at: pending.received_at,
             key: key.clone(),
+            materialized_state: pending.materialized_state.clone(),
         }));
         match entry {
             Entry::Occupied(mut entry) => {
@@ -385,6 +408,9 @@ impl CorrelatorBranchState {
                     .assured("a side counts the slots of every group it holds");
             }
             Entry::Vacant(entry) => {
+                if let Some(line) = &line {
+                    key.charge(line);
+                }
                 let key_bytes = key.state_allocation_bytes();
                 waiting.key_bytes = waiting
                     .key_bytes
@@ -397,11 +423,7 @@ impl CorrelatorBranchState {
                     .record_slots
                     .checked_add(records.capacity())
                     .assured("a side counts the slots of every group it holds");
-                entry.insert(KeyGroup {
-                    records,
-                    key_bytes,
-                    _memory: line.as_ref().map(|line| line.hold(key_bytes)),
-                });
+                entry.insert(KeyGroup { records, key_bytes });
             }
         }
     }
