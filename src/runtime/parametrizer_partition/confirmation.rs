@@ -8,9 +8,9 @@
 //!
 //! - **Owns.** Which tables on this node an owner has to confirm for one unit or for one change of the
 //!   partition count, the question to the owner, which questions its answer or its complete table
-//!   covers, what a question that failed waits for before the next one, when whoever lists a
-//!   partition's branches may go by the table this node has, and whether the node is about to give a
-//!   table up.
+//!   covers, what a question that failed waits for before the next one, whether the owner was heard
+//!   from since somebody looked last, when whoever lists a partition's branches may go by the table
+//!   this node has, and whether the node is about to give a table up.
 //! - **Depends on.** The partition services and their views, the plan revisions this node installs
 //!   and typed interconnect requests.
 //! - **Must not know.** What a caller ends or keeps, branch keys, or how the owner brings its
@@ -209,6 +209,20 @@ impl TableConfirmation {
     }
 }
 
+/// What this node last heard from the owner of a partition.
+///
+/// An owner that begins sends its complete table to every node that follows it, whatever they had of
+/// the partition before. So as long as this stays the same, no other owner began, as far as this
+/// node can know.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct OwnersWord {
+    /// This node's service of the partition, which it installs anew for another owner and for each
+    /// one that begins here.
+    service: u64,
+    /// The last question of that service that the owner answered.
+    answered: u64,
+}
+
 /// A table that another node owns, and the first question whose answer is new enough for a unit
 /// that goes by it.
 struct FollowedTable {
@@ -325,6 +339,15 @@ impl FollowedTables {
 }
 
 impl ParametrizerPartitionService {
+    /// What this node last heard from the partition's owner, once it has a table of it.
+    pub(super) fn last_word(&self) -> Option<OwnersWord> {
+        self.followed_view()?;
+        Some(OwnersWord {
+            service: self.generation,
+            answered: *self.confirmation.confirmed.borrow(),
+        })
+    }
+
     /// The table by which this node lists the partition's branches, once it has the scheduled
     /// owner's and no unit here may run a branch that the table lacks.
     fn settled_view(&self) -> Option<StdArc<BranchTableView>> {
@@ -531,12 +554,7 @@ impl Runtime {
         let mut tables = Vec::new();
         let mut incomplete = false;
         for unit in transition.units() {
-            let subject = BranchPartitionSubject {
-                domain: domain.clone(),
-                parametrizer: transition.parametrizer.clone(),
-                unit,
-                epoch: transition.epoch,
-            };
+            let subject = transition.partition_of(domain, unit);
             let Some(service) = self.installed_service_of_epoch(&subject) else {
                 incomplete = true;
                 continue;

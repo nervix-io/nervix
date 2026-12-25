@@ -6,8 +6,10 @@
 //!   the key over; that a partition which starts again meanwhile keeps the key and still has it
 //!   forgotten, that neither partition of the key ends a branch then for want of room, and that a
 //!   key which cannot move yet keeps no other one from leaving; that a former partition which starts
-//!   again from an older copy forgets a key once more, and ends no key only because it was asked for
-//!   it; that the wait ends with the return of such a node; that it holds back nothing else, neither
+//!   again from an older copy forgets a key once more, that it is asked for that only once its owner
+//!   was heard from, that a key which ended meanwhile does not begin again, and that it ends no key
+//!   only because it was asked for it; that a former partition out of reach holds back only its own
+//!   keys; that the wait ends with the return of such a node; that it holds back nothing else, neither
 //!   a record nor a takeover, nor a key it has no state of, nor an older record that still arrives in
 //!   the former partition; that a node without state of the key holds nothing back; that the schedule
 //!   which replaces such a node names whom the partition waits for from then on; and that a key
@@ -24,13 +26,16 @@
 use std::num::NonZeroU64;
 
 use meticulous::{OptionExt as _, ResultExt as _};
-use nervix_interconnect::{BranchPublicationResponse, PartitionTransitionAnswer, Transport};
+use nervix_interconnect::{
+    BranchClaimRequest, BranchPublicationResponse, PartitionCatalogKey, PartitionCatalogShard,
+    PartitionTransitionAnswer, PartitionTransitionRequest, PartitionTransitionResponse, Transport,
+};
 use nervix_models::{
     CoordinationIdentity, MaterializedRelayState, Model, NodeEndpoint, NodeSchedule,
     ParametrizerPartitionEpoch, ScheduledDomain,
 };
 use nervix_primitives::{
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::timeout,
 };
 use nonzero_ext::nonzero;
@@ -39,9 +44,9 @@ use super::{
     follower_tests::{NO_MAINTENANCE_TICK, runtime_looking_every},
     tests::at,
     transition_tests::{
-        HANG_GUARD, KeyToMove, TestNode, direct, first_epoch, inherited, inherited_tenant,
-        let_others_wait, lifetimes_after, local, moved_tenants, scheduled, scheduled_with,
-        takes_the_table_of, tenant_relay,
+        HANG_GUARD, KeyToMove, TestNode, changed_epoch, direct, first_epoch, inherited,
+        inherited_tenant, lifetimes_after, local, moved_tenants, scheduled, scheduled_with,
+        takes_the_table_of, tenant_relay, with_partition_on,
     },
     *,
 };
@@ -84,6 +89,131 @@ impl OtherNode {
             name,
             transport,
             runs_graphs,
+        }
+    }
+}
+
+/// A former partition that another node runs. It answers what the new partition of its keys asks.
+#[derive(Clone)]
+struct FormerPartitionElsewhere {
+    key: BranchKey,
+    /// Whether the partition has the key's branch.
+    has_key: Arc<AtomicBool>,
+    /// How often another partition asked which of its keys this one has.
+    asked: Arc<AtomicUsize>,
+}
+
+impl FormerPartitionElsewhere {
+    /// The former partition of `key`, as `node` runs it. It does not have the key at first.
+    fn run_by(node: &OtherNode, key: &BranchKey) -> Self {
+        let partition = Self {
+            key: key.clone(),
+            has_key: Arc::new(AtomicBool::new(false)),
+            asked: Arc::new(AtomicUsize::new(0)),
+        };
+        node.transport
+            .register_handler::<BranchClaimRequest, _, _>({
+                let partition = partition.clone();
+                move |_context, BranchClaimRequest(request)| {
+                    let partition = partition.clone();
+                    async move {
+                        PartitionTransitionResponse {
+                            result: Ok(partition.answer(&request)),
+                        }
+                    }
+                }
+            })
+            .assured("the node hears claimants in this one place");
+        partition
+    }
+
+    fn answer(&self, request: &PartitionTransitionRequest) -> PartitionTransitionAnswer {
+        match request {
+            PartitionTransitionRequest::CatalogShard { .. } => {
+                self.asked.fetch_add(1, Ordering::SeqCst);
+                let mut keys = Vec::new();
+                if self.has_key.load(Ordering::SeqCst) {
+                    keys.push(PartitionCatalogKey::from(&self.key));
+                }
+                PartitionTransitionAnswer::CatalogShard(PartitionCatalogShard { keys, next: None })
+            }
+            PartitionTransitionRequest::Forget { .. } => {
+                self.has_key.store(false, Ordering::SeqCst);
+                PartitionTransitionAnswer::Forgotten
+            }
+            PartitionTransitionRequest::Release { .. } => {
+                assert!(
+                    !self.has_key.load(Ordering::SeqCst),
+                    "nobody takes the key over from here"
+                );
+                PartitionTransitionAnswer::Claim(PartitionClaimOutcome::NotHeld)
+            }
+            PartitionTransitionRequest::Locate { .. } => PartitionTransitionAnswer::Located(None),
+        }
+    }
+}
+
+/// A key that begins in partition 5 of the node under test while the change from four partitions to
+/// eight goes on. The key's former partition runs on another node, and does not have the key.
+struct KeyFormerlyElsewhere {
+    cluster: Cluster,
+    key: BranchKey,
+    /// The former partition as the second node runs it, which is its first owner.
+    former: FormerPartitionElsewhere,
+}
+
+impl KeyFormerlyElsewhere {
+    const HOLDER: Unit = Unit::partition(1);
+    const CLAIMANT: Unit = Unit::partition(5);
+
+    async fn start() -> Self {
+        let cluster = Cluster::start().await;
+        cluster.reaches(&[&cluster.second, &cluster.third]);
+        let (from, to) = (direct(4), direct(8));
+        let key = moved_tenants(from, Self::HOLDER, to, Self::CLAIMANT)
+            .next()
+            .assured("some tenant of ten thousand moves between the two partitions");
+        let former = FormerPartitionElsewhere::run_by(&cluster.second, &key);
+        let moved = Self {
+            cluster,
+            key,
+            former,
+        };
+        let node = &moved.cluster.node;
+        for epoch in [first_epoch(from), changed_epoch(from, to)] {
+            moved
+                .run_former_partition_on(&epoch, &moved.cluster.second)
+                .await;
+        }
+        node.activate().await;
+        moved.hear_of_former_partition(1, None).await;
+        node.place(&moved.key, at(1))
+            .await
+            .assured("a key that no partition has gets its place at once");
+        moved
+    }
+
+    /// Applies the schedule of `epoch` in which `owner` runs the former partition.
+    async fn run_former_partition_on(&self, epoch: &ParametrizerPartitionEpoch, owner: &OtherNode) {
+        let schedule = with_partition_on(scheduled(epoch), Self::HOLDER, owner.name.clone());
+        self.cluster.node.apply(&schedule).await;
+    }
+
+    /// The owner of the former partition tells this node its complete table at `version`, which has
+    /// the key's branch in the lifetime `named` or no branch at all.
+    async fn hear_of_former_partition(&self, version: u64, named: Option<u64>) {
+        let branches = named.map(|lifetime| (self.key.clone(), lifetime));
+        TestBranchPartition {
+            service: self.cluster.node.service(Self::HOLDER),
+        }
+        .receive_complete_table(version, branches)
+        .await;
+    }
+
+    /// The new partition looks several times for keys that others have for it.
+    async fn look_for_keys(&self) {
+        for _ in 0..3 {
+            self.cluster.node.take_keys_over(Self::CLAIMANT).await;
         }
     }
 }
@@ -338,8 +468,8 @@ async fn a_node_out_of_reach_holds_back_the_forget_of_a_key_a_restarted_partitio
 
 /// The node that takes a former partition over may have an older copy of its keys, which still names
 /// one that the partition forgot. The partition keeps such a key, since it cannot tell whether its
-/// new partition has it. So the schedule that names the new node has that one ask once more.
-/// Otherwise the change would never end.
+/// new partition has it. So it is asked to forget the key once more. Otherwise the change would never
+/// end.
 #[nervix_primitives::test]
 async fn a_former_partition_that_starts_from_an_older_copy_forgets_a_key_once_more() {
     let (node, moving) = KeyToMove::start().await;
@@ -356,56 +486,191 @@ async fn a_former_partition_that_starts_from_an_older_copy_forgets_a_key_once_mo
     moving.moves_once_every_follower_knows_it(&node).await;
 }
 
-/// Such a schedule can arrive while the new partition takes keys over. It has read already which
-/// keys the former partitions hold, before one of them started again. So it reads that once more.
+/// A former partition can start from such a copy without any schedule that tells of it, as when its
+/// host loses power for a moment. Its owner tells every other node its complete table then. So the
+/// new partition asks once more after that, and only then: a change can last for as long as one node
+/// is away, and nobody else has news meanwhile.
 #[nervix_primitives::test]
-async fn a_schedule_that_arrives_during_a_takeover_has_the_former_partitions_asked_again() {
-    let (node, moving) = KeyToMove::start().await;
-    let before_the_forget = node.copy_registry(moving.holder).await;
-    let former = node.service(moving.holder);
-    let busy = former.owner.lock().await;
-    let schedule_arrives = async {
-        let_others_wait().await;
-        node.reschedule(|unit| unit == moving.claimant).await;
-        drop(busy);
-    };
-    timeout(HANG_GUARD, async {
-        tokio::join!(node.take_keys_over(moving.claimant), schedule_arrives)
-    })
-    .await
-    .assured("a takeover that waits for another partition holds back no schedule");
-    assert!(
-        !node.holds(moving.holder, &moving.key).await,
-        "the takeover went on under the new schedule"
-    );
+async fn a_former_partition_elsewhere_is_asked_again_once_its_owner_was_heard_from() {
+    let moved = KeyFormerlyElsewhere::start().await;
+    let former = &moved.former;
+    moved.look_for_keys().await;
+    assert_eq!(former.asked.load(Ordering::SeqCst), 1, "it has no key left");
 
-    node.keep_older_registry(moving.holder, before_the_forget)
-        .await;
-    node.restart_partition_alone(moving.holder).await;
-    moving.moves_once_every_follower_knows_it(&node).await;
+    former.has_key.store(true, Ordering::SeqCst);
+    moved.look_for_keys().await;
+    assert_eq!(
+        former.asked.load(Ordering::SeqCst),
+        1,
+        "nobody told this node of the key yet"
+    );
+    moved.hear_of_former_partition(2, Some(1)).await;
+    moved.look_for_keys().await;
+    assert!(
+        !former.has_key.load(Ordering::SeqCst),
+        "the partition was asked to forget the key it came back with"
+    );
+    assert_eq!(former.asked.load(Ordering::SeqCst), 2, "it has no key left");
+    assert!(
+        moved
+            .cluster
+            .node
+            .holds(KeyFormerlyElsewhere::CLAIMANT, &moved.key)
+            .await
+    );
 }
 
-/// A host that loses power loses what it stored last. A former partition can be back there with a
-/// key that it forgot, and no schedule tells of that. The return of the node does.
+/// A schedule gives a former partition to another node, which can take a while to begin it. Until its
+/// owner there was heard from, no question can find out what it has, and none is asked.
 #[nervix_primitives::test]
-async fn the_return_of_a_node_has_its_partitions_forget_a_key_once_more() {
-    let cluster = Cluster::start_in(runtime_looking_every(NO_MAINTENANCE_TICK)).await;
+async fn a_former_partition_that_moves_is_asked_again_once_its_next_owner_was_heard_from() {
+    let moved = KeyFormerlyElsewhere::start().await;
+    moved.look_for_keys().await;
+    let next = &moved.cluster.third;
+    let former = FormerPartitionElsewhere::run_by(next, &moved.key);
+    former.has_key.store(true, Ordering::SeqCst);
+    moved
+        .run_former_partition_on(&changed_epoch(direct(4), direct(8)), next)
+        .await;
+
+    moved.look_for_keys().await;
+    assert_eq!(
+        former.asked.load(Ordering::SeqCst),
+        0,
+        "the partition's next owner has yet to begin"
+    );
+    moved.hear_of_former_partition(1, Some(1)).await;
+    moved.look_for_keys().await;
+    assert!(
+        !former.has_key.load(Ordering::SeqCst),
+        "the partition was asked to forget the key it came back with"
+    );
+    assert_eq!(former.asked.load(Ordering::SeqCst), 1, "it has no key left");
+}
+
+/// The key can have ended in its new partition by then. It must not begin again there with its old
+/// activity, because it could take the place of a branch in use. So the new partition only has it
+/// forgotten where it came back, and asks for that until it is done.
+#[nervix_primitives::test]
+async fn a_key_that_ended_is_only_forgotten_where_it_came_back() {
+    let cluster = Cluster::start().await;
     let node = &cluster.node;
-    let [moving] = KeyToMove::start_on(node, [(1, 5)], scheduled).await;
+    let [moving] = KeyToMove::start_on(node, [(1, 5)], |epoch| {
+        scheduled_with_rows(epoch, |_| cluster.second.name.clone())
+    })
+    .await;
     let before_the_forget = node.copy_registry(moving.holder).await;
+    cluster.reaches(&[&cluster.second]);
     moving.moves_once_every_follower_knows_it(node).await;
+    node.owner(moving.claimant, |owner| {
+        owner
+            .expire(lifetimes_after(at(1), 2))
+            .assured("no other partition has the idle key, so it can leave");
+    })
+    .await;
+
+    cluster.reaches(&[]);
     node.keep_older_registry(moving.holder, before_the_forget)
         .await;
     node.restart_partition_alone(moving.holder).await;
-
-    node.runtime
-        .start_parametrizer_partition_maintenance(&node.service(moving.claimant));
-    cluster.reaches(&[&cluster.second]);
-    let forgotten = timeout(HANG_GUARD, node.until_forgotten(moving.holder, &moving.key)).await;
+    node.take_keys_over(moving.claimant).await;
     assert!(
-        forgotten.is_ok(),
-        "the partition asked again at once, without waiting for its next look"
+        node.holds(moving.holder, &moving.key).await,
+        "a node with state of the key may not know yet that it left its new partition"
     );
+    cluster.reaches(&[&cluster.second]);
+    node.take_keys_over(moving.claimant).await;
+    for unit in [moving.holder, moving.claimant] {
+        assert!(
+            !node.holds(unit, &moving.key).await,
+            "a key that ended does not begin again"
+        );
+    }
+    assert_eq!(
+        node.pending(&moving.epoch),
+        0,
+        "no partition holds a key to move"
+    );
+}
+
+/// A new partition asks each former one for its keys. One whose node is out of reach answers
+/// nothing for as long as that lasts. The keys of the others move all the same.
+#[nervix_primitives::test]
+async fn a_former_partition_out_of_reach_keeps_no_key_of_another_one_from_moving() {
+    let cluster = Cluster::start().await;
+    let node = &cluster.node;
+    let [moving] = KeyToMove::start_on(node, [(1, 5)], |epoch| {
+        with_partition_on(
+            scheduled(epoch),
+            Unit::partition(0),
+            cluster.second.name.clone(),
+        )
+    })
+    .await;
+    moving.moves_once_every_follower_knows_it(node).await;
+}
+
+/// A partition that starts again keeps each of its keys until it has asked whether the key's former
+/// partition still has it. While one of those is out of reach, only the keys that lay there stay.
+#[nervix_primitives::test]
+async fn a_former_partition_out_of_reach_keeps_only_its_own_keys_in_a_restarted_one() {
+    let cluster = Cluster::start().await;
+    cluster.reaches(&[&cluster.second]);
+    let node = &cluster.node;
+    let (from, to) = (direct(8), direct(2));
+    let (elsewhere, here) = (Unit::partition(3), Unit::partition(5));
+    let claimant = Unit::partition(1);
+    let lay_in = |former| {
+        moved_tenants(from, former, to, claimant)
+            .next()
+            .assured("some tenant of ten thousand moves between the two partitions")
+    };
+    let (lay_elsewhere, lay_here) = (lay_in(elsewhere), lay_in(here));
+    FormerPartitionElsewhere::run_by(&cluster.second, &lay_elsewhere);
+    for epoch in [first_epoch(from), changed_epoch(from, to)] {
+        let scheduled =
+            with_partition_on(scheduled(&epoch), elsewhere, cluster.second.name.clone());
+        node.apply(&scheduled).await;
+    }
+    node.activate().await;
+    for key in [&lay_elsewhere, &lay_here] {
+        node.place(key, at(1))
+            .await
+            .assured("a key that no partition has gets its place at once");
+    }
+
+    cluster.reaches(&[]);
+    node.save_and_restart_partition(claimant).await;
+    let idle = lifetimes_after(at(1), 2);
+    node.owner(claimant, |owner| {
+        assert!(
+            owner.expire(idle).is_none(),
+            "the partition has yet to ask which keys the others still have"
+        );
+    })
+    .await;
+    node.take_keys_over(claimant).await;
+    node.owner(claimant, |owner| {
+        owner
+            .expire(idle)
+            .assured("no other partition has the idle key, so it can leave");
+        assert!(!owner.registry.contains_key(&lay_here));
+        assert!(
+            owner.registry.contains_key(&lay_elsewhere),
+            "the partition out of reach may still have the key"
+        );
+    })
+    .await;
+
+    cluster.reaches(&[&cluster.second]);
+    node.take_keys_over(claimant).await;
+    node.owner(claimant, |owner| {
+        owner
+            .expire(idle)
+            .assured("no other partition has the idle key, so it can leave");
+        assert!(!owner.registry.contains_key(&lay_elsewhere));
+    })
+    .await;
 }
 
 /// What is stored of a former partition does not say which of its keys another one asked for. In a

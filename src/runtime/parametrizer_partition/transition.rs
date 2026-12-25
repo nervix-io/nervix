@@ -24,7 +24,7 @@
 
 use std::collections::BTreeMap;
 
-use super::*;
+use super::{confirmation::OwnersWord, *};
 use crate::runtime::partition_claims::CatalogedKey;
 
 /// The nodes that may keep state of a parametrizer's branches while its partition count changes, by
@@ -83,44 +83,62 @@ pub(super) struct OwnerTransition {
     /// Who may keep state of the keys this partition takes over, as the applied schedule has it.
     keepers: Arc<BranchStateKeepers>,
     holdings: HoldingsTracker,
-    catalog: ClaimCatalog,
+    /// How far this owner is with the claim catalog of each partition that may hold a key for it.
+    ///
+    /// A partition only the previous count has takes over no key, and reads none. An inherited key
+    /// is taken over once its producer shows where it lies, since no catalog can name its partition.
+    catalogs: BTreeMap<Unit, ClaimCatalog>,
     /// When this owner first scanned for idle branches in the transition.
     first_scan: Option<Timestamp>,
     /// Whether a claimant took a key over from this partition since its last expiry scan.
     gave_since_scan: bool,
-    past_claims: PastClaims,
+    /// Whether this owner began during the change, with what is stored of the partition.
+    ///
+    /// That names the partition's branches alone, and so does the copy that a move or a forced
+    /// recovery starts from. So a claimant may have taken over any branch outside its place, and
+    /// the partition that any other one came from may have yet to forget it.
+    resumed: bool,
 }
 
-/// How far a partition's owner is with the keys that its claim catalog names.
+/// How far a partition's owner is with the keys that another partition holds for it, as that one's
+/// claim catalog names them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaimCatalog {
-    /// It has no catalog. A partition only the previous count has takes over no key. An inherited key
-    /// is taken over once its producer shows where it lies, since no catalog can name its partition.
-    None,
-    /// It has yet to read its catalog, or to read it again.
+    /// It has yet to go through them.
     Unread,
-    /// It goes through the keys of the catalog it read. A pass that ends before the last one, or
-    /// that leaves a key where it is, has the next pass read the catalog again.
-    Read,
-    /// It took over every key the catalog named, and noted for each one it already had that the
-    /// other partition has yet to forget it.
-    Settled,
+    /// It marked each key it already had as one that the other partition has yet to forget, but a key
+    /// is left that it could not take over.
+    Unfinished,
+    /// It has every key. Before it read the catalog, the owner of the other partition was `heard`
+    /// from last.
+    ///
+    /// That partition can start again later, from a copy of its branches that is older than the last
+    /// forget it confirmed. It keeps the keys which that copy still names, and the change cannot
+    /// end, until it is asked to forget them once more. Its next owner tells this node its complete
+    /// table as it begins. So the catalog is due again once that owner was heard from.
+    Finished { heard: Option<OwnersWord> },
 }
 
-/// What a partition's owner knows of the claims that the partition took part in before this owner.
-///
-/// What is stored of a partition names its branches alone, and so does the copy that a move or a
-/// forced recovery starts from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PastClaims {
-    /// There were none, because this owner saw the change begin.
-    None,
-    /// Nothing. It may have given away any branch outside its place, and another partition may have
-    /// yet to forget any branch that was there before.
-    Unknown,
-    /// Which branches another partition has yet to forget, as the claim catalogs name them. No
-    /// catalog names the ones that were given away.
-    OwedForgetsKnown,
+impl ClaimCatalog {
+    /// Whether the catalog has to be read now, while `heard` is the last word of the partition that
+    /// has it. A partition whose next owner has yet to say anything keeps nobody waiting for it.
+    fn is_due(self, heard: Option<OwnersWord>) -> bool {
+        match self {
+            Self::Unread | Self::Unfinished => true,
+            Self::Finished { heard: before } => heard.is_some() && heard != before,
+        }
+    }
+}
+
+/// A claim catalog that a partition's owner has to read now.
+pub(super) struct DueCatalog {
+    /// The partition that has it.
+    pub(super) holder: Unit,
+    /// Whether this owner had every key of that partition already. One that it does not have now has
+    /// ended since, so it may not take it over any more.
+    pub(super) had_every_key: bool,
+    /// What this node last heard from the owner of that partition before the catalog is read.
+    heard: Option<OwnersWord>,
 }
 
 /// A key that a partition's table names, and the unit it belongs to.
@@ -169,76 +187,65 @@ impl OwnerTransition {
             &unit,
             registry.branches().map(|(key, _)| Some(key.clone())),
         );
-        let catalog = if unit.is_current_unit() && !unit.needs_key_lookup() {
-            ClaimCatalog::Unread
-        } else {
-            ClaimCatalog::None
-        };
+        let mut catalogs = BTreeMap::new();
+        if unit.is_current_unit() && !unit.needs_key_lookup() {
+            for holder in unit.catalog_peers() {
+                catalogs.insert(holder, ClaimCatalog::Unread);
+            }
+        }
         Self {
             unit,
             keepers,
             holdings,
-            catalog,
+            catalogs,
             first_scan: None,
             gave_since_scan: false,
-            past_claims: PastClaims::None,
+            resumed: false,
         }
     }
 
     /// The part of an owner that goes on with what is stored of its partition.
-    ///
-    /// Where it has no catalog to read, it owes no forget that it could learn of. A partition only
-    /// the previous count has took no key over. For an inherited key nothing waits for a node out of
-    /// reach.
     pub(super) fn resumed(mut self) -> Self {
-        self.past_claims = match self.catalog {
-            ClaimCatalog::None => PastClaims::OwedForgetsKnown,
-            ClaimCatalog::Unread | ClaimCatalog::Read | ClaimCatalog::Settled => {
-                PastClaims::Unknown
-            }
-        };
+        self.resumed = true;
         self
     }
 
-    /// The transition whose claim catalog this owner has to read, if it has to read one. It counts
-    /// as read from then on, although the answers are still to come. So what
-    /// [`Self::read_catalog_again`] says meanwhile holds for the next pass.
-    pub(super) fn begin_catalog(&mut self) -> Option<UnitPartitionTransition> {
-        match self.catalog {
-            ClaimCatalog::Unread | ClaimCatalog::Read => {
-                self.catalog = ClaimCatalog::Read;
-                Some(self.unit.clone())
+    /// The claim catalogs that this owner of a partition in `domain` has to read now.
+    pub(super) fn due_catalogs(&self, runtime: &Runtime, domain: &DomainName) -> Vec<DueCatalog> {
+        let mut due = Vec::new();
+        for (holder, catalog) in &self.catalogs {
+            // Read before the catalog is, so an owner that begins meanwhile is heard from later.
+            let heard = runtime.last_word_of(&self.unit.partition_of(domain, *holder));
+            if catalog.is_due(heard) {
+                due.push(DueCatalog {
+                    holder: *holder,
+                    had_every_key: matches!(catalog, ClaimCatalog::Finished { .. }),
+                    heard,
+                });
             }
-            ClaimCatalog::None | ClaimCatalog::Settled => None,
         }
+        due
     }
 
-    /// Notes that this owner went through every key its claim catalog named. It marked each one it
-    /// had already, and took over the others, unless `every_key_settled` says that one is left.
-    pub(super) fn went_through_catalog(&mut self, every_key_settled: bool) {
-        if every_key_settled && self.catalog == ClaimCatalog::Read {
-            self.catalog = ClaimCatalog::Settled;
-        }
-        if self.past_claims == PastClaims::Unknown {
-            self.past_claims = PastClaims::OwedForgetsKnown;
-        }
+    /// Notes that this owner went through every key of the catalog `read`. It marked each one it had
+    /// already, and settled the others, unless `every_key_settled` says that one is left.
+    pub(super) fn went_through_catalog(&mut self, read: &DueCatalog, every_key_settled: bool) {
+        let catalog = if every_key_settled {
+            ClaimCatalog::Finished { heard: read.heard }
+        } else if read.had_every_key {
+            // It stays due as it is, because the other partition's owner was heard from since.
+            return;
+        } else {
+            ClaimCatalog::Unfinished
+        };
+        self.catalogs.insert(read.holder, catalog);
     }
 
     #[cfg(test)]
-    pub(super) fn has_settled_catalog(&self) -> bool {
-        self.catalog == ClaimCatalog::Settled
-    }
-
-    /// Has this owner go through its claim catalog once more, if it has one.
-    ///
-    /// Another partition can have started again from a copy of its branches that is older than the
-    /// last forget it confirmed. It keeps the keys that this copy still names, and the change cannot
-    /// end, until it is asked to forget them once more.
-    pub(super) fn read_catalog_again(&mut self) {
-        match self.catalog {
-            ClaimCatalog::Read | ClaimCatalog::Settled => self.catalog = ClaimCatalog::Unread,
-            ClaimCatalog::None | ClaimCatalog::Unread => {}
-        }
+    pub(super) fn has_finished_catalogs(&self) -> bool {
+        self.catalogs
+            .values()
+            .all(|catalog| matches!(catalog, ClaimCatalog::Finished { .. }))
     }
 
     /// Follows a newly applied schedule that keeps this owner. From now on `keepers` may keep state
@@ -267,7 +274,7 @@ impl OwnerTransition {
     /// Whether a claimant may have taken the branch of `key` over from an earlier owner of the
     /// partition, so that it goes on elsewhere although this one still has it.
     pub(super) fn may_have_given_away(&self, key: &BranchKey) -> bool {
-        self.past_claims != PastClaims::None && self.holds_outside_place(key)
+        self.resumed && self.holds_outside_place(key)
     }
 
     /// Whether every branch this partition holds outside its place counts as given away.
@@ -276,14 +283,20 @@ impl OwnerTransition {
     /// owner gave it away already. An inherited key may stay, so it is this partition's own until a
     /// claimant asks for it.
     fn gave_all_misplaced_away(&self) -> bool {
-        self.past_claims != PastClaims::None && !self.unit.needs_key_lookup()
+        self.resumed && !self.unit.needs_key_lookup()
     }
 
     /// Whether an earlier owner of the partition may have taken `key` over from another partition
-    /// that has yet to forget it. The claim catalog names such a key, and this owner marks it once it
-    /// reads that.
+    /// that has yet to forget it. That one's claim catalog names such a key, and this owner marks it
+    /// once it reads that.
     fn may_owe_forget(&self, key: &BranchKey) -> bool {
-        self.past_claims == PastClaims::Unknown && self.unit.may_lie_elsewhere(&Some(key.clone()))
+        if !self.resumed {
+            return false;
+        }
+        let Ok(former) = self.unit.previous.unit_of(&Some(key.clone())) else {
+            return false;
+        };
+        self.catalogs.get(&former) == Some(&ClaimCatalog::Unread)
     }
 
     /// Input of the current epoch reached this partition with `key`. A key held since before the
@@ -422,7 +435,25 @@ impl ParametrizerPartition {
     }
 }
 
+impl UnitPartitionTransition {
+    /// The partition `unit` of the parametrizer in `domain`, in the epoch of the change.
+    pub(super) fn partition_of(&self, domain: &DomainName, unit: Unit) -> BranchPartitionSubject {
+        BranchPartitionSubject {
+            domain: domain.clone(),
+            parametrizer: self.parametrizer.clone(),
+            unit,
+            epoch: self.epoch,
+        }
+    }
+}
+
 impl Runtime {
+    /// What this node last heard from the owner of `partition`, once it has a table of it.
+    fn last_word_of(&self, partition: &BranchPartitionSubject) -> Option<OwnersWord> {
+        let service = self.branch_partition_service(partition).ok()?;
+        service.last_word()
+    }
+
     /// The partition of the current count whose table names `key`, with the key as that table keeps
     /// it, for a unit that holds the key's state outside its partition.
     ///
@@ -442,12 +473,7 @@ impl Runtime {
             vec![transition.current.unit_of(&Some(key.clone())).ok()?]
         };
         for unit in units {
-            let subject = BranchPartitionSubject {
-                domain: domain.clone(),
-                parametrizer: transition.parametrizer.clone(),
-                unit,
-                epoch: transition.epoch,
-            };
+            let subject = transition.partition_of(domain, unit);
             let Ok(service) = self.branch_partition_service(&subject) else {
                 continue;
             };
@@ -493,12 +519,7 @@ impl Runtime {
         transition: &UnitPartitionTransition,
         unit: Unit,
     ) -> error_stack::Result<AnnouncedTable, BranchOwnershipError> {
-        let service = self.branch_partition_service(&BranchPartitionSubject {
-            domain: domain.clone(),
-            parametrizer: transition.parametrizer.clone(),
-            unit,
-            epoch: transition.epoch,
-        })?;
+        let service = self.branch_partition_service(&transition.partition_of(domain, unit))?;
         let table = service.view.load_full();
         if service.decides_here {
             // A round keeps the owner locked until it ends.

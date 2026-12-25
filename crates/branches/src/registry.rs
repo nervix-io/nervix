@@ -142,24 +142,25 @@ where
 
     /// What a checkpoint records of every branch, the least recently active first.
     ///
-    /// It says nothing of the pins. So it lists a pinned branch where its own activity places it,
-    /// and whoever starts from it lets the same branches leave first.
+    /// It says nothing of the pins. So it lists a pinned branch where its own activity places it:
+    /// behind every other branch that was not active later. Whoever starts from it lets the same
+    /// branches leave first.
     pub fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<K>> {
         let mut pinned = self.pinned.iter().collect::<Vec<_>>();
         pinned.sort_by_key(|(_, entry)| entry.last_ingestion);
-        let mut pinned = pinned.into_iter().peekable();
         let mut listed = Vec::with_capacity(self.len());
-        for (key, entry) in &self.entries {
-            while let Some((key, earlier)) =
-                pinned.next_if(|(_, pinned)| pinned.last_ingestion <= entry.last_ingestion)
+        for (key, entry) in self.entries.iter().rev() {
+            while let Some((key, later)) =
+                pinned.pop_if(|(_, pinned)| pinned.last_ingestion >= entry.last_ingestion)
             {
-                listed.push(earlier.recorded(key));
+                listed.push(later.recorded(key));
             }
             listed.push(entry.recorded(key));
         }
-        for (key, entry) in pinned {
+        for (key, entry) in pinned.into_iter().rev() {
             listed.push(entry.recorded(key));
         }
+        listed.reverse();
         listed
     }
 
@@ -1173,6 +1174,27 @@ mod tests {
         registry.touch(&1, timestamp(8, 0));
         registry.touch(&3, timestamp(9, 0));
         assert_eq!(listed(&registry), [2, 4, 5, 1, 3]);
+    }
+
+    #[test]
+    fn a_snapshot_lists_a_pinned_branch_behind_every_branch_that_was_not_active_later() {
+        let active_at = |seconds: [i64; 4]| {
+            let mut registry = BranchRegistry::new();
+            for (key, second) in (1_u8..).zip(seconds) {
+                registry.get_or_create_with(key, timestamp(second, 0), |key| *key);
+            }
+            registry
+        };
+
+        let mut at_one_moment = active_at([1, 1, 1, 1]);
+        at_one_moment.pin(&[1, 3]);
+        assert_eq!(listed(&at_one_moment), [2, 4, 1, 3]);
+
+        let mut around_a_clock_set_back = active_at([10, 7, 5, 3]);
+        around_a_clock_set_back.pin(&[2]);
+        assert_eq!(listed(&around_a_clock_set_back), [1, 3, 4, 2]);
+        around_a_clock_set_back.pin(&[4]);
+        assert_eq!(listed(&around_a_clock_set_back), [4, 1, 3, 2]);
     }
 
     #[test]

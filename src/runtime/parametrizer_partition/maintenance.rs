@@ -13,8 +13,8 @@
 
 use nervix_interconnect::MemberReturns;
 
-use super::*;
-use crate::runtime::DomainClockLifecycle;
+use super::{transition::DueCatalog, *};
+use crate::runtime::{DomainClockLifecycle, partition_claims::ReadCatalog};
 
 /// What woke the maintenance of a partition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +141,7 @@ impl Runtime {
         if clock.is_held_for_capture() {
             return;
         }
-        self.reconcile_claim_catalog(service, &turn, clock).await;
+        self.reconcile_claim_catalogs(service, &turn, clock).await;
     }
 
     /// Asks the partitions this owner took the branches of `table` over from to forget them, where
@@ -185,7 +185,10 @@ impl Runtime {
     }
 
     /// Claims every key the partitions of the previous count hold for this one, as their catalogs
-    /// name them. While a key cannot be claimed, each tick reads the catalogs again.
+    /// name them. While a key cannot be claimed, each tick reads the catalog that names it again.
+    ///
+    /// The partitions are asked one after another, and one whose catalog cannot be read keeps no key
+    /// of the others from being claimed.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -193,66 +196,109 @@ impl Runtime {
             reason = "each maintenance tick retries claims from the previous partition"
         )
     )]
-    async fn reconcile_claim_catalog(
+    async fn reconcile_claim_catalogs(
         &self,
         service: &Arc<ParametrizerPartitionService>,
         turn: &MutexGuard<'_, ()>,
         clock: &DomainClockLifecycle,
     ) {
-        let transition = {
-            let mut owner = nervix_primitives::expect_lint!(
+        let (transition, due) = {
+            let owner = nervix_primitives::expect_lint!(
                 nervix::sync_acquisition,
-                "one short owner lock per maintenance tick of a transition reads whether this \
-                 owner has to read its catalog",
+                "one short owner lock per maintenance tick of a transition reads which catalogs \
+                 this owner has to read",
                 service.owner.lock().await,
             );
-            let Some(owner) = owner.as_mut() else {
+            let Some(owner) = owner.as_ref() else {
                 return;
             };
-            let Some(transition) = owner.transition.as_mut() else {
+            let Some(transition) = &owner.transition else {
                 return;
             };
-            match transition.begin_catalog() {
-                Some(transition) => transition,
-                None => return,
-            }
+            let due = transition.due_catalogs(self, &service.subject.domain);
+            (transition.unit.clone(), due)
         };
+        if due.is_empty() {
+            return;
+        }
+        let mut first_failure = None;
+        for catalog in &due {
+            nervix_primitives::task::consume_budget().await;
+            let settled = self
+                .settle_claim_catalog(service, turn, clock, &transition, catalog)
+                .await;
+            if let Err(error) = settled
+                && first_failure.is_none()
+            {
+                first_failure = Some(error);
+            }
+        }
+        let mut owner = nervix_primitives::expect_lint!(
+            nervix::sync_acquisition,
+            "one short owner lock per catalog pass puts back the branches it settled, and tells a \
+             failure from the end of the transition the catalogs belong to",
+            service.owner.lock().await,
+        );
+        let Some(owner) = owner.as_mut() else {
+            return;
+        };
+        // A partition only the previous count had ends with the transition, and nothing is left to
+        // read by then.
+        if owner.transition.is_none() {
+            return;
+        }
+        // The owner knows now which branches the partitions it asked have yet to forget.
+        owner.unpin_settled();
+        if let Some(error) = first_failure {
+            self.events().report_error(format!(
+                "failed to read parametrizer partition claim catalog: {error:#}"
+            ));
+        }
+    }
+
+    /// Claims every key that the catalog `due` names and `service`'s owner has yet to have, and has
+    /// the partition of the catalog forget the others. While a capture holds the domain it claims
+    /// none, and the catalog is still due after that.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            recurring,
+            reason = "each maintenance tick retries claims from the previous partition"
+        )
+    )]
+    async fn settle_claim_catalog(
+        &self,
+        service: &Arc<ParametrizerPartitionService>,
+        turn: &MutexGuard<'_, ()>,
+        clock: &DomainClockLifecycle,
+        transition: &UnitPartitionTransition,
+        due: &DueCatalog,
+    ) -> error_stack::Result<(), PartitionClaimError> {
+        if clock.is_held_for_capture() {
+            return Ok(());
+        }
         let entity = partition_key(&service.subject).entity.node;
-        let catalog = match nervix_primitives::expect_lint!(
+        let mut catalog = ReadCatalog::default();
+        nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "one repartition catalog read is retried after failure until this owner reconciles \
              all inherited keys",
-            self.read_partition_catalog(&service.subject.domain, &entity, &transition),
+            self.read_catalog_of(
+                &service.subject.domain,
+                &entity,
+                transition,
+                due.holder,
+                &mut catalog,
+            ),
         )
-        .await
-        {
-            Ok(catalog) => catalog,
-            Err(error) => {
-                let owner = nervix_primitives::expect_lint!(
-                    nervix::sync_acquisition,
-                    "one short owner lock per failed catalog read tells a failure from the end of \
-                     the transition the catalog belongs to",
-                    service.owner.lock().await,
-                );
-                // A partition only the previous count had ends with the transition, and nothing is
-                // left to read by then.
-                if owner
-                    .as_ref()
-                    .is_some_and(|owner| owner.transition.is_some())
-                {
-                    self.events().report_error(format!(
-                        "failed to read parametrizer partition claim catalog: {error:#}"
-                    ));
-                }
-                return;
-            }
-        };
+        .await?;
         let mut every_key_settled = true;
+        // What holds back the forget of one key holds back every key of the same former partition.
+        let mut withheld = false;
         for cataloged in catalog.into_keys() {
             nervix_primitives::task::consume_budget().await;
             if clock.is_held_for_capture() {
-                // The catalog is read again once the capture ended.
-                return;
+                return Ok(());
             }
             let held_here = {
                 let mut owner = nervix_primitives::expect_lint!(
@@ -265,13 +311,24 @@ impl Runtime {
                     None => false,
                 }
             };
-            if held_here {
-                // From now on the owner's own mark has a request repeated that failed or was
-                // withheld. The catalog does not have to be read again for it.
-                nervix_primitives::expect_lint!(
+            if !held_here && !due.had_every_key {
+                let claimed = nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
-                    "one already held catalog key is forgotten from its previous partition after \
-                     this owner has it",
+                    "one catalog key is claimed from its previous partition during this \
+                     repartition epoch",
+                    self.take_over_cataloged_key(service, turn, cataloged.key),
+                )
+                .await;
+                if claimed.is_err() {
+                    every_key_settled = false;
+                }
+                continue;
+            }
+            if !withheld {
+                let forgotten = nervix_primitives::expect_lint!(
+                    nervix::lifecycle_call,
+                    "one catalog key that this owner has, or had, is forgotten from its previous \
+                     partition",
                     self.forget_claimed_partition_key(
                         service,
                         turn,
@@ -279,18 +336,16 @@ impl Runtime {
                         cataloged.holder,
                     ),
                 )
-                .await
-                .reported("have a cataloged key's former partition forget it");
-                continue;
+                .await;
+                if matches!(forgotten, Ok(FormerPartitionForget::Confirmed)) {
+                    continue;
+                }
+                withheld = matches!(forgotten, Ok(FormerPartitionForget::Withheld));
+                forgotten.reported("have a cataloged key's former partition forget it");
             }
-            let claimed = nervix_primitives::expect_lint!(
-                nervix::lifecycle_call,
-                "one catalog key is claimed from its previous partition during this repartition \
-                 epoch",
-                self.take_over_cataloged_key(service, turn, cataloged.key),
-            )
-            .await;
-            if claimed.is_err() {
+            // The owner's own mark has the request repeated for a branch that it has. For one that
+            // ended, only the catalog tells the next pass to.
+            if !held_here {
                 every_key_settled = false;
             }
         }
@@ -303,18 +358,14 @@ impl Runtime {
         if let Some(owner) = owner.as_mut()
             && let Some(transition) = owner.transition.as_mut()
         {
-            transition.went_through_catalog(every_key_settled);
-            // The owner knows now which branches another partition has yet to forget.
-            owner.unpin_settled();
+            transition.went_through_catalog(due, every_key_settled);
         }
+        Ok(())
     }
 
-    /// Has `service`'s owner do what the return of a node calls for.
-    ///
-    /// What the owner decided while a follower was out of reach passed it over, and such a follower
-    /// may be the next one to run what the partition divides. So it gets the owner's table now.
-    /// Another partition can be back with that node as well, but without what its host stored last
-    /// before it lost power. So the owner reads its claim catalog again.
+    /// Brings the followers that are back to the table of `service`'s owner. What the owner decided
+    /// while a follower was out of reach passed it over, and such a follower may be the next one to
+    /// run what the partition divides.
     #[cfg_attr(
         nervix_lint,
         nervix::context(
@@ -322,16 +373,13 @@ impl Runtime {
             reason = "one round for each time membership lists a node again"
         )
     )]
-    async fn meet_returned_nodes(&self, service: &ParametrizerPartitionService) {
+    async fn tell_returned_followers(&self, service: &ParametrizerPartitionService) {
         // The table stays as it is while its followers learn it. An owner that rests tells them as
         // well, because it decides nothing here.
         let Some(mut installed) = self.installed_partition_owner(service).await else {
             return;
         };
         let owner = &mut *installed;
-        if let Some(transition) = owner.transition.as_mut() {
-            transition.read_catalog_again();
-        }
         let _backup_publication = self.backup_publication(&owner.subject.domain);
         if let Err(error) = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
@@ -468,9 +516,8 @@ impl Runtime {
                         continue;
                     }
                     MaintenanceWake::MembersReturned => {
-                        runtime.meet_returned_nodes(&service).await;
-                        // A former partition may keep a key until such a node knows where it is, or
-                        // have one again there that it forgot.
+                        runtime.tell_returned_followers(&service).await;
+                        // A former partition may keep a key until such a node knows where it is.
                         runtime.claim_moved_keys(&service, &lifecycle).await;
                         continue;
                     }

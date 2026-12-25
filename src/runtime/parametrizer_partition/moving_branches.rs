@@ -510,12 +510,7 @@ impl Runtime {
             None => return false,
         };
         for unit in units {
-            let subject = BranchPartitionSubject {
-                domain: domain.clone(),
-                parametrizer: transition.parametrizer.clone(),
-                unit,
-                epoch: transition.epoch,
-            };
+            let subject = transition.partition_of(domain, unit);
             if let Ok(service) = self.branch_partition_service(&subject)
                 && service.view.load().names(key, left.incarnation)
             {
@@ -535,12 +530,7 @@ impl Runtime {
     ) -> Vec<Arc<ParametrizerPartitionService>> {
         let mut services = Vec::new();
         for unit in transition.units() {
-            let subject = BranchPartitionSubject {
-                domain: domain.clone(),
-                parametrizer: transition.parametrizer.clone(),
-                unit,
-                epoch: transition.epoch,
-            };
+            let subject = transition.partition_of(domain, unit);
             if let Ok(service) = self.branch_partition_service(&subject) {
                 services.push(service);
             }

@@ -1334,49 +1334,72 @@ impl Runtime {
     ) -> error_stack::Result<ReadCatalog, PartitionClaimError> {
         let mut catalog = ReadCatalog::default();
         for peer in transition.catalog_peers() {
-            let mut after = None;
-            loop {
-                nervix_primitives::task::consume_budget().await;
-                let request = PartitionTransitionRequest::CatalogShard {
-                    subject: PartitionClaimSubject {
-                        domain: domain.clone(),
-                        entity: entity.clone(),
-                        epoch: transition.epoch,
-                        holder: peer,
-                        claimant: transition.unit,
-                    },
-                    after,
-                };
-                let kind = ClaimRequestKind::reading(entity);
-                let answer = self.send_partition_request(request, kind).await?;
-                let PartitionTransitionAnswer::CatalogShard(shard) = answer else {
-                    return Err(Report::new(PartitionClaimError::UnexpectedAnswer {
-                        entity: entity.clone(),
-                        unit: peer,
-                    }));
-                };
-                for listed in shard.keys {
-                    let key = BranchKey::from_remote_key(listed.key).change_context_lazy(|| {
-                        PartitionClaimError::CatalogKey {
-                            entity: entity.clone(),
-                            unit: peer,
-                        }
-                    })?;
-                    let Some(key) = key else {
-                        return Err(Report::new(PartitionClaimError::CatalogKey {
-                            entity: entity.clone(),
-                            unit: peer,
-                        }));
-                    };
-                    catalog.insert(listed.fingerprint, CatalogedKey { key, holder: peer });
-                }
-                match shard.next {
-                    Some(next) => after = Some(next),
-                    None => break,
-                }
-            }
+            nervix_primitives::task::consume_budget().await;
+            self.read_catalog_of(domain, entity, transition, peer, &mut catalog)
+                .await?;
         }
         Ok(catalog)
+    }
+
+    /// Adds to `catalog` every key that the unit `holder` of `entity` holds and the current count
+    /// places in `transition`'s unit.
+    #[cfg_attr(
+        nervix_lint,
+        nervix::context(
+            lifecycle,
+            reason = "a unit reads the catalog of another one once per transition, and again only \
+                      after a failed read or once the other one may have started again"
+        )
+    )]
+    pub(super) async fn read_catalog_of(
+        &self,
+        domain: &DomainName,
+        entity: &NodeRef,
+        transition: &UnitPartitionTransition,
+        holder: Unit,
+        catalog: &mut ReadCatalog,
+    ) -> error_stack::Result<(), PartitionClaimError> {
+        let mut after = None;
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            let request = PartitionTransitionRequest::CatalogShard {
+                subject: PartitionClaimSubject {
+                    domain: domain.clone(),
+                    entity: entity.clone(),
+                    epoch: transition.epoch,
+                    holder,
+                    claimant: transition.unit,
+                },
+                after,
+            };
+            let kind = ClaimRequestKind::reading(entity);
+            let answer = self.send_partition_request(request, kind).await?;
+            let PartitionTransitionAnswer::CatalogShard(shard) = answer else {
+                return Err(Report::new(PartitionClaimError::UnexpectedAnswer {
+                    entity: entity.clone(),
+                    unit: holder,
+                }));
+            };
+            for listed in shard.keys {
+                let key = BranchKey::from_remote_key(listed.key).change_context_lazy(|| {
+                    PartitionClaimError::CatalogKey {
+                        entity: entity.clone(),
+                        unit: holder,
+                    }
+                })?;
+                let Some(key) = key else {
+                    return Err(Report::new(PartitionClaimError::CatalogKey {
+                        entity: entity.clone(),
+                        unit: holder,
+                    }));
+                };
+                catalog.insert(listed.fingerprint, CatalogedKey { key, holder });
+            }
+            match shard.next {
+                Some(next) => after = Some(next),
+                None => return Ok(()),
+            }
+        }
     }
 }
 
