@@ -2598,9 +2598,9 @@ async fn send_owed_results(
 
 /// Takes up the input still queued for a branch whose loop ended in `stop_mode`. A drop releases
 /// each batch as done and counts it in what the drop reports, and ends the activity report it still
-/// owes. A handoff or an eviction runs each batch once its partition owner has recorded its report,
-/// and refuses it when the owner removed or replaced the branch. A branch whose unit ends runs it
-/// without waiting for the owner, as the unit's own end asks the owner nothing
+/// owes. A handoff, an eviction or a reset runs each batch once its partition owner has recorded
+/// its report, and refuses it when the owner removed or replaced the branch. A branch whose unit
+/// ends runs it without waiting for the owner, as the unit's own end asks the owner nothing
 /// ([`deliver_processor_node_input_at_unit_end`]): a domain's teardown takes the execution that
 /// names the owner off the node first, so the report could never be answered. Either way the branch
 /// finishes with nothing accepted left in its channel.

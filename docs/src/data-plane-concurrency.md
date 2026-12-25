@@ -1508,8 +1508,8 @@ refusal, waits for no move, and when the owner then rests for a move, was replac
 batch runs in its branch all the same: this node may install the partition's next owner only once
 the unit has ended, or not at all. The branch's idle time then runs from the activity its owner
 recorded last. A report the loop makes and one on a task of its own end alike. A branch that stops
-for a handoff or an eviction runs the batch it holds once the owner recorded its report, or once the
-unit's end settled it. A branch that ends with
+for a handoff, an eviction or a WASM reset runs the batch it holds once the owner recorded its
+report, or once the unit's end settled it. A branch that ends with
 its unit runs it at once: a unit's end asks the owner nothing, since a domain's teardown takes the
 owner's execution off the node first. A drop releases that batch as done and ends its report. The
 owner tests in `processor_branch_task_tests::owed_activity_reports` hold a report while the branch
