@@ -1914,37 +1914,50 @@ Loom models. The observer lock is the drain count's existing one, which only reg
 cancellation take; announcements, revision and leadership waits are asynchronous and stay outside
 tracked blocking-lock detection.
 
-### A retry while its domain stops
+### A retry or `REQUIRED WAIT` while its domain stops
 
-An emitter that retries a record takes no further input: its task leaves the batches in the
-emitter's relays, a relay without room holds back the routes before it, and they hold back the
-ingestors. That is the backpressure a running domain wants. While a domain stops it would hold the
-stop open for as long as the destination stays away, because every batch behind the retried one
-counts as work in motion. The emitter's task therefore takes its input again while every node stops
-the domain: during a stop of the domain, and during the save of its node when no other node goes on
-running the domain. Every batch then moves on until it rests in the emitter, where it is held work
-like the retried record, and every other consumer of those relays gets its share.
+An emitter that retries a record, or an emitter or reingestor whose front batch waits on
+`REQUIRED WAIT`, takes no further input while its domain runs: its task leaves later batches in its
+relays, a relay without room holds back the routes before it, and they hold back the ingestors.
+That is the backpressure and strict arrival order a running domain wants. While a domain stops it
+would hold the stop open for as long as the destination stays away or the required state stays
+absent, because every batch behind the retried or waiting one counts as work in motion. The task
+therefore takes its queued input again while every node stops the domain: during a stop of the
+domain, and during the save of its node when no other node goes on running the domain. Every batch
+then moves on until it rests in the emitter or reingestor — in the retry buffer or in the shared
+FIFO `RequiredWaitQueue` (`src/runtime/required_wait_queue.rs`) — where it is held work like the
+first record, and every other consumer of those relays gets its share.
 
-An emitter whose node saves while its domain goes on elsewhere leaves its input where it is. The
-other nodes still take in new input for it, and they keep what they hold until its next owner runs.
-Taken in now, those batches would only be cut with the node's save, and a source in `MODE NO ACK`
-would lose them. A batch the saving node itself holds for the emitter stays in motion there, so its
-save waits for the destination.
+An emitter or reingestor whose node saves while its domain goes on elsewhere leaves its input where
+it is. The other nodes still take in new input for it, and they keep what they hold until its next
+owner runs. Taken in now, those batches would only be cut with the node's save, and a source in
+`MODE NO ACK` would lose them. A batch the saving node itself holds for it stays in motion there,
+so its save waits until it can move on.
 
-An emitter with a `REQUIRED WAIT` dependency leaves its input where it is too, whoever stops the
-domain. It waits for the state inside the step that took the batch, so a batch taken behind a retry
-could keep the retry itself from coming due.
+Keeping `REQUIRED WAIT` batches in `RequiredWaitQueue` outside dependency resolution instead of
+blocking inside the loop lets an emitter or reingestor keep answering force-flushes, keepalives,
+drops and retries while parked. When a `ForceFlush` arrives, the task checks the front of
+`RequiredWaitQueue` against present state before completing the flush, so state that arrived before
+the confirming read releases waiting batches in strict arrival order before the stop can observe
+the domain at rest. Before a completed stop or save records what a domain cuts, reingestors freeze
+their `RequiredWaitQueue` so late state never releases a batch already counted as cut, and emitters
+report their remaining `RequiredWaitQueue` entries alongside undelivered records in `EmitterCut`
+once their loop ends. Because waiting batches park without blocking the emitter loop, an emitter
+with `REQUIRED WAIT` needs no exception behind a retry: ready queued batches enter the retry buffer
+during a stop, and a batch whose state is absent parks in `RequiredWaitQueue` without holding up
+the retry.
 
 The task learns of this from the domain's clock. An installation of the clock carries where its
 domain stops: nowhere, on this node alone, or on every node that runs it. That value is published
 after the committed status and the mark of the node's save it is read from. The task subscribes to
-it once, before its first turn. Only while a retry holds records does it read the value, before each
-turn, and wait for its next change beside that turn, so an emitter that delivers touches it for no
-record. A stop that is called off, or a node that takes the domain up beside a save, changes the
-value back, and the emitter leaves its input in its relays again; what it took meanwhile stays in
-its buffer, in order. A flush or a commit that waits out a retry inline, which only a drain other
-than a stop's starts, waits for the same value: it hands its records to the emitter's retry schedule
-once the domain begins to stop on its node, instead of finishing its own wait first.
+it once, before its first turn. Only while a retry or `RequiredWaitQueue` holds records does it
+read the value, before each turn, and wait for its next change beside that turn, so an emitter or
+reingestor that delivers touches it for no record. A stop that is called off, or a node that takes
+the domain up beside a save, changes the value back, and the task leaves its input in its relays
+again; what it took meanwhile stays in its buffer or `RequiredWaitQueue`, in strict arrival order.
+A flush or a commit that waits out a retry inline, which only a drain other than a stop's starts,
+waits for the same value: it hands its records to the emitter's retry schedule once the domain
+begins to stop on its node, instead of finishing its own wait first.
 
 The control plane judges which domains go on elsewhere
 (`src/application/scheduling/domains_elsewhere.rs`). Each of them does while another node can take
@@ -2080,7 +2093,7 @@ an in-flight connector await after the graph drain budget expires, dropping the 
 payloads and ACK guards together. That cancellation cannot resolve a member as delivered; an
 acknowledged ingestor retains its own redelivery boundary. Entity-pause swaps do not use this
 terminal cancellation: the old task must complete its deadline-bounded stop before the new task
-starts. A teardown that asks the task [what it still holds](#a-retry-while-its-domain-stops) cancels
+starts. A teardown that asks the task [what it still holds](#a-retry-or-required-wait-while-its-domain-stops) cancels
 nothing on the wire before its deadline.
 The Shuttle check over the emitter's prepared payload and ACK owner races a connector await with
 the terminal shutdown signal and asserts that dropping an unanswered request leaves its attached
@@ -6786,7 +6799,7 @@ A family of names means each member runs independently through the recipe.
 | TLS trust shared by a client's connections (`crates/connector/src/tls/replacement_ca/shuttle_tests.rs`; `crates/connector/src/tls/replacement_ca.rs`) | `shuttle_connections_opening_at_once_never_share_the_trust_of_another_reading` opens two connections at once of one TLS client that reads its host's trust store for each of them, one that read the store before it changed and one after, at any point of their readings' publication. Whichever finding is published pairs a configuration with the anchors it was made from, each connection keeps a configuration of its own reading, and a later connection that reads the store as it is now shares only a configuration of those anchors. The publication is one complete immutable value that a connection compares with its own reading, so a finding that loses the race costs the next connection one more configuration and never another store's trust. Reading the store, rustls and the handshake are outside the claim; the owner tests replace a child process's real trust store between connections. |
 | Redis command pool minimum (`crates/connectors/redis/src/pubsub/pool_minimum/shuttle_tests.rs`; `crates/connectors/redis/src/pubsub/pool_minimum.rs`) | `shuttle_a_connection_closing_while_the_keeper_reads_its_pool_is_restored` closes one of a pool's connections and signals its keeper at any point while the production keeper reads the pool, decides and waits; `shuttle_connections_closing_together_are_all_restored` closes two of three at once, one of them possibly while a restoration is in progress. The keeper registers for the closure signal before it reads the pool, so a closure after its reading wakes the wait that follows, and the pool returns to its minimum after the last closure in every schedule; a closure the keeper slept through leaves the check waiting forever, which fails it. The scripted pool stands in for `bb8`, whose checkouts and accounting are outside the claim; the Redis owner tests run the keeper against a counting Redis stand-in. |
 | Dropping an emitter (`src/runtime/emitter_task/drop_tests.rs`) | `shuttle_a_drop_racing_a_batch_the_emitter_prepares_accounts_for_each_record_once` races a client emitter's drop and the release of a full data path against a batch whose source filter waits for that data path, on its way through the route into the emitter's buffer and a publish that waits for a consumer. Wherever the drop finds the batch, it counts each record once, the source hears each record done, a second consumer's share of it stays that consumer's to answer, and no program is left waiting for a permit. |
-| Stopping behind a retry (`src/runtime/emitter_task/stopping_tests.rs`) | `shuttle_a_stop_rests_with_everything_behind_a_retry_that_began_in_its_drain` begins a stop while a publish waits for a consumer nobody attached and more batches wait behind it in a relay with little room: the publish turns into a retry at any point of the drain, and the drain rests only once the emitter holds every record and nothing is in motion. `shuttle_a_stop_cuts_exactly_the_records_a_returning_destination_did_not_take` attaches a consumer at any point of that drain and of the teardown after it, and `shuttle_a_save_cuts_exactly_the_records_a_returning_destination_did_not_take` does the same around a node's save: every record is either delivered or listed as cut, never both and never neither. |
+| Stopping behind a retry or `REQUIRED WAIT` (`src/runtime/emitter_task/stopping_tests.rs`) | `shuttle_a_stop_rests_with_everything_behind_a_retry_that_began_in_its_drain` begins a stop while a publish waits for a consumer nobody attached and more batches wait behind it in a relay with little room: the publish turns into a retry at any point of the drain, and the drain rests only once the emitter holds every record and nothing is in motion. `shuttle_a_stop_cuts_exactly_the_records_a_returning_destination_did_not_take` attaches a consumer at any point of that drain and of the teardown after it, and `shuttle_a_save_cuts_exactly_the_records_a_returning_destination_did_not_take` does the same around a node's save: every record is either delivered or listed as cut, never both and never neither. `shuttle_a_stop_rests_with_nothing_in_motion_when_required_state_arrives_during_its_drain` races the arrival of required materialized state against a stop draining a `REQUIRED WAIT` emitter and the teardown after it: the stop always ends, never rests with a batch still in motion (releasing and delivering every waiting batch before resting whenever state arrived before the confirming read), and every record is either delivered or listed as cut, never both. |
 | Emitter batch payloads (`src/runtime/emitter_record_writes_shuttle_tests.rs`) | `shuttle_a_retried_payload_acknowledges_each_fanned_in_member_once_after_every_emitter` and `shuttle_a_sibling_failure_resolves_each_fanned_in_member_once_despite_a_retry` fan two ingestor messages out to a batching emitter and a sibling: each ingestor acknowledgement completes once, successfully only after both emitters confirmed it, and the retry writes the retained payload's first bytes and hands the connector its envelope unchanged. `shuttle_a_cancelled_attempt_leaves_each_member_to_resolve_once` cuts an attempt short at any point and requires the next one to write only unanswered payloads and deliver each rejected member's message error once. `shuttle_a_drain_never_finds_the_emitter_empty_while_a_member_is_retained` races a drain's reads against a stalled write and the force flush that repeats it. `shuttle_a_stop_never_leaves_out_a_member_its_source_was_not_answered_for` races a stop's reads of both counts against the answers that resolve a batch one member at a time: each member the count leaves out has been answered, and the emitter never reads as holding nothing before it lets the batch go. |
 | Client ingestors (`src/runtime/client_ingestor_shuttle_tests.rs`) | `shuttle_a_batch_racing_a_quiesce_is_either_counted_by_its_drain_or_refused_undispatched` races the admission fence against an engagement and its drain: no batch is dispatched after the drain concluded. `shuttle_a_batch_racing_the_stop_is_either_counted_by_its_drain_or_refused_undispatched` races it against a domain stop's intake engagement, under a `BUFFER` mode the stop does not consult, and the stop's drain: a batch is either counted, so the drain waits for it, or refused with its root resolved, none is retained, and a stop called off admits batches again. `shuttle_a_closing_producer_answers_every_admitted_batch_once_before_its_release` and `shuttle_an_ending_endpoint_answers_every_batch_once_and_ends_its_producer_last` race a close or an endpoint end against the worker's admission reports and the batches' acknowledgements: every batch is answered exactly once, a close answers each with its real outcome before the release, and an end reports no admitted batch as not admitted and comes last. `shuttle_a_detach_racing_a_clearance_admits_only_a_cleared_batch_and_returns_its_slot` races a forwarded producer's detach against the clearance of its batch while a local producer waits for the window's one slot: the forwarded batch reaches the worker only after its clearance was recorded, and the local batch is admitted whichever comes first, so no slot leaks. `shuttle_an_end_racing_clearances_reports_a_batch_not_admitted_exactly_when_the_worker_never_took_it` races an endpoint end against the clearance of two batches while the worker holds the first without reporting it: each batch is answered once, not admitted exactly when the worker never took it, whether it was still being cleared or cleared and waiting for the worker, and of unknown outcome when it did. `shuttle_a_stop_counts_an_admitted_batch_until_its_rows_are_in_the_graph` runs the production admission of one batch, from its validation to the ingestor's route, while a stop holds the domain's intake and reads the node until nothing is in motion there: by then the rows of a batch it let in have entered the graph, and no row of a refused one ever does. `shuttle_an_enforced_stop_answers_every_batch_a_worker_has_once_and_leaves_none_in_hand` runs the worker with two batches of one producer and a route that has no room, so nothing but the unit's cut ends the way of an admitted batch into the graph, while the teardown of an enforced stop ends the unit: every batch is answered exactly once, none as completed, none stays counted, and no row enters the graph afterwards. |
 | Endpoint requests and a stop (`src/runtime/ingestors/endpoint_shuttle_tests.rs`) | `shuttle_a_stop_counts_a_request_let_in_before_it_until_its_row_is_in_the_graph` sends one request through the published route of a composed HTTP endpoint ingestor, in each mode, while a stop holds the domain's intake and reads the node until nothing is in motion there: by then the row of a request it let in has entered the graph, and a request that is refused leaves none. The route withholds the row's acknowledgement throughout, so a request that stayed counted until its acknowledgement would keep the stop from coming to rest. `shuttle_a_stop_counts_a_replayed_request_until_its_row_is_in_the_graph` does the same for a request a pause kept, which the ingestor replays while the stop arrives. `shuttle_an_enforced_stop_answers_a_request_in_hand_and_lets_none_of_it_in_afterwards` and `shuttle_an_enforced_stop_answers_a_replayed_request_and_lets_none_of_it_in_afterwards` send the same requests to an ingestor whose route has no room and run the teardown of an enforced stop at any point: the sender hears that the outcome is unknown or that nothing took the request in, the request no longer counts, and no row of it enters the graph afterwards. |
