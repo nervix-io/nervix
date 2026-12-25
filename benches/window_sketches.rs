@@ -4,9 +4,9 @@
 //! pane updates it. One row per pane makes every admission a new pane, and a thousand rows per pane
 //! makes nearly every admission an existing one.
 
-use std::num::NonZeroUsize;
+use std::{hint::black_box, num::NonZeroUsize};
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_server::runtime::window_sketch_benchmark::{SketchKind, WindowSketchBenchmark};
 

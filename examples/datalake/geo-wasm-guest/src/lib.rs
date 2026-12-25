@@ -171,10 +171,8 @@ impl Processor for GeoIpResolver {
                 column_index: output.add_generated_column(array, false),
             })
             .collect::<Vec<_>>();
-        let columns: Vec<OutputColumnRef> = input_columns
-            .into_iter()
-            .chain(generated_columns)
-            .collect();
+        let columns: Vec<OutputColumnRef> =
+            input_columns.into_iter().chain(generated_columns).collect();
 
         // Every destination receives the same rows, but only the first carries the ACK, NACK, and
         // message-error sets so one input row is never settled twice.
@@ -220,7 +218,7 @@ impl GeoIpResolver {
             };
             let geo = self.resolve(address);
             let (nearest, distance) = nearest_hub(geo.lat, geo.lon);
-            database.append_value(self.reader.metadata.database_type.as_str());
+            database.append_value(self.reader.metadata().database_type.as_str());
             continent.append_value(geo.continent.as_str());
             country.append_value(geo.country.as_str());
             region.append_value(geo.region.as_str());

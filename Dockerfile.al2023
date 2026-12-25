@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG RUST_VERSION=1.100
+ARG RUST_VERSION=1.101
 ARG KACHE_VERSION=2.5.1
 # The checksums of the pinned version's release archive for each build architecture.
 ARG KACHE_SHA256_AMD64=af8c4f205bde66cf650efd35d9d912f9d631e3a19cbe410850600186cb9d00f1

@@ -46,8 +46,8 @@ use nervix_interconnect::{
     BranchOwnershipAnswer, BranchOwnershipRequest, BranchOwnershipResponse, BranchPartitionSubject,
     BranchPlaceMode, BranchPublicationRequest, BranchTableEntryWire, BranchTablePageRequest,
     BranchTablePublication, HeldBranchTable, PartitionClaimOutcome, PartitionClaimSubject,
-    PartitionTransitionAnswer, PoolClass, ReleasedBranch, ReleasedKey, RemoteOperationFailure,
-    RemoteOperationSubject, RuntimeStateKind,
+    PartitionReleaseTime, PartitionTransitionAnswer, PoolClass, ReleasedBranch, ReleasedKey,
+    RemoteOperationFailure, RemoteOperationSubject, RuntimeStateKind,
 };
 use nervix_models::{
     ClusterNodeName, DomainName, DomainNodeRef, DomainNodeUnitRef, HolderStart, ModelKind,
@@ -66,7 +66,7 @@ pub(super) use planned_move::{PartitionMove, PartitionMoveWait};
 
 use self::{followers::PartitionFollowers, transition::OwnerTransition};
 use super::{
-    BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle, NodeSave,
+    BranchKey, BranchRegistry, BranchSnapshotEntry, CheckpointLineageHandle,
     OwnershipHandoffFreezeState, PersistedRuntimeStateEntry, RelayPartitioning, Runtime,
     branch_lru_state::{BranchLruSnapshotError, encode_branch_lru_snapshot},
     partition_claims::{ForgetPage, PartitionClaimError, UnitPartitionTransition},
@@ -2077,7 +2077,7 @@ impl Runtime {
         };
         let claim = service.claim_from(holder);
         let outcome = self
-            .request_partition_release(&claim, key)
+            .request_partition_release(&claim, key, PartitionReleaseTime::WorkFinished)
             .await
             .map_err(failed)?;
         match outcome {
