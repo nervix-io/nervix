@@ -659,6 +659,28 @@ pub(in crate::runtime::state_store) mod tests {
             .assured("the checkpoint stages");
     }
 
+    /// Replaces the state of `placement`'s domain with `payload`, the one checkpoint of the restore
+    /// that publishes it.
+    pub(in crate::runtime::state_store) fn publish_restored(
+        store: &RuntimeStateStore,
+        placement: &RuntimeStatePlacement,
+        payload: &[u8],
+    ) {
+        let generation = 19;
+        stage(store, generation, placement, payload);
+        store
+            .publish_restored_state(
+                &placement.domain,
+                &authority(generation),
+                RestoreStateInventory {
+                    checkpoints: 1,
+                    payload_bytes: u64::try_from(payload.len()).verified("test payload fits u64"),
+                },
+                || Ok(()),
+            )
+            .assured("the restored state is published");
+    }
+
     pub(in crate::runtime::state_store) fn observe(
         store: &RuntimeStateStore,
     ) -> RestoreStagingObservation {

@@ -1328,6 +1328,56 @@ mod tests {
         }
     }
 
+    /// A restore can publish a domain's state while a copy of one of its placements arrives. The
+    /// copy belongs to the state the restore replaced. A replica's then changes nothing. A moved
+    /// key's is refused, because its move must not take it for stored. A copy that its receive kept
+    /// in memory, as it fits one chunk, ends as a larger one does.
+    #[nervix_primitives::test]
+    async fn a_copy_overtaken_by_a_restore_is_never_selected() {
+        for bytes in [payload(0, 513), payload(2, 513)] {
+            let directory = tempfile::tempdir().assured("the test directory opens");
+            let store = store(directory.path());
+            let placement = placement();
+            let received = async || {
+                let mut receiver =
+                    RuntimeStateStore::receive_copy(&store, &placement, metadata(9, &bytes))
+                        .await
+                        .assured("the receive begins");
+                receiver.write(&bytes).await.assured("every byte arrives");
+                receiver
+                    .finish()
+                    .await
+                    .assured("the complete copy verifies")
+            };
+            let replicas = received().await;
+            let moved = received().await;
+            let restored = payload(1, 3);
+            super::super::maintenance::tests::publish_restored(&store, &placement, &restored);
+
+            let installed = replicas
+                .install_if_newer()
+                .await
+                .assured("a copy that has nothing left to do is no failure");
+            assert_eq!(installed, None);
+            let refused = moved
+                .install_replacing()
+                .await
+                .expect_err("the moved copy's state is gone");
+            assert!(
+                matches!(
+                    refused.current_context(),
+                    RuntimePersistenceError::StalePreparedCopies
+                ),
+                "{refused:#}"
+            );
+            let kept = store
+                .latest_snapshot(&placement)
+                .assured("the restored checkpoint reads")
+                .assured("the restored checkpoint is selected");
+            assert_eq!(kept.payload, restored);
+        }
+    }
+
     /// Selecting a newer checkpoint in pieces removes the chunks of the one it replaces, unless a
     /// preparation still holds them.
     #[nervix_primitives::test]

@@ -44,8 +44,11 @@ pub(super) const HELD_BACK: Duration = Duration::from_millis(100);
 pub(super) const PROGRESS: Duration = Duration::from_secs(20);
 
 impl SnapshotStaging {
-    /// Promises the whole area to another operation, for as long as the answer is held. Nothing else
-    /// may hold any of it yet.
+    /// Promises the whole area to another operation, for as long as the answer is held, so every
+    /// further operation waits. Nothing else may hold any of it yet.
+    ///
+    /// A brief file still borrows room that is only promised. A test of a file without room stages
+    /// another file instead.
     pub(crate) fn filled(&self) -> StagingClaim {
         self.claim_now(StagingNeed::of_file(self.area_bytes()))
             .assured("the whole area is a possible size")

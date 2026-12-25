@@ -563,6 +563,10 @@ impl Runtime {
 }
 
 #[cfg(test)]
+#[path = "kafka_offset_transfer_tests.rs"]
+mod staging_tests;
+
+#[cfg(test)]
 #[cfg_attr(
     nervix_lint,
     nervix::layer(harness, reason = "test module remains outside product execution")

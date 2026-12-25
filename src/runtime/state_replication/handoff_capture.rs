@@ -533,3 +533,11 @@ impl Runtime {
             .change_context(OwnershipHandoffError::Persistence)
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "handoff_capture_tests.rs"]
+mod tests;

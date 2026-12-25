@@ -225,3 +225,11 @@ impl OrderedOutput for SavedChunks {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(
+    nervix_lint,
+    nervix::layer(harness, reason = "test module remains outside product execution")
+)]
+#[path = "saves_tests.rs"]
+mod tests;
