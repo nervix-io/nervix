@@ -1024,6 +1024,7 @@ async fn a_late_forget_leaves_the_branch_an_older_record_began_since_the_claim()
             &holder.context,
             &holder.template,
             &mut instances,
+            &ListConfirmation::without_restored_branches(),
             ClaimProgress::Located {
                 key: key(name),
                 result: Ok(Some(unit)),

@@ -652,8 +652,10 @@ every branch continues from its newest surviving copy:
 A branch continues only while it still exists. Its parametrizer's partition keeps the list of
 branches, and that list reaches a replica apart from the copies, so either can be the older one. A
 restored branch therefore releases nothing until its node has found it in that list, or until a new
-row for it arrives, which only a branch in the list receives. A branch the list does not name has
-ended, and no row of its copy leaves, so the rows of an evicted branch never return.
+row for it arrives, which only a branch in the list receives. The node that takes over has the
+partition's node confirm the list first, because it may have been out of reach when a branch began.
+A branch the confirmed list does not name has ended, and no row of its copy leaves, so the rows of an
+evicted branch never return.
 
 Each restore that continues any branch with rows is reported once at `info`:
 `reorderer branches continued with the rows of their last copies; a row a branch took in after its copy is lost unless its source sends it again`,
@@ -818,7 +820,8 @@ branch key appears. The counter
 counts these reports.
 
 Some of those branches can be missing from the list of branches their parametrizer's partition
-recovered. The processor ends them once its node knows the list, and reports it at `info`: `window
+recovered. The processor ends them once the partition's node confirmed the list, and until then every
+branch goes on with its rows. It reports the branches it ends at `info`: `window
 branches ended because their parametrizer's list of branches does not name them; every row their
 copies held is lost`, with the `domain`, the `window` and the number of `branches` that ended. The
 counter [`nervix_window_lost_branches_total`](metrics-and-observability.md#window-state-recoveries)
