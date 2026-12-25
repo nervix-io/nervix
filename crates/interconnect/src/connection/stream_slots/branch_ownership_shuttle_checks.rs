@@ -377,8 +377,9 @@ impl Node {
         }
     }
 
-    /// Runs one batch of this node's processor, which reports the branch's activity to its owner
-    /// on `owning` before it goes on to anything else.
+    /// Runs one batch of this node's processor. It goes on to nothing else before a reingestor here
+    /// has taken its output, which reports the activity of the output's branch to the owner on
+    /// `owning` first.
     async fn run_batch(&self, owning: &Node) {
         let mut processor = self.processors.first.lock().await;
         let _report = self.open::<BranchOwnershipRequest>().await;
@@ -540,11 +541,11 @@ fn shuttle_two_owners_claim_keys_from_each_other_while_placements_hold_every_sha
     });
 }
 
-/// Processors on both nodes claim moved keys from each other while each runs batches whose activity
-/// it reports to an owner on the other node, and new keys wait for the same owners. A claim on a
-/// processor waits for its report, and the report for an owner that tells its followers. A new key
-/// waits for a claim on the other partition, whose owner tells its followers too. So every kind of
-/// exchange waits only for those below it, down to a table page.
+/// Processors on both nodes claim moved keys from each other while each runs batches whose output a
+/// reingestor reports to an owner on the other node, and new keys wait for the same owners. A claim
+/// on a processor waits for that report, and the report for an owner that tells its followers. A
+/// new key waits for a claim on the other partition, whose owner tells its followers too. So every
+/// kind of exchange waits only for those below it, down to a table page.
 #[test]
 fn shuttle_two_processors_claim_keys_from_each_other_while_they_report_activity() {
     check_random_and_pct(|| {

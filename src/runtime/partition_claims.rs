@@ -852,10 +852,11 @@ pub(super) enum PartitionClaimError {
 /// keep from others while it waits for its answer.
 ///
 /// A parametrizer's partition can ask for a placement, which holds a shared stream until the
-/// partition answers it. A processor's unit can need a shared stream to report activity before it
-/// answers, and room in the next relay, which the next processor makes only once a claim of its own
-/// was answered. Were two of these to take streams from each other, one could wait for a stream
-/// that only its own answer frees. So each travels as a request of its own.
+/// partition answers it. A processor's unit can need room in the next relay before it answers. A
+/// reingestor that reads the relay can need a shared stream before it makes that room, and the next
+/// processor makes it only once a claim of its own was answered. Were two of these to take streams
+/// from each other, one could wait for a stream that only its own answer frees. So each travels as
+/// a request of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ClaimRequestKind {
     /// To another partition of the parametrizer.
@@ -1632,8 +1633,8 @@ mod tests {
     }
 
     /// A placement holds a shared stream while its partition claims the key from another one. The
-    /// holder of a processor's or a relay's state may need such a stream to report activity before
-    /// it answers. So the two claims must not take streams from each other, and travel as different
+    /// holder of a processor's state may wait for a reingestor that needs such a stream before it
+    /// answers. So the two claims must not take streams from each other, and travel as different
     /// requests. Each node here answers only the one it should get.
     #[nervix_primitives::test]
     async fn a_claim_on_a_partition_and_a_claim_on_state_travel_as_different_requests() {

@@ -977,7 +977,7 @@ every kind of command that others wait for:
 
 | Use | Reserved slots | What its answer may wait for |
 | --- | ---: | --- |
-| Claims on a processor's or a relay's state | 32 | For a processor's release, the branch's last work: its activity reports, and room in the next relay for its output. For a forget, a save on the node that answers |
+| Claims on a processor's or a relay's state | 32 | For a processor's release, the branch's last work: room in the next relay for its output, which a reingestor there makes only after its own placement or activity report. For a forget, a save on the node that answers |
 | Shared commands, among them branch placements and activity reports | 32 | A claim of the partition's owner on another partition, and what the owner tells its followers |
 | Claims of one partition's owner on another partition | 32 | What the other partition's owner tells its followers |
 | What a partition's owner tells its followers | 32 | The pages of the owner's complete table |

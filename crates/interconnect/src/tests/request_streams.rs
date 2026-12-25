@@ -385,8 +385,9 @@ async fn an_owners_key_claim_advances_with_every_shared_command_stream_occupied(
     .await;
 }
 
-/// A processor answers a claim after the batch it runs, and that batch may be waiting for a shared
-/// stream to report its activity, so the claims on processors share a stream no report can hold.
+/// A processor answers a claim after the batch it runs, and the output of that batch may be waiting
+/// for a reingestor that needs a shared stream, so the claims on processors share a stream that no
+/// reingestor can hold.
 #[nervix_primitives::test]
 async fn a_claim_on_a_processors_state_advances_with_every_shared_command_stream_occupied() {
     a_claim_is_answered_beside_occupied_streams(ProcessorClaimRequest(claim_of_acme(
