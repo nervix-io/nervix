@@ -29,7 +29,7 @@ use crate::{
     application::test_fixtures::{TestCertificateAuthority, test_interconnect},
     registry::ExecutionRevision,
     runtime::{
-        DomainRoutingSnapshot, DomainsElsewhere, RelayPartitioning,
+        DomainRoutingSnapshot, DomainsElsewhere,
         parametrizer_partition::TestBranchPartition,
         partition_holdings::HoldingsTracker,
         relay_interaction::RELAY_INTERACTION_COMMAND_CAPACITY,
@@ -37,6 +37,7 @@ use crate::{
             attach_loopback_cluster_over, domain, inherited_tenant_key,
             install_test_domain_revision, install_unpaced_test_domain, leave_test_units_unowned,
             named, place_test_units, scheduled_unit_without_reads, test_repartitioning_revision,
+            test_unit_transition,
         },
         units_taken_away::NamedUnits,
     },
@@ -120,13 +121,7 @@ impl GrownTopic {
             ModelKind::Deduplicator,
             named::<ModelName>("distinct_orders"),
         );
-        let transition = UnitPartitionTransition {
-            parametrizer: named("by_tenant"),
-            epoch: grown.number,
-            current: RelayPartitioning::of_partitions(inherited(8)),
-            previous: RelayPartitioning::of_partitions(inherited(4)),
-            unit: HOLDER,
-        };
+        let transition = test_unit_transition(&grown, HOLDER);
         let mut claimant_table = None;
         for unit in (0..8).map(Unit::partition) {
             let table = runtime.install_test_branch_partition_of_epoch(

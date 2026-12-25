@@ -30,13 +30,13 @@ use nervix_primitives::{sync::CancellationToken, time::timeout};
 
 use super::*;
 use crate::runtime::{
-    DomainRoutingSnapshot, DomainsElsewhere, RelayPartitioning,
+    DomainRoutingSnapshot, DomainsElsewhere,
     parametrizer_partition::copy_home::HeldCopy,
-    partition_claims::{PartitionClaimError, UnitPartitionTransition},
+    partition_claims::PartitionClaimError,
     test_fixtures::{
         attach_loopback_cluster, domain, inherited_tenant_key, install_test_domain_revision,
         install_unpaced_test_domain, leave_test_units_unowned, named, place_test_units,
-        test_execution_revision,
+        test_execution_revision, test_unit_transition,
     },
 };
 
@@ -307,13 +307,7 @@ async fn a_released_copy_is_not_taken_once_the_table_that_may_keep_it_is_lost() 
         )
     };
     let grown = ParametrizerPartitionEpoch::changed(None, inherited(4), inherited(8));
-    let transition = UnitPartitionTransition {
-        parametrizer: named("by_tenant"),
-        epoch: grown.number,
-        current: RelayPartitioning::of_partitions(inherited(8)),
-        previous: RelayPartitioning::of_partitions(inherited(4)),
-        unit: CLAIMANT,
-    };
+    let transition = test_unit_transition(&grown, CLAIMANT);
     let install_partition = |unit: Unit, owner: ClusterNodeName| {
         node.runtime.install_test_branch_partition_of_epoch(
             &node.domain,

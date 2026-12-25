@@ -20,7 +20,7 @@ use futures_util::FutureExt as _;
 use nervix_interconnect::{
     PartitionTransitionAnswer, PartitionTransitionResponse, ProcessorClaimRequest,
 };
-use nervix_models::{ClusterNodeName, ParametrizerName, ResolvedParametrizerPartitions};
+use nervix_models::{ClusterNodeName, ParametrizerPartitionEpoch, ResolvedParametrizerPartitions};
 use nervix_primitives::time::timeout;
 use nonzero_ext::nonzero;
 
@@ -28,12 +28,12 @@ use super::*;
 use crate::{
     application::test_fixtures::TestCertificateAuthority,
     runtime::{
-        DomainRoutingSnapshot, RelayPartitioning,
+        DomainRoutingSnapshot,
         checkpoint_server_fixtures::{CheckpointServer, PATIENCE},
         test_fixtures::{
             attach_loopback_cluster_over, domain, holder_start, install_test_domain_revision,
             install_unpaced_test_domain, named, place_test_units, publish_unit_state_identity,
-            string_branch_key, test_execution_revision,
+            string_branch_key, test_execution_revision, test_unit_transition,
         },
     },
 };
@@ -123,26 +123,21 @@ impl ClaimFromAnotherNode {
                 }
             })
             .expect("the holder answers claims once");
-        let epoch = PartitionEpochNumber::FIRST.next();
-        let divided_by = |partitions| {
-            RelayPartitioning::of_partitions(ResolvedParametrizerPartitions::Direct(partitions))
-        };
+        let grown = ParametrizerPartitionEpoch::changed(
+            None,
+            ResolvedParametrizerPartitions::Direct(nonzero!(4u16)),
+            ResolvedParametrizerPartitions::Direct(nonzero!(8u16)),
+        );
         Self {
             runtime,
             subject: PartitionClaimSubject {
                 domain,
                 entity,
-                epoch,
+                epoch: grown.number,
                 holder: HOLDER,
                 claimant: CLAIMANT,
             },
-            transition: UnitPartitionTransition {
-                parametrizer: named::<ParametrizerName>("by_tenant"),
-                epoch,
-                current: divided_by(nonzero!(8u16)),
-                previous: divided_by(nonzero!(4u16)),
-                unit: CLAIMANT,
-            },
+            transition: test_unit_transition(&grown, CLAIMANT),
             key,
             placement,
             holder,

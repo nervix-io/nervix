@@ -35,7 +35,7 @@ use crate::runtime::{
         SilentOwner, domain, inherited_tenant_key, install_test_domain_revision,
         install_unpaced_test_domain, named, place_test_units, scheduled_unit,
         scheduled_unit_without_reads, string_branch_key, test_execution_revision,
-        test_repartitioning_revision,
+        test_repartitioning_revision, test_unit_transition,
     },
 };
 
@@ -337,13 +337,7 @@ async fn a_held_branch_is_offered_to_the_partition_that_took_it_over() {
         revision,
         DomainRoutingSnapshot::default(),
     );
-    let transition = UnitPartitionTransition {
-        parametrizer: named("by_tenant"),
-        epoch: grown.number,
-        current: RelayPartitioning::of_partitions(eight),
-        previous: RelayPartitioning::of_partitions(four),
-        unit: Unit::partition(FORMER),
-    };
+    let transition = test_unit_transition(&grown, Unit::partition(FORMER));
     let begun_anew = EpochLifetimes::of(grown.number).first();
     let mut lifetimes = BTreeMap::from([
         (Unit::partition(FORMER), begun_anew),

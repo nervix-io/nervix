@@ -2065,6 +2065,24 @@ pub(super) fn test_repartitioning_revision(
         .assured("the test fixture schedules a complete domain revision")
 }
 
+/// The transition `unit` executes in while the partition count of `by_tenant` changes as `epoch`
+/// says, as the plan of a graph node that keeps state per key carries it.
+pub(super) fn test_unit_transition(
+    epoch: &nervix_models::ParametrizerPartitionEpoch,
+    unit: Unit,
+) -> super::partition_claims::UnitPartitionTransition {
+    let keeper = NodeRef::new(ModelKind::Relay, named::<ModelName>("profiles"));
+    let kept = nervix_models::MaterializedRelayState::LastByTimestamp;
+    let follower = test_tenant_relay("profiles", Some(kept));
+    let revision = test_repartitioning_revision(&domain("default"), epoch, [follower]);
+    let node = revision
+        .nodes
+        .get(&keeper)
+        .assured("the revision schedules the relay it was built with");
+    super::partition_claims::UnitPartitionTransition::of(node, unit)
+        .assured("the epoch changes the count of a relay that keeps state per key")
+}
+
 /// The relay `name` of the schema `event`, whose branches the parametrizer `by_tenant` divides.
 pub(super) fn test_tenant_relay(
     name: &str,
