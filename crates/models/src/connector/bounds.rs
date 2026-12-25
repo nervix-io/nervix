@@ -212,6 +212,9 @@ pub enum BufferOverflow {
     /// stops at once with a typed client failure naming both sizes. It is the client's failure,
     /// never a record's, and nothing retries it.
     StopClient,
+    /// A row that would create a new series beyond the bound is rejected under the emitter's
+    /// message-error policy; existing series keep updating.
+    RejectNewSeries,
 }
 
 /// One network wait a connector performs.

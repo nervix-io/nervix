@@ -88,6 +88,11 @@ pub(super) enum ProcessorBranchTaskError {
     OwnerDecision { branch: BranchScope },
     #[error("the processor task is unavailable ({branch})")]
     Unavailable { branch: BranchScope },
+    #[error(
+        "another node has gone on from an earlier copy of the processor's state, so this node \
+         takes no more rows into it ({branch})"
+    )]
+    StateLeftBehind { branch: BranchScope },
     #[error("the processor has not restored its branches")]
     RestorePending,
     #[error("the branch lifecycle the handed-over processor branches belong to is unavailable")]
@@ -367,9 +372,6 @@ pub(super) struct ProcessorNodeChannels {
     /// Where the supervisor tells that it runs every branch it restores. It drops the sender as it
     /// ends.
     pub(super) restore: watch::Sender<UnitRestore>,
-    /// Cancelled once a handover or the drop of the processor tells the unit to end, ahead of the
-    /// command that ends it.
-    pub(super) told_to_end: CancellationToken,
 }
 
 /// The domain-scoped execution context a processor task runs inside.
@@ -380,6 +382,10 @@ pub(in crate::runtime) struct ProcessorRuntimeContext {
     /// What becomes of the unit, which its branches read as a timer falls due, as they flush and as
     /// they stop.
     pub(super) course: watch::Receiver<UnitCourse>,
+    /// What the unit's handle told it of its end and of its state. The unit reads it where it
+    /// cannot take a command, while a batch in its hands waits for the owner of its partition, and
+    /// before each batch. A branch reads it before each save of its WASM guest.
+    pub(super) tenure: watch::Receiver<UnitTenure>,
 }
 
 impl ProcessorRuntimeContext {
@@ -390,18 +396,20 @@ impl ProcessorRuntimeContext {
         Self::on_course(runtime_handle, domain, UnitCourse::RunsOn)
     }
 
-    /// The context of a unit that starts on `course`. The unit's spawn installs the publication its
-    /// scheduled handle sets.
+    /// The context of a unit that starts on `course` and stays. The unit's spawn installs the
+    /// publications its scheduled handle sets.
     pub(in crate::runtime) fn on_course(
         runtime_handle: Runtime,
         domain: DomainName,
         course: UnitCourse,
     ) -> Self {
         let (_unit, course) = watch::channel(course);
+        let (_unit, tenure) = watch::channel(UnitTenure::Stays);
         Self {
             runtime_handle,
             domain,
             course,
+            tenure,
         }
     }
 }
@@ -433,6 +441,8 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
 ) -> ScheduledNodeTask {
     let (course, course_rx) = watch::channel(UnitCourse::current(&context.course));
     context.course = course_rx;
+    let (tenure, tenure_rx) = watch::channel(UnitTenure::Stays);
+    context.tenure = tenure_rx;
     let shutdown_rx = shutdown_tx.subscribe();
     let (commands, command_rx) = mpsc::channel(RELAY_INTERACTION_COMMAND_CAPACITY);
     let (reads, read_rx) = mpsc::channel(PROCESSOR_UNIT_READ_CAPACITY);
@@ -444,13 +454,11 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
         None
     };
     let (restore_tx, restore) = watch::channel(UnitRestore::Pending);
-    let told_to_end = CancellationToken::new();
     let channels = ProcessorNodeChannels {
         commands: command_rx,
         reads: read_rx,
         claim_reports,
         restore: restore_tx,
-        told_to_end: told_to_end.clone(),
     };
     let metrics = if template.owner.node.kind == ModelKind::Inferencer {
         Some(context.runtime_handle.inferencer_state_metrics(
@@ -484,7 +492,7 @@ pub(in crate::runtime) fn spawn_processor_node_runtime_with_handoffs(
         change_turn,
         claim_turn: ClaimStepTurn::default(),
         course,
-        told_to_end,
+        tenure,
         task,
     }
 }
@@ -700,7 +708,7 @@ async fn until_restore_progresses(attempt: &mut Option<ProcessorBranchRestoreAtt
 /// move.
 async fn until_input_asks_again(
     resting: &mut Option<PartitionMoveWait>,
-    told_to_end: &CancellationToken,
+    tenure: &watch::Receiver<UnitTenure>,
     stop: &watch::Receiver<bool>,
 ) {
     match resting {
@@ -708,7 +716,7 @@ async fn until_input_asks_again(
             let mut stop = stop.clone();
             nervix_primitives::select! {
                 biased;
-                () = told_to_end.cancelled() => {}
+                () = UnitTenure::until_it_ends(tenure) => {}
                 () = wait_for_shutdown(&mut stop) => {}
                 () = nervix_primitives::expect_lint!(
                     nervix::lifecycle_call,
@@ -744,10 +752,10 @@ pub(super) struct ProcessorNodeDispatchContext<'a> {
     /// The unit's publication of its course, which every branch the unit builds for a key's first
     /// batch follows, as its restored branches do.
     pub(super) course: &'a watch::Receiver<UnitCourse>,
-    /// Cancelled once a handover or the drop of the processor tells the unit to end.
-    pub(super) told_to_end: &'a CancellationToken,
     /// The domain's shutdown, which is what tells the unit to stop.
     pub(super) stop: &'a watch::Receiver<bool>,
+    /// What the unit's handle told it of its end and of its state.
+    pub(super) tenure: &'a watch::Receiver<UnitTenure>,
 }
 
 impl ProcessorNodeDispatchContext<'_> {
@@ -772,6 +780,31 @@ impl ProcessorNodeDispatchContext<'_> {
                 None
             }
         }
+    }
+
+    /// Refuses `batch` for `key`'s branch and answers `true` when nobody goes on from the state
+    /// the unit would confirm the batch's rows into. Their source sends them again, to the node
+    /// that has the state now.
+    ///
+    /// The guest of a WASM processor passes on what it makes of its rows before the processor
+    /// confirms them, and some sources never send a row again. So its branch takes the batch, and
+    /// refuses the rows only as it would save the guest.
+    fn refuses_for_lost_state(&self, key: &Option<BranchKey>, batch: &RelayRecordBatch) -> bool {
+        let refuses = self.template.owner.node.kind != ModelKind::WasmProcessor
+            && UnitTenure::loses_state(self.tenure);
+        if refuses {
+            self.runtime_handle
+                .handle_internal_processor_error_for_acks(
+                    self.domain,
+                    self.template.owner.node.kind,
+                    &self.template.owner.node.identifier,
+                    batch.acks.iter(),
+                    &Report::new(ProcessorBranchTaskError::StateLeftBehind {
+                        branch: BranchScope::from(key),
+                    }),
+                );
+        }
+        refuses
     }
 
     /// The branch the unit holds for `key`, which takes input accepted at `accepted_at`. The branch
@@ -978,6 +1011,10 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         ..
     } = *context;
     let key = batch.key.clone();
+    // Asked here too, so such a batch neither asks for its branch nor begins one.
+    if context.refuses_for_lost_state(&key, &batch) {
+        return DispatchedInput::Done;
+    }
     // A step running beside the unit is stopping the key's branch or replacing it: the batch waits
     // for the step's outcome, and is dispatched once it has applied.
     if let Some(state) = instances.get(&key)
@@ -1070,7 +1107,7 @@ pub(super) async fn dispatch_processor_node_input_beside_builds(
         nervix::lifecycle_call,
         "the missing or replacement branch builds one retained task under its branch key and \
          incarnation",
-        first.begin_build(runtime_handle, domain, template, context.course)
+        first.begin_build(context)
     );
     let progress = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,
@@ -1227,22 +1264,21 @@ impl FirstBatch {
     )]
     fn begin_build(
         &self,
-        runtime: &Runtime,
-        domain: &DomainName,
-        template: &Arc<BranchTemplate>,
-        course: &watch::Receiver<UnitCourse>,
+        unit: &ProcessorNodeDispatchContext<'_>,
     ) -> CapacityAttempt<NewBranchBuild> {
         let waits = CapacityWaits::new();
-        let opening =
-            RetainedStateOpening::ReportingWaits(runtime.executor().reporting_waits_to(&waits));
-        // The branch follows its unit's course, so a change reaches every branch of the unit, whether
-        // a first batch or a restore built it.
+        let opening = RetainedStateOpening::ReportingWaits(
+            unit.runtime_handle.executor().reporting_waits_to(&waits),
+        );
+        // The branch follows what its unit is told, so a change reaches every branch of the unit,
+        // whether a first batch or a restore built it.
         let context = ProcessorRuntimeContext {
-            runtime_handle: runtime.clone(),
-            domain: domain.clone(),
-            course: course.clone(),
+            runtime_handle: unit.runtime_handle.clone(),
+            domain: unit.domain.clone(),
+            course: unit.course.clone(),
+            tenure: unit.tenure.clone(),
         };
-        let template = Arc::clone(template);
+        let template = Arc::clone(unit.template);
         let key = self.key.clone();
         let incarnation = self.incarnation;
         CapacityAttempt::start(waits, async move {
@@ -1356,6 +1392,9 @@ async fn deliver_processor_node_input(
     batch: RelayRecordBatch,
     dequeued_work: NodeQuiesceWorkGuard,
 ) {
+    if context.refuses_for_lost_state(&key, &batch) {
+        return;
+    }
     let ProcessorNodeDispatchContext {
         runtime_handle,
         domain,
@@ -1702,7 +1741,9 @@ async fn run_processor_branch_task(
         runtime_handle,
         domain,
         course,
+        tenure,
     } = context;
+    branch.unit_tenure = Some(tenure);
     let mut course = BranchCourse::follow(course, branch.owner.node.kind);
     let mut force_flush = nervix_primitives::expect_lint!(
         nervix::lifecycle_call,

@@ -102,7 +102,7 @@ async fn hold_while_batches_are_on_their_way(
 
     // The owner takes one batch at a time from its buffer and hands it on, as its task does.
     let handing_on = services.clone();
-    let (_owner_runs, owner_stop) = watch::channel(false);
+    let (_owner_runs, orders) = watch::channel(RelayOwnerOrder::Serve);
     let owner_task = nervix_primitives::task::spawn(async move {
         for _ in 0..BATCHES {
             let batch = owner_receiver
@@ -116,7 +116,7 @@ async fn hold_while_batches_are_on_their_way(
                     Unit::SINGLE,
                     &batch,
                     &ConfiguredFaultInjection::default(),
-                    &owner_stop,
+                    &orders,
                 )
                 .await
                 .assured("the relay keeps its one attached consumer");

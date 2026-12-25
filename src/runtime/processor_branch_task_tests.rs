@@ -649,28 +649,25 @@ mod set_aside_input_shuttle {
             }
         };
 
-        let told_to_end = CancellationToken::new();
+        let (unit, tenure) = watch::channel(UnitTenure::Stays);
         let (domain_ends, stop) = watch::channel(false);
-        let ending = nervix_primitives::task::spawn({
-            let told_to_end = told_to_end.clone();
-            async move {
-                match end {
-                    End::StopWithTheDomain => {
-                        domain_ends.send_replace(true);
-                    }
-                    End::HandoverOrDrop => told_to_end.cancel(),
+        let ending = nervix_primitives::task::spawn(async move {
+            match end {
+                End::StopWithTheDomain => {
+                    domain_ends.send_replace(true);
                 }
-                // A domain keeps its signal until its units have ended.
-                domain_ends
+                End::HandoverOrDrop => UnitTenure::leave(&unit),
             }
+            // A domain keeps its signal, and a handle its unit, until the units have ended.
+            (domain_ends, unit)
         });
-        until_input_asks_again(&mut Some(partition_move), &told_to_end, &stop).await;
+        until_input_asks_again(&mut Some(partition_move), &tenure, &stop).await;
 
         assert!(
-            *stop.borrow() || told_to_end.is_cancelled(),
+            *stop.borrow() || UnitTenure::ends(&tenure),
             "a batch waits for its move until the unit is told to end"
         );
-        let _domain_ends = ending
+        let _signals = ending
             .await
             .assured("a panicking check task fails its Shuttle execution");
     }
@@ -785,8 +782,8 @@ async fn a_branch_built_for_a_first_batch_follows_its_units_course() {
             template: &template,
             domain_clock: &domain_clock,
             course: &course,
-            told_to_end: &CancellationToken::new(),
             stop: &stop,
+            tenure: &staying_unit(),
         },
         &mut instances,
         named("orders"),
@@ -851,8 +848,8 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             template: &template,
             domain_clock: &domain_clock,
             course: &course_that_runs_on(),
-            told_to_end: &CancellationToken::new(),
             stop: &stop,
+            tenure: &staying_unit(),
         },
         &mut instances,
         named("orders"),
@@ -871,8 +868,8 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             template: &template,
             domain_clock: &domain_clock,
             course: &course_that_runs_on(),
-            told_to_end: &CancellationToken::new(),
             stop: &stop,
+            tenure: &staying_unit(),
         },
         &mut instances,
         named("orders"),
@@ -894,8 +891,8 @@ async fn processor_branch_tasks_are_created_and_reused_per_branch_key() {
             template: &template,
             domain_clock: &domain_clock,
             course: &course_that_runs_on(),
-            told_to_end: &CancellationToken::new(),
             stop: &stop,
+            tenure: &staying_unit(),
         },
         &mut instances,
         named("orders"),
@@ -965,8 +962,8 @@ async fn an_unparametrized_processor_offers_its_lifecycle_as_its_branch_appears(
             template: &template,
             domain_clock: &domain_clock,
             course: &course_that_runs_on(),
-            told_to_end: &CancellationToken::new(),
             stop: &stop,
+            tenure: &staying_unit(),
         },
         &mut instances,
         named("orders"),
@@ -1054,8 +1051,8 @@ async fn processor_dispatch_hands_dequeued_work_into_branch_mailbox() {
                 .bind_domain_clock(&domain)
                 .expect("the fixture installs a running unpaced clock"),
             course: &course_that_runs_on(),
-            told_to_end: &CancellationToken::new(),
             stop: &stop,
+            tenure: &staying_unit(),
         },
         &mut instances,
         input_relay.clone(),
@@ -1137,8 +1134,8 @@ async fn accepted_processor_input_records_branch_activity_at_its_own_domain_time
             template: &template,
             domain_clock: &domain_clock,
             course: &course_that_runs_on(),
-            told_to_end: &CancellationToken::new(),
             stop: &stop,
+            tenure: &staying_unit(),
         },
         &mut instances,
         input_relay.clone(),
@@ -1663,7 +1660,6 @@ async fn processor_handoff_drains_ready_batches_from_every_input() {
             reads: read_rx,
             claim_reports: None,
             restore,
-            told_to_end: CancellationToken::new(),
         },
         Vec::new(),
         Duration::from_secs(60),

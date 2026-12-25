@@ -54,6 +54,8 @@ checks = [
   "connection::relay_owner::tests::shuttle_peer_retirement_racing_runtime_admission_releases_the_exact_intake",
   "connection::relay_owner::tests::shuttle_a_wait_for_a_runs_end_is_never_missed_when_its_next_run_binds",
   "connection::relay_owner::tests::shuttle_a_wait_for_a_runs_end_is_never_missed_when_membership_retires_its_peer",
+  "connection::relay_owner::tests::shuttle_a_grants_wait_for_membership_is_never_missed_when_its_sender_is_listed",
+  "connection::relay_owner::tests::shuttle_a_grants_wait_for_membership_is_never_missed_when_its_owner_ends",
   "connection::relay_owner::tests::shuttle_a_requested_relay_rebind_waits_for_the_peer_to_return",
   "connection::relay_owner::tests::shuttle_a_claimed_body_racing_cancellation_keeps_one_reconcilable_verdict",
   "connection::relay_owner::tests::shuttle_another_peer_progresses_while_one_peer_holds_its_protocol_guard",
@@ -576,10 +578,13 @@ checks = [
   "runtime::relay_boundary::shuttle_tests::shuttle_a_routed_batch_is_counted_before_its_admission_is_reported",
   "runtime::relay_boundary::shuttle_tests::shuttle_a_routed_batch_racing_a_joining_consumer_reserves_a_share_for_every_delivery",
   "runtime::relay_boundary::shuttle_tests::shuttle_a_swap_fence_never_waits_for_a_producer_that_waits_for_the_owner_buffer",
+  "runtime::relay_boundary::shuttle_tests::shuttle_an_owner_a_swap_ends_under_its_hold_hands_on_every_batch_it_accepted",
   "runtime::relay_boundary::shuttle_tests::shuttle_an_owner_delivery_counts_from_its_admission_and_enters_under_a_drain_hold",
   "runtime::relay_boundary::shuttle_tests::shuttle_drop_captures_a_consumer_departure_racing_relay_destruction",
   "runtime::relay_boundary::shuttle_tests::shuttle_emitter_instances_receive_only_their_partitions_while_a_sibling_moves",
   "runtime::relay_boundary::shuttle_tests::shuttle_owner_fanout_waits_for_an_attached_consumer_move_and_is_acknowledged",
+  "runtime::relay_boundary::shuttle_tests::shuttle_routed_batches_racing_the_replacement_of_their_reader_reach_one_of_the_two_once",
+  "runtime::relay_channel::shuttle_tests::shuttle_a_hold_of_a_relay_and_one_of_its_state_each_free_only_their_own_waiters",
   "runtime::relay_channel::shuttle_tests::shuttle_a_released_departure_racing_a_delivery_accounts_each_share_once",
   "runtime::relay_channel::shuttle_tests::shuttle_canceled_dispatch_returns_its_permit_to_the_gate_fence",
   "runtime::relay_channel::shuttle_tests::shuttle_capacity_growth_admits_waiting_publishers_without_a_take",
@@ -668,6 +673,9 @@ checks = [
   "runtime::state_table_read::keys::shuttle_tests::shuttle_a_page_goes_on_once_its_node_shows_the_tables_it_walks",
   "runtime::state_table_read::keys::shuttle_tests::shuttle_a_page_lists_nothing_by_a_table_that_may_lack_a_restored_branch",
   "runtime::state_table_read::keys::shuttle_tests::shuttle_a_page_stops_waiting_once_the_application_it_waits_for_has_failed",
+  "runtime::swap_stops::emptying::shuttle_tests::shuttle_a_processor_is_empty_once_the_branch_whose_guest_it_waits_for_has_ended",
+  "runtime::swap_stops::emptying::shuttle_tests::shuttle_a_processor_is_empty_only_once_it_is_done_with_what_was_queued",
+  "runtime::swap_stops::emptying::shuttle_tests::shuttle_a_processor_is_empty_only_once_its_guest_flushed_after_its_last_batch",
   "runtime::task_status::tests::shuttle_status_observers_read_coherent_error_and_retry",
   "runtime::wasm_checkpoint::shuttle_tests::shuttle_a_held_input_resolves_once_after_its_guest_is_saved",
   "runtime::wasm_checkpoint::shuttle_tests::shuttle_a_held_input_whose_delivery_failed_is_negatively_acknowledged",
@@ -774,3 +782,10 @@ checks = [
   "shuttle_tests::shuttle_a_use_racing_a_replacement_sees_one_whole_set_and_later_uses_see_the_removal",
 ]
 name = "nervix-storage-keys"
+
+[[package]]
+checks = [
+  "exposition::shuttle_tests::shuttle_scrape_interleaved_with_writes_and_first_series_never_observes_partial_snapshot",
+  "exposition::shuttle_tests::shuttle_unregistration_racing_scrape_never_exposes_ended_emitter_family",
+]
+name = "nervix-connector-prometheus"
