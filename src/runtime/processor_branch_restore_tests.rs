@@ -2147,8 +2147,9 @@ async fn a_replaced_processor_hands_over_the_branches_it_has_not_restored() {
     let restored = successor.restored_lifecycle().await;
     assert_eq!(
         (restored.lsm, branch_lifetimes(&restored)),
-        (5, vec![(alpha.clone(), 3), (beta.clone(), 4)]),
-        "the successor resumes every handed-over branch under its lifetime"
+        (6, vec![(alpha.clone(), 3), (beta.clone(), 4)]),
+        "the successor resumes every handed-over branch under its lifetime, and its lifecycle has \
+         the next revision, because they were active later than the stored one says"
     );
     assert_eq!(
         fixture
