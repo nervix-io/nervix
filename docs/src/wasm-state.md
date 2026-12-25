@@ -706,13 +706,14 @@ depends on how the reset goes on:
 | --- | --- |
 | Reaches `Ready` | Runs once, in the new lifetime |
 | Fails before `Publishing` and is given up | Runs once, in the previous lifetime |
-| Stops on the way, neither `Ready` nor given up | Is negatively acknowledged, and so is every further input of the scope until the same request goes on with the reset |
+| Stops on the way, neither `Ready` nor given up | Is negatively acknowledged, and so is every further input of the scope until the reset goes on |
 
 A reset has stopped once its gate is open although the owner has yet to complete it or give it up.
 That takes a genuine failure after `Publishing`, a leader that is lost before it finished, or a reset
-that takes longer than `ENTITY_GATE_DEADLINE`. Nobody goes on with it until its request is asked for
-again. Input kept until then would fill the relays, and that request could not close their gate
-behind it. An ingestor with acknowledgements sends the refused input again.
+that takes longer than `ENTITY_GATE_DEADLINE`. After a lost leader, the next one goes on with the same
+request. A reset that was reported as failed [is not taken up again](#failure-and-retry). Input kept
+while a reset is stopped would fill the relays, and the request that goes on could not close their
+gate behind it. An ingestor with acknowledgements sends the refused input again.
 
 What waits is bounded by what the relays keep. Once as many batches wait as the processor's input
 relays may buffer for the unit (their `CAPACITY`), the owner leaves all further input in the relays
@@ -763,6 +764,14 @@ also retained: replaying that command returns its failure. See [Coordinated WASM
 Reset Publications](./consensus-storage-and-replication.md#coordinated-wasm-reset-publications),
 [Command Completion](./command-completion.md#lifecycle-and-ownership), and [Coordinated WASM
 Guest-State Reset](./control-plane.md#coordinated-wasm-guest-state-reset).
+
+A reset that was reported as failed can leave its scope stopped: one that failed after `Publishing`,
+and one that ran into `ENTITY_GATE_DEADLINE` after an owner had begun to prepare. Nothing takes such a
+reset up again. The owner keeps refusing the scope's input, every other reset of the processor is
+refused, and a change of the partition count stays open. [Binding the processor to another version of
+its module](#rebinding-and-rollback) ends that and starts every branch without guest state; the same
+module uploaded as a new version is enough. Restarting the owner's node ends it only while the reset
+has not reached `Publishing`, and then the previous lifetime goes on.
 
 ## Guest-Requested Reset
 

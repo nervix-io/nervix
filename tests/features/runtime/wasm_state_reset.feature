@@ -855,7 +855,9 @@ Feature: Coordinated WASM processor state reset
   # the state away and before partition 5 has it, so beta runs in neither for the whole reset.
   # The guest notes every second record of a branch as even. Beta's records 2 and 3 wait for the
   # takeover when the reset begins and record 4 joins them after it: counted afresh only record 3
-  # is even, and on top of the old count 2 and 4 would be.
+  # is even, and on top of the old count 2 and 4 would be. An ingestor may put records that reach it
+  # together into one batch, and the guest counts a batch once, so the scenario sends a record only
+  # after the one before it has left the ingestor.
   @wasm_reset_moving_branch
   Scenario Outline: A reset of every WASM branch also starts the branch afresh that is still moving when the reset ends
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -880,11 +882,19 @@ Feature: Coordinated WASM processor state reset
       """
       {"tenant":"beta","sequence":2}
       """
-    And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
+    Then within "60s" the partition install of WASM processor "counting_guest" reaches its hold
+    When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
       {"tenant":"beta","sequence":3}
       """
-    Then within "60s" the partition install of WASM processor "counting_guest" reaches its hold
+    Then cluster observability metric "nervix_messages_total" with labels eventually totals 2
+      """
+      domain="{{domain}}"
+      target_kind="RELAY"
+      target="counted_input_events"
+      direction="received"
+      partition="5"
+      """
     When these Plexus commands are executed through the client on the leader node
       """
       RESET WASM PROCESSOR counting_guest STATE FOR ALL BRANCHES;
@@ -927,11 +937,11 @@ Feature: Coordinated WASM processor state reset
       | 1            | 0             |
       | 3            | 1             |
 
-  # Four partitions move beta from partition 5 to 1 and leave delta in 3. The scenario holds beta's
-  # takeover and then the reset where it stopped delta's guest. A node prepares its partitions in
-  # order, so on one node partition 1 is prepared by then, without beta. Beta's state arrives there
-  # before the reset publishes the new lifetime. Beta's waiting record 2 runs only after the reset,
-  # as the first of the new count, so record 3 is even. On top of the old count record 2 would be.
+  # Four partitions move beta from partition 5 to 1, where gamma stays. The scenario holds beta's
+  # takeover and then the reset where it stopped gamma's guest, so beta's old state arrives in
+  # partition 1 after the reset began to replace the guests there and before it publishes the new
+  # lifetime. Beta's waiting record 2 runs only after the reset, as the first of the new count, so
+  # record 3 is even. On top of the old count record 2 would be.
   @wasm_reset_moving_branch
   Scenario Outline: A reset of every WASM branch also starts the branch afresh whose move ends while the reset is prepared
     Given runtime replication is configured with replica count <replica_count> and snapshot interval "100ms"
@@ -944,7 +954,7 @@ Feature: Coordinated WASM processor state reset
       """
     And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
-      {"tenant":"delta","sequence":1}
+      {"tenant":"gamma","sequence":1}
       """
     Then within "30s" the 2 branches of WASM PROCESSOR "counting_guest" have revision 1 on disk and on <replica_count> replicas
     When the next partition install of WASM processor "counting_guest" is held
@@ -974,7 +984,7 @@ Feature: Coordinated WASM processor state reset
       """
     And http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
-      {"tenant":"delta","sequence":2}
+      {"tenant":"gamma","sequence":2}
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
@@ -983,11 +993,11 @@ Feature: Coordinated WASM processor state reset
     And the relay subscription does not receive a payload within "1500ms"
     When http payload is posted to host "wasm-reset-{{test_id}}.example.com" path "/events"
       """
-      {"tenant":"delta","sequence":3}
+      {"tenant":"gamma","sequence":3}
       """
     Then within "30s" the relay subscription receives exactly one payload for each fragment set
       """
-      key={"tenant":"delta"} | "tenant":"delta" | "note":"even"
+      key={"tenant":"gamma"} | "tenant":"gamma" | "note":"even"
       """
     And within "60s" DESCRIBE PARAMETRIZER "by_tenant" on node "node-1" reports no partition transition
 
