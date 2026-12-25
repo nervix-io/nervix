@@ -1,7 +1,10 @@
 //! What a processor branch task spends on each batch it handles, measured through its production
 //! owner: a junction, which passes every batch on, the same junction with every batch counted in its
-//! branch, a reorderer, which holds what it takes for a millisecond and then releases it in order,
-//! and a correlator, whose right batches match every row its left batches left waiting.
+//! branch, a reorderer, which holds what it takes for a millisecond and then releases it in order, a
+//! correlator, whose right batches match every row its left batches left waiting under a key of its
+//! own, and a correlator whose rows all share one key. After each measurement it reports the bytes
+//! the node's state memory accounts for between whole rounds of batches and once the next round's
+//! first batch was taken, which for a correlator are its records waiting under their keys.
 
 use std::{hint::black_box, num::NonZeroUsize, time::Duration};
 
@@ -42,6 +45,10 @@ fn processor_branch_benches(criterion: &mut Criterion) {
         ),
         (ProcessorBranchBenchmarkCase::Reorderer, "reorderer"),
         (ProcessorBranchBenchmarkCase::Correlator, "correlator"),
+        (
+            ProcessorBranchBenchmarkCase::CorrelatorOneKey,
+            "correlator_one_key",
+        ),
     ] {
         let mut group = criterion.benchmark_group(format!("processor_branches/{label}"));
         for rows in ROWS {
@@ -56,6 +63,13 @@ fn processor_branch_benches(criterion: &mut Criterion) {
             assert!(
                 runtime.block_on(benchmark.passes_rows_on(Duration::from_secs(10))),
                 "the measured {label} passes rows on, so the measurement covered its output"
+            );
+            let between_rounds = benchmark.held_bytes();
+            runtime.block_on(benchmark.run(1));
+            println!(
+                "processor_branches/{label}/{rows}_rows retains {between_rounds} held bytes \
+                 between rounds and {} once the next first batch was taken",
+                benchmark.held_bytes()
             );
             runtime.block_on(benchmark.stop());
         }

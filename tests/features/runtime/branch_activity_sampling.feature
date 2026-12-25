@@ -35,6 +35,8 @@ Feature: Branch activity sampling
 
       CREATE SCHEMA user_id_branch ( user_id I64 );
 
+      CREATE SCHEMA correlated_user_key ( user_id I64 );
+
       CREATE PARAMETRIZER by_correlated_users SCHEMA user_id_branch TTL <branch_ttl> MAX BRANCHES 1024 EVICT LRU;
 
       CREATE RELAY left_events SCHEMA notification PARAMETRIZED BY by_correlated_users;
@@ -76,7 +78,7 @@ Feature: Branch activity sampling
       CREATE CORRELATOR match_users
         LEFT FROM left_events
         RIGHT FROM right_events
-        CORRELATE WHERE left.user_id = right.user_id
+        CORRELATE BY SCHEMA correlated_user_key LEFT INHERIT user_id RIGHT INHERIT user_id
         MATCH EARLIEST
         MAX TIME <match_time>
         ON CORRELATION TIMEOUT DROP, DROP

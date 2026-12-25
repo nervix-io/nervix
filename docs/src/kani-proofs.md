@@ -305,12 +305,13 @@ remainder boundary.
 
 Every proof names its solver, CaDiCaL for all current proofs, and its budget in `timeout_seconds`.
 The budget is 45 seconds unless measurement shows a proof needs more: the bounded writer's two step
-proofs have 90 seconds after the accepting step timed out at 45, and so has the proof about an idle
-branch, which took 39 seconds on a busy host because the times in it pass through a timestamp's
-calendar arithmetic. The runner also bounds each verifier invocation, compilation included, at 600
-seconds. A timeout leaves the claim unverified and fails the run. A proof that does not finish is
-split by its natural partition, by unit, by membership or by step as the families above are, and
-never shrunk below the claim it registers.
+proofs have 90 seconds after the accepting step timed out at 45. The runner also bounds each
+verifier invocation, compilation included, at 600 seconds. A timeout leaves the claim unverified
+and fails the run. A proof that does not finish is split by its natural partition, by unit, by
+membership or by step as the families above are, and never shrunk below the claim it registers.
+
+The proof about an idle branch has 90 seconds too. It took 39 seconds on a busy host, because the
+times in it pass through a timestamp's calendar arithmetic.
 
 ## Negative Qualification
 

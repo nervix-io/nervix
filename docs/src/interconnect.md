@@ -3154,7 +3154,10 @@ Branch-aggregate metrics retain the exact encoded bytes first selected for each 
 elapsed times are captured once. Describing, streaming and persisting that revision therefore
 agree byte for byte, and restoration retains the incoming bytes until the next metric update.
 The replica opens a Snapshot-subquota bulk stream for the described revision; the owner refuses a revision it no longer
-holds. Chunks are at most the configured bulk chunk size (64 KiB by default). The stream's bulk
+holds. A stateful inferencer publishes after every batch that advanced its tensors, so the owner of
+one keeps the checkpoint it described to a replica until that replica has opened it, also when a newer
+one replaced it in the store ([Publication, Persistence And
+Replicas](./inferencer-state.md#publication-persistence-and-replicas)). Chunks are at most the configured bulk chunk size (64 KiB by default). The stream's bulk
 receive window lets the owner keep sixteen default chunks in flight. Bandwidth, not round trips,
 therefore paces a large checkpoint, and a loaded replica fetches a 40 MiB guest save in 40 window
 round trips rather than 640. Neither side holds the whole checkpoint, and no size bound applies to

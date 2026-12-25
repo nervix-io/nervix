@@ -194,3 +194,47 @@ def test_held_rows_name_the_columns_of_their_ordering_key(
     assert [column.display_name for column in key_columns] == ["ordering_key.amount", "ordering_key.id"]
     assert "state.amount" in [column.display_name for column in columns]
     # ANCHOR_END: ordering_key
+
+
+def test_waiting_records_name_the_columns_of_their_correlation_key(
+    cluster: Cluster, session: nx.Session, unique: str
+) -> None:
+    orders = f"orders_{unique}"
+    payments = f"payments_{unique}"
+    paired = f"paired_{unique}"
+    key = f"pair_key_{unique}"
+    pairs = f"pair_row_{unique}"
+    correlator = f"pairing_{unique}"
+    ingestor = f"orders_in_{unique}"
+    completed(session, f"CREATE RELAY {orders} SCHEMA suite_row UNPARAMETRIZED;")
+    completed(session, f"CREATE RELAY {payments} SCHEMA suite_row UNPARAMETRIZED;")
+    completed(session, f"CREATE SCHEMA {key} (amount I64, id U32);")
+    completed(session, f"CREATE SCHEMA {pairs} (id U32);")
+    completed(session, f"CREATE RELAY {paired} SCHEMA {pairs} UNPARAMETRIZED;")
+    completed(session, f"""CREATE CORRELATOR {correlator} LEFT FROM {orders} RIGHT FROM {payments}
+        DETACHED CORRELATE BY SCHEMA {key}
+          LEFT INHERIT id SET amount = -left.amount RIGHT INHERIT id SET amount = -right.amount
+        MATCH EARLIEST MAX TIME 1h ON CORRELATION TIMEOUT DROP, DROP UNPARAMETRIZED
+        TO {paired} SET id = left.id FLUSH EACH 1h MAX BATCH SIZE 1MiB;""")
+    completed(session, f"""CREATE CLIENT PRODUCER INGESTOR {ingestor}
+        FROM SCHEMA suite_row MODE ACK SEQUENTIAL ACK TIMEOUT 60s RETRY POLICY BACKOFF 100ms MAX 1s
+        ON QUIESCE SUSPEND TIMESTAMP NOW TO {orders} INHERIT ALL UNPARAMETRIZED FLUSH IMMEDIATE;""")
+    with session.open_ingestor(cluster.domain, ingestor, input_fields(), batches=2, bytes=1 << 20, cancel=deadline()) as producer:
+        # The key negates the order's amount, so the waiting order's key reads -5 beside its own 5.
+        submission = producer.submit(build(producer.schema, [Row(73, amount=5)]), cancel=deadline())
+        assert producer.rejoin(submission, cancel=deadline()).result == nx.SubmissionResult.COMPLETED
+    # ANCHOR: correlation_key
+    def waiting_orders() -> nx.InspectionTable:
+        read = f"SHOW CORRELATOR {correlator} STATE left WHERE correlation_key.amount < 0 FORMAT JSON;"
+        inspection = execute(session, read).state_inspection
+        assert inspection is not None and inspection.table is not None
+        return inspection.table
+
+    wait_until(lambda: waiting_orders().rows == 1, "the correlator holding the order")
+    columns = waiting_orders().columns
+    key_columns = [column for column in columns if column.scope == nx.InspectionColumnScope.CORRELATION_KEY]
+    # The key's fields keep their declared names, in the key schema's order, beside the waiting
+    # order's own amount and id.
+    assert [column.display_name for column in key_columns] == ["correlation_key.amount", "correlation_key.id"]
+    assert "state.amount" in [column.display_name for column in columns]
+    # ANCHOR_END: correlation_key

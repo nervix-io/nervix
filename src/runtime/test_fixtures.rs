@@ -970,6 +970,32 @@ pub(super) fn test_key_plan(
     }
 }
 
+/// A correlation key of the schema `test_key`, with `fields`, whose sides write `left` and
+/// `right`.
+pub(super) fn test_correlation_key_plan(
+    left: &str,
+    right: &str,
+    fields: &[OptionalTestField],
+) -> crate::registry::CorrelationKeyPlan {
+    let side = |body: &str| {
+        let construction = construction(body);
+        nervix_models::KeyConstruction {
+            inherit: construction.inherit,
+            assignments: construction.assignments,
+        }
+    };
+    let declaration = nervix_models::CorrelationKey {
+        schema: named("test_key"),
+        left: side(left),
+        right: side(right),
+    };
+    let schema = test_key_plan("INHERIT unused", fields).schema;
+    crate::registry::CorrelationKeyPlan {
+        declaration,
+        schema,
+    }
+}
+
 pub(super) fn test_inherited_key_plan(
     field: &'static str,
     ty: ParseAsType,
@@ -1992,6 +2018,17 @@ impl FreezingMove {
 
     /// Gives the move up, so the unit goes on where it is.
     pub(super) fn give_up(self) {
+        self.end_hold();
+    }
+
+    /// Ends the hold of a move that committed, once its node runs the unit where the committed
+    /// schedule places it.
+    #[cfg(feature = "shuttle")]
+    pub(super) fn complete(self) {
+        self.end_hold();
+    }
+
+    fn end_hold(self) {
         self.freeze.remove(&self.coordination);
     }
 }

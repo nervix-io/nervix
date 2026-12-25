@@ -229,6 +229,7 @@ mod client_ingestor;
 mod correlator;
 mod deduplicator;
 mod deduplicator_archive;
+mod described_copies;
 mod domain_clock;
 mod domain_drain;
 mod domain_execution;
@@ -490,11 +491,11 @@ pub(crate) use client_ingestor::{
     ClientProducerOpenRequest, ClientProducerRetention, ClientSubmissionId, OpenedClientProducer,
 };
 use correlator::{
-    CorrelatorBranchState, CorrelatorComparisonContext, CorrelatorError, CorrelatorMatchedBatch,
-    CorrelatorOutputCompileContext, CorrelatorOutputContext, CorrelatorPendingMessage,
-    CorrelatorSide, CorrelatorTimeoutContext, compile_correlator_where_program,
-    correlate_incoming_message, enqueue_correlator_output, evaluate_correlator_output_batch,
-    handle_correlator_timeout_action,
+    ArrivingKeys, CorrelationKeyValue, CorrelatorBranchState, CorrelatorError,
+    CorrelatorMatchedBatch, CorrelatorOutputCompileContext, CorrelatorOutputContext,
+    CorrelatorPendingMessage, CorrelatorSide, CorrelatorTimeoutContext,
+    compile_correlator_key_programs, correlator_arriving_keys, enqueue_correlator_output,
+    evaluate_correlator_output_batch, handle_correlator_timeout_action,
 };
 use deduplicator::{
     AdmittedKey, CompiledDeduplicatorKeyProgram, DeduplicatorKey, DeduplicatorKeyspace,
@@ -700,18 +701,18 @@ use processor_template::{
     RetainedStateOpening, wasm_guest_call_schemas, wasm_instance_next_deadline,
 };
 use processors::{
-    BranchTemplate, CompiledCorrelatorOutputProgram, CompiledCorrelatorWhereProgram,
-    CompiledInferencerInputProgram, CompiledReordererProgram, CompiledWindowAggregateProgram,
-    FilterMapPlan, IngestorRouteTemplate, JunctionFlushContext, NewRowRoots, OwnOutput,
-    PlannedGeneralError, PlannedGeneralFailure, PlannedGeneralResult, PlannedMessageError,
-    PlannedSidecar, ProcessorCompileError, ProcessorLiveStateError, ProcessorMaterializedError,
-    ProcessorPlanRevision, ProcessorUnitRevision, ProgramName, PublishedProcessorPlan,
-    RelayProcessorNode, RelayProcessorOperationNode, RelayProcessorOperationTemplate,
-    RelayProcessorOutputNode, RelayProcessorOutputTemplate, RelayProcessorOutputsNode,
-    RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate, RelayProcessorTemplate,
-    ReorderKeyPart, ReordererOrdering, ReordererOutputBuffer, ReordererRowOrder, WasmAckContext,
-    WasmAckMap, WasmCompiledBranchProcessor, WasmFlushContext, WasmHeldInputs, WindowBounds,
-    WindowClosing, WindowFlushContext,
+    BranchTemplate, CompiledCorrelatorKeyProgram, CompiledCorrelatorKeyPrograms,
+    CompiledCorrelatorOutputProgram, CompiledInferencerInputProgram, CompiledReordererProgram,
+    CompiledWindowAggregateProgram, FilterMapPlan, IngestorRouteTemplate, JunctionFlushContext,
+    NewRowRoots, OwnOutput, PlannedGeneralError, PlannedGeneralFailure, PlannedGeneralResult,
+    PlannedMessageError, PlannedSidecar, ProcessorCompileError, ProcessorLiveStateError,
+    ProcessorMaterializedError, ProcessorPlanRevision, ProcessorUnitRevision, ProgramName,
+    PublishedProcessorPlan, RelayProcessorNode, RelayProcessorOperationNode,
+    RelayProcessorOperationTemplate, RelayProcessorOutputNode, RelayProcessorOutputTemplate,
+    RelayProcessorOutputsNode, RelayProcessorOutputsTemplate, RelayProcessorRelayTemplate,
+    RelayProcessorTemplate, ReorderKeyPart, ReordererOrdering, ReordererOutputBuffer,
+    ReordererRowOrder, WasmAckContext, WasmAckMap, WasmCompiledBranchProcessor, WasmFlushContext,
+    WasmHeldInputs, WindowBounds, WindowClosing, WindowFlushContext,
 };
 pub(in crate::runtime) use reconnect_backoff::{AcknowledgementKeepalive, RuntimeReconnectBackoff};
 use record_metadata::RecordMetadataColumns;
@@ -787,10 +788,10 @@ use test_fixtures::{
     publish_state_identity, publish_test_relay_routing, quiesce_test_batch, receiving_relay,
     row_value, runtime_with_dns, scheduled_model, scheduled_statement,
     scheduled_unit_without_reads, single_unit_base, single_unit_target, string_branch_key,
-    tenant_parametrizer_schedule, test_domain_clock, test_domain_clock_authority,
-    test_event_relays, test_execution_revision, test_ingestor_quiesce_control,
-    test_inherited_key_plan, test_junction, test_key_declaration, test_key_plan,
-    test_named_parametrization, test_optional_schema, test_parametrization,
+    tenant_parametrizer_schedule, test_correlation_key_plan, test_domain_clock,
+    test_domain_clock_authority, test_event_relays, test_execution_revision,
+    test_ingestor_quiesce_control, test_inherited_key_plan, test_junction, test_key_declaration,
+    test_key_plan, test_named_parametrization, test_optional_schema, test_parametrization,
     test_relay_boundary_services, test_repartitioning_revision, test_schema, test_tenant_relay,
     test_topology_revision, u32_branch_key, unpaced_domain_state,
     unparametrized_subscription_definition, validate_wasm_test_output_groups,
@@ -814,7 +815,7 @@ use vm_compile::{
     RuntimeFilterScope, RuntimeVmCompileError, RuntimeVmCompileResult, RuntimeVmSchema,
     RuntimeVmSchemaPair, bind_ingestor_filter_map_program, bind_ingestor_measure_program,
     bind_parametrization_program, bind_processor_output_filter_map_program,
-    bind_scoped_filter_program, collect_expression_field_paths, compile_emitter_filter_map_part,
+    bind_scoped_filter_program, compile_emitter_filter_map_part,
     compile_finalized_output_filter_program, compile_generator_set_program,
     compile_message_error_condition, compile_message_error_set_program,
     compile_processor_output_filter_map_program, compile_reorderer_program,

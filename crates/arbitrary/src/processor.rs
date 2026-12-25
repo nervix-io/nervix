@@ -66,12 +66,30 @@ impl Arbitrary<'_> {
 
     /// A key schema reference with a nonempty construction for either processor statement.
     pub(crate) fn processor_key(&mut self) -> nervix_models::ProcessorKey {
-        let inherit = self.entropy.flag().then(|| self.inheritance());
-        let assignments = self.assignments(usize::from(inherit.is_none()), false);
+        let construction = self.key_construction();
         nervix_models::ProcessorKey {
             schema: self.name(),
+            inherit: construction.inherit,
+            assignments: construction.assignments,
+        }
+    }
+
+    /// A nonempty key construction: inherited fields, ordered assignments or both.
+    fn key_construction(&mut self) -> nervix_models::KeyConstruction {
+        let inherit = self.entropy.flag().then(|| self.inheritance());
+        let assignments = self.assignments(usize::from(inherit.is_none()), false);
+        nervix_models::KeyConstruction {
             inherit,
             assignments,
+        }
+    }
+
+    /// A correlation key: one schema and a nonempty construction for each side.
+    fn correlation_key(&mut self) -> nervix_models::CorrelationKey {
+        nervix_models::CorrelationKey {
+            schema: self.name(),
+            left: self.key_construction(),
+            right: self.key_construction(),
         }
     }
 
@@ -114,7 +132,7 @@ impl Arbitrary<'_> {
         }
     }
 
-    /// A correlator matching its left and right inputs by a condition.
+    /// A correlator matching its left and right inputs by the key each side constructs.
     pub fn create_correlator(&mut self) -> CreateCorrelator {
         CreateCorrelator {
             error_arms: self.error_arms(),
@@ -128,7 +146,7 @@ impl Arbitrary<'_> {
                 ParametrizationScope::NodeWide,
             ),
             parametrized_by: self.node_parametrization(),
-            correlate_where: self.expression(),
+            correlate_by: self.correlation_key(),
             match_policy: self.entropy.pick([
                 CorrelatorMatchPolicy::Earliest,
                 CorrelatorMatchPolicy::Latest,

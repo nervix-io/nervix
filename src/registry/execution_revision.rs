@@ -2041,10 +2041,10 @@ mod tests {
                 ],
             ),
             (
-                "CREATE CORRELATOR pairs LEFT FROM events RIGHT FROM answers CORRELATE WHERE \
-                 left.value = right.value MATCH EARLIEST MAX TIME 10m ON CORRELATION TIMEOUT \
-                 DROP, DROP PARAMETRIZED BY by_tenant TO out SET tenant = left.tenant FLUSH \
-                 IMMEDIATE",
+                "CREATE CORRELATOR pairs LEFT FROM events RIGHT FROM answers CORRELATE BY SCHEMA \
+                 event_key LEFT INHERIT value RIGHT INHERIT value MATCH EARLIEST MAX TIME 10m ON \
+                 CORRELATION TIMEOUT DROP, DROP PARAMETRIZED BY by_tenant TO out SET tenant = \
+                 left.tenant FLUSH IMMEDIATE",
                 vec![
                     State::BranchAggregated,
                     State::BranchLifecycle,

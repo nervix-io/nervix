@@ -3253,14 +3253,17 @@ is exactly one `Page` (`StateInspectionPage`), `Table` (`StateTablePage`), or `R
 `StateTablePage` answers `SHOW ... STATE <table>` for materialized relays, deduplicators,
 reorderers, correlators, window processors and inferencers. It carries the table `name`, an
 ordered list of `StateTableColumn` values (each pairing `StateTableColumnScope` — `Partition`,
-`Branch`, `State` or `OrderingKey` — with its unmodified `RowField`, rendered as `partition`,
-`branch.<field>`, `state.<column>` or `ordering_key.<field>`), bounded unparametrized `NXRB`
+`Branch`, `State`, `OrderingKey` or `CorrelationKey` — with its unmodified `RowField`, rendered as
+`partition`, `branch.<field>`, `state.<column>`, `ordering_key.<field>` or
+`correlation_key.<field>`), bounded unparametrized `NXRB`
 RowBatch `frames` conforming positionally to those columns, `rows` counting the rows returned in
 this page, and an optional `continuation`. Columns appear in scope order (`Partition` -> `Branch`
--> `State` -> `OrderingKey`) with unique names within each scope, so a column of one scope may share
-its name with a column of another; unparametrized nodes carry no `Partition` or `Branch` columns.
-Only a reorderer's `pending` table carries `OrderingKey` columns: the fields of the key each held
-row is ordered by, in the key schema's order.
+-> `State` -> one key scope) with unique names within each scope, so a column of one scope may
+share its name with a column of another; unparametrized nodes carry no `Partition` or `Branch`
+columns. Only a reorderer's `pending` table carries `OrderingKey` columns: the fields of the key
+each held row is ordered by, in the key schema's order. Only a correlator's `left` and `right`
+tables carry `CorrelationKey` columns: the fields of the key each waiting record waits under, in
+the key schema's order. A table carries the columns of at most one key scope.
 
 `StateInspectionPage` answers `DESCRIBE LICENSE`, `SHOW OPERATIONS`, and `SHOW WASM PROCESSOR ...
 STATE`. It contains complete counts, unit count, ordered unit entries and an optional continuation.
