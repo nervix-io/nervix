@@ -4,8 +4,9 @@
 //!
 //! - **Owns.** Tests that a unit which restored its list of branches holds it for its replicas and
 //!   hands it to one that lacks it before any of its branches changes, that it does so with its next
-//!   snapshot when it could not store the list, and that a unit which takes over on its node does not
-//!   save a list again that its predecessor published.
+//!   snapshot when it could not store the list, that a unit which takes over on its node does not
+//!   save a list again that its predecessor published, and that it stores the one its predecessor
+//!   published and left unstored.
 //! - **Depends on.** The window fixture of the processor restore tests, the production supervisor
 //!   loop, the owner's answer to a replica and a state store whose writes a test can fail.
 //! - **Must not know.** How a replica stores a copy, or why a unit was given one.
@@ -232,6 +233,41 @@ async fn a_unit_that_takes_over_on_its_node_does_not_publish_its_list_again() {
         StdArc::ptr_eq(&before, &after),
         "the list the predecessor published stands"
     );
+}
+
+/// The replicas can have been told of a list that only the memory of the unit's node holds: a
+/// processor without a parametrizer tells them of its one branch before it stores the list, and an
+/// enforced stop can cut it off in between. The next start goes on from that list, and no branch
+/// changes it any more, so the start stores it. Otherwise a crash would bring the older one back.
+#[nervix_primitives::test]
+async fn a_unit_stores_the_list_it_restored_when_only_its_nodes_memory_held_it() {
+    let fixture = OpenWindowFixture::new();
+    let directory = tempfile::tempdir().expect("the state directory opens");
+    let (runtime, domain) = fixture.runtime(Executor::default(), &directory);
+    let branches = TwoBranches::new();
+    branches.store(&fixture, &runtime, &domain).await;
+    let placement = branch_lru_placement(&runtime, &domain, &fixture.template)
+        .expect("the unit's list is placed");
+    let stored = || {
+        runtime
+            .stored_runtime_state_snapshot(&placement)
+            .expect("the state store reads the list")
+            .expect("the store keeps a list of the unit")
+    };
+    let mut told = stored();
+    told.lsm = LIST + 1;
+    runtime
+        .replicated_branch_lifecycle(&placement)
+        .publish(told);
+    assert_eq!(stored().lsm, LIST, "only the memory has the later list");
+
+    let input = RelayBroadcast::with_capacity(nonzero_capacity(4));
+    let processor = fixture.start(&runtime, &domain, &input, Vec::new());
+    until_restored(&processor).await;
+    let left_to_a_crash = stored().lsm;
+    processor.stop().await;
+
+    assert_eq!(left_to_a_crash, LIST + 1);
 }
 
 #[cfg_attr(

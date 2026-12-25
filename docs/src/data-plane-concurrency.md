@@ -2520,12 +2520,13 @@ branches are installed, before it takes input. Branches that take no input leave
 unchanged, so nothing else would publish it, and a replica assigned meanwhile would be told of no
 branch, hold none of their states and continue empty once promoted. The publication costs the unit
 one write and one offer, however many branches it has. A unit that takes over from its predecessor
-on the same node finds the lifecycle published and does neither, and one that cannot store it runs
-its branches and publishes the lifecycle with its next snapshot. So does a unit that may have given
-keys away and starts from its store alone: the lifecycle there can lack a key that its replicas are
-not to hear of [any sooner](#confirming-a-forget). An entry point and a partition need no such step:
-their node holds no lifecycle in memory until they publish one, and answers a replica from its store
-until then.
+on the same node finds the lifecycle published and does neither, unless a stop cut the predecessor
+off [before it stored it](#saves-on-request). One that cannot store it runs its branches and
+publishes the lifecycle with its next snapshot. So does a unit that may have given keys away and
+starts from its store alone: the lifecycle there can lack a key that its replicas are not to hear of
+[any sooner](#confirming-a-forget). An entry point and a partition need no such step: their node
+holds no lifecycle in memory until they publish one, and answers a replica from its store until
+then.
 
 An owner that owes no offer holds no timer, so an established branch's input arms none. An owner
 without a replica forms no lifecycle for its new branches and offers them once a state assignment

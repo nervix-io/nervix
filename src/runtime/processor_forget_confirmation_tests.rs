@@ -24,6 +24,7 @@ use nervix_interconnect::{
 
 use super::*;
 use crate::runtime::{
+    branch_lifecycle_state::{BranchLifecycleCheckpoint, LifecycleReach},
     partition_holdings::HolderReply,
     processor_partition_moves::{
         HolderKeyRequest, HolderStep, HolderStepStart, begin_holder_step, finish_forget,
@@ -539,8 +540,10 @@ async fn a_holder_that_crashes_before_its_save_brings_the_key_back_and_is_asked_
 }
 
 /// A unit that starts again in the process it ran in goes on from the list its node holds in
-/// memory, and the stored one can be older and still name a key that list lacks. So the holder
-/// confirms a forget of a key it does not have only once a list stored since leaves the key out.
+/// memory, and the stored one can be older and still name a key that list lacks: a save for the
+/// unit's forgets puts its list into the node's memory first, and an enforced stop can end it before
+/// it has written. So the holder confirms a forget of a key it does not have only once a list stored
+/// since leaves the key out.
 #[nervix_primitives::test]
 async fn a_forget_of_a_key_the_holder_lacks_waits_for_a_stored_list_that_lacks_it_too() {
     let unit = holding_unit(SNAPSHOTS_LATER);
@@ -556,9 +559,16 @@ async fn a_forget_of_a_key_the_holder_lacks_waits_for_a_stored_list_that_lacks_i
         }])
         .expect("the list encodes"),
     };
+    // Such a save tells the replicas nothing. A list they had been told of would be stored as the
+    // unit starts.
+    let placement = unit.lifecycle_placement();
     unit.runtime
-        .replicated_branch_lifecycle(&unit.lifecycle_placement())
-        .publish(held_in_memory);
+        .replicated_branch_lifecycle(&placement)
+        .install_own(
+            &StdArc::new(BranchLifecycleCheckpoint::new(held_in_memory)),
+            &placement.checkpoint_lineage,
+            LifecycleReach::Node,
+        );
     let holder = Holder::run(unit).await;
     assert_eq!(holder.runs().await, named_branches(&[&gamma]));
 
