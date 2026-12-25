@@ -57,7 +57,7 @@ pub(super) struct RelayOwnerRemoteHandOn {
     remote: RemoteHandOn,
     /// The shares of the batch's rows that a unit whose state was left behind refuses once every
     /// reader has the batch.
-    refused: Option<RelayRecordBatch>,
+    refused: Option<Vec<AckSet>>,
 }
 
 impl RelayOwnerRemoteHandOn {
@@ -203,7 +203,7 @@ impl Runtime {
         // Another node has gone on without the state these rows end in here. They still reach every
         // reader, and beside the answers of those this owner gives one of its own, a refusal: each
         // row's source sends it again, and it reaches the state that goes on.
-        let refused = UnitTenure::loses_state(&branches.tenure).then(|| batch.attached());
+        let refused = UnitTenure::loses_state(&branches.tenure).then(|| batch.attached_acks());
         let removed = matches!(branch, RelayOwnerBatchBranch::Removed);
         let hand_on = services
             .hand_owner_batch_on(
@@ -244,11 +244,11 @@ impl Runtime {
         services: &RelayBoundaryServices,
         batch: &RelayRecordBatch,
         removed: bool,
-        refused: Option<RelayRecordBatch>,
+        refused: Option<Vec<AckSet>>,
     ) {
         if let Some(refused) = refused {
             let reason = RelayRefusal::StateLeftBehind.to_string();
-            for ack in &refused.acks {
+            for ack in &refused {
                 ack.no_ack(reason.clone());
             }
         }
