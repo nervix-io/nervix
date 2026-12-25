@@ -19,8 +19,10 @@ use std::{
 
 use nervix_primitives::{sync::StdArc, unmodeled::sync::OnceLock};
 
-use self::owner_questions::{LateAnswer, OwnerQuestions};
+pub(super) use self::owner_questions::SilentOwner;
 
+pub(super) mod counting_guest;
+pub(super) mod node_worker_stack;
 mod owner_questions;
 
 pub(in crate::runtime) const STUPID_CHANNEL_CAPACITY_REMOVE_ME: NonZeroUsize = NonZeroUsize::MIN;
@@ -79,122 +81,23 @@ pub(super) fn scheduled_unit_without_reads(
 ) -> ScheduledNodeTask {
     let (reads, _unread) =
         mpsc::channel(crate::runtime::processor_branch_task::PROCESSOR_UNIT_READ_CAPACITY);
-    let (held_rows, _unit) = watch::channel(HeldRowOrdering::Continues);
+    let (course, _unit) = watch::channel(UnitCourse::RunsOn);
     ScheduledNodeTask {
         commands,
         reads,
         change_turn: crate::runtime::state_change::ChangeTurn::default(),
         claim_turn: crate::runtime::partition_holdings::ClaimStepTurn::default(),
-        held_rows,
+        course,
         told_to_end: CancellationToken::new(),
         task,
     }
 }
 
-/// The held-row ordering of a unit whose key never ends, for a test that dispatches a unit's input
-/// without the unit's handle: nothing publishes on it, so a branch reads `Continues` and stops
-/// watching.
-pub(super) fn continuing_held_rows() -> watch::Receiver<HeldRowOrdering> {
-    let (_unit, held_rows) = watch::channel(HeldRowOrdering::Continues);
-    held_rows
-}
-
-/// A compiled guest of the unparametrized `counting_guest` processor, with what an instance of one
-/// of its branches starts from.
-pub(super) struct CountingGuest {
-    pub(super) compiled: super::WasmCompiledBranchProcessor,
-    pub(super) module: super::WasmBranchModule,
-    pub(super) limits: nervix_models::WasmProcessorLimits,
-    pub(super) init: nervix_wasm::WasmBranchInit,
-}
-
-impl CountingGuest {
-    /// Compiles a guest whose `nervix_load_state` and `nervix_dump_state` run `load` and `dump`.
-    /// Its every other export succeeds without emitting anything. Its memory starts with one page,
-    /// and its buffer begins at offset 1024.
-    pub(super) async fn compile(
-        executor: &nervix_execution::Executor,
-        load: &str,
-        dump: &str,
-    ) -> Self {
-        let wat = format!(
-            r#"
-            (module
-                (memory (export "memory") 1)
-                (func (export "nervix_buffer_ptr") (result i32) i32.const 1024)
-                (func (export "nervix_alloc") (param i32) (result i32) i32.const 1024)
-                (func (export "nervix_init") (param i32 i32) (result i32) i32.const 0)
-                (func (export "nervix_current_domain_time_nanos") (result i64) i64.const 0)
-                (func (export "nervix_process_batch") (param i32 i32) (result i32) i32.const 0)
-                (func (export "nervix_on_timeout") (param i64) (result i32) i32.const 0)
-                (func (export "nervix_flush") (result i32) i32.const 0)
-                (func (export "nervix_read_emit") (result i32) i32.const 0)
-                (func (export "nervix_dump_state") (result i32) {dump})
-                (func (export "nervix_load_state") (param i32 i32) (result i32) {load})
-                (func (export "nervix_reset_state") (result i32) i32.const 0)
-                (func (export "nervix_describe_state") (result i32) i32.const 0)
-                (func (export "nervix_global_error_ptr") (result i32) i32.const 2048)
-                (func (export "nervix_global_error_len") (result i32) i32.const 0)
-                (func (export "nervix_clear_global_error") (result i32) i32.const 0)
-            )
-            "#
-        );
-        let runtime = nervix_wasm::WasmRuntime::new(nervix_wasm::WasmRuntimeConfig::default())
-            .assured("the default WASM runtime configures");
-        let compiled = runtime
-            .compile_processor(executor, wat)
-            .await
-            .assured("the fixture module compiles");
-        Self {
-            compiled: super::WasmCompiledBranchProcessor {
-                compiled: Arc::new(compiled),
-            },
-            module: super::WasmBranchModule {
-                processor: named("counting_guest"),
-                branch: None,
-                lifetime: nervix_branches::BranchLifetime::new(None),
-                resource: nervix_models::ResourceId::new(
-                    named("events"),
-                    named("counting_guest"),
-                    1,
-                ),
-                file: "guest.wasm".to_string(),
-            },
-            limits: nervix_models::WasmProcessorLimits {
-                max_fuel: nonzero_ext::nonzero!(1_000_000u64),
-                max_memory_bytes: nonzero_ext::nonzero!(16_777_216u64),
-                max_table_elements: 0,
-            },
-            init: nervix_wasm::WasmBranchInit {
-                domain_name: "events".to_string(),
-                domain_type: "runtime".to_string(),
-                branch_key: None,
-                input_schema: nervix_wasm::WasmProcessorSchema {
-                    name: "counts".to_string(),
-                    fields: Vec::new(),
-                },
-                output_schemas: Vec::new(),
-            },
-        }
-    }
-
-    /// An instance that starts without a saved state and takes its memory from `executor`.
-    pub(super) async fn instance(
-        &self,
-        executor: &nervix_execution::Executor,
-    ) -> super::WasmLiveInstance {
-        self.compiled
-            .instantiate_branch(
-                executor,
-                self.module.clone(),
-                self.limits,
-                self.init.clone(),
-                Timestamp::from_unix_nanos(0),
-                None,
-            )
-            .await
-            .assured("a guest whose exports succeed starts")
-    }
+/// The course of a unit that runs on for good, for a test that dispatches a unit's input without the
+/// unit's handle: nothing publishes on it, so a branch reads `RunsOn` and stops watching.
+pub(super) fn course_that_runs_on() -> watch::Receiver<UnitCourse> {
+    let (_unit, course) = watch::channel(UnitCourse::RunsOn);
+    course
 }
 
 /// Duration text `humantime` panicked on instead of refusing: spans that add up to the last second
@@ -701,75 +604,6 @@ impl RelayOffers {
         // An announcement ends once nobody is left to offer it to.
         self.announcer = Self::announcer(&self.read);
         newest
-    }
-}
-
-/// The owner of a partition on another node, which takes every question and answers none, as an
-/// owner does that is itself held up while its connection stays alive.
-pub(super) struct SilentOwner {
-    pub(super) node: ClusterNodeName,
-    /// The transport of the node beside the owner, which hears of the owner's departure.
-    local: Transport,
-    /// Kept so that the owner's listener stays up for as long as the test runs.
-    _transport: Transport,
-    asked: watch::Receiver<OwnerQuestions>,
-    late_answer: watch::Sender<Option<LateAnswer>>,
-}
-
-impl SilentOwner {
-    /// Attaches `runtime` to a cluster as `node-1`, whose peer `node-2` is a silent owner.
-    pub(super) async fn beside(runtime: &Runtime) -> Self {
-        let authority = crate::application::test_fixtures::TestCertificateAuthority::generate();
-        let local_node = named::<ClusterNodeName>("node-1");
-        let node = named::<ClusterNodeName>("node-2");
-        let transport = authority.interconnect("test", &node).await;
-        let (asking, asked) = watch::channel(OwnerQuestions::default());
-        let (late_answer, answers) = watch::channel(None);
-        transport
-            .register_handler::<nervix_interconnect::BranchOwnershipRequest, _, _>(
-                move |_context, request| {
-                    asking.send_modify(|asked| asked.note(&request));
-                    LateAnswer::to(request, answers.clone())
-                },
-            )
-            .expect("the owner registers its handler once");
-        let local = authority.interconnect("test", &local_node).await;
-        local.register_outbound_target(node.clone(), transport.local_addr().into());
-        attach_loopback_cluster_over(runtime, &local_node, local.clone()).await;
-        Self {
-            node,
-            local,
-            _transport: transport,
-            asked,
-            late_answer,
-        }
-    }
-
-    /// From now on the owner's node runs no graph, as one that restarted and could not build the
-    /// committed ones, and says so to everybody who asks or has asked.
-    pub(super) fn lose_graphs(&self) {
-        self.late_answer.send_replace(Some(LateAnswer::RunsNoGraph));
-    }
-
-    /// Waits until this owner was asked about a branch.
-    pub(super) async fn until_asked(&mut self) {
-        timeout(
-            Duration::from_secs(30),
-            self.asked.wait_for(|asked| asked.about_branches),
-        )
-        .await
-        .expect("the partition's owner is asked about a branch")
-        .expect("the owner keeps its handler");
-    }
-
-    /// Takes the owner's node out of the membership of the node beside it, as a node that died or
-    /// left is taken out, so that no question to the owner is answered any more.
-    pub(super) fn leave(&self) {
-        self.local
-            .replace_live_nodes(&std::collections::BTreeSet::from([self
-                .local
-                .node_id()
-                .clone()]));
     }
 }
 
@@ -2103,6 +1937,7 @@ fn install_test_execution(
             parametrized_entrypoints: HashMap::default(),
             endpoint_routes: HashMap::default(),
             node_tasks: HashMap::default(),
+            units_run_on_since: None,
             emitter_tasks: HashMap::default(),
             generator_tasks: HashMap::default(),
             reingestor_tasks: HashMap::default(),

@@ -349,6 +349,13 @@
           "run": ["iceberg-commit-drop", "--nodes", "3"]
         },
         {
+          "id": "moved-timers",
+          "shard": 5,
+          "budget_minutes": 12,
+          "note": "the chaos reproduction of results that both servers of a moved window sent",
+          "run": ["moved-timers", "--nodes", "3"]
+        },
+        {
           "id": "paused-subscriber",
           "shard": 6,
           "budget_minutes": 12,
@@ -375,6 +382,13 @@
           "budget_minutes": 12,
           "note": "An MQTT load while alterations outlast the pause of the ingestor that reads it",
           "run": ["kept-records"]
+        },
+        {
+          "id": "kept-records-clean",
+          "shard": 5,
+          "budget_minutes": 12,
+          "note": "An MQTT load with no subscriber backlog while the ingestor changes running copies",
+          "run": ["kept-records", "--kept-records-session", "clean"]
         },
         {
           "id": "mixed-seed-136",

@@ -1,13 +1,22 @@
-use std::time::Duration;
+use std::{pin::pin, time::Duration};
 
+use futures_util::FutureExt as _;
 use nervix_models::{
     CorrelationTimeoutAction, CorrelationTimeoutPolicy, CorrelatorMatchPolicy, ParseAsType,
+    WasmProcessorLimits, WasmRejectedStatePolicy,
 };
 use nervix_primitives::sync::broadcast;
+use nonzero_ext::nonzero;
 
 use super::*;
 use crate::{
-    runtime::RuntimeEvent,
+    runtime::{
+        RuntimeEvent,
+        test_fixtures::{
+            counting_guest::{CountingGuest, GuestBodies},
+            node_worker_stack::on_a_node_worker_stack,
+        },
+    },
     runtime_ack::{AckOutcome, AckSet},
     runtime_schema::{RuntimeValue, test_runtime_row},
 };
@@ -41,7 +50,7 @@ impl OneProcessorBranch {
         shape(processor);
         if matches!(
             processor.kind,
-            ModelKind::Deduplicator | ModelKind::Reorderer
+            ModelKind::Deduplicator | ModelKind::Reorderer | ModelKind::WasmProcessor
         ) {
             publish_state_identity(
                 &runtime,
@@ -105,6 +114,16 @@ impl OneProcessorBranch {
         self.branch
             .execute_processor_input(&named("node"), &named("incoming"), batch)
             .await;
+    }
+
+    /// The operation of the branch's one processor.
+    fn operation(&mut self) -> &mut RelayProcessorOperationNode {
+        let node = self
+            .branch
+            .processors
+            .get_mut(&named::<ModelName>("node"))
+            .assured("a branch holds its processor between two events");
+        &mut node.operation
     }
 
     async fn reported(&mut self) -> String {
@@ -611,14 +630,10 @@ async fn rows_held_under_an_ending_key_are_released_by_the_finalizing_flush() {
         .assured("the test domain is running");
     // A force flush that keeps the key keeps the row: it is due neither by MAX TIME nor by the
     // route's flush.
-    node.branch
-        .force_flush(HeldRowOrdering::Continues, &snapshot)
-        .await;
+    node.branch.force_flush(UnitCourse::RunsOn, &snapshot).await;
     assert_eq!(reorderer_held_rows(&node), 1);
 
-    node.branch
-        .force_flush(HeldRowOrdering::Ends, &snapshot)
-        .await;
+    node.branch.force_flush(UnitCourse::Ends, &snapshot).await;
     assert_eq!(
         reorderer_held_rows(&node),
         0,
@@ -672,10 +687,106 @@ async fn reorderer_deadline_failure_removes_the_rows_whose_acks_it_answers() {
         .snapshot()
         .assured("the test domain is running before its clock stops");
     node.stop_clock();
-    node.branch.tick(&snapshot).await;
+    node.branch.tick(UnitCourse::RunsOn, &snapshot).await;
 
     assert_eq!(reorderer_held_rows(&node), 0);
     assert!(matches!(completion.wait().await, AckOutcome::NoAck(_)));
+}
+
+/// A branch whose guest keeps every input it takes in and fails from its second flush on, so the
+/// answer of an input it keeps tells how often the guest was asked to flush.
+async fn branch_of_a_keeping_guest() -> OneProcessorBranch {
+    // The guest notes its first flush in memory that no envelope of the host reaches.
+    let bodies = GuestBodies {
+        load: "i32.const 0",
+        dump: "i32.const 0",
+        flush: "(if (i32.load (i32.const 65000)) (then unreachable)) (i32.store (i32.const 65000) \
+                (i32.const 1)) (i32.const 0)",
+    };
+    let CountingGuest { compiled, .. } =
+        CountingGuest::compile_bodies(&Executor::default(), bodies).await;
+    let node = OneProcessorBranch::new(|processor| {
+        processor.kind = ModelKind::WasmProcessor;
+        processor.operation = RelayProcessorOperationTemplate::WasmProcessor {
+            output_routes: RelayProcessorOutputsTemplate {
+                routes: vec![pass_through_route("kept")],
+            },
+            resource: named("guests"),
+            resource_version: 1,
+            file: "keeping.wasm".to_string(),
+            limits: WasmProcessorLimits {
+                max_fuel: nonzero!(1_000_000u64),
+                max_memory_bytes: nonzero!(1_048_576u64),
+                max_table_elements: 0,
+            },
+            rejected_state_policy: WasmRejectedStatePolicy::Preserve,
+            compiled: Some(compiled),
+        };
+    })
+    .await;
+    let schema = test_schema(&[("value", ParseAsType::I64)]);
+    node.route_schemas(vec![("incoming", schema.clone()), ("kept", schema)]);
+    node
+}
+
+/// Once a unit moved away, its guest's saved state is the last word of it, so the last flush of the
+/// unit leaves the guest alone. It asks the guest only if input or a timeout ran it after its last
+/// flush, because the guest can then hold rows nobody else has.
+#[test]
+fn the_guest_of_a_moved_unit_is_asked_to_flush_only_if_it_ran_since_its_last_flush() {
+    on_a_node_worker_stack(async {
+        let mut node = branch_of_a_keeping_guest().await;
+        let snapshot = node
+            .branch
+            .domain_clock
+            .snapshot()
+            .assured("the test domain is running");
+        let (acks, completion) = AckSet::root();
+        let mut answer = pin!(completion.wait());
+        node.hand(value_batch(acks)).await;
+        assert!(
+            node.operation().has_unflushed_guest(),
+            "the guest took a row in and was not asked to flush since"
+        );
+
+        node.branch
+            .force_flush(UnitCourse::HandedOver, &snapshot)
+            .await;
+        assert!(
+            !node.operation().has_unflushed_guest(),
+            "the guest was asked, whatever it kept"
+        );
+        node.branch
+            .force_flush(UnitCourse::HandedOver, &snapshot)
+            .await;
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "nothing ran the guest since its first flush, so it was not asked a second time"
+        );
+
+        let RelayProcessorOperationNode::WasmProcessor {
+            instance: Some(live),
+            ..
+        } = node.operation()
+        else {
+            panic!("the branch keeps the guest it started for the row");
+        };
+        live.runs_a_timeout();
+        assert!(
+            !node.operation().has_unflushed_guest(),
+            "a move waits for no guest that only a timeout ran"
+        );
+        node.branch
+            .force_flush(UnitCourse::HandedOver, &snapshot)
+            .await;
+        let AckOutcome::NoAck(reason) = answer.await else {
+            panic!("the guest's second flush fails the row it keeps");
+        };
+        assert!(
+            reason.contains("node"),
+            "the answer names the processor whose guest failed: {reason}"
+        );
+    });
 }
 
 fn text_batch(acks: AckSet) -> RelayRecordBatch {
@@ -919,9 +1030,7 @@ async fn a_buffered_route_refused_during_force_flush_answers_its_input() {
         .domain_clock
         .snapshot()
         .assured("the test domain clock is running");
-    node.branch
-        .force_flush(HeldRowOrdering::Continues, &snapshot)
-        .await;
+    node.branch.force_flush(UnitCourse::RunsOn, &snapshot).await;
 
     let expected = "junction 'node' internal error in domain 'default': failed to forward output \
                     to relay 'outgoing': this branch holds no part of the relay";
@@ -1195,6 +1304,49 @@ async fn a_correlator_branch_resolves_sent_metrics_for_its_timeout_relays_beside
     assert_eq!(relays, ["expired", "paired", "unclaimed"]);
 }
 
+/// The share of a record that waits for its partner stays active, so the drain of a paused domain
+/// learns only from the branch that the record waits. A resting window can have left the partner.
+#[nervix_primitives::test]
+async fn a_correlator_branch_shows_its_unit_the_record_that_waits_for_a_partner() {
+    let mut node = OneProcessorBranch::new(|processor| {
+        correlator_with_timeout_relays(
+            processor,
+            CorrelationTimeoutPolicy {
+                left: CorrelationTimeoutAction::Drop,
+                right: CorrelationTimeoutAction::Drop,
+            },
+        );
+    })
+    .await;
+    let counters = Arc::new(NodeQuiesceCounters::default());
+    let mut gauges = BranchQuiesceGauges::new(counters.clone());
+
+    node.hand(value_batch(AckSet::empty())).await;
+    gauges.observe(&node.branch, &named("node"), UnitCourse::RunsOn);
+    assert!(
+        !counters.holds_waiting_record(),
+        "nobody waits for a record of a DETACHED input"
+    );
+
+    let (acks, completion) = AckSet::root();
+    node.hand(value_batch(acks)).await;
+    gauges.observe(&node.branch, &named("node"), UnitCourse::RunsOn);
+    assert!(counters.holds_waiting_record());
+
+    let snapshot = node
+        .branch
+        .domain_clock
+        .snapshot()
+        .assured("the test domain's clock is running");
+    node.branch.tick(UnitCourse::RunsOn, &snapshot).await;
+    gauges.observe(&node.branch, &named("node"), UnitCourse::RunsOn);
+    assert!(
+        !counters.holds_waiting_record(),
+        "both records waited as long as they may"
+    );
+    assert_eq!(completion.wait().await, AckOutcome::Ack);
+}
+
 #[nervix_primitives::test]
 async fn a_correlator_timeout_its_branch_cannot_deliver_fails_as_an_internal_error() {
     let value_schema = test_schema(&[("value", ParseAsType::I64)]);
@@ -1219,7 +1371,7 @@ async fn a_correlator_timeout_its_branch_cannot_deliver_fails_as_an_internal_err
         .snapshot()
         .assured("the test domain's clock is running");
 
-    node.branch.tick(&snapshot).await;
+    node.branch.tick(UnitCourse::RunsOn, &snapshot).await;
 
     let expected = "correlator 'node' internal error in domain 'default': failed to forward the \
                     timeout message to relay 'expired': this branch holds no part of the relay";

@@ -29,6 +29,15 @@ fn deleted(table: StateTable, outcome: ChangedRowsOutcome, rows: u64) -> Changed
     }
 }
 
+fn updated(outcome: ChangedRowsOutcome, rows: u64) -> ChangedRows {
+    ChangedRows {
+        table: StateTable::Record,
+        operation: StateChangeOperation::Update,
+        outcome,
+        rows,
+    }
+}
+
 /// The family's series as `label=value` text, each with its total.
 fn rendered(registry: &Registry) -> Vec<(String, f64)> {
     let mut series = Vec::new();
@@ -62,6 +71,8 @@ fn a_node_exposes_the_rows_changed_in_each_table_by_how_the_statements_ended() {
     seen.count(deleted(KEYS, ChangedRowsOutcome::Cancelled, 2));
     seen.count(deleted(KEYS, ChangedRowsOutcome::Failed, 0));
     profiles.count(deleted(StateTable::Record, ChangedRowsOutcome::Failed, 3));
+    profiles.count(updated(ChangedRowsOutcome::Applied, 6));
+    profiles.count(updated(ChangedRowsOutcome::Applied, 1));
     let series = |text: &str, total: f64| (text.to_owned(), total);
     assert_eq!(
         rendered(&registry),
@@ -70,6 +81,11 @@ fn a_node_exposes_the_rows_changed_in_each_table_by_how_the_statements_ended() {
                 "domain=shop node=profiles node_kind=relay operation=delete outcome=failed \
                  table=record",
                 3.0
+            ),
+            series(
+                "domain=shop node=profiles node_kind=relay operation=update outcome=applied \
+                 table=record",
+                7.0
             ),
             series(
                 "domain=shop node=seen_txns node_kind=deduplicator operation=delete \

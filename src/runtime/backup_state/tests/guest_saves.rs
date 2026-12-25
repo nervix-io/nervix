@@ -3,7 +3,7 @@
 use futures_util::FutureExt as _;
 
 use super::*;
-use crate::runtime::{string_branch_key, test_fixtures::CountingGuest};
+use crate::runtime::{string_branch_key, test_fixtures::counting_guest::CountingGuest};
 
 /// The lifetime of the branch every save of these tests names.
 const LIFETIME: nervix_branches::BranchLifetime = nervix_branches::BranchLifetime::new(Some(1));

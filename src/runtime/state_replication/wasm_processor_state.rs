@@ -524,7 +524,7 @@ mod tests {
     use nervix_primitives::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-    use crate::runtime::test_fixtures::CountingGuest;
+    use crate::runtime::test_fixtures::counting_guest::CountingGuest;
 
     /// The proof of one unparametrized branch of `guest`.
     fn proof(guest: &CountingGuest) -> WasmRestoreProof<'_> {

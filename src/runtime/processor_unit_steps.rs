@@ -347,11 +347,16 @@ async fn visit_for_checkpoint(
     Ok(())
 }
 
-/// Stops `branches` one after another by evicting each, and reports them.
+/// Stops `branches` one after another, because the lifetime of each ended, and reports them.
+///
+/// A branch that owes a result sends it first, and waits for its relay to take it. Nothing waits for
+/// that once `course` says that the whole unit is dropped: the deliveries of the branches this stops
+/// then end where they wait.
 pub(super) async fn stop_branches(
     domain: DomainName,
     processor: ModelName,
     branches: Vec<ChangingBranch>,
+    mut course: watch::Receiver<UnitCourse>,
     wait: TaskStopWait,
 ) -> StepDone {
     for branch in &branches {
@@ -359,7 +364,7 @@ pub(super) async fn stop_branches(
         let Some(task) = branch.slot.live() else {
             continue;
         };
-        nervix_primitives::expect_lint!(
+        let stopping = nervix_primitives::expect_lint!(
             nervix::lifecycle_call,
             "the eviction transition ends its exact retained branch task lifetime",
             stop_processor_branch_task(
@@ -367,11 +372,19 @@ pub(super) async fn stop_branches(
                 processor.clone(),
                 &branch.key,
                 task,
-                ProcessorBranchStopMode::Evict,
+                task.stop_after_removal(),
                 wait
             )
-        )
-        .await;
+        );
+        let mut stopping = std::pin::pin!(stopping);
+        nervix_primitives::select! {
+            biased;
+            () = &mut stopping => {}
+            () = UnitCourse::until_dropped(&mut course) => {
+                task.delivery_lifetime.cancel();
+                stopping.await;
+            }
+        }
     }
     StepDone::Stopped(Stopped { branches })
 }
@@ -492,11 +505,10 @@ fn begin_branch_stops(
     let unlisted_copies = stopping
         .iter()
         .filter(|branch| {
-            let copy = branch
+            branch
                 .slot
                 .live()
-                .and_then(|task| task.continued_copy.as_ref());
-            copy.is_some_and(ContinuedCopy::is_unlisted)
+                .is_some_and(ProcessorBranchTask::is_an_unlisted_copy)
         })
         .count();
     steps.start_branch_step(
@@ -505,6 +517,7 @@ fn begin_branch_stops(
             context.domain.clone(),
             ModelName::from(&template.owner.node.identifier),
             stopping,
+            context.course.clone(),
             context.runtime_handle.graceful_task_stop(),
         ),
     );

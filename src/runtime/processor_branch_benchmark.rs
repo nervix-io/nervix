@@ -877,7 +877,9 @@ impl Default for CommandDriverBenchmark {
                     ModelKind::Junction,
                 ),
             },
-            deferred: super::processor_branch_events::DeferredCommands::new(),
+            deferred: super::processor_branch_events::DeferredCommands::new(
+                nervix_primitives::sync::CancellationToken::new(),
+            ),
         }
     }
 }
