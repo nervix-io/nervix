@@ -14,6 +14,10 @@
 //! Everything else that puts a partition on another server, or on another run of the same one, may
 //! have started from an older copy. The partition counts as lost then, even where nothing is
 //! missing: the statement may fail without need, but it never reports a safety that was not reached.
+//!
+//! A server can still answer while the cluster records its run as lost. The cluster may then already
+//! have chosen the copy another server goes on from, so nothing the first one saves from there on is
+//! safe. Its units wait until the verdict is withdrawn or another server has them.
 
 #![cfg_attr(
     nervix_lint,
@@ -73,6 +77,9 @@ pub(super) enum PartitionNeed {
     Nobody { last: Option<ClusterNodeName> },
     /// The partition is what `server` keeps, and that server has not committed its run yet.
     NotBegun { server: ClusterNodeName },
+    /// `server` runs the partition, and its run is recorded lost. Another server may be about to go on
+    /// from a copy that is older than what `server` saves now.
+    Doubted { server: ClusterNodeName },
     /// The level counts copies only, and no other server ever copies what `server` keeps.
     Nothing { server: ClusterNodeName },
     /// `last` ran the partition, and what replaced it need not hold what `last` held.
@@ -94,8 +101,14 @@ struct AskedServer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PartitionPlace {
     On(AskedServer),
-    Nowhere { last: Option<AskedServer> },
-    Lost { last: ClusterNodeName },
+    /// On a server whose run is recorded lost.
+    Doubted(AskedServer),
+    Nowhere {
+        last: Option<AskedServer>,
+    },
+    Lost {
+        last: ClusterNodeName,
+    },
 }
 
 /// How a parametrizer's partition count stood at the request.
@@ -155,7 +168,7 @@ impl PartitionPlace {
     /// The server asked last, unless the partition is lost.
     fn asked(&self) -> Option<&AskedServer> {
         match self {
-            Self::On(asked) => Some(asked),
+            Self::On(asked) | Self::Doubted(asked) => Some(asked),
             Self::Nowhere { last } => last.as_ref(),
             Self::Lost { .. } => None,
         }
@@ -166,14 +179,15 @@ impl PartitionPlace {
         former: Option<Self>,
         unit: &ScheduledUnit,
         lineage: Option<CheckpointLineage>,
-        runs: &BTreeMap<ClusterNodeName, ClusterNodeIncarnation>,
+        committed: &CommittedDomain,
     ) -> Self {
+        let runs = &committed.runs;
         let server = unit.execution_node();
         let handover = unit.ownership_transition.as_ref();
         let asked = match former {
             None => None,
             Some(Self::Lost { last }) => return Self::Lost { last },
-            Some(Self::On(asked)) => Some(asked),
+            Some(Self::On(asked) | Self::Doubted(asked)) => Some(asked),
             Some(Self::Nowhere { last }) => last,
         };
         if let Some(asked) = &asked {
@@ -204,19 +218,24 @@ impl PartitionPlace {
             && let Some(run) = runs.get(server)
             && let Some(lineage) = lineage
         {
-            return Self::On(AskedServer {
+            let asked = AskedServer {
                 server: server.clone(),
                 run: *run,
                 ownership: PartitionOwnership::OneServer { lineage },
                 handover: handover.map(|handover| handover.id.clone()),
-            });
+            };
+            if committed.lost.contains(server) {
+                return Self::Doubted(asked);
+            }
+            return Self::On(asked);
         }
         Self::Nowhere { last: asked }
     }
 
     /// Where the part is that `server` keeps of a unit every server runs. The one history the cluster
     /// commits for such a unit is that of its first server by name, and starts over with that server,
-    /// so it says nothing about this part.
+    /// so it says nothing about this part. No other server goes on from a copy of it, so a verdict
+    /// about its server takes nothing from what that server saved.
     fn of_server_part(
         former: Option<Self>,
         server: &ClusterNodeName,
@@ -225,7 +244,7 @@ impl PartitionPlace {
         let asked = match former {
             None => None,
             Some(Self::Lost { last }) => return Self::Lost { last },
-            Some(Self::On(asked)) => Some(asked),
+            Some(Self::On(asked) | Self::Doubted(asked)) => Some(asked),
             Some(Self::Nowhere { last }) => last,
         };
         if let Some(asked) = &asked
@@ -331,7 +350,7 @@ impl SyncCoverage {
                         let lineage = committed.lineages.get(&unit).copied();
                         let partition = CoveredPartition::Unit(unit);
                         let former = formerly.remove(&partition);
-                        let place = PartitionPlace::of_unit(former, placement, lineage, runs);
+                        let place = PartitionPlace::of_unit(former, placement, lineage, committed);
                         self.partitions.insert(partition, place);
                         continue;
                     }
@@ -450,6 +469,11 @@ impl SyncCoverage {
                     CoveredPartition::ServerPart { server, .. } => PartitionNeed::NotBegun {
                         server: server.clone(),
                     },
+                };
+            }
+            PartitionPlace::Doubted(asked) => {
+                return PartitionNeed::Doubted {
+                    server: asked.server.clone(),
                 };
             }
             PartitionPlace::Lost { last } => return PartitionNeed::Lost { last: last.clone() },

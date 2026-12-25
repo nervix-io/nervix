@@ -589,7 +589,7 @@ The leader runs every `SYNC`, so another node answers `known to the leader` ther
 | What it waits for | When |
 | --- | --- |
 | `a server to run it` | No server runs the partition |
-| `its owner to begin` | The owner takes the partition over, starts it or hands it to another server, has not answered yet, or is no longer among the servers the cluster sees as live |
+| `its owner to begin` | The owner takes the partition over, starts it or hands it to another server, has not answered yet, is no longer among the servers the cluster sees as live, or counts as lost |
 | `its owner to save <states>` | The owner saves these states. A processor that could not bring its branches back on that server has nothing to save there: the server's log says why, and the statement waits until the processor moves |
 | `capacity on its owner to save <states>` | The owner has no free worker or no memory for the save until other work returns some |
 | `more servers to keep copies (<n> assigned)` | The cluster has too few servers for the replicas the level asks for. A cluster of one server waits for a second one, for example |
@@ -598,6 +598,11 @@ The leader runs every `SYNC`, so another node answers `known to the leader` ther
 
 What a partition waits for is what its owner said last. The leader keeps showing it while it cannot
 reach that server, until the server answers again or the cluster no longer sees it as live.
+
+A server that the cluster [counts as lost](interconnect.md#judging-a-run-lost) may still answer. Its
+partitions wait all the same, because another server may already be taking them over from an older
+copy. If the cluster counts the server again, the statement goes on with it. If another server takes
+a partition over, the statement fails.
 
 A replica counts from its confirmation until the cluster no longer sees it as live. One that is lost
 just before the answer may therefore still be counted, like one that is lost right after it. A

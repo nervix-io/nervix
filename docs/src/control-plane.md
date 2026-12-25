@@ -928,10 +928,19 @@ ends there. So is the part of a graph node on every server once its server resta
 was recorded as lost. A cordoned server goes on running its part and saves it. The restart of one
 server never changes what the leader asks the others.
 
+A unit whose server is [recorded lost](./interconnect.md#judging-a-run-lost) waits, even while that
+server still answers the leader. From the verdict on, the leader may be preparing another owner for
+the unit from the copies it found when it began. What the former owner saves or hands to its
+replicas after that is not among them, and the new owner would go on without it. The wait ends when
+the leader withdraws the verdict, which also discards every schedule prepared under it, or when the
+unit has another owner, which loses it to the statement. The part that a server keeps of a graph
+node on every server does not wait, because no other server goes on from a copy of it.
+
 Once every partition reached the level, the leader has a majority confirm its leadership and then
 judges the newest committed schedule once more. A leader that was deposed without hearing of it
-would otherwise report a copy whose server the cluster had already replaced. A failure needs no such
-confirmation, because it promises nothing.
+would otherwise report a copy whose server the cluster had already replaced. The same look finds a
+verdict that a server is lost, so no owner is prepared from older copies when a success is reported.
+A failure needs no such confirmation, because it promises nothing.
 
 `CANCEL '<id>'` of a running `SYNC` is a durable command like any other, but the leader ends the
 `SYNC` itself and commits nothing about it. `ENFORCE '<id>'` is refused. An id under which the

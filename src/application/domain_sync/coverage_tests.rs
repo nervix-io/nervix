@@ -279,6 +279,48 @@ fn a_failover_loses_the_partition_for_good() {
     }
 }
 
+/// A server recorded lost may still answer, while another one already gets the unit from a copy that
+/// was chosen before. So nothing about the unit is asked until the verdict is withdrawn, whether the
+/// sync was requested before the verdict or after it.
+#[test]
+fn a_unit_waits_as_long_as_its_server_is_recorded_lost() {
+    let ledger = deduplicator("ledger");
+    let undoubted = revision(vec![scheduled_node_on(
+        "ledger",
+        ModelKind::Deduplicator,
+        "node-1",
+    )]);
+    let mut recorded_lost = undoubted.clone();
+    recorded_lost.lost.insert(node_named("node-1"));
+    let mut taken_over = recorded_lost.clone();
+    hand_over(
+        &mut taken_over,
+        &ledger,
+        "node-1",
+        "node-2",
+        OwnershipStateRecoveryOutcome::Unverified,
+    );
+
+    for (requested, when) in [
+        (&undoubted, "requested before the verdict"),
+        (&recorded_lost, "requested after the verdict"),
+    ] {
+        let mut coverage = SyncCoverage::of_request(ONE_REPLICA, requested);
+        coverage.look(&recorded_lost);
+        let doubted = Some(PartitionNeed::Doubted {
+            server: node_named("node-1"),
+        });
+        assert_eq!(need_of(&coverage, &ledger), doubted, "{when}");
+
+        coverage.look(&undoubted);
+        assert_eq!(need_of(&coverage, &ledger), asks("node-1", 1), "{when}");
+
+        coverage.look(&recorded_lost);
+        coverage.look(&taken_over);
+        assert_eq!(need_of(&coverage, &ledger), lost("node-1"), "{when}");
+    }
+}
+
 #[test]
 fn an_owner_that_starts_again_loses_what_it_held_in_memory() {
     let ledger = deduplicator("ledger");
@@ -523,15 +565,18 @@ fn a_server_that_leaves_a_node_on_every_server_takes_its_part_with_it() {
     }
 }
 
+/// Nobody else goes on from a copy of the part, so what the server saved of it stays saved.
 #[test]
 fn a_server_recorded_lost_keeps_its_part_as_long_as_it_is_placed_there() {
     let mut committed = revision(vec![listener("intake", &["node-1", "node-2"])]);
     let mut coverage = SyncCoverage::of_request(ONE_REPLICA, &committed);
+    let second = listener_part("intake", "node-2");
+    let asked = need_about(&coverage, &second);
     committed.lost.insert(node_named("node-2"));
     coverage.look(&committed);
     assert_eq!(
-        lost_partitions(&coverage),
-        Vec::new(),
+        need_about(&coverage, &second),
+        asked,
         "the verdict may be withdrawn"
     );
 }

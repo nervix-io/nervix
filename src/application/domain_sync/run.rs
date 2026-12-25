@@ -263,7 +263,7 @@ impl SyncRun<'_> {
                     (Some(question), waiting(owner, SyncWait::Owner))
                 }
                 PartitionNeed::Nobody { last } => (None, waiting(last, SyncWait::NoOwner)),
-                PartitionNeed::NotBegun { server } => {
+                PartitionNeed::NotBegun { server } | PartitionNeed::Doubted { server } => {
                     (None, waiting(Some(server), SyncWait::Owner))
                 }
                 PartitionNeed::Nothing { server } => {
