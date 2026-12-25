@@ -51,7 +51,9 @@ use tracing::debug;
 use super::{
     BranchKey, ProcessorNodeCommand, Runtime,
     parametrizer_partition::{AnnouncedTable, BranchOwnershipError, KeyInUse},
-    partition_claims::{ForgetPages, PartitionClaimError, UnitPartitionTransition},
+    partition_claims::{
+        ForgetAwaitedBy, ForgetPages, PartitionClaimError, UnitPartitionTransition,
+    },
     processor_partition_moves::OfferedKey,
 };
 
@@ -284,7 +286,10 @@ impl OfferingUnit {
         let subject = self.subject(claimant);
         for page in pages.into_pages() {
             nervix_primitives::task::consume_budget().await;
-            let forgotten = self.runtime.request_partition_forget(&subject, &page).await;
+            let forgotten = self
+                .runtime
+                .request_partition_forget(&subject, &page, ForgetAwaitedBy::Transition)
+                .await;
             if let Err(error) = forgotten {
                 debug!(
                     domain = self.domain.as_str(),
