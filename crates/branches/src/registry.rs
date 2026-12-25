@@ -1,7 +1,8 @@
 //! Branch lifetime registry and least-recently-used eviction order.
 //!
 //! Layer: data plane.
-//! - **Owns.** Branch identity, incarnation assignment, activity order, and eviction.
+//! - **Owns.** Branch identity, incarnation assignment, activity order, and eviction. Which branches
+//!   have no place in that order, because their owner has to keep them for now.
 //! - **Depends on.** Typed branch keys, domain timestamps, and branch-owned runtime handles.
 //! - **Must not know.** Plexus parsing, control-plane transactions, connector protocols, or
 //!   persisted payloads.
@@ -22,7 +23,10 @@ pub struct BranchRegistry<K, V>
 where
     K: Clone + Eq + Hash,
 {
+    /// The branches in the order of their activity, the least recently active first.
     entries: IndexMap<K, BranchEntry<V>, ahash::RandomState>,
+    /// The branches that [`Self::pin`] took out of that order. None of them is in `entries`.
+    pinned: IndexMap<K, BranchEntry<V>, ahash::RandomState>,
     version: u64,
     /// How many branch lifetimes entered this registry, whether they left it since or not.
     appearances: u64,
@@ -54,6 +58,7 @@ where
     pub fn new() -> Self {
         Self {
             entries: IndexMap::default(),
+            pinned: IndexMap::default(),
             version: 0,
             appearances: 0,
         }
@@ -61,24 +66,48 @@ where
 
     /// Whether this registry holds any branch.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.pinned.is_empty()
     }
 
     /// How many branches this registry holds.
     pub fn len(&self) -> usize {
+        self.entries
+            .len()
+            .checked_add(self.pinned.len())
+            .assured("the entries of two maps in one memory number fewer than its addresses")
+    }
+
+    /// How many branches this registry holds without the pinned ones.
+    pub fn unpinned_len(&self) -> usize {
         self.entries.len()
     }
 
     pub fn states(&self) -> Vec<Arc<V>> {
-        self.entries
-            .values()
-            .map(|entry| entry.state.clone())
-            .collect()
+        self.held().map(|(_, entry)| entry.state.clone()).collect()
     }
 
-    /// Every live branch with its key, least recently active first.
+    /// Every live branch with its key: the pinned ones, then the others, least recently active first.
     pub fn branches(&self) -> impl Iterator<Item = (&K, &Arc<V>)> {
-        self.entries.iter().map(|(key, entry)| (key, &entry.state))
+        self.held().map(|(key, entry)| (key, &entry.state))
+    }
+
+    /// Every entry of this registry, in the order of [`Self::branches`].
+    fn held(&self) -> impl Iterator<Item = (&K, &BranchEntry<V>)> {
+        self.pinned.iter().chain(&self.entries)
+    }
+
+    fn entry(&self, key: &K) -> Option<&BranchEntry<V>> {
+        match self.entries.get(key) {
+            Some(entry) => Some(entry),
+            None => self.pinned.get(key),
+        }
+    }
+
+    fn entry_mut(&mut self, key: &K) -> Option<&mut BranchEntry<V>> {
+        match self.entries.get_mut(key) {
+            Some(entry) => Some(entry),
+            None => self.pinned.get_mut(key),
+        }
     }
 
     pub fn version(&self) -> u64 {
@@ -101,9 +130,14 @@ where
         self.version = version;
     }
 
+    /// What a checkpoint records of every branch, the least recently active first. The pinned ones
+    /// come before the others, where [`Self::unpin`] puts them.
     pub fn snapshot_entries(&self) -> Vec<BranchSnapshotEntry<K>> {
-        self.entries
-            .iter()
+        let mut pinned = self.pinned.iter().collect::<Vec<_>>();
+        pinned.sort_by_key(|(_, entry)| entry.last_ingestion);
+        pinned
+            .into_iter()
+            .chain(&self.entries)
             .map(|(key, entry)| BranchSnapshotEntry {
                 key: key.clone(),
                 last_ingestion: entry.last_ingestion,
@@ -113,23 +147,27 @@ where
     }
 
     pub fn contains_key(&self, key: &K) -> bool {
-        self.entries.contains_key(key)
+        self.entry(key).is_some()
     }
 
     pub fn stored_key(&self, key: &K) -> Option<&K> {
-        self.entries.get_key_value(key).map(|(key, _)| key)
+        let (stored, _) = match self.entries.get_key_value(key) {
+            Some(found) => found,
+            None => self.pinned.get_key_value(key)?,
+        };
+        Some(stored)
     }
 
     /// Replace metadata of an equal key without changing its identity, lifetime or LRU rank.
     /// Captured snapshots retain their immutable key values. This advances the lifecycle revision.
     pub fn replace_key(&mut self, key: K) -> bool {
-        let Some(index) = self.entries.get_index_of(&key) else {
+        let found = match self.entries.get_full_mut2(&key) {
+            Some(found) => Some(found),
+            None => self.pinned.get_full_mut2(&key),
+        };
+        let Some((_, stored, _)) = found else {
             return false;
         };
-        let (stored, _) = self
-            .entries
-            .get_index_mut2(index)
-            .verified("the key was just found in this registry");
         *stored = key;
         self.bump_version();
         true
@@ -137,23 +175,23 @@ where
 
     /// The state of one branch, without refreshing its activity or its place in the eviction order.
     pub fn get(&self, key: &K) -> Option<Arc<V>> {
-        self.entries.get(key).map(|entry| entry.state.clone())
+        self.entry(key).map(|entry| entry.state.clone())
     }
 
     /// The lifetime assigned when this key entered the registry, unchanged by activity touches.
     pub fn incarnation_of(&self, key: &K) -> Option<u64> {
-        self.entries.get(key).map(|entry| entry.incarnation)
+        self.entry(key).map(|entry| entry.incarnation)
     }
 
     /// The latest accepted activity of this lifetime, without changing its LRU position.
     pub fn last_activity_of(&self, key: &K) -> Option<Timestamp> {
-        self.entries.get(key).map(|entry| entry.last_ingestion)
+        self.entry(key).map(|entry| entry.last_ingestion)
     }
 
     /// Replace the state of one existing branch, keeping its lifetime, its activity and its place
     /// in the eviction order. The branch's lifecycle is unchanged, so the version is too.
     pub fn replace_state(&mut self, key: &K, state: V) -> Option<Arc<V>> {
-        let entry = self.entries.get_mut(key)?;
+        let entry = self.entry_mut(key)?;
         let state = Arc::new(state);
         entry.state = state.clone();
         Some(state)
@@ -163,7 +201,7 @@ where
     /// keeping its lifetime, its activity and its place in the eviction order, as
     /// [`Self::replace_state`] does. Holders of that same state keep sharing it.
     pub fn restore_state(&mut self, key: &K, state: Arc<V>) -> bool {
-        let Some(entry) = self.entries.get_mut(key) else {
+        let Some(entry) = self.entry_mut(key) else {
             return false;
         };
         entry.state = state;
@@ -178,7 +216,8 @@ where
         state: V,
     ) -> Arc<V> {
         let state = Arc::new(state);
-        let replaced = self.entries.insert(
+        let pinned = self.pinned.swap_remove(&key);
+        let ordered = self.entries.insert(
             key,
             BranchEntry {
                 last_ingestion,
@@ -186,7 +225,7 @@ where
                 state: state.clone(),
             },
         );
-        let resumes = match replaced {
+        let resumes = match pinned.or(ordered) {
             Some(replaced) => replaced.incarnation == incarnation,
             None => false,
         };
@@ -270,8 +309,11 @@ where
 
     /// Refresh one existing branch without constructing it. A caller that opens persisted state
     /// asynchronously can perform that work only when this returns `None`, then insert the branch.
+    /// A pinned branch is one of the others again, the most recent one.
     pub fn touch(&mut self, key: &K, now: Timestamp) -> Option<Arc<V>> {
-        let index = self.entries.get_index_of(key)?;
+        let Some(index) = self.entries.get_index_of(key) else {
+            return self.touch_pinned(key, now);
+        };
         let state = {
             let entry = self
                 .entries
@@ -293,12 +335,121 @@ where
         Some(state)
     }
 
+    fn touch_pinned(&mut self, key: &K, now: Timestamp) -> Option<Arc<V>> {
+        let (key, mut entry) = self.pinned.swap_remove_entry(key)?;
+        entry.last_ingestion = now;
+        let state = entry.state.clone();
+        self.entries.insert(key, entry);
+        self.bump_version();
+        Some(state)
+    }
+
+    /// Takes the branches `keys` names out of the activity order. Their owner has to keep them for
+    /// now, however long they are idle and however many others there are.
+    ///
+    /// A pinned branch lives on in every other respect. It neither expires nor makes room, takes no
+    /// part in what [`Self::unpinned_len`] counts, and costs nothing where branches are selected by
+    /// their activity. That lasts until its next activity or [`Self::unpin`].
+    ///
+    /// A snapshot lists the branches in another order from then on. So this advances the version, as
+    /// every other change of that order does: two copies of one version are one and the same.
+    pub fn pin(&mut self, keys: &[K]) {
+        let taken = self.take_ordered(keys);
+        if taken.is_empty() {
+            return;
+        }
+        self.pinned.extend(taken);
+        self.bump_version();
+    }
+
+    /// Puts the pinned branches among `keys` back into the activity order, as the least recently
+    /// active ones: before every other branch, and in the order of their own activity.
+    pub fn unpin(&mut self, keys: &[K]) {
+        let mut back = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(entry) = self.pinned.swap_remove_entry(key) {
+                back.push(entry);
+            }
+        }
+        match <[(K, BranchEntry<V>); 1]>::try_from(back) {
+            Ok([(key, entry)]) => {
+                self.entries.shift_insert(0, key, entry);
+            }
+            Err(back) if back.is_empty() => return,
+            Err(mut back) => {
+                back.sort_by_key(|(_, entry)| entry.last_ingestion);
+                // One pass over the others, where each branch alone would move all of them.
+                drop(self.entries.splice(..0, back));
+            }
+        }
+        self.bump_version();
+    }
+
+    /// The branches that are not pinned, least recently active first.
+    pub fn unpinned(&self) -> impl Iterator<Item = &K> {
+        self.entries.keys()
+    }
+
+    /// The pinned branches that `selects` names, without a change to any.
+    pub fn pinned_keys(&self, mut selects: impl FnMut(&K) -> bool) -> Vec<K> {
+        let mut selected = Vec::new();
+        for key in self.pinned.keys() {
+            if selects(key) {
+                selected.push(key.clone());
+            }
+        }
+        selected
+    }
+
+    /// Takes the branches `keys` names out of the activity order, the least recently active first.
+    fn take_ordered(&mut self, keys: &[K]) -> Vec<(K, BranchEntry<V>)> {
+        if let [key] = keys {
+            return self.entries.shift_remove_entry(key).into_iter().collect();
+        }
+        let mut positions = Vec::with_capacity(keys.len());
+        for key in keys {
+            if let Some(position) = self.entries.get_index_of(key) {
+                positions.push(position);
+            }
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        let Some(last) = positions.last().copied() else {
+            return Vec::new();
+        };
+        // One pass over the branches up to the last of these, where taking out each one alone would
+        // move every more recent branch.
+        let mut leaving = positions.into_iter().peekable();
+        let mut visited = 0..=last;
+        self.entries
+            .extract_if(..=last, |_, _| {
+                let position = visited
+                    .next()
+                    .verified("the map visits each position of the range once");
+                leaving.next_if_eq(&position).is_some()
+            })
+            .collect()
+    }
+
     pub fn remove(&mut self, key: &K) -> Option<Arc<V>> {
-        let entry = self.entries.shift_remove(key);
-        if entry.is_some() {
+        let entry = match self.entries.shift_remove(key) {
+            Some(entry) => entry,
+            None => self.pinned.swap_remove(key)?,
+        };
+        self.bump_version();
+        Some(entry.state)
+    }
+
+    /// Removes the branches `keys` names, in one change.
+    pub fn remove_all(&mut self, keys: &[K]) {
+        let held = self.len();
+        for key in keys {
+            self.pinned.swap_remove(key);
+        }
+        drop(self.take_ordered(keys));
+        if self.len() < held {
             self.bump_version();
         }
-        entry.map(|entry| entry.state)
     }
 
     pub fn expire(&mut self, now: Timestamp, max_idle: Duration) -> Vec<(K, Arc<V>)> {
@@ -357,6 +508,21 @@ where
         idle
     }
 
+    /// The `count` least recently active branches that `passed_over` does not name, least recently
+    /// active first, or all of those when there are fewer, without removing any.
+    pub fn least_recent(&self, count: usize, mut passed_over: impl FnMut(&K) -> bool) -> Vec<K> {
+        let mut selected = Vec::new();
+        for key in self.entries.keys() {
+            if selected.len() == count {
+                break;
+            }
+            if !passed_over(key) {
+                selected.push(key.clone());
+            }
+        }
+        selected
+    }
+
     /// The keys of the least recently active branches whose removal brings the branches
     /// `passed_over` does not name within `max_entries`, least recently active first, without
     /// removing any. A branch `passed_over` names neither counts toward the limit nor is selected.
@@ -407,56 +573,20 @@ where
         evicted
     }
 
-    /// Removes the `count` least recently active branches that `selects` names, least recently
-    /// active first, or every branch it names when it names fewer. Branches it does not name keep
-    /// their place and their order. The scan walks from the least recently active branch and stops
-    /// at the `count`-th branch `selects` names, so it visits each branch at most once and only
-    /// those older than the last one it removes.
-    pub fn evict_lru_matching(
-        &mut self,
-        count: usize,
-        mut selects: impl FnMut(&K) -> bool,
-    ) -> Vec<(K, Arc<V>)> {
-        let mut evicted = Vec::with_capacity(count);
-        let mut position = 0usize;
-        while evicted.len() < count {
-            let Some((key, _)) = self.entries.get_index(position) else {
-                break;
-            };
-            if !selects(key) {
-                position = position.checked_add(1).verified(
-                    "the scan stops at the last entry, whose position is below usize::MAX",
-                );
-                continue;
-            }
-            // The next entry moves into this position, so the scan stays where it is.
-            let (key, entry) = self
-                .entries
-                .shift_remove_index(position)
-                .verified("the entry at this position was read just above");
-            evicted.push((key, entry.state));
-        }
-        if !evicted.is_empty() {
-            self.bump_version();
-        }
-        evicted
-    }
-
     #[cfg(test)]
     pub fn clear(&mut self) {
-        if !self.entries.is_empty() {
-            self.bump_version();
-        }
-        self.entries.clear();
+        drop(self.drain());
     }
 
     pub fn drain(&mut self) -> Vec<(K, Arc<V>)> {
-        let entries = std::mem::take(&mut self.entries);
-        if !entries.is_empty() {
+        if !self.is_empty() {
             self.bump_version();
         }
-        entries
+        let pinned = std::mem::take(&mut self.pinned);
+        let ordered = std::mem::take(&mut self.entries);
+        pinned
             .into_iter()
+            .chain(ordered)
             .map(|(key, entry)| (key, entry.state))
             .collect()
     }
@@ -767,53 +897,6 @@ mod tests {
     }
 
     #[test]
-    fn evict_lru_matching_removes_only_the_oldest_selected_entries() {
-        let mut registry = BranchRegistry::<String, usize>::new();
-
-        registry.get_or_create_with("acme".to_string(), timestamp(1, 0), |_| 1);
-        registry.get_or_create_with("abc".to_string(), timestamp(2, 0), |_| 2);
-        registry.get_or_create_with("globex".to_string(), timestamp(3, 0), |_| 3);
-        registry.get_or_create_with("abba".to_string(), timestamp(4, 0), |_| 4);
-        registry.get_or_create_with("initech".to_string(), timestamp(5, 0), |_| 5);
-        let version = registry.version();
-
-        let evicted = registry.evict_lru_matching(2, |key| key.starts_with('a'));
-
-        assert_eq!(
-            evicted
-                .into_iter()
-                .map(|(key, state)| (key, *state))
-                .collect::<Vec<_>>(),
-            vec![("acme".to_string(), 1), ("abc".to_string(), 2)]
-        );
-        assert_eq!(
-            registry.ordered_keys(),
-            vec![
-                "globex".to_string(),
-                "abba".to_string(),
-                "initech".to_string()
-            ]
-        );
-        assert!(registry.version() > version);
-
-        let unchanged = registry.version();
-        assert!(
-            registry
-                .evict_lru_matching(1, |key| key == "missing")
-                .is_empty()
-        );
-        assert_eq!(registry.version(), unchanged);
-        assert_eq!(
-            registry
-                .evict_lru_matching(5, |key| key.starts_with('a'))
-                .into_iter()
-                .map(|(key, _)| key)
-                .collect::<Vec<_>>(),
-            vec!["abba".to_string()]
-        );
-    }
-
-    #[test]
     fn evict_lru_to_capacity_keeps_recently_touched_entries() {
         let mut registry = BranchRegistry::<String, usize>::new();
 
@@ -954,6 +1037,256 @@ mod tests {
         assert!(!registry.restore_state(&"initech".to_string(), original));
     }
 
+    /// The branches `1` to `count`, the first one the least recently active. The state of each is its
+    /// key.
+    fn numbered(count: u8) -> BranchRegistry<u8, u8> {
+        let mut registry = BranchRegistry::new();
+        for key in 1..=count {
+            registry.get_or_create_with(key, timestamp(i64::from(key), 0), |key| *key);
+        }
+        registry
+    }
+
+    /// The keys a snapshot of `registry` lists, in its order.
+    fn listed(registry: &BranchRegistry<u8, u8>) -> Vec<u8> {
+        registry
+            .snapshot_entries()
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect()
+    }
+
+    #[test]
+    fn a_pinned_branch_lives_on_without_a_place_in_the_activity_order() {
+        let mut registry = numbered(4);
+        let lifetime = registry.incarnation_of(&1);
+        let appearances = registry.appearances();
+
+        registry.pin(&[1, 2]);
+
+        assert_eq!(registry.len(), 4);
+        assert_eq!(registry.unpinned_len(), 2);
+        assert_eq!(registry.appearances(), appearances);
+        assert!(registry.contains_key(&1));
+        assert_eq!(registry.stored_key(&1), Some(&1));
+        assert_eq!(registry.incarnation_of(&1), lifetime);
+        assert_eq!(registry.last_activity_of(&1), Some(timestamp(1, 0)));
+        assert_eq!(registry.get(&1).map(|state| *state), Some(1));
+        assert_eq!(registry.replace_state(&1, 11).map(|state| *state), Some(11));
+        assert!(registry.restore_state(&2, Arc::new(12)));
+        assert_eq!(
+            registry
+                .branches()
+                .map(|(key, state)| (*key, **state))
+                .collect::<Vec<_>>(),
+            [(1, 11), (2, 12), (3, 3), (4, 4)]
+        );
+        assert_eq!(registry.states().len(), 4);
+
+        // Whatever selects branches by their activity passes over both.
+        let now = timestamp(100, 0);
+        let idle_time = Duration::from_secs(1);
+        assert_eq!(registry.least_recent(4, |_| false), [3, 4]);
+        assert_eq!(registry.idle_keys(now, idle_time, |_, _| false), [3, 4]);
+        assert_eq!(
+            registry.keys_over_capacity(NonZeroUsize::MIN, |_, _| false),
+            [3]
+        );
+        let evicted = registry.evict_lru_to_capacity(NonZeroUsize::MIN);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(registry.expire(now, idle_time).len(), 1);
+        assert_eq!(registry.unpinned_len(), 0);
+        assert!(!registry.is_empty());
+        assert_eq!(registry.pinned_keys(|_| true), [1, 2]);
+        assert_eq!(registry.pinned_keys(|key| *key == 2), [2]);
+    }
+
+    #[test]
+    fn activity_brings_a_pinned_branch_back_as_the_most_recent_one() {
+        let mut registry = numbered(3);
+        let lifetime = registry.incarnation_of(&1);
+        let appearances = registry.appearances();
+        registry.pin(&[1, 2]);
+        let pinned = registry.version();
+
+        let state = registry.touch(&1, timestamp(9, 0));
+
+        assert_eq!(state.map(|state| *state), Some(1));
+        assert_eq!(registry.ordered_keys(), [3, 1]);
+        assert_eq!(registry.pinned_keys(|_| true), [2]);
+        assert_eq!(registry.last_activity_of(&1), Some(timestamp(9, 0)));
+        assert_eq!(registry.incarnation_of(&1), lifetime);
+        assert_eq!(registry.appearances(), appearances);
+        assert!(registry.version() > pinned, "a snapshot lists it elsewhere");
+    }
+
+    #[test]
+    fn an_unpinned_branch_is_the_first_one_to_leave() {
+        let mut registry = numbered(5);
+        registry.pin(&[4, 1, 3]);
+        assert_eq!(registry.ordered_keys(), [2, 5]);
+
+        registry.unpin(&[3]);
+        assert_eq!(registry.ordered_keys(), [3, 2, 5]);
+        registry.unpin(&[4, 1]);
+        assert_eq!(registry.ordered_keys(), [1, 4, 3, 2, 5]);
+        assert_eq!(registry.least_recent(2, |_| false), [1, 4]);
+    }
+
+    /// Whichever pinned branches come back meanwhile, a snapshot lists the others as they left the
+    /// activity order.
+    #[test]
+    fn a_snapshot_lists_the_pinned_branches_by_their_activity() {
+        let mut registry = numbered(5);
+        registry.pin(&[1, 2, 3, 4]);
+        registry.touch(&1, timestamp(9, 0));
+        let listed = registry
+            .snapshot_entries()
+            .into_iter()
+            .map(|entry| entry.key)
+            .collect::<Vec<_>>();
+        assert_eq!(listed, [2, 3, 4, 5, 1]);
+
+        registry.unpin(&[4, 3, 2]);
+        assert_eq!(registry.ordered_keys(), listed);
+    }
+
+    #[test]
+    fn a_change_of_several_branches_ends_like_one_after_another() {
+        for chosen_bits in 0_u8..64 {
+            let mut chosen = Vec::new();
+            for key in 1_u8..=6 {
+                if chosen_bits >> (key - 1) & 1 == 1 {
+                    chosen.push(key);
+                }
+            }
+            let changes = u64::from(!chosen.is_empty());
+
+            let mut together = numbered(6);
+            let mut in_turn = numbered(6);
+            let version = together.version();
+            together.pin(&chosen);
+            for key in &chosen {
+                in_turn.pin(&[*key]);
+            }
+            assert_eq!(together.ordered_keys(), in_turn.ordered_keys());
+            assert_eq!(listed(&together), listed(&in_turn), "{chosen:?} pinned");
+            assert_eq!(together.version(), version + changes);
+
+            together.unpin(&chosen);
+            // Each one goes before the one that came back before it.
+            for key in chosen.iter().rev() {
+                in_turn.unpin(&[*key]);
+            }
+            assert_eq!(together.unpinned_len(), 6);
+            assert_eq!(listed(&together), listed(&in_turn), "{chosen:?} unpinned");
+            assert_eq!(together.version(), version + 2 * changes);
+
+            // The third one is pinned as the others leave.
+            let mut together = numbered(6);
+            let mut in_turn = numbered(6);
+            together.pin(&[3]);
+            in_turn.pin(&[3]);
+            let version = together.version();
+            together.remove_all(&chosen);
+            for key in &chosen {
+                in_turn.remove(key);
+            }
+            assert_eq!(together.ordered_keys(), in_turn.ordered_keys());
+            assert_eq!(listed(&together), listed(&in_turn), "{chosen:?} removed");
+            assert_eq!(together.version(), version + changes);
+        }
+    }
+
+    #[test]
+    fn a_key_that_is_named_twice_or_not_held_changes_nothing_else() {
+        let mut registry = numbered(4);
+        registry.pin(&[2, 9, 2]);
+        assert_eq!(registry.ordered_keys(), [1, 3, 4]);
+        assert_eq!(registry.pinned_keys(|_| true), [2]);
+
+        registry.unpin(&[2, 1, 2]);
+        assert_eq!(registry.ordered_keys(), [2, 1, 3, 4]);
+
+        registry.remove_all(&[4, 9, 4, 1]);
+        assert_eq!(registry.ordered_keys(), [2, 3]);
+    }
+
+    /// Two copies of a registry at one version have to be equal, and they list its branches in order.
+    #[test]
+    fn the_version_advances_with_every_change_of_the_order_a_snapshot_lists() {
+        let mut registry = numbered(3);
+        let created = registry.version();
+        registry.pin(&[2]);
+        assert_eq!(listed(&registry), [2, 1, 3]);
+        let pinned = registry.version();
+        assert!(pinned > created);
+
+        // Nothing of this changes the order.
+        registry.pin(&[]);
+        registry.pin(&[2]);
+        registry.unpin(&[]);
+        registry.unpin(&[1]);
+        registry.remove_all(&[9]);
+        assert_eq!(listed(&registry), [2, 1, 3]);
+        assert_eq!(registry.version(), pinned);
+
+        registry.pin(&[3]);
+        registry.unpin(&[2]);
+        assert_eq!(listed(&registry), [3, 2, 1]);
+        assert!(registry.version() > pinned);
+    }
+
+    #[test]
+    fn a_pinned_key_takes_a_new_witness_and_a_new_lifetime() {
+        let mut registry = BranchRegistry::new();
+        for identity in 1..=2 {
+            let key = KeyWitness {
+                identity,
+                origin: 7,
+            };
+            registry.insert_restored(key, timestamp(1, 0), 5, identity);
+        }
+        let renewed = KeyWitness {
+            identity: 1,
+            origin: 13,
+        };
+        registry.pin(std::slice::from_ref(&renewed));
+
+        assert!(registry.replace_key(renewed.clone()));
+        let pinned = registry.pinned_keys(|_| true);
+        assert_eq!(pinned.len(), 1, "it stays pinned");
+        assert_eq!(pinned[0].origin, 13);
+
+        // The same lifetime begins nothing new, and either one has its place in the order again.
+        registry.insert_restored(renewed.clone(), timestamp(2, 0), 5, 1);
+        assert_eq!(registry.appearances(), 2);
+        assert_eq!(registry.unpinned_len(), 2);
+        registry.pin(std::slice::from_ref(&renewed));
+        registry.insert_restored(renewed, timestamp(3, 0), 6, 1);
+        assert_eq!(registry.appearances(), 3);
+        assert_eq!(registry.len(), 2);
+        assert_eq!(registry.unpinned_len(), 2);
+    }
+
+    #[test]
+    fn a_drained_registry_hands_out_its_pinned_branches_too() {
+        let mut registry = numbered(3);
+        registry.pin(&[2]);
+        assert_eq!(registry.remove(&2).map(|state| *state), Some(2));
+        registry.pin(&[3]);
+
+        let drained = registry
+            .drain()
+            .into_iter()
+            .map(|(key, state)| (key, *state))
+            .collect::<Vec<_>>();
+
+        assert_eq!(drained, [(3, 3), (1, 1)]);
+        assert!(registry.is_empty());
+        assert_eq!(registry.len(), 0);
+    }
+
     #[test]
     fn clear_and_drop_release_state_once() {
         let drops = Arc::new(AtomicUsize::new(0));
@@ -966,6 +1299,7 @@ mod tests {
             registry.get_or_create_with("globex".to_string(), timestamp(2, 0), |_| {
                 DropCounter(drops.clone())
             });
+            registry.pin(&["globex".to_string()]);
 
             registry.clear();
             assert_eq!(drops.load(Ordering::Relaxed), 2);

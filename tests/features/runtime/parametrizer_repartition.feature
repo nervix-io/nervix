@@ -2205,6 +2205,12 @@ Feature: Changing a running parametrizer's partition count
       parametrizer by_tenant partition 6: owner={{added}} held=0 claiming=0 waiting=0 claimed=1
       parametrizer by_tenant partition 7: owner={{added}} held=0 claiming=0 waiting=0 claimed=1
       """
+    # The leader still keeps the four keys it gave away, and each of the eight counts once.
+    And cluster observability metric "nervix_branches" with labels eventually totals 8
+      """
+      domain="{{domain}}"
+      parametrizer="by_tenant"
+      """
     When gossip exchanges involving node "{{windows}}" are restored
     And application health probes from node "{{added}}" to node "{{windows}}" are restored
     Then node "{{added}}" eventually reports interconnect to "{{windows}}" as "connected"

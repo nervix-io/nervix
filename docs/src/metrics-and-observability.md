@@ -1252,7 +1252,9 @@ Prometheus exposes branch lifecycle state without a branch-key label:
 
 - `nervix_branches{domain,parametrizer,physical_node_id}` is a gauge of live branch
   keys owned by parametrizer partitions on that physical node. Entry points, processors and
-  generators do not add another count for the same key.
+  generators do not add another count for the same key. Neither does the partition a key leaves
+  under a new partition count: from the moment it gives the key away, the key counts in its new
+  partition alone.
 - `nervix_branch_evictions_total{domain,parametrizer,physical_node_id,reason}` counts each concrete key
   once when its parametrizer partition decides to evict it, even if multiple local graph nodes
   hold the key. `reason="lru"` is a `MAX BRANCHES ... EVICT LRU` capacity eviction of a branch

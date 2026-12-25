@@ -47,9 +47,36 @@ impl TestBranchPartition {
         branches: impl IntoIterator<Item = (BranchKey, u64)>,
     ) {
         let table = test_table_view(self.service.scheduled_owner.clone(), version, branches);
+        self.receive_table(&table).await;
+    }
+
+    /// The same while the branch that `key` has in `incarnation` is leaving the partition, which has
+    /// no other one.
+    pub(in crate::runtime) async fn receive_table_of_a_leaving_branch(
+        &self,
+        version: u64,
+        key: &BranchKey,
+        incarnation: u64,
+    ) {
+        let leaving = BranchTableEntryWire {
+            key: BranchKey::to_remote_key(&Some(key.clone())),
+            incarnation,
+            draining: true,
+        };
+        let table = BranchTableView::replace_from_wire(
+            tenant_order(),
+            self.service.scheduled_owner.clone(),
+            version,
+            vec![leaving],
+        )
+        .assured("the key of a test branch is valid");
+        self.receive_table(&table).await;
+    }
+
+    async fn receive_table(&self, table: &BranchTableView) {
         let arrives = Notify::new();
         arrives.notify_one();
-        self.receive_table_once(&table, &arrives).await;
+        self.receive_table_once(table, &arrives).await;
     }
 
     /// The same for `table`, whose pages the node has begun to fetch and which `arrives` completes.
@@ -61,13 +88,31 @@ impl TestBranchPartition {
         };
         let held = self
             .service
-            .take_news(&owner, news, |_version| async {
+            .take_news(&owner, &news, |_version| async {
                 arrives.notified().await;
                 Ok(table.clone())
             })
             .await
             .assured("a follower takes the table of the partition's scheduled owner");
         assert_eq!(held.version, Some(table.version));
+    }
+
+    /// Waits until this node asked the owner about its table and has yet to get the answer.
+    #[cfg(feature = "shuttle")]
+    pub(in crate::runtime) async fn until_asked(&self) {
+        self.service.confirmation.until_unanswered().await;
+    }
+
+    /// Waits until the owner answered every question this node has asked about its table.
+    pub(in crate::runtime) async fn until_answered(&self) {
+        let confirmation = &self.service.confirmation;
+        let last = confirmation
+            .next_question()
+            .checked_sub(1)
+            .assured("questions are numbered from one");
+        timeout(HANG_GUARD, confirmation.until_confirmed(last))
+            .await
+            .expect("the partition's owner answers");
     }
 }
 

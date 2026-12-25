@@ -167,6 +167,20 @@ fn incarnations(branches: &LinkedBranches) -> BTreeMap<&'static str, u64> {
     held
 }
 
+/// The runtime of a node whose owners look at their partitions every `maintenance_interval`, and never
+/// for expired branches.
+pub(super) fn runtime_looking_every(maintenance_interval: Duration) -> Runtime {
+    let mut settings = RuntimeSettings::resolve(Some(maintenance_interval), None)
+        .assured("any positive interval is a valid snapshot interval");
+    settings.data_plane = DataPlaneSettings::resolve(DataPlaneSettingOverrides {
+        branch_expiration_scan: Some(NO_MAINTENANCE_TICK),
+        ..Default::default()
+    })
+    .assured("any positive interval is a valid scan interval");
+    Runtime::with_environment(RuntimeEnvironment::transient(Executor::default()), settings)
+        .assured("a runtime without a state store opens nothing that can fail")
+}
+
 /// One node of the test cluster.
 pub(in crate::runtime) struct TestNode {
     pub(in crate::runtime) runtime: Runtime,
@@ -184,16 +198,7 @@ impl TestNode {
         maintenance_interval: Duration,
     ) -> Self {
         let transport = authority.interconnect("test", name).await;
-        let mut settings = RuntimeSettings::resolve(Some(maintenance_interval), None)
-            .assured("any positive interval is a valid snapshot interval");
-        settings.data_plane = DataPlaneSettings::resolve(DataPlaneSettingOverrides {
-            branch_expiration_scan: Some(NO_MAINTENANCE_TICK),
-            ..Default::default()
-        })
-        .assured("any positive interval is a valid scan interval");
-        let runtime =
-            Runtime::with_environment(RuntimeEnvironment::transient(Executor::default()), settings)
-                .assured("a runtime without a state store opens nothing that can fail");
+        let runtime = runtime_looking_every(maintenance_interval);
         attach_loopback_cluster_over(&runtime, name, transport.clone()).await;
         runtime.sync_domains(&BTreeMap::from([(
             domain("default"),

@@ -186,9 +186,10 @@ partition that holds it until it moves. A key that a partition took over stays t
 partition has let it go, even as the least recently used one. Until then a full partition can hold
 more branches than its share: a few, or [all it took
 over](partitioned-branches.md#repartitioning) while a server that keeps their state is out of reach.
-Its next new key or maintenance pass brings it back. A partition
-that neither count schedules holds only keys waiting to move or expire; it takes no new key, so no
-share applies to it.
+Its next new key or maintenance pass brings it back. A partition that starts again while keys move
+does not know at once which keys it took over or gave away. It evicts no key that another partition
+may still have, and counts none that it may have given away. A partition that neither count
+schedules holds only keys waiting to move or expire; it takes no new key, so no share applies to it.
 
 ### Changing the partition count
 

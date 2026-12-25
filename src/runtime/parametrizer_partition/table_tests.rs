@@ -3,8 +3,8 @@
 //! Layer: test harness.
 //! - **Owns.** The claims that a partition's table holds the branches of its registry in the order
 //!   of their keys whatever happens to them, that a node which takes every change and one which
-//!   reads the whole table hold the same, and that no view takes a key its parametrizer does not
-//!   declare.
+//!   reads the whole table hold the same, that only a claim keeps a branch beyond the partition's
+//!   share, and that no view takes a key its parametrizer does not declare.
 //! - **Depends on.** The production owner in a partition transition, the views made from its
 //!   changes and its table, and their encoded peer records.
 //! - **Must not know.** How a change reaches a follower, or what reads a view.
@@ -311,9 +311,10 @@ impl Partition {
             Step::Forgotten { customer } => {
                 let customer = Customer::numbered(customer);
                 let key = self.key(customer);
-                self.owner.table.confirm_forgotten(&key, FORMER);
+                self.owner.confirm_forgotten(&key, FORMER);
                 self.taken.remove(&customer);
-                None
+                // The partition looks at its share again from time to time.
+                self.owner.trim_to_limit(None)
             }
             Step::Expire => {
                 self.now += i64::from(TTL);
@@ -355,7 +356,24 @@ impl Partition {
                 .apply(&sent_change(&change))
                 .assured("the follower took every change before this one");
         }
+        self.assert_only_claims_keep_branches_beyond_the_share();
         self.assert_every_table_holds_the_registry();
+    }
+
+    /// Asserts that the partition holds more than its share only where another partition has yet to
+    /// forget a branch, or to have it forgotten here.
+    fn assert_only_claims_keep_branches_beyond_the_share(&self) {
+        let registry = &self.owner.registry;
+        assert!(registry.unpinned_len() <= LIMIT.get());
+        for key in registry.pinned_keys(|_| true) {
+            let customer = Customer::of(&key);
+            assert!(self.given.contains(&customer) || self.taken.contains(&customer));
+        }
+        for customer in &self.given {
+            let given = self.key(*customer);
+            let pinned = registry.pinned_keys(|key| *key == given).len();
+            assert_eq!(pinned, 1, "{customer:?} goes on elsewhere");
+        }
     }
 
     /// Asserts that the owner's table, the one of the node that took every change and the one of a
@@ -383,7 +401,6 @@ impl Partition {
             assert_eq!(table.is_draining(&key), self.given.contains(&customer));
             assert_eq!(table.awaits_forget(&key), self.taken.contains(&customer));
         }
-        assert_eq!(table.draining(), self.given.len());
 
         let registered = registered.into_values().collect::<Vec<_>>();
         assert_eq!(shown(&table.branches), registered, "the owner's table");

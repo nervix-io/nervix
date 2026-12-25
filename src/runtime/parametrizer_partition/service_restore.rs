@@ -86,12 +86,8 @@ impl Runtime {
                 .contains_key(&staged);
             if !was_staged && let Some(owner) = service.owner.lock().await.as_ref() {
                 self.register_branch_lifecycle_metrics(domain, Some(&owner.subject.parametrizer));
-                for entry in owner.registry.snapshot_entries() {
-                    self.observe_owned_branch_created(
-                        domain,
-                        &owner.subject.parametrizer,
-                        &entry.key,
-                    );
+                for key in owner.active_branches() {
+                    self.observe_owned_branch_created(domain, &owner.subject.parametrizer, key);
                 }
             }
             let has_owner = service.owner.lock().await.is_some();

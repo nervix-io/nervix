@@ -156,7 +156,7 @@ impl Nodes {
             return Err(BranchExchangeRefusal::RunsNoGraph);
         }
         self.follower
-            .take_news(&owning(), news, |version| self.pages_of(version))
+            .take_news(&owning(), &news, |version| self.pages_of(version))
             .await
             .map_err(BranchExchangeRefusal::Operation)
     }

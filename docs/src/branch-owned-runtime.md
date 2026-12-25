@@ -50,9 +50,20 @@ branches asks the partition's owner first whether that table is current:
   the copy lacks ends, as [Window Acknowledgements And
   Recovery](processors.md#window-acknowledgements-and-recovery) describes for a window.
 
-While a partition count changes, the owner's answer also helps a unit to tell a branch that it has
-claimed from an outdated copy of it, as [Settling an installed
-claim](data-plane-concurrency.md#settling-an-installed-claim) describes.
+The same holds for a row that a materialized relay writes or takes over while the server's table
+does not name its branch and the owner is out of reach. The row stays until the owner has answered.
+
+While a partition count changes, a server can also miss where a branch went. Say `beta` moves from
+partition 1 to partition 5 while the server that holds the window of `beta` cannot reach the owner
+of partition 5. With `PARTITIONS 8`, partition 1 keeps `beta` on its list until that server has
+heard from partition 5. With inherited partitions nobody waits for a server out of reach, so it may
+hear only that partition 1 no longer has `beta`. It keeps the window then, and asks the owners of all
+partitions of the change where `beta` is. Their answers either show `beta` in partition 5, or show
+that it has ended, and only then does the window end.
+
+The owner's answer then also helps a unit to tell a branch that it has claimed from an outdated copy
+of it, as [Settling an installed claim](data-plane-concurrency.md#settling-an-installed-claim)
+describes.
 
 A planned move gives a partition to another cluster node, as when a node is drained. The next owner
 starts from a copy of the partition's registry. From that copy to the end of the move the owner

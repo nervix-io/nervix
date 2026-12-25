@@ -200,9 +200,8 @@ impl Runtime {
         };
         if service.is_some() {
             for change in &publication.changes {
-                if let Some(key) = BranchKey::from_remote_key(change.key.clone())
-                    .ok()
-                    .flatten()
+                if change.kind == BranchDecisionKind::Remove
+                    && let Ok(Some(key)) = BranchKey::from_remote_key(change.key.clone())
                 {
                     self.observe_owned_branch_removed(
                         &owner.subject.domain,
@@ -320,6 +319,8 @@ impl Runtime {
         let restored = self
             .restorable_branch_lru_snapshot(&placement)
             .change_context(BranchOwnershipError::Restore)?;
+        // Only an owner that goes on from the count before saw this change begin.
+        let saw_change_begin = retained.is_some();
         if let Some((entries, version)) = retained {
             for BranchSnapshotEntry {
                 key,
@@ -359,18 +360,24 @@ impl Runtime {
             self.release_restored_branch_lru_snapshot(restored);
         }
         if let Some(unit) = UnitPartitionTransition::of(node, subject.unit) {
-            owner.transition = Some(OwnerTransition::begin(
+            let begun = OwnerTransition::begin(
                 self,
                 subject,
                 unit,
                 followers.keepers_of(&subject.parametrizer),
                 &owner.registry,
-            ));
+            );
+            owner.transition = Some(if saw_change_begin {
+                begun
+            } else {
+                begun.resumed()
+            });
+            owner.pin_given_away();
         }
         self.enforce_installed_partition_limit(&mut owner, None)?;
         self.register_branch_lifecycle_metrics(&subject.domain, Some(&subject.parametrizer));
-        for entry in owner.registry.snapshot_entries() {
-            self.observe_owned_branch_created(&subject.domain, &subject.parametrizer, &entry.key);
+        for key in owner.active_branches() {
+            self.observe_owned_branch_created(&subject.domain, &subject.parametrizer, key);
         }
         Ok(owner)
     }
@@ -412,7 +419,6 @@ impl Runtime {
                 if runs_here && let Some(current) = current.as_mut() {
                     current.limit = partition.limit;
                     current.ttl = partition.ttl;
-                    current.limit_needs_trim = true;
                     // An ingress node can keep using an existing branch without another place
                     // request. Keep its publication subscription across a revision that leaves this
                     // owner in place.
@@ -439,11 +445,11 @@ impl Runtime {
                 }
             } else {
                 if let Some(current) = current.as_ref() {
-                    for entry in current.registry.snapshot_entries() {
+                    for key in current.active_branches() {
                         self.observe_owned_branch_removed(
                             &current.subject.domain,
                             &current.subject.parametrizer,
-                            &entry.key,
+                            key,
                             None,
                         );
                     }
@@ -484,6 +490,18 @@ impl Runtime {
             self.next_branch_place_request(),
             OwnershipHandoffFreezeState::of_unit(self, service_key),
         );
+        if let Some(transition) =
+            UnitPartitionTransition::of(partition.node, partition.subject.unit)
+        {
+            // What this node knew of the same partition under another owner still holds.
+            let former = match &existing {
+                Some(existing) if existing.subject == partition.subject => {
+                    Some(existing.view.load_full())
+                }
+                Some(_) | None => None,
+            };
+            self.note_departures(&service, transition, former.as_deref());
+        }
         self.install_partition_service(&service);
         if runs_here {
             self.start_parametrizer_partition_maintenance(&service);

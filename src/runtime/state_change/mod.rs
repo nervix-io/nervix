@@ -503,8 +503,8 @@ impl StateChangeUnit {
     }
 
     /// The branch table of the partition `unit` as its scheduled owner published it, once this node
-    /// has it and it lacks no branch that a unit here restored, or nothing when the node has no
-    /// part of the partition any more.
+    /// has it and it lacks no branch that a unit here asked the owner about, or nothing when the
+    /// node has no part of the partition any more.
     async fn partition_table(
         &self,
         parametrizer: &ParametrizerName,

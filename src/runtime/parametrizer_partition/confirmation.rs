@@ -6,10 +6,10 @@
 //!
 //! Layer: data plane.
 //!
-//! - **Owns.** Which tables on this node an owner has to confirm for one unit, the question to the
-//!   owner, which questions its answer or its complete table covers, what a question that failed
-//!   waits for before the next one, and when whoever lists a partition's branches may go by the
-//!   table this node has.
+//! - **Owns.** Which tables on this node an owner has to confirm for one unit or for one change of the
+//!   partition count, the question to the owner, which questions its answer or its complete table
+//!   covers, what a question that failed waits for before the next one, and when whoever lists a
+//!   partition's branches may go by the table this node has.
 //! - **Depends on.** The partition services and their views, the plan revisions this node installs
 //!   and typed interconnect requests.
 //! - **Must not know.** What a caller ends or keeps, branch keys, or how the owner brings its
@@ -24,7 +24,8 @@
     nervix::context(
         lifecycle,
         reason = "a unit has its partitions' tables confirmed once for each time it restored \
-                  branches, and one question covers every unit of the node that waits for one"
+                  branches, a node once for the branches that left a partition it follows, and \
+                  one question covers everybody on the node who waits for one"
     )
 )]
 
@@ -83,8 +84,8 @@ impl TableConfirmation {
         Self::after(*self.asked.borrow())
     }
 
-    /// The first question that will be asked from now on, for a unit that restored branches and
-    /// needs its answer before it goes by the table.
+    /// The first question that will be asked from now on, for a unit that has branches the table may
+    /// lack and needs its answer before it goes by the table.
     fn need_answer(&self) -> u64 {
         let question = self.next_question();
         Self::raise(&self.needed, question);
@@ -92,7 +93,7 @@ impl TableConfirmation {
     }
 
     /// The question that a unit still needs an answer to, while the table may lack a branch the
-    /// unit restored.
+    /// unit has.
     fn unanswered(&self) -> Option<u64> {
         let needed = *self.needed.borrow();
         (!self.is_current(needed)).then_some(needed)
@@ -187,6 +188,32 @@ struct FollowedTable {
     question: u64,
 }
 
+impl FollowedTable {
+    /// Whether the table is one its owner had after the unit asked for it.
+    fn is_current(&self) -> bool {
+        self.service.confirmation.is_current(self.question)
+    }
+
+    /// Whether the owner itself confirmed the table after the unit asked for it.
+    fn is_confirmed(&self) -> bool {
+        self.service.confirmation.is_confirmed(self.question)
+    }
+
+    /// Returns once the owner confirmed the table after the unit asked for it, or once this node
+    /// goes by the table no longer.
+    async fn confirm(&self, runtime: &Runtime) {
+        let asking = self
+            .service
+            .confirmation
+            .confirm(self.question, || runtime.ask_table_owner(&self.service));
+        nervix_primitives::select! {
+            biased;
+            () = runtime.until_unfollowed(&self.service) => {}
+            () = asking => {}
+        }
+    }
+}
+
 impl std::fmt::Debug for FollowedTable {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -201,6 +228,28 @@ impl std::fmt::Debug for FollowedTable {
 #[derive(Debug)]
 pub(in crate::runtime) struct FollowedTables {
     tables: Vec<FollowedTable>,
+    /// The change of the partition count in which branches move from one of these tables to
+    /// another, if they do.
+    change: Option<PartitionCountChange>,
+}
+
+/// A change of a parametrizer's partition count, as one unit takes part in it.
+#[derive(Debug)]
+struct PartitionCountChange {
+    domain: DomainName,
+    transition: UnitPartitionTransition,
+}
+
+/// What this node has of the partitions between which a change of the partition count moves
+/// branches.
+enum TablesOfChange {
+    /// The service of each partition. These are the tables that other nodes own.
+    Followed(Vec<FollowedTable>),
+    /// A plan took a partition's service out of its place. A plan that fails puts it back, and one
+    /// that ends the change has the other partitions leave it next.
+    Incomplete,
+    /// The partitions here left the change, so nobody here takes a branch for ended by it any more.
+    Over,
 }
 
 /// The tables on this node that decide about the branches of one unit and that other nodes own.
@@ -219,10 +268,12 @@ impl FollowedTables {
     }
 
     /// Whether each table is one its owner had after the unit asked for these tables.
+    ///
+    /// Of tables between which branches move this says too little: a branch can have left one that
+    /// arrived late for one that had arrived before. So those are current only once
+    /// [`Self::confirm`] returned.
     pub(in crate::runtime) fn are_current(&self) -> bool {
-        self.tables
-            .iter()
-            .all(|table| table.service.confirmation.is_current(table.question))
+        self.change.is_none() && self.tables.iter().all(FollowedTable::is_current)
     }
 
     /// Returns once each table is one its owner confirmed after the unit asked for these tables, or
@@ -231,17 +282,16 @@ impl FollowedTables {
     /// It waits for as long as an owner is away, or until a plan names the next one: nobody else
     /// can say what the table lacks. A table that takes the place of one of these reaches this node
     /// after the unit asked, and so does whatever a later owner sends.
+    ///
+    /// Where branches move between the tables, none of them moved unnoticed by then.
     pub(in crate::runtime) async fn confirm(&self, runtime: &Runtime) {
-        for FollowedTable { service, question } in &self.tables {
+        // What the owners answer here counts for the questions below as well.
+        if let Some(PartitionCountChange { domain, transition }) = &self.change {
+            runtime.locate_branches(domain, transition).await;
+        }
+        for table in &self.tables {
             nervix_primitives::task::consume_budget().await;
-            let asking = service
-                .confirmation
-                .confirm(*question, || runtime.ask_table_owner(service));
-            nervix_primitives::select! {
-                biased;
-                () = runtime.until_unfollowed(service) => {}
-                () = asking => {}
-            }
+            table.confirm(runtime).await;
         }
     }
 }
@@ -365,9 +415,19 @@ impl Runtime {
                 (Err(_), None) => {}
             }
         }
+        let change = transition.map(|transition| PartitionCountChange {
+            domain: domain.clone(),
+            transition: transition.clone(),
+        });
         let mut tables = UnitTables {
-            own: FollowedTables { tables: Vec::new() },
-            others: FollowedTables { tables: Vec::new() },
+            own: FollowedTables {
+                tables: Vec::new(),
+                change: None,
+            },
+            others: FollowedTables {
+                tables: Vec::new(),
+                change,
+            },
         };
         for service in services {
             if service.decides_here {
@@ -390,6 +450,82 @@ impl Runtime {
             deciding.tables.push(FollowedTable { service, question });
         }
         tables
+    }
+
+    /// Has the owner of every partition in `transition` confirm the table this node has of it, after
+    /// this call began. That takes for as long as one of them is away. It also ends once the
+    /// partitions here left the change: no look across their views finds that a branch ended then.
+    ///
+    /// A plan can replace a service meanwhile, and one that fails puts an earlier service back. The
+    /// table this node goes by then is asked about in turn.
+    pub(super) async fn confirm_partition_tables(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+    ) {
+        // Subscribed before the services are read, so what is installed since ends the wait.
+        let mut revisions = self.installed_revisions(domain);
+        let mut services = self
+            .inner
+            .handoff_releases
+            .subscribe(HandoffRelease::ServicesChanged);
+        loop {
+            nervix_primitives::task::consume_budget().await;
+            match self.tables_of_change(domain, transition) {
+                TablesOfChange::Followed(tables) => {
+                    for table in &tables {
+                        nervix_primitives::task::consume_budget().await;
+                        table.confirm(self).await;
+                    }
+                    if tables.iter().all(FollowedTable::is_confirmed) {
+                        return;
+                    }
+                }
+                TablesOfChange::Incomplete => {
+                    nervix_primitives::select! {
+                        biased;
+                        () = revision_changed(&mut revisions) => {}
+                        _ = services.changed() => {}
+                    }
+                }
+                TablesOfChange::Over => return,
+            }
+        }
+    }
+
+    /// What this node has of the partitions in `transition`. Only an answer to a question that is
+    /// asked after this call counts for the tables.
+    fn tables_of_change(
+        &self,
+        domain: &DomainName,
+        transition: &UnitPartitionTransition,
+    ) -> TablesOfChange {
+        let mut tables = Vec::new();
+        let mut incomplete = false;
+        for unit in transition.units() {
+            let subject = BranchPartitionSubject {
+                domain: domain.clone(),
+                parametrizer: transition.parametrizer.clone(),
+                unit,
+                epoch: transition.epoch,
+            };
+            let Some(service) = self.installed_service_of_epoch(&subject) else {
+                incomplete = true;
+                continue;
+            };
+            if !service.view.load().takes_part_in_change() {
+                return TablesOfChange::Over;
+            }
+            if service.decides_here {
+                continue;
+            }
+            let question = service.confirmation.next_question();
+            tables.push(FollowedTable { service, question });
+        }
+        if incomplete {
+            return TablesOfChange::Incomplete;
+        }
+        TablesOfChange::Followed(tables)
     }
 
     /// The service of the partition `unit` in the epoch by which this node's plan routes branches

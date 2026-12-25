@@ -23,7 +23,7 @@
 use std::{collections::BTreeMap, num::NonZeroU16, pin::pin, time::Duration};
 
 use futures_util::FutureExt as _;
-use meticulous::ResultExt as _;
+use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_interconnect::{
     BranchPublicationResponse, PartitionCatalogKey, PartitionReleaseTime,
     PartitionTransitionAnswer, PartitionTransitionRequest, Transport,
@@ -397,7 +397,11 @@ impl TestNode {
     /// [`Self::start`] over `transport`, which a test gives this node when it also runs others of
     /// the cluster. None of them is alive at first.
     pub(super) async fn start_over(transport: Transport) -> Self {
-        let runtime = Runtime::default();
+        Self::start_in(Runtime::default(), transport).await
+    }
+
+    /// [`Self::start_over`] in `runtime`, whose settings a test chose.
+    pub(super) async fn start_in(runtime: Runtime, transport: Transport) -> Self {
         attach_loopback_cluster_over(&runtime, &local(), transport).await;
         runtime.sync_domains(&BTreeMap::from([(
             domain("default"),
@@ -441,6 +445,41 @@ impl TestNode {
         for service in &self.runtime.inner.parametrizer_partitions {
             drop(service.maintenance.lock().take());
         }
+    }
+
+    /// Starts partition `unit` again from the registry its owner stored, as this node does when it
+    /// runs again. Whatever else the owner knew is gone. No scan or claim of a partition runs by
+    /// itself afterwards.
+    pub(super) async fn restart_partition(&self, unit: Unit) {
+        let partition = partition_key(&self.service(unit).subject);
+        self.runtime
+            .inner
+            .parametrizer_partitions
+            .remove(&partition);
+        let revision = self
+            .runtime
+            .inner
+            .executions
+            .get(&domain("default"))
+            .assured("this node runs the domain")
+            .revision
+            .clone();
+        self.runtime
+            .install_parametrizer_partitions(&domain("default"), &revision, &local())
+            .await
+            .assured("this node installs the partition again");
+        self.end_maintenance();
+    }
+
+    /// [`Self::restart_partition`] once the partition's regular save stored its registry. Before
+    /// that, no key is stored that was only placed.
+    pub(super) async fn save_and_restart_partition(&self, unit: Unit) {
+        let saved = self
+            .owner(unit, |owner| self.runtime.persist_partition_registry(owner))
+            .await
+            .assured("this node stores the registry");
+        assert_eq!(saved, RegistrySave::Stored);
+        self.restart_partition(unit).await;
     }
 
     /// Ends the services this node kept for nodes still running the revision before the applied one,
@@ -655,7 +694,8 @@ impl TestNode {
         pending
     }
 
-    async fn ask(
+    /// Has this node answer what a claimant asks a former partition.
+    pub(super) async fn ask(
         &self,
         request: PartitionTransitionRequest,
     ) -> Result<PartitionTransitionAnswer, RemoteOperationFailure> {
@@ -806,7 +846,7 @@ impl KeyToMove {
     }
 
     /// The claimant's request to release the key.
-    fn release(&self) -> PartitionTransitionRequest {
+    pub(super) fn release(&self) -> PartitionTransitionRequest {
         PartitionTransitionRequest::Release {
             subject: self.claim_subject(),
             key: BranchKey::to_remote_key(&Some(self.key.clone())),
@@ -1665,6 +1705,46 @@ async fn a_full_partition_keeps_a_branch_until_its_former_partition_forgot_it() 
     }
 }
 
+/// A branch that stays beyond the partition's share is one of the others again as soon as a record of
+/// it arrives: the most recent one. So the least recent of the others makes room for it.
+#[nervix_primitives::test]
+async fn a_record_brings_a_branch_back_that_only_waited_to_be_forgotten() {
+    let (node, moving) = KeyToMove::start().await;
+    let follower = node.follow_silently(moving.claimant).await;
+    let placed = follower.cut_short(node.place(&moving.key, at(2))).await;
+    assert!(
+        placed.is_none(),
+        "the partition answers before its follower knows the branch: {placed:?}"
+    );
+
+    let (recent, next) = (tenant("recent"), tenant("next"));
+    node.owner(moving.claimant, |owner| {
+        owner.limit = NonZeroUsize::MIN;
+        owner.place(ordered(&recent), at(3));
+        assert_eq!(
+            owner.registry.len(),
+            2,
+            "the former partition has yet to forget the branch"
+        );
+
+        let removal = owner
+            .place(ordered(&moving.key), at(4))
+            .publication
+            .expect("the other branch makes room");
+        assert_eq!(removal.changes.len(), 1);
+        assert!(!owner.registry.contains_key(&recent));
+        assert!(owner.registry.contains_key(&moving.key));
+
+        owner.place(ordered(&next), at(5));
+        assert!(
+            owner.registry.contains_key(&moving.key),
+            "the former partition still has to forget the branch"
+        );
+        assert!(owner.registry.contains_key(&next));
+    })
+    .await;
+}
+
 /// A record can have a branch taken over and get no answer, as when a follower fails right then. It
 /// asks again after a moment, and another key can need the room meanwhile. The record still finds
 /// the branch, rather than its key begun afresh.
@@ -1779,7 +1859,6 @@ async fn a_smaller_share_removes_a_branch_once_its_former_partition_forgot_it() 
     follower.answer_again();
     node.take_keys_over(moving.claimant).await;
     node.owner(moving.claimant, |owner| {
-        assert!(owner.limit_needs_trim, "the next pass goes on");
         owner
             .trim_to_limit(None)
             .expect("the branch leaves once nothing depends on it");

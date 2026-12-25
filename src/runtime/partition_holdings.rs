@@ -750,13 +750,24 @@ impl HoldingsTracker {
         self.publication.observe_claimed(&self.parametrizer, keys);
     }
 
+    /// Drops `keys`, which this unit no longer holds, and reports whether it counted any of them.
+    pub(super) fn withdraw(&mut self, keys: &[BranchKey]) -> bool {
+        let mut counted = false;
+        for key in keys {
+            if self.misplaced.remove(&key.fingerprint()).is_some() {
+                counted = true;
+            }
+        }
+        counted
+    }
+
     /// Drops every key `holds` says this unit no longer holds, and reports whether any was.
     #[cfg_attr(
         nervix_lint,
         nervix::dispatch(reason = "the owner's predicate reads only its own branch registry, \
                                    which it holds exclusively")
     )]
-    pub(super) fn retain(&mut self, holds: impl Fn(&BranchKey) -> bool) -> bool {
+    fn retain(&mut self, holds: impl Fn(&BranchKey) -> bool) -> bool {
         #[cfg_attr(
             nervix_lint,
             expect(

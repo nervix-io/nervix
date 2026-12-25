@@ -53,9 +53,8 @@ impl Runtime {
         reason: BranchEvictionReason,
     ) -> bool {
         for change in &publication.changes {
-            if let Some(key) = BranchKey::from_remote_key(change.key.clone())
-                .ok()
-                .flatten()
+            if change.kind == BranchDecisionKind::Remove
+                && let Ok(Some(key)) = BranchKey::from_remote_key(change.key.clone())
             {
                 self.observe_owned_branch_removed(
                     &owner.subject.domain,
@@ -242,12 +241,12 @@ impl Runtime {
                 return;
             }
         };
-        let mut complete = true;
+        let mut every_key_settled = true;
         for cataloged in catalog.into_keys() {
             nervix_primitives::task::consume_budget().await;
             if clock.is_held_for_capture() {
-                complete = false;
-                break;
+                // The catalog is read again once the capture ended.
+                return;
             }
             let held_here = {
                 let mut owner = nervix_primitives::expect_lint!(
@@ -286,19 +285,21 @@ impl Runtime {
             )
             .await;
             if claimed.is_err() {
-                complete = false;
+                every_key_settled = false;
             }
         }
         let mut owner = nervix_primitives::expect_lint!(
             nervix::sync_acquisition,
-            "one short owner lock per catalog read records whether this owner claimed every key \
-             the catalog named",
+            "one short owner lock per catalog read records that this owner went through the keys \
+             the catalog named, and whether it has all of them",
             service.owner.lock().await,
         );
         if let Some(owner) = owner.as_mut()
             && let Some(transition) = owner.transition.as_mut()
         {
-            transition.catalog_done = complete;
+            transition.went_through_catalog(every_key_settled);
+            // The owner knows now which branches another partition has yet to forget.
+            owner.unpin_settled();
         }
     }
 
@@ -456,6 +457,8 @@ impl Runtime {
                     }
                     MaintenanceWake::MembersReturned => {
                         runtime.tell_returned_followers(&service).await;
+                        // A former partition may keep a key until such a node knows where it is.
+                        runtime.claim_moved_keys(&service, &lifecycle).await;
                         continue;
                     }
                 }
@@ -500,7 +503,6 @@ impl Runtime {
                     continue;
                 }
                 if removes_branches
-                    && owner.limit_needs_trim
                     && let Some(publication) = owner.trim_to_limit(None)
                     && !runtime
                         .publish_partition_removals(

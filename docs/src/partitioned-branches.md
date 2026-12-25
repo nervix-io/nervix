@@ -607,8 +607,9 @@ Keys then move one at a time, when they are needed:
   a key can still be unread in the Kafka or Pulsar partition it came from, and its former partition
   takes them only after the step, when they begin a new branch there. Until then everything the same
   ingestor instance reads after them waits too, which is the whole topic with one instance, the
-  default. So nobody waits there for a server out of reach, and that server can lose the state of a
-  key that moves meanwhile.
+  default. So nobody waits there for a server out of reach. When that server is back, it can hear that
+  the key left its former partition before it hears where the key went. It then [asks the partitions'
+  owners](#guarantees-and-failures) and keeps the key's state until they have answered.
 - A backup that pauses the domain can be made at any moment of the change and does not wait for it.
   From the moment a node copies its state for the backup until the domain runs again, the node begins
   to take over only keys that a record needs, and leaves every key it takes over in its former unit
@@ -654,12 +655,15 @@ gives the protocol and its bounds.
 - **Restarts while keys move.** A server that crashes and starts again on its node brings back every
   key its partitions have taken over, and none whose deletion they have confirmed. So the change
   still finishes once the remaining keys have moved.
-- **A server out of reach while keys move.** With `PARTITIONS n`, a server that missed that a key
-  moved still has the key's state when it comes back, and the key's new unit goes on with it. Until
-  then the change stays open. `DESCRIBE PARAMETRIZER` counts the key as `held` in the parametrizer's
-  former partition and names the units that do not answer with their servers. The key neither expires
-  in that time nor makes room for another one. With inherited partitions such a server can lose the
-  key's state, and the key's new unit then begins without it.
+- **A server out of reach while keys move.** A server that missed that a key moved still has the
+  key's state when it comes back, and the key's new unit goes on with it. With `PARTITIONS n`, the
+  key's former partition keeps the key until then, so the change stays open. `DESCRIBE PARAMETRIZER`
+  counts the key as `held` in that partition and names the units that do not answer with their
+  servers. The key neither expires in that time nor makes room for another one. With inherited
+  partitions no key waits for the server. Under both counts, a server that hears that a key left its
+  partition, but not which partition took it over, keeps what it holds of the key and asks the
+  owners of the partitions. Once they answer, the key's new unit takes the state over as usual, or
+  the server drops the state because the key has ended.
 - **Owner loss.** Failover moves only the lost node's units, each with its hard group. Every other
   unit keeps its owner, state and tasks. A unit's replicated state, such as materialized rows,
   processor state and domain-owned Kafka offsets, continues from its replicas. A relay owner's

@@ -287,7 +287,7 @@ impl FollowerNews for Way<'_> {
         let held = if follower.runs_graphs {
             follower
                 .service
-                .take_news(&owning(), news, |version| {
+                .take_news(&owning(), &news, |version| {
                     std::future::ready(complete_table(&self.nodes.home, version))
                 })
                 .await
@@ -946,7 +946,7 @@ fn a_follower_refuses_news_of_a_node_that_does_not_own_the_partition() {
     let answer = follower
         .take_news(
             &node("node-3"),
-            BranchPublicationRequest::Publish(change),
+            &BranchPublicationRequest::Publish(change),
             |version| std::future::ready(complete_table(&partition.nodes.home, version)),
         )
         .now_or_never();
@@ -971,25 +971,22 @@ async fn a_table_that_arrives_late_does_not_replace_later_news() {
     let arrival = blocking::Mutex::new(Some(arrival));
     let home = partition.nodes.home.clone();
     let owner = owning();
-    let mut late = std::pin::pin!(follower.take_news(
-        &owner,
-        BranchPublicationRequest::ReplaceTable {
-            subject: subject(),
-            version: announced,
-        },
-        |version| {
-            let first = arrival.lock().take();
-            let home = home.clone();
-            async move {
-                match first {
-                    Some(arrival) => Ok(arrival
-                        .await
-                        .assured("this test keeps the sender until it sends")),
-                    None => complete_table(&home, version),
-                }
+    let news = BranchPublicationRequest::ReplaceTable {
+        subject: subject(),
+        version: announced,
+    };
+    let mut late = std::pin::pin!(follower.take_news(&owner, &news, |version| {
+        let first = arrival.lock().take();
+        let home = home.clone();
+        async move {
+            match first {
+                Some(arrival) => Ok(arrival
+                    .await
+                    .assured("this test keeps the sender until it sends")),
+                None => complete_table(&home, version),
             }
-        },
-    ));
+        }
+    },));
     assert!(
         late.as_mut().now_or_never().is_none(),
         "the follower is still reading the table"
