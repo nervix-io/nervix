@@ -1527,7 +1527,8 @@ mod tests {
               INHERIT ALL BATCH MAX MESSAGES 16 MAX SIZE 1MiB FLUSH IMMEDIATE
               ON REJECTED ERROR SEND TO divided SET k = input.k, v = input.v;
             CREATE CORRELATOR timeout LEFT FROM plain RIGHT FROM second_plain
-              CORRELATE WHERE left.k = right.k MATCH EARLIEST MAX TIME 30s
+              CORRELATE BY SCHEMA rec_key LEFT INHERIT k RIGHT INHERIT k MATCH EARLIEST MAX TIME \
+             30s
               ON CORRELATION TIMEOUT SEND TO divided, DROP UNPARAMETRIZED
               TO other SET k = left.k, v = right.v FLUSH IMMEDIATE;
             CREATE JUNCTION reads_rows FROM divided PARAMETRIZED BY by_k

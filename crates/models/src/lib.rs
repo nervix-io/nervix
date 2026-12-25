@@ -448,17 +448,17 @@ pub use processor::{
     AlterErrorArmsError, AlterErrorArmsOperation, AlterInferencer, AlterJunction,
     AlterJunctionError, AlterProcessorError, AlterProcessorOperation, AlterReingestor,
     AlterReingestorError, AlterReorderer, AlterReordererError, AlterReordererOperation,
-    AlterWasmProcessor, AlterWindowProcessor, CorrelationTimeoutAction, CorrelationTimeoutPolicy,
-    CorrelatorMatchPolicy, CreateCorrelator, CreateDeduplicator, CreateInferencer, CreateJunction,
-    CreateReingestor, CreateReorderer, CreateWasmProcessor, CreateWindowProcessor,
-    DescribeInferencer, DescribeWasmProcessor, FlushPolicy, InferencerExecutionMode,
-    InferencerInputSource, InferencerStateDeclaration, InferencerStateInitial,
-    InferencerStateInitialization, InferencerStateSave, InferencerTensorDeclaration,
-    InferencerTensorDimension, InferencerTensorElementType, InferencerTensorMapping,
-    InferencerTensorRepresentation, InferencerTensorSchema, InferencerTensorSchemaError,
-    InferencerWorkingMemory, InputCollectPolicy, ProcessorInputWhere, ProcessorInputs,
-    ProcessorKey, ProcessorOutput, ProcessorOutputs, WasmProcessorLimits, WasmRejectedStatePolicy,
-    WindowBound, WindowStateLimit,
+    AlterWasmProcessor, AlterWindowProcessor, CorrelationKey, CorrelationTimeoutAction,
+    CorrelationTimeoutPolicy, CorrelatorMatchPolicy, CorrelatorSide, CreateCorrelator,
+    CreateDeduplicator, CreateInferencer, CreateJunction, CreateReingestor, CreateReorderer,
+    CreateWasmProcessor, CreateWindowProcessor, DescribeInferencer, DescribeWasmProcessor,
+    FlushPolicy, InferencerExecutionMode, InferencerInputSource, InferencerStateDeclaration,
+    InferencerStateInitial, InferencerStateInitialization, InferencerStateSave,
+    InferencerTensorDeclaration, InferencerTensorDimension, InferencerTensorElementType,
+    InferencerTensorMapping, InferencerTensorRepresentation, InferencerTensorSchema,
+    InferencerTensorSchemaError, InferencerWorkingMemory, InputCollectPolicy, KeyConstruction,
+    ProcessorInputWhere, ProcessorInputs, ProcessorKey, ProcessorOutput, ProcessorOutputs,
+    WasmProcessorLimits, WasmRejectedStatePolicy, WindowBound, WindowStateLimit,
 };
 pub use quiesce::{
     ActivationAction, ActivationImpact, ActualExecutionStepImpact, ActualQuiescence,
@@ -537,11 +537,11 @@ pub use state_change::{
     StateChangeReport,
 };
 pub use state_inspection::{
-    ORDERING_KEY_SCOPE, PartitionTransitionTotals, ProcessorStateSection, ResidentStateMemory,
-    RotateContinuationSecret, StateInspectionBranchSelection, StateInspectionCounts,
-    StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition, StateInspectionRefusal,
-    StateInspectionRejection, StateInspectionStage, StateTableColumn, StateTableColumnScope,
-    UnitPartitionCounts,
+    CORRELATION_KEY_SCOPE, ORDERING_KEY_SCOPE, PartitionTransitionTotals, ProcessorStateSection,
+    ResidentStateMemory, RotateContinuationSecret, StateInspectionBranchSelection,
+    StateInspectionCounts, StateInspectionEntity, StateInspectionOrigin, StateInspectionPosition,
+    StateInspectionRefusal, StateInspectionRejection, StateInspectionStage, StateTableColumn,
+    StateTableColumnScope, StateTableKeyScope, UnitPartitionCounts,
 };
 pub use state_inspection_catalog::{StateInspectionFingerprints, StateInspectionKeyCatalog};
 pub use state_inspection_settings::{

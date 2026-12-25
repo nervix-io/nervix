@@ -126,6 +126,7 @@ mod relocation_commit;
 mod remote_acknowledgement_hold;
 pub use remote_acknowledgement_hold::RemoteAcknowledgementStep;
 mod replica_acknowledgement_hold;
+mod replica_copy_delays;
 mod request_progress;
 mod resource_discovery;
 mod resource_publication;
@@ -151,6 +152,7 @@ mod start_placement;
 mod state_change;
 mod state_count_answer;
 mod state_replica_offers;
+mod state_transfers;
 mod stop_delays;
 mod storage_keys;
 mod subscription_opening;
@@ -481,6 +483,9 @@ struct FaultInjectionState {
     /// its hold so the hold remains alive after its map guard drops.
     replica_acknowledgement_holds:
         DashMap<ReplicaAcknowledgementLink, Arc<ReplicaAcknowledgementHold>, RandomState>,
+    /// How late these replicas' requests for copies of one kind of runtime state reach the owner.
+    replica_copy_delays:
+        DashMap<replica_copy_delays::DelayedReplicaRequests, Duration, RandomState>,
     /// Gaps a scenario opens in the live view one node's acknowledgement watchers read. Each keeps
     /// whether a watcher read it, so a scenario waits for the read instead of assuming it.
     live_view_gaps: DashMap<LiveViewGap, watch::Sender<LiveViewGapState>, RandomState>,
@@ -781,6 +786,7 @@ impl Default for FaultInjection {
                 lost_remote_acknowledgements: DashMap::default(),
                 remote_acknowledgement_holds: DashMap::default(),
                 replica_acknowledgement_holds: DashMap::default(),
+                replica_copy_delays: DashMap::default(),
                 live_view_gaps: DashMap::default(),
                 published_live_targets,
                 withheld_gossip_peers: DashMap::default(),

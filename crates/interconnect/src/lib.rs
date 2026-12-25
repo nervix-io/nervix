@@ -151,8 +151,9 @@ pub use request::RkyvMessage;
 pub use request::{
     ApplicationHealthProbe, DomainClockAttachReceipt, DomainClockAttachRequest,
     HandlerRegistrationError, InterconnectDuplexRequest, InterconnectRequest,
-    InterconnectStreamRequest, RemoteRequestFailure, RequestContext, RequestError, RequestFitError,
-    RequestStream, RequestSubquota, StreamHandlerError, StreamingResponse, UnansweredRequests,
+    InterconnectStreamRequest, MemberReturns, RemoteRequestFailure, RequestContext, RequestError,
+    RequestFitError, RequestStream, RequestSubquota, StreamHandlerError, StreamingResponse,
+    UnansweredRequests,
 };
 use request::{RequestEnvelope, RequestState, ResponseEnvelope};
 pub use retry::{LinkState, PeerRetry, PeerRunChanges, RetryEnd, Undelivered};
@@ -2031,6 +2032,18 @@ impl TransportError {
                 *status == http::StatusCode::SERVICE_UNAVAILABLE.as_u16()
             }
             Self::Http2(error) => error.reason() == Some(h2::Reason::REFUSED_STREAM),
+            _ => false,
+        }
+    }
+
+    /// Whether the connection under an exchange ended: its socket failed, one of its ends closed
+    /// it, or it had closed before the exchange began. It leaves open how much of the exchange the
+    /// peer took. Every other failure is of the exchange itself, as a reset of its stream is, and
+    /// says nothing about the connection.
+    pub(crate) fn is_connection_loss(&self) -> bool {
+        match self {
+            Self::Io(_) | Self::Closed(_) => true,
+            Self::Http2(error) => error.is_io() || error.is_go_away(),
             _ => false,
         }
     }

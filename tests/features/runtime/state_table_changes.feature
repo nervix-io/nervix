@@ -784,7 +784,9 @@ Feature: Deleting rows of a state table while the graph keeps running
       CREATE CORRELATOR match_events
         LEFT FROM incoming
         RIGHT FROM unique_events
-        CORRELATE WHERE left.txn_id = right.attempt
+        CORRELATE BY SCHEMA dedup_key
+          LEFT INHERIT txn_id
+          RIGHT SET txn_id = right.attempt
         MATCH EARLIEST
         MAX TIME 10m
         ON CORRELATION TIMEOUT DROP, DROP
