@@ -29,7 +29,7 @@ use nervix_client_core::{
     CommandOutcome, Diagnostic, ExecutionHandle, LeaderRedirect, ResourceUploadIdentity, Restore,
     SourceSpan, StatementDisposition, StatementOutcome, TransactionStatus, wire::CancellationStage,
 };
-use nervix_models::{Statement, UploadResource};
+use nervix_models::{StateChangeOperation, Statement, UploadResource};
 use nervix_plexus::client_statement::{
     ClientStatement, parse_client_statements, parse_upload_resource_query,
 };
@@ -71,15 +71,15 @@ pub(super) struct Repetition {
 enum OutcomeRecord {
     /// The server keeps the outcome under the statement's execution reference.
     Kept,
-    /// The server keeps nothing of a `DELETE ... STATE` it ran, so running it again is another
-    /// deletion.
-    NotKept,
+    /// The server keeps nothing of a statement that did this to state rows, so running it again is
+    /// another change.
+    NotKept(StateChangeOperation),
 }
 
 impl OutcomeRecord {
     /// The record of `query` as sent while the session is bound to `transaction`, if to any. An
-    /// active transaction refuses a `DELETE ... STATE`, and the server records that refusal like
-    /// the outcome of every other statement of the transaction.
+    /// active transaction refuses a statement that changes state rows, and the server records that
+    /// refusal like the outcome of every other statement of the transaction.
     fn of(query: &str, transaction: Option<&TransactionStatus>) -> Self {
         if transaction.is_some_and(|transaction| transaction.lifecycle().is_active()) {
             return Self::Kept;
@@ -88,7 +88,9 @@ impl OutcomeRecord {
             return Self::Kept;
         };
         match statements.as_slice() {
-            [ClientStatement::Server(Statement::DeleteState(_))] => Self::NotKept,
+            [ClientStatement::Server(Statement::ChangeState(statement))] => {
+                Self::NotKept(statement.change.operation())
+            }
             _ => Self::Kept,
         }
     }
@@ -451,20 +453,25 @@ impl StatementRunner {
         admission: &str,
         reference: &CommandExecutionReference,
     ) -> String {
-        if let OutcomeRecord::NotKept = record {
-            return format!(
+        match (record, self.source) {
+            (OutcomeRecord::NotKept(StateChangeOperation::Delete), _) => format!(
                 "outcome: not known; {admission}. The server keeps no outcome of a DELETE ... \
                  STATE, so execution reference {reference} recovers none. A SHOW with the same \
                  condition lists the rows that are left, and running the statement again deletes \
                  them."
-            );
-        }
-        match self.source {
-            StatementSource::Prompt => format!(
+            ),
+            // An updated row may no longer match, and a SET list may read what it wrote.
+            (OutcomeRecord::NotKept(StateChangeOperation::Update), _) => format!(
+                "outcome: not known; {admission}. The server keeps no outcome of an UPDATE ... \
+                 STATE, so execution reference {reference} recovers none. A SHOW of the same \
+                 table lists the values its rows have now. Running the statement again updates \
+                 every row that matches then, also one it has updated already."
+            ),
+            (OutcomeRecord::Kept, StatementSource::Prompt) => format!(
                 "outcome: not known yet; {admission}. Run the same statement again to recover its \
                  outcome under execution reference {reference}."
             ),
-            StatementSource::Arguments => format!(
+            (OutcomeRecord::Kept, StatementSource::Arguments) => format!(
                 "outcome: not known yet; {admission}. Run it again with --execution-reference \
                  {reference} to recover its outcome."
             ),
@@ -784,8 +791,7 @@ mod tests {
     use nervix_models::{
         ClusterNodeName, DomainName, FailedBranchChanges, ModelKind, ModelName, NodeRef,
         PartitionChangeOutcome, PartitionStateChange, ProcessorStateSection,
-        StateChangeCancellation, StateChangeCounts, StateChangeOperation, StateChangeReport,
-        StateTable, Unit,
+        StateChangeCancellation, StateChangeCounts, StateChangeReport, StateTable, Unit,
     };
 
     use super::*;
@@ -1060,9 +1066,11 @@ mod tests {
     }
 
     #[test]
-    fn a_state_deletion_whose_answer_was_lost_is_told_to_look_and_not_to_recover() {
+    fn a_state_change_whose_answer_was_lost_is_told_to_look_and_not_to_recover() {
         let deletion =
             "DELETE RELAY profiles MATERIALIZED STATE record WHERE branch.tenant = 'acme';";
+        let update =
+            "UPDATE RELAY profiles MATERIALIZED STATE record SET logins = state.logins + 1;";
         let bound_to = |lifecycle| {
             TransactionStatus::new(
                 "tx-1".to_string(),
@@ -1074,11 +1082,18 @@ mod tests {
             .assured("a transaction without statements is consistent")
         };
         let ended = bound_to(TransactionLifecycle::Committed);
-        for unrecorded in [deletion, "DELETE DEDUPLICATOR seen_txns STATE keys;"] {
+        for (unrecorded, operation) in [
+            (deletion, StateChangeOperation::Delete),
+            (
+                "DELETE DEDUPLICATOR seen_txns STATE keys;",
+                StateChangeOperation::Delete,
+            ),
+            (update, StateChangeOperation::Update),
+        ] {
             for transaction in [None, Some(&ended)] {
                 assert_eq!(
                     OutcomeRecord::of(unrecorded, transaction),
-                    OutcomeRecord::NotKept,
+                    OutcomeRecord::NotKept(operation),
                     "{unrecorded} in {transaction:?}"
                 );
             }
@@ -1096,6 +1111,7 @@ mod tests {
             "CREATE RESOURCE orders_model;",
             "SHOW DEDUPLICATOR seen_txns STATE keys;",
             "BEGIN; DELETE DEDUPLICATOR seen_txns STATE keys; COMMIT;",
+            "BEGIN; UPDATE RELAY profiles MATERIALIZED STATE record SET enabled = false; COMMIT;",
             "no statement",
         ] {
             assert_eq!(
@@ -1119,6 +1135,20 @@ mod tests {
                      outcome of a DELETE ... STATE, so execution reference {REFERENCE} recovers \
                      none. A SHOW with the same condition lists the rows that are left, and \
                      running the statement again deletes them."
+                )
+            );
+            assert_eq!(
+                runner.command_recovery(
+                    OutcomeRecord::of(update, None),
+                    "the command may have been admitted",
+                    &reference(),
+                ),
+                format!(
+                    "outcome: not known; the command may have been admitted. The server keeps no \
+                     outcome of an UPDATE ... STATE, so execution reference {REFERENCE} recovers \
+                     none. A SHOW of the same table lists the values its rows have now. Running \
+                     the statement again updates every row that matches then, also one it has \
+                     updated already."
                 )
             );
         }
@@ -1225,7 +1255,11 @@ mod tests {
         outcome.state_change = Some(Box::new(report));
         assert_eq!(PrintedOutcome::of_command(&outcome).summary(), [applied]);
         assert_eq!(
-            runner.print_command_outcome(&outcome, query, OutcomeRecord::NotKept),
+            runner.print_command_outcome(
+                &outcome,
+                query,
+                OutcomeRecord::NotKept(StateChangeOperation::Delete),
+            ),
             RunEnd::Completed
         );
 
@@ -1241,7 +1275,11 @@ mod tests {
         // The message told how each partition ended, so no line says that a cause is missing.
         assert!(!printed.is_unexplained());
         assert_eq!(
-            runner.print_command_outcome(&outcome, query, OutcomeRecord::NotKept),
+            runner.print_command_outcome(
+                &outcome,
+                query,
+                OutcomeRecord::NotKept(StateChangeOperation::Delete),
+            ),
             RunEnd::Failed
         );
 

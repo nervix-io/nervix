@@ -4,8 +4,9 @@
 //! Layer: test harness.
 //! - **Owns.** The invariants a change of a branch's state is held to while the branch takes
 //!   records and publishes, ends, is removed by its partition or moves with its unit, and while a
-//!   commit or the statement's own end cuts the change short: every row goes at most once, the
-//!   statement counts exactly the rows that went, and no record is refused.
+//!   commit or the statement's own end cuts the change short: every row is changed at most once,
+//!   the statement counts exactly the rows it changed, a newer record always stays, and no record
+//!   is refused.
 //! - **Depends on.** The branch task, the unit's supervisor, the relay's state task, the entity
 //!   gate's drain and the pages of a change, each as the product runs it, and the model harness's
 //!   Shuttle runner.
@@ -24,14 +25,15 @@ use meticulous::{OptionExt as _, ResultExt as _};
 use nervix_execution::Executor;
 use nervix_interconnect::{
     BranchDecisionKind, EntityDrainRequest, EntityGatePurpose, PartitionCatalogKey,
-    PartitionClaimOutcome, PartitionClaimSubject,
+    PartitionClaimOutcome, PartitionClaimSubject, ReleasedKey,
 };
 use nervix_model_harness::shuttle::{check_interleavings, check_pct, check_random};
 use nervix_models::{
-    BinaryOperator, CreateParametrizer, DataPlaneSettingOverrides, DataPlaneSettings, DomainStatus,
-    EntityGateTargets, Expression, FieldScope, KeyVisit, Literal, Model, ModelKind, ModelName,
-    ParametrizerPartitions, ParseAsType, PartitionEpochNumber, ResolvedParametrizerPartitions,
-    SchemaField, SchemaFingerprint, Timestamp,
+    Assignment, AssignmentTarget, AssignmentTargetScope, BinaryOperator, CreateParametrizer,
+    DataPlaneSettingOverrides, DataPlaneSettings, DomainStatus, EntityGateTargets, Expression,
+    FieldScope, KeyVisit, Literal, Model, ModelKind, ModelName, ParametrizerPartitions,
+    ParseAsType, PartitionEpochNumber, ResolvedParametrizerPartitions, SchemaField,
+    SchemaFingerprint, StateAssignments, Timestamp,
 };
 use nervix_primitives::{
     sync::{oneshot, watch},
@@ -39,6 +41,8 @@ use nervix_primitives::{
     time::Instant,
 };
 use nervix_recovery::Discarded as _;
+use nervix_roto::UdfExecutor;
+use nervix_vm::VmSettings;
 use nonzero_ext::nonzero;
 
 use super::{
@@ -68,6 +72,7 @@ use crate::{
         relay_state_task::{RelayStateTask, RelayStateTaskSpec},
         scheduled_node::ScheduledNodeTask,
         state_memory,
+        state_row_update::{CompiledStateRowUpdate, StateRowColumns},
         state_table_filter::{CompiledStateTableFilter, StateTableScopes},
         test_fixtures::{
             apply_test_domain_status, domain, install_test_domain_execution,
@@ -76,7 +81,7 @@ use crate::{
         },
     },
     runtime_ack::{AckCompletion, AckOutcome, AckSet},
-    runtime_schema::{RuntimeRow, RuntimeValue, test_runtime_row},
+    runtime_schema::{CompiledSchema, RuntimeRow, RuntimeValue, test_runtime_row},
 };
 
 const MODEL_TASK_JOINS: &str =
@@ -87,10 +92,14 @@ const CHOSEN: i64 = 10;
 const KEPT: i64 = 11;
 /// A user whose first record reaches the branch beside the statement.
 const ARRIVING: i64 = 12;
-/// The value of the records the statement deletes.
+/// The value of the records the statement changes.
 const WRONG: i64 = 1;
 /// The value of the records it leaves alone.
 const RIGHT: i64 = 2;
+/// The value of a record that arrives beside a statement and is newer than every other one.
+const NEWER: i64 = 3;
+/// What an update adds to the value of each record it corrects.
+const CORRECTION: i64 = 10;
 /// How often a check looks whether a statement that must wait began anything.
 const LOOKS: usize = 4;
 /// Ten years. Shuttle ends every wait of less than a year at once, so a unit whose maintenance fell
@@ -132,16 +141,8 @@ fn beta() -> Option<BranchKey> {
     string_branch_key("tenant", "beta")
 }
 
-/// The change that deletes every row.
-fn every_row() -> UnitStateChange {
-    UnitStateChange {
-        operation: StateChangeOperation::Delete,
-        rows: SelectedRows::Every,
-    }
-}
-
-/// The change that deletes the rows whose integer column `name` is `value`.
-fn rows_where(name: &str, value: i64) -> UnitStateChange {
+/// The rows whose integer column `name` is `value`.
+fn rows_where(name: &str, value: i64) -> SelectedRows {
     let condition = binary(
         BinaryOperator::Equal,
         column(FieldScope::State, name),
@@ -158,23 +159,20 @@ fn rows_where(name: &str, value: i64) -> UnitStateChange {
         None,
     )
     .assured("the check's condition compares a declared column with a literal of its type");
-    UnitStateChange {
-        operation: StateChangeOperation::Delete,
-        rows: SelectedRows::Where {
-            condition: UnitCondition {
-                filter,
-                partition: 0,
-                now: Timestamp::from_unix_nanos(1),
-            },
-            branch: None,
+    SelectedRows::Where {
+        condition: UnitCondition {
+            filter,
+            partition: 0,
+            now: Timestamp::from_unix_nanos(1),
         },
+        branch: None,
     }
 }
 
-/// Applies `change` to the first page of the branches of `unit` that follow `after`.
+/// Changes `rows` in the first page of the branches of `unit` that follow `after`.
 async fn change_page(
     unit: &StateChangeUnit,
-    change: &UnitStateChange,
+    rows: &SelectedRows,
     after: Option<BranchKeyFingerprint>,
     stop: &CancellationToken,
 ) -> ChangedPage {
@@ -182,18 +180,18 @@ async fn change_page(
         after,
         through: None,
     };
-    unit.change_placed_page(change, range, &Arc::new(RangeVisits::of(&[])), stop)
+    unit.change_placed_page(rows, range, &Arc::new(RangeVisits::of(&[])), stop)
         .await
 }
 
-/// Applies `change` to a page of `unit` on a task of its own, as the run of a statement does.
+/// Changes `rows` in a page of `unit` on a task of its own, as the run of a statement does.
 fn spawn_page(
     unit: StateChangeUnit,
-    change: UnitStateChange,
+    rows: SelectedRows,
     stop: &CancellationToken,
 ) -> JoinHandle<ChangedPage> {
     let stop = stop.clone();
-    spawn(async move { change_page(&unit, &change, None, &stop).await })
+    spawn(async move { change_page(&unit, &rows, None, &stop).await })
 }
 
 // The agreement between a statement and the task that owns the state.
@@ -798,7 +796,7 @@ fn a_statement_is_called_off_beside_another_one() {
         unit.take(beta(), CHOSEN).await;
 
         let stop = CancellationToken::new();
-        let first = spawn_page(node.changed_unit(&unit), every_row(), &stop);
+        let first = spawn_page(node.changed_unit(&unit), SelectedRows::Every, &stop);
         let second = spawn_page(
             node.changed_unit(&unit),
             rows_where("user_id", CHOSEN),
@@ -1108,6 +1106,62 @@ fn shuttle_a_statement_whose_domain_stops_reports_no_branch_it_did_not_reach() {
 
 // One unit of a materialized relay.
 
+/// What a statement does to the records of the relay.
+#[derive(Debug, Clone, Copy)]
+enum RecordStatement {
+    /// `DELETE`.
+    Drops,
+    /// `UPDATE ... SET value = state.value + CORRECTION`.
+    Corrects,
+}
+
+impl RecordStatement {
+    fn change(self) -> RecordChange {
+        match self {
+            Self::Drops => RecordChange::Drop,
+            Self::Corrects => {
+                let assignments = StateAssignments::new(
+                    Assignment {
+                        target: AssignmentTarget {
+                            scope: AssignmentTargetScope::Bare,
+                            field: named("value"),
+                        },
+                        value: binary(
+                            BinaryOperator::Add,
+                            column(FieldScope::State, "value"),
+                            Expression::Literal(Literal::I64(CORRECTION)),
+                        ),
+                    },
+                    Vec::new(),
+                );
+                let assignments = CompiledStateRowUpdate::compile(
+                    &assignments,
+                    StateRowColumns {
+                        branch: Some(&[field("tenant", ParseAsType::String)]),
+                        own: &[field("value", ParseAsType::I64)],
+                        derived: &[],
+                    },
+                    &UdfExecutor::default(),
+                    VmSettings::default(),
+                )
+                .assured("the check's list adds a literal to a declared column of its type");
+                RecordChange::Update(Arc::new(RecordUpdate {
+                    assignments,
+                    now: Timestamp::from_unix_nanos(1),
+                }))
+            }
+        }
+    }
+
+    /// What becomes of a record of `value` the statement changes.
+    fn changed(self, value: i64) -> Option<i64> {
+        match self {
+            Self::Drops => None,
+            Self::Corrects => Some(value + CORRECTION),
+        }
+    }
+}
+
 /// A node that keeps the records of one unit of the materialized relay `profiles`, whose branches a
 /// partition decides.
 struct RelayNode {
@@ -1124,6 +1178,10 @@ struct RelayNode {
 
 fn profiles() -> NodeRef {
     NodeRef::new(ModelKind::Relay, named::<ModelName>("profiles"))
+}
+
+fn relay_schema() -> Arc<CompiledSchema> {
+    test_schema(&[("value", ParseAsType::I64)])
 }
 
 /// One record of the relay, taken in as many nanoseconds after the epoch as its value says.
@@ -1152,7 +1210,7 @@ fn kept_records(
                 unit,
                 branch_key: None,
             },
-            test_schema(&[("value", ParseAsType::I64)]).arrow_schema(),
+            relay_schema().arrow_schema(),
             None,
             Vec::new(),
             None,
@@ -1250,8 +1308,8 @@ impl RelayNode {
         }
     }
 
-    /// The relay's state task as a statement addresses it.
-    fn changed_unit(&self) -> StateChangeUnit {
+    /// The relay's state task as `statement` addresses it.
+    fn changed_unit(&self, statement: RecordStatement) -> StateChangeUnit {
         let node = profiles();
         let entity = DomainNodeUnitRef::new(node.in_domain(&self.domain), self.unit);
         StateChangeUnit {
@@ -1262,6 +1320,7 @@ impl RelayNode {
             owner: StateOwner::Relay {
                 commands: self.task.commands.clone(),
                 fields: 1,
+                change: statement.change(),
             },
             freeze: OwnershipHandoffFreezeWatch::for_unit(&self.runtime, entity),
             counters: self
@@ -1271,9 +1330,9 @@ impl RelayNode {
         }
     }
 
-    /// Has unit 1 claim beta's record, install it and tell this unit to forget it. Returns whether
-    /// this unit still had it.
-    async fn claim_beta(&self) -> bool {
+    /// Has unit 1 claim beta's record, install it and tell this unit to forget it. Returns the value
+    /// of the record unit 1 took, or nothing when this unit had none.
+    async fn claim_beta(&self) -> Option<i64> {
         let transition = self
             .transition
             .as_ref()
@@ -1291,13 +1350,19 @@ impl RelayNode {
             .release_materialized_row(&self.task.commands, &subject, &key)
             .await
             .assured("the unit answers in the change it takes part in");
-        match released {
-            PartitionClaimOutcome::NotHeld => return false,
-            PartitionClaimOutcome::Released { .. } => {}
-            PartitionClaimOutcome::GivenTo(unit) => {
-                panic!("a relay's unit names no other claimant, and this one named {unit:?}")
-            }
-        }
+        let row = match released {
+            PartitionClaimOutcome::NotHeld => return None,
+            PartitionClaimOutcome::Released {
+                key: ReleasedKey::Row(row),
+                ..
+            } => row,
+            other => panic!("a relay's unit releases a record, not {other:?}"),
+        };
+        let taken = self
+            .runtime
+            .take_released_row(relay_schema().arrow_schema(), row)
+            .await
+            .assured("unit 1 reads the record as this unit wrote it");
         let key = key.assured("the relay is parametrized by tenant");
         let forgotten = ask_holder(&self.task.commands, &subject, |reply| {
             RelayStateCommand::PartitionKey(RowHolderRequest {
@@ -1314,19 +1379,23 @@ impl RelayNode {
             forgotten.is_ok(),
             "the unit takes the forget in the change it takes part in"
         );
-        true
+        Some(value_of(&taken))
     }
 
-    /// Hands the relay one record of `value` in the branch of `key` and waits until it is kept. The
-    /// state task's copy of a delivery carries no acknowledgement: the relay's consumers settle it.
-    async fn take(&self, key: Option<BranchKey>, value: i64) {
-        let schema = test_schema(&[("value", ParseAsType::I64)]);
-        let batch = RelayRecordBatch::single(schema, key.clone(), profile(value), AckSet::empty())
+    /// Hands the relay one record of `value` in the branch of `key`. The state task's copy of a
+    /// delivery carries no acknowledgement: the relay's consumers settle it.
+    async fn deliver(&self, key: Option<BranchKey>, value: i64) {
+        let batch = RelayRecordBatch::single(relay_schema(), key, profile(value), AckSet::empty())
             .assured("one test row forms a relay batch");
         self.profiles
             .broadcast(batch)
             .await
             .assured("the state task reads its relay while the check runs");
+    }
+
+    /// Hands the relay one record of `value` in the branch of `key` and waits until it is kept.
+    async fn take(&self, key: Option<BranchKey>, value: i64) {
+        self.deliver(key.clone(), value).await;
         while self.value(&key) != Some(value) {
             consume_budget().await;
             yield_now().await;
@@ -1335,15 +1404,7 @@ impl RelayNode {
 
     /// The value of the record the branch of `key` has now.
     fn value(&self, key: &Option<BranchKey>) -> Option<i64> {
-        let record = self.records.record(key)?;
-        let value = record
-            .row
-            .value_at(0)
-            .assured("the record has the relay's one column");
-        match value {
-            Some(RuntimeValue::I64(value)) => Some(value),
-            other => panic!("the relay's records hold one integer, not {other:?}"),
-        }
+        value_in(&self.records, key)
     }
 
     /// Stops the state task, which applies what its relay delivered first.
@@ -1358,13 +1419,20 @@ impl RelayNode {
     }
 }
 
-/// How many of acme and beta have a record in `records`.
-fn records_left(records: &MaterializedRelayStateRead) -> u64 {
-    [acme(), beta()]
-        .iter()
-        .filter(|key| records.record(key).is_some())
-        .count()
-        .arch_into()
+/// The value of the record the branch of `key` has in `records`.
+fn value_in(records: &MaterializedRelayStateRead, key: &Option<BranchKey>) -> Option<i64> {
+    let record = records.record(key)?;
+    Some(value_of(&record.row))
+}
+
+fn value_of(record: &RuntimeRow) -> i64 {
+    let value = record
+        .value_at(0)
+        .assured("the record has the relay's one column");
+    match value {
+        Some(RuntimeValue::I64(value)) => value,
+        other => panic!("the relay's records hold one integer, not {other:?}"),
+    }
 }
 
 /// A newer record of a branch arrives while a statement deletes the wrong one the branch has. The
@@ -1378,7 +1446,7 @@ fn shuttle_a_statement_drops_the_record_it_judged_and_never_a_newer_one() {
             relay.take(acme(), WRONG).await;
             relay.take(beta(), RIGHT).await;
             let statement = spawn_page(
-                relay.changed_unit(),
+                relay.changed_unit(RecordStatement::Drops),
                 rows_where("value", WRONG),
                 &CancellationToken::new(),
             );
@@ -1396,68 +1464,134 @@ fn shuttle_a_statement_drops_the_record_it_judged_and_never_a_newer_one() {
     });
 }
 
-/// The partition removes a branch while a statement deletes every record of the relay. The record is
-/// gone in the end, the statement counts it only when it dropped it itself, and it neither fails nor
-/// waits for the branch that left.
+/// Two records arrive while a statement adds to the value of every record: one for acme that is
+/// newer than the one it has, and one for beta that is older. Acme ends with the newer one, which is
+/// corrected when the statement came after it and stays as it arrived otherwise. Nothing computed
+/// from the record it replaced is left. Beta's corrected record kept its time, so the older one never
+/// replaces it. The statement counts one record in each branch.
+#[test]
+fn shuttle_a_statement_corrects_the_record_it_judged_and_never_a_newer_one() {
+    explore_unit(|| {
+        shuttle::future::block_on(async {
+            let relay = RelayNode::start();
+            relay.take(acme(), WRONG).await;
+            relay.take(beta(), RIGHT).await;
+            let statement = spawn_page(
+                relay.changed_unit(RecordStatement::Corrects),
+                SelectedRows::Every,
+                &CancellationToken::new(),
+            );
+            relay.deliver(acme(), NEWER).await;
+            relay.deliver(beta(), WRONG).await;
+            let page = statement.await.assured(MODEL_TASK_JOINS);
+            let records = relay.end().await;
+
+            assert_eq!(page.next, NextPage::Finished);
+            assert!(page.failed.is_empty(), "{page:?}");
+            assert_eq!(page.counts.branches_examined, 2, "{page:?}");
+            assert_eq!(page.counts.rows_changed, 2, "{page:?}");
+            let arrived = value_in(&records, &acme());
+            assert!(
+                arrived == Some(NEWER) || arrived == Some(NEWER + CORRECTION),
+                "acme has the newer record, not {arrived:?}"
+            );
+            assert_eq!(value_in(&records, &beta()), Some(RIGHT + CORRECTION));
+        });
+    });
+}
+
+fn a_statement_beside_the_removal_of_a_record(does: RecordStatement) {
+    shuttle::future::block_on(async move {
+        let relay = RelayNode::start();
+        relay.take(acme(), WRONG).await;
+        let statement = spawn_page(
+            relay.changed_unit(does),
+            SelectedRows::Every,
+            &CancellationToken::new(),
+        );
+        let removed = acme().assured("a tenant forms a branch key");
+        relay
+            .partition
+            .publish(2, [(removed, 1, BranchDecisionKind::Remove)]);
+        let page = statement.await.assured(MODEL_TASK_JOINS);
+
+        assert_eq!(page.next, NextPage::Finished);
+        assert!(page.failed.is_empty(), "{page:?}");
+        match page.counts.rows_changed {
+            // The partition had removed the branch, or its record, before the statement came.
+            0 => {}
+            1 => {
+                let left = relay.value(&acme());
+                assert!(
+                    left.is_none() || left == does.changed(WRONG),
+                    "a counted record is changed or gone, not {left:?}"
+                );
+            }
+            more => panic!("the relay had one record, not {more}: {page:?}"),
+        }
+        while relay.value(&acme()).is_some() {
+            consume_budget().await;
+            yield_now().await;
+        }
+        let records = relay.end().await;
+        assert_eq!(value_in(&records, &acme()), None);
+    });
+}
+
+/// The partition removes a branch while a statement changes every record of the relay. The record is
+/// gone in the end, and no correction brings it back. The statement counts it only when it changed
+/// it itself, and it neither fails nor waits for the branch that left.
 ///
 /// The relay has this one record. Its state task walks all of them after a removal, and the order of
 /// two would come from the random seed of the map that holds them, not from the schedule.
 #[test]
 fn shuttle_a_record_whose_branch_is_removed_during_a_statement_goes_once() {
-    explore_unit(|| {
-        shuttle::future::block_on(async {
-            let relay = RelayNode::start();
-            relay.take(acme(), WRONG).await;
-            let statement =
-                spawn_page(relay.changed_unit(), every_row(), &CancellationToken::new());
-            let removed = acme().assured("a tenant forms a branch key");
-            relay
-                .partition
-                .publish(2, [(removed, 1, BranchDecisionKind::Remove)]);
-            let page = statement.await.assured(MODEL_TASK_JOINS);
+    for does in [RecordStatement::Drops, RecordStatement::Corrects] {
+        explore_unit(move || a_statement_beside_the_removal_of_a_record(does));
+    }
+}
 
-            assert_eq!(page.next, NextPage::Finished);
-            assert!(page.failed.is_empty(), "{page:?}");
-            match page.counts.rows_changed {
-                // The partition had removed the branch, or its record, before the statement came.
-                0 => {}
-                1 => assert_eq!(relay.value(&acme()), None, "a counted record is gone"),
-                more => panic!("the relay had one record, not {more}: {page:?}"),
+fn a_statement_beside_the_end_of_the_relays_task(does: RecordStatement) {
+    shuttle::future::block_on(async move {
+        let relay = RelayNode::start();
+        relay.take(acme(), WRONG).await;
+        relay.take(beta(), WRONG).await;
+        let statement = spawn_page(
+            relay.changed_unit(does),
+            SelectedRows::Every,
+            &CancellationToken::new(),
+        );
+        let records = relay.end().await;
+        let page = statement.await.assured(MODEL_TASK_JOINS);
+
+        assert!(
+            matches!(page.next, NextPage::Finished | NextPage::UnitEnded { .. }),
+            "{page:?}"
+        );
+        assert!(page.failed.is_empty(), "{page:?}");
+        let mut changed = 0;
+        for key in [acme(), beta()] {
+            let left = value_in(&records, &key);
+            if left != Some(WRONG) {
+                assert_eq!(left, does.changed(WRONG), "a record is changed once");
+                changed += 1;
             }
-            while relay.value(&acme()).is_some() {
-                consume_budget().await;
-                yield_now().await;
-            }
-            relay.end().await;
-        });
+        }
+        assert_eq!(page.counts.rows_changed, changed, "{page:?}");
+        if page.next == NextPage::Finished {
+            assert_eq!(changed, 2);
+        }
     });
 }
 
-/// The relay's state task ends, as a commit or a move ends it, while a statement deletes every
-/// record. The statement counts exactly the records the relay's next task does not find.
+/// The relay's state task ends, as a commit or a move ends it, while a statement changes every
+/// record. The statement counts exactly the records the relay's next task finds changed, so it goes
+/// on there without changing one a second time.
 #[test]
 fn shuttle_a_relay_that_ends_during_a_statement_keeps_exactly_the_records_not_counted() {
-    explore_unit(|| {
-        shuttle::future::block_on(async {
-            let relay = RelayNode::start();
-            relay.take(acme(), WRONG).await;
-            relay.take(beta(), WRONG).await;
-            let statement =
-                spawn_page(relay.changed_unit(), every_row(), &CancellationToken::new());
-            let records = relay.end().await;
-            let page = statement.await.assured(MODEL_TASK_JOINS);
-
-            assert!(
-                matches!(page.next, NextPage::Finished | NextPage::UnitEnded { .. }),
-                "{page:?}"
-            );
-            assert!(page.failed.is_empty(), "{page:?}");
-            assert_eq!(page.counts.rows_changed + records_left(&records), 2);
-            if page.next == NextPage::Finished {
-                assert_eq!(records_left(&records), 0);
-            }
-        });
-    });
+    for does in [RecordStatement::Drops, RecordStatement::Corrects] {
+        explore_unit(move || a_statement_beside_the_end_of_the_relays_task(does));
+    }
 }
 
 /// When the unit that beta's branch belongs to claims beta's record.
@@ -1470,23 +1604,27 @@ enum RecordMoves {
     WhileTheStatementWaits,
 }
 
-fn a_statement_beside_the_move_of_a_record(moves: RecordMoves) {
+fn a_statement_beside_the_move_of_a_record(does: RecordStatement, moves: RecordMoves) {
     shuttle::future::block_on(async move {
         let relay = RelayNode::start_retiring().await;
         if let RecordMoves::WhileTheStatementWaits = moves {
             apply_test_domain_status(&relay.runtime, &relay.domain, DomainStatus::Paused, 2);
         }
         let statement = spawn({
-            let unit = relay.changed_unit();
+            let unit = relay.changed_unit(does);
             async move {
-                unit.change_misplaced_page(&every_row(), None, &CancellationToken::new())
+                unit.change_misplaced_page(&SelectedRows::Every, None, &CancellationToken::new())
                     .await
             }
         });
         yield_now().await;
         let moved = relay.claim_beta().await;
         if let RecordMoves::WhileTheStatementWaits = moves {
-            assert!(moved, "the statement drops nothing while its domain rests");
+            assert_eq!(
+                moved,
+                Some(WRONG),
+                "the statement changes nothing while its domain rests"
+            );
             apply_test_domain_status(&relay.runtime, &relay.domain, DomainStatus::Running, 3);
         }
         let page = statement.await.assured(MODEL_TASK_JOINS);
@@ -1503,29 +1641,33 @@ fn a_statement_beside_the_move_of_a_record(moves: RecordMoves) {
             } => told.extend(visit.keys.into_iter().map(|key| key.visit)),
             next => panic!("one page visits the one key the unit holds, not {next:?}"),
         }
-        if moved {
+        if moved == Some(WRONG) {
             assert_eq!(page.counts.rows_changed, 0);
             assert!(
                 told.iter().all(|visit| *visit == KeyVisit::Left),
                 "the record went to unit 1 as it was, and is changed there: {told:?}"
             );
         } else {
+            assert_eq!(moved, does.changed(WRONG));
             assert_eq!(page.counts.rows_changed, 1);
             assert_eq!(told, [KeyVisit::Settled]);
         }
     });
 }
 
-/// Beta's record moves to the unit its key belongs to while a statement deletes it where it was.
-/// Either the statement drops it first, and the other unit hears that there is nothing to take
-/// over, or it moves as it is and the statement leaves it to that unit. The statement never counts
-/// it as dealt with and lets it go on, which would keep a record the statement was to delete.
+/// Beta's record moves to the unit its key belongs to while a statement changes it where it was.
+/// Either the statement comes first, and the other unit takes the corrected record over or hears that
+/// there is none any more, or the record moves as it is and the statement leaves it to that unit. The
+/// statement never tells that it dealt with a record that went on unchanged, and never changes one
+/// that has left.
 #[test]
-fn shuttle_a_record_that_moves_beside_a_statement_is_dropped_or_left_to_its_new_unit() {
-    for moves in [
-        RecordMoves::BesideTheStatement,
-        RecordMoves::WhileTheStatementWaits,
-    ] {
-        explore_unit(move || a_statement_beside_the_move_of_a_record(moves));
+fn shuttle_a_record_that_moves_beside_a_statement_is_changed_or_left_to_its_new_unit() {
+    for does in [RecordStatement::Drops, RecordStatement::Corrects] {
+        for moves in [
+            RecordMoves::BesideTheStatement,
+            RecordMoves::WhileTheStatementWaits,
+        ] {
+            explore_unit(move || a_statement_beside_the_move_of_a_record(does, moves));
+        }
     }
 }

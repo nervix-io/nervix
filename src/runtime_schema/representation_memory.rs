@@ -622,32 +622,74 @@ impl RowsLayout {
 
     /// Counts `row`, whose batch has this layout's schema, as one more row of the projection.
     pub(crate) fn add(&mut self, row: &RuntimeRow) -> error_stack::Result<(), RuntimeSchemaError> {
-        let batch = row.batch.batch();
-        if batch.num_columns() != self.columns.len() {
-            return Err(Report::new(RuntimeSchemaError::ColumnCountMismatch {
-                expected: self.columns.len(),
-                found: batch.num_columns(),
-            }));
+        let columns = row.batch.batch().num_columns();
+        self.expect_columns(columns)?;
+        for column in 0..columns {
+            self.count_column(column, row, column)?;
         }
+        self.count_row(row)
+    }
+
+    /// Counts `row` as one more row of the projection, whose columns are `sources` of the row's
+    /// batch, in this layout's order.
+    pub(crate) fn add_columns(
+        &mut self,
+        row: &RuntimeRow,
+        sources: &[usize],
+    ) -> error_stack::Result<(), RuntimeSchemaError> {
+        self.expect_columns(sources.len())?;
+        for (column, source) in sources.iter().enumerate() {
+            self.count_column(column, row, *source)?;
+        }
+        self.count_row(row)
+    }
+
+    /// Refuses a row that gives `found` columns when this layout has another number of them.
+    fn expect_columns(&self, found: usize) -> error_stack::Result<(), RuntimeSchemaError> {
+        if found == self.columns.len() {
+            return Ok(());
+        }
+        Err(Report::new(RuntimeSchemaError::ColumnCountMismatch {
+            expected: self.columns.len(),
+            found,
+        }))
+    }
+
+    /// Counts what `row` holds in column `source` of its batch as this layout's `column`.
+    fn count_column(
+        &mut self,
+        column: usize,
+        row: &RuntimeRow,
+        source: usize,
+    ) -> error_stack::Result<(), RuntimeSchemaError> {
+        let batch = row.batch.batch();
+        let Some(&start) = self.columns.get(column) else {
+            return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
+                column,
+                columns: self.columns.len(),
+            }));
+        };
+        let Some(array) = batch.columns().get(source) else {
+            return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
+                column: source,
+                columns: batch.num_columns(),
+            }));
+        };
         let end = row.row.checked_add(1).ok_or_else(|| {
             Report::new(RuntimeSchemaError::RowOutOfBounds {
                 row: row.row,
                 rows: batch.num_rows(),
             })
         })?;
-        for column in 0..self.columns.len() {
-            let Some(&start) = self.columns.get(column) else {
-                return Err(Report::new(RuntimeSchemaError::ColumnOutOfBounds {
-                    column,
-                    columns: self.columns.len(),
-                }));
-            };
-            self.count(start, batch.column(column).as_ref(), row.row, end)?;
-        }
+        self.count(start, array.as_ref(), row.row, end)
+    }
+
+    /// Counts `row` itself, once its columns are counted.
+    fn count_row(&mut self, row: &RuntimeRow) -> error_stack::Result<(), RuntimeSchemaError> {
         self.rows = self.rows.checked_add(1).ok_or_else(|| {
             Report::new(RuntimeSchemaError::RowOutOfBounds {
                 row: row.row,
-                rows: batch.num_rows(),
+                rows: row.batch.batch().num_rows(),
             })
         })?;
         Ok(())
