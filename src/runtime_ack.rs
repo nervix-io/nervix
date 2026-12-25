@@ -1768,13 +1768,18 @@ mod shuttle_tests {
         fn assert_quiescent(&mut self, parked_shares: usize) {
             let pending = self.pending_shares();
             let handoff = self.handoff_state();
-            if pending == 0 {
+            if !AckHandle::pending(pending) {
                 assert_eq!(
                     handoff,
                     AckHandoffState::Complete,
                     "a resolved root must have closed handoff tracking"
                 );
                 self.observe_single_outcome();
+                assert_eq!(
+                    matches!(self.outcome(), Some(AckOutcome::NoAck(_))),
+                    pending == AckHandle::REJECTED_ROOT,
+                    "the delivered outcome must agree with the terminal root state"
+                );
                 return;
             }
 

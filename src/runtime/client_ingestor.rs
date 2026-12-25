@@ -29,8 +29,8 @@
 //!
 //! An ingestor that writes `RATE LIMIT` gives its execution one allowance, which the admission
 //! intake owns and charges for every batch before decoding it, whichever producer sent it. A batch
-//! the allowance has no room for is answered `processing_failed` with cause `rejected` as soon as
-//! intake can judge its cost. Ordinary admission credit still governs the producer's submissions.
+//! the allowance has no room for is answered with a rejection for each row. Ordinary admission
+//! credit still governs the producer's submissions.
 
 #![cfg_attr(
     nervix_lint,
@@ -591,7 +591,9 @@ impl Attachment {
     /// Ends the attachment, answering outstanding rows before sending the end reason.
     fn end(mut self, series: &ClientIngestorSeries, reason: ClientProducerEndReason) {
         self.refuse_unadmitted(series, ClientSubmissionRefusal::ProducerEnded);
-        let outstanding = std::mem::take(&mut self.outstanding);
+        let mut outstanding: Vec<_> = std::mem::take(&mut self.outstanding).into_iter().collect();
+        // Sample the remaining batches in submission order while their rows may still settle.
+        outstanding.sort_unstable_by_key(|(submission, _)| *submission);
         for (submission, batch) in outstanding {
             let outcome = match batch.intake {
                 SubmissionIntake::Graph(Some(rows)) => {
