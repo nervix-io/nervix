@@ -8,8 +8,8 @@
 //!   of them was answered, and no gate or relay memory held or asked for in between. That a route
 //!   change, the end of the batch's producer or of the relay's owner, a drop of the relay and a
 //!   part that fails each reach only the rows no node admitted yet, and that the owner hands no
-//!   later batch on before the last part. And that whoever handed the batch on answers each row by
-//!   what became of the row's own part.
+//!   later batch on before the last part. That whoever handed the batch on answers each row by what
+//!   became of the row's own part. And that a batch whose records just fit goes whole.
 //! - **Depends on.** The runtime relay boundary, authenticated loopback transports between two
 //!   nodes and the runtime test fixtures.
 //! - **Must not know.** Production control-plane orchestration or external connector behavior.
@@ -64,6 +64,10 @@ pub(super) const ROWS: usize = 1_200;
 
 /// Half of [`ROWS`], whose numbers fit [`SHORT_BODY`].
 const HALF: usize = ROWS / 2;
+
+/// Rows that take nearly the whole relay memory of [`small_node`], with their records, their
+/// numbers and the longest question it writes.
+const JUST_HELD: usize = 900;
 
 /// A body for which the numbers of [`ROWS`] rows are too long.
 const SHORT_BODY: ByteUnit = ByteUnit::Kibibyte(8);
@@ -649,6 +653,46 @@ async fn a_consumer_gets_every_part_of_such_a_batch_before_the_batch_that_follow
     stop_gracefully(owner).await;
     rows.assert_each_answered_once(0..ROWS).await;
     following.assert_each_answered_once(0..1).await;
+    assert_relay_memory_is_back(&runtime).await;
+    consumer.stop_with_nothing_more().await;
+}
+
+/// The records of a batch take most of its node's relay memory, but all of the batch just fits. So
+/// the relay's owner hands it on whole, and none of its rows waits for an answer to those before
+/// it.
+#[nervix_primitives::test]
+async fn a_batch_that_just_fits_relay_memory_reaches_its_consumer_without_waiting_for_an_answer() {
+    let (runtime, _, mut consumer) = node_forwarding_to_a_live_owner(small_node()).await;
+    let services = orders_consumed_by(&runtime, &["orders"]);
+    let mut rows = NumberedRows::new(0..JUST_HELD);
+    let mut hand_on = spawn_hand_on(&services, &rows.batch);
+
+    let mut unanswered = Vec::new();
+    while unanswered.len() < JUST_HELD {
+        nervix_primitives::task::consume_budget().await;
+        let arrived = ArrivedPart::next(&mut consumer, &mut hand_on).await;
+        let admitted = unanswered.len();
+        assert_eq!(
+            arrived.numbers,
+            numbers(admitted..admitted + arrived.numbers.len())
+        );
+        arrived.admit(&runtime);
+        // The consumer's node gives back the memory of the rows it took in, and answers for them
+        // later.
+        unanswered.extend(arrived.held.payload.acks);
+    }
+    end_of(&mut hand_on)
+        .await
+        .expect("the consumer admitted every row");
+    assert_holds_only_the_records_of(&runtime, &rows.batch.acks).await;
+
+    for registration in &unanswered {
+        let registration = registration
+            .as_ref()
+            .expect("every row asks for its own acknowledgement");
+        runtime.handle_remote_ack_resolution(registration.resolution(RemoteAckOutcome::Ack));
+    }
+    rows.assert_each_answered_once(0..JUST_HELD).await;
     assert_relay_memory_is_back(&runtime).await;
     consumer.stop_with_nothing_more().await;
 }
