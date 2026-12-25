@@ -664,6 +664,13 @@
           "run": ["traded-keys", "--nodes", "3"]
         },
         {
+          "id": "interrupted-copy",
+          "shard": 15,
+          "budget_minutes": 15,
+          "note": "the chaos reproduction of a replica that never asked again for a copy whose connection broke on the way; budget estimated before the first CI measurement",
+          "run": ["interrupted-copy"]
+        },
+        {
           "id": "database-failure-node-volume",
           "shard": 5,
           "budget_minutes": 20,
