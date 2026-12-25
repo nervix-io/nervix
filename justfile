@@ -3219,6 +3219,15 @@ test-relay-channel-mutants *args:
         'replace < with <= in Turn<..>::poll$'
         'replace Places::close with \(\)$'
         'replace Unread<T>::drop_empty_slots with \(\)$'
+        'replace Unread<T>::take_matching -> Vec<T> with vec!\[\]$'
+        'replace <= with > in Unread<T>::first_after$'
+        'replace Unread<T>::wake_later with \(\)$'
+        'replace Inbox<T>::poll_look -> Poll<Option<\(Ticket, R\)>> with Poll::from\(None\)$'
+        'replace Inbox<T>::newest -> Option<Ticket> with None$'
+        'replace Inbox<T>::next_after -> Option<Ticket> with None$'
+        'replace Inbox<T>::contains -> bool with (true|false)$'
+        'replace Inbox<T>::push_ahead -> Result<\(\), Vec<T>> with Ok\(\(\)\)$'
+        'replace Inbox<T>::visit_unread with \(\)$'
         'replace Inbox<T>::end with \(\)$'
         'replace Inbox<T>::end_and_take_unread -> Vec<T> with vec!\[\]$'
     )
@@ -3242,8 +3251,14 @@ test-relay-channel-mutants *args:
         channel::tests::capture_finishes_an_unsubscribe_that_was_cancelled_before_the_seal_drained
         channel::tests::dropping_the_channel_frees_the_retained_position_of_a_suspended_reader
         generation::tests::dropping_a_watch_removes_its_waiter_from_the_publication_path
+        inbox::tests::a_reader_learns_how_far_its_items_go_without_taking_one
+        inbox::tests::a_reader_looks_through_its_items_and_leaves_them_where_they_are
         inbox::tests::a_reader_takes_every_item_in_order_and_then_sees_the_end
+        inbox::tests::a_reader_that_looked_at_everything_hears_of_the_next_item_and_of_the_end
+        inbox::tests::a_visit_reaches_every_item_that_nobody_took_or_withdrew
         inbox::tests::an_inbox_whose_reader_is_gone_gives_back_what_it_had_not_taken
+        inbox::tests::items_that_come_back_go_ahead_of_those_that_follow_them
+        inbox::tests::the_items_that_belong_together_leave_in_order_and_the_others_stay
         inbox::tests::withdrawn_items_leave_no_growing_trace_behind_an_unread_one
         log::tests::draining_slots_allows_the_writer_to_reuse_its_own_blocks
         places::tests::a_sender_that_leaves_the_line_gives_back_its_turn_once
