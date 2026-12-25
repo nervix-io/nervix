@@ -23,9 +23,10 @@ use std::{
 
 use error_stack::Report;
 use nervix_primitives::{
-    sync::{Arc, watch},
+    sync::{Arc, oneshot, watch},
     task::JoinHandle,
 };
+use nervix_recovery::Discarded as _;
 
 use crate::ClientError;
 
@@ -98,6 +99,35 @@ impl Poison {
         F::Output: Send + 'static,
     {
         nervix_primitives::task::spawn(self.guard(work, future))
+    }
+
+    /// Runs `future`, a task of the session named `work`, to its end even when the caller stops
+    /// waiting for it: one stopped halfway would leave what the client holds interrupted on a
+    /// session that goes on. The guard stands inside the task that holds the reply channel, so a
+    /// panic poisons the session before unwinding drops the channel and wakes the caller, ensuring
+    /// the caller observes [`ClientError::Fatal`] rather than [`ClientError::SessionClosed`].
+    pub(crate) async fn run_to_its_end<T: Send + 'static>(
+        &self,
+        work: &'static str,
+        future: impl Future<Output = T> + Send + 'static,
+    ) -> error_stack::Result<T, ClientError> {
+        let (answer, answered) = oneshot::channel();
+        let guarded = self.guard(work, future);
+        nervix_primitives::task::spawn(async move {
+            let value = guarded.await;
+            answer
+                .send(value)
+                .discarded("a session task runs to its end without the caller that began it");
+        });
+        match answered.await {
+            Ok(value) => Ok(value),
+            // The task ended without an answer: its panic poisoned the session, or its runtime
+            // shut down.
+            Err(_) => {
+                self.check()?;
+                Err(Report::new(ClientError::SessionClosed))
+            }
+        }
     }
 
     /// Starts `future` as a detached task of the session on the runtime `handle` names, which
