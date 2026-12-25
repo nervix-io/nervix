@@ -23,8 +23,9 @@
     nervix_lint,
     nervix::context(
         lifecycle,
-        reason = "a unit has its partitions' tables confirmed once for each time it restored \
-                  branches, and one question covers every unit of the node that waits for one"
+        reason = "a unit needs its partitions' tables confirmed once for each time it restored \
+                  branches and for each branch it kept a record of without the owner's word, and \
+                  one question covers every unit of the node that waits for one"
     )
 )]
 
@@ -54,8 +55,9 @@ pub(super) enum TableAnswer {
 pub(super) struct TableConfirmation {
     /// The last question that was asked.
     asked: watch::Sender<u64>,
-    /// The first question whose answer is new enough for every unit that has restored branches
-    /// under this table, or zero while none has.
+    /// The first question whose answer is new enough for every unit that may have a branch this
+    /// table lacks, or zero while none may. Such a unit restored branches, or it is a relay's and
+    /// kept the record of a branch it could not ask the owner about.
     needed: watch::Sender<u64>,
     /// The last question before a read of the owner's complete table that this node made by itself.
     /// The table it holds is no older than that question.
@@ -83,8 +85,8 @@ impl TableConfirmation {
         Self::after(*self.asked.borrow())
     }
 
-    /// The first question that will be asked from now on, for a unit that restored branches and
-    /// needs its answer before it goes by the table.
+    /// The first question that will be asked from now on, for a unit that may have a branch this
+    /// table lacks. Nobody on this node lists branches by the table before the answer.
     fn need_answer(&self) -> u64 {
         let question = self.next_question();
         Self::raise(&self.needed, question);
@@ -92,7 +94,7 @@ impl TableConfirmation {
     }
 
     /// The question that a unit still needs an answer to, while the table may lack a branch the
-    /// unit restored.
+    /// unit has.
     fn unanswered(&self) -> Option<u64> {
         let needed = *self.needed.borrow();
         (!self.is_current(needed)).then_some(needed)
@@ -279,9 +281,10 @@ impl Runtime {
     /// The table by which this node lists the branches of the partition `unit`.
     ///
     /// A node that was out of reach keeps its table and does not know that it missed a change. A
-    /// unit that restores branches there then runs one that the table lacks, and whoever went by
-    /// the table would leave that branch out. So the table is pending until it is as new as such a
-    /// unit needs it, as it is while the owner's has not reached this node.
+    /// unit that restores branches there then runs one that the table lacks, and so does a relay's
+    /// unit that keeps the record of a branch it could not ask the owner about. Whoever went by the
+    /// table would leave that branch out. So the table is pending until it is as new as such a unit
+    /// needs it, as it is while the owner's has not reached this node.
     pub(in crate::runtime) fn settled_branch_table(
         &self,
         domain: &DomainName,

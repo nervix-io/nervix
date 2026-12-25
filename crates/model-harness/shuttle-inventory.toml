@@ -597,6 +597,7 @@ checks = [
   "runtime::relay_state_task::tests::claim_shuttle_tests::shuttle_a_planned_move_captures_every_row_whose_forget_its_materialized_claimant_asks_for",
   "runtime::relay_state_task::tests::forget_shuttle_tests::shuttle_a_materialized_holder_confirms_a_forget_only_once_the_stored_rows_lack_its_row",
   "runtime::relay_state_task::tests::forget_shuttle_tests::shuttle_a_planned_move_captures_no_row_whose_forget_its_materialized_holder_confirms",
+  "runtime::relay_state_task::tests::shuttle_a_kept_row_is_never_found_beside_a_table_that_lacks_its_branch",
   "runtime::relay_state_task::tests::shuttle_a_materialized_relay_keeps_no_row_of_a_branch_its_partition_removed",
   "runtime::relay_state_task::tests::shuttle_a_row_taken_over_around_a_pause_is_in_one_of_the_two_copies",
   "runtime::relay_subscription::shuttle_tests::shuttle_an_attachment_racing_a_redefinition_is_refused_or_closed_by_it",
