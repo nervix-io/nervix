@@ -236,6 +236,9 @@ async fn branch_task(
                 Some(ProcessorBranchCommand::Checkpoint { .. }) => {
                     panic!("the model never asks its branch for a checkpoint between batches");
                 }
+                Some(ProcessorBranchCommand::HandOffAtRest(_)) => {
+                    panic!("the model never offers its branch to another unit");
+                }
                 Some(ProcessorBranchCommand::ChangeState(_)) => {
                     panic!("no statement changes what a reorderer holds");
                 }

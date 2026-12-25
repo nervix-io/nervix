@@ -3874,7 +3874,7 @@ async fn then_otlp_receiver_captured_these_log_export_requests(
     use opentelemetry_proto::tonic::{
         collector::logs::v1::ExportLogsServiceRequest, common::v1::any_value,
     };
-    use otel_prost::Message as _;
+    use prost::Message as _;
 
     let expected = expand_placeholders(world, docstring(step))
         .lines()
@@ -3955,7 +3955,7 @@ async fn then_otlp_receiver_captured_export_requests_carrying_record_counts(
         },
         metrics::v1::metric,
     };
-    use otel_prost::Message as _;
+    use prost::Message as _;
 
     let mut expected = Vec::new();
     for line in docstring(step)
@@ -16418,6 +16418,19 @@ async fn when_gossip_state_is_left_free(world: &mut ScenarioWorld, node_id: Stri
     world.fault_injection.leave_gossip_state_free(&node_id);
 }
 
+#[when(expr = "gossip exchanges from node {string} to node {string} are blocked")]
+async fn when_gossip_exchanges_between_nodes_are_blocked(
+    world: &mut ScenarioWorld,
+    sending_node_id: String,
+    receiving_node_id: String,
+) {
+    let sending_node_id = expand_placeholders(world, &sending_node_id);
+    let receiving_node_id = expand_placeholders(world, &receiving_node_id);
+    world
+        .cluster()
+        .block_gossip_between(&sending_node_id, &receiving_node_id);
+}
+
 #[when(expr = "gossip exchanges involving node {string} are restored")]
 async fn when_gossip_exchanges_are_restored(world: &mut ScenarioWorld, node_id: String) {
     let node_id = expand_placeholders(world, &node_id);
@@ -21722,7 +21735,9 @@ fn encode_avro_http_payload(
     optional_fields: &BTreeSet<String>,
     field_types: &BTreeMap<String, nervix_models::AvroType>,
 ) -> Vec<u8> {
-    use apache_avro::{Schema as AvroSchema, to_avro_datum, types::Value as AvroValue};
+    use apache_avro::{
+        Schema as AvroSchema, types::Value as AvroValue, writer::datum::GenericDatumWriter,
+    };
 
     let serde_json::Value::Object(object) = json_value else {
         panic!("avro http payload must be a JSON object");
@@ -21784,7 +21799,9 @@ fn encode_avro_http_payload(
     );
     let schema = AvroSchema::parse_str(&schema_json)
         .unwrap_or_else(|error| panic!("failed to build avro payload schema: {error}"));
-    to_avro_datum(&schema, AvroValue::Record(value_fields))
+    GenericDatumWriter::builder(&schema)
+        .build()
+        .and_then(|writer| writer.write_value_to_vec(AvroValue::Record(value_fields)))
         .unwrap_or_else(|error| panic!("failed to encode avro payload: {error}"))
 }
 
@@ -26853,7 +26870,7 @@ async fn when_selector_is_clicked_by_script(world: &mut ScenarioWorld, selector:
         .expect("a browser page must be opened before selector actions");
     let selector = expand_placeholders(world, &selector);
     page.locator(&selector)
-        .evaluate::<(), ()>("element => element.click()", None::<()>)
+        .evaluate::<()>("element => element.click()", ())
         .await
         .expect("selector must be script-clickable");
 }
@@ -26869,7 +26886,7 @@ async fn when_browser_refuses_upload_forms(world: &mut ScenarioWorld, reason: St
         "() => {{ const reason = {reason}; window.FormData = new Proxy(window.FormData, {{ \
          construct() {{ throw new Error(reason); }} }}); }}"
     );
-    page.evaluate::<(), ()>(&script, None::<&()>)
+    page.evaluate::<()>(&script, ())
         .await
         .expect("the browser must install the form-construction refusal");
 }
@@ -28896,7 +28913,7 @@ async fn then_selector_does_not_exist(world: &mut ScenarioWorld, selector: Strin
     loop {
         nervix_primitives::task::consume_budget().await;
         let missing = page
-            .evaluate::<(), bool>(&script, None::<&()>)
+            .evaluate::<bool>(&script, ())
             .await
             .expect("selector existence must be readable");
         assert!(missing, "expected selector '{selector}' not to exist");
@@ -29050,7 +29067,7 @@ async fn then_selector_is_focused(world: &mut ScenarioWorld, selector: String) {
     loop {
         nervix_primitives::task::consume_budget().await;
         let focused = page
-            .evaluate::<(), bool>(&script, None::<&()>)
+            .evaluate::<bool>(&script, ())
             .await
             .expect("selector focus must be readable");
         if focused {
@@ -29086,7 +29103,7 @@ async fn then_selector_is_scrolled_to_bottom(world: &mut ScenarioWorld, selector
     loop {
         nervix_primitives::task::consume_budget().await;
         let is_scrolled_to_bottom = page
-            .evaluate::<(), bool>(&script, None::<&()>)
+            .evaluate::<bool>(&script, ())
             .await
             .expect("selector scroll position must be readable");
         if is_scrolled_to_bottom {
@@ -29131,7 +29148,7 @@ async fn then_selector_is_pinned_to_viewport_bottom(world: &mut ScenarioWorld, s
     loop {
         nervix_primitives::task::consume_budget().await;
         let is_pinned = page
-            .evaluate::<(), bool>(&script, None::<&()>)
+            .evaluate::<bool>(&script, ())
             .await
             .expect("selector viewport position must be readable");
         if is_pinned {
@@ -29175,7 +29192,7 @@ async fn then_selector_does_not_overlap_selector(
     loop {
         nervix_primitives::task::consume_budget().await;
         let does_not_overlap = page
-            .evaluate::<(), bool>(&script, None::<&()>)
+            .evaluate::<bool>(&script, ())
             .await
             .expect("selector positions must be readable");
         if does_not_overlap {
@@ -29222,7 +29239,7 @@ async fn then_graph_item_does_not_overlap_graph_item(
     loop {
         nervix_primitives::task::consume_budget().await;
         let does_not_overlap = page
-            .evaluate::<(), bool>(&script, None::<&()>)
+            .evaluate::<bool>(&script, ())
             .await
             .expect("graph item positions must be readable");
         if does_not_overlap {
@@ -29264,7 +29281,7 @@ async fn then_graph_item_has_graph_width_at_least(
     loop {
         nervix_primitives::task::consume_budget().await;
         let actual_width = page
-            .evaluate::<(), Option<f64>>(&script, None::<&()>)
+            .evaluate::<Option<f64>>(&script, ())
             .await
             .expect("graph item width must be readable");
         if actual_width.is_some_and(|width| width >= f64::from(expected_width)) {
@@ -29301,7 +29318,7 @@ async fn then_graph_item_has_status(world: &mut ScenarioWorld, item: String, exp
     loop {
         nervix_primitives::task::consume_budget().await;
         let status = page
-            .evaluate::<(), Option<String>>(&script, None::<&()>)
+            .evaluate::<Option<String>>(&script, ())
             .await
             .expect("graph item status must be readable");
         if status.as_deref() == Some(expected.as_str()) {
@@ -29352,7 +29369,7 @@ async fn then_graph_item_search_highlight_matches(
     loop {
         nervix_primitives::task::consume_budget().await;
         let highlighted = page
-            .evaluate::<(), Option<bool>>(&script, None::<&()>)
+            .evaluate::<Option<bool>>(&script, ())
             .await
             .expect("graph search highlight state must be readable");
         if highlighted == Some(expected) {
@@ -29385,7 +29402,7 @@ async fn then_graph_search_highlights_exactly_graph_items(
     loop {
         nervix_primitives::task::consume_budget().await;
         let count = page
-            .evaluate::<(), i32>(script, None::<&()>)
+            .evaluate::<i32>(script, ())
             .await
             .expect("graph search highlight count must be readable");
         if count == expected_count {
@@ -29853,14 +29870,14 @@ async fn then_graph_geometry_does_not_change(world: &mut ScenarioWorld) {
     "#
     .to_string();
     let first = page
-        .evaluate::<(), String>(&sample, None::<&()>)
+        .evaluate::<String>(&sample, ())
         .await
         .expect("graph geometry must be readable");
     // Several leader snapshots land in this window, so an unchanged topology has been redrawn
     // repeatedly by the time the second reading is taken.
     nervix_primitives::time::sleep(Duration::from_millis(1600)).await;
     let second = page
-        .evaluate::<(), String>(&sample, None::<&()>)
+        .evaluate::<String>(&sample, ())
         .await
         .expect("graph geometry must be readable");
     assert_eq!(
@@ -29885,7 +29902,7 @@ async fn when_inspector_geometry_is_remembered(world: &mut ScenarioWorld) {
         .as_ref()
         .expect("a browser page must be opened before inspector assertions");
     world.inspector_geometry = Some(
-        page.evaluate::<(), String>(INSPECTOR_GEOMETRY_SCRIPT, None::<&()>)
+        page.evaluate::<String>(INSPECTOR_GEOMETRY_SCRIPT, ())
             .await
             .expect("inspector geometry must be readable"),
     );
@@ -29902,7 +29919,7 @@ async fn then_inspector_geometry_matches(world: &mut ScenarioWorld) {
         .as_ref()
         .expect("a browser page must be opened before inspector assertions");
     let actual = page
-        .evaluate::<(), String>(INSPECTOR_GEOMETRY_SCRIPT, None::<&()>)
+        .evaluate::<String>(INSPECTOR_GEOMETRY_SCRIPT, ())
         .await
         .expect("inspector geometry must be readable");
     assert_eq!(
@@ -30102,7 +30119,7 @@ async fn assert_graph_probe(page: &playwright_rs::Page, script: &str, expectatio
     loop {
         nervix_primitives::task::consume_budget().await;
         let last = page
-            .evaluate::<(), String>(script, None::<&()>)
+            .evaluate::<String>(script, ())
             .await
             .expect("graph probe must be readable");
         if last == "OK" {
@@ -30169,7 +30186,7 @@ async fn then_graph_search_result_is_visible_in_the_graph_viewport(
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), String>(&script, None::<&()>)
+            .evaluate::<String>(&script, ())
             .await
             .expect("graph search result visibility must be readable");
         if result == "OK" {
@@ -30222,7 +30239,7 @@ async fn then_graph_relay_item_has_buffer_statistics(
     loop {
         nervix_primitives::task::consume_budget().await;
         let statistics = page
-            .evaluate::<(), Option<BTreeMap<String, String>>>(&script, None::<&()>)
+            .evaluate::<Option<BTreeMap<String, String>>>(&script, ())
             .await
             .expect("graph relay buffer statistics must be readable");
         if let Some(statistics) = &statistics {
@@ -30439,7 +30456,7 @@ async fn when_graph_edge_from_to_is_clicked_with_viewport_focused_on_its_middle(
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), BTreeMap<String, String>>(&script, None::<&()>)
+            .evaluate::<BTreeMap<String, String>>(&script, ())
             .await
             .expect("graph edge click setup must be executable");
         let status = result
@@ -30531,7 +30548,7 @@ async fn then_graph_edge_from_to_has_both_endpoints_visible_in_the_graph_viewpor
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), String>(&script, None::<&()>)
+            .evaluate::<String>(&script, ())
             .await
             .expect("graph edge endpoint visibility must be readable");
         if result == "OK" {
@@ -30613,7 +30630,7 @@ async fn then_graph_edge_from_to_does_not_intersect_graph_item(
     loop {
         nervix_primitives::task::consume_budget().await;
         let does_not_intersect = page
-            .evaluate::<(), bool>(&script, None::<&()>)
+            .evaluate::<bool>(&script, ())
             .await
             .expect("graph edge and item positions must be readable");
         if does_not_intersect {
@@ -30714,7 +30731,7 @@ async fn then_graph_edge_from_to_does_not_intersect_parametrizer_group_body(
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), String>(&script, None::<&()>)
+            .evaluate::<String>(&script, ())
             .await
             .expect("graph edge and parametrizer group positions must be readable");
         if result == "OK" {
@@ -30873,7 +30890,7 @@ async fn then_graph_edge_from_to_does_not_intersect_graph_edge_from_to(
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), String>(&script, None::<&()>)
+            .evaluate::<String>(&script, ())
             .await
             .expect("graph edge paths must be readable");
         if result == "OK" {
@@ -30980,7 +30997,7 @@ async fn then_graph_edge_from_to_does_not_share_horizontal_lane_with_graph_edge_
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), String>(&script, None::<&()>)
+            .evaluate::<String>(&script, ())
             .await
             .expect("graph edge horizontal lanes must be readable");
         if result == "OK" {
@@ -31048,7 +31065,7 @@ async fn then_graph_edge_from_to_starts_horizontally(
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), String>(&script, None::<&()>)
+            .evaluate::<String>(&script, ())
             .await
             .expect("graph edge path must be readable");
         if result == "OK" {
@@ -31115,7 +31132,7 @@ async fn then_graph_edge_from_to_ends_horizontally(
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), String>(&script, None::<&()>)
+            .evaluate::<String>(&script, ())
             .await
             .expect("graph edge path must be readable");
         if result == "OK" {
@@ -31191,7 +31208,7 @@ async fn then_graph_edge_from_to_has_target_plug_at_least(
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), String>(&script, None::<&()>)
+            .evaluate::<String>(&script, ())
             .await
             .expect("graph edge target plug must be readable");
         if result == "OK" {
@@ -31247,7 +31264,7 @@ async fn then_graph_edge_from_to_has_at_most_rounded_turns(
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), String>(&script, None::<&()>)
+            .evaluate::<String>(&script, ())
             .await
             .expect("graph edge path must be readable");
         if result == "OK" {
@@ -31324,7 +31341,7 @@ async fn then_graph_edge_from_to_has_source_plug_at_least(
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), String>(&script, None::<&()>)
+            .evaluate::<String>(&script, ())
             .await
             .expect("graph edge source plug must be readable");
         if result == "OK" {
@@ -31400,7 +31417,7 @@ async fn then_graph_edge_from_to_has_traffic_statistics(
     loop {
         nervix_primitives::task::consume_budget().await;
         let statistics = page
-            .evaluate::<(), Option<BTreeMap<String, String>>>(&script, None::<&()>)
+            .evaluate::<Option<BTreeMap<String, String>>>(&script, ())
             .await
             .expect("graph edge traffic statistics must be readable");
         if let Some(statistics) = &statistics {
@@ -31444,7 +31461,7 @@ async fn when_graph_topology_render_count_observation_starts(world: &mut Scenari
     loop {
         nervix_primitives::task::consume_budget().await;
         let observing = page
-            .evaluate::<(), bool>(script, None::<&()>)
+            .evaluate::<bool>(script, ())
             .await
             .expect("graph topology mutation observer must be installable");
         if observing {
@@ -31484,7 +31501,7 @@ async fn then_graph_topology_render_count_does_not_change_during_observed_traffi
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), String>(script, None::<&()>)
+            .evaluate::<String>(script, ())
             .await
             .expect("graph topology render count must be readable");
         assert!(
@@ -31542,7 +31559,7 @@ async fn then_graph_edge_with_kind_from_to_is_visible(
     loop {
         nervix_primitives::task::consume_budget().await;
         let is_visible = page
-            .evaluate::<(), bool>(&script, None::<&()>)
+            .evaluate::<bool>(&script, ())
             .await
             .expect("graph edge position must be readable");
         if is_visible {
@@ -31668,7 +31685,7 @@ async fn then_graph_edge_from_to_has_exact_hover_target(
     loop {
         nervix_primitives::task::consume_budget().await;
         let result = page
-            .evaluate::<(), String>(&script, None::<&()>)
+            .evaluate::<String>(&script, ())
             .await
             .expect("graph edge hover target must be readable");
         if result == "OK" {
@@ -31725,7 +31742,7 @@ async fn then_parametrizer_group_body_does_not_overlap_graph_item(
     loop {
         nervix_primitives::task::consume_budget().await;
         let does_not_overlap = page
-            .evaluate::<(), bool>(&script, None::<&()>)
+            .evaluate::<bool>(&script, ())
             .await
             .expect("parametrizer group body position must be readable");
         if does_not_overlap {
@@ -31780,7 +31797,7 @@ async fn then_parametrizer_group_body_overlaps_graph_item(
     loop {
         nervix_primitives::task::consume_budget().await;
         let overlaps = page
-            .evaluate::<(), bool>(&script, None::<&()>)
+            .evaluate::<bool>(&script, ())
             .await
             .expect("parametrizer group body position must be readable");
         if overlaps {

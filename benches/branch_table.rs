@@ -98,7 +98,9 @@ fn per_branch(bytes: i64, branches: u64) -> f64 {
 fn retained() -> i64 {
     let allocated = thread::allocatedp::read().assured("the server benchmark uses jemalloc");
     let freed = thread::deallocatedp::read().assured("the server benchmark uses jemalloc");
-    allocated.get().cast_signed() - freed.get().cast_signed()
+    // SAFETY: The benchmark's main thread acquires and reads both counters before thread cleanup.
+    let (allocated, freed) = unsafe { (allocated.get(), freed.get()) };
+    allocated.cast_signed() - freed.cast_signed()
 }
 
 fn measure(keys: BranchTableKeys, branches: u64, effort: Effort) -> Samples {

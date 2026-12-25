@@ -959,6 +959,7 @@ async fn a_claimed_branch_that_finds_the_bulk_class_full_waits_for_a_place_while
                     incarnation: 4,
                     last_activity: Timestamp::from_unix_nanos(1_000),
                 }),
+                offer: None,
             },
         ))
         .await
@@ -1111,6 +1112,7 @@ async fn a_resumed_branch_is_installed_only_while_its_released_slot_holds_its_li
             ClaimProgress::Located {
                 key: beta_key.clone(),
                 result: Ok(Some(unit)),
+                offer: None,
             },
         );
         let Some(install) = outcome.install else {
