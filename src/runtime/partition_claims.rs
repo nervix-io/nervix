@@ -1595,8 +1595,7 @@ pub(super) async fn revision_changed(revisions: &mut Option<watch::Receiver<u64>
 mod tests {
     use nervix_interconnect::{RuntimeState, Transport};
     use nervix_models::{
-        CheckpointLineage, DeduplicatorName, FieldName, ModelName, ResolvedParametrizerPartitions,
-        SchemaFingerprint,
+        CheckpointLineage, DeduplicatorName, FieldName, ModelName, SchemaFingerprint,
     };
     use nervix_primitives::sync::mpsc;
 
@@ -1605,7 +1604,6 @@ mod tests {
         runtime::{
             RuntimeStatePlacement,
             parametrizer_partition::follower_tests::OwnerAndFollower,
-            partition_holdings::HoldingsTracker,
             test_fixtures::{
                 attach_loopback_cluster, domain, install_test_domain_revision, named,
                 place_test_units, test_execution_revision,

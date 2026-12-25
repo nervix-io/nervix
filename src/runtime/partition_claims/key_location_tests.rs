@@ -14,8 +14,8 @@
 
 use meticulous::OptionExt as _;
 use nervix_models::{
-    DeduplicatorName, DomainNodeUnitRef, ModelKind, ModelName, ParametrizerName,
-    ParametrizerPartitionEpoch, ResolvedParametrizerPartitions,
+    DomainNodeUnitRef, ModelKind, ModelName, ParametrizerName, ParametrizerPartitionEpoch,
+    ResolvedParametrizerPartitions,
 };
 use nervix_primitives::sync::Arc;
 use nonzero_ext::nonzero;
